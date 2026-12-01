@@ -1,13 +1,16 @@
 use std::mem;
 
-use rustc_hash::FxHashMap;
+use fret_render::Rect;
+use rustc_hash::{FxHashMap, FxHashSet};
+use slotmap::SparseSecondaryMap;
 
 use super::OverscrollBehavior;
-use crate::{NodeId, UiTree, tree::update_sparse};
+use crate::{EventKind, NodeId, PointerId, UiTree, tree::update_sparse};
 
 const DECAY: f32 = 7.5;
 const SPRING: f32 = 19.0;
 const MAX_OVERSHOOT: f32 = 36.0;
+const WHEEL_IDLE_SECONDS: f32 = 0.12;
 
 #[derive(Debug, Clone, Copy)]
 struct Rebound {
@@ -28,12 +31,40 @@ struct ScrollTrack {
     overshoot: [f32; 2],
     rebound: [Option<Rebound>; 2],
     held: bool,
+    wheel: Option<WheelHold>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WheelHold {
+    owner: (NodeId, PointerId),
+    idle_left: Option<f32>,
+}
+
+impl ScrollTrack {
+    fn release(&mut self, velocity: [f32; 2]) {
+        self.held = false;
+        self.velocity = std::array::from_fn(|i| {
+            if self.overshoot[i] == 0.0 {
+                velocity[i]
+            } else {
+                0.0
+            }
+        });
+        self.rebound = self.overshoot.map(|start| {
+            (start != 0.0).then_some(Rebound {
+                start,
+                elapsed: 0.0,
+            })
+        });
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ScrollMotion {
     tracks: FxHashMap<NodeId, ScrollTrack>,
     resting: FxHashMap<NodeId, ScrollTrack>,
+    wheel_targets: SparseSecondaryMap<NodeId, NodeId>,
+    phased_wheels: FxHashSet<(NodeId, PointerId)>,
 }
 
 impl ScrollMotion {
@@ -44,14 +75,65 @@ impl ScrollMotion {
     }
 
     pub(crate) fn running(&self) -> bool {
-        self.tracks.values().any(|track| !track.held)
+        self.tracks
+            .values()
+            .any(|track| !track.held || track.wheel.is_some_and(|wheel| wheel.idle_left.is_some()))
     }
 }
 
 impl UiTree {
+    /// Routes wheel input over a scrollbar part to its sibling scroll viewport.
+    pub fn set_wheel_scroll_target(&mut self, part: NodeId, target: Option<NodeId>) {
+        let target = target.filter(|&target| self.valid_wheel_target(part, target));
+        update_sparse(&mut self.scroll_motion.wheel_targets, part, target);
+    }
+
+    pub(crate) fn remove_wheel_scroll_target(&mut self, part: NodeId) {
+        self.scroll_motion.wheel_targets.remove(part);
+    }
+
+    pub(crate) fn wheel_scroll_target(&self, part: NodeId) -> NodeId {
+        self.scroll_motion
+            .wheel_targets
+            .get(part)
+            .copied()
+            .filter(|&target| {
+                self.valid_wheel_target(part, target)
+                    && self.can_interact_in(
+                        self.interaction_root(part),
+                        target,
+                        crate::behaviors::Interaction::Pointer,
+                    )
+            })
+            .unwrap_or(part)
+    }
+
+    fn valid_wheel_target(&self, part: NodeId, target: NodeId) -> bool {
+        part != target
+            && self
+                .parent(part)
+                .is_some_and(|parent| self.parent(target) == Some(parent))
+            && self
+                .styles
+                .flags
+                .get(target)
+                .is_some_and(|style| style.scrolls())
+    }
+
     /// Returns the scroll offset at the far edge of each axis, signed from its layout origin.
     pub fn scroll_limit(&self, id: NodeId) -> [f32; 2] {
         self.measured_scroll_limit(id).unwrap_or_default()
+    }
+
+    /// Returns the scroll viewport's padding box in node-local layout coordinates.
+    pub fn scroll_viewport_rect(&self, id: NodeId) -> Option<Rect> {
+        self.styles.flags.get(id).filter(|flags| flags.scrolls())?;
+        let bounds = self.local_bounds(id)?;
+        let border = self.layout.nodes.get(id)?.measured.border;
+        Some(super::inset_rect(
+            Rect::new(0.0, 0.0, bounds.width, bounds.height),
+            border,
+        ))
     }
 
     fn measured_scroll_limit(&self, id: NodeId) -> Option<[f32; 2]> {
@@ -154,6 +236,134 @@ impl UiTree {
         })
     }
 
+    pub(crate) fn route_smooth_wheel(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        path: &[NodeId],
+        delta: [f32; 2],
+    ) -> bool {
+        let owner = (root, pointer);
+        let mut delta = delta.map(|step| if step.is_finite() { step } else { 0.0 });
+        if delta == [0.0; 2] {
+            return false;
+        }
+        let mut consumed = false;
+        let mut fallback = [None; 2];
+        let elastic = !self.reduced_motion();
+        for &hit in path {
+            let id = self.wheel_scroll_target(hit);
+            let mut scrolled = false;
+            if self.styles.flags[id].scrolls() {
+                let overshoot = self.scroll_motion.tracks.get(&id).and_then(|track| {
+                    track
+                        .wheel
+                        .filter(|wheel| wheel.owner == owner)
+                        .map(|_| track.overshoot)
+                });
+                if let Some(old) = overshoot.filter(|_| elastic) {
+                    let unwind = std::array::from_fn(|i| {
+                        if delta[i] * old[i] < 0.0 {
+                            delta[i].abs().min(old[i].abs()).copysign(delta[i])
+                        } else {
+                            0.0
+                        }
+                    });
+                    scrolled |= self.wheel_overshoot(id, owner, unwind);
+                    for i in 0..2 {
+                        delta[i] -= unwind[i];
+                    }
+                } else {
+                    scrolled |= self.stop_scroll_motion(id);
+                }
+
+                let before = self.scroll_offset(id);
+                scrolled |= self.scroll_by(id, delta, false);
+                let after = self.scroll_offset(id);
+                for i in 0..2 {
+                    delta[i] -= after[i] - before[i];
+                }
+                let axes = self.styles.flags[id].scroll_axes();
+                let limit = self.scroll_limit(id);
+                if self.scroll_contains(id, delta) {
+                    if elastic {
+                        scrolled |= self.wheel_overshoot(
+                            id,
+                            owner,
+                            std::array::from_fn(|i| if limit[i] != 0.0 { delta[i] } else { 0.0 }),
+                        );
+                    }
+                    for (step, scrolls) in delta.iter_mut().zip(axes) {
+                        if scrolls {
+                            *step = 0.0;
+                        }
+                    }
+                    consumed = true;
+                } else if elastic {
+                    for i in 0..2 {
+                        if limit[i] != 0.0 && delta[i] != 0.0 {
+                            fallback[i].get_or_insert(id);
+                        }
+                    }
+                }
+            }
+            if !scrolled && self.trigger(hit, &EventKind::Wheel, pointer.source()) {
+                return true;
+            }
+            consumed |= scrolled;
+            if delta.into_iter().all(|step| step.abs() < 0.01) {
+                return consumed;
+            }
+        }
+        for (i, id) in fallback.into_iter().enumerate() {
+            if let Some(id) = id {
+                let mut local = [0.0; 2];
+                local[i] = delta[i];
+                consumed |= self.wheel_overshoot(id, owner, local);
+            }
+        }
+        consumed
+    }
+
+    fn wheel_overshoot(&mut self, id: NodeId, owner: (NodeId, PointerId), delta: [f32; 2]) -> bool {
+        if delta == [0.0; 2] {
+            return false;
+        }
+        let changed = self.touch_scroll(id, delta);
+        let Some(track) = self.scroll_motion.tracks.get_mut(&id) else {
+            return changed;
+        };
+        if track.overshoot == [0.0; 2] {
+            self.scroll_motion.tracks.remove(&id);
+            return changed;
+        }
+        track.wheel = Some(WheelHold {
+            owner,
+            idle_left: (!self.scroll_motion.phased_wheels.contains(&owner))
+                .then_some(WHEEL_IDLE_SECONDS),
+        });
+        true
+    }
+
+    pub(crate) fn begin_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
+        let released = self.finish_smooth_wheel(root, pointer);
+        self.scroll_motion.phased_wheels.insert((root, pointer));
+        released
+    }
+
+    pub(crate) fn finish_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
+        let owner = (root, pointer);
+        self.scroll_motion.phased_wheels.remove(&owner);
+        let mut released = false;
+        for track in self.scroll_motion.tracks.values_mut() {
+            if track.held && track.wheel.is_some_and(|wheel| wheel.owner == owner) {
+                track.release([0.0; 2]);
+                released = true;
+            }
+        }
+        released
+    }
+
     pub(crate) fn touch_scroll(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
         let Some(style) = self.styles.flags.get(id).copied() else {
             return false;
@@ -166,6 +376,7 @@ impl UiTree {
         let limit = self.scroll_limit(id);
         let track = self.scroll_motion.tracks.entry(id).or_default();
         track.held = true;
+        track.wheel = None;
         track.velocity = [0.0; 2];
         track.rebound = [None; 2];
         let previous = track.overshoot;
@@ -206,20 +417,10 @@ impl UiTree {
             return;
         }
         let track = self.scroll_motion.tracks.entry(id).or_default();
-        track.held = false;
-        track.velocity = std::array::from_fn(|i| {
-            if axes[i] && track.overshoot[i] == 0.0 {
-                velocity[i]
-            } else {
-                0.0
-            }
-        });
-        track.rebound = track.overshoot.map(|start| {
-            (start != 0.0).then_some(Rebound {
-                start,
-                elapsed: 0.0,
-            })
-        });
+        track.wheel = None;
+        track.release(std::array::from_fn(
+            |i| if axes[i] { velocity[i] } else { 0.0 },
+        ));
         if track.overshoot == [0.0; 2] && track.velocity == [0.0; 2] {
             self.scroll_motion.tracks.remove(&id);
         }
@@ -232,8 +433,6 @@ impl UiTree {
         let mut tracks = mem::take(&mut self.scroll_motion.tracks);
         let mut retained = mem::take(&mut self.scroll_motion.resting);
         let reduced = self.reduced_motion();
-        let decay = (-DECAY * dt).exp();
-        let step = -(-DECAY * dt).exp_m1() / DECAY;
         let mut changed = false;
         for (id, mut track) in tracks.drain() {
             let active = !reduced
@@ -247,7 +446,23 @@ impl UiTree {
                 changed |= self.spatial_changed(id, track.overshoot != [0.0; 2]);
                 continue;
             }
+            let mut track_dt = dt;
+            if track.held
+                && let Some(idle_left) = track
+                    .wheel
+                    .as_mut()
+                    .and_then(|wheel| wheel.idle_left.as_mut())
+            {
+                *idle_left -= dt;
+                if *idle_left <= 0.0 {
+                    // Some platform backends send pixel deltas without a terminal phase.
+                    track_dt = -*idle_left;
+                    track.release([0.0; 2]);
+                }
+            }
             if !track.held {
+                let decay = (-DECAY * track_dt).exp();
+                let step = -(-DECAY * track_dt).exp_m1() / DECAY;
                 let before = self.scroll_offset(id);
                 let delta = track.velocity.map(|v| v * step);
                 changed |= self.scroll_by(id, delta, false);
@@ -264,7 +479,7 @@ impl UiTree {
                         track.velocity[i] = 0.0;
                     }
                     if let Some(rebound) = &mut track.rebound[i] {
-                        rebound.elapsed = (rebound.elapsed + dt).min(1.0);
+                        rebound.elapsed = (rebound.elapsed + track_dt).min(1.0);
                         let distance = rebound.displacement();
                         if distance.abs() < 0.05 {
                             track.overshoot[i] = 0.0;
@@ -290,6 +505,9 @@ impl UiTree {
     }
 
     pub(crate) fn cancel_surface_scroll(&mut self, root: NodeId) -> bool {
+        self.scroll_motion
+            .phased_wheels
+            .retain(|&(surface, _)| surface != root);
         self.retire_scroll_tracks(|tree, id, _| {
             tree.is_within(id, root) || tree.layers.surface(tree.routed_root(id)) == Some(root)
         })

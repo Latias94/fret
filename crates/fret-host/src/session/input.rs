@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use fret_core::behaviors::Interaction;
 use fret_core::input::PointerPhase as Mouse;
-use fret_core::{CursorIcon, InputEvent, InputResponse, PointerButton, PointerId};
+use fret_core::{
+    CursorIcon, InputEvent, InputResponse, PointerButton, PointerId, ShortcutPlatform,
+};
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, MouseButton, Touch, TouchPhase};
@@ -88,6 +90,9 @@ records! {
     pub(super) fn refresh_input_layout(ui: &mut HostedSurface, event: &InputEvent,
         surface: SurfaceId, input: SurfaceFrameInput, app: &mut impl HostApp) -> Result<(), HostError> {
         use InputEvent::*;
+        if matches!(event, KeyDown { .. } | KeyUp { .. }) {
+            ui.tree.set_shortcut_platform(ShortcutPlatform::from_os(std::env::consts::OS));
+        }
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
             | ExternalFileHover { .. } | ExternalFileDrop { .. }
             | KeyDown { .. } | Navigate { .. }) {
@@ -102,18 +107,19 @@ records! {
     }
     fn clipboard_key(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
         use fret_core::ChangeSource::Keyboard;
-        let InputEvent::KeyDown { stroke, repeat: false } = event else { return false; };
+        let InputEvent::KeyDown { stroke, repeat } = event else { return false; };
         if !ui.tree.window_has_focus(ui.root) { return false; }
-        let cut = stroke.primary_letter(b'x');
-        let paste = stroke.primary_letter(b'v');
-        if !cut && !paste && !stroke.primary_letter(b'c') { return false; }
+        let platform = ui.tree.shortcut_platform();
+        let cut = stroke.primary_letter_for(platform, b'x');
+        let paste = stroke.primary_letter_for(platform, b'v');
+        if !cut && !paste && !stroke.primary_letter_for(platform, b'c') { return false; }
         let Some(id) = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id)
             || ui.tree.is_text_selectable(id)
             || ui.tree.text_edit(id).is_some() && ui.tree.semantic_flags(id).contains(fret_core::semantics::SemanticsFlags::READ_ONLY))
         else { return false; };
         let intent = if paste || cut { Interaction::Edit } else { Interaction::Read };
         if !ui.tree.can_interact_in(ui.root, id, intent) { return false; }
-        if ui.tree.marked_range_utf16(id).is_some() { return true; }
+        if *repeat || ui.tree.marked_range_utf16(id).is_some() { return true; }
         let changed = if paste {
             clipboard(None).is_some_and(|text| {
                 let before = ui.tree.kind(id).cloned();
@@ -134,6 +140,49 @@ records! {
 
 #[cfg(test)]
 use super::NativeKey;
+
+#[cfg(test)]
+#[test]
+fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
+    use fret_core::{KeyCode, KeyStroke, NodeKind, NodeStyle, PseudoState, UiTree};
+
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        let mut tree = UiTree::new();
+        tree.set_shortcut_platform(platform);
+        let root = tree.spawn(NodeKind::Text("copy me".into()), NodeStyle::default());
+        tree.set_text_input(root, Some(Default::default()));
+        tree.set_pseudo_state(root, PseudoState::READ_ONLY, true);
+        assert!(tree.set_focus_in(root, root));
+        assert!(tree.set_text_selection_utf16(root, [0, 4]));
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        let key = |letter: &str, platform: ShortcutPlatform, repeat| InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Character(letter.into()),
+                platform.primary_modifiers(),
+            ),
+            repeat,
+        };
+        let other = match platform {
+            ShortcutPlatform::MacOs => ShortcutPlatform::Control,
+            ShortcutPlatform::Control => ShortcutPlatform::MacOs,
+        };
+        let reject = |_: Option<&str>| panic!("unexpected clipboard access");
+        assert!(!surface_input(&mut ui, &key("c", other, false), reject).consumed);
+        assert!(
+            surface_input(&mut ui, &key("c", platform, false), |write| {
+                assert_eq!(write, Some("copy"));
+                Some(String::new())
+            })
+            .consumed
+        );
+        assert!(surface_input(&mut ui, &key("c", platform, true), reject).consumed);
+        for letter in ["x", "v"] {
+            assert!(!surface_input(&mut ui, &key(letter, platform, false), reject).consumed);
+        }
+        assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "copy me");
+        assert!(ui.tree.pending_actions().is_empty());
+    }
+}
 
 #[cfg(test)]
 #[path = "../../tests/support/native_clipboard.rs"]

@@ -1,6 +1,6 @@
 use fret_core::{
     ActionId, CursorIcon, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerEvents, PointerId, PseudoState, Ray3, UiAction, UiTree, WorldPointerRouter,
+    PointerFilter, PointerId, PseudoState, Ray3, UiAction, UiTree, WorldPointerRouter,
     WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad, input::PointerPhase,
 };
 use fret_render::{Rect, UiSurface};
@@ -106,7 +106,7 @@ fn secondary_press_in_the_letterbox_cancels_the_captured_hud_gesture() {
         UiScaleSnap::Continuous,
         Default::default(),
     );
-    let mut hud = Surface::new(PointerEvents::Auto);
+    let mut hud = Surface::new(PointerFilter::Pass);
     let pointer = PointerId::Mouse;
     let mut router = WorldPointerRouter::<usize>::new(pointer, 0);
     let inside = mapping.physical_point([50.0, 10.0]);
@@ -249,11 +249,11 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(events: PointerEvents) -> Self {
+    fn new(events: PointerFilter) -> Self {
         let mut tree = UiTree::new();
         let root = tree.spawn(
             NodeKind::Box,
-            NodeStyle::default().with(|s| s.pointer_events = events),
+            NodeStyle::default().with(|s| s.pointer_filter = events),
         );
         tree.node_mut(root)
             .unwrap()
@@ -266,11 +266,11 @@ impl Surface {
         Self { tree, root }
     }
 
-    fn receives(&mut self, events: PointerEvents) {
+    fn receives(&mut self, events: PointerFilter) {
         self.tree
             .node_mut(self.root)
             .unwrap()
-            .edit_style(|s| s.pointer_events = events)
+            .edit_style(|s| s.pointer_filter = events)
             .unwrap();
     }
 
@@ -295,8 +295,8 @@ struct Scene {
 impl Scene {
     fn new() -> Self {
         Self {
-            hud: Surface::new(PointerEvents::BoxNone),
-            panels: std::array::from_fn(|_| Surface::new(PointerEvents::Auto)),
+            hud: Surface::new(PointerFilter::IgnoreSelf),
+            panels: std::array::from_fn(|_| Surface::new(PointerFilter::Pass)),
             // Deliberately present the far panel first.
             presented: [-4.0, -2.0].map(|z| WorldUiPanel {
                 id: usize::from(z == -2.0),
@@ -349,32 +349,32 @@ fn fresh_press_uses_hud_then_nearest_eligible_panel_in_front_of_scene() {
     let mut router = router();
     for (hud, near, occluder, expected) in [
         (
-            PointerEvents::Auto,
-            PointerEvents::Auto,
+            PointerFilter::Pass,
+            PointerFilter::Pass,
             Some(1.0),
             Target::Hud,
         ),
         (
-            PointerEvents::BoxNone,
-            PointerEvents::Auto,
+            PointerFilter::IgnoreSelf,
+            PointerFilter::Pass,
             None,
             Target::Panel(1),
         ),
         (
-            PointerEvents::BoxNone,
-            PointerEvents::None,
+            PointerFilter::IgnoreSelf,
+            PointerFilter::IgnoreTree,
             None,
             Target::Panel(0),
         ),
         (
-            PointerEvents::BoxNone,
-            PointerEvents::None,
+            PointerFilter::IgnoreSelf,
+            PointerFilter::IgnoreTree,
             Some(3.0),
             Target::Scene,
         ),
         (
-            PointerEvents::BoxNone,
-            PointerEvents::Auto,
+            PointerFilter::IgnoreSelf,
+            PointerFilter::Pass,
             Some(2.0),
             Target::Scene,
         ),
@@ -424,7 +424,7 @@ fn panel_drag_beyond_finite_quad_delivers_one_local_terminal_despite_occlusion()
     let panel = Target::Panel(1);
     assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
     assert!(scene.panels[1].tree.pointer_capture(RAY).is_some());
-    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.receives(PointerFilter::Pass);
     scene.events.clear();
     for phase in [MOVE, UP] {
         assert_eq!(
@@ -487,7 +487,7 @@ fn parallel_ray_capture_loss_blur_and_retired_surface_cancel_once() {
                 let retiring = &mut scene.panels[1];
                 assert!(retiring.tree.pointer_capture(RAY).is_none());
                 assert!(retiring.tree.remove_subtree(retiring.root));
-                scene.panels[1] = Surface::new(PointerEvents::Auto);
+                scene.panels[1] = Surface::new(PointerFilter::Pass);
             }
             "missing panel" => {
                 assert_eq!(
@@ -591,7 +591,7 @@ fn unclaimed_chord_button_releases_only_on_its_press_recipient() {
 #[test]
 fn passive_hud_secondary_middle_and_wheel_pass_through() {
     let mut scene = Scene::new();
-    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.receives(PointerFilter::Pass);
     scene.hud.tree.set_event_actions(scene.hud.root, &[]);
     let mut router = router();
     for button in [PointerButton::Secondary, PointerButton::Middle] {
@@ -623,9 +623,204 @@ fn passive_hud_secondary_middle_and_wheel_pass_through() {
 }
 
 #[test]
+fn modal_blocks_independent_scroll_during_a_scene_press_without_stealing_release() {
+    use fret_core::{
+        ScrollPhase,
+        behaviors::{Layer, LayerKind},
+    };
+
+    let mut scene = Scene::new();
+    let mut router = router();
+    let ray = ray(2.0);
+    assert_eq!(
+        scene.route(&mut router, DOWN, ray, Some(1.0)),
+        Some(Target::Scene)
+    );
+    let root = scene.hud.root;
+    let tree = &mut scene.hud.tree;
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(modal)
+        .unwrap()
+        .set_bounds(Rect::new(40.0, 40.0, 70.0, 60.0))
+        .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(modal, LayerKind::Modal).with(|layer| layer.dismiss_on_backdrop = true),
+    )
+    .unwrap();
+    let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(popup)
+        .unwrap()
+        .set_bounds(Rect::new(12.0, 5.0, 24.0, 18.0))
+        .unwrap();
+    tree.open_layer(root, Layer::new(popup, LayerKind::Popover))
+        .unwrap();
+
+    scene.events.clear();
+    for scroll in [
+        PointerPhase::Wheel([0.0, 30.0], Default::default()),
+        PointerPhase::TrackpadScroll([0.0, 12.0], Default::default(), ScrollPhase::Moved),
+    ] {
+        assert_eq!(
+            scene.route(&mut router, scroll, ray, Some(1.0)),
+            Some(Target::Hud)
+        );
+        assert_eq!(router.owner(), Some(Target::Scene));
+    }
+    assert!(
+        scene
+            .events
+            .iter()
+            .all(|(target, _)| *target == Target::Hud)
+    );
+    assert!(scene.hud.tree.drain_dismiss_attempts().next().is_none());
+    for phase in [MOVE, UP] {
+        assert_eq!(
+            scene.route(&mut router, phase, ray, Some(1.0)),
+            Some(Target::Scene)
+        );
+    }
+    assert!(matches!(
+        &scene.events[scene.events.len() - 2..],
+        [
+            (Target::Scene, InputEvent::PointerMove { .. }),
+            (Target::Scene, InputEvent::PointerUp { .. }),
+        ]
+    ));
+    assert_eq!(router.owner(), None);
+}
+
+#[test]
+fn explicit_scroll_releases_the_panel_after_the_ray_leaves_it() {
+    use fret_core::ScrollPhase;
+    use fret_core::layout::{LayoutPass, Length, Overflow, RootSizing, ViewportMetrics};
+
+    let mut scene = Scene::new();
+    let panel = &mut scene.panels[1];
+    panel
+        .tree
+        .node_mut(panel.root)
+        .unwrap()
+        .edit_style(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(80.0);
+            style.overflow_y = Overflow::Scroll;
+        })
+        .unwrap();
+    let content = panel
+        .tree
+        .spawn_child(
+            panel.root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(180.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    panel.tree.layout(
+        LayoutPass::new(ViewportMetrics::new([100.0, 80.0]))
+            .for_root(panel.root, RootSizing::Surface),
+    );
+    assert_eq!(panel.tree.scroll_limit(panel.root)[1], 100.0);
+    let scroll =
+        |delta, phase| PointerPhase::TrackpadScroll([0.0, delta], Default::default(), phase);
+    let mut router = router();
+    scene.route(
+        &mut router,
+        scroll(0.0, ScrollPhase::Started),
+        ray(0.0),
+        None,
+    );
+    assert_eq!(
+        scene.route(
+            &mut router,
+            scroll(130.0, ScrollPhase::Moved),
+            ray(0.0),
+            None
+        ),
+        Some(Target::Panel(1))
+    );
+    let panel = &mut scene.panels[1];
+    assert_eq!(panel.tree.scroll_offset(panel.root)[1], 100.0);
+    let held = panel.tree.visual_bounds(content).unwrap().y;
+    assert!(held < -100.0);
+    let _ = panel.tree.tick_animations(0.5);
+    assert_eq!(panel.tree.visual_bounds(content).unwrap().y, held);
+
+    assert_eq!(
+        scene.route(&mut router, scroll(0.0, ScrollPhase::Ended), ray(2.0), None),
+        Some(Target::Scene)
+    );
+    assert!(
+        scene
+            .events
+            .iter()
+            .any(|(target, event)| *target == Target::Panel(1)
+                && matches!(
+                    event,
+                    InputEvent::TrackpadScroll {
+                        phase: ScrollPhase::Ended,
+                        delta: [0.0, 0.0],
+                        ..
+                    }
+                ))
+    );
+    let panel = &mut scene.panels[1];
+    let _ = panel.tree.tick_animations(1.0);
+    assert_eq!(panel.tree.visual_bounds(content).unwrap().y, -100.0);
+    assert!(panel.actions().is_empty());
+    assert_eq!(router.owner(), None);
+}
+
+#[test]
+fn an_unprojectable_scroll_cancels_both_the_panel_press_and_its_scroll() {
+    use fret_core::ScrollPhase;
+
+    let mut scene = Scene::new();
+    let mut router = router();
+    let panel = Target::Panel(1);
+    assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
+    scene.route(
+        &mut router,
+        PointerPhase::TrackpadScroll([0.0; 2], Default::default(), ScrollPhase::Started),
+        ray(0.0),
+        None,
+    );
+    scene.events.clear();
+
+    assert_eq!(
+        scene.route(
+            &mut router,
+            PointerPhase::TrackpadScroll([0.0, 10.0], Default::default(), ScrollPhase::Moved),
+            Ray3 {
+                dir: [1.0, 0.0, 0.0],
+                ..ray(0.0)
+            },
+            None,
+        ),
+        None
+    );
+    assert_eq!(router.owner(), None);
+    assert!(matches!(
+        scene.events.as_slice(),
+        [
+            (press_target, InputEvent::PointerCancel { id: RAY }),
+            (scroll_target, InputEvent::TrackpadScroll {
+                id: RAY, phase: ScrollPhase::Cancelled, delta: [0.0, 0.0], ..
+            })
+        ] if *press_target == panel && *scroll_target == panel
+    ));
+    scene.events.clear();
+    router.cancel(|target, event| scene.dispatch(target, event));
+    assert!(scene.events.is_empty());
+}
+
+#[test]
 fn passive_hud_retains_hover_and_cursor_through_scene_buttons_and_wheel() {
     let mut scene = Scene::new();
-    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.receives(PointerFilter::Pass);
     scene
         .hud
         .tree
@@ -679,7 +874,7 @@ fn passive_hud_retains_hover_and_cursor_through_scene_buttons_and_wheel() {
         );
     }
 
-    scene.hud.receives(PointerEvents::BoxNone);
+    scene.hud.receives(PointerFilter::IgnoreSelf);
     scene.events.clear();
     assert_eq!(
         scene.route(&mut router, MOVE, ray, None),
@@ -709,7 +904,7 @@ fn passive_hud_retains_hover_and_cursor_through_scene_buttons_and_wheel() {
 #[test]
 fn scene_drag_starts_with_the_full_delta_after_a_passive_hud_press() {
     let mut scene = Scene::new();
-    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.receives(PointerFilter::Pass);
     let mut router = router();
     assert_eq!(
         scene.route(&mut router, MOVE, ray(0.0), None),
@@ -771,7 +966,7 @@ fn a_rejected_move_leaves_no_stationary_hover_on_the_candidate() {
         scene.route(&mut router, MOVE, ray(0.0), None),
         Some(Target::Panel(1))
     );
-    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.receives(PointerFilter::Pass);
     scene.hud.tree.reconcile_pointer_hover(scene.hud.root);
     assert!(
         !scene
@@ -793,7 +988,7 @@ fn passive_hud_exit_clears_hover_without_cancelling_the_scene_press() {
     let button = PointerButton::Middle;
     for retiring in [true, false] {
         let mut scene = Scene::new();
-        scene.hud.receives(PointerEvents::Auto);
+        scene.hud.receives(PointerFilter::Pass);
         let mut router = router();
         assert_eq!(
             scene.route(&mut router, MOVE, ray(0.0), None),

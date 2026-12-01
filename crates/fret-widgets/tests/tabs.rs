@@ -441,15 +441,16 @@ fn keyed_updates_keep_parts_and_close_requests_wait_for_explicit_acceptance() {
     assert!(tree.pending_actions().is_empty());
 
     assert!(key(&mut widgets, &mut tree, root, KeyCode::Delete).consumed);
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
-            source: tabs,
+            source,
             action: ActionId(17),
-            payload: Some(UiValue::Str("current".into())),
+            payload: Some(UiValue::Str(key)),
             source_kind: ChangeSource::Keyboard,
-        }]
-    );
+            ..
+        }] if *source == tabs && key.as_ref() == "current"
+    ));
     assert_eq!(widgets.selected_tab(tabs), Some("current"));
     assert_eq!(tree.focused(), Some(current.header));
     assert!(tree.kind(field).is_some());
@@ -568,6 +569,7 @@ fn authored_tabs_keep_layout_and_identity_across_reorder_and_store_sync() {
             action,
             payload,
             source_kind,
+            ..
         },
     ] = actions.as_slice()
     else {

@@ -567,6 +567,28 @@ style ".save" {
 }
 
 #[test]
+fn pump_until_settled_steps_an_entrance_started_by_initial_placement() {
+    let source = r#"
+        keyframes entrance { at 0 { opacity 0; }; at 1 { opacity 1; }; }
+        style ".popup" { animation entrance "100ms" linear; }
+        template Test {
+            box class=popup layer=modal placement=viewport-center width=40 height=20 on-animation-end=settled
+        }
+    "#;
+    let mut ui =
+        FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
+    assert!(!ui.tree.has_active_animations());
+    let settled = ui.pump_until_settled().unwrap();
+    assert!(!settled.motion_busy);
+    assert!(settled.elapsed >= Duration::from_millis(100));
+    let output = ui.take_output();
+    assert!(
+        matches!(output.actions.as_slice(), [UiAction::Trigger { action, .. }]
+        if ui.store.action_interner().resolve(*action) == Some("settled"))
+    );
+}
+
+#[test]
 fn paint_check_preserves_pending_observer_counters_for_the_next_pump() {
     let mut ui = tester();
     ui.pump(Duration::ZERO).unwrap();

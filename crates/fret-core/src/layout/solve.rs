@@ -10,7 +10,7 @@ use std::{
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use slotmap::{Key, KeyData, SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
-use taffy::prelude::Style;
+use taffy::prelude::{Style, length};
 use taffy::style::{CompactLength, Contain, LengthPercentage, LengthPercentageAuto};
 use taffy::tree::ScrollableOverflow;
 use taffy::{
@@ -188,7 +188,14 @@ impl<Id: Key, Value: PartialEq> Interned<Id, Value> {
 pub(super) struct ResolvedStyles {
     owner: Weak<()>,
     styles: Interned<StyleId, Style>,
-    popups: SparseSecondaryMap<NodeId, (Size<Option<f32>>, Style)>,
+    popups: SparseSecondaryMap<NodeId, ConstrainedStyle>,
+}
+
+#[derive(Debug)]
+struct ConstrainedStyle {
+    caps: Size<Option<f32>>,
+    width: Option<f32>,
+    style: Style,
 }
 
 impl ResolvedStyles {
@@ -216,25 +223,39 @@ impl ResolvedStyles {
         node: NodeId,
         id: StyleId,
         caps: Option<Size<Option<f32>>>,
-    ) {
-        let Some(caps) = caps.filter(|&size| size != Size::NONE) else {
-            self.popups.remove(node);
-            return;
-        };
+        width: Option<f32>,
+    ) -> bool {
+        let caps = caps.unwrap_or(Size::NONE);
+        if caps == Size::NONE && width.is_none() {
+            return self.popups.remove(node).is_some();
+        }
         let base = self.styles.get(id).expect("synced style");
-        let (previous, style) = self
+        let entry = self
             .popups
             .entry(node)
             .expect("live popup")
-            .or_insert_with(|| (Size::NONE, base.clone()));
-        if *previous != caps {
-            *previous = caps;
-            (style.min_size, style.max_size) = cap_sizes(base, caps);
+            .or_insert_with(|| ConstrainedStyle {
+                caps: Size::NONE,
+                width: None,
+                style: base.clone(),
+            });
+        if (entry.caps, entry.width) == (caps, width) {
+            return false;
         }
+        (entry.caps, entry.width) = (caps, width);
+        let style = &mut entry.style;
+        (style.min_size, style.max_size) = cap_sizes(base, caps);
+        style.size.width = base.size.width;
+        if let Some(width) = width {
+            style.min_size.width = length(width);
+            style.max_size.width = length(width);
+            style.size.width = length(width);
+        }
+        true
     }
 
     pub(super) fn popup_style(&self, node: NodeId) -> Option<&Style> {
-        self.popups.get(node).map(|(_, style)| style)
+        self.popups.get(node).map(|entry| &entry.style)
     }
 }
 

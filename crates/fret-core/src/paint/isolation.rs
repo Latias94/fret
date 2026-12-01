@@ -207,7 +207,10 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: Affine2d) -> [Opti
             icon_paint_bounds(tree, id, icon, world)
         }
         NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => Some(project(snap(bounds))),
-        NodeKind::Viewport { .. } if style.visual.tint.a > 0.0 => Some(project(snap(
+        NodeKind::Viewport {
+            texture: Some(texture),
+            ..
+        } if texture.0 != 0 && style.visual.tint.a > 0.0 => Some(project(snap(
             tree.viewport_content_rect(id).unwrap_or(bounds),
         ))),
         NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(project(bounds)),

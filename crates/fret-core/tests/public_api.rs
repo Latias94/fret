@@ -65,15 +65,16 @@ fn typed_edits_keep_unrelated_event_routes_and_invalidate_paint() {
             }
         )
     });
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
             payload: None,
-            source: child,
+            source,
             action: ActionId(2),
-            source_kind: ChangeSource::Programmatic
-        }]
-    );
+            source_kind: ChangeSource::Programmatic,
+            ..
+        }] if *source == child
+    ));
     assert!(tree.pending_actions().is_empty());
 }
 
@@ -175,6 +176,7 @@ fn sensory_feedback_is_opt_in_and_drops_new_cues_when_full() {
         Some(CueSpec {
             cue: CueId("click".into()),
             haptic: HapticKind::None,
+            param: None,
         }),
     );
     let emit = |tree: &mut UiTree, index: usize| {

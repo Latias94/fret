@@ -9,7 +9,7 @@ use std::{
 use fret_core::{
     CueId, CueTrigger, HapticKind, InputEvent, KeyCode, KeyStroke, NodeId, PseudoState, UiAction,
     UiTree,
-    behaviors::LayerKind,
+    behaviors::{DismissReason, LayerKind},
     input::{PointerButton, PointerId, PointerPhase},
     layout::Direction,
     semantics::SemanticsRole,
@@ -92,7 +92,7 @@ const EXTRA_TOKENS: &[&str] = &[
     "surface.hover",
     "surface.pressed",
 ];
-const APP_FILES: [&str; 18] = [
+const APP_FILES: [&str; 19] = [
     "button",
     "badge",
     "card",
@@ -100,6 +100,7 @@ const APP_FILES: [&str; 18] = [
     "checkbox",
     "switch",
     "slider",
+    "scroll_area",
     "select",
     "dialog",
     "popover",
@@ -500,11 +501,36 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
         assert_eq!(tester.tree.focused(), Some(project));
         check_a11y_invariants(&tester.snapshot()).unwrap();
     }
-    key(&mut tester, KeyCode::Escape);
-    assert!(!tester.tree.is_text_editing(project));
-    key(&mut tester, KeyCode::Escape);
+    assert!(tester.tree.is_text_editing(project));
+    let stroke = KeyStroke::logical(KeyCode::Escape, Default::default());
+    assert!(
+        tester
+            .dispatch(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false
+            })
+            .consumed
+    );
+    let [attempt] = tester.tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
+        panic!("expected a dismissal request on the first Escape");
+    };
+    assert_eq!(
+        (attempt.root, attempt.surface, attempt.reason),
+        (dialog, tester.root(), DismissReason::Escape)
+    );
+    assert!(tester.tree.layers().contains(dialog));
+    assert!(tester.tree.is_text_editing(project));
+    assert_eq!(tester.tree.focused(), Some(project));
+    assert!(tester.take_output().actions.is_empty());
+    assert!(tester.tree.resolve_dismiss_attempt(attempt, true));
+    assert!(tester.dispatch(InputEvent::KeyUp { stroke }).consumed);
     tester.pump(Duration::ZERO).unwrap();
+    assert!(!tester.tree.is_text_editing(project));
     assert!(!tester.tree.layers().contains(dialog));
+    assert_eq!(
+        tester.tree.focused(),
+        Some(keyed(&tester, "dialog-trigger"))
+    );
     assert_eq!(
         tester.store.get(mounted_path(&tester, "settings_open")),
         Some(&UiValue::Bool(false))
@@ -760,9 +786,20 @@ fn keyed(tester: &FretTester, key: &str) -> NodeId {
 fn revision(
     pack: &mut Pack,
     theme: &str,
+    size: [u32; 2],
+    prefix: &str,
+    aliased: bool,
+) -> UiBlueprint {
+    revision_with_content(pack, theme, size, prefix, aliased, "")
+}
+
+fn revision_with_content(
+    pack: &mut Pack,
+    theme: &str,
     [width, height]: [u32; 2],
     prefix: &str,
     aliased: bool,
+    extra: &str,
 ) -> UiBlueprint {
     let (alias, namespace) = if aliased {
         (r#" as="ui""#, "ui::")
@@ -776,6 +813,7 @@ import "{prefix}gallery.fret"{alias}
 template "Fixture" {{
     box id="viewport" width={width} height={height} bg=${namespace}surface.base padding=${namespace}space.lg {{
         use "{namespace}Gallery" id="gallery"
+        {extra}
     }}
 }}
 "#
@@ -951,7 +989,14 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
     for (kind, size) in [("app", APP_SIZE), ("studio", STUDIO_SIZE)] {
         let mut pack = Pack::read(kind);
         let prefix = format!("@fret-ui/{kind}/");
-        let blueprint = revision(&mut pack, "light", size, &prefix, false);
+        let extra = if kind == "app" {
+            r#"use ScrollArea id=reload-scroll width=160 height=72 visibility=always position=absolute inset-end=16 inset-bottom=16 {
+                box id=reload-scroll-content width=160 height=220 flex-shrink=0
+            }"#
+        } else {
+            ""
+        };
+        let blueprint = revision_with_content(&mut pack, "light", size, &prefix, false, extra);
         let mut tester = prepare_gallery(
             blueprint.clone(),
             size,
@@ -976,6 +1021,12 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         check_registry_semantics(&tester);
         all_components_are_live(&pack, &tester, &blueprint);
         let root = keyed(&tester, "viewport");
+        let scroll_port = (kind == "app").then(|| {
+            let viewport = keyed(&tester, "scroll-area-viewport");
+            assert_eq!(tester.tree.bounds(viewport).unwrap().height, 72.0);
+            assert!(tester.tree.set_scroll_offset(viewport, [0.0, 48.0]));
+            viewport
+        });
         if kind == "app" {
             assert!(tables.get(keyed(&tester, "data-table-viewport")).is_some());
         }
@@ -1039,13 +1090,17 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        let updated = revision(&mut pack, "light", size, &prefix, false);
+        let updated = revision_with_content(&mut pack, "light", size, &prefix, false, extra);
         tester
             .reload(updated)
             .unwrap_or_else(|error| panic!("{kind} reload: {error}"));
         tester.pump(Duration::ZERO).unwrap();
         assert_eq!(keyed(&tester, "viewport"), root);
         assert_eq!(tester.tree.focused(), Some(focus));
+        if let Some(viewport) = scroll_port {
+            assert_eq!(keyed(&tester, "scroll-area-viewport"), viewport);
+            assert_eq!(tester.tree.scroll_offset(viewport), [0.0, 48.0]);
+        }
         assert_ne!(tester.tree.style(root).unwrap().background, old_background);
         for (id, before) in active_spans {
             let after = tester

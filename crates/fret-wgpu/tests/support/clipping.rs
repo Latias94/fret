@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn snapped_padding_clips_match_material_and_cpu_hits_at_pixel_centers() {
     use fret_core::{
-        PointerEvents, Transform2d,
+        PointerFilter, Transform2d,
         layout::{LayoutPass, Overflow, ViewportMetrics},
     };
 
@@ -27,7 +27,7 @@ fn snapped_padding_clips_match_material_and_cpu_hits_at_pixel_centers() {
     );
     let mut tree = UiTree::new();
     let pass_through =
-        NodeStyle::default().with(|style| style.pointer_events = PointerEvents::BoxNone);
+        NodeStyle::default().with(|style| style.pointer_filter = PointerFilter::IgnoreSelf);
     let root = tree.spawn(NodeKind::Box, pass_through.clone());
     let mut text = TextLayoutCache::new();
     tree.layout(LayoutPass::new(ViewportMetrics::new([logical; 2])).for_surface(screen));
@@ -146,7 +146,7 @@ fn snapped_padding_clips_match_material_and_cpu_hits_at_pixel_centers() {
 #[test]
 fn translated_and_deeply_inset_padding_clips_share_the_painted_contour() {
     use fret_core::{
-        PointerEvents, Transform2d,
+        PointerFilter, Transform2d,
         layout::{LayoutPass, Overflow, ViewportMetrics},
     };
     use fret_render::{BorderWidths, QuadPaint};
@@ -197,7 +197,7 @@ fn translated_and_deeply_inset_padding_clips_share_the_painted_contour() {
         let root = tree.spawn(
             NodeKind::Box,
             NodeStyle::default().with(|style| {
-                style.pointer_events = PointerEvents::BoxNone;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
                 style.clip_children = !single_axis;
                 style.overflow_x = Overflow::Hidden;
                 style.border_width_overrides = border.map(Some);
@@ -757,7 +757,7 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
             68,
             68,
             NodeKind::Viewport {
-                texture: id,
+                texture: Some(id),
                 uv: UvRect::FULL,
                 interactive: false,
             },

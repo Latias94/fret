@@ -7,7 +7,7 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     ActionId, DirtyFlags, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerEvents, PointerId, PseudoState, Transform2d, UiAction, UiTree,
+    PointerButton, PointerFilter, PointerId, PseudoState, Transform2d, UiAction, UiTree,
 };
 use fret_render::{Color, Corners, DrawList, Rect};
 
@@ -196,7 +196,7 @@ fn rounded_hit_and_transformed_custom_shape_share_pointer_routing() {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let circle = tree.spawn(
@@ -365,7 +365,7 @@ fn hit_slop_resolves_logical_units_and_stops_at_the_ancestor_clip() {
             style.width = Length::Px(40.0);
             style.height = Length::Px(20.0);
             style.clip_children = true;
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let button = tree
@@ -411,7 +411,7 @@ fn entirely_clipped_out_item_cannot_steal_hits_with_slop() {
         .and_then(|mut node| {
             node.edit_style(|style| {
                 (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
-                style.pointer_events = PointerEvents::BoxNone;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
             })
         })
         .unwrap();

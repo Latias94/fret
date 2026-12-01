@@ -48,6 +48,17 @@ impl Camera {
         }) {
             self.drag = None;
         }
+        if let Some(event @ (InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. })) = event
+        {
+            let Some([_, dy]) = event.scroll_delta().filter(|&[_, dy]| hit && dy != 0.0) else {
+                return false;
+            };
+            let distance = (self.distance * (dy * 0.0018).exp()).clamp(4.5, 18.0);
+            let changed = distance != self.distance;
+            self.distance = distance;
+            response.consumed = true;
+            return changed;
+        }
         let changed = match event {
             Some(InputEvent::PointerDown {
                 id,
@@ -73,12 +84,6 @@ impl Camera {
                 self.orbit(*dx, *dy);
                 *dx != 0.0 || *dy != 0.0
             }
-            Some(InputEvent::Wheel { delta: [_, dy], .. }) if hit && dy.is_finite() => {
-                let distance = (self.distance * (*dy * 0.0018).exp()).clamp(4.5, 18.0);
-                let changed = distance != self.distance;
-                self.distance = distance;
-                changed
-            }
             _ => false,
         };
         if self.drag.is_some() || hit {
@@ -98,6 +103,41 @@ impl Camera {
         self.yaw = (self.yaw - dx * 0.008).rem_euclid(TAU);
         self.pitch = (self.pitch + dy * 0.006).clamp(0.12, 1.35);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn editor_camera_zooms_for_wheel_and_precise_trackpad_input_over_its_viewport() {
+    use fret_core::input::{PointerPhase, ScrollPhase};
+    use fret_core::{NodeKind, NodeStyle};
+
+    let mut tree = UiTree::new();
+    let viewport = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut camera = Camera::default();
+    let mut scroll = |phase: PointerPhase, hit: bool| {
+        let event = phase.at(PointerId::Mouse, [8.0, 5.0]);
+        let mut response = InputResponse {
+            viewport_hit: hit.then_some((viewport, [8.0, 5.0])),
+            ..Default::default()
+        };
+        let changed = camera.input(&mut tree, viewport, Some(&event), &mut response);
+        (camera.distance, changed, response.consumed)
+    };
+    let wheel = PointerPhase::Wheel([0.0, 40.0], Default::default());
+    let trackpad = |dy, phase| PointerPhase::TrackpadScroll([0.0, dy], Default::default(), phase);
+    assert_eq!(scroll(wheel, false), (10.0, false, false));
+    let (zoomed_out, changed, consumed) = scroll(wheel, true);
+    assert!(zoomed_out > 10.0 && changed && consumed);
+    let (zoomed_in, changed, consumed) = scroll(trackpad(-40.0, ScrollPhase::Moved), true);
+    assert!((zoomed_in - 10.0).abs() < 0.0001 && changed && consumed);
+    assert_eq!(
+        scroll(trackpad(0.0, ScrollPhase::Ended), true),
+        (zoomed_in, false, false)
+    );
+    assert_eq!(
+        scroll(trackpad(40.0, ScrollPhase::Cancelled), true),
+        (zoomed_in, false, false)
+    );
 }
 
 pub(super) struct SceneGpu {

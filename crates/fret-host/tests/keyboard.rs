@@ -1,8 +1,12 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
-use fret_core::{ActionId, InputEvent, InputResponse, NodeKind, NodeStyle, UiAction, UiTree};
+use fret_core::{
+    ActionId, ChangeSource, EventKind, InputEvent, InputResponse, NodeKind, NodeStyle, UiAction,
+    UiTree,
+};
 use fret_host::session::NativeKey;
+use fret_render::Rect;
 use fret_widgets::primitives::Widgets;
 use winit::{
     event::ElementState,
@@ -268,4 +272,56 @@ fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
         }]
     ));
     assert_eq!(tree.text_edit(root).unwrap().draft(), "typed");
+}
+
+#[test]
+fn native_context_menu_and_shift_f10_open_at_the_visible_focused_edge() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    for (id, bounds) in [
+        (root, Rect::new(0.0, 0.0, 100.0, 30.0)),
+        (target, Rect::new(15.0, 20.0, 30.0, 12.0)),
+    ] {
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_bounds(bounds))
+            .unwrap();
+    }
+    assert!(tree.set_focus_in(root, target));
+    tree.set_event_actions(root, &[(EventKind::ContextMenu, ActionId(5))]);
+    let mut press = |name, shift, repeat| {
+        NativeKey {
+            key: &Key::Named(name),
+            key_without_modifiers: None,
+            physical_key: None,
+            right_alt: false,
+            state: ElementState::Pressed,
+            repeat,
+            text: None,
+            modifiers: Modifiers {
+                shift,
+                ..Default::default()
+            },
+            is_synthetic: false,
+        }
+        .dispatch(|event| tree.dispatch(root, event, Default::default()));
+    };
+    press(NamedKey::F10, false, false);
+    press(NamedKey::ContextMenu, false, false);
+    press(NamedKey::ContextMenu, false, true);
+    press(NamedKey::F10, true, false);
+    press(NamedKey::F10, true, true);
+    let mut actions = tree.drain_actions();
+    for _ in 0..2 {
+        assert!(matches!(actions.next(), Some(UiAction::Trigger {
+            source,
+            action: ActionId(5),
+            source_kind: ChangeSource::Keyboard,
+            point: Some([15.0, 30.0]),
+            ..
+        }) if source == root));
+    }
+    assert!(actions.next().is_none());
 }

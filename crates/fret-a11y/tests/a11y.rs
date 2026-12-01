@@ -1129,6 +1129,114 @@ fn scroll_range_updates_when_content_grows_at_the_zero_offset() {
 }
 
 #[test]
+fn scrollbar_relative_actions_and_projection_follow_the_live_viewport() {
+    use fret_core::{
+        layout::{LayoutPass, Length, Overflow, ViewportMetrics},
+        semantics::Orientation,
+    };
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let viewport = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(100.0);
+                style.overflow_y = Overflow::Scroll;
+            }),
+        )
+        .unwrap();
+    let content = tree
+        .spawn_child(
+            viewport,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(200.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let track = spawn_box(&mut tree);
+    tree.append_child(root, track).unwrap();
+    tree.node_mut(track)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(SemanticsRole::ScrollBar).with(
+                |sem| {
+                    sem.orientation = Some(Orientation::Vertical);
+                    sem.controls.push(viewport);
+                    sem.actions = SemanticsActions::INCREMENT | SemanticsActions::DECREMENT;
+                    sem.numeric = Some(SemanticsNumeric {
+                        value: 0.0,
+                        min: 0.0,
+                        max: 100.0,
+                        step: 40.0,
+                    });
+                },
+            )))
+        })
+        .unwrap();
+    let layout = |tree: &mut UiTree| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([300.0, 200.0])));
+    };
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(viewport), [0.0, 100.0]);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let first = update(&mut bridge, &tree, root, &mut text);
+    let published = node(&first, access_id(track));
+    assert_eq!(published.numeric_value(), Some(0.0));
+    assert_eq!(published.max_numeric_value(), Some(100.0));
+
+    tree.node_mut(content)
+        .and_then(|mut node| node.edit_style(|style| style.height = Length::Px(400.0)))
+        .unwrap();
+    layout(&mut tree);
+    assert!(tree.set_scroll_offset(viewport, [0.0, 280.0]));
+    for (action, capability, value) in [
+        (Action::Increment, SemanticsActions::INCREMENT, 300.0),
+        (Action::Decrement, SemanticsActions::DECREMENT, 240.0),
+    ] {
+        assert_eq!(
+            bridge.action(&mut tree, request(track, action, None)),
+            ActionResult::Widget(SemanticActionRequest {
+                target: track,
+                action: capability,
+                numeric: Some(value)
+            })
+        );
+    }
+    let next = update(&mut bridge, &tree, root, &mut text);
+    let published = node(&next, access_id(track));
+    assert_eq!(published.numeric_value(), Some(280.0));
+    assert_eq!(published.max_numeric_value(), Some(300.0));
+    assert!(tree.set_scroll_offset(viewport, [0.0, 260.0]));
+    let scrolled = update(&mut bridge, &tree, root, &mut text);
+    assert_eq!(
+        node(&scrolled, access_id(track)).numeric_value(),
+        Some(260.0)
+    );
+    assert!(!contains(&scrolled, content));
+
+    tree.node_mut(content)
+        .and_then(|mut node| node.edit_style(|style| style.height = Length::Px(50.0)))
+        .unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.scroll_offset(viewport), [0.0; 2]);
+    assert_eq!(
+        bridge.action(&mut tree, request(track, Action::Increment, None)),
+        ActionResult::Ignored
+    );
+    let empty = update(&mut bridge, &tree, root, &mut text);
+    let published = node(&empty, access_id(track));
+    assert_eq!(published.max_numeric_value(), Some(0.0));
+    assert!(!published.supports_action(Action::Increment));
+}
+
+#[test]
 fn descendant_actions_follow_ancestor_context_bindings_and_scroll_policy() {
     use fret_core::EventKind;
     use fret_core::layout::Overflow;
@@ -1860,15 +1968,16 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
     assert_eq!(widget_request.target, button);
     assert_eq!(widget_request.action, SemanticsActions::ACTIVATE);
     assert!(tree.activate_semantic(root, widget_request.target));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
             payload: None,
-            source: button,
+            source,
             action: ActionId(9),
             source_kind: ChangeSource::Programmatic,
-        }]
-    );
+            ..
+        }] if *source == button
+    ));
     assert_eq!(
         bridge.action(&mut tree, request(input, Action::Focus, None)),
         ActionResult::Handled

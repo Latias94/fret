@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, EventKind, InputEvent, Modifiers, NodeId, NodeKind,
-    NodeStyle, PathId, PointerButton, PointerId, UiAction, UiTree, Utf16Range, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, CursorIcon, EventKind, InputEvent, Modifiers, NodeId,
+    NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
+    Utf16Range, WriteBinding,
     input::PointerPhase,
     layout::{LayoutPass, Length, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
@@ -85,6 +86,57 @@ fn pointer_selection_uses_the_current_origin_after_an_ancestor_moves() {
     click(&mut tree, root, [203.0, 24.0]);
     assert_eq!(tree.focused(), Some(text));
     assert_eq!(tree.selected_range_utf16(text), Some(Utf16Range::new(2, 2)));
+}
+
+#[test]
+fn read_only_text_can_drag_copy_and_autoscroll_until_release() {
+    for (multiline, outside) in [(false, [84.0, 9.0]), (true, [8.0, 54.0])] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let draft = if multiline { "a b\n" } else { "1234567890" }.repeat(20);
+        let id = tree
+            .spawn_child(
+                root,
+                NodeKind::Text(draft.clone().into()),
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(48.0);
+                    style.height = Length::Px(26.0);
+                    style.focusable = true;
+                }),
+            )
+            .unwrap();
+        tree.set_text_input(
+            id,
+            Some(TextEditConfig::default().with(|config| config.multiline = multiline)),
+        );
+        tree.set_pseudo_state(root, PseudoState::READ_ONLY, true);
+        let _text = view(&mut tree);
+
+        let mouse = PointerId::Mouse;
+        let dispatch = |tree: &mut UiTree, phase: PointerPhase, point| {
+            tree.dispatch(root, phase.at(mouse, point), Default::default())
+        };
+        let start = [2.0, 9.0];
+        let _ = dispatch(&mut tree, PointerPhase::Move([0.0; 2]), start);
+        assert_eq!(tree.focused(), None);
+        assert_eq!(tree.cursor_icon(mouse), CursorIcon::Text);
+        assert!(dispatch(&mut tree, PointerPhase::Down(PointerButton::Primary), start).consumed);
+        assert_eq!(tree.focused(), Some(id));
+        assert!(!tree.is_text_editing(id));
+        assert!(dispatch(&mut tree, PointerPhase::Move([32.0; 2]), outside).consumed);
+        let first = tree.copy_selection(root).unwrap().len();
+        assert!(tree.has_active_animations());
+        assert!(tree.tick_animations(0.1));
+        let scrolled = tree.copy_selection(root).unwrap().len();
+        assert!(scrolled > first, "{multiline}: {first} -> {scrolled}");
+        assert!(dispatch(&mut tree, PointerPhase::Up(PointerButton::Primary), outside).consumed);
+        assert!(!tree.has_active_animations());
+        assert!(!tree.tick_animations(0.1));
+        assert_eq!(tree.copy_selection(root), Some(&draft[..scrolled]));
+        assert!(!tree.paste_text(root, "x", ChangeSource::Keyboard));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), draft);
+        assert!(tree.pending_actions().is_empty());
+    }
 }
 
 #[test]
@@ -266,11 +318,11 @@ fn virtual_caret_clock_blinks_resets_on_edits_and_respects_reduced_motion() {
 
 #[test]
 fn disabled_background_and_non_primary_presses_break_double_click_sequences() {
-    use fret_core::{PointerEvents, PseudoState};
+    use fret_core::PointerFilter;
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle::default().with(|s| s.pointer_events = PointerEvents::BoxNone),
+        NodeStyle::default().with(|s| s.pointer_filter = PointerFilter::IgnoreSelf),
     );
     let row = tree
         .spawn_child(root, NodeKind::Box, NodeStyle::default())

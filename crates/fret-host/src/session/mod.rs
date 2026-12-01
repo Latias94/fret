@@ -198,6 +198,19 @@ impl HostedSurface {
         Ok(self.widget_frame().step(input, mounts)?)
     }
 
+    /// Runs the embedded frame with built-in widget and application overlays in paint order.
+    pub fn step_with_overlay<'mount>(
+        &mut self,
+        mut input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        overlay: &mut dyn PaintOverlay,
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        Ok(self
+            .widget_frame()
+            .step_with_overlay(input, mounts, overlay)?)
+    }
+
     /// Resolves the application's mounts, advances time, and extracts paint with its measurements.
     pub fn step_with_app(
         &mut self,
@@ -412,6 +425,7 @@ pub trait HostApp {
         /// Returns true to consume an event before the surface handles it.
         fn intercept_input(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _event: &InputEvent) -> bool = false;
         /// Claims a validated accessibility request before the built-in widget controller.
+        /// For a relative numeric action, the proposed value uses current surface state.
         fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
@@ -430,6 +444,8 @@ pub trait HostApp {
             _event: Option<&InputEvent>, _response: &mut InputResponse, _clipboard: &mut ClipboardService,
         ) -> Vec<HostCommand> = Vec::new();
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
+        /// Decides a modal dismissal before it changes focus, drafts, or the layer stack.
+        fn accept_dismiss_attempt(&mut self, _id: SurfaceId, _ui: &HostedSurface, _attempt: fret_core::behaviors::DismissAttempt) -> bool = true;
         fn on_cues(&mut self, _id: SurfaceId, _cues: &[UiCue]) -> () = ();
         /// Optionally collects a snapshot of renderer batch boundaries for this frame.
         fn wants_batch_trace(&self, _id: SurfaceId) -> bool = false;

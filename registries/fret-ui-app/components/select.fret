@@ -39,7 +39,7 @@ template Select {
                 text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
                 icon "m6 9 6 6 6-6" stroke-width=2 width=16 height=16 color=$text.secondary
             }
-            box id=select-options part=popup class=app-select-options {
+            box id=select-options part=popup class=app-select-options placement-size=match-anchor-width {
                 for id=select-option-list item=option in="{options}" key=self {
                     box id=select-option part=option class=app-select-option value="{option}" aria-label="{option}" {
                         text "{option}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree

@@ -1,12 +1,12 @@
 use super::{
-    ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, ContextTag, CueTrigger,
-    InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, NavDirection,
-    SeatId,
+    ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, ContextTag,
+    CueTrigger, InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke,
+    NavDirection, SeatId,
 };
 use crate::EventKind;
 use crate::{
     NodeId, UiTree,
-    behaviors::Interaction,
+    behaviors::{Interaction, LayerKind},
     tree::{accessors, records},
 };
 
@@ -72,6 +72,7 @@ impl UiTree {
         /// Reports whether the surface needs first refusal on keyboard input.
         pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layer_input_scope(root),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
+                || self.is_text_input(id) && self.selection_edit(id).is_some()
                 || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles.flags[node].scrolls()))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
@@ -81,6 +82,34 @@ impl UiTree {
             self.reset_key_chord();
         };
         pub(crate) fn reset_key_chord(&mut self) -> () = self.input.keymap.pending = None;
+    }
+
+    pub(crate) fn clear_dismiss_key(&mut self, root: NodeId) {
+        self.input.dismiss_keys.retain(|key| key.0 != root);
+    }
+
+    fn owns_dismiss_key(&mut self, root: NodeId, event: &InputEvent) -> bool {
+        let (stroke, release) = match event {
+            InputEvent::KeyDown {
+                stroke,
+                repeat: true,
+            } => (stroke, false),
+            InputEvent::KeyUp { stroke } => (stroke, true),
+            _ => return false,
+        };
+        let Some(index) = self.input.dismiss_keys.iter().position(|&(surface, key)| {
+            surface == root
+                && match (key, stroke.physical_key) {
+                    (Some(held), Some(received)) => held == received,
+                    _ => stroke.key == KeyCode::Escape,
+                }
+        }) else {
+            return false;
+        };
+        if release {
+            self.input.dismiss_keys.swap_remove(index);
+        }
+        true
     }
 
     pub(super) fn dispatch_keys(
@@ -101,6 +130,9 @@ impl UiTree {
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.set_input_modifiers(stroke.modifiers);
         }
+        if self.owns_dismiss_key(root, &event) {
+            return InputResponse::routed(None, true);
+        }
         let device = match &event {
             Navigate { device, .. } | Confirm { device, .. } | Cancel { device, .. } => {
                 Some(*device)
@@ -119,9 +151,9 @@ impl UiTree {
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
-        let shortcuts = !self
+        let global_shortcuts = !self
             .interactive_layers(root)
-            .any(|layer| layer.block_shortcuts);
+            .any(|layer| layer.block_shortcuts || layer.kind == LayerKind::Modal);
         let editor = target
             .filter(|_| primary)
             .and_then(|id| self.selection_edit(id));
@@ -138,7 +170,13 @@ impl UiTree {
             || matches!(&event,
             KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());
         let activate = |tree: &mut Self| {
-            target.is_some_and(|id| tree.activate(root, path, source, seat, tree.center(id)))
+            target.is_some_and(|id| {
+                let point = tree.center(id);
+                tree.activate(root, path, source, seat, point)
+                    | path
+                        .iter()
+                        .any(|&id| tree.emit_cue(id, CueTrigger::Confirm, source, seat, point))
+            })
         };
         let mut accepts_text = false;
         let consumed = match event {
@@ -165,31 +203,68 @@ impl UiTree {
             TextCommit(text) if window_focused || composing => {
                 editing.is_some_and(|id| self.commit_text(root, id, &text, source))
             }
+            _ if cancel && primary && composing => {
+                if let Some(id) = editing {
+                    let _ = self.cancel_preedit(root, id);
+                }
+                true
+            }
             _ if cancel => {
-                primary
+                let overlay = match self.top_interactive_overlay(root) {
+                    Some(layer) if layer.kind == LayerKind::Popover && !layer.dismiss_on_escape => {
+                        self.active_modal(root)
+                    }
+                    overlay => overlay,
+                };
+                let interrupted = primary
                     && ((self.drag_surface() == Some(root) && self.end_drag(true).is_some())
                         || available && self.input.keymap.pending.take().is_some()
-                        || editing
-                            .filter(|_| composing)
-                            .is_some_and(|id| self.cancel_preedit(root, id))
                         || self.clear_pointers(root, true)
-                        || editing.is_some_and(|id| self.finish_text(id, None, source)))
-                    || self
-                        .top_interactive_overlay(root)
-                        .filter(|layer| {
-                            layer.dismiss_on_escape
-                                && (primary
-                                    || scope == Some(layer.root)
-                                    || target.is_some_and(|id| self.is_within(id, layer.root)))
-                        })
-                        .is_some_and(|layer| self.dismiss_layer(layer, source, seat, false))
+                        || editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                let dismiss = overlay.filter(|layer| {
+                    !interrupted
+                        && layer.dismiss_on_escape
+                        && (primary
+                            || scope == Some(layer.root)
+                            || target.is_some_and(|id| self.is_within(id, layer.root)))
+                });
+                if let Some(modal) = dismiss.filter(|layer| layer.kind == LayerKind::Modal) {
+                    let consumed = self.dismiss_layer(modal, source, seat, false);
+                    if consumed && let KeyDown { ref stroke, .. } = event {
+                        let key = (root, stroke.physical_key);
+                        if !self.input.dismiss_keys.contains(&key) {
+                            self.input.dismiss_keys.push(key);
+                        }
+                    }
+                    return InputResponse::routed(target, consumed);
+                }
+                let disengaged = self.gamepad_engaged_for_seat(seat);
+                self.set_gamepad_engaged_for_seat(seat, false);
+                let cue = target.is_some_and(|id| {
+                    self.emit_cue(id, CueTrigger::Cancel, source, seat, self.center(id))
+                });
+                interrupted
+                    || dismiss.is_some_and(|layer| self.dismiss_layer(layer, source, seat, false))
                     || self.bubble(path, &EventKind::Cancel, source)
+                    || editing.is_some_and(|id| {
+                        self.write_binding(id, "value")
+                            .is_none_or(|binding| binding.commit != CommitPolicy::Change)
+                            && self.finish_text(id, None, source)
+                    })
                     || (target.is_some_and(|id| self.interactive_viewport(id))
                         && self.focus_in(root, seat, None, crate::behaviors::FocusCause::Navigated))
+                    || cue
+                    || disengaged
             }
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
             _ if path.is_empty() => false,
-            Confirm { .. } => activate(self),
+            Confirm { device, .. } => {
+                let consumed = activate(self);
+                if consumed && device == ActiveInputDevice::Gamepad {
+                    self.set_gamepad_engaged_for_seat(seat, true);
+                }
+                consumed
+            }
             Navigate { direction, .. } => {
                 target.is_some()
                     && editing.is_none()
@@ -201,7 +276,32 @@ impl UiTree {
                     || self.navigate_input(root, seat, direction, editing.is_some())
             }
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
+                let owns_text_key = selectable.filter(|&id| {
+                    editing.is_some()
+                        || self.is_text_input(id)
+                        || stroke.primary_letter_for(self.shortcut_platform(), b'a')
+                });
                 if editing.is_some_and(|id| self.edit_history_key(root, id, &stroke)) {
+                    self.reset_key_chord();
+                    return InputResponse::routed(target, true);
+                }
+                if owns_text_key.is_some_and(|id| self.edit_text_key(root, id, &stroke)) {
+                    self.reset_key_chord();
+                    self.bubble(path, &EventKind::KeyDown, source);
+                    return InputResponse::routed(target, true);
+                }
+                if stroke.opens_context_menu()
+                    && path.iter().any(|&id| {
+                        self.event_action(id, &EventKind::ContextMenu).is_some()
+                            && (repeat
+                                || self
+                                    .context_menu_anchor(root, target.unwrap_or(id))
+                                    .is_some_and(|point| {
+                                        self.trigger_context_menu(id, source, Some(point))
+                                    }))
+                    })
+                {
+                    self.reset_key_chord();
                     return InputResponse::routed(target, true);
                 }
                 let input = &mut self.input;
@@ -212,10 +312,13 @@ impl UiTree {
                         })
                         .map(|i| path.len() - i)
                 };
-                let action =
-                    input
-                        .keymap
-                        .resolve(&stroke, repeat, editing.is_some(), depth, shortcuts);
+                let action = input.keymap.resolve(
+                    &stroke,
+                    repeat,
+                    editing.is_some(),
+                    depth,
+                    global_shortcuts,
+                );
                 if let Some(action) = action {
                     if let Some((action, source)) = action.zip(path.first().copied())
                         && self.kind(source).is_some()
@@ -227,6 +330,7 @@ impl UiTree {
                     && (target.is_some() && self.claim_control_key(path, &stroke, true)
                         || stroke.modifiers.shift
                             && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
+                            && owns_text_key.is_none()
                             && selectable.is_some_and(|id| self.edit_text_key(root, id, &stroke))
                         || self.scroll_key(path, &stroke))
                 {
@@ -242,14 +346,16 @@ impl UiTree {
                         }
                         (Arrow(dir), true, None) => {
                             self.navigate_input(root, seat, *dir, false)
-                                || selectable
-                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke))
+                                || owns_text_key.is_none()
+                                    && selectable
+                                        .is_some_and(|id| self.edit_text_key(root, id, &stroke))
                         }
                         (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
                             let handled = self.bubble(path, &EventKind::KeyDown, source)
-                                | selectable
-                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke));
+                                | (owns_text_key.is_none()
+                                    && selectable
+                                        .is_some_and(|id| self.edit_text_key(root, id, &stroke)));
                             accepts_text =
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
                             handled || editing.is_some() && plain

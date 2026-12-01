@@ -254,6 +254,11 @@ fn modal_focus_and_escape_and_backdrop_are_independent() {
         tree.open_layer(root, layer).unwrap();
         assert_eq!(tree.focused(), Some(initial));
         assert!(key(&mut tree, root, KeyCode::Escape, Modifiers::default()));
+        let attempt = tree.drain_dismiss_attempts().next();
+        assert_eq!(attempt.is_some(), escape);
+        if let Some(attempt) = attempt {
+            assert!(tree.resolve_dismiss_attempt(attempt, true));
+        }
         assert_eq!(tree.layers().contains(dialog), !escape);
         if escape {
             assert_eq!(tree.focused(), Some(trigger));
@@ -269,6 +274,11 @@ fn modal_focus_and_escape_and_backdrop_are_independent() {
             Default::default(),
         );
         assert!(response.consumed);
+        let attempt = tree.drain_dismiss_attempts().next();
+        assert_eq!(attempt.is_some(), backdrop);
+        if let Some(attempt) = attempt {
+            assert!(tree.resolve_dismiss_attempt(attempt, true));
+        }
         assert_eq!(tree.layers().contains(dialog), !backdrop);
         if backdrop {
             assert_eq!(tree.focused(), Some(trigger));

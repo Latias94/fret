@@ -98,7 +98,7 @@ flowchart LR
   PassState -->|"renderer.render_screen / renderer.render_with_projection"| Pass["Engine wgpu::RenderPass"]
 ```
 
-Your game engine keeps full ownership of the window, event loop, fixed-timestep simulation, MSAA/HDR render graph, and 3D picking arbitration (`PointerEvents` / `WorldUiHit`).
+Your game engine keeps full ownership of the window, event loop, fixed-timestep simulation, MSAA/HDR render graph, and 3D picking arbitration (`PointerFilter` / `WorldUiHit`).
 Keep a `fret_core::paint::PaintCache` with the retained draw list and text cache to reuse paint order across frames.
 
 ---

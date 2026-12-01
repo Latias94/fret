@@ -234,14 +234,21 @@ impl UiTree {
     }
 
     fn clip_in_surface_except(&self, id: NodeId, except: impl Fn(NodeId) -> bool) -> Option<Rect> {
+        self.clip_surface_rect(id, ClipContour::UNBOUNDED, except, |_, _, _| true)
+    }
+
+    fn clip_surface_rect(
+        &self,
+        id: NodeId,
+        mut clip: Rect,
+        except: impl Fn(NodeId) -> bool,
+        mut intersects: impl FnMut(ClipContour, Affine2d, Rect) -> bool,
+    ) -> Option<Rect> {
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).skip(1).collect();
-        let mut clip = self
-            .surface_mapping(id)
-            .filter(|map| map.has_letterbox())
-            .map_or(ClipContour::UNBOUNDED, |map| {
-                let [width, height] = map.viewport().size;
-                Rect::new(0.0, 0.0, width, height)
-            });
+        if let Some(map) = self.surface_mapping(id).filter(|map| map.has_letterbox()) {
+            let [width, height] = map.viewport().size;
+            clip = clip.intersection(Rect::new(0.0, 0.0, width, height))?;
+        }
         let mut origin = None;
         let mut world = Affine2d::IDENTITY;
         while let Some(node) = path.pop() {
@@ -260,11 +267,48 @@ impl UiTree {
                     return None;
                 }
                 clip = clip.intersection(contour.coarse_bounds(world))?;
+                if !intersects(contour, world, clip) {
+                    return None;
+                }
             }
             world = self.child_space(node, world);
             origin = Some([bounds.x, bounds.y]);
         }
         Some(clip)
+    }
+
+    pub(crate) fn visible_anchor_rect(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        viewport: Rect,
+    ) -> Option<Rect> {
+        let affine = self.node_to_surface(id)?;
+        let bounds_in_view = affine.bounds(bounds).intersection(viewport)?;
+        let mut contours = SmallVec::<[_; 4]>::new();
+        let clipped = self.clip_surface_rect(
+            id,
+            bounds_in_view,
+            |_| false,
+            |contour, world, _| {
+                if contour.radii != [0.0; 4] || world != Affine2d::IDENTITY {
+                    contours.push((contour, world));
+                }
+                true
+            },
+        )?;
+        contours
+            .into_iter()
+            .all(|(contour, world)| {
+                world.inverse(1e-6).is_some_and(|inverse| {
+                    let anchor = inverse.compose(affine).bounds(bounds);
+                    inverse
+                        .bounds(clipped)
+                        .intersection(anchor)
+                        .is_some_and(|part| contour.intersects_rect(part))
+                })
+            })
+            .then_some(clipped)
     }
 
     pub(crate) fn visible_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {

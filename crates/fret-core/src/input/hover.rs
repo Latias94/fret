@@ -117,6 +117,9 @@ impl UiTree {
     }
 
     fn reconcile_pointer_state(&mut self) {
+        if self.input.hover_dirty {
+            self.tooltip_hover_changed();
+        }
         self.input.hover_dirty = false;
         self.cancel_unavailable_input();
     }
@@ -156,6 +159,7 @@ impl UiTree {
                 self.cancel_pointer(id, false);
             }
             if self.pointer_capture(id).is_none() {
+                let hit = self.reconcile_submenu_hover(position, hit);
                 self.hover_at(root, id, point, hit);
             }
         }
@@ -177,16 +181,33 @@ impl UiTree {
             point,
             filtered,
             hit: None,
+            submenu_hover: None,
         };
         if let Some(previous) = self.input.pointer_positions.iter_mut().find(|p| p.id == id) {
-            *previous = value;
+            let same_surface = previous.root == root;
+            let submenu_hover = if same_surface {
+                previous.submenu_hover
+            } else {
+                None
+            };
+            *previous = PointerPosition {
+                submenu_hover,
+                ..value
+            };
+            if !same_surface {
+                self.tooltip_hover_changed();
+            }
         } else {
             self.input.pointer_positions.push(value);
         }
     }
 
     pub(super) fn forget_pointer(&mut self, id: PointerId) {
+        let positions = self.input.pointer_positions.len();
         self.input.pointer_positions.retain(|p| p.id != id);
+        if self.input.pointer_positions.len() != positions {
+            self.tooltip_hover_changed();
+        }
         self.update_hover(id, InputPath::new(), [0.0; 2]);
     }
 
@@ -294,7 +315,10 @@ impl UiTree {
                     .or_else(|| self.styles.cursor(id))
             })
             .unwrap_or_else(|| {
-                if self.is_text_editing(target) || self.is_text_selectable(target) {
+                if self.is_text_input(target)
+                    || self.is_text_editing(target)
+                    || self.is_text_selectable(target)
+                {
                     Text
                 } else if self.interactive_viewport(target) {
                     Crosshair

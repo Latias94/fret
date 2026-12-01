@@ -9,7 +9,7 @@ use std::{
 use fret_core::{
     NodeId, NodeKind, NodeStyle, TreeError, TreeId, UiTree,
     layout::{FlexDirection, RootSizing},
-    semantics::SemanticsRole,
+    semantics::{Orientation, SemanticsRole},
 };
 use fret_data::{BlueprintError, DataStore};
 use fret_data::{patch::MountedBlueprint, store::StoreId};
@@ -194,6 +194,7 @@ pub struct VirtualPlan {
     pub scroll_offset: f64,
     /// Add to the original scroll offset before positioning the rows in this plan.
     pub scroll_delta: f64,
+    sampled_offset: f64,
 }
 
 impl VirtualPlan {
@@ -201,6 +202,31 @@ impl VirtualPlan {
         self.window
             .clone()
             .chain(self.pinned_indices.iter().copied())
+    }
+
+    /// Applies this frame's anchor correction to the native scroll viewport after laying out
+    /// the final content extent. A later scroll invalidates the sampled reading position.
+    #[must_use]
+    pub fn apply_scroll_to_viewport(
+        &self,
+        tree: &mut UiTree,
+        viewport: NodeId,
+        orientation: Orientation,
+    ) -> bool {
+        if self.scroll_delta == 0.0 {
+            return false;
+        }
+        let axis = scroll_axis(orientation);
+        let limit = tree.scroll_limit(viewport)[axis];
+        let signed = |offset| clamp_offset(offset, f64::from(limit.abs())) as f32 * limit.signum();
+        let position = signed(self.scroll_offset);
+        let mut offset = tree.scroll_offset(viewport);
+        // Layout can already have clamped an out-of-range sample after a content shrink.
+        if offset[axis] != signed(self.sampled_offset) || offset[axis] == position {
+            return false;
+        }
+        offset[axis] = position;
+        tree.set_scroll_offset(viewport, offset)
     }
 }
 
@@ -343,6 +369,22 @@ impl VirtualAxis {
             within: (offset - self.prefix(band.unwrap_or(0))).max(0.0),
             follow_end: anchor == ScrollAnchor::End && limit - offset <= 1e-3,
         }
+    }
+
+    /// Reads the native viewport's current offset and page size into a virtualization frame.
+    /// Both normal and reversed scroll ranges use positive distances from the layout origin here.
+    pub fn begin_viewport_frame(
+        &self,
+        tree: &UiTree,
+        viewport: NodeId,
+        orientation: Orientation,
+        anchor: ScrollAnchor,
+    ) -> Option<ScrollFrame> {
+        let bounds = tree.scroll_viewport_rect(viewport)?;
+        let axis = scroll_axis(orientation);
+        let offset = tree.scroll_offset(viewport)[axis].abs();
+        let page = [bounds.width, bounds.height][axis];
+        Some(self.begin_frame(f64::from(offset), f64::from(page), anchor))
     }
 
     /// Changes one band of a variable axis and returns the change in its size.
@@ -509,6 +551,7 @@ impl VirtualAxis {
             sticky,
             scroll_offset: scroll,
             scroll_delta: scroll - frame.original,
+            sampled_offset: frame.original,
         }
     }
 
@@ -545,6 +588,10 @@ fn clamp_offset(offset: f64, limit: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+fn scroll_axis(orientation: Orientation) -> usize {
+    usize::from(orientation == Orientation::Vertical)
 }
 
 /// Lifecycle of a retained row slot. Rebinding is where callers replace per-key content,

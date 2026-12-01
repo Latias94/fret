@@ -3,9 +3,34 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::{ActiveInputDevice, NodeId, SeatId};
+use crate::{ActiveInputDevice, NodeId, SeatId, UiTree};
 
-use super::FocusCause;
+use super::{FocusCause, navigation::NavManifold};
+
+/// Input prompt family for a navigation seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ControllerGlyphFamily {
+    #[default]
+    Kbm,
+    Xbox,
+    PlayStation,
+    Nintendo,
+    SteamDeck,
+    Touch,
+}
+
+impl ControllerGlyphFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kbm => "kbm",
+            Self::Xbox => "xbox",
+            Self::PlayStation => "playstation",
+            Self::Nintendo => "nintendo",
+            Self::SteamDeck => "steamdeck",
+            Self::Touch => "touch",
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct SeatFocus {
@@ -13,7 +38,10 @@ pub(super) struct SeatFocus {
     pub surface: Option<NodeId>,
     pub cause: FocusCause,
     pub visible: bool,
+    pub engaged: bool,
     pub device: ActiveInputDevice,
+    gamepad_glyphs: Option<ControllerGlyphFamily>,
+    pub manifold: Option<NavManifold>,
     pub history: SmallVec<[NodeId; 8]>,
     pub remembered: FxHashMap<NodeId, NodeId>,
 }
@@ -53,9 +81,15 @@ impl FocusSeats {
             if focus.target == Some(id) {
                 focus.target = None;
                 focus.visible = false;
+                focus.engaged = false;
+                focus.manifold = None;
+            }
+            if focus.manifold.is_some_and(|manifold| manifold.scope == id) {
+                focus.manifold = None;
             }
             if focus.surface == Some(id) {
                 focus.surface = None;
+                focus.manifold = None;
             }
         }
     }
@@ -63,6 +97,69 @@ impl FocusSeats {
     pub fn forget_scope(&mut self, scope: NodeId) {
         for focus in self.additional.values_mut() {
             focus.remembered.remove(&scope);
+        }
+    }
+}
+
+impl UiTree {
+    /// The prompt family for the active device of this seat.
+    pub fn controller_glyph_family_for_seat(&self, seat: SeatId) -> ControllerGlyphFamily {
+        let Some(focus) = self.focus.seats.get(seat) else {
+            return ControllerGlyphFamily::Kbm;
+        };
+        match focus.device {
+            ActiveInputDevice::Gamepad => {
+                focus.gamepad_glyphs.unwrap_or(ControllerGlyphFamily::Xbox)
+            }
+            ActiveInputDevice::Touch => ControllerGlyphFamily::Touch,
+            _ => ControllerGlyphFamily::Kbm,
+        }
+    }
+
+    /// Supplies gamepad prompt metadata. The seat's input modality follows its input events.
+    pub fn set_controller_glyph_family_for_seat(
+        &mut self,
+        seat: SeatId,
+        family: ControllerGlyphFamily,
+    ) {
+        self.focus.seats.get_mut(seat).gamepad_glyphs = Some(family);
+    }
+
+    pub fn gamepad_engaged_for_seat(&self, seat: SeatId) -> bool {
+        self.focus
+            .seats
+            .get(seat)
+            .is_some_and(|focus| focus.engaged)
+    }
+
+    /// Changes engagement on the seat's currently focused gamepad target.
+    /// Engagement ends on focus or input device changes.
+    pub fn set_gamepad_engaged_for_seat(&mut self, seat: SeatId, engaged: bool) {
+        let Some(focus) = self.focus.seats.get(seat) else {
+            return;
+        };
+        if let Some(id) = focus.target
+            && focus.device == ActiveInputDevice::Gamepad
+            && focus.engaged != engaged
+        {
+            self.focus.seats.get_mut(seat).engaged = engaged;
+            self.with_cue_origin((self.cue_origin().0, seat), |tree| {
+                tree.refresh_focus_pseudo(id);
+            });
+        }
+    }
+
+    /// Retires a disconnected controller's seat, focus history, and prompt metadata.
+    /// The primary seat retains its system focus.
+    pub fn disconnect_gamepad_seat(&mut self, seat: SeatId) {
+        if seat == SeatId::PRIMARY {
+            self.focus.seats.primary.gamepad_glyphs = None;
+            if self.active_input_device() == ActiveInputDevice::Gamepad {
+                self.set_seat_device(seat, ActiveInputDevice::default());
+            }
+        } else if self.focus.seats.get(seat).is_some() {
+            self.clear_focus_for_seat(seat);
+            self.focus.seats.additional.remove(&seat);
         }
     }
 }

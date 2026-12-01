@@ -72,5 +72,6 @@ impl UiTree {
             self.mark_semantics(node);
             pending.extend_from_slice(self.children(node));
         }
+        self.retire_detached_layers(Some(root));
     }
 }

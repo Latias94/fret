@@ -1,7 +1,7 @@
 use fret_core::EventKind;
 use fret_core::behaviors::{
-    Layer, LayerKind, Placement, PlacementAdjustments as Fit, PlacementAlign, PlacementSide,
-    Tooltip, compute_placement,
+    Animation, DismissReason, Layer, LayerKind, Placement, PlacementAdjustments as Fit,
+    PlacementAlign, PlacementSide, PlacementSize, PlacementTarget, Tooltip, compute_placement,
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
@@ -52,6 +52,440 @@ fn actions(tree: &mut UiTree) -> Vec<ActionId> {
             other => panic!("unexpected action {other:?}"),
         })
         .collect()
+}
+
+#[test]
+fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
+    use fret_core::{CueId, CueTrigger, HapticKind, Ray3, WorldPointerRouter, WorldPointerTarget};
+    use fret_core::{input::CueSpec, text::TextEditConfig};
+
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let background = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 240.0, 26.0));
+    tree.set_event_actions(
+        background,
+        &[
+            (EventKind::Click, ActionId(1)),
+            (EventKind::Wheel, ActionId(2)),
+        ],
+    );
+    tree.set_focus(Some(background));
+    let lower = boxed(&mut tree, None, Rect::new(32.0, 32.0, 170.0, 120.0));
+    let restore = boxed(&mut tree, Some(lower), Rect::new(45.0, 45.0, 40.0, 22.0));
+    let lower_scrim = Color::from_srgb8(0, 0, 0, 64);
+    tree.open_layer(
+        root,
+        layer(lower, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(restore);
+            layer.scrim_color = lower_scrim;
+            layer.backdrop_blur = 3.0;
+        }),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(restore));
+
+    let upper = boxed(&mut tree, None, Rect::new(90.0, 65.0, 110.0, 80.0));
+    let edit = boxed(&mut tree, Some(upper), Rect::new(100.0, 80.0, 86.0, 22.0));
+    tree.node_mut(edit)
+        .unwrap()
+        .set_kind(NodeKind::Text("Saved".into()))
+        .unwrap();
+    tree.set_text_input(edit, Some(TextEditConfig::default()));
+    tree.set_event_actions(upper, &[(EventKind::Dismiss, ActionId(3))]);
+    tree.set_exit_animation(upper, Some(std::sync::Arc::new(Animation::default())));
+    let upper_scrim = Color::from_srgb8(12, 20, 50, 150);
+    tree.open_layer(
+        root,
+        layer(upper, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(edit);
+            layer.scrim_color = upper_scrim;
+            layer.backdrop_blur = 7.0;
+            layer.dismiss_on_backdrop = true;
+        }),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(edit));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::TextCommit("draft".into()),
+            Default::default()
+        )
+        .consumed
+    );
+    let draft = tree.text_edit(edit).unwrap().draft().to_owned();
+    assert!(draft.contains("draft"));
+    let popover = boxed(&mut tree, None, Rect::new(0.0, 0.0, 40.0, 32.0));
+    tree.open_layer(
+        root,
+        layer(popover, LayerKind::Popover).with(|layer| layer.dismiss_on_backdrop = true),
+    )
+    .unwrap();
+    tree.set_cue_capacity(16);
+    tree.set_cue(
+        restore,
+        CueTrigger::Focus,
+        Some(CueSpec {
+            cue: CueId("returned".into()),
+            haptic: HapticKind::None,
+            param: None,
+        }),
+    );
+
+    let mut router = WorldPointerRouter::<u8>::new(MOUSE, 3);
+    let mut camera_events = 0;
+    let mut route = |tree: &mut UiTree, phase, point| {
+        let ray = Ray3 {
+            origin: [0.0; 3],
+            dir: [0.0, 0.0, -1.0],
+        };
+        assert_eq!(
+            router.route(
+                phase,
+                point,
+                ray,
+                None,
+                &[],
+                |destination, event| match destination {
+                    WorldPointerTarget::Hud =>
+                        tree.dispatch_surface_pointer(root, event, Default::default())
+                            .consumed,
+                    WorldPointerTarget::Scene => {
+                        camera_events +=
+                            usize::from(!matches!(event, InputEvent::PointerLeave { .. }));
+                        true
+                    }
+                    WorldPointerTarget::Panel(_) => unreachable!(),
+                }
+            ),
+            Some(WorldPointerTarget::Hud)
+        );
+    };
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut draw = DrawList::new();
+    let mut scrim = |tree: &UiTree| {
+        extract_draw_list(tree, root, &mut text, &mut cache, 1.0, &mut draw);
+        let backdrops = draw
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::BackdropBlur { bounds, radius, .. } => Some((*bounds, *radius)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let dim = draw
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::SdfQuad { bounds, fill, .. }
+                    if *bounds == Rect::new(0.0, 0.0, 240.0, 180.0) =>
+                {
+                    Some(*fill)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (backdrops, dim)
+    };
+    let viewport = Rect::new(0.0, 0.0, 240.0, 180.0);
+    assert_eq!(scrim(&tree), (vec![(viewport, 7.0)], vec![upper_scrim]));
+
+    let wheel = PointerPhase::Wheel([0.0, 80.0], Modifiers::default());
+    for accept in [false, true] {
+        route(&mut tree, wheel, [12.0, 12.0]);
+        route(&mut tree, wheel, [58.0, 12.0]);
+        assert_eq!(tree.drain_dismiss_attempts().count(), 0);
+        assert!(tree.layers().contains(popover));
+        route(&mut tree, PointerPhase::Down(PRIMARY), [58.0, 12.0]);
+        let [attempt] = tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
+            panic!("expected one dismiss attempt");
+        };
+        assert_eq!(
+            (attempt.root, attempt.surface, attempt.reason),
+            (upper, root, DismissReason::Backdrop)
+        );
+        assert_eq!(tree.focused(), Some(edit));
+        assert_eq!(tree.text_edit(edit).unwrap().draft(), draft);
+        assert_eq!(scrim(&tree), (vec![(viewport, 7.0)], vec![upper_scrim]));
+        assert!(tree.pending_actions().is_empty());
+        assert!(tree.resolve_dismiss_attempt(attempt, accept));
+        assert!(!tree.resolve_dismiss_attempt(attempt, true));
+        route(&mut tree, PointerPhase::Move([1.0, 0.0]), [59.0, 12.0]);
+        route(&mut tree, PointerPhase::Up(PRIMARY), [59.0, 12.0]);
+        if accept {
+            assert!(tree.pseudo_state(upper).contains(PseudoState::EXITING));
+            assert_eq!(tree.focused(), Some(restore));
+            assert_eq!(scrim(&tree), (vec![(viewport, 3.0)], vec![lower_scrim]));
+            assert_eq!(actions(&mut tree), [ActionId(3)]);
+        } else {
+            assert_eq!(tree.focused(), Some(edit));
+            assert_eq!(tree.text_edit(edit).unwrap().draft(), draft);
+            assert!(tree.pending_actions().is_empty());
+        }
+    }
+    assert_eq!(camera_events, 0);
+    let _ = tree.tick_animations(1.1);
+    assert!(!tree.layers().contains(upper));
+    assert_eq!(tree.focused(), Some(restore));
+    assert_eq!(
+        tree.drain_cues()
+            .filter(|cue| cue.source == restore && cue.trigger == CueTrigger::Focus)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn native_targets_use_the_presenting_viewport_and_defer_entrance() {
+    use fret_core::{ChangeSource, layout::RootSizing};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let layout = |tree: &mut UiTree| {
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([300.0, 200.0]))
+                .for_root(root, RootSizing::Surface),
+        )
+    };
+    for (index, (target, anchor_point, expected)) in [
+        (
+            PlacementTarget::ViewportCenter,
+            [150.0, 100.0],
+            Rect::new(110.0, 80.0, 80.0, 40.0),
+        ),
+        (
+            PlacementTarget::ViewportTop(24.0),
+            [150.0, 24.0],
+            Rect::new(110.0, 24.0, 80.0, 40.0),
+        ),
+        (
+            PlacementTarget::Point([133.0, 138.0]),
+            [133.0, 138.0],
+            Rect::new(133.0, 138.0, 80.0, 40.0),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let popup = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(80.0);
+                style.height = Length::Px(40.0);
+            }),
+        );
+        tree.set_event_actions(
+            popup,
+            &[(EventKind::AnimationStart, ActionId(index as u32 + 1))],
+        );
+        tree.defer_animation(
+            popup,
+            Animation::default(),
+            ChangeSource::Programmatic,
+            SeatId::PRIMARY,
+        );
+        tree.open_layer(
+            root,
+            layer(popup, LayerKind::Popover).with(|layer| layer.placement_target = Some(target)),
+        )
+        .unwrap();
+        let _ = tree.tick_animations(0.25);
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.layer_placement(popup), None);
+        layout(&mut tree);
+        assert_eq!(tree.visual_bounds(popup), Some(expected));
+        let placed = tree.layer_placement(popup).unwrap();
+        assert_eq!(
+            (
+                placed.surface,
+                placed.target,
+                placed.anchor_point,
+                placed.bounds
+            ),
+            (root, target, anchor_point, expected)
+        );
+        assert_eq!(actions(&mut tree), [ActionId(index as u32 + 1)]);
+        assert!(tree.close_layer(popup));
+    }
+    for target in [
+        PlacementTarget::ViewportTop(f32::INFINITY),
+        PlacementTarget::Point([f32::NAN, 42.0]),
+    ] {
+        let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
+        assert!(matches!(
+            tree.open_layer(
+                root,
+                layer(popup, LayerKind::Popover)
+                    .with(|layer| layer.placement_target = Some(target)),
+            ),
+            Err(fret_core::TreeError::InvalidLayer)
+        ));
+        assert!(!tree.layers().contains(popup));
+    }
+}
+
+#[test]
+fn context_points_follow_the_mouse_and_the_visible_keyboard_and_semantic_edge() {
+    use fret_core::{ChangeSource, layout::Display, semantics::SemanticsActions};
+
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let clip = boxed(&mut tree, Some(root), Rect::new(20.0, 30.0, 90.0, 60.0));
+    tree.node_mut(clip)
+        .unwrap()
+        .edit_style(|style| {
+            style.display = Display::Flex;
+            style.clip_children = true;
+        })
+        .unwrap();
+    let opener = boxed(&mut tree, Some(clip), Rect::new(10.0, 70.0, 50.0, 40.0));
+    tree.set_event_actions(opener, &[(EventKind::ContextMenu, ActionId(11))]);
+    tree.set_focus(Some(opener));
+    let mouse = [42.0, 78.0];
+    let keyboard_edge = [20.0, 90.0];
+    let check = |tree: &mut UiTree, source_kind, expected| {
+        let emitted = tree.drain_actions().collect::<Vec<_>>();
+        assert!(
+            matches!(emitted.as_slice(), [UiAction::Trigger {
+            source, surface, action: ActionId(11), source_kind: actual, point: Some(point), ..
+        }] if (*source, *surface, *actual, *point) == (opener, root, source_kind, expected)),
+            "{emitted:?}"
+        );
+    };
+    let secondary = PointerButton::Secondary;
+    assert!(send(&mut tree, root, PointerPhase::Down(secondary), mouse).consumed);
+    let _ = send(&mut tree, root, PointerPhase::Up(secondary), mouse);
+    check(&mut tree, ChangeSource::Mouse, mouse);
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(
+                    KeyCode::Function(10),
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    }
+                ),
+                repeat: false,
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    check(&mut tree, ChangeSource::Keyboard, keyboard_edge);
+    assert!(tree.run_semantic_navigation(root, opener, SemanticsActions::SHOW_CONTEXT_MENU, None));
+    check(&mut tree, ChangeSource::Programmatic, keyboard_edge);
+    assert_eq!(tree.context_menu_point(root, opener), Some(keyboard_edge));
+    let other = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    tree.append_child(other, clip).unwrap();
+    assert_eq!(tree.context_menu_point(other, opener), None);
+    assert!(tree.run_semantic_navigation(other, opener, SemanticsActions::SHOW_CONTEXT_MENU, None));
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::Trigger { surface, point: Some(point), .. }]
+        if (*surface, *point) == (other, keyboard_edge))
+    );
+    assert_eq!(tree.context_menu_point(other, opener), Some(keyboard_edge));
+    assert_eq!(tree.context_menu_point(root, opener), None);
+}
+
+#[test]
+fn detachment_tracks_the_opening_entity_even_with_a_separate_placement_anchor() {
+    let mut tree = UiTree::new();
+    let fixed = |width, height| {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
+        })
+    };
+    let root = tree.spawn(NodeKind::Box, fixed(240.0, 180.0));
+    let opener = tree
+        .spawn_child(root, NodeKind::Box, fixed(90.0, 60.0))
+        .unwrap();
+    let anchor = tree
+        .spawn_child(root, NodeKind::Box, fixed(40.0, 40.0))
+        .unwrap();
+    let popup = tree.spawn(NodeKind::Box, fixed(60.0, 30.0));
+    tree.open_layer(
+        root,
+        layer(popup, LayerKind::Menu).with(|layer| {
+            layer.anchor = Some(opener);
+            layer.placement_target = Some(PlacementTarget::Anchor(anchor));
+            layer.hide_when_detached = true;
+        }),
+    )
+    .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 180.0])));
+    assert!(tree.layer_placement(popup).is_some());
+    let anchor_bounds = tree.visual_bounds(anchor);
+    let anchor_identity = tree.semantics_id(anchor);
+    tree.rotate_semantic_ids(opener);
+    assert!(!tree.layers().contains(popup));
+    assert_eq!(tree.visual_bounds(anchor), anchor_bounds);
+    assert_eq!(tree.semantics_id(anchor), anchor_identity);
+}
+
+#[test]
+fn fit_flips_then_measures_at_the_anchor_width_and_available_height() {
+    use fret_core::layout::{AvailableSpace, Position, RootSizing, Size};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let anchor = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.position = Position::Absolute;
+                style.inset.top = Length::Px(92.0);
+                style.width = Length::Px(112.0);
+                style.height = Length::Px(20.0);
+            }),
+        )
+        .unwrap();
+    let popup = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.width = Length::Px(160.0)),
+    );
+    tree.open_layer(
+        root,
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::Anchor(anchor));
+            layer.placement_size =
+                PlacementSize::MATCH_ANCHOR_WIDTH | PlacementSize::FIT_AVAILABLE_MAIN;
+        }),
+    )
+    .unwrap();
+    let mut measured_widths = Vec::new();
+    let mut measure = |id,
+                       _: &NodeKind,
+                       _: fret_core::text::ResolvedTextStyle<'_>,
+                       known: Size<Option<f32>>,
+                       space: Size<AvailableSpace>| {
+        if id != popup {
+            return Size::ZERO;
+        }
+        measured_widths.push(known.width.or(match space.width {
+            AvailableSpace::Definite(width) => Some(width),
+            _ => None,
+        }));
+        Size {
+            width: 160.0,
+            height: 116.0,
+        }
+    };
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([300.0, 180.0]))
+            .for_root(root, RootSizing::Surface)
+            .with_measure(&mut measure),
+    );
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(placed.side, PlacementSide::Above);
+    assert_eq!(placed.bounds, Rect::new(0.0, 0.0, 112.0, 92.0));
+    assert_eq!(tree.visual_bounds(popup), Some(placed.bounds));
+    measured_widths.dedup();
+    assert_eq!(measured_widths, [Some(160.0), Some(112.0)]);
 }
 
 #[test]
@@ -427,6 +861,121 @@ fn popovers_allow_background_clicks_and_click_through_dismiss_activates_in_one_c
     }
     assert!(!tree.layers().contains(popup));
     assert_eq!(actions(&mut tree), [ActionId(1), ActionId(2)]);
+}
+
+#[test]
+fn outside_press_dismisses_the_menu_before_its_parent_modal_shield() {
+    for click_through in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 200.0, 160.0));
+        let background = boxed(&mut tree, Some(surface), Rect::new(0.0, 0.0, 200.0, 25.0));
+        let dialog = boxed(&mut tree, None, Rect::new(30.0, 30.0, 140.0, 110.0));
+        let opener = boxed(&mut tree, Some(dialog), Rect::new(35.0, 35.0, 30.0, 20.0));
+        let dialog_button = boxed(&mut tree, Some(dialog), Rect::new(110.0, 95.0, 42.0, 26.0));
+        let menu = boxed(&mut tree, None, Rect::new(35.0, 55.0, 60.0, 50.0));
+        tree.set_click_action(background, Some(ActionId(1)));
+        tree.set_click_action(dialog_button, Some(ActionId(2)));
+        tree.set_event_actions(menu, &[(EventKind::Dismiss, ActionId(3))]);
+        tree.open_layer(
+            surface,
+            layer(dialog, LayerKind::Modal).with(|l| l.dismiss_on_backdrop = true),
+        )
+        .unwrap();
+        let menu_layer = layer(menu, LayerKind::Menu).with(|l| {
+            l.anchor = Some(opener);
+            l.dismiss_on_backdrop = true;
+            l.click_through_dismiss = click_through;
+        });
+        for point in [[120.0, 110.0], [10.0, 10.0]] {
+            tree.open_layer(surface, menu_layer).unwrap();
+            for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
+                assert!(send(&mut tree, surface, phase, point).consumed);
+            }
+            assert!(!tree.layers().contains(menu));
+            assert!(tree.layers().contains(dialog));
+            assert!(tree.drain_dismiss_attempts().next().is_none());
+            let mut expected = vec![ActionId(3)];
+            if click_through && point[1] > 30.0 {
+                expected.push(ActionId(2));
+            }
+            assert_eq!(actions(&mut tree), expected);
+        }
+    }
+}
+
+#[test]
+fn dismissed_escape_owns_repeats_and_physical_release_until_blur() {
+    use fret_core::PhysicalKey;
+
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 160.0, 90.0));
+    let control = boxed(&mut tree, Some(root), Rect::new(5.0, 5.0, 40.0, 24.0));
+    let modal = boxed(&mut tree, None, Rect::new(45.0, 25.0, 60.0, 40.0));
+    tree.set_event_actions(
+        control,
+        &[
+            (EventKind::KeyDown, ActionId(1)),
+            (EventKind::KeyUp, ActionId(2)),
+        ],
+    );
+    let stroke = KeyStroke {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+        physical_key: Some(PhysicalKey(0x29)),
+    };
+    let dismiss = |tree: &mut UiTree| {
+        assert!(tree.set_focus_in(root, control));
+        tree.open_layer(
+            root,
+            layer(modal, LayerKind::Modal).with(|l| l.dismiss_on_escape = true),
+        )
+        .unwrap();
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::KeyDown {
+                    stroke: stroke.clone(),
+                    repeat: false
+                },
+                Default::default()
+            )
+            .consumed
+        );
+        let attempt = tree.drain_dismiss_attempts().next().unwrap();
+        assert!(tree.resolve_dismiss_attempt(attempt, true));
+        assert_eq!(tree.focused(), Some(control));
+    };
+    let send =
+        |tree: &mut UiTree, event| assert!(tree.dispatch(root, event, Default::default()).consumed);
+    dismiss(&mut tree);
+    send(
+        &mut tree,
+        InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: true,
+        },
+    );
+    send(
+        &mut tree,
+        InputEvent::KeyUp {
+            stroke: KeyStroke::physical(PhysicalKey(0x28), Modifiers::default()),
+        },
+    );
+    assert_eq!(actions(&mut tree), [ActionId(2)]);
+    let physical_up = || InputEvent::KeyUp {
+        stroke: KeyStroke::physical(PhysicalKey(0x29), Modifiers::default()),
+    };
+    send(&mut tree, physical_up());
+    assert!(actions(&mut tree).is_empty());
+    send(&mut tree, physical_up());
+    assert_eq!(actions(&mut tree), [ActionId(2)]);
+
+    dismiss(&mut tree);
+    for focus in [false, true] {
+        let _ = tree.dispatch(root, InputEvent::WindowFocus(focus), Default::default());
+    }
+    send(&mut tree, physical_up());
+    assert_eq!(actions(&mut tree), [ActionId(2)]);
 }
 
 #[test]

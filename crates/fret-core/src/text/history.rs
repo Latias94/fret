@@ -2,7 +2,7 @@ use std::{collections::VecDeque, ops::Range};
 
 use parley::Affinity;
 
-use crate::input::{KeyStroke, Modifiers};
+use crate::input::{KeyStroke, ShortcutPlatform};
 
 const MAX_ENTRIES: usize = 64;
 const MAX_BYTES: usize = 64 * 1024;
@@ -37,22 +37,20 @@ pub(super) enum HistoryDirection {
 }
 
 impl HistoryDirection {
-    pub(super) fn from_stroke(stroke: &KeyStroke) -> Option<Self> {
-        let mods = stroke.modifiers;
-        let primary = mods.primary();
-        let ctrl = mods
-            == (Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            });
-        if !primary && !ctrl {
+    pub(super) fn from_stroke(stroke: &KeyStroke, platform: ShortcutPlatform) -> Option<Self> {
+        if !platform.is_primary(stroke.modifiers) {
             return None;
         }
-        let mut letter = stroke.clone();
-        letter.modifiers = Modifiers::PRIMARY;
-        if primary && letter.primary_letter(b'z') {
-            Some(if mods.shift { Self::Redo } else { Self::Undo })
-        } else if ctrl && letter.primary_letter(b'y') {
+        if stroke.matches_letter(b'z') {
+            Some(if stroke.modifiers.shift {
+                Self::Redo
+            } else {
+                Self::Undo
+            })
+        } else if platform == ShortcutPlatform::Control
+            && !stroke.modifiers.shift
+            && stroke.matches_letter(b'y')
+        {
             Some(Self::Redo)
         } else {
             None

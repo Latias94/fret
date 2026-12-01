@@ -1,7 +1,9 @@
 use parley::{Affinity, Selection};
 
 use super::{TextEditState, geometry::Caret};
-use crate::{DirtyFlags, NodeId, UiTree};
+use crate::{DirtyFlags, NodeId, PointerId, SeatId, UiTree, value::update};
+
+const SELECTION_FRAME: f32 = 1.0 / 60.0;
 
 #[derive(Debug, Clone, Copy)]
 enum SelectionUnit {
@@ -14,6 +16,26 @@ enum SelectionUnit {
 pub(super) struct SelectionGesture {
     span: [Caret; 2],
     unit: SelectionUnit,
+    pointer: PointerId,
+    outside_point: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy)]
+struct SelectionEdge {
+    point: [f32; 2],
+    overrun: [f32; 2],
+}
+
+impl SelectionEdge {
+    fn scroll(self, dt: f32) -> [f32; 2] {
+        self.overrun.map(|distance| {
+            if distance == 0.0 {
+                0.0
+            } else {
+                distance.signum() * (80.0 + distance.abs().min(100.0) * 8.0) * dt.min(0.1)
+            }
+        })
+    }
 }
 
 impl TextEditState {
@@ -53,6 +75,7 @@ impl UiTree {
     pub(crate) fn start_text_selection(
         &mut self,
         root: NodeId,
+        pointer: PointerId,
         id: NodeId,
         point: [f32; 2],
         count: u8,
@@ -77,17 +100,122 @@ impl UiTree {
         if extend && (edit.is_editing() || edit.selection_gesture.is_some()) {
             span[0] = previous[0];
         }
-        self.text_edits[id].selection_gesture = Some(SelectionGesture { span, unit });
+        self.text_edits[id].selection_gesture = Some(SelectionGesture {
+            span,
+            unit,
+            pointer,
+            outside_point: None,
+        });
         self.set_visual_selection(id, span, None);
     }
 
-    pub(crate) fn extend_text_selection(&mut self, root: NodeId, id: NodeId, point: [f32; 2]) {
+    pub(crate) fn extend_text_selection(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        id: NodeId,
+        point: [f32; 2],
+    ) {
         let Some(edit) = self.pointer_selection_edit(root, id) else {
             return;
         };
-        let Some(SelectionGesture { span, unit }) = edit.selection_gesture else {
+        let Some(mut gesture) = edit
+            .selection_gesture
+            .filter(|gesture| gesture.pointer == pointer)
+        else {
             return;
         };
+        let edge = edit.config().and_then(|_| self.selection_edge(id, point));
+        gesture.outside_point = edge.map(|_| point);
+        self.text_edits[id].selection_gesture = Some(gesture);
+        if let Some(edge) = edge {
+            self.scroll_text_selection(id, gesture, edge, SELECTION_FRAME);
+        } else {
+            self.select_text_at_point(id, gesture, point);
+        }
+    }
+
+    pub(crate) fn text_selection_scroll_active(&self, root: NodeId) -> bool {
+        self.selection_scroll(root).is_some_and(|(id, _, edge)| {
+            self.text_edits[id]
+                .geometry(|geometry, scroll| {
+                    geometry.scroll_by(scroll, edge.scroll(SELECTION_FRAME)) != scroll
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn tick_text_selection_scroll(&mut self, dt: f32) -> bool {
+        if dt <= 0.0 {
+            return false;
+        }
+        let Some((id, gesture, edge)) = self
+            .focus_surface(SeatId::PRIMARY)
+            .and_then(|root| self.selection_scroll(root))
+        else {
+            return false;
+        };
+        self.scroll_text_selection(id, gesture, edge, dt)
+    }
+
+    fn selection_scroll(&self, root: NodeId) -> Option<(NodeId, SelectionGesture, SelectionEdge)> {
+        let id = self.focused()?;
+        let gesture = self.text_edit(id)?.selection_gesture?;
+        let point = gesture.outside_point?;
+        let capture = self.pointer_capture(gesture.pointer)?;
+        if self.pointer_press_count(gesture.pointer).is_none()
+            || !self.is_within(capture.target, id)
+            || self.focus_surface(SeatId::PRIMARY) != Some(root)
+            || !self.window_has_focus(root)
+        {
+            return None;
+        }
+        self.pointer_selection_edit(root, id)?;
+        Some((id, gesture, self.selection_edge(id, point)?))
+    }
+
+    fn selection_edge(&self, id: NodeId, point: [f32; 2]) -> Option<SelectionEdge> {
+        let content = self.content_bounds(id)?;
+        let [x, y] = self.node_inverse(id)?.point(point);
+        if ![x, y].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let edge = [
+            x.clamp(content.x, content.x + content.width.max(0.0)),
+            y.clamp(content.y, content.y + content.height.max(0.0)),
+        ];
+        let overrun = [x - edge[0], y - edge[1]];
+        if overrun == [0.0; 2] {
+            return None;
+        }
+        Some(SelectionEdge {
+            point: self.node_to_surface(id)?.point(edge),
+            overrun,
+        })
+    }
+
+    fn scroll_text_selection(
+        &mut self,
+        id: NodeId,
+        gesture: SelectionGesture,
+        edge: SelectionEdge,
+        dt: f32,
+    ) -> bool {
+        let edit = &mut self.text_edits[id];
+        let before = edit.selection_state();
+        let scrolled = edit
+            .geometry(|geometry, scroll| geometry.scroll_by(scroll, edge.scroll(dt)))
+            .is_some_and(|scroll| update(&mut edit.viewport.edit_scroll, scroll));
+        self.select_text_at_point(id, gesture, edge.point);
+        if scrolled {
+            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+        }
+        scrolled || self.text_edits[id].selection_state() != before
+    }
+
+    fn select_text_at_point(&mut self, id: NodeId, gesture: SelectionGesture, point: [f32; 2]) {
+        let SelectionGesture { span, unit, .. } = gesture;
+        let edit = &self.text_edits[id];
         let Some(next) = self.selection_span_at(id, edit, point, unit) else {
             return;
         };

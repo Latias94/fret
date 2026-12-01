@@ -1,5 +1,5 @@
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, PointerEvents, TreeError, TreeId, UiTree,
+    NodeId, NodeKind, NodeStyle, PointerFilter, TreeError, TreeId, UiTree,
     behaviors::{Layer, LayerKind},
     layout::{EdgeInsets, Length},
     semantics::{SemanticsFlags, SemanticsNode},
@@ -64,7 +64,7 @@ impl ErrorBanner {
                 style.padding = EdgeInsets::all(Length::Px(12.0));
                 style.background = Color::from_srgb8(108, 25, 36, 255);
                 style.text_color = Color::WHITE;
-                style.pointer_events = PointerEvents::None;
+                style.pointer_filter = PointerFilter::IgnoreTree;
             }),
         );
         let result = (|| {

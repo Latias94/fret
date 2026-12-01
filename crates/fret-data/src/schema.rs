@@ -42,9 +42,10 @@ impl<'a> PropSchema<'a> {
         let name = canonical_property(tag, name);
         let edge = edges(name);
         let kind = match name {
-            "mirror-rtl" | "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => Bool,
+            "mirror-rtl" | "isolate-layer" | "clip-children" | "secret" | "aria-expanded"
+            | "hide-when-detached" => Bool,
             "background" | "text-color" | "tint" | "border-color" | "rim-color" | "ring-color"
-            | "shadow-color" | "gradient-start" | "gradient-end" => Color,
+            | "shadow-color" | "gradient-start" | "gradient-end" | "scrim-color" => Color,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
             | "gap" | "row-gap" | "column-gap" | "hit-slop" | "font-size" | "line-height"
             | "letter-spacing" => Length,
@@ -52,7 +53,9 @@ impl<'a> PropSchema<'a> {
             | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
             | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"
             | "z-index" | "tab-index" | "translate-x" | "translate-y" | "scale-x" | "scale-y"
-            | "rotation" | "stroke-width" | "inset-scale" | "aspect-ratio" => Scalar,
+            | "rotation" | "stroke-width" | "inset-scale" | "aspect-ratio" | "placement-inset" => {
+                Scalar
+            }
             "material" | "texture" | "font" | "font-src" | "image" | "src" => Asset,
             "display" => Enum(&["none", "flex", "grid"]),
             "scroll-axis" => Enum(&["vertical", "horizontal", "both"]),
@@ -71,7 +74,7 @@ impl<'a> PropSchema<'a> {
             "value" | "text" | "label" | "icon-path" | "font-family" | "locale" | "haptic"
             | "class" | "id" | "item" | "key" | "commit" | "fallback" | "labelled-by"
             | "described-by" | "aria-label" | "role" | "cursor" | "blend-mode" | "placeholder"
-            | "test-id" => Text,
+            | "test-id" | "tooltip" => Text,
             field if field.starts_with("on-") => Text,
             field if field.starts_with("cue-") => Asset,
             _ if edge.is_some() => Length,

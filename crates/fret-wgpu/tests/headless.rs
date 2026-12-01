@@ -210,17 +210,13 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
     assert_eq!(ui.tree.hit_test(root, [18.0, 16.0]), Some(face));
 
     let finder = Finder::Key("button");
-    let trigger = |source, action| UiAction::Trigger {
-        payload: None,
-        source,
-        action: ActionId(action),
-        source_kind: ChangeSource::Mouse,
+    let assert_trigger = |actions: Vec<UiAction>, expected_source, expected_action| {
+        assert!(matches!(actions.as_slice(), [UiAction::Trigger {
+            payload: None, source, action: ActionId(action), source_kind: ChangeSource::Mouse, ..
+        }] if (*source, *action) == (expected_source, expected_action)));
     };
     ui.click(&finder, true).unwrap();
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [trigger(button, 1)]
-    );
+    assert_trigger(ui.tree.drain_actions().collect::<Vec<_>>(), button, 1);
 
     let cover = child(&mut ui.tree, root, absolute_style(bounds, Color::BLACK));
     ui.tree.set_click_action(cover, Some(ActionId(2)));
@@ -230,10 +226,7 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
     assert_eq!(ui.observe_cached_frame().input_events, 0);
 
     ui.click(&finder, false).unwrap();
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [trigger(cover, 2)]
-    );
+    assert_trigger(ui.tree.drain_actions().collect::<Vec<_>>(), cover, 2);
 }
 
 #[test]

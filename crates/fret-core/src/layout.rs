@@ -18,11 +18,11 @@ pub use taffy::prelude::{
 };
 pub use taffy::style::{Direction, Overflow};
 
-use crate::SurfaceMapping;
 use crate::text::{
     FirstLine, ResolvedTextStyle, TextLayoutCache, TextPresentation, TextStyle, TextVerticalAlign,
 };
 use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
+use crate::{SurfaceMapping, behaviors::PlacementConstraints};
 
 /// A grid track size or repeated track definition.
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
@@ -1230,146 +1230,39 @@ fn layout_surface(
         (&mut resolved, cold),
     );
     let [width, height] = metrics.size;
-    let viewport = Size { width, height };
-    let (locale, font_size) = (tree.root_locale.as_ref(), metrics.root_font_size);
-    let LayoutState {
-        nodes,
-        children,
-        caches,
-        changed,
-        roots,
-        root_sizing,
-        solve_roots,
-        measures,
-        ..
-    } = layout;
-    let candidates = if resize { &*roots } else { &*solve_roots };
-    for &root in candidates {
-        if !scope.includes(nodes, root) {
+    let mut candidates = if resize {
+        std::mem::take(&mut layout.roots)
+    } else {
+        std::mem::take(&mut layout.solve_roots)
+    };
+    let view = Rect::new(0.0, 0.0, width, height);
+    for &root in &candidates {
+        let nodes = &tree.layout.nodes;
+        if !scope.includes(nodes, root) || has_enclosing_solve(nodes, root, &candidates) {
             continue;
         }
-        let parent = nodes[root].parent;
-        if has_enclosing_solve(nodes, root, candidates) {
-            continue;
-        }
-        // Content and style stay fixed during this solve.
-        measures.clear();
-        let mut leaf = |input: taffy::LayoutInput, id: NodeId, style: &Style| {
-            let kind = &tree.kinds[id];
-            let is_text = kind.text_content().is_some();
-            let (edit, semantic) = if is_text {
-                (tree.text_edits.get(id), tree.semantics.get(id))
-            } else {
-                (None, None)
-            };
-            let mut first_line = None;
-            let intrinsic = |known: Size<Option<f32>>, space: Size<AvailableSpace>| {
-                let bits = [known.width, known.height].map(|value| value.map(f32::to_bits));
-                let key = (id, bits, [space.width, space.height].map(space_key));
-                let (size, line) = *measures.entry(key).or_insert_with(|| {
-                    let authored = TextStyle::defaulted(tree.text_styles.get(id));
-                    let style = authored.resolve(style.direction, locale, font_size);
-                    let presentation = if is_text {
-                        TextPresentation::resolve(id, &tree.links, &tree.semantics, semantic, edit)
-                    } else {
-                        TextPresentation::default()
-                    };
-                    let hint = TextPresentation::placeholder(edit, semantic);
-                    measure(id, kind, style, known, space, (presentation, hint))
-                });
-                first_line = line.map(|mut line| {
-                    if edit.is_none() {
-                        line.block_height = size.height;
-                    }
-                    line
-                });
-                size.map(|extent| extent.max(0.0))
-            };
-            let mut output = compute_leaf_layout(input, style, |_, _| 0.0, intrinsic);
-            if let Some(line) = first_line {
-                use taffy::ResolveOrZero;
-                let edges = style
-                    .padding
-                    .resolve_or_zero(input.parent_size.width, |_, _| 0.0)
-                    + style
-                        .border
-                        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
-                let content = inset_rect(
-                    Rect::new(0.0, 0.0, output.size.width, output.size.height),
-                    edges,
-                );
-                let align = TextVerticalAlign::resolve(tree.text_alignments.get(id), edit, || {
-                    semantic.is_some_and(|n| n.role == crate::semantics::SemanticsRole::Button)
-                });
-                // Align in layout coordinates. Paint snaps the final origin after placement.
-                output.baselines.first = Some(
-                    align.origin(content, [0.0; 2], None, || line.block_height)[1] + line.baseline,
-                );
-            }
-            output
-        };
-        let popup = tree.layers.placement(root);
-        let sizing = root_sizing.get(root).copied().unwrap_or_default();
-        let capped = popup.filter(|_| parent.is_none()).map(|(_, placement)| {
-            let [limited_width, limited_height] =
-                placement.max_size(Rect::new(0.0, 0.0, width, height));
-            Size {
-                width: limited_width,
-                height: limited_height,
-            }
-        });
-        let (available, capped) = match (sizing, capped) {
-            (_, Some(caps)) => (intrinsic_space(caps), Some(caps)),
-            (RootSizing::Intrinsic { max }, None) => {
-                let caps = intrinsic_caps(max);
-                (intrinsic_space(caps), Some(caps))
-            }
-            (RootSizing::IntrinsicCrossFill { axis }, None) => {
-                let authored = &tree.styles.layout[root];
-                let available = if horizontal(axis) {
-                    Size {
-                        width: (!matches!(authored.width, Length::Auto)).then_some(width),
-                        height: Some(height),
-                    }
-                } else {
-                    Size {
-                        width: Some(width),
-                        height: (!matches!(authored.height, Length::Auto)).then_some(height),
-                    }
-                };
-                (intrinsic_space(available), None)
-            }
-            (RootSizing::Pane, None) => {
-                let pane = parent.map_or(viewport, |id| nodes[id].measured.content_box_size());
-                (
-                    pane.map(|extent| AvailableSpace::Definite(extent.max(0.0))),
-                    None,
-                )
-            }
-            (RootSizing::Surface, None) => (viewport.map(AvailableSpace::Definite), None),
-        };
-        resolved.prepare_popup(root, nodes[root].style, capped);
-        let popup = resolved.popup_style(root).map(|style| (root, style));
-        let contained = caches.contained.get(root).copied();
-        let mut solve = Solve {
-            nodes,
-            children,
-            styles: &resolved,
-            popup,
-            kinds: &tree.kinds,
-            flags: &tree.styles.flags,
-            caches,
-            changed,
-            measure: &mut leaf,
-            a11y_changes: &mut tree.a11y_changes,
-        };
-        if let Some(input) = contained.filter(|_| parent.is_some()) {
-            solve.compute_contained(root, input);
-        } else {
-            compute_root_layout(&mut solve, taffy_id(root), available);
+        let placement = tree
+            .layers
+            .placement(root)
+            .map(|(_, placement)| PlacementConstraints::base(placement, view));
+        solve_layout_root(
+            tree,
+            &mut resolved,
+            (root, placement),
+            metrics,
+            &mut measure,
+        );
+        if let Some(constraints) = placement {
+            let size = tree.layout.nodes[root].measured.size;
+            tree.record_layer_measurement(root, [size.width, size.height], constraints);
         }
     }
-    resolved.checkin();
+    let layout = &mut tree.layout;
+    if resize {
+        std::mem::swap(&mut layout.roots, &mut candidates);
+    } else {
+        std::mem::swap(&mut layout.solve_roots, &mut candidates);
+    }
     let surface = layout.surface_mut(scope);
     surface.viewport = Some(metrics);
     surface.direction = direction;
@@ -1380,7 +1273,36 @@ fn layout_surface(
     layout.pending.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.measures.clear();
     layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
-    let bounds_changed = publish_layout(tree, &mut on_layout);
+    let mut bounds_changed = publish_layout(tree, &mut on_layout);
+    if bounds_changed {
+        tree.invalidate_affines();
+    }
+    tree.retire_detached_layers(None);
+    for index in 0..tree.layers.len() {
+        let (_, layer) = tree.layers.entry(index);
+        let root = layer.root;
+        if !scope.includes(&tree.layout.nodes, root) {
+            continue;
+        }
+        let Some((placed, constraints)) = tree.layer_fit(root) else {
+            continue;
+        };
+        if tree.layer_needs_fit(root, constraints) {
+            solve_layout_root(
+                tree,
+                &mut resolved,
+                (root, Some(constraints)),
+                metrics,
+                &mut measure,
+            );
+            if publish_layout(tree, &mut on_layout) {
+                bounds_changed = true;
+                tree.invalidate_affines();
+            }
+        }
+        tree.publish_layer_fit(root, placed, constraints);
+    }
+    resolved.checkin();
     if bounds_changed {
         tree.dirty_visuals = true;
         tree.invalidate_affines();
@@ -1393,6 +1315,153 @@ fn layout_surface(
     }
     tree.reconcile_active_pointer_hover();
     tree.track_observation(|stats| stats.layout_passes += 1);
+}
+
+fn solve_layout_root(
+    tree: &mut UiTree,
+    resolved: &mut ResolvedStyles,
+    (root, placement): (NodeId, Option<PlacementConstraints>),
+    metrics: ViewportMetrics,
+    measure: &mut impl FnMut(
+        NodeId,
+        &NodeKind,
+        ResolvedTextStyle<'_>,
+        Size<Option<f32>>,
+        Size<AvailableSpace>,
+        (TextPresentation, Option<&str>),
+    ) -> LeafMeasurement,
+) {
+    let [width, height] = metrics.size;
+    let viewport = Size { width, height };
+    let (locale, font_size) = (tree.root_locale.as_ref(), metrics.root_font_size);
+    let LayoutState {
+        nodes,
+        children,
+        caches,
+        changed,
+        root_sizing,
+        measures,
+        ..
+    } = &mut tree.layout;
+    let parent = nodes[root].parent;
+    let sizing = root_sizing.get(root).copied().unwrap_or_default();
+    let capped = placement.map(|constraints| {
+        let [width, height] = constraints.max;
+        Size { width, height }
+    });
+    // Content and style stay fixed during this solve.
+    measures.clear();
+    let mut leaf = |input: taffy::LayoutInput, id: NodeId, style: &Style| {
+        let kind = &tree.kinds[id];
+        let is_text = kind.text_content().is_some();
+        let (edit, semantic) = if is_text {
+            (tree.text_edits.get(id), tree.semantics.get(id))
+        } else {
+            (None, None)
+        };
+        let mut first_line = None;
+        let intrinsic = |known: Size<Option<f32>>, space: Size<AvailableSpace>| {
+            let bits = [known.width, known.height].map(|value| value.map(f32::to_bits));
+            let key = (id, bits, [space.width, space.height].map(space_key));
+            let (size, line) = *measures.entry(key).or_insert_with(|| {
+                let authored = TextStyle::defaulted(tree.text_styles.get(id));
+                let style = authored.resolve(style.direction, locale, font_size);
+                let presentation = if is_text {
+                    TextPresentation::resolve(id, &tree.links, &tree.semantics, semantic, edit)
+                } else {
+                    TextPresentation::default()
+                };
+                let hint = TextPresentation::placeholder(edit, semantic);
+                measure(id, kind, style, known, space, (presentation, hint))
+            });
+            first_line = line.map(|mut line| {
+                if edit.is_none() {
+                    line.block_height = size.height;
+                }
+                line
+            });
+            size.map(|extent| extent.max(0.0))
+        };
+        let mut output = compute_leaf_layout(input, style, |_, _| 0.0, intrinsic);
+        if let Some(line) = first_line {
+            use taffy::ResolveOrZero;
+            let edges = style
+                .padding
+                .resolve_or_zero(input.parent_size.width, |_, _| 0.0)
+                + style
+                    .border
+                    .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+            let content = inset_rect(
+                Rect::new(0.0, 0.0, output.size.width, output.size.height),
+                edges,
+            );
+            let align = TextVerticalAlign::resolve(tree.text_alignments.get(id), edit, || {
+                semantic.is_some_and(|n| n.role == crate::semantics::SemanticsRole::Button)
+            });
+            // Align in layout coordinates. Paint snaps the final origin after placement.
+            output.baselines.first = Some(
+                align.origin(content, [0.0; 2], None, || line.block_height)[1] + line.baseline,
+            );
+        }
+        output
+    };
+    let (available, capped) = match (sizing, capped) {
+        (_, Some(caps)) => (intrinsic_space(caps), Some(caps)),
+        (RootSizing::Intrinsic { max }, None) => {
+            let caps = intrinsic_caps(max);
+            (intrinsic_space(caps), Some(caps))
+        }
+        (RootSizing::IntrinsicCrossFill { axis }, None) => {
+            let authored = &tree.styles.layout[root];
+            let available = if horizontal(axis) {
+                Size {
+                    width: (!matches!(authored.width, Length::Auto)).then_some(width),
+                    height: Some(height),
+                }
+            } else {
+                Size {
+                    width: Some(width),
+                    height: (!matches!(authored.height, Length::Auto)).then_some(height),
+                }
+            };
+            (intrinsic_space(available), None)
+        }
+        (RootSizing::Pane, None) => {
+            let pane = parent.map_or(viewport, |id| nodes[id].measured.content_box_size());
+            (
+                pane.map(|extent| AvailableSpace::Definite(extent.max(0.0))),
+                None,
+            )
+        }
+        (RootSizing::Surface, None) => (viewport.map(AvailableSpace::Definite), None),
+    };
+    if resolved.prepare_popup(
+        root,
+        nodes[root].style,
+        capped,
+        placement.and_then(|fit| fit.width),
+    ) {
+        caches.clear(root);
+    }
+    let popup = resolved.popup_style(root).map(|style| (root, style));
+    let contained = caches.contained.get(root).copied();
+    let mut solve = Solve {
+        nodes,
+        children,
+        styles: resolved,
+        popup,
+        kinds: &tree.kinds,
+        flags: &tree.styles.flags,
+        caches,
+        changed,
+        measure: &mut leaf,
+        a11y_changes: &mut tree.a11y_changes,
+    };
+    if let Some(input) = contained.filter(|_| parent.is_some()) {
+        solve.compute_contained(root, input);
+    } else {
+        compute_root_layout(&mut solve, taffy_id(root), available);
+    }
 }
 
 fn intrinsic_caps(max: Option<[f32; 2]>) -> Size<Option<f32>> {

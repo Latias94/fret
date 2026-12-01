@@ -1,5 +1,11 @@
-use fret_core::behaviors::{Layer, LayerKind, Placement, PlacementAlign, PlacementSide};
+use fret_core::behaviors::{
+    FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap, Placement, PlacementAlign,
+    PlacementSide, PlacementSize, PlacementTarget,
+};
+use fret_core::layout::Length;
 use fret_core::{ActionId, EventKind, NodeId, UiTree};
+use fret_render::Color;
+use smol_str::SmolStr;
 
 use super::reconcile::ActiveProps;
 use super::semantics::LinkIndex;
@@ -50,7 +56,7 @@ impl EventConfig {
 }
 
 impl CompiledModule {
-    fn resolve_action(
+    pub(super) fn resolve_action(
         &self,
         store: &mut DataStore,
         value: &UiValue,
@@ -84,12 +90,139 @@ pub(super) fn event_property(name: &str) -> bool {
     name == "arg" || name.starts_with("on-")
 }
 
+pub(super) fn focus_link(name: &str) -> bool {
+    matches!(
+        name,
+        "nav-up" | "nav-down" | "nav-left" | "nav-right" | "forward-focus"
+    )
+}
+
+pub(super) fn focus_property(name: &str) -> bool {
+    focus_link(name) || matches!(name, "focus-scope" | "nav-trap")
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct FocusConfig {
+    scope: Option<bool>,
+    trap: NavTrap,
+    neighbors: Option<NavNeighbors>,
+    forward: Option<NavTarget>,
+}
+
+impl FocusConfig {
+    fn scope(values: &[(SmolStr, UiValue)]) -> Option<bool> {
+        match find_prop(values, "focus-scope") {
+            Some(UiValue::Bool(true)) => Some(false),
+            Some(value) if matches!(value.as_str(), Some("group" | "remember")) => Some(false),
+            Some(value) if value.as_str() == Some("trap") => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Installs scope boundaries before resolving navigation links. Returns whether membership changed.
+    pub(super) fn apply_scope(
+        tree: &mut UiTree,
+        id: NodeId,
+        values: &[(SmolStr, UiValue)],
+        previous: Option<&Self>,
+    ) -> bool {
+        let scope = Self::scope(values);
+        let old = previous.and_then(|config| config.scope);
+        if scope != old {
+            tree.set_focus_scope(
+                id,
+                scope.map(|trap| FocusScope {
+                    trap,
+                    remember_last: true,
+                    ..FocusScope::default()
+                }),
+            );
+        }
+        scope.is_some() != old.is_some()
+    }
+
+    pub(super) fn read(
+        tree: &UiTree,
+        id: NodeId,
+        values: &[(SmolStr, UiValue)],
+        links: Option<&LinkIndex>,
+    ) -> Self {
+        let prop = |name| find_prop(values, name);
+        let scope = tree.navigation_scope(id);
+        let resolve = |name| {
+            let value = prop(name);
+            match value.and_then(UiValue::as_str) {
+                Some("block") => NavTarget::Block,
+                _ => links
+                    .and_then(|links| {
+                        links.resolve_where(tree, id, value, |target| {
+                            tree.is_in_navigation_scope(target, scope)
+                        })
+                    })
+                    .map_or(NavTarget::Auto, NavTarget::Node),
+            }
+        };
+        let trap = match prop("nav-trap") {
+            Some(UiValue::Bool(true)) => NavTrap::all(),
+            Some(value) => match value.as_str() {
+                Some("horizontal") => NavTrap::HORIZONTAL,
+                Some("vertical") => NavTrap::VERTICAL,
+                Some("both") => NavTrap::all(),
+                _ => NavTrap::empty(),
+            },
+            _ => NavTrap::empty(),
+        };
+        let [up, down, left, right] = ["nav-up", "nav-down", "nav-left", "nav-right"].map(resolve);
+        let neighbors = [&up, &down, &left, &right]
+            .iter()
+            .any(|target| **target != NavTarget::Auto)
+            .then_some(NavNeighbors {
+                up,
+                down,
+                left,
+                right,
+            });
+        let forward = links
+            .and_then(|links| {
+                links.resolve_where(tree, id, prop("forward-focus"), |target| {
+                    std::iter::successors(tree.parent(target), |&node| tree.parent(node))
+                        .any(|node| node == id)
+                })
+            })
+            .map(NavTarget::Node);
+        Self {
+            scope: Self::scope(values),
+            trap,
+            neighbors,
+            forward,
+        }
+    }
+
+    pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self) {
+        if self.trap != previous.trap {
+            tree.set_nav_trap(id, self.trap);
+        }
+        if self.neighbors != previous.neighbors {
+            tree.set_nav_neighbors(id, self.neighbors.clone());
+        }
+        if self.forward != previous.forward {
+            tree.set_forward_focus(id, self.forward.clone());
+        }
+    }
+}
+
 pub(super) fn layer_property(name: &str) -> bool {
     matches!(
         name,
         "layer"
             | "anchor"
             | "placement"
+            | "placement-size"
+            | "placement-inset"
+            | "placement-point"
+            | "hide-when-detached"
+            | "scrim-color"
+            | "backdrop-blur"
             | "open"
             | "dismiss-on-escape"
             | "dismiss-on-backdrop"
@@ -128,9 +261,27 @@ impl LayerRequest {
         if anchor.is_none() && value("anchor").is_some_and(|value| value.as_str().is_some()) {
             return Some(Self::Parked);
         }
-        let placement = value("placement")
-            .and_then(UiValue::as_str)
-            .and_then(parse_placement);
+        let placement = value("placement").and_then(UiValue::as_str);
+        let placement_target = match placement {
+            Some("viewport-center") => Some(PlacementTarget::ViewportCenter),
+            Some("viewport-top") => Some(PlacementTarget::ViewportTop(
+                value("placement-inset")
+                    .and_then(pixels)
+                    .unwrap_or_default(),
+            )),
+            Some("point" | "context-menu") => {
+                let point = if placement == Some("context-menu") {
+                    anchor.and_then(|anchor| tree.context_menu_point(surface, anchor))
+                } else {
+                    value("placement-point").and_then(UiValue::as_vec2)
+                };
+                let Some(point) = point else {
+                    return Some(Self::Parked);
+                };
+                Some(PlacementTarget::Point(point))
+            }
+            _ => anchor.map(PlacementTarget::Anchor),
+        };
         let flag =
             |name, default| value(name).map_or(default, |value| *value == UiValue::Bool(true));
         let light = matches!(kind, LayerKind::Popover | LayerKind::Menu);
@@ -150,7 +301,22 @@ impl LayerRequest {
             Layer::new(id, kind).with(|layer| {
                 layer.anchor = anchor;
                 layer.parent_layer = parent_layer;
-                layer.placement = anchor.map(|_| placement.unwrap_or_default());
+                layer.placement_target = placement_target;
+                layer.placement = placement
+                    .and_then(parse_placement)
+                    .filter(|_| placement_target.is_some());
+                layer.placement_size = value("placement-size")
+                    .and_then(UiValue::as_str)
+                    .map_or_else(PlacementSize::empty, PlacementSize::from_names);
+                layer.hide_when_detached =
+                    flag("hide-when-detached", light || kind == LayerKind::Tooltip);
+                if kind == LayerKind::Modal {
+                    layer.scrim_color = value("scrim-color")
+                        .and_then(UiValue::as_color)
+                        .unwrap_or(Color::TRANSPARENT);
+                    layer.backdrop_blur =
+                        value("backdrop-blur").and_then(pixels).unwrap_or_default();
+                }
                 layer.dismiss_on_escape =
                     flag("dismiss-on-escape", light || kind == LayerKind::Modal);
                 layer.dismiss_on_backdrop =
@@ -159,6 +325,13 @@ impl LayerRequest {
                 layer.click_through_dismiss = flag("click-through-dismiss", false);
             }),
         ))
+    }
+}
+
+fn pixels(value: &UiValue) -> Option<f32> {
+    match value.length()? {
+        Length::Px(value) => Some(value),
+        _ => None,
     }
 }
 

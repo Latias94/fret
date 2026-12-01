@@ -19,6 +19,213 @@ fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
 }
 
 #[test]
+fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
+    use fret_core::{
+        ActiveInputDevice, NavDirection, SeatId, UiAction,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount(
+        r##"
+        template Group {
+            param action
+            box id=scope focus-scope=#true forward-focus="#entry" nav-trap=horizontal flex-direction=column {
+                button id=entry label="Entry" width=60 height=22 nav-right="#destination"
+                button id=destination label="Destination" width=60 height=22 nav-left=block on-click="{action}"
+            }
+        }
+        template Main {
+            use Group id=first action="first.confirm"
+            use Group id=second action="second.confirm"
+            button id=next_row label="Next row" position=absolute inset-top=120 width=60 height=20
+        }
+    "##,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 160.0])));
+    let [first, second, below] = children(&tree, root);
+    let [first_entry, first_destination] = children(&tree, first);
+    let [second_entry, second_destination] = children(&tree, second);
+    let [one, two] = [SeatId(1), SeatId(2)];
+    let device = ActiveInputDevice::Gamepad;
+    let navigate = |tree: &mut UiTree, seat, direction| {
+        tree.dispatch(
+            root,
+            InputEvent::Navigate {
+                direction,
+                device,
+                seat,
+            },
+            Default::default(),
+        )
+        .consumed
+    };
+
+    assert!(tree.set_focus_for_seat(root, one, first));
+    assert_eq!(tree.focused_for_seat(one), Some(first_entry));
+    assert!(tree.set_focus_for_seat(root, two, second));
+    assert_eq!(tree.focused_for_seat(two), Some(second_entry));
+    assert!(navigate(&mut tree, one, NavDirection::Right));
+    assert!(navigate(&mut tree, two, NavDirection::Right));
+    assert_eq!(tree.focused_for_seat(one), Some(first_destination));
+    assert_eq!(tree.focused_for_seat(two), Some(second_destination));
+    assert!(navigate(&mut tree, two, NavDirection::Left));
+    assert_eq!(tree.focused_for_seat(two), Some(second_destination));
+    assert!(navigate(&mut tree, one, NavDirection::Right));
+    assert_eq!(tree.focused_for_seat(one), Some(first_destination));
+    for seat in [one, two] {
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::Confirm { device, seat },
+                Default::default()
+            )
+            .consumed
+        );
+    }
+    let actions = store.drain_actions(&mut tree);
+    let delivered: Vec<_> = actions
+        .into_iter()
+        .map(|action| match action {
+            UiAction::Trigger {
+                seat,
+                source,
+                action,
+                surface,
+                tx,
+                ..
+            } => (
+                seat,
+                source,
+                store.action_interner().resolve(action).unwrap(),
+                surface,
+                tx,
+            ),
+            other => panic!("unexpected action {other:?}"),
+        })
+        .collect();
+    let [first, second] = delivered[..] else {
+        panic!("expected two actions");
+    };
+    assert_eq!(
+        (first.0, first.1, first.2, first.3),
+        (one, first_destination, "first.confirm", root)
+    );
+    assert_eq!(
+        (second.0, second.1, second.2, second.3),
+        (two, second_destination, "second.confirm", root)
+    );
+    assert_ne!(first.4, second.4);
+    assert!(navigate(&mut tree, one, NavDirection::Down));
+    assert_eq!(tree.focused_for_seat(one), Some(below));
+    assert_eq!(tree.focused_for_seat(two), Some(second_destination));
+}
+
+#[test]
+fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_sized() {
+    use fret_core::{
+        PointerButton, PointerId,
+        behaviors::PlacementTarget,
+        input::PointerPhase,
+        layout::{LayoutPass, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Color, DrawCmd, DrawList, Rect};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let show = store.key::<bool>("show_menu");
+    let _ = store.set_typed(show, false);
+    let mounted = mount(
+        r##"
+        template Main {
+            button id=opener label="Context" width=80 height=24 on-context-menu="menu.open"
+            box id=menu layer=menu anchor="#opener" placement=context-menu open="{show_menu}" width=80 height=32
+            box id=dialog layer=modal placement=viewport-center open=#false width=100 height=60 scrim-color="#00000080" backdrop-blur=6
+        }
+    "##,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let open_point = [37.0, 12.0];
+    let layout =
+        |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 180.0])));
+    layout(&mut tree);
+    let menu = tree.find_by_key(root, "menu").unwrap();
+    let dialog = tree.find_by_key(root, "dialog").unwrap();
+    let mouse = PointerId::Mouse;
+    let secondary = PointerButton::Secondary;
+    assert!(
+        tree.dispatch(
+            root,
+            PointerPhase::Down(secondary).at(mouse, open_point),
+            Default::default()
+        )
+        .consumed
+    );
+    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+    assert!(store.set_typed(show, true));
+    let mut mounted = mounted;
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(
+        tree.layer_placement(menu).unwrap().target,
+        PlacementTarget::Point(open_point)
+    );
+    assert_eq!(
+        tree.visual_bounds(menu),
+        Some(Rect::new(37.0, 12.0, 80.0, 32.0))
+    );
+    let source = r##"
+        template Main {
+            button id=opener label="Context" width=80 height=24 on-context-menu="menu.open"
+            box id=menu layer=menu anchor="#opener" placement=context-menu open=#false width=80 height=32
+            box id=dialog layer=modal placement=viewport-center open=#true width=100 height=60 scrim-color="#00000080" backdrop-blur=6
+        }
+    "##;
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(source).unwrap(),
+    )
+    .unwrap();
+    layout(&mut tree);
+    assert_eq!(
+        tree.visual_bounds(dialog),
+        Some(Rect::new(70.0, 60.0, 100.0, 60.0))
+    );
+    let mut draw = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    let viewport = Rect::new(0.0, 0.0, 240.0, 180.0);
+    assert_eq!(
+        draw.commands()
+            .iter()
+            .filter(|op| matches!(op, DrawCmd::BackdropBlur { .. }))
+            .count(),
+        1
+    );
+    assert!(draw.commands().iter().any(
+        |op| matches!(op, DrawCmd::BackdropBlur { bounds, radius: 6.0, .. } if *bounds == viewport)
+    ));
+    let tint = Color::from_srgb8(0, 0, 0, 128);
+    assert!(draw.commands().iter().any(|op| matches!(op, DrawCmd::SdfQuad { bounds, fill, .. } if (*bounds, *fill) == (viewport, tint))));
+}
+
+#[test]
 fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
     let source = r#"
         style "text_input" { placeholder "{hint}"; }

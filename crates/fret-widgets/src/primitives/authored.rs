@@ -13,13 +13,13 @@ use fret_data::{
 };
 use smol_str::SmolStr;
 
-use super::store::ValueSlot;
 use super::{
     Control, DragNumber, NumberFormat, NumberRange, Primitive, RangeControl, ScrollBar,
     ScrollBarParts, ScrollSource, Slider, SliderParts, SplitPane, SplitPaneParts, TabActivation,
     Tabs, Target, Toggle, TreeRowParts, TreeView, WidgetKind, Widgets, emit, tabs::AuthoredTab,
     tree_view::AuthoredTreeRow,
 };
+use super::{range::ScrollBarVisibility, store::ValueSlot};
 
 macro_rules! authored_tags {
     ($($tag:literal => $kind:ident),+ $(,)?) => {
@@ -250,6 +250,7 @@ impl Widgets {
                 let focus = range.focus_target(root);
                 tree.suspend_input(focus);
                 range.cancel_if_capture_lost(tree, root);
+                range.detach_parts(tree);
             }
             _ => {}
         }
@@ -280,8 +281,17 @@ impl Widgets {
         if tree.kind(root).is_none() {
             return;
         }
-        if widget == Some(WidgetKind::Button) && mount.part(root).is_some() {
-            return;
+        if widget == Some(WidgetKind::Button) {
+            let cursor = tree
+                .style(root)
+                .filter(|style| style.cursor.is_none())
+                .map(|_| CursorIcon::Pointer);
+            let _ = tree
+                .node_mut(root)
+                .and_then(|mut node| node.set_cursor(cursor));
+            if mount.part(root).is_some() {
+                return;
+            }
         }
         let mut anatomy = Attachment::read(tree, mount, root);
         if widget == Some(WidgetKind::DragNumber) {
@@ -479,9 +489,15 @@ impl Widgets {
                         .or_default()
                         .insert(root);
                 } else {
-                    let Some(range) = attach_range(tree, &anatomy, widget, &prop, path) else {
+                    let Some(mut range) = attach_range(tree, &anatomy, widget, &prop, path) else {
                         return;
                     };
+                    if let Some(Control::Range(previous)) = self.controls.get(&root) {
+                        range.inherit_scroll_activity(previous);
+                    }
+                    if widget == WidgetKind::ScrollBar {
+                        range.sync_layout(tree, root);
+                    }
                     self.ranges.insert(root);
                     self.track_value(root, range.path());
                     self.controls.insert(root, Control::Range(range));
@@ -529,7 +545,9 @@ impl Widgets {
                 self.controls.insert(root, Control::Modal(modal));
             }
             WidgetKind::ScrollView => {
-                if mount.active_prop(store, root, "focusable").is_none() {
+                let pinned_viewport = mount.part(root) == Some("viewport")
+                    && tree.parent(root).and_then(|parent| mount.tag(parent)) == Some("scroll_bar");
+                if !pinned_viewport && mount.active_prop(store, root, "focusable").is_none() {
                     let _ = tree
                         .node_mut(root)
                         .and_then(|mut node| node.edit_style(|style| style.focusable = true));
@@ -839,7 +857,8 @@ fn attach_range(
                 track: anatomy.part("track")?,
                 thumb: anatomy.part("thumb")?,
             };
-            let source = if let Some(node) = anatomy.part("viewport") {
+            let viewport = anatomy.part("viewport");
+            let source = if let Some(node) = viewport {
                 ScrollSource::Node(node)
             } else {
                 ScrollSource::Virtual {
@@ -853,7 +872,12 @@ fn attach_range(
             config.step = value("step", config.step);
             config.min_thumb_length =
                 value("min-thumb-length", f64::from(config.min_thumb_length)) as f32;
-            RangeControl::attach_scroll_bar(tree, root, parts, config).ok()
+            let visibility = viewport.map(|_| match prop("visibility").as_str() {
+                Some("hover") => ScrollBarVisibility::Hover,
+                Some("always") => ScrollBarVisibility::Always,
+                _ => ScrollBarVisibility::Scrolling,
+            });
+            RangeControl::attach_scroll_bar(tree, root, parts, config, visibility).ok()
         }
         _ => None,
     }

@@ -690,6 +690,10 @@ fn authored_tabs_and_modal_manage_focus_visibility_and_bindings() {
     assert!(!form.semantic_action("network", "enabled", A::ACTIVATE, None));
     assert_eq!(form.value("network.enabled"), &UiValue::Bool(false));
     assert!(form.key(KeyCode::Escape).consumed);
+    assert_eq!(form.value("confirm_open"), &UiValue::Bool(true));
+    let attempt = form.tree.drain_dismiss_attempts().next().unwrap();
+    assert!(form.tree.resolve_dismiss_attempt(attempt, true));
+    form.apply_actions();
     assert_eq!(form.value("confirm_open"), &UiValue::Bool(false));
     assert_eq!(form.tree.focused(), Some(form.node("confirm", "review")));
     assert!(

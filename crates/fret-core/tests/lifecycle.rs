@@ -9,6 +9,14 @@ use fret_core::{
 use fret_render::Rect;
 
 fn editing_layer(tree: &mut UiTree, policy: CommitPolicy) -> (NodeId, NodeId, NodeId, NodeId) {
+    editing_overlay(tree, policy, LayerKind::Modal)
+}
+
+fn editing_overlay(
+    tree: &mut UiTree,
+    policy: CommitPolicy,
+    kind: LayerKind,
+) -> (NodeId, NodeId, NodeId, NodeId) {
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
     let anchor = tree
         .spawn_child(
@@ -35,7 +43,7 @@ fn editing_layer(tree: &mut UiTree, policy: CommitPolicy) -> (NodeId, NodeId, No
     assert!(tree.set_focus_in(surface, anchor));
     tree.open_layer(
         surface,
-        Layer::new(modal, LayerKind::Modal).with(|layer| {
+        Layer::new(modal, kind).with(|layer| {
             layer.anchor = Some(anchor);
             layer.initial_focus = Some(editor);
             layer.dismiss_on_blur = true;
@@ -43,6 +51,9 @@ fn editing_layer(tree: &mut UiTree, policy: CommitPolicy) -> (NodeId, NodeId, No
         }),
     )
     .unwrap();
+    if kind == LayerKind::Popover {
+        assert!(tree.set_focus_in(surface, editor));
+    }
     assert_eq!(tree.focused(), Some(editor));
     assert!(tree.paste_text(surface, "b", ChangeSource::Keyboard));
     assert_eq!(tree.kind(editor), Some(&NodeKind::Text("ab".into())));
@@ -55,7 +66,12 @@ fn closing_a_layer_blurs_its_editor_before_restoring_focus() {
     for window_blur in [false, true] {
         for policy in [CommitPolicy::Blur, CommitPolicy::Enter] {
             let mut tree = UiTree::new();
-            let (surface, anchor, modal, editor) = editing_layer(&mut tree, policy);
+            let kind = if window_blur {
+                LayerKind::Popover
+            } else {
+                LayerKind::Modal
+            };
+            let (surface, anchor, modal, editor) = editing_overlay(&mut tree, policy, kind);
             if window_blur {
                 assert!(
                     tree.dispatch(surface, InputEvent::WindowFocus(false), Default::default())

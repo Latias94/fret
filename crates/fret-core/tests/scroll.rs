@@ -1,10 +1,10 @@
-use fret_core::input::PointerPhase;
+use fret_core::input::{CaptureIntercept, CaptureRule, PointerPhase, ScrollPhase};
 use fret_core::layout::{
     LayoutPass, Length, Overflow, OverscrollBehavior, Position, ViewportMetrics,
 };
 use fret_core::{
-    InputEvent, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents, PointerId,
-    Transform2d, UiTree,
+    ActionId, EventKind, InputEvent, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton,
+    PointerFilter, PointerId, Transform2d, UiAction, UiTree,
 };
 use fret_core::{
     paint::{PaintCache, extract_draw_list},
@@ -31,6 +31,168 @@ fn viewport(tree: &mut UiTree, width: f32, height: f32) -> NodeId {
             (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     )
+}
+
+#[test]
+fn precise_wheel_rebounds_on_end_outside_the_viewport_without_changing_the_offset() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 120.0, 100.0);
+    let content = tree
+        .spawn_child(root, NodeKind::Box, box_size(120.0, 300.0))
+        .unwrap();
+    layout(&mut tree);
+    let scroll = |tree: &mut UiTree, delta, phase, point| {
+        tree.dispatch(
+            root,
+            PointerPhase::TrackpadScroll(delta, Modifiers::default(), phase)
+                .at(PointerId::Mouse, point),
+            Default::default(),
+        )
+    };
+
+    let _ = scroll(&mut tree, [0.0; 2], ScrollPhase::Started, [20.0, 20.0]);
+    assert!(scroll(&mut tree, [0.0, 24.5], ScrollPhase::Moved, [20.0, 20.0]).consumed);
+    assert_eq!(tree.scroll_offset(root), [0.0, 24.5]);
+    assert!(scroll(&mut tree, [0.0, 190.0], ScrollPhase::Moved, [20.0, 20.0]).consumed);
+    assert_eq!(tree.scroll_offset(root), [0.0, 200.0]);
+    let stretched = tree.visual_bounds(content).unwrap().y;
+    assert!(stretched < -200.0);
+    assert!(!tree.has_active_animations());
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(tree.visual_bounds(content).unwrap().y, stretched);
+
+    assert!(scroll(&mut tree, [0.0; 2], ScrollPhase::Ended, [180.0, 190.0]).consumed);
+    assert!(tree.tick_animations(0.04));
+    assert!((stretched..-200.0).contains(&tree.visual_bounds(content).unwrap().y));
+    let _ = tree.tick_animations(1.0);
+    assert_eq!(tree.visual_bounds(content).unwrap().y, -200.0);
+    assert_eq!(tree.scroll_offset(root), [0.0, 200.0]);
+    assert!(!tree.has_active_animations());
+    assert!(tree.pointer_capture(PointerId::Mouse).is_none());
+}
+
+#[test]
+fn trackpad_phases_without_usable_deltas_skip_wheel_actions_and_capture_rules() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, box_size(120.0, 100.0));
+    tree.set_event_actions(root, &[(EventKind::Wheel, ActionId(1))]);
+    tree.set_capture_rules(
+        root,
+        &[CaptureRule {
+            events: CaptureIntercept::WHEEL,
+            action: Some(ActionId(2)),
+            stop: false,
+        }],
+    );
+    layout(&mut tree);
+    let send = |tree: &mut UiTree, phase: PointerPhase| {
+        tree.dispatch(
+            root,
+            phase.at(PointerId::Mouse, [10.0, 10.0]),
+            Default::default(),
+        )
+    };
+    for (delta, phase) in [
+        ([0.0; 2], ScrollPhase::Started),
+        ([0.0; 2], ScrollPhase::Ended),
+        ([0.0, 15.0], ScrollPhase::Cancelled),
+        ([0.0, f32::NAN], ScrollPhase::Moved),
+    ] {
+        let _ = send(
+            &mut tree,
+            PointerPhase::TrackpadScroll(delta, Modifiers::default(), phase),
+        );
+        assert!(tree.pending_actions().is_empty());
+    }
+    let _ = send(
+        &mut tree,
+        PointerPhase::TrackpadScroll([0.0, 12.0], Modifiers::default(), ScrollPhase::Ended),
+    );
+    let actions: Vec<_> = tree
+        .drain_actions()
+        .map(|action| match action {
+            UiAction::Trigger { action, .. } => action,
+            other => panic!("unexpected action {other:?}"),
+        })
+        .collect();
+    assert_eq!(actions, [ActionId(2), ActionId(1)]);
+}
+
+#[test]
+fn wheel_over_a_sibling_track_uses_the_viewport_without_moving_the_track() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, box_size(114.0, 100.0));
+    let view = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            box_size(100.0, 100.0).with(|style| style.overflow_y = Overflow::Scroll),
+        )
+        .unwrap();
+    let content = tree
+        .spawn_child(view, NodeKind::Box, box_size(100.0, 200.0))
+        .unwrap();
+    let track = tree
+        .spawn_child(root, NodeKind::Box, box_size(14.0, 100.0))
+        .unwrap();
+    tree.set_wheel_scroll_target(track, Some(view));
+    layout(&mut tree);
+    let track_bounds = tree.visual_bounds(track).unwrap();
+    let point = [track_bounds.x + 7.0, 20.0];
+    let discrete =
+        PointerPhase::Wheel([0.0, 90.0], Modifiers::default()).at(PointerId::Mouse, point);
+    assert!(
+        tree.dispatch(root, discrete.clone(), Default::default())
+            .consumed
+    );
+    assert_eq!(tree.scroll_offset(view), [0.0, 90.0]);
+    let precise =
+        PointerPhase::TrackpadScroll([0.0, 25.0], Modifiers::default(), ScrollPhase::Moved)
+            .at(PointerId::Mouse, point);
+    assert!(tree.dispatch(root, precise, Default::default()).consumed);
+    assert_eq!(tree.scroll_offset(view), [0.0, 100.0]);
+    assert!(tree.visual_bounds(content).unwrap().y < -100.0);
+    assert_eq!(tree.visual_bounds(track), Some(track_bounds));
+
+    assert!(tree.remove_subtree(view));
+    assert!(!tree.dispatch(root, discrete, Default::default()).consumed);
+}
+
+#[test]
+fn precise_wheel_chains_through_nested_viewports_and_unphased_bounce_settles() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 145.0, 100.0);
+    let content = tree
+        .spawn_child(root, NodeKind::Box, box_size(145.0, 300.0))
+        .unwrap();
+    let inner = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            box_size(120.0, 70.0).with(|style| {
+                style.overflow_y = Overflow::Scroll;
+            }),
+        )
+        .unwrap();
+    let row = tree
+        .spawn_child(inner, NodeKind::Box, box_size(120.0, 100.0))
+        .unwrap();
+    layout(&mut tree);
+
+    let step = |delta| {
+        PointerPhase::TrackpadScroll([0.0, delta], Modifiers::default(), ScrollPhase::Moved)
+            .at(PointerId::Mouse, [20.0, 20.0])
+    };
+    assert!(tree.dispatch(root, step(45.0), Default::default()).consumed);
+    assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+    assert_eq!(tree.scroll_offset(root), [0.0, 15.0]);
+    assert_eq!(tree.visual_bounds(row).unwrap().y, -45.0);
+    assert!(tree.set_scroll_offset(root, [0.0, 200.0]));
+    assert!(tree.dispatch(root, step(25.0), Default::default()).consumed);
+    assert!(tree.visual_bounds(content).unwrap().y < -200.0);
+    let _ = tree.tick_animations(1.0);
+    assert_eq!(tree.visual_bounds(content).unwrap().y, -200.0);
+    assert!(!tree.has_active_animations());
 }
 
 #[test]
@@ -258,7 +420,7 @@ fn horizontal_clip_keeps_vertical_overflow_in_the_draw_and_hit_paths() {
         NodeKind::Box,
         box_size(100.0, 35.0).with(|style| {
             style.overflow_x = Overflow::Scroll;
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let child = tree
@@ -513,6 +675,7 @@ fn disabled_descendant_does_not_swallow_scroll_gestures() {
                 node,
                 trigger,
                 Some(CueSpec {
+                    param: None,
                     cue: CueId("unexpected".into()),
                     haptic: Default::default(),
                 }),

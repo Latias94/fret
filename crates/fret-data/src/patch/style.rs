@@ -1,8 +1,9 @@
 use std::{hash::BuildHasher, sync::Arc};
 
+use fret_core::behaviors::MaterialParam;
 use fret_core::layout::{InlineEdgePrecedence, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
-use fret_core::{NodeId, NodeKind, NodeStyle, PseudoState, UiTree};
+use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiTree};
 use fret_render::UvRect;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -94,6 +95,7 @@ impl Selector {
                 "active" => PseudoState::ACTIVE,
                 "focus" => PseudoState::FOCUSED,
                 "focus-visible" => PseudoState::FOCUS_VISIBLE,
+                "engaged" => PseudoState::ENGAGED,
                 "focus-within" => PseudoState::FOCUS_WITHIN,
                 "disabled" => PseudoState::DISABLED,
                 "drag-over" => PseudoState::DRAG_OVER,
@@ -506,6 +508,12 @@ pub(super) fn validate_authored_name(
     name: &str,
     span: fret_core::semantics::SourceSpan,
 ) -> Result<()> {
+    if name.starts_with("material-param.") && MaterialParam::from_name(name).is_none() {
+        return fail(
+            span,
+            "expected a material parameter type and aligned byte offset in 0..64",
+        );
+    }
     if let Some(replacement) = replacement_for(name) {
         return fail(span, format!("`{name}` was removed. Use {replacement}"));
     }
@@ -513,6 +521,9 @@ pub(super) fn validate_authored_name(
 }
 
 pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
+    if let Some(param) = MaterialParam::from_name(name) {
+        return param.authored_value(value).is_some();
+    }
     if *value == Null {
         return true;
     }
@@ -535,8 +546,44 @@ pub(super) fn refresh_node(
     store: &mut DataStore,
     id: NodeId,
     node: &mut MountedNode,
-    (mount, program): (MountToken, &CompiledModule),
+    mount: (MountToken, &CompiledModule),
     initialize: bool,
+    seeds: &mut [Option<UiValue>],
+) {
+    let watched = node
+        .rules
+        .iter()
+        .fold(PseudoState::empty(), |states, rule| states | rule.2);
+    tree.watch_pseudo(id, watched);
+    refresh_node_with_origin(
+        tree,
+        store,
+        id,
+        node,
+        mount,
+        (initialize, (ChangeSource::Programmatic, SeatId::PRIMARY)),
+        seeds,
+    );
+}
+
+pub(super) fn refresh_node_for_input(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    id: NodeId,
+    node: &mut MountedNode,
+    mount: (MountToken, &CompiledModule),
+    origin: (ChangeSource, SeatId),
+) {
+    refresh_node_with_origin(tree, store, id, node, mount, (false, origin), &mut []);
+}
+
+fn refresh_node_with_origin(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    id: NodeId,
+    node: &mut MountedNode,
+    (mount, program): (MountToken, &CompiledModule),
+    (initialize, (source_kind, seat)): (bool, (ChangeSource, SeatId)),
     seeds: &mut [Option<UiValue>],
 ) {
     let tag = node.tag.as_str();
@@ -569,7 +616,7 @@ pub(super) fn refresh_node(
         let name = name.as_str();
         let seed = seeds.get_mut(index).and_then(Option::take);
         if let PropertyValue::Declaration(_, effect) = prop {
-            effects.apply(effect);
+            effects.apply(effect, |name| store.action_interner_mut().intern(name));
         } else if name == "border-width" {
             for (_, side, _) in edge_targets(name).expect("known border group").1 {
                 edges_resolved.remove(side);
@@ -618,12 +665,12 @@ pub(super) fn refresh_node(
         && (old_effects.animation != effects.animation
             || initialize && effects.animation.is_some());
     let effects_changed = *old_effects != effects;
-    effects.set_cues(tree, id, old_effects);
     let transitions = if initialize { &empty } else { &effects };
     transitions.set_transitions(tree, id, old_effects);
     if animation_changed && old_effects.animation.is_some() {
         tree.set_animation(id, None);
     }
+    effects.set_cues(tree, id, old_effects);
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut values = ActiveProps::new();
     let material = ordinary
@@ -640,7 +687,12 @@ pub(super) fn refresh_node(
                     prop.resolve(store, name == "value" && editing, seed, max_bytes),
                 )
             });
-    for (name, (value, expr)) in resolved.chain(edges_resolved) {
+    for (name, (mut value, expr)) in resolved.chain(edges_resolved) {
+        if let Some(param) = MaterialParam::from_name(name)
+            && let Some(typed) = param.authored_value(&value)
+        {
+            value = typed;
+        }
         let _ = kind.apply_property(name, &value);
         let _ = style.apply_property(name, &value);
         let _ = text.apply_property(name, &value);
@@ -680,6 +732,26 @@ pub(super) fn refresh_node(
         tree.set_text_selectable(id, node.text_selectable);
     }
     let active = store.mount_changes(mount).expect("active mount");
+    {
+        let previous = active.props(id);
+        let mut target = tree.node_mut(id).expect("mounted node");
+        for (name, _) in previous {
+            if name.starts_with("material-param.") && find_prop(&values, name).is_none() {
+                let _ = target.apply_property(name, &Null);
+            }
+        }
+        for (name, value) in &values {
+            if let Some(param) = MaterialParam::from_name(name)
+                && (initialize
+                    || find_prop(previous, name) != Some(value)
+                    || animation_changed
+                        && old_effects
+                            .animates(fret_core::behaviors::MotionProperty::MaterialParam(param)))
+            {
+                let _ = target.apply_property(name, value);
+            }
+        }
+    }
     for name in [
         "disabled",
         "selected",
@@ -712,16 +784,34 @@ pub(super) fn refresh_node(
     if old_effects.layout != effects.layout {
         tree.set_layout_transition(id, effects.layout);
     }
-    if animation_changed {
-        tree.set_animation(id, effects.animation.as_deref().cloned());
+    tree.set_action_string_limit(id, node.max_string_bytes);
+    if animation_changed && let Some(animation) = effects.animation.as_deref().cloned() {
+        if should_defer_animation(tree, id, &values) {
+            tree.defer_animation(id, animation, source_kind, seat);
+        } else {
+            tree.set_animation_for_seat(id, Some(animation), source_kind, seat);
+        }
     }
     store
         .mount_changes_mut(mount)
         .replace(id, values, effects_changed);
-    tree.set_action_string_limit(id, node.max_string_bytes);
     store.replace_owned_bindings(tree, id, bindings, Some((mount, node.max_string_bytes)));
     if effects_changed {
         node.effects = (effects != empty).then(|| Box::new(effects));
+    }
+}
+
+pub(super) fn should_defer_animation(tree: &UiTree, id: NodeId, values: &ActiveProps) -> bool {
+    let value = |name| find_prop(values, name).and_then(UiValue::as_str);
+    let popup = value("part") == Some("popup");
+    let layer = matches!(
+        value("layer"),
+        Some("persistent" | "popover" | "menu" | "modal" | "tooltip")
+    );
+    if tree.layer_surface(id).is_some() {
+        tree.layer_waiting_for_placement(id)
+    } else {
+        popup || layer
     }
 }
 

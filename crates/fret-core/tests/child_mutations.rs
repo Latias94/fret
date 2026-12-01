@@ -170,6 +170,7 @@ fn remove_children_recovers_focus_once_outside_the_entire_batch() {
             Some(CueSpec {
                 cue: CueId("focus".into()),
                 haptic: HapticKind::None,
+                param: None,
             }),
         );
     }

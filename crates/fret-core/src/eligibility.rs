@@ -1,7 +1,7 @@
 //! The node-local part of layout, presentation, and interaction eligibility.
 
 use crate::{
-    NodeId, PointerEvents, PseudoState, UiTree,
+    NodeId, PointerFilter, PseudoState, UiTree,
     behaviors::{Interaction, LayerKind},
     layout::Display,
     semantics::SemanticsFlags as Flags,
@@ -11,7 +11,7 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub struct NodeEligibility {
     presentation: Flags,
-    pointer_events: PointerEvents,
+    pointer_filter: PointerFilter,
     exiting: bool,
     tooltip: bool,
 }
@@ -31,8 +31,8 @@ impl NodeEligibility {
     pub fn is_pointer_hittable(self) -> bool {
         self.is_pointer_branch()
             && matches!(
-                self.pointer_events,
-                PointerEvents::Auto | PointerEvents::Stop
+                self.pointer_filter,
+                PointerFilter::Pass | PointerFilter::Stop
             )
     }
 
@@ -67,7 +67,7 @@ impl NodeEligibility {
         self.is_painted()
             && !self.exiting
             && !self.tooltip
-            && self.pointer_events != PointerEvents::None
+            && self.pointer_filter != PointerFilter::IgnoreTree
     }
 
     pub(crate) fn allows(self, intent: Interaction) -> bool {
@@ -112,7 +112,7 @@ impl UiTree {
         presentation.set(Flags::READ_ONLY, state.contains(PseudoState::READ_ONLY));
         NodeEligibility {
             presentation,
-            pointer_events: style.map_or(PointerEvents::None, |style| style.pointer_events),
+            pointer_filter: style.map_or(PointerFilter::IgnoreTree, |style| style.pointer_filter),
             exiting: state.contains(PseudoState::EXITING),
             tooltip: self.layers.is_layer_root(id)
                 && self

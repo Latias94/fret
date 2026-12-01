@@ -309,6 +309,7 @@ records! {
         };
         Some(match key {
             NamedKey::Enter => K::Enter, NamedKey::Escape => K::Escape, NamedKey::Tab => K::Tab,
+            NamedKey::ContextMenu => K::ContextMenu,
             NamedKey::Space => K::Space, NamedKey::Backspace => K::Backspace, NamedKey::Delete => K::Delete,
             NamedKey::Home => K::Home, NamedKey::End => K::End,
             NamedKey::PageUp => K::PageUp, NamedKey::PageDown => K::PageDown,

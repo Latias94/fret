@@ -1,5 +1,5 @@
 use fret_core::{
-    ActionId, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PointerEvents,
+    ActionId, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PointerFilter,
     Transform2d, UiTree,
     behaviors::{Layer, LayerKind, Placement},
     layout::{LayoutPass, Length, ViewportMetrics},
@@ -87,7 +87,7 @@ fn rounded_child_clip_rejects_hits_in_its_transformed_cutaway() {
             NodeKind::Box,
             fixed(40.0, 40.0).with(|style| {
                 style.clip_children = true;
-                style.pointer_events = PointerEvents::BoxNone;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
                 style.corners = Corners::all(20.0);
             }),
         )

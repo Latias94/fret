@@ -1,6 +1,6 @@
 use bitflags::bitflags;
 
-use super::{InputPath, KeyCode, KeyStroke, NavDirection};
+use super::{InputPath, KeyCode, KeyStroke, NavDirection, ShortcutPlatform};
 use crate::{NodeId, UiTree, layout::OverscrollBehavior};
 
 bitflags! {
@@ -19,12 +19,13 @@ bitflags! {
         const DELETE = 1 << 9;
         /// Applies this declaration to key strokes only, leaving gamepad directions spatial.
         const KEYBOARD_ONLY = 1 << 10;
+        const SPACE = 1 << 11;
     }
 }
 
 impl ControlKeys {
-    fn matches(self, stroke: &KeyStroke) -> bool {
-        use KeyCode::{Arrow, Character, Delete, End, Home, PageDown, PageUp};
+    fn matches(self, stroke: &KeyStroke, platform: ShortcutPlatform) -> bool {
+        use KeyCode::{Arrow, Character, Delete, End, Home, PageDown, PageUp, Space};
         use NavDirection::{Down, Left, Right, Up};
         let modifiers = stroke.modifiers;
         if modifiers.shortcut() {
@@ -35,13 +36,14 @@ impl ControlKeys {
                     _ => false,
                 };
             }
-            return self.contains(Self::SELECT_ALL) && stroke.primary_letter(b'a');
+            return self.contains(Self::SELECT_ALL) && stroke.primary_letter_for(platform, b'a');
         }
         let flag = match &stroke.key {
             Arrow(Left | Right) => Self::HORIZONTAL,
             Arrow(Up | Down) => Self::VERTICAL,
             Home | End => Self::EDGES,
             PageUp | PageDown => Self::PAGE,
+            Space => Self::SPACE,
             Character(text) if text == "*" && self.contains(Self::ASTERISK) => Self::ASTERISK,
             Character(text) if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) => {
                 Self::TYPEAHEAD
@@ -50,6 +52,28 @@ impl ControlKeys {
             _ => return false,
         };
         self.contains(flag)
+    }
+}
+
+impl KeyCode {
+    /// Resolves logical paging and edge keys against an offset and its signed far edge.
+    pub fn scroll_page_offset(
+        &self,
+        offset: f64,
+        limit: f64,
+        extent: f64,
+        backwards_space: bool,
+    ) -> Option<f64> {
+        let page = extent * limit.signum();
+        let next = match self {
+            Self::Home => 0.0,
+            Self::End => limit,
+            Self::PageUp => offset - page,
+            Self::Space if backwards_space => offset - page,
+            Self::PageDown | Self::Space => offset + page,
+            _ => return None,
+        };
+        Some(next.clamp(limit.min(0.0), limit.max(0.0)))
     }
 }
 
@@ -77,6 +101,7 @@ impl UiTree {
         stroke: &KeyStroke,
         keyboard: bool,
     ) -> bool {
+        let platform = self.shortcut_platform();
         self.input.control_key = path
             .iter()
             .copied()
@@ -84,7 +109,7 @@ impl UiTree {
             .find(|&id| {
                 self.input.nodes.get(id).is_some_and(|node| {
                     (keyboard || !node.control_keys.contains(ControlKeys::KEYBOARD_ONLY))
-                        && node.control_keys.matches(stroke)
+                        && node.control_keys.matches(stroke, platform)
                 })
             });
         self.input.control_key.is_some()
@@ -114,17 +139,20 @@ impl UiTree {
                 }
                 continue;
             }
-            let Some(bounds) = self.bounds(id) else {
+            let Some(bounds) = self.scroll_viewport_rect(id) else {
                 continue;
             };
             let mut offset = self.scroll_offset(id);
-            let page = [bounds.width, bounds.height][axis] * limit[axis].signum();
-            offset[axis] = match stroke.key {
-                Home => 0.0,
-                End => limit[axis],
-                PageUp => offset[axis] - page,
-                _ => offset[axis] + page,
+            let extent = [bounds.width, bounds.height][axis];
+            let Some(next) = stroke.key.scroll_page_offset(
+                f64::from(offset[axis]),
+                f64::from(limit[axis]),
+                f64::from(extent),
+                false,
+            ) else {
+                continue;
             };
+            offset[axis] = next as f32;
             if self.set_scroll_offset(id, offset) || contains {
                 return true;
             }

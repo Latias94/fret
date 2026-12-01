@@ -26,7 +26,7 @@ use crate::lifecycle::Transition;
 use crate::observe::{InvalidationCause, Observation};
 use crate::removals::Removals;
 use crate::semantics::{A11yChange, A11yChanges, SemanticsNode};
-pub use crate::state::PseudoState;
+pub use crate::state::{PseudoChange, PseudoState};
 use crate::{
     spatial::SpatialCache,
     text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign},
@@ -78,10 +78,10 @@ const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum PointerEvents {
-        #[default] Auto,
-        BoxNone,
-        None,
+    pub enum PointerFilter {
+        #[default] Pass,
+        IgnoreSelf,
+        IgnoreTree,
         /// Handles pointer input and prevents it from bubbling to outer nodes.
         Stop,
     }
@@ -94,7 +94,7 @@ records! {
         /// A monochrome vector icon fitted to the content box and painted with `color`.
         Icon(Icon),
         Sprite { texture: TextureId, uv: UvRect, nine_slice: Option<NineSliceInsets> },
-        Viewport { texture: TextureId, uv: UvRect, interactive: bool },
+        Viewport { texture: Option<TextureId>, uv: UvRect, interactive: bool },
         Custom { material: MaterialId, vertex_count: u32 },
     }
 }
@@ -139,12 +139,20 @@ impl NodeKind {
                 V::Bool(value) => update(text, format_smolstr!("{value}")),
                 _ => update(text, SmolStr::default()),
             },
-            ("texture", Self::Sprite { texture, .. } | Self::Viewport { texture, .. }) => update(
+            ("texture", Self::Sprite { texture, .. }) => update(
                 texture,
                 if *value == V::Null {
                     TextureId(0)
                 } else {
                     typed_value!(value, Texture)?
+                },
+            ),
+            ("texture", Self::Viewport { texture, .. }) => update(
+                texture,
+                if *value == V::Null {
+                    None
+                } else {
+                    Some(typed_value!(value, Texture)?).filter(|id| id.0 != 0)
                 },
             ),
             ("uv", Self::Sprite { uv, .. } | Self::Viewport { uv, .. }) => {
@@ -404,6 +412,7 @@ tree_columns! {
         pub(crate) material_parameters: SparseSecondaryMap<NodeId, MaterialParameters>,
         pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
+        pub(crate) pseudo_watches: SparseSecondaryMap<NodeId, crate::state::PseudoWatch>,
         pub(crate) focus_within: SparseSecondaryMap<NodeId, usize>,
         pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
         pub(crate) layer_offsets: SparseSecondaryMap<NodeId, [f32; 2]>,
@@ -527,7 +536,15 @@ impl UiTree {
         pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
         pub fn is_text_editing(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(TextEditState::is_editing);
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
-            self.pseudo_dirty.extract_if(matches);
+            self.drain_pseudo_changes(matches).map(|(id, _)| id);
+        /// Drains dirty nodes and their watched state changes in order within each node.
+        pub fn drain_pseudo_changes(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = (NodeId, SmallVec<[PseudoChange; 2]>)> = {
+            let watches = &mut self.pseudo_watches;
+            self.pseudo_dirty.extract_if(matches).map(move |id| {
+                let pending = watches.get_mut(id).map_or_else(SmallVec::new, |watch| std::mem::take(&mut watch.pending));
+                (id, pending)
+            })
+        };
         /// Drains nodes whose value bindings may resume after an edit.
         pub fn drain_finished_text_edits(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
             self.finished_editing.extract_if(matches);
@@ -577,6 +594,9 @@ impl UiTree {
                 bytes.get_mut(..payload.len()).ok_or(TreeError::MaterialParametersTooLarge)?.copy_from_slice(payload);
                 Some(MaterialParameters { bytes, len: payload.len() as u8 })
             } else { None };
+            if self.update_animated_material_payload(id, parameters) {
+                return Ok(());
+            }
             if update_sparse(&mut self.material_parameters, id, parameters) { self.mark_dirty(id, Dirty::PAINT); }
             Ok(())
         };
@@ -1007,6 +1027,9 @@ impl UiTree {
     /// Applies a declarative property with exact invalidation and respects active text edits.
     #[must_use]
     pub(crate) fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
+        if let Some(changed) = self.apply_material_property(id, prop, value) {
+            return changed;
+        }
         if prop == "fit" {
             let fit = match (value, value.as_str()) {
                 (UiValue::Null, _) | (_, Some("fill")) => TextureFit::Fill,

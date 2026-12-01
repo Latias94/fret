@@ -8,6 +8,7 @@ use crate::blueprint::{
     PropExpr, SourceSpan as Span, UiBlueprint, invalid, path_head, use_argument,
 };
 use crate::expr::CompiledExpr as Expr;
+use crate::motion::{MarkerDependency, marker_dependencies};
 use crate::value::{PathId, token_path};
 
 #[derive(Debug, Default)]
@@ -94,6 +95,16 @@ impl ManifestGraph {
                     node.name()?,
                     node.require_arg(0)?.span,
                 ))),
+                "keyframes" => {
+                    for dependency in marker_dependencies(source, node) {
+                        let entry = match dependency? {
+                            MarkerDependency::Action(entry) => SiteEntry::Action(entry),
+                            MarkerDependency::Asset(entry) => SiteEntry::Asset(entry),
+                        };
+                        body.push(entry, None);
+                    }
+                    None
+                }
                 _ => None,
             };
             if let Some(declaration) = declaration {

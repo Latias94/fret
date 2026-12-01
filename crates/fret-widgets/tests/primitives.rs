@@ -309,6 +309,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     let cue = CueSpec {
         cue: CueId("fret.click".into()),
         haptic: Default::default(),
+        param: None,
     };
     ui.tree.set_cue(button, CueTrigger::Click, Some(cue));
     let path = store.path("label");
@@ -340,7 +341,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     };
     let viewport = ui.spawn(
         Primitive::Viewport {
-            texture: TextureId(12),
+            texture: Some(TextureId(12)),
             uv,
             interactive: true,
             content_size: Some([160.0, 80.0]),
@@ -370,15 +371,16 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     ui.layout();
 
     ui.click(button);
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        ui.tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
             payload: None,
-            source: button,
+            source,
             action: ActionId(9),
-            source_kind: ChangeSource::Mouse
-        }]
-    );
+            source_kind: ChangeSource::Mouse,
+            ..
+        }] if *source == button
+    ));
     assert_eq!(
         ui.tree.drain_cues().next().unwrap().trigger,
         CueTrigger::Click
@@ -552,6 +554,75 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
             }
         ]
     ));
+}
+
+#[test]
+fn textureless_viewport_routes_child_material_and_captures_canvas_drag() {
+    use fret_core::input::{PointerCapture, PointerPhase};
+    use fret_render::MaterialId;
+
+    let mut ui = Ui::new();
+    let canvas = ui.spawn(
+        Primitive::Viewport {
+            texture: None,
+            uv: UvRect::FULL,
+            interactive: true,
+            content_size: None,
+        },
+        fixed(120.0, 80.0),
+    );
+    let material = ui
+        .tree
+        .spawn_child(canvas, NodeKind::custom(MaterialId(7)), fixed(120.0, 80.0))
+        .unwrap();
+    ui.layout();
+    let bounds = ui.tree.bounds(canvas).unwrap();
+    let inside = [bounds.x + 24.0, bounds.y + 32.0];
+    let down = ui.press(inside);
+    assert_eq!(down.target, Some(material));
+    assert_eq!(down.viewport_hit, Some((canvas, [24.0, 32.0])));
+    assert_eq!(ui.tree.focused(), Some(canvas));
+    let mouse = PointerId::Mouse;
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    assert!(!ui.tree.pseudo_state(material).contains(PseudoState::ACTIVE));
+    assert!(ui.tree.capture_pointer(PointerCapture {
+        id: mouse,
+        button: PointerButton::Primary,
+        target: canvas,
+        pointer_lock: false,
+        cancel_on_escape: true
+    }));
+    let outside = [bounds.x + 172.0, bounds.y + 10.0];
+    let moved = ui.send(PointerPhase::Move([148.0, -22.0]).at(mouse, outside));
+    assert!(moved.consumed);
+    assert_eq!(moved.target, Some(canvas));
+    let up = ui.send(PointerPhase::Up(PointerButton::Primary).at(mouse, outside));
+    assert!(up.consumed);
+    assert_eq!(up.target, Some(canvas));
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+
+    let mut draw = DrawList::new();
+    extract_draw_list(
+        &ui.tree,
+        ui.root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    assert!(draw.commands().iter().any(|command| matches!(
+        command,
+        DrawCmd::CustomMaterial {
+            material: MaterialId(7),
+            ..
+        }
+    )));
+    assert!(
+        !draw
+            .commands()
+            .iter()
+            .any(|command| matches!(command, DrawCmd::ExternalTexture { .. }))
+    );
 }
 
 #[test]
@@ -1081,6 +1152,7 @@ fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
             Some(CueSpec {
                 cue: CueId("controls/menu".into()),
                 haptic: HapticKind::Light,
+                param: None,
             }),
         );
     }

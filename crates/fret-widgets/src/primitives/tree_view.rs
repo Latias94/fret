@@ -195,12 +195,7 @@ impl Outline {
             source_kind,
         );
         if let Some(action) = self.on_select {
-            tree.emit_action(UiAction::Trigger {
-                source: root,
-                action,
-                payload: Some(value),
-                source_kind,
-            });
+            tree.emit_trigger(root, action, Some(value), source_kind, tree.event_seat());
         }
     }
 
@@ -235,12 +230,7 @@ impl Outline {
                 ]
                 .into(),
             ));
-            tree.emit_action(UiAction::Trigger {
-                source: root,
-                action,
-                payload: Some(payload),
-                source_kind,
-            });
+            tree.emit_trigger(root, action, Some(payload), source_kind, tree.event_seat());
         }
     }
 
@@ -808,7 +798,7 @@ impl Widgets {
         {
             return false;
         }
-        let all = stroke.primary_letter(b'a');
+        let all = stroke.primary_letter_for(tree.shortcut_platform(), b'a');
         if stroke.modifiers.shortcut() && !all {
             return false;
         }

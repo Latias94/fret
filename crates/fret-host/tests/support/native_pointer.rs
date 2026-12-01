@@ -110,7 +110,7 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
 
 #[test]
 fn resized_surface_measures_custom_height_before_routing_pointer_input() {
-    use fret_core::PointerEvents;
+    use fret_core::PointerFilter;
 
     struct App(NodeId);
     impl HostApp for App {
@@ -137,7 +137,7 @@ fn resized_surface_measures_custom_height_before_routing_pointer_input() {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let button = tree.spawn(

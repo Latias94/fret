@@ -18,7 +18,7 @@ use fret_core::{
     behaviors::{Interaction, LayerKind},
     semantics::{
         A11yChange, A11yCursor, SemanticActionRequest, SemanticScroll, SemanticsActions as A,
-        SemanticsFlags as F, SemanticsNode, SemanticsNumeric, SemanticsProjection, SemanticsRole,
+        SemanticsFlags as F, SemanticsNode, SemanticsProjection, SemanticsRole,
     },
     text::{TextContent, TextLayoutCache},
 };
@@ -495,6 +495,15 @@ impl Accessibility {
         let mut work = ProjectionWork::default();
         let mut transforms = Vec::new();
         for (id, change) in changes {
+            if let Some(users) = self.link_users.get(&id)
+                && tree.scroll_viewport_rect(id).is_some()
+            {
+                work.rebuild(users.iter().copied().filter(|user| {
+                    self.nodes
+                        .get(user)
+                        .is_some_and(|old| old.shell.role() == Role::ScrollBar)
+                }));
+            }
             if change == A11yChange::Transform {
                 if let Some(old) = self.nodes.get(&id) {
                     let resized_text = tree.kind(id).and_then(|kind| kind.text_content()).is_some()
@@ -814,18 +823,12 @@ impl Accessibility {
                 tree.edit_semantic_text_utf16(root, id, fret_core::Utf16Range::new(0, end), &value)
             }
             (Action::SetValue | Action::Increment | Action::Decrement, data) => {
-                let n = numeric(&semantic)?;
-                let value = match (request.action, data) {
-                    (Action::SetValue, Some(ActionData::NumericValue(value)))
-                        if value.is_finite() =>
-                    {
-                        value
-                    }
-                    (Action::Increment, None) if n.step > 0.0 => n.value + n.step,
-                    (Action::Decrement, None) if n.step > 0.0 => n.value - n.step,
+                let absolute = match data {
+                    None => None,
+                    Some(ActionData::NumericValue(value)) => Some(value),
                     _ => return None,
-                }
-                .clamp(n.min, n.max);
+                };
+                let value = semantic.numeric?.action_value(action, absolute)?;
                 return widget(Some(value));
             }
             (Action::Expand | Action::Collapse, None) => return widget(None),
@@ -853,15 +856,6 @@ impl Accessibility {
         };
         handled.then_some(ActionResult::Handled)
     }
-}
-
-fn numeric(semantic: &SemanticsNode) -> Option<SemanticsNumeric> {
-    semantic.numeric.filter(|n| {
-        n.min <= n.max
-            && [n.min, n.max, n.step, n.value]
-                .into_iter()
-                .all(f64::is_finite)
-    })
 }
 
 fn access_id(tree: &UiTree, id: NodeId) -> AccessId {
@@ -1180,7 +1174,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
     {
         node.set_selected(flags.contains(F::SELECTED));
     }
-    let numeric = numeric(semantic);
+    let numeric = semantic.numeric.filter(|n| n.is_valid());
     if let Some(n) = numeric {
         node.set_numeric_value(n.value);
         node.set_min_numeric_value(n.min);

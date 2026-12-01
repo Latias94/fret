@@ -750,8 +750,8 @@ fn the_hierarchy_selects_hidden_descendants_without_changing_input_or_display() 
     assert_eq!(scene.tree.style(child).unwrap().width, Length::Px(91.0));
     assert_eq!(scene.tree.style(hidden).unwrap().display, Display::None);
     assert_eq!(
-        scene.tree.style(child).unwrap().pointer_events,
-        fret_core::PointerEvents::None
+        scene.tree.style(child).unwrap().pointer_filter,
+        fret_core::PointerFilter::IgnoreTree
     );
     assert!(
         scene
@@ -863,8 +863,8 @@ fn diagnostic_switches_render_noninteractive_layout_clip_heat_and_batch_marks() 
     assert!(
         marks
             .iter()
-            .all(|&node| scene.tree.style(node).unwrap().pointer_events
-                == fret_core::PointerEvents::None)
+            .all(|&node| scene.tree.style(node).unwrap().pointer_filter
+                == fret_core::PointerFilter::IgnoreTree)
     );
     for label in ["Layout", "Clips", "Dirty", "Batches"] {
         assert_eq!(scene.click(label), VisualAction::Handled);

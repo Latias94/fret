@@ -14,14 +14,10 @@
 <canvas tabindex="0" aria-label="Game HUD and interactive 3D panel"></canvas>
 <p id="status" role="status">Loading WebGPU…</p>
 <script type="module">
+  import {GamepadAdapter, routeKeyboardEvent} from './embedded_3d_sandbox_gamepad.mjs';
+
   const canvas = document.querySelector('canvas');
   const status = document.querySelector('#status');
-  const keys = new Map([
-    ['ArrowUp', 'up'], ['ArrowDown', 'down'], ['ArrowLeft', 'left'],
-    ['ArrowRight', 'right'], ['Enter', 'confirm'], [' ', 'confirm'],
-  ]);
-  const buttons = [[12, 'up'], [13, 'down'], [14, 'left'], [15, 'right'], [0, 'confirm']];
-  const held = new Set();
   const probe = new URLSearchParams(location.search).has('probe');
   const read = async (path, type) => {
     const response = await fetch(path);
@@ -36,7 +32,11 @@
       read('./hud_particles.wgsl', 'text'), read('./NotoSansHebrew.ttf', 'arrayBuffer'),
     ]);
     const demo = await BrowserSandbox.create(canvas, hud, glow, particles, new Uint8Array(font), probe);
-    status.textContent = 'Drag the scene to rotate the cube. Click a panel or use arrows + Enter or a gamepad for the HUD.';
+    demo.set_shortcut_platform(navigator.userAgentData?.platform || navigator.platform || '');
+    const gamepads = new GamepadAdapter(demo, (detail) => {
+      canvas.dispatchEvent(new CustomEvent('fret-cue', {detail}));
+    });
+    status.textContent = 'Drag the scene to rotate the cube. Use arrows + Enter, or a gamepad D-pad or left stick + confirm, for the HUD.';
 
     const captured = new Map();
     const buttonMasks = [1, 4, 2, 8, 16, 32];
@@ -106,6 +106,7 @@
     }, {passive: false});
     function blur() {
       demo.window_focus(false);
+      gamepads.stopRumble();
       for (const id of captured.keys()) release(id);
     }
     window.addEventListener('blur', blur);
@@ -119,9 +120,10 @@
       if (!canvas.isConnected) { blur(); removal.disconnect(); }
     });
     removal.observe(document.documentElement, {childList: true, subtree: true});
-    canvas.addEventListener('keydown', (event) => {
-      if (keys.has(event.key) && demo.input(keys.get(event.key), false)) event.preventDefault();
-    });
+    window.addEventListener('gamepaddisconnected', (event) => gamepads.disconnect(event.gamepad.index));
+    for (const type of ['keydown', 'keyup']) {
+      canvas.addEventListener(type, (event) => routeKeyboardEvent(demo, event));
+    }
 
     let then = performance.now();
     let requestedWidth = 0;
@@ -142,21 +144,9 @@
       try {
         if (!canvas.isConnected) return;
         resize();
-        const pad = Array.from(navigator.getGamepads?.() ?? []).find((pad) => pad?.mapping === 'standard');
-        for (const [index, name] of buttons) {
-          if (pad?.buttons[index]?.pressed) {
-            if (!held.has(index)) demo.input(name, true);
-            held.add(index);
-          } else {
-            held.delete(index);
-          }
-        }
-        if (demo.take_rumble()) {
-          pad?.vibrationActuator?.playEffect?.('dual-rumble', {
-            duration: 80, strongMagnitude: .35, weakMagnitude: .12,
-          }).catch(() => {});
-        }
+        gamepads.poll(navigator.getGamepads?.() ?? [], !document.hidden && document.hasFocus());
         demo.frame((now - then) / 1000);
+        gamepads.deliverCues(now);
         then = now;
         requestAnimationFrame(render);
       } catch (error) {

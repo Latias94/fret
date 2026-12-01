@@ -10,6 +10,7 @@ mod hover;
 mod keyboard;
 mod keys;
 mod pointer;
+mod submenu;
 mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
@@ -18,7 +19,7 @@ pub use drag::{DragPreview, DragSession};
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keyboard::Keymap;
-pub use keys::PhysicalKey;
+pub use keys::{PhysicalKey, ShortcutPlatform};
 pub use world::{
     Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
     WorldUiQuad,
@@ -46,6 +47,10 @@ records! {
     #[serde(transparent)]
     /// Identifies one player or controller's navigation context in a tree.
     pub struct SeatId(pub u32);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    /// Identifies the input dispatch that emitted a group of actions.
+    pub struct TransactionId(pub u64);
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     /// Gamepad/keyboard directional navigation inputs.
@@ -85,7 +90,7 @@ records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub enum KeyCode {
         Character(SmolStr), Arrow(NavDirection), Tab, Enter, Escape, Space, Backspace, Delete,
-        Home, End, PageUp, PageDown, Function(u8), Modifier, Dead(Option<char>), Unidentified,
+        Home, End, PageUp, PageDown, Function(u8), ContextMenu, Modifier, Dead(Option<char>), Unidentified,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers, pub physical_key: Option<PhysicalKey> }
@@ -119,7 +124,12 @@ records! {
     /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
     #[non_exhaustive]
     pub enum UiAction {
-        Trigger { source: NodeId, action: ActionId, payload: Option<UiValue>, source_kind: ChangeSource },
+        Trigger {
+            source: NodeId, action: ActionId, payload: Option<UiValue>, source_kind: ChangeSource,
+            seat: SeatId, surface: NodeId, tx: TransactionId,
+            /// Surface-local opening point for a context menu request.
+            point: Option<[f32; 2]>,
+        },
         SetPath { source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource },
         /// A foreign source has no local node ID. Its identity travels in the payload.
         DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource },
@@ -152,19 +162,25 @@ records! {
     pub struct GestureSlop { pub mouse: f32, pub touch: f32 }
     #[derive(Clone, PartialEq, Copy, Eq)]
     #[non_exhaustive]
-    pub enum CueTrigger { Hover, Focus, Click, Disabled, ValueChange, Open, Close, DragStart, Drop, Boundary, }
+    pub enum CueTrigger {
+        Hover, Focus, Click, Disabled, ValueChange, Open, Close, DragStart, Drop, Boundary,
+        Navigate, Confirm, Cancel, Invalid, AnimationStart, AnimationCancel, AnimationMarker,
+    }
     #[derive(Clone, PartialEq, Eq, Hash)]
     pub struct CueId(pub SmolStr);
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
     pub enum HapticKind { #[default] None, Light, Medium, Heavy, }
-    #[derive(Clone, PartialEq, Eq)]
-    pub struct CueSpec { pub cue: CueId, pub haptic: HapticKind }
+    #[derive(Clone, PartialEq)]
+    pub struct CueSpec { pub cue: CueId, pub haptic: HapticKind, pub param: Option<f32> }
 
     #[derive(Clone, PartialEq)]
     pub struct UiCue {
         pub source: NodeId, pub trigger: CueTrigger, pub cue: CueId, pub haptic: HapticKind,
-        pub source_kind: ChangeSource, pub seat: SeatId, pub screen_pos: [f32; 2],
+        pub source_kind: ChangeSource, pub seat: SeatId, pub screen_pos: [f32; 2], pub param: Option<f32>,
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ScrollPhase { Started, Moved, Ended, Cancelled }
 
     #[derive(Clone, Default)]
     /// Interns action names into stable identifiers.
@@ -176,6 +192,28 @@ impl Default for GestureSlop {
         Self {
             mouse: 4.0,
             touch: 8.0,
+        }
+    }
+}
+
+impl UiCue {
+    fn with_spec(
+        source: NodeId,
+        trigger: CueTrigger,
+        source_kind: ChangeSource,
+        seat: SeatId,
+        screen_pos: [f32; 2],
+        spec: &CueSpec,
+    ) -> Self {
+        Self {
+            source,
+            trigger,
+            cue: spec.cue.clone(),
+            haptic: spec.haptic,
+            source_kind,
+            seat,
+            screen_pos,
+            param: spec.param,
         }
     }
 }
@@ -201,7 +239,7 @@ impl ActionInterner {
 
 impl PointerId {
     accessors! {
-        fn device(self) -> ActiveInputDevice = match self {
+        pub(crate) fn device(self) -> ActiveInputDevice = match self {
             Self::Mouse => ActiveInputDevice::Mouse,
             Self::Touch(_) | Self::Pen(_) => ActiveInputDevice::Touch,
             Self::Ray(_) => ActiveInputDevice::Ray3D,
@@ -299,7 +337,7 @@ macro_rules! input_events {
         #[derive(Debug, Clone, Copy)]
         pub enum PointerPhase { $($phase($($ty),+),)* }
         impl PointerPhase {
-            fn event(self) -> EventKind { match self { $(Self::$phase(..) => EventKind::$event,)* } }
+            fn event(self) -> EventKind { match self { $(Self::$phase(..) => input_events!(@kind $event),)* } }
             pub fn at(self, id: PointerId, point: [f32; 2]) -> InputEvent {
                 match self { $(Self::$phase($($arg),+) => InputEvent::$event { id, point, $($arg),+ },)* }
             }
@@ -313,6 +351,8 @@ macro_rules! input_events {
             }
         }
     };
+    (@kind TrackpadScroll) => { EventKind::Wheel };
+    (@kind $event:ident) => { EventKind::$event };
 }
 
 macro_rules! event_kinds {
@@ -338,6 +378,7 @@ event_kinds! {
     Click => "click", DoubleClick => "double-click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
     PointerEnter => "pointer-enter", PointerLeave => "pointer-leave", Wheel => "wheel", ContextMenu => "context-menu",
     KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
+    AnimationStart => "animation-start", AnimationCancel => "animation-cancel",
     AnimationEnd => "animation-end", TransitionEnd => "transition-end",
 }
 
@@ -347,6 +388,7 @@ input_events! {
         PointerDown => Down(button: PointerButton),
         PointerUp => Up(button: PointerButton),
         Wheel => Wheel(delta: [f32; 2], modifiers: Modifiers),
+        TrackpadScroll => TrackpadScroll(delta: [f32; 2], modifiers: Modifiers, phase: ScrollPhase),
     }
     other {
         PointerLeave { id: PointerId },
@@ -367,6 +409,17 @@ input_events! {
 }
 
 impl InputEvent {
+    /// Returns a finite, nonzero scroll delta in the surface's logical pixels.
+    pub fn scroll_delta(&self) -> Option<[f32; 2]> {
+        let delta = match *self {
+            Self::Wheel { delta, .. } => delta,
+            Self::TrackpadScroll { delta, phase, .. } if phase != ScrollPhase::Cancelled => delta,
+            _ => return None,
+        };
+        let delta = delta.map(|axis| if axis.is_finite() { axis } else { 0.0 });
+        (delta != [0.0; 2]).then_some(delta)
+    }
+
     pub fn seat(&self) -> SeatId {
         match *self {
             Self::Navigate { seat, .. }
@@ -434,7 +487,7 @@ records! {
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
-    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool, hit: Option<NodeId> }
+    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool, hit: Option<NodeId>, submenu_hover: Option<submenu::SubmenuHover> }
     #[derive(Default)]
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
@@ -449,6 +502,11 @@ records! {
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
+        action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
+        cue_origin: Option<(ChangeSource, SeatId)>,
+        keyboard_platform: ShortcutPlatform,
+        dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
+        context_points: SparseSecondaryMap<NodeId, (NodeId, u64, [f32; 2])>,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
@@ -503,7 +561,8 @@ impl UiTree {
             self.prune_input_node(id);
         };
         /// Enables collection of up to `capacity` pending cues. Zero disables collection.
-        /// Capacity is capped at 1024. Excess cues are dropped in arrival order.
+        /// Capacity is capped at 1024. Timeline markers retry when the queue is full.
+        /// Other new cues are dropped when the queue is full.
         pub fn set_cue_capacity(&mut self, capacity: usize) -> () = {
             self.input.cue_capacity = capacity.min(MAX_PENDING_CUES);
             if capacity == 0 { self.input.cues = Vec::new(); }
@@ -515,9 +574,17 @@ impl UiTree {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
             if self.input.cues.len() < self.input.cue_capacity {
-                self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, seat, screen_pos });
+                self.input.cues.push(UiCue::with_spec(source, trigger, source_kind, seat, screen_pos, cue));
             }
             true
+        };
+        pub(crate) fn try_emit_cue_spec(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource,
+            seat: SeatId, screen_pos: [f32; 2], cue: &CueSpec) -> bool = {
+            if self.input.cues.len() < self.input.cue_capacity {
+                self.input.cues.push(UiCue::with_spec(source, trigger, source_kind, seat, screen_pos, cue));
+                return true;
+            }
+            self.input.cue_capacity == 0
         };
         pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = self.input.cues.drain(..);
         pub fn emit_action(&mut self, action: UiAction) -> () = {
@@ -539,7 +606,7 @@ impl UiTree {
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
         pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () = self.input.actions.retain(keep);
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
-        pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.cues.is_empty();
+        pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.cues.is_empty() || self.has_dismiss_attempts();
         /// The enabled node activated by the most recent input dispatch.
         pub fn input_activation(&self) -> Option<NodeId> = self.input.activation;
         /// Controller that claimed the current key or directional navigation event.
@@ -615,13 +682,135 @@ impl UiTree {
             Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
         #[must_use]
         pub fn trigger(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource) -> bool =
+            self.trigger_for_seat(source, event, source_kind, self.event_seat());
+        #[must_use]
+        pub fn trigger_for_seat(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource, seat: SeatId) -> bool =
             self.event_action(source, event).is_some_and(|action| {
                 let payload = self.input.nodes.get(source).and_then(|node| node.event_argument.as_deref()).cloned();
-                self.emit_action(UiAction::Trigger { source, action, payload, source_kind });
+                self.emit_trigger(source, action, payload, source_kind, seat);
                 true
             });
         fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) -> () =
-            self.emit_action(UiAction::Trigger { source, action, payload: None, source_kind });
+            self.emit_trigger(source, action, None, source_kind, self.event_seat());
+        /// Originating seat while handling an input event, or the primary seat outside dispatch.
+        pub fn event_seat(&self) -> SeatId = self.input.action_origin.map_or(SeatId::PRIMARY, |(seat, _, _)| seat);
+        pub(crate) fn cue_origin(&self) -> (ChangeSource, SeatId) = self.input.cue_origin.unwrap_or_else(|| self.input.action_origin.map_or(
+            (ChangeSource::Programmatic, SeatId::PRIMARY), |(seat, _, _)| (self.active_input_device_for_seat(seat).source(), seat)));
+        pub fn context_menu_point(&self, surface: NodeId, source: NodeId) -> Option<[f32; 2]> = {
+            let &(owner, identity, point) = self.input.context_points.get(source)?;
+            (owner == surface && identity == self.semantics_id(source)).then_some(point)
+        };
+        pub(crate) fn pointer_point_in(&self, root: NodeId, id: PointerId) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
+            .find(|position| position.root == root && position.id == id).map(|position| position.point);
+    }
+
+    pub fn emit_trigger(
+        &mut self,
+        source: NodeId,
+        action: ActionId,
+        payload: Option<UiValue>,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) {
+        let (surface, tx) = self.trigger_origin(source);
+        self.emit_action(UiAction::Trigger {
+            source,
+            action,
+            payload,
+            source_kind,
+            seat,
+            surface,
+            tx,
+            point: None,
+        });
+    }
+
+    fn trigger_origin(&mut self, source: NodeId) -> (NodeId, TransactionId) {
+        let new_tx = || TransactionId(crate::tree::next_identity());
+        if let Some((_, surface, tx)) = &mut self.input.action_origin {
+            (*surface, *tx.get_or_insert_with(new_tx))
+        } else {
+            (self.interaction_root(source), new_tx())
+        }
+    }
+
+    /// Shares the input origin with controllers that continue handling the event after dispatch.
+    pub fn with_input_origin<T>(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if self
+            .input
+            .action_origin
+            .is_some_and(|(active_seat, active_surface, _)| {
+                (active_seat, active_surface) == (seat, surface)
+            })
+        {
+            return run(self);
+        }
+        let previous = self.input.action_origin.replace((seat, surface, None));
+        let result = run(self);
+        self.input.action_origin = previous;
+        result
+    }
+
+    /// Applies deferred state changes with their original input source and seat.
+    pub fn with_cue_origin<T>(
+        &mut self,
+        origin: (ChangeSource, SeatId),
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = self.input.cue_origin.replace(origin);
+        let result = run(self);
+        self.input.cue_origin = previous;
+        result
+    }
+
+    /// Routes a context menu invocation with its opening point in the presenting surface.
+    #[must_use]
+    pub fn trigger_context_menu(
+        &mut self,
+        source: NodeId,
+        source_kind: ChangeSource,
+        pointer_point: Option<[f32; 2]>,
+    ) -> bool {
+        let Some(action) = self.event_action(source, &EventKind::ContextMenu) else {
+            return false;
+        };
+        let (surface, tx) = self.trigger_origin(source);
+        let Some(point) = pointer_point
+            .or_else(|| self.context_menu_anchor(surface, source))
+            .filter(|point| point.iter().all(|value| value.is_finite()))
+        else {
+            return false;
+        };
+        self.input
+            .context_points
+            .insert(source, (surface, self.semantics_id(source), point));
+        let payload = self
+            .input
+            .nodes
+            .get(source)
+            .and_then(|node| node.event_argument.as_deref())
+            .cloned();
+        self.emit_action(UiAction::Trigger {
+            source,
+            action,
+            payload,
+            source_kind,
+            seat: self.event_seat(),
+            surface,
+            tx,
+            point: Some(point),
+        });
+        true
+    }
+
+    pub(crate) fn context_menu_anchor(&self, surface: NodeId, target: NodeId) -> Option<[f32; 2]> {
+        let bounds = self.visible_anchor_bounds(surface, target)?;
+        Some([bounds.x, bounds.y + bounds.height])
     }
     /// Emits a two-way update when the authoring policy accepts the edit.
     #[must_use]
@@ -655,6 +844,8 @@ impl UiTree {
             self.input.pointer_positions.retain(|pointer| pointer.root != id);
             self.input.gestures.remove_node(id);
             self.remove_tooltip(id);
+            self.input.context_points.remove(id);
+            self.remove_wheel_scroll_target(id);
             self.input.nodes.remove(id);
             self.input.drag_sources.remove(&id);
             self.input.drag_lifetimes.remove(&id);
@@ -710,7 +901,7 @@ impl UiTree {
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, seat, point));
         owner.is_some_and(|id| {
-            self.trigger(id, &EventKind::Click, source) || self.owns_activation(id)
+            self.trigger_for_seat(id, &EventKind::Click, source, seat) || self.owns_activation(id)
         }) || cue
             || editing
     }
@@ -726,6 +917,18 @@ impl UiTree {
     }
 
     fn dispatch_input(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        options: DispatchOptions<'_>,
+        hover: HoverTracking,
+    ) -> InputResponse {
+        self.with_input_origin(root, event.seat(), |tree| {
+            tree.route_input(root, event, options, hover)
+        })
+    }
+
+    fn route_input(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -753,15 +956,17 @@ impl UiTree {
         path.clear();
         let pointer = event.pointer();
         let window_blurred = matches!(event, InputEvent::WindowFocus(false));
-        let cancel_tooltip = matches!(
-            event,
-            InputEvent::PointerDown { .. }
-                | InputEvent::Wheel { .. }
-                | InputEvent::ExternalFileHover { .. }
-                | InputEvent::ExternalFileDrop { .. }
-                | InputEvent::KeyDown { .. }
-                | InputEvent::Cancel { .. }
-        );
+        let keyboard = matches!(event, InputEvent::KeyDown { .. });
+        let previous_focus = self.focused_for_seat(seat);
+        let cancel_tooltip = event.scroll_delta().is_some()
+            || matches!(
+                event,
+                InputEvent::PointerDown { .. }
+                    | InputEvent::ExternalFileHover { .. }
+                    | InputEvent::ExternalFileDrop { .. }
+                    | InputEvent::KeyDown { .. }
+                    | InputEvent::Cancel { .. }
+            );
         let mut response = if let Some(pointer) = pointer {
             self.pointer(root, pointer, &mut path, filters)
         } else {
@@ -812,12 +1017,18 @@ impl UiTree {
         } else {
             self.reconcile_active_pointer_hover();
         }
-        if primary {
-            if cancel_tooltip {
-                self.cancel_tooltip(root);
-            } else if !window_blurred && (pointer.is_some() || self.has_tooltip_work()) {
+        if cancel_tooltip {
+            let new_focus = self
+                .focused_for_seat(seat)
+                .filter(|&id| keyboard && Some(id) != previous_focus);
+            self.cancel_tooltip_except_focus(root, new_focus);
+            if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);
             }
+        } else if !window_blurred && (pointer.is_some() || self.has_tooltip_work()) {
+            let _ = self.tick_tooltips(root, 0.0);
+        }
+        if primary {
             response.pointer_lock = self.take_pointer_lock_request();
         }
         response

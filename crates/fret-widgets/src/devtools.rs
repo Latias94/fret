@@ -1,7 +1,7 @@
 //! Live `.fret` inspection and source editing.
 
 use fret_core::{
-    DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents, PointerId,
+    DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId,
     PseudoState, Transform2d, TreeError, UiAction, UiTree,
     behaviors::{Layer, LayerKind},
     input::KeyCode,
@@ -242,7 +242,7 @@ impl VisualInspector {
         let overlay_root = tree.spawn(
             NodeKind::Box,
             NodeStyle::default().with(|style| {
-                style.pointer_events = PointerEvents::None;
+                style.pointer_filter = PointerFilter::IgnoreTree;
                 style.width = Length::Percent(100.0);
                 style.height = Length::Percent(100.0);
                 style.direction = fret_core::layout::LayoutDirection::Ltr;
@@ -712,7 +712,7 @@ impl VisualInspector {
                 };
                 let status = match (
                     style.display == Display::None,
-                    style.pointer_events == PointerEvents::None,
+                    style.pointer_filter == PointerFilter::IgnoreTree,
                 ) {
                     (true, true) => " · display:none · pointer-filter:ignore-tree",
                     (true, false) => " · display:none",
@@ -1207,7 +1207,7 @@ fn mark_style(Mark { rect, fill, border }: Mark) -> NodeStyle {
         style.inset.top = Length::Px(rect.y);
         style.width = Length::Px(rect.width);
         style.height = Length::Px(rect.height);
-        style.pointer_events = PointerEvents::None;
+        style.pointer_filter = PointerFilter::IgnoreTree;
         style.background = fill;
         style.border_color = border;
         style.paint_border = Some(BorderWidths([1.0; 4]));

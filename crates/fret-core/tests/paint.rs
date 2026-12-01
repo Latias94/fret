@@ -144,7 +144,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     );
     let viewport = tree.spawn(
         NodeKind::Viewport {
-            texture: TextureId(2),
+            texture: Some(TextureId(2)),
             uv: fret_render::UvRect::FULL,
             interactive: true,
         },
@@ -222,12 +222,12 @@ fn pending_textures_and_materials_keep_the_fallback_and_accept_ready_handles() {
         ),
         (
             NodeKind::Viewport {
-                texture: TextureId(0),
+                texture: None,
                 uv: UvRect::FULL,
                 interactive: true,
             },
             NodeKind::Viewport {
-                texture: TextureId(1),
+                texture: Some(TextureId(1)),
                 uv: UvRect::FULL,
                 interactive: true,
             },
@@ -356,7 +356,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     );
     let viewport = tree.spawn(
         NodeKind::Viewport {
-            texture: TextureId(2),
+            texture: Some(TextureId(2)),
             uv: fret_render::UvRect::FULL,
             interactive: false,
         },
@@ -839,7 +839,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         NodeKind::Box,
         NodeStyle::default().with(|style| {
             style.shadow_blur = f32::INFINITY;
-            style.pointer_events = fret_core::PointerEvents::None;
+            style.pointer_filter = fret_core::PointerFilter::IgnoreTree;
         }),
     );
     let overlay = tree.spawn(

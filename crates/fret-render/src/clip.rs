@@ -282,6 +282,35 @@ impl ClipContour {
                 .is_none_or(|outer| outer.contains_point(point))
     }
 
+    /// Tests a local rectangle against the padding box and its rounded corner cutouts.
+    pub fn intersects_rect(self, rect: Rect) -> bool {
+        self.intersects_local_rect(rect)
+            && self
+                .outer_boundary()
+                .is_none_or(|outer| outer.intersects_local_rect(rect))
+    }
+
+    fn intersects_local_rect(self, rect: Rect) -> bool {
+        let Some(visible) = self.coarse_bounds(Affine2d::IDENTITY).intersection(rect) else {
+            return false;
+        };
+        if self.radii == [0.0; 4] {
+            return true;
+        }
+        let (rx, ry) = padding_radii(self.radii, self.insets);
+        let scale = padding_scale(self.bounds, rx, ry);
+        let right = visible.x + visible.width - self.bounds.x;
+        let bottom = visible.y + visible.height - self.bounds.y;
+        let left = self.bounds.x + self.bounds.width - visible.x;
+        let top = self.bounds.y + self.bounds.height - visible.y;
+        let dx = [right, left, left, right];
+        let dy = [bottom, bottom, top, top];
+        (0..4).all(|i| {
+            let (x, y) = (rx[i] * scale, ry[i] * scale);
+            dx[i] >= x || dy[i] >= y || (1.0 - dx[i] / x).powi(2) + (1.0 - dy[i] / y).powi(2) < 1.0
+        })
+    }
+
     fn contains_point(self, [x, y]: [f32; 2]) -> bool {
         let Rect {
             x: left,

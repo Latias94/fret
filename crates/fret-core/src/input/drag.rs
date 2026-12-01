@@ -8,7 +8,7 @@ use super::{
     PointerPhase, SeatId, UiAction, take_by,
 };
 use crate::{
-    NodeId, NodeKind, NodeStyle, PointerEvents, Transform2d, TreeId, UiTree,
+    NodeId, NodeKind, NodeStyle, PointerFilter, Transform2d, TreeId, UiTree,
     behaviors::{Interaction, Layer, LayerKind},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
@@ -153,7 +153,7 @@ impl UiTree {
                 .clone()
                 .map_or(NodeKind::Box, NodeKind::Text)
         });
-        style.pointer_events = PointerEvents::None;
+        style.pointer_filter = PointerFilter::IgnoreTree;
         style.focusable = false;
         style.tab_index = None;
         let pixels = |length| match length {

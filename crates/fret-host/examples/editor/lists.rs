@@ -45,12 +45,12 @@ impl VirtualRows {
     }
 
     fn input(&mut self, tree: &UiTree, event: Option<&InputEvent>, response: &mut InputResponse) {
-        if let (Some(InputEvent::Wheel { delta: [_, dy], .. }), Some(target)) =
-            (event, response.target)
-            && dy.is_finite()
+        if let (Some([_, dy]), Some(target)) =
+            (event.and_then(InputEvent::scroll_delta), response.target)
+            && dy != 0.0
             && successors(Some(target), |&node| tree.parent(node)).any(|node| node == self.panel)
         {
-            self.offset = (self.offset + f64::from(*dy)).clamp(0.0, self.limit());
+            self.offset = (self.offset + f64::from(dy)).clamp(0.0, self.limit());
             response.consumed = true;
         }
     }
@@ -449,4 +449,39 @@ fn text_style(tree: &mut UiTree, node: NodeId, size: f32, color: Color) {
             })))
         })
         .expect("list text style");
+}
+
+#[cfg(test)]
+#[test]
+fn editor_virtual_rows_scroll_with_wheel_and_precise_trackpad_deltas() {
+    use fret_core::PointerId;
+    use fret_core::input::{PointerPhase, ScrollPhase};
+
+    let mut tree = UiTree::new();
+    let panel = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let row = tree
+        .spawn_child(panel, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let mut rows = VirtualRows::new(panel, log_axis(9, false));
+    rows.height = 80.0;
+    let mut scroll = |phase: PointerPhase| {
+        let event = phase.at(PointerId::Mouse, [5.0, 5.0]);
+        let mut response = InputResponse {
+            target: Some(row),
+            ..Default::default()
+        };
+        rows.input(&tree, Some(&event), &mut response);
+        (rows.offset, response.consumed)
+    };
+    let trackpad = |dy, phase| PointerPhase::TrackpadScroll([0.0, dy], Default::default(), phase);
+    assert_eq!(
+        scroll(PointerPhase::Wheel([0.0, 20.0], Default::default())),
+        (20.0, true)
+    );
+    assert_eq!(scroll(trackpad(-3.5, ScrollPhase::Moved)), (16.5, true));
+    assert_eq!(scroll(trackpad(0.0, ScrollPhase::Ended)), (16.5, false));
+    assert_eq!(
+        scroll(trackpad(10.0, ScrollPhase::Cancelled)),
+        (16.5, false)
+    );
 }

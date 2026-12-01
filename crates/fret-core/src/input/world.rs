@@ -2,8 +2,8 @@ use fret_render::UiSurface;
 use smallvec::SmallVec;
 
 use super::{
-    DispatchOptions, HoverTracking, InputEvent, InputResponse, PointerButton, PointerId,
-    PointerPhase,
+    DispatchOptions, HoverTracking, InputEvent, InputResponse, Modifiers, PointerButton, PointerId,
+    PointerPhase, ScrollPhase,
 };
 use crate::{NodeId, SurfaceMapping, UiTree};
 
@@ -152,8 +152,8 @@ pub enum WorldPointerTarget<S> {
 
 impl UiTree {
     /// Offers a physical overlay event to the HUD. Letterbox bars pass fresh gestures through;
-    /// owned moves, releases and secondary gesture cancellations retain logical coordinates
-    /// even outside the content.
+    /// owned moves, releases and terminal scroll phases retain logical coordinates even
+    /// outside the content.
     #[must_use]
     pub fn dispatch_mapped_surface_pointer(
         &mut self,
@@ -176,6 +176,7 @@ impl UiTree {
                     .is_some_and(|capture| capture.surface == root)
                     || self.pointer_drag(pointer.id).is_some() && self.drag_surface() == Some(root)
             }
+            PointerPhase::TrackpadScroll(_, _, ScrollPhase::Ended | ScrollPhase::Cancelled) => true,
             _ => false,
         };
         let point = if owned {
@@ -192,6 +193,9 @@ impl UiTree {
             PointerPhase::Move(delta) => PointerPhase::Move(delta.map(|px| px / mapping.scale())),
             PointerPhase::Wheel(delta, modifiers) => {
                 PointerPhase::Wheel(delta.map(|px| px / mapping.scale()), modifiers)
+            }
+            PointerPhase::TrackpadScroll(delta, modifiers, phase) => {
+                PointerPhase::TrackpadScroll(delta.map(|px| px / mapping.scale()), modifiers, phase)
             }
             other => other,
         };
@@ -253,7 +257,10 @@ pub struct WorldPointerRouter<S> {
     ray_id: u32,
     buttons: SmallVec<[WorldPress<S>; 2]>,
     last: Option<(WorldPointerTarget<S>, [f32; 2])>,
+    phased_scroll: Option<ScrollRecipients<S>>,
 }
+
+type ScrollRecipients<S> = SmallVec<[(WorldPointerTarget<S>, [f32; 2]); 2]>;
 
 impl<S: Copy + Eq> WorldPointerRouter<S> {
     /// `ray_id` identifies this pointer on world panels, including during simultaneous touches.
@@ -263,6 +270,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             ray_id,
             buttons: SmallVec::new(),
             last: None,
+            phased_scroll: None,
         }
     }
 
@@ -285,7 +293,71 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
     /// Coincident panels are tried in slice order. Only a fresh down can acquire ownership.
     /// Motion follows the first held button, and each release follows its own press. Unclaimed
     /// chord presses and wheels can pass to the scene without changing the original owner.
+    /// An explicitly phased scroll settles every UI surface it visited, even after the ray leaves it.
     pub fn route(
+        &mut self,
+        phase: PointerPhase,
+        screen: [f32; 2],
+        ray: Ray3,
+        scene_distance: Option<f32>,
+        panels: &[WorldUiPanel<S>],
+        mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) -> Option<WorldPointerTarget<S>> {
+        let PointerPhase::TrackpadScroll(_, modifiers, scroll_phase) = phase else {
+            return self.route_pointer(phase, screen, ray, scene_distance, panels, dispatch);
+        };
+        if scroll_phase == ScrollPhase::Started {
+            self.cancel_scroll(&mut dispatch);
+            self.phased_scroll = Some(SmallVec::new());
+        }
+        let Some(mut recipients) = self.phased_scroll.take() else {
+            return self.route_pointer(phase, screen, ray, scene_distance, panels, dispatch);
+        };
+        let terminal = matches!(scroll_phase, ScrollPhase::Ended | ScrollPhase::Cancelled);
+        let result = self.route_pointer(
+            phase,
+            screen,
+            ray,
+            scene_distance,
+            panels,
+            |target, event| {
+                if target != WorldPointerTarget::Scene
+                    && let Some(pointer) = event.pointer()
+                {
+                    let known = recipients.iter().position(|(prior, _)| *prior == target);
+                    match (terminal, known) {
+                        (true, Some(index)) => {
+                            recipients.swap_remove(index);
+                        }
+                        (false, Some(index)) => recipients[index].1 = pointer.point,
+                        (false, None) => {
+                            recipients.push((target, pointer.point));
+                            if scroll_phase == ScrollPhase::Moved {
+                                let started = PointerPhase::TrackpadScroll(
+                                    [0.0; 2],
+                                    modifiers,
+                                    ScrollPhase::Started,
+                                );
+                                dispatch(target, started.at(pointer.id, pointer.point));
+                            }
+                        }
+                        (true, None) => {}
+                    }
+                }
+                dispatch(target, event)
+            },
+        );
+        if result.is_none() {
+            self.finish_scroll(recipients, ScrollPhase::Cancelled, modifiers, &mut dispatch);
+        } else if terminal {
+            self.finish_scroll(recipients, scroll_phase, modifiers, &mut dispatch);
+        } else {
+            self.phased_scroll = Some(recipients);
+        }
+        result
+    }
+
+    fn route_pointer(
         &mut self,
         phase: PointerPhase,
         screen: [f32; 2],
@@ -296,6 +368,15 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
     ) -> Option<WorldPointerTarget<S>> {
         use WorldPointerTarget::{Hud, Panel, Scene};
         let previous = self.owner();
+        if previous == Some(Scene)
+            && matches!(
+                phase,
+                PointerPhase::Wheel(..) | PointerPhase::TrackpadScroll(..)
+            )
+            && dispatch(Hud, self.event(Hud, phase, screen))
+        {
+            return Some(Hud);
+        }
         let released = match phase {
             PointerPhase::Up(button) => Some(
                 self.buttons
@@ -327,14 +408,21 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             let consumed = dispatch(target, self.event(target, phase, point));
             let (recipient, press_point) = if !consumed
                 && target != Scene
-                && matches!(phase, PointerPhase::Wheel(..) | PointerPhase::Down(_))
-            {
+                && matches!(
+                    phase,
+                    PointerPhase::Wheel(..)
+                        | PointerPhase::TrackpadScroll(..)
+                        | PointerPhase::Down(_)
+                ) {
                 dispatch(Scene, phase.at(self.pointer, screen));
                 (Scene, screen)
             } else {
                 (target, point)
             };
-            if !matches!(phase, PointerPhase::Wheel(..)) {
+            if !matches!(
+                phase,
+                PointerPhase::Wheel(..) | PointerPhase::TrackpadScroll(..)
+            ) {
                 for press in self
                     .buttons
                     .iter_mut()
@@ -465,8 +553,36 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         }
     }
 
+    fn finish_scroll(
+        &self,
+        recipients: ScrollRecipients<S>,
+        phase: ScrollPhase,
+        modifiers: Modifiers,
+        dispatch: &mut impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) {
+        let event = PointerPhase::TrackpadScroll([0.0; 2], modifiers, phase);
+        for (target, point) in recipients {
+            dispatch(target, self.event(target, event, point));
+        }
+    }
+
+    fn cancel_scroll(
+        &mut self,
+        dispatch: &mut impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) {
+        if let Some(recipients) = self.phased_scroll.take() {
+            self.finish_scroll(
+                recipients,
+                ScrollPhase::Cancelled,
+                Modifiers::default(),
+                dispatch,
+            );
+        }
+    }
+
     /// End a gesture on focus loss, platform capture loss, or an unprojectable captured ray.
     pub fn cancel(&mut self, mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool) {
+        self.cancel_scroll(&mut dispatch);
         if self.buttons.is_empty() {
             self.leave(dispatch);
             return;
@@ -501,6 +617,17 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         surface: WorldPointerTarget<S>,
         mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
     ) {
+        if let Some(recipients) = &mut self.phased_scroll
+            && let Some(index) = recipients.iter().position(|(target, _)| *target == surface)
+        {
+            let (_, point) = recipients.swap_remove(index);
+            let phase = PointerPhase::TrackpadScroll(
+                [0.0; 2],
+                Modifiers::default(),
+                ScrollPhase::Cancelled,
+            );
+            dispatch(surface, self.event(surface, phase, point));
+        }
         let hovered = self.last.is_some_and(|(target, _)| target == surface);
         let pressed = self.buttons.len();
         self.buttons.retain(|press| press.owner != surface);

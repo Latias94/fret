@@ -411,12 +411,35 @@ impl Widgets {
         event: InputEvent,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        tree.with_input_origin(root, event.seat(), |tree| {
+            self.dispatch_controls(tree, root, event, options)
+        })
+    }
+
+    fn dispatch_controls(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        event: InputEvent,
+        options: DispatchOptions<'_>,
+    ) -> InputResponse {
         use InputEvent::*;
         if !self.owns_tree(tree) {
             return InputResponse::default();
         }
         let action_start = tree.pending_actions().len();
         self.prune(tree);
+        if matches!(
+            event,
+            PointerDown { .. } | PointerMove { .. } | PointerUp { .. }
+        ) || event.scroll_delta().is_some()
+        {
+            for id in &self.ranges {
+                if let Some(Control::Range(control)) = self.controls.get(id) {
+                    control.refresh_linked_scrollbar(tree, *id);
+                }
+            }
+        }
         let seat = event.seat();
         let focus = tree.focused_for_seat(seat);
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
@@ -484,12 +507,15 @@ impl Widgets {
         {
             response.consumed |= self.activate(tree, root, id, source, seat);
         }
-        if matches!(event, PointerMove { id, .. } if !matches!(id, PointerId::Touch(_)))
+        if let PointerMove { id, point, .. } = event
+            && !matches!(id, PointerId::Touch(_))
             && captured.is_none()
             && tree.drag_session().is_none()
-            && let Some(target) = response.target
         {
-            self.menu_hover(tree, root, target, source, seat);
+            self.menu_bar_hover(tree, root, point, options.hit_filter, source, seat);
+            if let Some(target) = response.target {
+                self.menu_hover(tree, root, target, source, seat);
+            }
         }
         if let Some(id) = tree.input_control_key() {
             match &event {
@@ -583,7 +609,7 @@ impl Widgets {
                     tree,
                     id,
                     source,
-                    seat == SeatId::PRIMARY && modifiers.primary(),
+                    seat == SeatId::PRIMARY && tree.shortcut_platform().is_primary(modifiers),
                     seat == SeatId::PRIMARY && modifiers.shift,
                 )
             }
@@ -675,7 +701,7 @@ impl Widgets {
                     && control.focus_target(owner) == id
                 {
                     return control.can_edit(tree, root, owner, SeatId::PRIMARY)
-                        && numeric.is_some_and(|value| control.semantic_value(tree, owner, value));
+                        && control.semantic_value(tree, owner, action, numeric);
                 }
                 if matches!(self.number, Some((node, _)) if node == id)
                     || self.number_drafts.contains_key(&id)
@@ -732,7 +758,8 @@ pub(super) fn event_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
         | InputEvent::PointerUp { id, .. }
         | InputEvent::PointerMove { id, .. }
         | InputEvent::PointerCancel { id }
-        | InputEvent::Wheel { id, .. } => id.source(),
+        | InputEvent::Wheel { id, .. }
+        | InputEvent::TrackpadScroll { id, .. } => id.source(),
         _ => tree.active_input_device_for_seat(event.seat()).source(),
     }
 }

@@ -4,8 +4,8 @@ use bitflags::bitflags;
 use smallvec::SmallVec;
 
 use crate::{
-    DirtyFlags, NodeId, UiTree, lifecycle::Transition, observe::InvalidationCause,
-    semantics::SemanticsFlags as F,
+    ChangeSource, DirtyFlags, NodeId, SeatId, UiTree, lifecycle::Transition,
+    observe::InvalidationCause, semantics::SemanticsFlags as F,
 };
 
 bitflags! {
@@ -26,10 +26,24 @@ bitflags! {
         const INDETERMINATE = 1 << 11;
         const OPEN          = 1 << 12;
         const EXITING       = 1 << 13;
+        const ENGAGED       = 1 << 14;
     }
 }
 
 use PseudoState as P;
+
+/// A retained selector state and the interaction that produced it.
+#[derive(Debug, Clone, Copy)]
+pub struct PseudoChange {
+    pub state: PseudoState,
+    pub origin: (ChangeSource, SeatId),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PseudoWatch {
+    pub(crate) states: PseudoState,
+    pub(crate) pending: SmallVec<[PseudoChange; 2]>,
+}
 
 pub(crate) const SEMANTIC_STATES: [(P, F); 7] = [
     (P::DISABLED, F::DISABLED),
@@ -51,6 +65,23 @@ const FROM_SOURCES: P = INHERITED
 const SEMANTIC: P = FROM_SOURCES.union(P::FOCUSED).union(P::EXITING);
 
 impl UiTree {
+    /// Tracks changes to the state bits used by an authored selector on this node.
+    pub fn watch_pseudo(&mut self, id: NodeId, states: PseudoState) {
+        if states.is_empty() {
+            self.pseudo_watches.remove(id);
+        } else if self.kind(id).is_some()
+            && let Some(watch) = self.pseudo_watches.entry(id)
+        {
+            watch.or_default().states = states;
+        }
+    }
+
+    pub(crate) fn write_focus_pseudo(&mut self, id: NodeId, focus: PseudoState) {
+        let mask = P::FOCUSED | P::FOCUS_VISIBLE | P::ENGAGED;
+        let state = (self.pseudo_state(id) - mask) | (focus & mask);
+        self.write_pseudo(id, state);
+    }
+
     /// Sets local state. Authored semantics and ancestor state can also contribute effective bits.
     /// `FOCUS_WITHIN` follows the focus of all seats.
     pub fn set_pseudo_state(&mut self, id: NodeId, flags: P, enabled: bool) {
@@ -171,6 +202,15 @@ impl UiTree {
             self.pseudo.insert(id, state);
         }
         self.pseudo_dirty.insert(id);
+        let (source, seat) = self.cue_origin();
+        if let Some(watch) = self.pseudo_watches.get_mut(id)
+            && changed.intersects(watch.states)
+        {
+            watch.pending.push(PseudoChange {
+                state,
+                origin: (source, seat),
+            });
+        }
         let mut dirty = DirtyFlags::PAINT;
         dirty.set(DirtyFlags::A11Y, changed.intersects(SEMANTIC));
         self.invalidate(id, dirty, InvalidationCause::Interaction);
@@ -181,6 +221,15 @@ impl UiTree {
             && let Some(parent) = self.route_parent(id)
         {
             self.mark_semantics(parent);
+        }
+        if changed.contains(P::INVALID) && state.contains(P::INVALID) {
+            let _ = self.emit_cue(
+                id,
+                crate::CueTrigger::Invalid,
+                source,
+                seat,
+                self.center(id),
+            );
         }
         changed
     }

@@ -66,7 +66,7 @@ impl CurveOverlay {
                 && *previous != uv
             {
                 let viewport = NodeKind::Viewport {
-                    texture,
+                    texture: Some(texture),
                     uv,
                     interactive: *interactive,
                 };

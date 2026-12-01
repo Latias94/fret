@@ -3,8 +3,9 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{TextEditConfig, TextLayoutCache};
 use fret_core::{
-    ChangeSource, CommitPolicy, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, NodeStyle, PathId, UiAction, UiTree, Utf16Range, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, EditPhase, InputEvent, KeyBinding, KeyChord, KeyCode,
+    KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle, PathId, ShortcutPlatform,
+    UiAction, UiTree, Utf16Range, WriteBinding,
 };
 use fret_render::{DrawCmd, DrawList, Rect};
 
@@ -289,17 +290,102 @@ fn editing_reveals_the_caret_inside_an_outer_scroll_view() {
     assert!(tree.scroll_offset(root)[1] > 45.0);
 }
 
-#[cfg(target_os = "macos")]
+fn bind_shortcut(tree: &mut UiTree, key: KeyCode, modifiers: Modifiers) {
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Single(KeyStroke::logical(key, modifiers)),
+        context: None,
+        action: ActionId(9),
+        layer: 0,
+        allow_in_text_input: true,
+        repeat: true,
+    });
+}
+
+#[test]
+fn runtime_primary_selects_all_before_the_global_keymap() {
+    let mut tree = UiTree::new();
+    let input = editor(&mut tree, "abc", false, 190.0, 40.0);
+    let select_all = KeyCode::Character("a".into());
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        bind_shortcut(&mut tree, select_all.clone(), platform.primary_modifiers());
+    }
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        tree.set_shortcut_platform(platform);
+        assert!(tree.set_text_selection_utf16(input, [1; 2]));
+        key(
+            &mut tree,
+            input,
+            select_all.clone(),
+            platform.primary_modifiers(),
+        );
+        assert_eq!(
+            tree.selected_range_utf16(input),
+            Some(Utf16Range::new(0, 3))
+        );
+        assert!(tree.pending_actions().is_empty());
+    }
+}
+
 #[test]
 fn command_backspace_removes_only_the_prefix_of_the_visual_line() {
     let mut tree = UiTree::new();
+    tree.set_shortcut_platform(ShortcutPlatform::MacOs);
     let input = editor(&mut tree, "one\ntwo three", true, 190.0, 80.0);
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
     solve(&mut tree, &mut text);
+    let command = tree.shortcut_platform().primary_modifiers();
+    bind_shortcut(&mut tree, KeyCode::Backspace, command);
     assert!(tree.set_text_selection_utf16(input, [8; 2]));
-    key(&mut tree, input, KeyCode::Backspace, Modifiers::PRIMARY);
+    key(&mut tree, input, KeyCode::Backspace, command);
     assert_eq!(tree.text_edit(input).unwrap().draft(), "one\nthree");
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn cocoa_movement_and_deletion_use_the_editor_before_global_shortcuts() {
+    let mut tree = UiTree::new();
+    tree.set_shortcut_platform(ShortcutPlatform::MacOs);
+    let input = editor(&mut tree, "one\ntwo three", true, 190.0, 80.0);
+    let option = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let command = tree.shortcut_platform().primary_modifiers();
+    let ctrl = ShortcutPlatform::Control.primary_modifiers();
+    let left = KeyCode::Arrow(NavDirection::Left);
+    let right = KeyCode::Arrow(NavDirection::Right);
+    bind_shortcut(&mut tree, left.clone(), option);
+    bind_shortcut(&mut tree, right.clone(), command);
+    for letter in ["a", "b", "d", "e", "f", "h", "k", "n", "p"] {
+        bind_shortcut(&mut tree, KeyCode::Character(letter.into()), ctrl);
+    }
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+
+    let caret = |tree: &UiTree| tree.text_edit(input).unwrap().caret();
+    assert!(tree.set_text_selection_utf16(input, [9; 2]));
+    key(&mut tree, input, left, option);
+    assert_eq!(caret(&tree), 8);
+    key(&mut tree, input, right, command);
+    assert_eq!(caret(&tree), 13);
+
+    let cocoa = |tree: &mut UiTree, letter: &str| {
+        key(tree, input, KeyCode::Character(letter.into()), ctrl);
+    };
+    for (letter, offset) in [("a", 4), ("f", 5), ("p", 1), ("n", 5), ("b", 4), ("e", 13)] {
+        cocoa(&mut tree, letter);
+        assert_eq!(caret(&tree), offset, "Ctrl+{letter}");
+    }
+    cocoa(&mut tree, "h");
+    assert_eq!(tree.text_edit(input).unwrap().draft(), "one\ntwo thre");
+    assert!(tree.set_text_selection_utf16(input, [8; 2]));
+    cocoa(&mut tree, "d");
+    assert_eq!(tree.text_edit(input).unwrap().draft(), "one\ntwo hre");
+    cocoa(&mut tree, "k");
+    assert_eq!(tree.text_edit(input).unwrap().draft(), "one\ntwo ");
+    assert!(tree.pending_actions().is_empty());
 }
 
 #[test]

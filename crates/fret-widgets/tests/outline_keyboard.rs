@@ -476,51 +476,51 @@ fn interactive_selection_and_expansion_emit_keyed_actions() {
     let keys = UiValue::List([UiValue::Str("a".into())].into());
     assert!(ui.tree.set_focus_in(ui.root, row));
     ui.focus_after(KeyCode::Space, PLAIN, row);
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [
+    let check = |tree: &mut UiTree, path, value, action, payload| {
+        let actions: Vec<_> = tree.drain_actions().collect();
+        let [
+            write,
+            UiAction::Trigger {
+                source,
+                action: actual,
+                payload: Some(result),
+                source_kind: ChangeSource::Keyboard,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected a write and trigger, got {actions:?}");
+        };
+        assert_eq!(
+            *write,
             UiAction::SetPath {
                 source: outline,
-                path: PathId(55),
-                mode: EditMode::Absolute(keys.clone()),
+                path,
+                mode: EditMode::Absolute(value),
                 phase: EditPhase::Commit,
                 source_kind: ChangeSource::Keyboard,
-            },
-            UiAction::Trigger {
-                source: outline,
-                action: ActionId(57),
-                payload: Some(keys.clone()),
-                source_kind: ChangeSource::Keyboard,
-            },
-        ]
+            }
+        );
+        assert_eq!((*source, *actual, result), (outline, action, &payload));
+    };
+    check(
+        &mut ui.tree,
+        PathId(55),
+        keys.clone(),
+        ActionId(57),
+        keys.clone(),
     );
     ui.focus_after(KeyCode::Space, PLAIN, row);
     assert!(ui.tree.pending_actions().is_empty());
     ui.focus_after(KeyCode::Arrow(NavDirection::Right), PLAIN, row);
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
+    let expansion = UiValue::Object(std::sync::Arc::new(
         [
-            UiAction::SetPath {
-                source: outline,
-                path: PathId(56),
-                mode: EditMode::Absolute(keys),
-                phase: EditPhase::Commit,
-                source_kind: ChangeSource::Keyboard,
-            },
-            UiAction::Trigger {
-                source: outline,
-                action: ActionId(58),
-                payload: Some(UiValue::Object(std::sync::Arc::new(
-                    [
-                        ("key".into(), UiValue::Str("a".into())),
-                        ("expanded".into(), UiValue::Bool(true)),
-                    ]
-                    .into()
-                ))),
-                source_kind: ChangeSource::Keyboard,
-            },
+            ("key".into(), UiValue::Str("a".into())),
+            ("expanded".into(), UiValue::Bool(true)),
         ]
-    );
+        .into(),
+    ));
+    check(&mut ui.tree, PathId(56), keys, ActionId(58), expansion);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::layout::{
 };
 
 use super::{
-    CursorIcon, Dirty, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerEvents, STYLE_LAYOUT,
+    CursorIcon, Dirty, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerFilter, STYLE_LAYOUT,
     UiValue, update, update_sparse,
 };
 
@@ -286,8 +286,8 @@ style_columns! {
             parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid),
         overflow_x: Overflow [Dirty::ALL] = Overflow::Visible,
         overflow_y: Overflow [Dirty::ALL] = Overflow::Visible,
-        pointer_events: PointerEvents [PAINT_HIT.union(Dirty::A11Y)] = PointerEvents::Auto => "pointer-filter" =>
-            parse_enum!(v, PointerEvents, "pass" => Auto, "stop" => Stop, "ignore-self" => BoxNone, "ignore-tree" => None),
+        pointer_filter: PointerFilter [PAINT_HIT.union(Dirty::A11Y)] = PointerFilter::Pass => "pointer-filter" =>
+            parse_enum!(v, PointerFilter, "pass" => Pass, "stop" => Stop, "ignore-self" => IgnoreSelf, "ignore-tree" => IgnoreTree),
         z_index: i32 [PAINT_HIT] = 0 => "z-index" => v.pixel_scalar()? as i32,
         opacity: f32 [Dirty::PAINT] = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
         overscroll_behavior: OverscrollBehavior [Dirty::HIT] = OverscrollBehavior::Auto => "overscroll-behavior" =>
@@ -393,7 +393,7 @@ impl NodeStyle {
 
 impl NodeFlags {
     pub(crate) fn stops_passive_pointer(self) -> bool {
-        self.pointer_events == PointerEvents::Stop
+        self.pointer_filter == PointerFilter::Stop
     }
 
     pub(crate) fn clip_axes(self) -> [bool; 2] {
@@ -417,7 +417,7 @@ fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
 pub(super) struct StyleKeys {
     pub(super) order: (Display, i32, [bool; 2]),
     pub(super) hit: (
-        PointerEvents,
+        PointerFilter,
         Corners,
         BorderWidths,
         EdgeInsets,
@@ -431,7 +431,7 @@ impl StyleColumns {
         StyleKeys {
             order: (flags.display, flags.z_index, flags.clip_axes()),
             hit: (
-                flags.pointer_events,
+                flags.pointer_filter,
                 self.visual[id].corners,
                 self.painted_border(id, direction),
                 self.hit_slops.get(id).copied().unwrap_or(EdgeInsets::ZERO),

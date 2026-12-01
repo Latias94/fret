@@ -411,6 +411,8 @@ fn an_authored_modal_traps_focus_and_dismisses_through_its_binding() {
         )
         .consumed
     );
+    let attempt = tree.drain_dismiss_attempts().next().unwrap();
+    assert!(tree.resolve_dismiss_attempt(attempt, true));
     assert!(store.drain_actions(&mut tree).is_empty());
     assert_eq!(store.get(open), Some(&UiValue::Bool(false)));
     mount.flush(&mut tree, &mut store).unwrap();

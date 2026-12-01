@@ -228,6 +228,7 @@ impl DragNumber {
                     Some(CueSpec {
                         cue: CueId("editor/number".into()),
                         haptic: HapticKind::Light,
+                        param: None,
                     }),
                 );
                 Nodes { container, field }

@@ -1,0 +1,264 @@
+use fret_core::behaviors::Tooltip;
+use fret_core::input::PointerPhase;
+use fret_core::layout::{LayoutPass, Length, Position, ViewportMetrics};
+use fret_core::{
+    ActionId, EventKind, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, UiAction, UiTree,
+};
+use fret_render::Rect;
+
+fn box_at(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect, focusable: bool) -> NodeId {
+    let id = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.focusable = focusable;
+            style.width = Length::Px(rect.width);
+            style.height = Length::Px(rect.height);
+            if parent.is_some() {
+                style.position = Position::Absolute;
+                style.inset.start = Length::Px(rect.x);
+                style.inset.top = Length::Px(rect.y);
+            }
+        }),
+    );
+    if let Some(parent) = parent {
+        tree.append_child(parent, id).unwrap();
+    }
+    tree.node_mut(id).unwrap().set_bounds(rect).unwrap();
+    id
+}
+
+fn tooltip(tree: &mut UiTree, root: NodeId, x: f32) -> (NodeId, NodeId) {
+    let anchor = box_at(tree, Some(root), Rect::new(x, 10.0, 28.0, 18.0), true);
+    let content = box_at(tree, None, Rect::new(0.0, 0.0, 40.0, 16.0), false);
+    tree.set_tooltip(anchor, Some(Tooltip::new(content)))
+        .unwrap();
+    (anchor, content)
+}
+
+fn mouse(tree: &mut UiTree, root: NodeId, phase: PointerPhase, point: [f32; 2]) -> InputResponse {
+    tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default())
+}
+
+fn hover(tree: &mut UiTree, root: NodeId, point: [f32; 2]) -> InputResponse {
+    mouse(tree, root, PointerPhase::Move([8.0, 0.0]), point)
+}
+
+fn key(tree: &mut UiTree, root: NodeId, code: KeyCode, shift: bool) -> InputResponse {
+    tree.dispatch(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                code,
+                Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+            ),
+            repeat: false,
+        },
+        Default::default(),
+    )
+}
+
+#[test]
+fn tooltip_transfers_across_a_six_pixel_gap_within_the_warm_window() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (left, left_tip) = tooltip(&mut tree, root, 12.0);
+    let (right, right_tip) = tooltip(&mut tree, root, 46.0);
+
+    assert_eq!(hover(&mut tree, root, [25.0, 20.0]).target, Some(left));
+    assert!(!tree.tick_tooltips(root, 0.44));
+    assert!(tree.tick_tooltips(root, 0.02));
+    assert!(tree.layers().contains(left_tip));
+
+    assert_eq!(hover(&mut tree, root, [43.0, 20.0]).target, Some(root));
+    assert!(!tree.layers().contains(left_tip));
+    assert!(!tree.layers().contains(right_tip));
+    assert!(tree.has_active_animations());
+    let _ = tree.tick_animations(0.39);
+    assert_eq!(hover(&mut tree, root, [58.0, 20.0]).target, Some(right));
+    assert!(tree.layers().contains(right_tip));
+
+    assert_eq!(hover(&mut tree, root, [43.0, 20.0]).target, Some(root));
+    assert!(!tree.layers().contains(right_tip));
+    let _ = tree.tick_animations(0.401);
+    assert!(!tree.has_active_animations());
+    assert_eq!(hover(&mut tree, root, [25.0, 20.0]).target, Some(left));
+    assert!(!tree.layers().contains(left_tip));
+    assert!(tree.tick_tooltips(root, 0.46));
+    assert!(tree.layers().contains(left_tip));
+}
+
+#[test]
+fn tooltip_bridge_keeps_the_layer_open_and_passes_pointer_input_to_the_control_below() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| style.pointer_filter = PointerFilter::IgnoreSelf)
+        .unwrap();
+    let underlying = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(0.0, 36.0, 140.0, 64.0),
+        true,
+    );
+    let action = ActionId(7);
+    tree.set_event_actions(underlying, &[(EventKind::Click, action)]);
+    let (anchor, content) = tooltip(&mut tree, root, 24.0);
+
+    assert_eq!(hover(&mut tree, root, [35.0, 20.0]).target, Some(anchor));
+    assert!(tree.tick_tooltips(root, 0.46));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([140.0, 100.0])));
+    let popup = tree.visual_bounds(content).unwrap();
+    let midway = [35.0, (28.0 + popup.y) * 0.5];
+    assert_eq!(hover(&mut tree, root, midway).target, None);
+    assert!(tree.layers().contains(content));
+    assert!(!tree.pseudo_state(anchor).contains(PseudoState::HOVERED));
+    let _ = tree.tick_animations(0.0);
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerLeave {
+            id: PointerId::Mouse,
+        },
+        Default::default(),
+    );
+    assert!(!tree.layers().contains(content));
+    assert_eq!(hover(&mut tree, root, [35.0, 20.0]).target, Some(anchor));
+    assert!(tree.layers().contains(content));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([140.0, 100.0])));
+
+    let within_popup = [popup.x + 5.0, popup.y + 5.0];
+    assert_eq!(tree.hit_test(root, within_popup), Some(underlying));
+    assert_eq!(
+        hover(&mut tree, root, within_popup).target,
+        Some(underlying)
+    );
+    assert!(tree.layers().contains(content));
+    assert!(!tree.pseudo_state(content).contains(PseudoState::HOVERED));
+
+    assert_eq!(
+        hover(&mut tree, root, [110.0, within_popup[1]]).target,
+        Some(underlying)
+    );
+    assert!(!tree.layers().contains(content));
+    assert_eq!(hover(&mut tree, root, [35.0, 20.0]).target, Some(anchor));
+    assert!(tree.layers().contains(content));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([140.0, 100.0])));
+    assert_eq!(
+        hover(&mut tree, root, within_popup).target,
+        Some(underlying)
+    );
+    let primary = PointerButton::Primary;
+    assert!(mouse(&mut tree, root, PointerPhase::Down(primary), within_popup).consumed);
+    assert!(!tree.layers().contains(content));
+    assert!(mouse(&mut tree, root, PointerPhase::Up(primary), within_popup).consumed);
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::Trigger { source, action: fired, .. }]
+        if *source == underlying && *fired == action)
+    );
+}
+
+#[test]
+fn tab_opens_the_focused_tooltip_immediately_and_escape_suppresses_it() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (left, left_tip) = tooltip(&mut tree, root, 12.0);
+    let (right, right_tip) = tooltip(&mut tree, root, 46.0);
+
+    assert!(tree.set_focus_in(root, left));
+    assert!(!tree.focus_visible());
+    assert!(!tree.tick_tooltips(root, 0.46));
+    assert!(!tree.layers().contains(left_tip));
+
+    assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+    assert_eq!(tree.focused(), Some(right));
+    assert!(tree.focus_visible());
+    assert!(tree.layers().contains(right_tip));
+
+    let _ = key(&mut tree, root, KeyCode::Escape, false);
+    assert_eq!(tree.focused(), Some(right));
+    assert!(!tree.layers().contains(right_tip));
+    assert!(!tree.tick_tooltips(root, 1.0));
+
+    assert!(key(&mut tree, root, KeyCode::Tab, true).consumed);
+    assert_eq!(tree.focused(), Some(left));
+    assert!(tree.layers().contains(left_tip));
+    assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+    assert_eq!(tree.focused(), Some(right));
+    assert!(!tree.layers().contains(left_tip));
+    assert!(tree.layers().contains(right_tip));
+}
+
+#[test]
+fn focused_tooltip_and_anchored_popup_detach_in_the_round_corner() {
+    use fret_core::{
+        Transform2d,
+        behaviors::{Layer, LayerKind, PlacementTarget},
+        semantics::SemanticsActions,
+    };
+    use fret_render::Corners;
+
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 160.0, 120.0), false);
+    let clip = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(0.0, 0.0, 80.0, 80.0),
+        false,
+    );
+    tree.node_mut(clip)
+        .unwrap()
+        .edit_style(|style| {
+            style.clip_children = true;
+            style.corners = Corners::all(40.0);
+        })
+        .unwrap();
+    let anchor = box_at(&mut tree, Some(clip), Rect::new(18.0, 18.0, 4.0, 4.0), true);
+    let tip = box_at(&mut tree, None, Rect::new(0.0, 0.0, 40.0, 16.0), false);
+    let popup = box_at(&mut tree, None, Rect::new(0.0, 0.0, 36.0, 24.0), false);
+    tree.set_tooltip(anchor, Some(Tooltip::new(tip))).unwrap();
+    let layout =
+        |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    layout(&mut tree);
+    assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+    assert_eq!(tree.focused(), Some(anchor));
+    assert!(tree.layers().contains(tip));
+    tree.open_layer(
+        root,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::Anchor(anchor));
+            layer.hide_when_detached = true;
+        }),
+    )
+    .unwrap();
+    layout(&mut tree);
+    assert!(tree.layer_placement(popup).is_some());
+    assert!(tree.layer_placement(tip).is_some());
+    let translate = |tree: &mut UiTree, value| {
+        tree.node_mut(anchor)
+            .unwrap()
+            .set_transform(Transform2d {
+                translate: [value; 2],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    translate(&mut tree, -17.0);
+    tree.reconcile_pointer_hover(root);
+    assert!(!tree.layers().contains(popup));
+    assert!(!tree.layers().contains(tip));
+    assert_eq!(
+        tree.visual_bounds(anchor),
+        Some(Rect::new(1.0, 1.0, 4.0, 4.0))
+    );
+    assert_eq!(tree.focused(), Some(anchor));
+    assert!(!tree.tick_tooltips(root, 0.5));
+    assert!(!tree.run_semantic_navigation(root, anchor, SemanticsActions::SHOW_TOOLTIP, None));
+
+    translate(&mut tree, -9.0);
+    assert!(tree.tick_tooltips(root, 0.0));
+    assert!(tree.layers().contains(tip));
+}

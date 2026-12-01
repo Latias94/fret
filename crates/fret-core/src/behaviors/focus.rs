@@ -8,12 +8,15 @@ use smol_str::SmolStr;
 use super::{LayerKind, rect_axes};
 use crate::tree::style::NodeFlags;
 use crate::{
-    ActiveInputDevice, NodeId, PseudoState, SeatId, UiTree,
-    input::{ChangeSource, CueTrigger, NavDirection},
+    ActionId, ActiveInputDevice, NodeId, PseudoState, SeatId, UiTree,
+    input::{ChangeSource, CueTrigger},
     tree::{accessors, records},
 };
 
+mod navigation;
 mod seats;
+pub use navigation::{NavTrap, SpatialNav};
+pub use seats::ControllerGlyphFamily;
 use seats::FocusSeats;
 
 records! {
@@ -24,8 +27,12 @@ records! {
     #[derive(Default, Clone, Copy)]
     pub struct FocusRecovery { pub target: Option<NodeId>, }
     #[derive(Default, Clone, PartialEq, Eq)]
-    pub enum NavTarget { #[default] Auto, Block, Node(NodeId), Key(SmolStr), }
-    #[derive(Default)]
+    pub enum NavTarget {
+        #[default] Auto, Block, Node(NodeId), Key(SmolStr),
+        /// Identifies a neighbor by its click action within the focus scope.
+        Action(ActionId),
+    }
+    #[derive(Default, Clone, PartialEq, Eq)]
     pub struct NavNeighbors { pub up: NavTarget, pub down: NavTarget, pub left: NavTarget, pub right: NavTarget, }
     #[derive(Default)]
     pub struct FocusScope {
@@ -37,6 +44,7 @@ records! {
     struct FocusRules {
         scope: Option<FocusScope>, roving_members: FxHashSet<NodeId>,
         recovery: Option<NodeId>, neighbors: Option<NavNeighbors>,
+        nav_trap: NavTrap, forward: Option<NavTarget>,
     }
     #[derive(Default)]
     pub(crate) struct FocusState {
@@ -82,31 +90,6 @@ impl RovingFocus {
     }
 }
 
-#[derive(Debug)]
-pub struct SpatialNav;
-impl SpatialNav {
-    /// Scores candidates by perpendicular band overlap, then by forward and lateral distances.
-    pub fn score(from: Rect, to: Rect, direction: NavDirection) -> Option<(bool, f32)> {
-        let project = |r: Rect| match direction {
-            NavDirection::Right => (r.x, r.x + r.width, r.y, r.y + r.height),
-            NavDirection::Left => (-r.x - r.width, -r.x, r.y, r.y + r.height),
-            NavDirection::Down => (r.y, r.y + r.height, r.x, r.x + r.width),
-            NavDirection::Up => (-r.y - r.height, -r.y, r.x, r.x + r.width),
-        };
-        let (a, b, c, d) = project(from);
-        let (p, q, r, s) = project(to);
-        if ![a, b, c, d, p, q, r, s].into_iter().all(f32::is_finite)
-            || p.midpoint(q) <= a.midpoint(b)
-        {
-            return None;
-        }
-        let forward = (p - b).max(0.0);
-        let lateral = c.midpoint(d) - r.midpoint(s);
-        let score = forward * forward + lateral * lateral;
-        score.is_finite().then_some((r >= d || c >= s, score))
-    }
-}
-
 impl UiTree {
     accessors! {
         pub(crate) fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> = successors(Some(node), |&id| self.route_parent(id));
@@ -140,8 +123,8 @@ impl UiTree {
             if let Some(id) = id { let _ = self.set_focus_for_seat(self.interaction_root(id), SeatId::PRIMARY, id); }
             else { self.clear_focus_for_seat(SeatId::PRIMARY); }
         };
-        pub(crate) fn focus_layer(&mut self, surface: NodeId, scope: NodeId, seat: SeatId, allowed: impl Fn(NodeId) -> bool) -> () = {
-            let eligible = |id| allowed(id) && self.can_interact_for_seat(surface, seat, id, Interaction::Restore);
+        pub(crate) fn focus_layer(&mut self, surface: NodeId, scope: NodeId, seat: SeatId, allowed: impl Fn(&Self, NodeId) -> bool) -> () = {
+            let eligible = |id| self.is_restorable_focus(surface, seat, id, &|id| allowed(self, id));
             let remembered = self.focus_scope(scope).and_then(|rule| {
                 if seat == SeatId::PRIMARY { rule.last_focused }
                 else { self.focus.seats.get(seat)?.remembered.get(&scope).copied().filter(|_| rule.remember_last) }
@@ -180,6 +163,21 @@ impl UiTree {
                 self.prune_focus_rules(id);
             }
         };
+        /// Contains automatic spatial navigation on the selected axes at this node's edge.
+        pub fn set_nav_trap(&mut self, id: NodeId, axes: NavTrap) -> () = {
+            if let Some(rules) = self.focus_rules_mut(id, !axes.is_empty()) {
+                rules.nav_trap = axes;
+                self.prune_focus_rules(id);
+            }
+        };
+        /// Forwards focus to an eligible descendant. `None` clears forwarding.
+        pub fn set_forward_focus(&mut self, id: NodeId, target: Option<NavTarget>) -> () = {
+            let target = target.filter(|target| !matches!(target, NavTarget::Auto | NavTarget::Block));
+            if let Some(rules) = self.focus_rules_mut(id, target.is_some()) {
+                rules.forward = target;
+                self.prune_focus_rules(id);
+            }
+        };
         fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = self.focus.rules.get(&id)?.scope.as_ref();
         fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
     }
@@ -195,7 +193,11 @@ impl UiTree {
 
     fn prune_focus_rules(&mut self, id: NodeId) {
         if self.focus.rules.get(&id).is_some_and(|rules| {
-            rules.scope.is_none() && rules.recovery.is_none() && rules.neighbors.is_none()
+            rules.scope.is_none()
+                && rules.recovery.is_none()
+                && rules.neighbors.is_none()
+                && rules.nav_trap.is_empty()
+                && rules.forward.is_none()
         }) {
             self.focus.rules.remove(&id);
         }
@@ -272,7 +274,9 @@ impl UiTree {
             && self.focus_surface(seat) != Some(root)
             && (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
         {
-            self.focus.seats.get_mut(seat).surface = Some(root);
+            let focus = self.focus.seats.get_mut(seat);
+            focus.surface = Some(root);
+            focus.manifold = None;
         }
     }
 
@@ -282,8 +286,12 @@ impl UiTree {
             return false;
         }
         focus.visible = device.focus_visible();
+        focus.engaged = false;
+        focus.manifold = None;
         if let Some(id) = focus.target {
-            self.refresh_focus_pseudo(id);
+            self.with_cue_origin((self.cue_origin().0, seat), |tree| {
+                tree.refresh_focus_pseudo(id);
+            });
         }
         true
     }
@@ -307,6 +315,11 @@ impl UiTree {
         if id.is_some_and(|id| !self.can_interact_for_seat(root, seat, id, intent)) {
             return false;
         }
+        let id = id.map(|id| {
+            self.forwarded_focus(id, &|target| {
+                self.can_interact_for_seat(root, seat, target, intent)
+            })
+        });
         let primary = seat == SeatId::PRIMARY;
         let live_root = self.kind(root).is_some();
         let focus = self.focus.seats.get_mut(seat);
@@ -320,59 +333,74 @@ impl UiTree {
             ChangeSource::Programmatic
         };
         let changed = old != id;
+        if changed || cause != FocusCause::Navigated {
+            focus.manifold = None;
+        }
         if changed {
-            self.move_focus_within(old, id, 1);
-            if primary {
-                self.reset_key_chord();
-            }
-            if let Some(old) = old {
-                self.refresh_focus_pseudo(old);
-                if primary {
-                    self.blur_text(old, source);
-                }
-                let history = &mut self.focus.seats.get_mut(seat).history;
-                history.retain(|id| *id != old);
-                if history.len() == history.inline_size() {
-                    history.remove(0);
-                }
-                history.push(old);
-            }
+            focus.engaged = false;
         }
-        if let Some(id) = id {
-            self.refresh_focus_pseudo(id);
-            if changed && primary {
-                self.reset_caret_blink(id);
-            }
+        self.with_cue_origin((source, seat), |tree| {
             if changed {
-                self.remember_focus(seat, id);
-                let _ = self.emit_cue(id, CueTrigger::Focus, source, seat, self.center(id));
+                tree.move_focus_within(old, id, 1);
+                if primary {
+                    tree.reset_key_chord();
+                }
+                if let Some(old) = old {
+                    tree.refresh_focus_pseudo(old);
+                    if primary {
+                        tree.blur_text(old, source);
+                    }
+                    let history = &mut tree.focus.seats.get_mut(seat).history;
+                    history.retain(|id| *id != old);
+                    if history.len() == history.inline_size() {
+                        history.remove(0);
+                    }
+                    history.push(old);
+                }
             }
-            if primary && (changed || cause == FocusCause::Pointer) {
-                self.focus_text(root, id);
+            if let Some(id) = id {
+                tree.refresh_focus_pseudo(id);
+                if changed && primary {
+                    tree.reset_caret_blink(id);
+                }
+                if changed {
+                    tree.remember_focus(seat, id);
+                    let point = tree.center(id);
+                    let _ = tree.emit_cue(id, CueTrigger::Focus, source, seat, point);
+                    if cause == FocusCause::Navigated {
+                        let _ = tree.emit_cue(id, CueTrigger::Navigate, source, seat, point);
+                    }
+                }
+                if primary && (changed || cause == FocusCause::Pointer) {
+                    tree.focus_text(root, id);
+                }
+                if (changed || cause == FocusCause::Navigated)
+                    && let Some(bounds) = tree.bounds(id)
+                {
+                    tree.reveal_in_scroll_ancestors(root, id, bounds);
+                }
             }
-            if (changed || cause == FocusCause::Navigated)
-                && let Some(bounds) = self.bounds(id)
-            {
-                self.reveal_in_scroll_ancestors(root, id, bounds);
-            }
-        }
+        });
         true
     }
 
     fn refresh_focus_pseudo(&mut self, id: NodeId) {
-        let mut focused = false;
-        let mut visible = false;
+        let mut state = PseudoState::empty();
         for (_, seat) in self
             .focus
             .seats
             .iter()
             .filter(|(_, seat)| seat.target == Some(id))
         {
-            focused = true;
-            visible |= seat.visible;
+            state.insert(PseudoState::FOCUSED);
+            if seat.visible {
+                state.insert(PseudoState::FOCUS_VISIBLE);
+            }
+            if seat.engaged {
+                state.insert(PseudoState::ENGAGED);
+            }
         }
-        self.set_pseudo_state(id, PseudoState::FOCUSED, focused);
-        self.set_pseudo_state(id, PseudoState::FOCUS_VISIBLE, visible);
+        self.write_focus_pseudo(id, state);
     }
 
     fn remember_focus(&mut self, seat: SeatId, id: NodeId) {
@@ -436,7 +464,9 @@ impl UiTree {
             self.focused_for_seat(seat).filter(|&id| self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                 .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)) || self.top_popover(root, Some(id)).is_some())
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
-                .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
+                .and_then(|id| self.scopes(id).find(|&(scope, rule)| rule.trap
+                    && (self.is_within(scope, root) || self.layers.surface(self.routed_root(scope)) == Some(root))))
+                .map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeFlags> =
             self.styles.flags.get(id).filter(|_| self.eligibility(id).is_focus_eligible());
@@ -452,8 +482,6 @@ impl UiTree {
             let (scope, current, trap) = self.navigation(root, SeatId::PRIMARY);
             self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, SeatId::PRIMARY, &|id| self.can_interact_in(root, id, Interaction::Focus))) || trap
         };
-        fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> = self.ancestors(node)
-            .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles.flags[id].scrolls());
     }
     fn nearest_focus(
         &self,
@@ -503,6 +531,22 @@ impl UiTree {
             self.restore_focus(root, seat, old, old, reset);
         }
     }
+
+    pub(super) fn is_restorable_focus(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+        id: NodeId,
+        allowed: &impl Fn(NodeId) -> bool,
+    ) -> bool {
+        let can_restore = |id| self.can_interact_for_seat(root, seat, id, Interaction::Restore);
+        if !allowed(id) || !can_restore(id) {
+            return false;
+        }
+        let target = self.forwarded_focus(id, &can_restore);
+        target == id || allowed(target)
+    }
+
     pub(super) fn restore_focus(
         &mut self,
         root: NodeId,
@@ -540,12 +584,14 @@ impl UiTree {
                     && !self.is_within(id, unavailable)
                     && exhausted_scope.is_none_or(|old| !self.is_within(id, old))
                     && self.is_within(id, scope)
-                    && rule.is_none_or(|rule| !rule.roving || rule.tab_order.contains(&id))
-                    && self.can_interact_for_seat(root, seat, id, Interaction::Restore)
+            };
+            let eligible = |id| {
+                rule.is_none_or(|rule| !rule.roving || rule.tab_order.contains(&id))
+                    && self.is_restorable_focus(root, seat, id, &allowed)
             };
             next = explicit
-                .filter(|&id| allowed(id))
-                .or_else(|| self.nearest_focus(allowed, distance))
+                .filter(|&id| eligible(id))
+                .or_else(|| self.nearest_focus(eligible, distance))
                 .or_else(|| {
                     self.focus
                         .seats
@@ -554,9 +600,9 @@ impl UiTree {
                         .iter()
                         .rev()
                         .copied()
-                        .find(|&id| allowed(id))
+                        .find(|&id| eligible(id))
                 })
-                .or_else(|| (self.is_modal_container(scope) && allowed(scope)).then_some(scope));
+                .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope));
             if next.is_some() || scope == boundary || !rule.is_some_and(|r| r.roving && !r.trap) {
                 break;
             }
@@ -591,8 +637,8 @@ impl UiTree {
                 let available = |child| {
                     self.is_within(child, id)
                         && self.available_style(child).is_some()
-                        && self.can_focus(child)
                         && eligible(child)
+                        && (self.can_focus(child) || self.forwarded_focus(child, eligible) != child)
                 };
                 if scope.roving {
                     let active = if seat == SeatId::PRIMARY {
@@ -621,7 +667,9 @@ impl UiTree {
                     }
                 }
             } else {
-                visit(id, rank, (self.can_focus(id) && eligible(id)).then_some(id));
+                let tab_stop =
+                    self.can_focus(id) && eligible(id) && self.forwarded_focus(id, eligible) == id;
+                visit(id, rank, tab_stop.then_some(id));
                 pending.extend(self.inline_children(id).rev());
             }
         }
@@ -645,7 +693,16 @@ impl UiTree {
                     if rules.roving {
                         Some((node, node))
                     } else {
-                        rules.tab_order.contains(&id).then_some((id, node))
+                        rules
+                            .tab_order
+                            .iter()
+                            .copied()
+                            .find(|&member| {
+                                member == id
+                                    || (self.is_within(id, member)
+                                        && self.forwarded_focus(member, eligible) == id)
+                            })
+                            .map(|member| (member, node))
                     }
                 })
                 .last()
@@ -670,85 +727,6 @@ impl UiTree {
         });
         best.map(|(_, id)| id)
             .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope))
-    }
-    pub(crate) fn spatial_focus(
-        &mut self,
-        root: NodeId,
-        seat: SeatId,
-        direction: NavDirection,
-    ) -> bool {
-        let (scope, current, trap) = self.navigation(root, seat);
-        let Some(from) = current else {
-            let next = self.tab_candidate(scope, None, false, true, seat, &|id| {
-                self.can_interact_for_seat(root, seat, id, Interaction::Focus)
-            });
-            return self.navigate_to(root, seat, next) || trap;
-        };
-        if self.interactive_viewport(from) {
-            return false;
-        }
-        let mut cursor = from;
-        for _ in 0..4 {
-            let Some(links) = self
-                .focus
-                .rules
-                .get(&cursor)
-                .and_then(|r| r.neighbors.as_ref())
-            else {
-                break;
-            };
-            let link = match direction {
-                NavDirection::Up => &links.up,
-                NavDirection::Down => &links.down,
-                NavDirection::Left => &links.left,
-                NavDirection::Right => &links.right,
-            };
-            let target = match link {
-                NavTarget::Auto => break,
-                NavTarget::Block => return true,
-                NavTarget::Node(id) => Some(*id),
-                NavTarget::Key(key) => self
-                    .focus
-                    .candidates
-                    .iter()
-                    .copied()
-                    .filter(|&id| self.key(id) == Some(key) && self.is_within(id, scope))
-                    .min(),
-            };
-            let Some(target) = target.filter(|&id| id != from && self.is_within(id, scope)) else {
-                break;
-            };
-            if self.is_focusable(target, scope, root, seat)
-                && self.spatial_bounds(target, from).is_some()
-            {
-                return self.navigate_to(root, seat, Some(target));
-            }
-            cursor = target;
-        }
-        let from_bounds = self.visual_bounds(from).unwrap_or_default();
-        let search = |scope| {
-            self.nearest_focus(
-                |id| id != from && self.is_focusable(id, scope, root, seat),
-                |id| SpatialNav::score(from_bounds, self.spatial_bounds(id, from)?, direction),
-            )
-        };
-        let next = self
-            .scroll_parent(from, Some(scope))
-            .and_then(search)
-            .or_else(|| search(scope));
-        self.navigate_to(root, seat, next) || trap
-    }
-
-    fn spatial_bounds(&self, node: NodeId, from: NodeId) -> Option<Rect> {
-        let bounds = self.bounds(node)?.outset(
-            self.styles
-                .painted_border(node, self.layout.direction(node))
-                .sanitized(),
-            0.0,
-        );
-        self.visible_rect_except(node, bounds, |parent| {
-            self.styles.flags[parent].scrolls() && self.is_within(from, parent)
-        })
     }
     fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
         next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id))
@@ -840,10 +818,15 @@ mod tests {
         tree.set_focus_scope(node, Some(FocusScope::default()));
         tree.set_focus_recovery(node, FocusRecovery { target: Some(node) });
         tree.set_nav_neighbors(node, Some(NavNeighbors::default()));
+        tree.set_nav_trap(node, NavTrap::VERTICAL);
+        tree.set_forward_focus(node, Some(NavTarget::Key("child".into())));
         tree.set_focus_scope(node, None);
         tree.set_focus_recovery(node, FocusRecovery::default());
         assert!(tree.focus.rules[&node].neighbors.is_some());
         tree.set_nav_neighbors(node, None);
+        tree.set_nav_trap(node, NavTrap::empty());
+        assert!(tree.focus.rules[&node].forward.is_some());
+        tree.set_forward_focus(node, None);
         assert!(tree.focus.rules.is_empty());
     }
 }

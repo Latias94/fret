@@ -374,6 +374,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         Some(CueSpec {
             cue: CueId("bounce".into()),
             haptic: HapticKind::None,
+            param: None,
         }),
     );
     tree.set_focus(Some(first));

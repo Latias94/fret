@@ -4,7 +4,7 @@ use fret_core::layout::{Display, EdgeInsets, GridTrack, Length, Overflow};
 use fret_core::semantics::{A11yChange, SemanticsRole};
 use fret_core::{
     ActionId, ChangeSource, DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerEvents, PointerId, PseudoState, UiAction, UiTree, UiValue,
+    PointerFilter, PointerId, PseudoState, UiAction, UiTree, UiValue,
 };
 use fret_render::{Color, Icon, IconPath, IconStyle, Rect};
 
@@ -49,18 +49,18 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     tree.clear_dirty();
     assert!(a11y.pull(&tree).unwrap().any(|(id, _)| id == root));
     let mut style = tree.style(root).unwrap();
-    style.pointer_events = PointerEvents::BoxNone;
+    style.pointer_filter = PointerFilter::IgnoreSelf;
     tree.node_mut(root)
         .and_then(|mut node| node.set_style(style.clone()))
         .unwrap();
     assert_eq!(tree.hit_test(root, [2.0, 5.0]), None);
     assert_eq!(tree.hit_test(root, [15.0, 5.0]), Some(child));
-    style.pointer_events = PointerEvents::None;
+    style.pointer_filter = PointerFilter::IgnoreTree;
     tree.node_mut(root)
         .and_then(|mut node| node.set_style(style.clone()))
         .unwrap();
     assert_eq!(tree.hit_test(root, [15.0, 5.0]), None);
-    style.pointer_events = PointerEvents::Auto;
+    style.pointer_filter = PointerFilter::Pass;
     style.clip_children = true;
     tree.node_mut(root)
         .and_then(|mut node| node.set_style(style))
@@ -136,15 +136,16 @@ fn hit_test_and_action_dispatch_work_without_closures() {
     assert_eq!(tree.focused(), Some(btn));
     let actions: Vec<_> = tree.drain_actions().collect();
     assert_eq!(actions.len(), 1);
-    assert_eq!(
+    assert!(matches!(
         actions[0],
         UiAction::Trigger {
-            source: btn,
+            source,
             action: ActionId(7),
             payload: None,
             source_kind: ChangeSource::Mouse,
-        }
-    );
+            ..
+        } if source == btn
+    ));
 }
 
 #[test]
@@ -202,29 +203,31 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
     let changed = tree.drain_pseudo_dirty(|_| true).collect::<Vec<_>>();
     assert!(changed.contains(&parent) && changed.contains(&leaf));
     assert!(!tree.pseudo_state(leaf).contains(PseudoState::ACTIVE));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
-            source: root,
+            source,
             action: ActionId(7),
             payload: None,
             source_kind: ChangeSource::Mouse,
-        }]
-    );
+            ..
+        }] if *source == root
+    ));
 
     tree.set_focus(None);
     tree.set_click_action(leaf, Some(ActionId(8)));
     assert_eq!(click(&mut tree, root, 5.0, 5.0), Some(leaf));
     assert_eq!(tree.focused(), Some(parent));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
-            source: leaf,
+            source,
             action: ActionId(8),
             payload: None,
             source_kind: ChangeSource::Mouse,
-        }]
-    );
+            ..
+        }] if *source == leaf
+    ));
 }
 
 #[test]

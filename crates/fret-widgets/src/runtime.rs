@@ -28,9 +28,22 @@ impl UiSurfaceRuntime<'_> {
         self.step_with_measure(input, mounts, |_, _, _, _, _| Size::ZERO)
     }
 
+    /// Runs the default embedded frame and includes application paint in its retained draw stream.
+    pub fn step_with_overlay<'mount>(
+        self,
+        input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        overlay: &mut dyn PaintOverlay,
+    ) -> Result<SurfaceFrameResult, BlueprintError> {
+        self.step_with_layout(input, mounts, |input, tree, text| {
+            input.layout(tree, text);
+            Some(overlay)
+        })
+    }
+
     /// Flushes mounted controls and retained values before layout and paint.
     pub fn step_with_measure<'mount>(
-        mut self,
+        self,
         input: SurfaceFrameInput,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         measure: impl FnMut(
@@ -41,12 +54,25 @@ impl UiSurfaceRuntime<'_> {
             Size<AvailableSpace>,
         ) -> Size<f32>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
-        input.publish_metrics(self.frame.tree, self.frame.store);
-        self.flush(mounts)?;
-        Ok(self.finish(input, |input, tree, text| {
+        self.step_with_layout(input, mounts, |input, tree, text| {
             input.layout_with_measure(tree, text, measure);
             None
-        }))
+        })
+    }
+
+    fn step_with_layout<'mount, 'overlay>(
+        mut self,
+        input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        layout: impl FnOnce(
+            SurfaceFrameInput,
+            &mut UiTree,
+            &mut TextLayoutCache,
+        ) -> Option<&'overlay mut dyn PaintOverlay>,
+    ) -> Result<SurfaceFrameResult, BlueprintError> {
+        input.publish_metrics(self.frame.tree, self.frame.store);
+        self.flush(mounts)?;
+        Ok(self.finish(input, layout))
     }
 
     /// Synchronizes mounts and widget models before an input-frame layout or paint.
@@ -78,6 +104,7 @@ impl UiSurfaceRuntime<'_> {
             tree, store, text, ..
         } = &mut self.frame;
         text.prune_removed(tree);
+        self.widgets.sync_range_focus(tree);
         for mount in mounts {
             mount.flush(tree, store)?;
             let attaches = Widgets::attaches_mount(mount);
@@ -120,10 +147,15 @@ impl UiSurfaceRuntime<'_> {
             &mut TextLayoutCache,
         ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        self.frame.finish(input, |input, tree, text| {
+        let mut fading = false;
+        let mut result = self.frame.finish(input, |input, tree, text| {
             let overlay = layout(input, tree, text);
+            tree.reconcile_active_pointer_hover();
+            fading = self.widgets.tick_scroll_overlays(tree, input.delta_seconds);
             self.widgets.sync_layout(tree);
             overlay
-        })
+        });
+        result.motion_busy |= fading;
+        result
     }
 }

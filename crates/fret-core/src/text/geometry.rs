@@ -322,6 +322,14 @@ impl EditGeometry {
         self.layout.height() / self.layout.scale()
     }
 
+    pub(super) fn scroll_by(&self, scroll: [f32; 2], delta: [f32; 2]) -> [f32; 2] {
+        let [left, right] = self.text_x;
+        [
+            (scroll[0] + delta[0]).clamp(left.min(0.0), (right + 1.0 - self.size[0]).max(0.0)),
+            (scroll[1] + delta[1]).clamp(0.0, (self.height() - self.size[1]).max(0.0)),
+        ]
+    }
+
     pub(super) fn reveal(&self, cursor: Cursor, scroll: [f32; 2]) -> [f32; 2] {
         let caret = self.caret_rect(cursor);
         let scale = self.layout.scale();

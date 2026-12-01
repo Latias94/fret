@@ -9,7 +9,7 @@ use fret_core::paint::{
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     CursorIcon, DirtyFlags, DispatchOptions, InputEvent, NodeId, NodeKind, NodeStyle,
-    PointerEvents, PointerId, PseudoState, Transform2d, UiTree,
+    PointerFilter, PointerId, PseudoState, Transform2d, UiTree,
 };
 use fret_render::{Color, DrawCmd, DrawList, MaterialId, Rect};
 
@@ -57,7 +57,7 @@ fn dynamic_cursor_uses_filtered_hit_coordinates_with_scroll_and_transform() {
             style.height = Length::Px(90.0);
             style.flex_direction = FlexDirection::Column;
             style.overflow_y = Overflow::Scroll;
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let widget = tree
@@ -78,7 +78,7 @@ fn dynamic_cursor_uses_filtered_hit_coordinates_with_scroll_and_transform() {
         NodeStyle::default().with(|style| {
             style.height = Length::Px(150.0);
             style.flex_shrink = 0.0;
-            style.pointer_events = PointerEvents::None;
+            style.pointer_filter = PointerFilter::IgnoreTree;
         }),
     )
     .unwrap();

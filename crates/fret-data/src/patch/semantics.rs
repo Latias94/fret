@@ -9,7 +9,7 @@ use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::reconcile::MountChanges;
+use super::{configuration::focus_link, reconcile::MountChanges};
 use crate::value::UiValue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +70,9 @@ struct LinkScope {
 impl LinkScope {
     fn queue(&self, changes: &mut MountChanges) {
         for &id in &self.sources {
+            if changes.props(id).iter().any(|(name, _)| focus_link(name)) {
+                changes.queue_configuration(id);
+            }
             for field in SemanticProperty::RELATIONS {
                 if changes.prop(id, field.name()).is_some() {
                     changes.mark_semantics(id, field);
@@ -141,6 +144,16 @@ impl LinkIndex {
         id: NodeId,
         value: Option<&UiValue>,
     ) -> Option<NodeId> {
+        self.resolve_where(tree, id, value, |_| true)
+    }
+
+    pub(super) fn resolve_where(
+        &self,
+        tree: &UiTree,
+        id: NodeId,
+        value: Option<&UiValue>,
+        in_scope: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
         let name = value?.as_str()?.strip_prefix('#')?;
         let scope = self.scopes.get(self.members.get(id)?)?;
         let mut matches = scope
@@ -148,7 +161,7 @@ impl LinkIndex {
             .get(name)?
             .iter()
             .copied()
-            .filter(|&id| tree.kind(id).is_some());
+            .filter(|&id| tree.kind(id).is_some() && in_scope(id));
         let target = matches.next()?;
         (target != id && matches.next().is_none()).then_some(target)
     }

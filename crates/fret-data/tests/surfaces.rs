@@ -485,7 +485,7 @@ fn setting_geometry_reextracts_the_current_surface() {
 #[test]
 fn laid_out_surfaces_snap_their_clip_edges_independently() {
     use fret_core::behaviors::{Layer, LayerKind};
-    use fret_core::{ActionId, EventKind, NodeKind, NodeStyle, PointerEvents, layout::Length};
+    use fret_core::{ActionId, EventKind, NodeKind, NodeStyle, PointerFilter, layout::Length};
 
     let mut tree = UiTree::new();
     let mut text = TextLayoutCache::new();
@@ -496,7 +496,7 @@ fn laid_out_surfaces_snap_their_clip_edges_independently() {
                 style.width = Length::Px(10.3);
                 style.height = Length::Px(4.0);
                 style.clip_children = true;
-                style.pointer_events = PointerEvents::BoxNone;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
             }),
         );
         let child = tree

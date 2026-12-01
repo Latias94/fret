@@ -402,6 +402,10 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
         action: ActionId(0),
         payload: None,
         source_kind: ChangeSource::Keyboard,
+        seat: fret_core::SeatId::PRIMARY,
+        surface: node,
+        tx: fret_core::TransactionId(17),
+        point: None,
     };
     for action in [
         edit(local, UiValue::Null, EditPhase::Cancel),

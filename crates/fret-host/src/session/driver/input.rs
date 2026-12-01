@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use fret_core::input::{DragKindId, PointerPhase as Mouse};
-use fret_core::{InputEvent, InputResponse, PointerId, UiTree};
+use fret_core::input::{DragKindId, PointerPhase as Mouse, ScrollPhase};
+use fret_core::{InputEvent, InputResponse, Modifiers, PointerId, UiTree};
 use winit::event::{
-    DeviceEvent, ElementState, Ime, Modifiers as NativeModifiers, MouseScrollDelta, WindowEvent,
+    DeviceEvent, ElementState, Ime, Modifiers as NativeModifiers, MouseScrollDelta, TouchPhase,
+    WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 #[cfg(target_os = "linux")]
@@ -22,6 +23,54 @@ use crate::dock::HostWindowId;
 use crate::session::SurfaceCoordinates;
 
 const PRIMARY_DEVICE_BUTTON: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
+
+fn wheel_phase(
+    delta: MouseScrollDelta,
+    phase: TouchPhase,
+    coordinates: SurfaceCoordinates,
+    modifiers: Modifiers,
+) -> Mouse {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => Mouse::Wheel([-x * 24.0, -y * 24.0], modifiers),
+        MouseScrollDelta::PixelDelta(pos) => {
+            let delta = coordinates.logical_delta([-pos.x, -pos.y]);
+            let phase = match phase {
+                TouchPhase::Started => ScrollPhase::Started,
+                TouchPhase::Moved => ScrollPhase::Moved,
+                TouchPhase::Ended => ScrollPhase::Ended,
+                TouchPhase::Cancelled => ScrollPhase::Cancelled,
+            };
+            Mouse::TrackpadScroll(delta, modifiers, phase)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn precise_wheel_preserves_native_phases_and_logical_distance() {
+    let coordinates = SurfaceCoordinates::new([800, 400], 2.0, 1.25);
+    for (native, logical) in [
+        (TouchPhase::Started, ScrollPhase::Started),
+        (TouchPhase::Moved, ScrollPhase::Moved),
+        (TouchPhase::Ended, ScrollPhase::Ended),
+        (TouchPhase::Cancelled, ScrollPhase::Cancelled),
+    ] {
+        let delta = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(10.0, -5.0));
+        assert!(matches!(
+            wheel_phase(delta, native, coordinates, Modifiers::default()),
+            Mouse::TrackpadScroll([-4.0, 2.0], _, phase) if phase == logical
+        ));
+    }
+    assert!(matches!(
+        wheel_phase(
+            MouseScrollDelta::LineDelta(0.0, 1.0),
+            TouchPhase::Moved,
+            coordinates,
+            Modifiers::default()
+        ),
+        Mouse::Wheel([0.0, -24.0], _)
+    ));
+}
 
 fn locked_motion(
     owner: LockOwner,
@@ -140,7 +189,20 @@ impl<A: HostApp> Driver<A> {
             && window.window.is_minimized() != Some(true)
             && window.caret_clock.tick(ui, Instant::now());
         let input = window.frame_input(ui, 0.0);
-        if let Err(error) = refresh_input_layout(ui, &event, surface, input, &mut self.app) {
+        let layout = if matches!(
+            event,
+            InputEvent::TrackpadScroll {
+                phase: ScrollPhase::Started | ScrollPhase::Moved | ScrollPhase::Ended,
+                delta,
+                ..
+            } if delta != [0.0; 2]
+        ) {
+            ui.flush_mounts(self.app.frame_mounts(surface))
+                .map(|()| ui.layout_with_app(surface, input, &mut self.app))
+        } else {
+            refresh_input_layout(ui, &event, surface, input, &mut self.app)
+        };
+        if let Err(error) = layout {
             if caret_changed {
                 window.window.request_redraw();
             }
@@ -424,16 +486,11 @@ impl<A: HostApp> Driver<A> {
             WindowEvent::MouseInput { state, button, .. } => {
                 self.mouse(event_loop, id, mouse_button(button, state))
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let delta = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => [-x * 24.0, -y * 24.0],
-                    MouseScrollDelta::PixelDelta(pos) => {
-                        window.coordinates.logical_delta([-pos.x, -pos.y])
-                    }
-                };
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 let cursor = window.cursor;
                 let modifiers = input_modifiers(window.modifiers);
                 let coordinates = window.coordinates;
+                let phase = wheel_phase(delta, phase, coordinates, modifiers);
                 let point = match cursor {
                     Some(cursor) => window.point(cursor),
                     None => self.session.file_pointer(id).or_else(|| {
@@ -442,10 +499,18 @@ impl<A: HostApp> Driver<A> {
                     }),
                 };
                 if let Some(point) = point {
+                    self.dispatch(event_loop, id, phase.at(PointerId::Mouse, point));
+                } else if let Mouse::TrackpadScroll(
+                    _,
+                    modifiers,
+                    phase @ (ScrollPhase::Ended | ScrollPhase::Cancelled),
+                ) = phase
+                {
                     self.dispatch(
                         event_loop,
                         id,
-                        Mouse::Wheel(delta, modifiers).at(PointerId::Mouse, point),
+                        Mouse::TrackpadScroll([0.0; 2], modifiers, phase)
+                            .at(PointerId::Mouse, [-1.0; 2]),
                     );
                 }
             }
@@ -475,7 +540,16 @@ impl<A: HostApp> Driver<A> {
                 ..
             } => {
                 let key = NativeKey::from_winit(&event, window.modifiers, is_synthetic);
-                if key.cancels_drag() {
+                if key.cancels_drag()
+                    && window
+                        .active_surface(&mut self.session.surfaces)
+                        .is_none_or(|(_, ui)| {
+                            ui.tree
+                                .focused()
+                                .and_then(|id| ui.tree.marked_range_utf16(id))
+                                .is_none()
+                        })
+                {
                     self.cancel_drag(event_loop);
                 }
                 key.dispatch(|event| self.dispatch(event_loop, id, event));

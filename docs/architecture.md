@@ -35,7 +35,7 @@ flowchart LR
 - **Two-way bindings** emit canonical `UiAction`s (`Trigger`, `SetPath`, `DragDrop`) tagged with `EditPhase` and `ChangeSource` for single-step Undo/Redo coalescing, while sensory audio/haptic cues drain separately via `UiTree::drain_cues()`.
 
 ### 4. Unified Input, Semantics & Extensible Ecosystem ([ADR-0005](./adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](./adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](./adr/0007-unified-input-focus-keymaps-and-dnd.md))
-- One zero-closure input pipeline handles `PointerEvents` 3D click pass-through, `PointerCapture`, multi-touch, `ActiveInputDevice` modality switching, scoped `SpatialNav`, context `Keymap`s, and cross-window `DragSession`s.
+- One zero-closure input pipeline handles `PointerFilter` 3D click pass-through, `PointerCapture`, multi-touch, `ActiveInputDevice` modality switching, scoped `SpatialNav`, context `Keymap`s, and cross-window `DragSession`s.
 - One sparse `SemanticsNode` + `UiSnapshot` + opt-in `UiObserver` spine powers incremental `accesskit`, the self-hosted Visual UI Inspector, and headless semantic testing/AI automation with zero duplication.
 - Domain kits such as node graphs and curve editors live outside the core workspace. They use `MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, and `SandboxPolicy`. [Core Contracts (0.x — Pre-1.0)](contracts.md)
 

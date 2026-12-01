@@ -43,6 +43,11 @@ pub(super) fn drain_actions(
     event: Option<&InputEvent>,
     response: &mut InputResponse,
 ) -> Vec<HostCommand> {
+    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    for attempt in attempts {
+        let accept = app.accept_dismiss_attempt(surface, ui, attempt);
+        let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
+    }
     let commands = app.on_actions(surface, ui, event, response, clipboard);
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);

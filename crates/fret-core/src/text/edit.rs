@@ -15,7 +15,11 @@ use super::{
 use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
     behaviors::Interaction,
-    input::{ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, NavDirection},
+    input::{
+        ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, Modifiers,
+        NavDirection, ShortcutPlatform,
+    },
+    semantics::SemanticsFlags,
     tree::accessors,
     value::{UiValue, update},
 };
@@ -321,6 +325,18 @@ impl UiTree {
         self.reset_key_chord();
         true
     }
+
+    pub(crate) fn cancel_text_draft(&mut self, id: NodeId, source: ChangeSource) -> bool {
+        let pending = self.active_text_edit(id).is_some_and(|edit| {
+            edit.published
+                || edit
+                    .original
+                    .as_ref()
+                    .is_some_and(|text| *text != edit.draft)
+        });
+        pending && self.finish_text(id, None, source)
+    }
+
     accessors! {
         pub(super) fn begin_text(&mut self, root: NodeId, id: NodeId) -> bool = {
             if !matches!(self.kind(id), Some(NodeKind::Text(_))) || !self.can_interact_in(root, id, Interaction::Edit) { return false; }
@@ -408,7 +424,7 @@ impl UiTree {
     accessors! {
         pub(super) fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
         pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit|
-            edit.is_editing() || edit.selectable || edit.config.is_some() && self.eligibility(id).is_read_only());
+            edit.is_editing() || edit.selectable || edit.config.is_some() && self.has_presentation_flag(id, SemanticsFlags::READ_ONLY));
         pub(super) fn secret_text(&self, id: NodeId) -> bool = self.text_presentation(id).is_masked();
         fn clipboard_selection(&self, root: NodeId) -> Option<(NodeId, Range<usize>, &str)> = {
             let id = self.focused()?;
@@ -502,7 +518,8 @@ impl UiTree {
         id: NodeId,
         stroke: &KeyStroke,
     ) -> bool {
-        let Some(direction) = HistoryDirection::from_stroke(stroke) else {
+        let Some(direction) = HistoryDirection::from_stroke(stroke, self.shortcut_platform())
+        else {
             return false;
         };
         if !self.can_interact_in(root, id, Interaction::Edit) {
@@ -527,31 +544,42 @@ impl UiTree {
 
     pub(crate) fn edit_text_key(&mut self, root: NodeId, id: NodeId, stroke: &KeyStroke) -> bool {
         use KeyCode::{Backspace, Delete, Enter};
+        let platform = self.shortcut_platform();
         if let Some(edit) = self.text_edits.get_mut(id) {
             edit.pending_ime_commit = false;
         }
         let Some(edit) = self.selection_edit(id) else {
             return false;
         };
+        if stroke.primary_letter_for(platform, b'a') {
+            self.set_text_selection(id, [0, edit.draft.len()]);
+            return true;
+        }
+        let cocoa = (platform == ShortcutPlatform::MacOs)
+            .then(|| cocoa_editing_key(stroke))
+            .flatten();
+        let (stroke, hard_line) = cocoa
+            .as_ref()
+            .map_or((stroke, false), |(key, hard_line)| (key, *hard_line));
         let text = edit.draft();
         let caret = edit.caret();
         let mods = stroke.modifiers;
-        let word_modifier = if cfg!(target_os = "macos") {
+        let word_modifier = if platform == ShortcutPlatform::MacOs {
             mods.alt && !mods.meta && !mods.ctrl
         } else {
             mods.ctrl && !mods.alt && !mods.meta
         };
         let word = word_modifier && !self.secret_text(id);
-        let mac_command = cfg!(target_os = "macos") && mods.primary();
+        let primary = platform.is_primary(mods);
+        let mac_command = platform == ShortcutPlatform::MacOs && primary;
+        let mac_paragraph = platform == ShortcutPlatform::MacOs
+            && word_modifier
+            && edit.config.is_some_and(|config| config.multiline);
         let source = ChangeSource::Keyboard;
         match &stroke.key {
-            _ if stroke.primary_letter(b'a') => {
-                self.set_text_selection(id, [0, text.len()]);
-                return true;
-            }
             Enter if edit.is_editing() => {
                 let config = edit.config.unwrap_or_default();
-                if config.multiline && !(mods.primary() && config.submit_on_primary_enter) {
+                if config.multiline && !(primary && config.submit_on_primary_enter) {
                     return !mods.shortcut()
                         && self.replace_draft(
                             root,
@@ -562,7 +590,7 @@ impl UiTree {
                             EditKind::Isolated,
                         );
                 }
-                if mods.shortcut() && !mods.primary() {
+                if mods.shortcut() && !primary {
                     return false;
                 }
                 let handled = self
@@ -578,27 +606,34 @@ impl UiTree {
                 return handled;
             }
             Backspace | Delete if edit.is_editing() => {
-                if mods.shortcut() && !(word_modifier || mac_command && stroke.key == Backspace) {
+                if mods.shortcut() && !(word_modifier || mac_command) {
                     return false;
                 }
+                let delete_to_line_edge = mac_command || hard_line;
                 let mut range = edit.selection();
                 let mut kind = EditKind::Isolated;
                 if range.is_empty() {
                     let backwards = stroke.key == Backspace;
-                    if !mods.shortcut() {
+                    if !mods.shortcut() && !delete_to_line_edge {
                         kind = if backwards {
                             EditKind::Backspace
                         } else {
                             EditKind::Delete
                         };
                     }
-                    let other = if backwards && mac_command {
-                        edit.movement(
-                            &KeyStroke::logical(KeyCode::Home, Default::default()),
-                            false,
-                            false,
-                        )
-                        .map_or(caret, |(position, _)| position.byte)
+                    let other = if delete_to_line_edge {
+                        let end = if backwards {
+                            KeyCode::Home
+                        } else {
+                            KeyCode::End
+                        };
+                        let boundary = edit.line_edge(&end, hard_line).byte;
+                        if hard_line && boundary == caret && text[caret..].starts_with(LINE_BREAKS)
+                        {
+                            step_text(text, caret, false, false)
+                        } else {
+                            boundary
+                        }
                     } else {
                         step_text(text, caret, backwards, word)
                     };
@@ -609,6 +644,7 @@ impl UiTree {
             _ => {}
         }
         if !edit.is_editing()
+            && edit.config.is_none()
             && !mods.shift
             && !matches!(
                 stroke.key,
@@ -617,7 +653,17 @@ impl UiTree {
         {
             return false;
         }
-        let Some((mut next, preferred_x)) = edit.movement(stroke, word_modifier, word) else {
+        let Some((mut next, preferred_x)) = (match stroke.key {
+            KeyCode::Arrow(direction @ (NavDirection::Up | NavDirection::Down))
+                if mac_paragraph =>
+            {
+                Some((
+                    paragraph_edge(text, caret, direction == NavDirection::Up),
+                    None,
+                ))
+            }
+            _ => edit.movement(stroke, mac_command, word_modifier, word, hard_line),
+        }) else {
             return false;
         };
         next.byte = grapheme_floor(text, next.byte);
@@ -629,6 +675,68 @@ impl UiTree {
         self.set_visual_selection(id, [anchor, next], preferred_x);
         true
     }
+}
+
+fn paragraph_edge(text: &str, mut caret: usize, up: bool) -> Caret {
+    let byte = if up {
+        if text[..caret].ends_with(LINE_BREAKS) {
+            caret = step_text(text, caret, true, false);
+        }
+        text[..caret]
+            .char_indices()
+            .rfind(|(_, ch)| LINE_BREAKS.contains(ch))
+            .map_or(0, |(index, ch)| index + ch.len_utf8())
+    } else {
+        if text[caret..].starts_with(LINE_BREAKS) {
+            caret = step_text(text, caret, false, false);
+        }
+        text[caret..]
+            .find(LINE_BREAKS)
+            .map_or(text.len(), |index| caret + index)
+    };
+    Caret {
+        byte,
+        affinity: if up {
+            Affinity::Downstream
+        } else {
+            Affinity::Upstream
+        },
+    }
+}
+
+fn cocoa_editing_key(stroke: &KeyStroke) -> Option<(KeyStroke, bool)> {
+    use KeyCode::{Arrow, Backspace, Delete, End, Home, PageDown};
+    use NavDirection::{Down, Left, Right, Up};
+
+    let mods = stroke.modifiers;
+    if !mods.ctrl || mods.alt || mods.meta {
+        return None;
+    }
+    let KeyCode::Character(text) = &stroke.key else {
+        return None;
+    };
+    let [letter] = text.as_bytes() else {
+        return None;
+    };
+    let letter = letter.to_ascii_lowercase();
+    let (key, hard_line) = match letter {
+        b'a' => (Home, true),
+        b'e' => (End, true),
+        b'b' => (Arrow(Left), false),
+        b'f' => (Arrow(Right), false),
+        b'p' => (Arrow(Up), false),
+        b'n' => (Arrow(Down), false),
+        b'v' => (PageDown, false),
+        b'h' if !mods.shift => (Backspace, false),
+        b'd' if !mods.shift => (Delete, false),
+        b'k' if !mods.shift => (Delete, true),
+        _ => return None,
+    };
+    let modifiers = Modifiers {
+        shift: mods.shift,
+        ..Modifiers::default()
+    };
+    Some((KeyStroke::logical(key, modifiers), hard_line))
 }
 
 impl TextEditState {
@@ -643,13 +751,14 @@ impl TextEditState {
     fn movement(
         &self,
         stroke: &KeyStroke,
+        command: bool,
         word_modifier: bool,
         word: bool,
+        hard_line: bool,
     ) -> Option<(Caret, Option<f32>)> {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
         let mods = stroke.modifiers;
-        let command = cfg!(target_os = "macos") && mods.primary();
         if mods.shortcut()
             && !match stroke.key {
                 Home | End => (mods.ctrl ^ mods.meta) && !mods.alt,
@@ -686,6 +795,9 @@ impl TextEditState {
             Arrow(_) | Home | End | PageUp | PageDown => stroke.key.clone(),
             _ => return None,
         };
+        if matches!(key, Home | End) {
+            return Some((self.line_edge(&key, hard_line), None));
+        }
         let moved = self.geometry(|g, _| {
             let layout = &g.layout;
             let selection = self.selection_in(g);
@@ -701,8 +813,6 @@ impl TextEditState {
                 Arrow(Right) if word && !g.masked() => selection.next_visual_word(layout, extend),
                 Arrow(Left) => selection.previous_visual(layout, extend),
                 Arrow(Right) => selection.next_visual(layout, extend),
-                Home => selection.line_start(layout, extend),
-                End => selection.line_end(layout, extend),
                 _ => unreachable!(),
             };
             let mut cursor = moved.focus();
@@ -741,10 +851,6 @@ impl TextEditState {
                         step_text(&self.draft, caret, reversed, word)
                     }
                 }
-                Home => self.draft[..caret].rfind('\n').map_or(0, |i| i + 1),
-                End => self.draft[caret..]
-                    .find('\n')
-                    .map_or(self.draft.len(), |i| caret + i),
                 _ => caret,
             };
             (
@@ -755,6 +861,38 @@ impl TextEditState {
                 None,
             )
         }))
+    }
+
+    fn line_edge(&self, key: &KeyCode, hard: bool) -> Caret {
+        let start = *key == KeyCode::Home;
+        self.geometry(|geometry, _| {
+            let selection = self.selection_in(geometry);
+            let layout = &geometry.layout;
+            let moved = match (start, hard) {
+                (true, true) => selection.hard_line_start(layout, false),
+                (true, false) => selection.line_start(layout, false),
+                (false, true) => selection.hard_line_end(layout, false),
+                (false, false) => selection.line_end(layout, false),
+            };
+            geometry.logical(moved.focus())
+        })
+        .unwrap_or_else(|| {
+            let caret = self.caret();
+            let byte = if start {
+                self.draft[..caret]
+                    .char_indices()
+                    .rfind(|(_, ch)| LINE_BREAKS.contains(ch))
+                    .map_or(0, |(i, ch)| i + ch.len_utf8())
+            } else {
+                self.draft[caret..]
+                    .find(LINE_BREAKS)
+                    .map_or(self.draft.len(), |i| caret + i)
+            };
+            Caret {
+                byte,
+                ..Default::default()
+            }
+        })
     }
 
     fn move_vertically(

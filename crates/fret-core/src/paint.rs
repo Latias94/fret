@@ -269,6 +269,9 @@ fn extract(
         && styles.decorations.is_empty()
         && styles.shadow_blurs.is_empty()
         && styles.backdrop_blurs.is_empty());
+    let scrim = tree
+        .active_modal(root)
+        .filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0);
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
@@ -302,6 +305,27 @@ fn extract(
         };
         let PaintNode { id, end, .. } = node;
         index += 1;
+        if let Some(layer) = scrim.filter(|layer| layer.root == id)
+            && let Some(bounds) = tree.placement_viewport(root)
+        {
+            if layer.backdrop_blur.is_finite() && layer.backdrop_blur > 0.0 {
+                out.push(DrawCmd::BackdropBlur {
+                    bounds,
+                    corners: Default::default(),
+                    radius: layer.backdrop_blur,
+                    opacity: 1.0,
+                });
+            }
+            if layer.scrim_color.a > 0.0 {
+                out.push(DrawCmd::SdfQuad {
+                    bounds,
+                    fill: layer.scrim_color,
+                    border_width: BorderWidths::default(),
+                    paint: None,
+                    opacity: 1.0,
+                });
+            }
+        }
         let flags = styles.flags[id];
         let opacity = ctx.opacity * paint_opacity(flags.opacity);
         let Some(bounds) = (opacity > 0.0)
@@ -591,10 +615,11 @@ fn paints_backdrop(tree: &UiTree, id: NodeId, radius: f32) -> bool {
     radius.is_finite()
         && radius > 0.0
         && tree.layers().layer(id).is_some_and(|layer| {
-            matches!(
-                layer.kind,
-                LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
-            )
+            layer.backdrop_blur <= 0.0
+                && matches!(
+                    layer.kind,
+                    LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
+                )
         })
 }
 
@@ -730,7 +755,11 @@ fn paint_node(
                 tree.sprite_fit(id),
             );
         }
-        NodeKind::Viewport { texture, uv, .. } if texture.0 != 0 => out.push_external_texture(
+        NodeKind::Viewport {
+            texture: Some(texture),
+            uv,
+            ..
+        } if texture.0 != 0 => out.push_external_texture(
             tree.viewport_content_rect(id).unwrap_or(bounds),
             texture,
             uv,

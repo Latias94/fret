@@ -780,6 +780,30 @@ fn scrollbar_pages_drags_and_tracks_external_scroll_and_layout_changes() {
 }
 
 #[test]
+fn an_overflowing_scrollbar_shorter_than_its_minimum_thumb_still_drags() {
+    let mut ui = Ui::new();
+    let viewport = ui.spawn(Primitive::ScrollView, sized(80.0, 28.0));
+    ui.tree
+        .spawn_child(viewport, NodeKind::Box, sized(80.0, 168.0))
+        .unwrap();
+    let mut scrollbar = ScrollBar::new(viewport, Orientation::Vertical);
+    scrollbar.min_thumb_length = 48.0;
+    let bar = ui.spawn(Primitive::ScrollBar(Box::new(scrollbar)), sized(14.0, 28.0));
+    ui.layout();
+    let parts = ui.widgets.scroll_bar_parts(bar).unwrap();
+    let track = ui.tree.bounds(parts.track).unwrap();
+    let thumb = ui.tree.bounds(parts.thumb).unwrap();
+    let travel = track.height - thumb.height;
+    assert!(travel > 1.0);
+
+    let [x, y] = [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5];
+    assert!(ui.press(x, y).consumed);
+    assert!(ui.move_to(x, y + travel).consumed);
+    assert!(ui.release(x, y + travel).consumed);
+    assert_eq!(ui.tree.scroll_offset(viewport), [0.0, 140.0]);
+}
+
+#[test]
 fn transformed_slider_maps_its_track_using_layout_coordinates() {
     let mut ui = Ui::new();
     let id = ui.spawn(

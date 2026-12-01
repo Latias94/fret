@@ -58,7 +58,11 @@ records! {
     pub struct SemanticsNumeric { pub value: f64, pub min: f64, pub max: f64, pub step: f64 }
     #[derive(Clone, Copy, PartialEq)]
     /// A host-neutral request for an advertised action on a retained node.
-    pub struct SemanticActionRequest { pub target: NodeId, pub action: SemanticsActions, pub numeric: Option<f64> }
+    pub struct SemanticActionRequest {
+        pub target: NodeId, pub action: SemanticsActions,
+        /// Proposed absolute result of a numeric action, resolved at request time.
+        pub numeric: Option<f64>,
+    }
     #[derive(Clone, Default, PartialEq)]
     #[non_exhaustive]
     pub struct SemanticsNode {
@@ -124,6 +128,7 @@ bitflags! {
 
 const SCROLL_X: A = A::SCROLL_LEFT.union(A::SCROLL_RIGHT);
 const SCROLL_Y: A = A::SCROLL_UP.union(A::SCROLL_DOWN);
+const NUMERIC_ACTIONS: A = A::SET_VALUE.union(A::INCREMENT).union(A::DECREMENT);
 const TOOLTIP_ACTIONS: A = A::SHOW_TOOLTIP.union(A::HIDE_TOOLTIP);
 const NAVIGATION_ACTIONS: A = A::SCROLL_INTO_VIEW
     .union(A::SET_SCROLL_OFFSET)
@@ -138,6 +143,30 @@ const NAVIGATION_ACTIONS: A = A::SCROLL_INTO_VIEW
 pub enum SemanticScroll {
     Offset([f32; 2]),
     Item,
+}
+
+impl SemanticsNumeric {
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.min <= self.max
+            && [self.min, self.max, self.step, self.value]
+                .into_iter()
+                .all(f64::is_finite)
+    }
+
+    /// Resolves a numeric action to its proposed absolute value within the range.
+    pub fn action_value(self, action: SemanticsActions, absolute: Option<f64>) -> Option<f64> {
+        if !self.is_valid() {
+            return None;
+        }
+        let value = match (action, absolute) {
+            (A::SET_VALUE, Some(value)) if value.is_finite() => value,
+            (A::INCREMENT, None) if self.step > 0.0 => self.value + self.step,
+            (A::DECREMENT, None) if self.step > 0.0 => self.value - self.step,
+            _ => return None,
+        };
+        Some(value.clamp(self.min, self.max))
+    }
 }
 
 impl SemanticsRole {
@@ -305,6 +334,24 @@ impl UiTree {
         };
     }
 
+    /// Returns the current numeric value and range for a scrollbar's linked viewport.
+    pub fn scroll_numeric(
+        &self,
+        viewport: NodeId,
+        orientation: Orientation,
+        step: f64,
+    ) -> SemanticsNumeric {
+        let axis = usize::from(orientation == Orientation::Vertical);
+        let limit = f64::from(self.scroll_limit(viewport)[axis]);
+        let (min, max) = (limit.min(0.0), limit.max(0.0));
+        SemanticsNumeric {
+            value: f64::from(self.scroll_offset(viewport)[axis]).clamp(min, max),
+            min,
+            max,
+            step,
+        }
+    }
+
     /// Applies a navigation action within the given surface. Directional actions default to
     /// one viewport in physical coordinates. An absolute offset is in layout pixels.
     #[must_use]
@@ -330,9 +377,11 @@ impl UiTree {
             A::SCROLL_DOWN => self.step_semantic_scroll(id, [0.0, 1.0], scroll),
             A::SCROLL_LEFT => self.step_semantic_scroll(id, [-1.0, 0.0], scroll),
             A::SCROLL_RIGHT => self.step_semantic_scroll(id, [1.0, 0.0], scroll),
-            A::SHOW_CONTEXT_MENU => {
-                self.trigger(target, &EventKind::ContextMenu, ChangeSource::Programmatic)
-            }
+            A::SHOW_CONTEXT_MENU => self.context_menu_anchor(root, id).is_some_and(|point| {
+                self.with_input_origin(root, SeatId::PRIMARY, |tree| {
+                    tree.trigger_context_menu(target, ChangeSource::Programmatic, Some(point))
+                })
+            }),
             A::BLUR => {
                 self.clear_focus_for_seat(SeatId::PRIMARY);
                 true
@@ -349,7 +398,7 @@ impl UiTree {
         [dx, dy]: [f32; 2],
         scroll: Option<SemanticScroll>,
     ) -> bool {
-        let Some(bounds) = self.bounds(id) else {
+        let Some(bounds) = self.scroll_viewport_rect(id) else {
             return false;
         };
         let [width, height] = match scroll {
@@ -514,8 +563,7 @@ impl UiTree {
             node.actions.set(TOOLTIP_ACTIONS, self.has_tooltip(id));
         }
         if node.flags.intersects(F::READ_ONLY | F::SECRET) {
-            node.actions
-                .remove(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT);
+            node.actions.remove(A::EDIT_TEXT | NUMERIC_ACTIONS);
         }
         if node.flags.contains(F::SECRET) {
             return Some(SemanticsNode {
@@ -525,6 +573,25 @@ impl UiTree {
                 source_span: node.source_span,
                 ..Default::default()
             });
+        }
+        if node.role == R::ScrollBar
+            && let (Some(orientation), Some(numeric)) = (node.orientation, &mut node.numeric)
+        {
+            let axis = usize::from(orientation == Orientation::Vertical);
+            if let Some(viewport) = node.controls.iter().copied().find(|&viewport| {
+                viewport != id
+                    && self
+                        .styles
+                        .flags
+                        .get(viewport)
+                        .is_some_and(|flags| flags.scroll_axes()[axis])
+                    && self.interaction_root(viewport) == self.interaction_root(id)
+            }) {
+                *numeric = self.scroll_numeric(viewport, orientation, numeric.step);
+                if numeric.min == numeric.max {
+                    node.actions.remove(NUMERIC_ACTIONS);
+                }
+            }
         }
         if let Some(text) = kind.text_content() {
             let text = || match text {

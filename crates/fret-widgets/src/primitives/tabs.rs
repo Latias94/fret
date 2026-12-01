@@ -13,7 +13,7 @@ use fret_core::semantics::{
 };
 use fret_core::{
     ActionId, ChangeSource, CueTrigger, EditMode, EditPhase, EventKind, NodeId, NodeKind,
-    NodeStyle, PathId, PseudoState, SeatId, TreeError, UiAction, UiTree, UiValue,
+    NodeStyle, PathId, PseudoState, SeatId, TreeError, UiTree, UiValue,
 };
 use smol_str::SmolStr;
 
@@ -709,12 +709,13 @@ impl Widgets {
             return false;
         };
         if let Some(action) = tabs.on_close {
-            tree.emit_action(UiAction::Trigger {
-                source: root,
+            tree.emit_trigger(
+                root,
                 action,
-                payload: Some(UiValue::Str(page.key.as_str().into())),
-                source_kind: source,
-            });
+                Some(UiValue::Str(page.key.as_str().into())),
+                source,
+                seat,
+            );
             return true;
         }
         let event = EventKind::named("close");

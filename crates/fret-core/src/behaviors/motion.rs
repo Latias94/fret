@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    num::NonZeroU32,
+    ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
+};
 
 use fret_render::Color;
 use rustc_hash::FxHashMap;
@@ -7,13 +12,19 @@ use thiserror::Error;
 
 use super::finite;
 use crate::{
-    ChangeSource, DirtyFlags, EventKind, NodeId, NodeStyle, Transform2d, UiTree, UiValue,
+    ChangeSource, DirtyFlags, EventKind, NodeId, NodeStyle, SeatId, Transform2d, UiTree, UiValue,
     tree::{accessors, records, style::StyleColumns},
     value::update,
 };
 
 mod flip;
+mod marker;
+mod material;
 mod spring;
+pub use marker::{AnimationMarker, MarkerEvent};
+use marker::{MarkerBudget, MarkerCursor};
+pub use material::MaterialParam;
+use material::MaterialPlayback;
 pub use spring::SpringState;
 
 records! {
@@ -35,6 +46,8 @@ records! {
         pub duration: f32, pub delay: f32, pub curve: Curve, pub fill: AnimationFill,
         pub iterations: AnimationIterations, pub direction: AnimationDirection,
         pub essential: bool, pub tracks: Vec<KeyframeTrack>,
+        /// Markers ordered by offset, with source order preserved at equal offsets.
+        pub markers: Vec<AnimationMarker>,
     }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     pub enum AnimationFill { #[default] None, Forwards, Backwards, Both }
@@ -46,16 +59,23 @@ records! {
     struct TransitionTrack { property: MotionProperty, spec: TransitionSpec, running: Option<RunningTransition> }
     #[derive()]
     struct AnimationPlayer {
-        animation: Animation, elapsed: f64, sampled: Option<(f32, bool)>,
-        base: SmallVec<[(MotionProperty, Sample); 4]>,
+        animation: Arc<Animation>, elapsed: f64, sampled: Option<(f32, bool)>, markers: MarkerCursor,
+        base: SmallVec<[(MotionProperty, Sample); 4]>, material: Option<Box<MaterialPlayback>>,
+        origin: (ChangeSource, SeatId), started: bool,
+    }
+    #[derive()]
+    struct EntranceAnimation {
+        animation: Arc<Animation>, pending_origin: Option<(ChangeSource, SeatId)>,
     }
     #[derive(Default)]
     struct NodeMotion {
-        transitions: SmallVec<[TransitionTrack; 2]>, player: Option<AnimationPlayer>, exit: Option<Arc<Animation>>,
+        transitions: SmallVec<[TransitionTrack; 2]>, player: Option<AnimationPlayer>,
+        entrance: Option<EntranceAnimation>, exit: Option<Arc<Animation>>,
     }
     #[derive(Default)]
     pub(crate) struct MotionState {
         reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId>,
+        marker_after: Option<NodeId>,
         pub(crate) flips: flip::LayoutTransitions,
     }
 }
@@ -71,6 +91,7 @@ impl Default for Animation {
             direction: AnimationDirection::Normal,
             essential: false,
             tracks: Vec::new(),
+            markers: Vec::new(),
         }
     }
 }
@@ -80,6 +101,8 @@ impl Default for Animation {
 pub enum KeyframeError {
     #[error("keyframes require finite, strictly increasing offsets in 0..=1")]
     InvalidOffsets,
+    #[error("keyframe value does not match the material parameter type")]
+    InvalidMaterialValue,
 }
 
 impl Curve {
@@ -154,15 +177,23 @@ impl Channel<'_> {
 accessors! {
     fn scalar(number: f32) -> Sample = [number, 0.0, 0.0, 0.0];
     fn premultiplied(color: Color) -> Sample = [color.r * color.a, color.g * color.a, color.b * color.a, color.a];
-    fn mix(from: Sample, to: Sample, t: f32) -> Sample = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t);
+    fn mix(from: Sample, to: Sample, t: f32) -> Sample = std::array::from_fn(|i| {
+        let delta = to[i] - from[i];
+        if delta.is_finite() {
+            from[i] + delta * t
+        } else {
+            let from = f64::from(from[i]);
+            (from + (f64::from(to[i]) - from) * f64::from(t)) as f32
+        }
+    });
     fn valid_duration(duration: f32) -> bool = duration.is_finite() && duration > 0.0;
 }
 
 macro_rules! motion_properties {
     (colors { $($color:ident : $rgb:ident => $names:pat,)* }
      spatial { $($spatial:ident : $axis:ident $([$index:literal])? => $name:literal,)* }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum MotionProperty { $($color,)* Opacity, $($spatial,)* }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum MotionProperty { $($color,)* Opacity, $($spatial,)* MaterialParam(MaterialParam) }
 
         impl MotionProperty {
             pub fn from_name(name: &str) -> Option<Self> {
@@ -170,7 +201,7 @@ macro_rules! motion_properties {
                     $($names => Self::$color,)*
                     "opacity" => Self::Opacity,
                     $($name => Self::$spatial,)*
-                    _ => return None,
+                    _ => Self::MaterialParam(MaterialParam::from_name(name)?),
                 })
             }
             pub(crate) fn spatial(self) -> bool { matches!(self, $(Self::$spatial)|*) }
@@ -196,6 +227,7 @@ macro_rules! motion_properties {
             }
             fn value(self, value: &UiValue) -> Option<Sample> {
                 match (self, value) {
+                    (Self::MaterialParam(param), _) => param.sample(value),
                     ($(Self::$color)|*, UiValue::Color(color)) => Some(premultiplied(*color)),
                     ($(Self::$color)|*, UiValue::Null) => Some(self.style(&mut NodeStyle::default())?.read()),
                     ($(Self::$color)|*, _) => None,
@@ -331,6 +363,10 @@ impl TransitionTrack {
 }
 
 impl Animation {
+    fn valid(&self) -> bool {
+        valid_duration(self.duration) && self.delay.is_finite() && self.valid_markers()
+    }
+
     fn total(&self) -> f64 {
         match self.iterations {
             AnimationIterations::Infinite => f64::INFINITY,
@@ -340,11 +376,40 @@ impl Animation {
 }
 
 impl AnimationPlayer {
-    fn running(&self, reduced: bool) -> bool {
-        self.elapsed < self.animation.total()
-            && !(self.animation.iterations == AnimationIterations::Infinite
-                && reduced
-                && !self.animation.essential)
+    fn held(&self, reduced: bool) -> bool {
+        self.animation.iterations == AnimationIterations::Infinite
+            && reduced
+            && !self.animation.essential
+    }
+
+    fn needs_tick(&self, reduced: bool) -> bool {
+        !self.held(reduced) || self.markers.pending()
+    }
+
+    fn activate(&mut self, tree: &mut UiTree, id: NodeId) {
+        self.capture_material_base(tree, id);
+        self.base
+            .extend(self.animation.tracks.iter().filter_map(|track| {
+                let property = track.property;
+                let mut transform = tree.transform(id).unwrap_or_default();
+                let value = property
+                    .transform(&mut transform)
+                    .or_else(|| property.retained(&mut tree.styles, id))?
+                    .read();
+                Some((property, value))
+            }));
+        self.tick(tree, id, 0.0, &mut MarkerBudget::default());
+    }
+
+    fn event(&self, tree: &mut UiTree, id: NodeId, event: EventKind) {
+        let (source_kind, seat) = self.origin;
+        let _ = tree.trigger_for_seat(id, &event, source_kind, seat);
+        let cue = match event {
+            EventKind::AnimationStart => crate::CueTrigger::AnimationStart,
+            EventKind::AnimationCancel => crate::CueTrigger::AnimationCancel,
+            _ => return,
+        };
+        let _ = tree.emit_cue(id, cue, source_kind, seat, tree.center(id));
     }
 
     fn owns_sample(&mut self, property: MotionProperty, value: Sample) -> bool {
@@ -356,23 +421,49 @@ impl AnimationPlayer {
     }
 
     fn restore(&mut self, tree: &mut UiTree, id: NodeId) -> bool {
-        self.sampled.take().is_some()
-            && self.base.iter().fold(false, |changed, &(prop, value)| {
+        if self.sampled.take().is_none() {
+            return false;
+        }
+        let material_changed = self
+            .material
+            .as_deref()
+            .is_some_and(|state| tree.restore_material_payload(id, state));
+        self.base
+            .iter()
+            .fold(material_changed, |changed, &(prop, value)| {
                 tree.apply_motion(id, prop, value, false) | changed
             })
     }
 
-    fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32) -> bool {
-        let animation = &self.animation;
-        let reduced = tree.motion.reduced && !animation.essential;
-        let looping = animation.iterations == AnimationIterations::Infinite;
-        let held = reduced && looping;
-        let duration = f64::from(animation.duration);
-        let total = animation.total();
+    fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32, budget: &mut MarkerBudget) -> bool {
+        let held = self.held(tree.motion.reduced);
+        let total = self.animation.total();
         if !held {
             self.elapsed = (self.elapsed + f64::from(dt)).min(total);
         }
-        let finished = self.elapsed >= total;
+        let changed = self.sample(tree, id, held, self.elapsed >= total);
+        if !self.started && !held && self.elapsed >= 0.0 {
+            self.started = true;
+            self.event(tree, id, EventKind::AnimationStart);
+        }
+        if self.started {
+            self.animation.queue_markers(
+                tree,
+                id,
+                self.origin,
+                self.elapsed,
+                &mut self.markers,
+                budget,
+            );
+        }
+        changed
+    }
+
+    fn sample(&mut self, tree: &mut UiTree, id: NodeId, held: bool, finished: bool) -> bool {
+        let animation = &self.animation;
+        let reduced = tree.motion.reduced && !animation.essential;
+        let looping = animation.iterations == AnimationIterations::Infinite;
+        let duration = f64::from(animation.duration);
         if finished
             && matches!(
                 animation.fill,
@@ -429,11 +520,11 @@ impl AnimationPlayer {
 impl MotionState {
     fn prune_idle(&mut self, id: NodeId) {
         let node = &self.nodes[&id];
-        if node.player.is_some() || node.transitions.iter().any(|track| track.running.is_some()) {
+        if node.running() {
             self.active.insert(id);
         } else {
             self.active.remove(&id);
-            if node.transitions.is_empty() && node.exit.is_none() {
+            if node.is_empty() {
                 self.nodes.remove(&id);
             }
         }
@@ -512,15 +603,31 @@ impl MotionState {
     }
 }
 
+impl NodeMotion {
+    fn running(&self) -> bool {
+        self.player.is_some() || self.transitions.iter().any(|track| track.running.is_some())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.player.is_none()
+            && self.transitions.is_empty()
+            && self.entrance.is_none()
+            && self.exit.is_none()
+    }
+}
+
 impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports motion that still needs frame ticks under the current motion preference.
-        pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work() || self.motion.flips.running() || self.motion.active.iter().any(|id| {
+        pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
+            || self.has_submenu_hover_work()
+            || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
+            || self.motion.flips.running() || self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
             node.transitions.iter().any(|track| track.running.is_some())
-                || node.player.as_ref().is_some_and(|player| player.running(self.motion.reduced))
+                || node.player.as_ref().is_some_and(|player| player.needs_tick(self.motion.reduced))
         });
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
@@ -555,55 +662,183 @@ impl UiTree {
         }
         for track in old {
             if let Some(running) = track.running {
-                self.apply_motion(id, track.property, running.target(), false);
+                if let MotionProperty::MaterialParam(param) = track.property {
+                    self.write_underlying_material_sample(id, param, running.target());
+                } else {
+                    self.apply_motion(id, track.property, running.target(), false);
+                }
             }
         }
         self.motion.prune_idle(id);
     }
     pub fn set_animation(&mut self, id: NodeId, animation: Option<Animation>) {
+        let (source_kind, seat) = self.cue_origin();
+        self.set_animation_for_seat(id, animation, source_kind, seat);
+    }
+
+    /// Starts or replaces a timeline, retaining the origin for its lifecycle and markers.
+    pub fn set_animation_for_seat(
+        &mut self,
+        id: NodeId,
+        animation: Option<Animation>,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) {
+        self.replace_animation(id, animation, (source_kind, seat), false);
+    }
+
+    /// Queues an entrance timeline until the overlay's first placement is ready.
+    pub fn defer_animation(
+        &mut self,
+        id: NodeId,
+        animation: Animation,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) {
+        self.replace_animation(id, Some(animation), (source_kind, seat), true);
+    }
+
+    /// Captures the input that opened a layer with an already queued entrance timeline.
+    pub fn set_deferred_animation_origin(
+        &mut self,
+        id: NodeId,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) {
+        if let Some(pending) = self
+            .motion
+            .nodes
+            .get_mut(&id)
+            .and_then(|node| node.entrance.as_mut())
+            .and_then(|entrance| entrance.pending_origin.as_mut())
+        {
+            *pending = (source_kind, seat);
+        }
+    }
+
+    /// Starts the queued entrance timeline at the settled layer position.
+    pub fn start_deferred_animation(&mut self, id: NodeId) {
+        if self.pseudo_state(id).contains(crate::PseudoState::EXITING) {
+            return;
+        }
+        let pending = self
+            .motion
+            .nodes
+            .get_mut(&id)
+            .and_then(|node| node.entrance.as_mut())
+            .and_then(|entrance| {
+                let origin = entrance.pending_origin.take()?;
+                Some((Arc::clone(&entrance.animation), origin))
+            });
+        if let Some((animation, origin)) = pending {
+            self.play_animation(id, animation, origin);
+        }
+    }
+
+    fn replace_animation(
+        &mut self,
+        id: NodeId,
+        animation: Option<Animation>,
+        origin: (ChangeSource, SeatId),
+        deferred: bool,
+    ) {
         if self.kind(id).is_none() {
             return;
         }
-        let animation = animation
-            .filter(|animation| valid_duration(animation.duration) && animation.delay.is_finite());
-        let current = self.motion.nodes.get(&id).and_then(|n| n.player.as_ref());
-        if current.map(|p| &p.animation) == animation.as_ref() {
+        let animation = animation.filter(Animation::valid);
+        let current = self.motion.nodes.get(&id);
+        let entrance = current.and_then(|node| node.entrance.as_ref());
+        if let Some(animation) = animation.as_ref() {
+            if current
+                .and_then(|node| node.player.as_ref())
+                .is_some_and(|player| {
+                    player.animation.as_ref() == animation && (!deferred || entrance.is_some())
+                })
+            {
+                return;
+            }
+            if entrance.is_some_and(|entrance| {
+                entrance.pending_origin.is_some() && entrance.animation.as_ref() == animation
+            }) {
+                if !deferred {
+                    self.set_deferred_animation_origin(id, origin.0, origin.1);
+                    self.start_deferred_animation(id);
+                }
+                return;
+            }
+        } else if current.is_none() {
             return;
         }
-        if let Some(mut old) = self
+
+        let remember = deferred || entrance.is_some() || self.layers.is_layer_root(id);
+        self.cancel_animation_player(id);
+        let animation = animation.map(Arc::new);
+        let node = self.motion.nodes.entry(id).or_default();
+        node.entrance =
+            animation
+                .as_ref()
+                .filter(|_| remember)
+                .map(|animation| EntranceAnimation {
+                    animation: Arc::clone(animation),
+                    pending_origin: deferred.then_some(origin),
+                });
+        if let Some(animation) = animation.filter(|_| !deferred) {
+            self.play_animation(id, animation, origin);
+        } else {
+            self.motion.prune_idle(id);
+        }
+    }
+
+    fn play_animation(
+        &mut self,
+        id: NodeId,
+        animation: Arc<Animation>,
+        origin: (ChangeSource, SeatId),
+    ) {
+        let elapsed = -f64::from(animation.delay);
+        let mut player = AnimationPlayer {
+            markers: MarkerCursor::new(elapsed, animation.duration),
+            animation,
+            elapsed,
+            sampled: None,
+            base: SmallVec::new(),
+            material: None,
+            origin,
+            started: false,
+        };
+        player.activate(self, id);
+        self.motion
+            .nodes
+            .get_mut(&id)
+            .expect("registered animation")
+            .player = Some(player);
+        self.motion.prune_idle(id);
+    }
+
+    fn cancel_animation_player(&mut self, id: NodeId) {
+        if let Some(mut player) = self
             .motion
             .nodes
             .get_mut(&id)
             .and_then(|node| node.player.take())
         {
-            old.restore(self, id);
+            player.restore(self, id);
+            player.event(self, id, EventKind::AnimationCancel);
         }
-        let player = animation.map(|animation| {
-            let base = animation
-                .tracks
-                .iter()
-                .filter_map(|track| {
-                    let property = track.property;
-                    let mut transform = self.transform(id).unwrap_or_default();
-                    Some((
-                        property,
-                        property
-                            .transform(&mut transform)
-                            .or_else(|| property.retained(&mut self.styles, id))?
-                            .read(),
-                    ))
-                })
-                .collect();
-            let mut player = AnimationPlayer {
-                elapsed: -f64::from(animation.delay),
-                animation,
-                sampled: None,
-                base,
-            };
-            player.tick(self, id, 0.0);
-            player
-        });
-        self.motion.nodes.entry(id).or_default().player = player;
+    }
+
+    pub(crate) fn close_layer_animation(&mut self, id: NodeId, surface: NodeId) {
+        let Some(node) = self.motion.nodes.get_mut(&id) else {
+            return;
+        };
+        if let Some(entrance) = &mut node.entrance {
+            entrance.pending_origin = Some((ChangeSource::Programmatic, SeatId::PRIMARY));
+        }
+        if let Some(seat) = node.player.as_ref().map(|player| player.origin.1) {
+            self.with_input_origin(surface, seat, |tree| {
+                tree.cancel_animation_player(id);
+            });
+        }
         self.motion.prune_idle(id);
     }
 
@@ -611,8 +846,7 @@ impl UiTree {
         self.motion
             .nodes
             .get(&id)
-            .and_then(|node| node.player.as_ref())
-            .is_some()
+            .is_some_and(|node| node.player.is_some())
     }
 
     /// Registers the finite exit timeline without starting it.
@@ -621,9 +855,7 @@ impl UiTree {
             return;
         }
         self.motion.nodes.entry(id).or_default().exit = animation.filter(|animation| {
-            valid_duration(animation.duration)
-                && animation.delay.is_finite()
-                && animation.iterations != AnimationIterations::Infinite
+            animation.valid() && animation.iterations != AnimationIterations::Infinite
         });
         self.motion.prune_idle(id);
     }
@@ -631,6 +863,17 @@ impl UiTree {
     /// Retires input and starts the configured exit while retaining the node for paint.
     #[must_use]
     pub fn start_exit(&mut self, id: NodeId) -> bool {
+        let (source_kind, seat) = self.cue_origin();
+        self.start_exit_for_seat(id, source_kind, seat)
+    }
+
+    #[must_use]
+    pub fn start_exit_for_seat(
+        &mut self,
+        id: NodeId,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) -> bool {
         if self.pseudo_state(id).contains(crate::PseudoState::EXITING) {
             return self.animation_running(id);
         }
@@ -647,32 +890,45 @@ impl UiTree {
         }
         let mut animation = (**exit).clone();
         animation.fill = AnimationFill::Forwards;
-        self.set_animation(id, None);
+        self.cancel_animation_player(id);
         self.set_pseudo_state(id, crate::PseudoState::EXITING, true);
-        self.set_animation(id, Some(animation));
+        self.play_animation(id, Arc::new(animation), (source_kind, seat));
         true
     }
 
     pub fn cancel_exit(&mut self, id: NodeId) {
         if self.pseudo_state(id).contains(crate::PseudoState::EXITING) {
-            self.set_animation(id, None);
+            self.cancel_animation_player(id);
+            if self.motion.nodes.contains_key(&id) {
+                self.motion.prune_idle(id);
+            }
             self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
         }
     }
     /// Advances running motion and reports whether the frame changed or motion remains active.
     #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
+        let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
+        let mut busy = self.tick_scroll_motion(dt)
+            | self.tick_layout_transitions(dt)
+            | self.tick_text_selection_scroll(dt)
+            | self.tick_submenu_hovers(dt);
         let mut nodes = std::mem::take(&mut self.motion.nodes);
         let mut active = std::mem::take(&mut self.motion.active);
-        let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
-        let mut busy = self.tick_scroll_motion(dt) | self.tick_layout_transitions(dt);
+        let marker_after = self.motion.marker_after;
         let mut finished_layers = SmallVec::<[_; 2]>::new();
-        active.retain(|&id| {
+        let mut budget = MarkerBudget::default();
+        let mut tick_node = |id| {
             let node = nodes.get_mut(&id).expect("active motion");
             let mut running = false;
             for transition in &mut node.transitions {
                 if let Some(value) = transition.tick(dt, reduced) {
-                    busy |= self.apply_motion(id, transition.property, value, false);
+                    busy |= self.apply_transition_sample(
+                        id,
+                        transition.property,
+                        value,
+                        node.player.as_mut(),
+                    );
                     running |= transition.running.is_some();
                     if transition.running.is_none() {
                         let _ =
@@ -681,28 +937,44 @@ impl UiTree {
                 }
             }
             if let Some(player) = &mut node.player {
-                busy |= player.tick(self, id, dt);
-                busy |= player.running(reduced);
-                if player.elapsed >= player.animation.total() {
+                busy |= player.tick(self, id, dt, &mut budget);
+                if player.elapsed >= player.animation.total() && !player.markers.pending() {
                     if self.pseudo_state(id).contains(crate::PseudoState::EXITING)
                         && self.layers().contains(id)
                     {
                         player.restore(self, id);
                         finished_layers.push(id);
                     }
+                    player.event(self, id, EventKind::AnimationEnd);
                     node.player = None;
-                    let _ = self.trigger(id, &EventKind::AnimationEnd, ChangeSource::Programmatic);
+                } else {
+                    busy |= player.needs_tick(reduced);
                 }
             }
             busy |= running;
-            let keep_active = node.player.is_some() || running;
-            if !keep_active && node.transitions.is_empty() && node.exit.is_none() {
+            let keep_active = running || node.player.is_some();
+            if node.is_empty() {
                 nodes.remove(&id);
             }
             keep_active
-        });
+        };
+        if let Some(after) = marker_after {
+            let mut prune = false;
+            for &id in active
+                .range((Excluded(after), Unbounded))
+                .chain(active.range(..=after))
+            {
+                prune |= !tick_node(id);
+            }
+            if prune {
+                active.retain(|id| nodes.get(id).is_some_and(NodeMotion::running));
+            }
+        } else {
+            active.retain(|&id| tick_node(id));
+        }
         self.motion.nodes = nodes;
         self.motion.active = active;
+        self.motion.marker_after = budget.rotate_after();
         for id in finished_layers {
             let _ = self.close_layer(id);
             self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
@@ -717,6 +989,9 @@ impl UiTree {
         value: Sample,
         retarget: bool,
     ) -> bool {
+        if let MotionProperty::MaterialParam(param) = prop {
+            return self.write_material_sample(id, param, value);
+        }
         let mut transform = self.transform(id).unwrap_or_default();
         let channel = prop
             .transform(&mut transform)
@@ -749,6 +1024,11 @@ impl KeyframeTrack {
         {
             return Err(KeyframeError::InvalidOffsets);
         }
+        if let MotionProperty::MaterialParam(param) = property
+            && frames.iter().any(|(_, value)| !param.accepts(value))
+        {
+            return Err(KeyframeError::InvalidMaterialValue);
+        }
         Ok(Self { property, frames })
     }
 
@@ -777,9 +1057,107 @@ impl KeyframeTrack {
 
 #[cfg(test)]
 mod tests {
-    use crate::{NodeKind, NodeStyle, UiTree};
+    use crate::{
+        ActionId, ChangeSource, EventKind, NodeKind, NodeStyle, SeatId, UiAction, UiTree,
+        behaviors::{AnimationMarker, Layer, LayerKind, MarkerEvent, PlacementTarget},
+        input::{CueId, CueSpec, CueTrigger, HapticKind},
+        layout::{LayoutPass, ViewportMetrics},
+    };
 
     use super::{Animation, Curve, MotionProperty, TransitionSpec};
+
+    #[test]
+    fn closing_a_placed_menu_cancels_its_entrance_and_rearms_it_for_reopen() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let popup = tree
+            .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let layer = Layer::new(popup, LayerKind::Menu).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+        });
+        let (start, cancel, marker, end) = (ActionId(1), ActionId(2), ActionId(3), ActionId(4));
+        tree.set_event_actions(
+            popup,
+            &[
+                (EventKind::AnimationStart, start),
+                (EventKind::AnimationCancel, cancel),
+                (EventKind::AnimationEnd, end),
+            ],
+        );
+        tree.set_cue_capacity(4);
+        tree.set_cue(
+            popup,
+            CueTrigger::AnimationCancel,
+            Some(CueSpec {
+                cue: CueId("menu/cancel".into()),
+                haptic: HapticKind::Light,
+                param: None,
+            }),
+        );
+        tree.park_layer(popup).unwrap();
+        tree.defer_animation(
+            popup,
+            Animation {
+                markers: vec![AnimationMarker {
+                    offset: 0.75,
+                    event: MarkerEvent::Emit(marker),
+                }],
+                ..Animation::default()
+            },
+            ChangeSource::Gamepad,
+            SeatId(1),
+        );
+        let actions = |tree: &mut UiTree| {
+            tree.drain_actions()
+                .map(|action| match action {
+                    UiAction::Trigger {
+                        action,
+                        source,
+                        source_kind: ChangeSource::Gamepad,
+                        seat,
+                        surface: owner,
+                        ..
+                    } if source == popup && owner == surface => (action, seat),
+                    _ => panic!("unexpected action {action:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let viewport = ViewportMetrics::new([240.0, 100.0]);
+        tree.open_layer(surface, layer).unwrap();
+        assert!(tree.close_layer(popup));
+        assert!(actions(&mut tree).is_empty());
+        assert_eq!(tree.drain_cues().len(), 0);
+
+        tree.set_deferred_animation_origin(popup, ChangeSource::Gamepad, SeatId(1));
+        tree.open_layer(surface, layer).unwrap();
+        assert!(actions(&mut tree).is_empty());
+        tree.layout(LayoutPass::new(viewport));
+        assert_eq!(actions(&mut tree), [(start, SeatId(1))]);
+        assert!(tree.tick_animations(0.25));
+        assert!(tree.close_layer(popup));
+        assert!(!tree.animation_running(popup));
+        assert_eq!(actions(&mut tree), [(cancel, SeatId(1))]);
+        let [cue] = tree.drain_cues().collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(cue.source, popup);
+        assert_eq!(cue.trigger, CueTrigger::AnimationCancel);
+        assert_eq!(cue.source_kind, ChangeSource::Gamepad);
+        assert_eq!(cue.seat, SeatId(1));
+        let _ = tree.tick_animations(1.0);
+        assert!(actions(&mut tree).is_empty());
+
+        for seat in [SeatId(2), SeatId(3)] {
+            tree.set_deferred_animation_origin(popup, ChangeSource::Gamepad, seat);
+            tree.open_layer(surface, layer).unwrap();
+            assert!(actions(&mut tree).is_empty());
+            tree.layout(LayoutPass::new(viewport));
+            assert_eq!(actions(&mut tree), [(start, seat)]);
+            let _ = tree.tick_animations(1.0);
+            assert_eq!(actions(&mut tree), [(marker, seat), (end, seat)]);
+            assert!(tree.close_layer(popup));
+            assert!(actions(&mut tree).is_empty());
+        }
+    }
 
     #[test]
     fn finished_or_cleared_motion_does_not_retain_empty_node_records() {

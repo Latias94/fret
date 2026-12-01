@@ -5,9 +5,9 @@ use std::{error::Error, sync::Arc};
 
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, InputEvent, NavDirection, NodeId, NodeKind,
-    NodeStyle, PointerButton, PointerEvents, PointerId, Ray3, UiAction, UiTree, WorldPointerRouter,
-    WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad,
-    input::{CueTrigger, HapticKind, PointerPhase, UiCue},
+    NodeStyle, PointerButton, PointerFilter, PointerId, Ray3, SeatId, UiAction, UiTree,
+    WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad,
+    input::{CueTrigger, PointerPhase, UiCue},
     layout::{Direction, EdgeInsets, LayoutPass, Length, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
@@ -25,6 +25,18 @@ use fret_wgpu::{
 };
 use glam::{Mat4, Vec3, camera::rh::proj::directx::perspective_infinite_reverse, vec3};
 use wgpu::util::DeviceExt;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "embedded_3d_sandbox/browser_input.rs"]
+mod browser_input;
+#[cfg(any(
+    test,
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32"
+))]
+#[path = "embedded_3d_sandbox/gamepad.rs"]
+mod gamepad;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -63,6 +75,27 @@ struct Assets {
     hebrew: Vec<u8>,
 }
 
+fn ui_text() -> TextLayoutCache {
+    let mut text = TextLayoutCache::new();
+    let fonts = text.font_collection_mut();
+    let families = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
+    fonts.set_generic_families(
+        GenericFamily::SansSerif,
+        families.into_iter().map(|(id, _)| id),
+    );
+    text
+}
+
+fn layout_ui_frame(tree: &mut UiTree, text: &mut TextLayoutCache, surface: UiSurface, dt: f32) {
+    let _ = tree.tick_caret(dt);
+    let _ = tree.tick_animations(dt);
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new(surface.logical_size().into()))
+            .for_surface(surface)
+            .with_text(text, surface.scale_factor()),
+    );
+}
+
 struct Layer {
     tree: UiTree,
     root: NodeId,
@@ -74,36 +107,24 @@ struct Layer {
 
 impl Layer {
     fn new(renderer: &WgpuUiRenderer, tree: UiTree, root: NodeId) -> Self {
-        let mut text = TextLayoutCache::new();
-        let fonts = text.font_collection_mut();
-        let families = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            families.into_iter().map(|(id, _)| id),
-        );
         Self {
             tree,
             root,
-            text,
+            text: ui_text(),
             paint_cache: PaintCache::new(),
             list: DrawList::new(),
             pass: renderer.create_pass_state(),
         }
     }
 
-    fn extract(&mut self, surface: UiSurface) {
-        let scale = surface.scale_factor();
-        self.tree.layout(
-            LayoutPass::new(ViewportMetrics::new(surface.logical_size().into()))
-                .for_surface(surface)
-                .with_text(&mut self.text, scale),
-        );
+    fn extract(&mut self, surface: UiSurface, dt: f32) {
+        layout_ui_frame(&mut self.tree, &mut self.text, surface, dt);
         extract_draw_list(
             &self.tree,
             self.root,
             &mut self.text,
             &mut self.paint_cache,
-            scale,
+            surface.scale_factor(),
             &mut self.list,
         );
         self.tree.clear_dirty();
@@ -185,6 +206,87 @@ impl Localizer for Locale {
 enum Pad {
     Move(NavDirection),
     Confirm,
+    Cancel,
+}
+
+fn dispatch_pad(
+    tree: &mut UiTree,
+    root: NodeId,
+    seat: SeatId,
+    input: Pad,
+    device: ActiveInputDevice,
+) -> bool {
+    let event = match input {
+        Pad::Move(direction) => InputEvent::Navigate {
+            seat,
+            direction,
+            device,
+        },
+        Pad::Confirm => InputEvent::Confirm { seat, device },
+        Pad::Cancel => InputEvent::Cancel { seat, device },
+    };
+    tree.dispatch(root, event, Default::default()).consumed
+}
+
+#[derive(Default)]
+struct HudInput {
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        target_os = "windows",
+        target_arch = "wasm32"
+    ))]
+    gamepads: gamepad::Gamepads,
+    cues: Vec<UiCue>,
+}
+
+impl HudInput {
+    fn collect_cues(&mut self, tree: &mut UiTree) -> bool {
+        let mut clicked = false;
+        for cue in tree.drain_cues() {
+            clicked |= cue.trigger == CueTrigger::Click;
+            #[cfg(any(
+                test,
+                target_os = "macos",
+                target_os = "windows",
+                target_arch = "wasm32"
+            ))]
+            self.gamepads.queue_haptic(&cue);
+            self.cues.push(cue);
+        }
+        clicked
+    }
+}
+
+fn mount_hud(
+    source: &str,
+    [glow, particles]: [MaterialId; 2],
+) -> Result<(UiTree, DataStore, MountedBlueprint)> {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    tree.set_cue_capacity(64);
+    for (name, value) in [
+        ("hud.atlas", UiValue::Texture(HUD_ATLAS)),
+        ("hud.card_uv", UiValue::Vec4([0.0, 0.0, 0.5, 1.0])),
+        ("hud.preview_uv", UiValue::Vec4([0.5, 0.0, 1.0, 1.0])),
+        ("hud.insets", UiValue::Vec4([7.0; 4])),
+        ("hud.viewport", UiValue::Texture(VIEWPORT)),
+        ("hud.cooling", UiValue::Bool(false)),
+    ] {
+        let path = store.path(name);
+        let _ = store.set(path, value);
+    }
+    for (uri, id) in [(GLOW_SHADER, glow), (PARTICLE_SHADER, particles)] {
+        let path = store.path(&format!("$asset::{uri}"));
+        let _ = store.set(path, UiValue::I64(i64::from(id.0)));
+    }
+    store.set_localizer(Some(Box::new(Locale::English)));
+    let blueprint = parse_blueprint(source).map_err(|error| format!("{HUD_SOURCE} ({error})"))?;
+    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "SandboxHud", None)?;
+    tree.node_mut(mounted.root()).and_then(|mut node| {
+        node.edit_style(|style| style.pointer_filter = PointerFilter::IgnoreSelf)
+    })?;
+    Ok((tree, store, mounted))
 }
 
 struct Hud {
@@ -201,43 +303,14 @@ struct Hud {
     burst_age: f32,
     warm: bool,
     locale: Locale,
-    last_cue: Option<UiCue>,
+    input: HudInput,
 }
 
 impl Hud {
-    fn new(
-        renderer: &WgpuUiRenderer,
-        assets: Assets,
-        [glow, particles]: [MaterialId; 2],
-    ) -> Result<Self> {
-        let mut store = DataStore::new();
-        let mut tree = UiTree::new();
-        tree.set_cue_capacity(64);
-        for (name, value) in [
-            ("hud.atlas", UiValue::Texture(HUD_ATLAS)),
-            ("hud.card_uv", UiValue::Vec4([0.0, 0.0, 0.5, 1.0])),
-            ("hud.preview_uv", UiValue::Vec4([0.5, 0.0, 1.0, 1.0])),
-            ("hud.insets", UiValue::Vec4([7.0; 4])),
-            ("hud.viewport", UiValue::Texture(VIEWPORT)),
-        ] {
-            let path = store.path(name);
-            let _ = store.set(path, value);
-        }
-        for (uri, id) in [(GLOW_SHADER, glow), (PARTICLE_SHADER, particles)] {
-            let path = store.path(&format!("$asset::{uri}"));
-            let _ = store.set(path, UiValue::I64(i64::from(id.0)));
-        }
+    fn new(renderer: &WgpuUiRenderer, assets: Assets, materials: [MaterialId; 2]) -> Result<Self> {
+        let (tree, mut store, mounted) = mount_hud(&assets.hud, materials)?;
         let cooling_path = store.path("hud.cooling");
-        let _ = store.set(cooling_path, UiValue::Bool(false));
-        let locale = Locale::English;
-        store.set_localizer(Some(Box::new(locale)));
-        let blueprint =
-            parse_blueprint(&assets.hud).map_err(|error| format!("{HUD_SOURCE} ({error})"))?;
-        let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "SandboxHud", None)?;
         let root = mounted.root();
-        tree.node_mut(root).and_then(|mut node| {
-            node.edit_style(|style| style.pointer_events = PointerEvents::BoxNone)
-        })?;
         let mut layer = Layer::new(renderer, tree, root);
         let hebrew = Blob::new(Arc::new(assets.hebrew));
         if layer
@@ -260,13 +333,13 @@ impl Hud {
             store,
             mounted,
             #[cfg(not(target_arch = "wasm32"))]
-            particle_material: particles,
+            particle_material: materials[1],
             cooling_path,
             cooldown: 0.0,
             burst_age: BURST,
             warm: false,
-            locale,
-            last_cue: None,
+            locale: Locale::English,
+            input: HudInput::default(),
         })
     }
 
@@ -320,7 +393,7 @@ impl Hud {
                 })
             })
             .expect("particle geometry");
-        self.layer.extract(surface);
+        self.layer.extract(surface, dt);
     }
 }
 
@@ -1056,6 +1129,10 @@ impl Sandbox {
         self.panel.input(InputEvent::WindowFocus(focused));
         self.drain_hud_input();
         self.drain_panel_input();
+        #[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+        if !focused {
+            self.hud.input.gamepads.suspend(&mut self.hud.layer.tree);
+        }
     }
 
     fn drain_panel_input(&mut self) {
@@ -1102,25 +1179,38 @@ impl Sandbox {
         }
     }
 
-    fn pad(&mut self, input: Pad, device: ActiveInputDevice) -> bool {
-        let event = match input {
-            Pad::Move(direction) => InputEvent::Navigate {
-                seat: fret_core::SeatId::PRIMARY,
-                direction,
-                device,
-            },
-            Pad::Confirm => InputEvent::Confirm {
-                seat: fret_core::SeatId::PRIMARY,
-                device,
-            },
-        };
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pad(&mut self, input: Pad, device: ActiveInputDevice, seat: SeatId) -> bool {
         let layer = &mut self.hud.layer;
-        let consumed = layer
-            .tree
-            .dispatch(layer.root, event, Default::default())
-            .consumed;
+        let consumed = dispatch_pad(&mut layer.tree, layer.root, seat, input, device);
         self.drain_hud_input();
         consumed
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+    fn sample_gamepad(
+        &mut self,
+        sample: gamepad::Sample,
+        focused: bool,
+        glyphs: impl FnOnce() -> fret_core::behaviors::ControllerGlyphFamily,
+    ) {
+        let layer = &mut self.hud.layer;
+        self.hud
+            .input
+            .gamepads
+            .sample(&mut layer.tree, layer.root, sample, focused, glyphs);
+        // A native event batch can contain many presses before the next frame.
+        if layer.tree.has_input_output() {
+            self.drain_hud_input();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+    fn disconnect_gamepad(&mut self, index: u32) {
+        self.hud
+            .input
+            .gamepads
+            .disconnect(&mut self.hud.layer.tree, index);
     }
 
     fn drain_hud_input(&mut self) {
@@ -1137,18 +1227,15 @@ impl Sandbox {
                 _ => {}
             }
         }
-        for cue in hud.layer.tree.drain_cues() {
-            if cue.trigger == CueTrigger::Click {
-                hud.burst_age = 0.0;
-            }
-            hud.last_cue = Some(cue);
+        if hud.input.collect_cues(&mut hud.layer.tree) {
+            hud.burst_age = 0.0;
         }
     }
 
-    fn take_rumble(&mut self) -> bool {
-        self.hud.last_cue.take().is_some_and(|cue| {
-            cue.source_kind == ChangeSource::Gamepad && cue.haptic != HapticKind::None
-        })
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drain_hud_cues(&mut self) -> std::vec::Drain<'_, UiCue> {
+        self.drain_hud_input();
+        self.hud.input.cues.drain(..)
     }
 
     fn present(&mut self, frame: wgpu::SurfaceTexture, dt: f32) {
@@ -1175,7 +1262,7 @@ impl Sandbox {
         let world_target = self.world_target();
         let target = PassTargetKey::new(self.format);
         self.hud.extract(screen, dt);
-        self.panel.extract(world);
+        self.panel.extract(world, dt);
         if self.probe_glass {
             let [x, y] = self.button_pixel().map(|p| p / self.scale);
             self.hud
@@ -1353,6 +1440,53 @@ mod native {
     use winit::keyboard::{Key, NamedKey};
     use winit::window::{Window, WindowId};
 
+    struct FrameClock {
+        #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+        origin: Instant,
+        last_frame: Instant,
+    }
+
+    impl FrameClock {
+        fn new(now: Instant) -> Self {
+            Self {
+                #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+                origin: now,
+                last_frame: now,
+            }
+        }
+
+        fn frame_delta(&mut self, now: Instant) -> f32 {
+            let last = std::mem::replace(&mut self.last_frame, now);
+            now.duration_since(last).as_secs_f32().min(0.1)
+        }
+
+        #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+        fn elapsed_ms(&self, now: Instant) -> f64 {
+            now.duration_since(self.origin).as_secs_f64() * 1_000.0
+        }
+    }
+
+    fn write_hud_cues(
+        mut output: impl std::io::Write,
+        cues: impl IntoIterator<Item = UiCue>,
+    ) -> std::io::Result<()> {
+        for cue in cues {
+            writeln!(
+                output,
+                "HUD seat={} {:?} {} ({:?}, haptic={:?}, param={:?}, node={:?}, position={:?})",
+                cue.seat.0,
+                cue.trigger,
+                cue.cue.0,
+                cue.source_kind,
+                cue.haptic,
+                cue.param,
+                cue.source,
+                cue.screen_pos,
+            )?;
+        }
+        Ok(())
+    }
+
     struct Windowed {
         window: Arc<Window>,
         surface: wgpu::Surface<'static>,
@@ -1363,11 +1497,11 @@ mod native {
         mouse_buttons: u8,
         #[cfg(target_os = "windows")]
         raw_releases: u8,
-        clock: Instant,
+        clock: FrameClock,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         gamepads: Option<gilrs::Gilrs>,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        rumble: Option<gilrs::ff::Effect>,
+        rumbles: std::collections::BTreeMap<u32, gilrs::ff::Effect>,
     }
 
     struct App {
@@ -1437,13 +1571,13 @@ mod native {
                 mouse_buttons: 0,
                 #[cfg(target_os = "windows")]
                 raw_releases: 0,
-                clock: Instant::now(),
+                clock: FrameClock::new(Instant::now()),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 gamepads: gilrs::Gilrs::new()
                     .inspect_err(|error| eprintln!("Gamepad initialization failed ({error})"))
                     .ok(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                rumble: None,
+                rumbles: Default::default(),
             });
         }
 
@@ -1458,6 +1592,10 @@ mod native {
                 }
                 WindowEvent::Focused(focused) => {
                     state.sandbox.window_focus(focused);
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    if !focused {
+                        state.rumbles.clear();
+                    }
                     #[cfg(target_os = "windows")]
                     if !focused {
                         state.mouse_buttons = 0;
@@ -1533,11 +1671,24 @@ mod native {
                         Key::Named(NamedKey::ArrowDown) => Pad::Move(NavDirection::Down),
                         Key::Named(NamedKey::ArrowLeft) => Pad::Move(NavDirection::Left),
                         Key::Named(NamedKey::ArrowRight) => Pad::Move(NavDirection::Right),
-                        Key::Named(NamedKey::Enter) if !event.repeat => Pad::Confirm,
-                        Key::Named(NamedKey::Escape) => return event_loop.exit(),
+                        Key::Named(NamedKey::Enter | NamedKey::Space) if !event.repeat => {
+                            Pad::Confirm
+                        }
+                        Key::Named(NamedKey::Escape) if !event.repeat => {
+                            if !state.sandbox.pad(
+                                Pad::Cancel,
+                                ActiveInputDevice::Keyboard,
+                                SeatId::PRIMARY,
+                            ) {
+                                event_loop.exit();
+                            }
+                            return;
+                        }
                         _ => return,
                     };
-                    state.sandbox.pad(input, ActiveInputDevice::Keyboard);
+                    state
+                        .sandbox
+                        .pad(input, ActiveInputDevice::Keyboard, SeatId::PRIMARY);
                 }
                 WindowEvent::RedrawRequested => {
                     state.redraw();
@@ -1549,7 +1700,9 @@ mod native {
 
         fn suspended(&mut self, _: &ActiveEventLoop) {
             if let Some(state) = &mut self.state {
-                state.sandbox.cancel_pointers();
+                state.sandbox.window_focus(false);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                state.rumbles.clear();
             }
         }
 
@@ -1572,10 +1725,7 @@ mod native {
             }
         }
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-            use gilrs::{Button, EventType};
-
             let Some(state) = self.state.as_mut() else {
                 return;
             };
@@ -1586,30 +1736,204 @@ mod native {
                 state.sandbox.pointer_exit(PointerId::Mouse, true);
                 state.mouse_buttons = 0;
             }
-            let Some(gamepads) = state.gamepads.as_mut() else {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            state.poll_gamepads();
+            let cues = state.sandbox.drain_hud_cues();
+            if !cues.as_slice().is_empty() {
+                let _ = write_hud_cues(std::io::stderr().lock(), cues);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    impl Windowed {
+        fn poll_gamepads(&mut self) {
+            use gilrs::EventType;
+
+            let Some(gamepads) = self.gamepads.as_mut() else {
                 return;
             };
+            let focused = self.window.has_focus();
             while let Some(event) = gamepads.next_event() {
-                if !state.window.has_focus() {
+                let Ok(index) = u32::try_from(usize::from(event.id)) else {
                     continue;
-                }
-                let input = match event.event {
-                    EventType::ButtonPressed(Button::DPadUp, _) => Pad::Move(NavDirection::Up),
-                    EventType::ButtonPressed(Button::DPadDown, _) => Pad::Move(NavDirection::Down),
-                    EventType::ButtonPressed(Button::DPadLeft, _) => Pad::Move(NavDirection::Left),
-                    EventType::ButtonPressed(Button::DPadRight, _) => {
-                        Pad::Move(NavDirection::Right)
-                    }
-                    EventType::ButtonPressed(Button::South, _) => Pad::Confirm,
-                    _ => continue,
                 };
-                state.sandbox.pad(input, ActiveInputDevice::Gamepad);
-                if state.sandbox.take_rumble() {
-                    drop(state.rumble.take());
-                    state.rumble = play_rumble(gamepads, event.id);
+                match event.event {
+                    EventType::Disconnected => {
+                        self.sandbox.disconnect_gamepad(index);
+                        self.rumbles.remove(&index);
+                    }
+                    EventType::Connected
+                    | EventType::ButtonPressed(..)
+                    | EventType::ButtonReleased(..)
+                    | EventType::AxisChanged(..) => {
+                        if let Some(pad) = gamepads.connected_gamepad(event.id) {
+                            sample_gilrs(&mut self.sandbox, index, pad, focused);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (id, pad) in gamepads.gamepads() {
+                if let Ok(index) = u32::try_from(usize::from(id)) {
+                    sample_gilrs(&mut self.sandbox, index, pad, focused);
+                }
+            }
+            self.sandbox.drain_hud_input();
+            if focused {
+                let now = self.clock.elapsed_ms(Instant::now());
+                for (index, haptic) in self.sandbox.hud.input.gamepads.rumbles(now) {
+                    let id = gamepads.gamepads().find_map(|(id, _)| {
+                        (u32::try_from(usize::from(id)).ok() == Some(index)).then_some(id)
+                    });
+                    if let Some(id) = id {
+                        self.rumbles.remove(&index);
+                        if let Some(effect) = play_rumble(gamepads, id, haptic) {
+                            self.rumbles.insert(index, effect);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn native_sample(
+        index: u32,
+        pressed: impl Fn(gilrs::Button) -> bool,
+        axes: [f32; 2],
+    ) -> gamepad::Sample {
+        use gilrs::Button::{DPadDown, DPadLeft, DPadRight, DPadUp, East, South};
+
+        let buttons = [DPadUp, DPadDown, DPadLeft, DPadRight, South, East]
+            .into_iter()
+            .enumerate()
+            .fold(0, |mask, (index, button)| {
+                mask | (u8::from(pressed(button)) << index)
+            });
+        gamepad::Sample {
+            index,
+            buttons,
+            stick: [axes[0], -axes[1]],
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn native_buttons_and_stick_share_the_browser_sample_coordinates() {
+        use gilrs::Button::{DPadRight, East};
+
+        let pad = native_sample(3, |button| matches!(button, DPadRight | East), [0.2, 0.8]);
+        assert_eq!(pad.index, 3);
+        assert_eq!(pad.buttons, (1 << 3) | (1 << 5));
+        assert_eq!(pad.stick, [0.2, -0.8]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn native_cues_and_rumbles_reach_two_devices_across_redraws() {
+        use fret_core::HapticKind::Light;
+        use std::time::Duration;
+
+        let (mut tree, _store, mounted) = mount_hud(
+            include_str!("../../../examples/sandbox_hud.fret"),
+            [MaterialId(1), MaterialId(2)],
+        )
+        .unwrap();
+        let root = mounted.root();
+        layout_ui_frame(
+            &mut tree,
+            &mut ui_text(),
+            UiSurface::ScreenOverlay {
+                width: 960.0,
+                height: 600.0,
+                scale_factor: 1.0,
+            },
+            0.0,
+        );
+        let mut input = HudInput::default();
+        const RIGHT: u8 = 1 << 3;
+        const DOWN: u8 = 1 << 1;
+        const CONFIRM: u8 = 1 << 4;
+        for (index, buttons) in [
+            (0, RIGHT),
+            (2, RIGHT),
+            (0, CONFIRM),
+            (2, DOWN),
+            (2, CONFIRM),
+            (0, 0),
+            (0, CONFIRM),
+            (2, 0),
+            (2, CONFIRM),
+        ] {
+            input.gamepads.sample(
+                &mut tree,
+                root,
+                gamepad::Sample {
+                    index,
+                    buttons,
+                    stick: [0.0; 2],
+                },
+                true,
+                || gamepad::glyph_family("Xbox", None, None),
+            );
+            input.collect_cues(&mut tree);
+        }
+
+        let start = Instant::now();
+        let mut clock = FrameClock::new(start);
+        let mut output = Vec::new();
+        let mut rumbles = Vec::new();
+        for frame in 1..=12 {
+            let now = start + Duration::from_secs_f64(f64::from(frame) / 60.0);
+            assert!((clock.frame_delta(now) - 1.0 / 60.0).abs() < 0.000_001);
+            write_hud_cues(&mut output, input.cues.drain(..)).unwrap();
+            rumbles.extend(
+                input
+                    .gamepads
+                    .rumbles(clock.elapsed_ms(now))
+                    .map(|rumble| (frame, rumble)),
+            );
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(
+            output
+                .lines()
+                .map(|line| line.split_once(" (Gamepad,").unwrap().0)
+                .collect::<Vec<_>>(),
+            [
+                "HUD seat=1 Focus sandbox/focus",
+                "HUD seat=2 Focus sandbox/focus",
+                "HUD seat=1 Click sandbox/activate",
+                "HUD seat=2 Focus sandbox/focus",
+                "HUD seat=2 Click sandbox/activate",
+                "HUD seat=1 Click sandbox/activate",
+                "HUD seat=2 Click sandbox/activate",
+            ]
+        );
+        assert_eq!(
+            rumbles,
+            [
+                (1, (0, Light)),
+                (1, (2, Light)),
+                (6, (0, Light)),
+                (6, (2, Light))
+            ]
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn sample_gilrs(sandbox: &mut Sandbox, index: u32, pad: gilrs::Gamepad<'_>, focused: bool) {
+        use gilrs::Axis::{LeftStickX, LeftStickY};
+
+        let sample = native_sample(
+            index,
+            |button| pad.is_pressed(button),
+            [pad.value(LeftStickX), pad.value(LeftStickY)],
+        );
+        sandbox.sample_gamepad(sample, focused, || {
+            gamepad::glyph_family(pad.name(), pad.vendor_id(), pad.product_id())
+        });
     }
 
     #[cfg(target_os = "windows")]
@@ -1625,16 +1949,21 @@ mod native {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn play_rumble(gamepads: &mut gilrs::Gilrs, id: gilrs::GamepadId) -> Option<gilrs::ff::Effect> {
+    fn play_rumble(
+        gamepads: &mut gilrs::Gilrs,
+        id: gilrs::GamepadId,
+        haptic: fret_core::HapticKind,
+    ) -> Option<gilrs::ff::Effect> {
         use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
 
         if !gamepads.connected_gamepad(id)?.is_ff_supported() {
             return None;
         }
-        let duration = Ticks::from_ms(80);
+        let duration = Ticks::from_ms(gamepad::RUMBLE_DURATION_MS);
+        let magnitude = (gamepad::rumble_strength(haptic) * f64::from(u16::MAX)) as u16;
         let effect = EffectBuilder::new()
             .add_effect(BaseEffect {
-                kind: BaseEffectType::Strong { magnitude: 20_000 },
+                kind: BaseEffectType::Strong { magnitude },
                 scheduling: Replay {
                     play_for: duration,
                     ..Default::default()
@@ -1689,9 +2018,7 @@ mod native {
                 wgpu::CurrentSurfaceTexture::Validation => panic!("invalid sandbox surface"),
                 _ => return,
             };
-            let now = Instant::now();
-            let dt = now.duration_since(self.clock).as_secs_f32().min(0.1);
-            self.clock = now;
+            let dt = self.clock.frame_delta(Instant::now());
             self.window.pre_present_notify();
             self.sandbox.present(frame, dt);
         }
@@ -1884,17 +2211,17 @@ mod native {
 
     fn verify_hud(sandbox: &mut Sandbox, view: &wgpu::TextureView, target: &wgpu::Texture) {
         let gamepad = ActiveInputDevice::Gamepad;
+        let seat = SeatId(1);
         let pulse = hud_node(sandbox, "pulse");
         let theme = hud_node(sandbox, "theme");
         let card = hud_node(sandbox, "card");
         let locale = hud_node(sandbox, "locale");
         let title = hud_node(sandbox, "title");
         let status = hud_node(sandbox, "status");
-        sandbox.hud.layer.tree.set_focus(None);
-        assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad));
-        assert_eq!(sandbox.hud.layer.tree.focused(), Some(pulse));
-        assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad));
-        assert_eq!(sandbox.hud.layer.tree.focused(), Some(theme));
+        assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad, seat));
+        assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(pulse));
+        assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad, seat));
+        assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(theme));
         assert!(
             sandbox
                 .hud
@@ -1903,20 +2230,22 @@ mod native {
                 .pseudo_state(theme)
                 .contains(PseudoState::FOCUS_VISIBLE)
         );
-        assert!(
-            matches!(&sandbox.hud.last_cue, Some(cue) if cue.source == theme && cue.trigger == CueTrigger::Focus && cue.source_kind == ChangeSource::Gamepad)
-        );
-        assert!(sandbox.pad(Pad::Move(NavDirection::Left), gamepad));
-        assert_eq!(sandbox.hud.layer.tree.focused(), Some(pulse));
+        assert!(sandbox.drain_hud_cues().any(|cue| cue.source == theme
+            && cue.seat == seat
+            && cue.trigger == CueTrigger::Focus
+            && cue.source_kind == ChangeSource::Gamepad));
+        assert!(sandbox.pad(Pad::Move(NavDirection::Left), gamepad, seat));
+        assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(pulse));
 
         let ready = capture(sandbox, target);
-        assert!(sandbox.pad(Pad::Confirm, gamepad));
+        assert!(sandbox.pad(Pad::Confirm, gamepad, seat));
         assert_eq!(sandbox.hud.cooldown, COOLDOWN);
-        assert!(
-            matches!(&sandbox.hud.last_cue, Some(cue) if cue.source == pulse && cue.trigger == CueTrigger::Click && cue.cue.0 == "sandbox/activate")
-        );
-        assert!(sandbox.take_rumble());
-        assert!(!sandbox.take_rumble());
+        assert!(sandbox.drain_hud_cues().any(|cue| cue.source == pulse
+            && cue.seat == seat
+            && cue.trigger == CueTrigger::Click
+            && cue.cue.0 == "sandbox/activate"
+            && cue.haptic == fret_core::HapticKind::Light));
+        assert_eq!(sandbox.drain_hud_cues().len(), 0);
         assert!(sandbox.hud.layer.tree.pending_actions().is_empty());
 
         let [hud, _] = sandbox.draw(view, 0.24);
@@ -1953,10 +2282,10 @@ mod native {
 
         let tint = sandbox.hud.layer.tree.style(card).unwrap().tint;
         let remaining = sandbox.hud.cooldown;
-        assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad));
-        assert!(sandbox.pad(Pad::Confirm, gamepad));
+        assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad, seat));
+        assert!(sandbox.pad(Pad::Confirm, gamepad, seat));
         assert_ne!(sandbox.hud.layer.tree.style(card).unwrap().tint, tint);
-        assert_eq!(sandbox.hud.layer.tree.focused(), Some(theme));
+        assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(theme));
         assert_eq!(sandbox.hud.cooldown, remaining);
         assert!(hud_bounds(sandbox, "pulse").x < hud_bounds(sandbox, "theme").x);
 
@@ -1984,10 +2313,17 @@ mod native {
                 })
         );
 
-        assert!(sandbox.pad(Pad::Move(NavDirection::Up), gamepad));
-        assert_eq!(sandbox.hud.layer.tree.focused(), Some(pulse));
-        assert!(sandbox.pad(Pad::Move(NavDirection::Left), gamepad));
-        assert_eq!(sandbox.hud.layer.tree.focused(), Some(theme));
+        assert!(
+            sandbox
+                .hud
+                .layer
+                .tree
+                .set_focus_for_seat(sandbox.hud.layer.root, seat, locale)
+        );
+        assert!(sandbox.pad(Pad::Move(NavDirection::Up), gamepad, seat));
+        assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(pulse));
+        assert!(sandbox.pad(Pad::Move(NavDirection::Left), gamepad, seat));
+        assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(theme));
         let [recharged, _] = sandbox.draw(view, COOLDOWN);
         assert_eq!(sandbox.hud.cooldown, 0.0);
         assert_eq!(recharged.custom_materials, 1);
@@ -2034,8 +2370,9 @@ mod browser {
     use web_sys::HtmlCanvasElement;
 
     use super::{
-        ActiveInputDevice, Assets, NavDirection, Pad, PointerButton, PointerId, PointerPhase,
-        PointerProbe, Sandbox, WorldPointerTarget, depth_view, find_node,
+        Assets, PointerButton, PointerId, PointerPhase, PointerProbe, Sandbox, WorldPointerTarget,
+        browser_input::{BrowserCue, BrowserRumble, js_error, key_event, shortcut_platform},
+        depth_view, find_node, gamepad,
     };
 
     #[wasm_bindgen]
@@ -2226,6 +2563,13 @@ mod browser {
             self.sandbox.window_focus(focused);
         }
 
+        /// Applies the browser host's keyboard conventions to both UI surfaces.
+        pub fn set_shortcut_platform(&mut self, platform: &str) {
+            let shortcuts = shortcut_platform(platform);
+            self.sandbox.hud.layer.tree.set_shortcut_platform(shortcuts);
+            self.sandbox.panel.tree.set_shortcut_platform(shortcuts);
+        }
+
         pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
             matches!(
                 self.sandbox.pointer(
@@ -2331,27 +2675,55 @@ mod browser {
                 })
         }
 
-        /// Accepts up, down, left, right, or confirm from the keyboard or Gamepad API.
-        pub fn input(&mut self, button: &str, gamepad: bool) -> bool {
-            let input = match button {
-                "up" => Pad::Move(NavDirection::Up),
-                "down" => Pad::Move(NavDirection::Down),
-                "left" => Pad::Move(NavDirection::Left),
-                "right" => Pad::Move(NavDirection::Right),
-                "confirm" => Pad::Confirm,
-                _ => return false,
-            };
-            let device = if gamepad {
-                ActiveInputDevice::Gamepad
-            } else {
-                ActiveInputDevice::Keyboard
-            };
-            self.sandbox.pad(input, device)
+        /// Routes a DOM key on the primary seat. Modifier bits are Shift, Ctrl, Alt, Meta.
+        pub fn keyboard(
+            &mut self,
+            key: &str,
+            code: &str,
+            modifiers: u8,
+            down: bool,
+            repeat: bool,
+        ) -> bool {
+            let consumed = self
+                .sandbox
+                .hud
+                .layer
+                .input(key_event(key, code, modifiers, down, repeat));
+            self.sandbox.drain_hud_input();
+            consumed
         }
 
-        /// Consumes the haptic cue for the most recent gamepad activation.
-        pub fn take_rumble(&mut self) -> bool {
-            self.sandbox.take_rumble()
+        /// Samples one Gamepad API device. Button bits are up, down, left, right, confirm, cancel.
+        pub fn gamepad_sample(
+            &mut self,
+            index: u32,
+            id: &str,
+            buttons: u8,
+            x: f32,
+            y: f32,
+            focused: bool,
+        ) {
+            let sample = gamepad::Sample {
+                index,
+                buttons,
+                stick: [x, y],
+            };
+            self.sandbox
+                .sample_gamepad(sample, focused, || gamepad::glyph_family(id, None, None));
+        }
+
+        pub fn gamepad_disconnect(&mut self, index: u32) {
+            self.sandbox.disconnect_gamepad(index);
+        }
+
+        /// Drains cues in dispatch order, including every cue for each seat in this frame.
+        pub fn drain_cues(&mut self) -> Vec<BrowserCue> {
+            self.sandbox.drain_hud_input();
+            self.sandbox.hud.input.drain_browser_cues()
+        }
+
+        pub fn next_rumbles(&mut self, now_ms: f64) -> Vec<BrowserRumble> {
+            self.sandbox.hud.input.browser_rumbles(now_ms)
         }
     }
 
@@ -2361,10 +2733,6 @@ mod browser {
             "pen" => PointerId::Pen(u64::from(id)),
             _ => PointerId::Mouse,
         }
-    }
-
-    fn js_error(error: impl std::fmt::Display) -> JsError {
-        JsError::new(&error.to_string())
     }
 }
 

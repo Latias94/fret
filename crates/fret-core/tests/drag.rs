@@ -5,7 +5,7 @@ use fret_core::input::{
 };
 use fret_core::{
     ActionId, ChangeSource, CueId, CueTrigger, InputEvent, InputResponse, NodeId, NodeKind,
-    NodeStyle, PointerButton, PointerEvents, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, SeatId, UiAction, UiTree,
 };
 use fret_render::{Rect, TextureId, UvRect};
 
@@ -25,7 +25,7 @@ fn surface() -> (UiTree, NodeId) {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     (tree, root)
@@ -138,8 +138,8 @@ fn preview(tree: &UiTree) -> NodeId {
     let layer = tree.layers().paint_order().last().unwrap();
     assert_eq!(layer.kind, LayerKind::Persistent);
     assert_eq!(
-        tree.style(layer.root).unwrap().pointer_events,
-        PointerEvents::None
+        tree.style(layer.root).unwrap().pointer_filter,
+        PointerFilter::IgnoreTree
     );
     layer.root
 }
@@ -197,6 +197,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
             Some(CueSpec {
                 cue: CueId(sound.into()),
                 haptic: Default::default(),
+                param: None,
             }),
         );
     }
@@ -204,15 +205,16 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
     motion(&mut tree, root, 9.0, 5.0);
     assert!(tree.drag_session().is_none());
     up(&mut tree, root, 9.0, 5.0, PointerButton::Primary);
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
             payload: None,
-            source,
+            source: actual,
             action: ActionId(1),
             source_kind: ChangeSource::Pen,
-        }]
-    );
+            ..
+        }] if *actual == source
+    ));
     assert!(tree.drain_cues().next().is_none());
 
     tree.set_drop_target(
@@ -409,7 +411,7 @@ fn an_interactive_viewport_does_not_start_its_panes_drag() {
     let (mut tree, root, pane, _) = fixture();
     let viewport = tree.spawn(
         NodeKind::Viewport {
-            texture: TextureId(1),
+            texture: Some(TextureId(1)),
             uv: UvRect::FULL,
             interactive: true,
         },

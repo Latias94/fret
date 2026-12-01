@@ -1,8 +1,9 @@
 use fret_core::text::{TextEditConfig, TextLayoutCache};
 use fret_core::{
-    ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
-    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PhysicalKey, PointerButton, PointerId,
-    UiAction, UiTree, Utf16Range, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, KeyBinding, KeyChord,
+    KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle, PathId, PhysicalKey,
+    PointerButton, PointerId, ShortcutPlatform, UiAction, UiTree, Utf16Range, WriteBinding,
+    behaviors::{Layer, LayerKind},
 };
 use fret_render::Rect;
 
@@ -37,14 +38,16 @@ fn press(tree: &mut UiTree, root: NodeId, code: KeyCode) {
 }
 
 fn undo(tree: &mut UiTree, root: NodeId) {
+    let modifiers = tree.shortcut_platform().primary_modifiers();
     key(
         tree,
         root,
-        KeyStroke::logical(KeyCode::Character("z".into()), Modifiers::PRIMARY),
+        KeyStroke::logical(KeyCode::Character("z".into()), modifiers),
     );
 }
 
 fn redo(tree: &mut UiTree, root: NodeId) {
+    let modifiers = tree.shortcut_platform().primary_modifiers();
     key(
         tree,
         root,
@@ -52,7 +55,7 @@ fn redo(tree: &mut UiTree, root: NodeId) {
             PhysicalKey::from_ascii(b'z').unwrap(),
             Modifiers {
                 shift: true,
-                ..Modifiers::PRIMARY
+                ..modifiers
             },
         ),
     );
@@ -108,19 +111,8 @@ fn typing_backspace_and_forward_delete_each_coalesce() {
     undo(&mut tree, id);
     assert_eq!(draft(&tree, id), "aé👩‍🚀b");
     assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 8);
-    key(
-        &mut tree,
-        id,
-        KeyStroke::logical(
-            KeyCode::Character("Y".into()),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        ),
-    );
+    redo(&mut tree, id);
     assert_eq!(draft(&tree, id), "aé");
-
     assert!(tree.set_text_selection_utf16(id, [0; 2]));
     for _ in 0..2 {
         press(&mut tree, id, KeyCode::Delete);
@@ -131,6 +123,164 @@ fn typing_backspace_and_forward_delete_each_coalesce() {
     assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 0);
     redo(&mut tree, id);
     assert_eq!(draft(&tree, id), "");
+}
+
+#[test]
+fn control_y_redoes_only_on_the_control_platform() {
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        let mut tree = UiTree::new();
+        tree.set_shortcut_platform(platform);
+        let id = field(&mut tree, "", false);
+        assert!(tree.set_focus_in(id, id));
+        let ctrl_y = KeyStroke::logical(
+            KeyCode::Character("Y".into()),
+            ShortcutPlatform::Control.primary_modifiers(),
+        );
+        tree.keymap_mut().bind(KeyBinding {
+            chord: KeyChord::Single(ctrl_y.clone()),
+            context: None,
+            action: ActionId(1),
+            layer: 0,
+            allow_in_text_input: false,
+            repeat: false,
+        });
+        commit(&mut tree, id, "a");
+        undo(&mut tree, id);
+        assert_eq!(draft(&tree, id), "");
+
+        key(&mut tree, id, ctrl_y);
+        match platform {
+            ShortcutPlatform::MacOs => {
+                assert_eq!(draft(&tree, id), "");
+                assert!(matches!(
+                    tree.pending_actions(),
+                    [UiAction::Trigger {
+                        action: ActionId(1),
+                        ..
+                    }]
+                ));
+                redo(&mut tree, id);
+            }
+            ShortcutPlatform::Control => assert!(tree.pending_actions().is_empty()),
+        }
+        assert_eq!(draft(&tree, id), "a");
+    }
+}
+
+#[test]
+fn escape_cancels_ime_then_requests_modal_dismissal_without_ending_a_change_editor() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let previous = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.focusable = true),
+        )
+        .unwrap();
+    assert!(tree.set_focus_in(root, previous));
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let input = field(&mut tree, "base", false);
+    tree.append_child(modal, input).unwrap();
+    bind(&mut tree, input, CommitPolicy::Change);
+    tree.open_layer(
+        root,
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.dismiss_on_escape = true;
+            layer.initial_focus = Some(input);
+        }),
+    )
+    .unwrap();
+    let popover = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(root, Layer::new(popover, LayerKind::Popover))
+        .unwrap();
+
+    let shortcut = KeyStroke::logical(KeyCode::Function(2), Modifiers::default());
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Single(shortcut.clone()),
+        context: None,
+        action: ActionId(1),
+        layer: 0,
+        allow_in_text_input: true,
+        repeat: false,
+    });
+    key(&mut tree, root, shortcut);
+    assert!(tree.pending_actions().is_empty());
+
+    preedit(&mut tree, root, "ni");
+    assert!(tree.capture_pointer(fret_core::input::PointerCapture {
+        id: PointerId::Mouse,
+        target: input,
+        button: PointerButton::Primary,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    }));
+    press(&mut tree, root, KeyCode::Escape);
+    assert!(tree.pointer_capture(PointerId::Mouse).is_some());
+    assert!(tree.release_pointer_capture(PointerId::Mouse, input));
+    assert!(tree.marked_range_utf16(input).is_none());
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert_eq!(draft(&tree, input), "base");
+
+    press(&mut tree, root, KeyCode::Escape);
+    let rejected = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(rejected.root, modal);
+    assert!(tree.resolve_dismiss_attempt(rejected, false));
+    assert_eq!(tree.focused(), Some(input));
+    assert!(tree.is_text_editing(input));
+    assert!(tree.pending_actions().is_empty());
+    commit(&mut tree, root, "!");
+    assert_eq!(draft(&tree, input), "base!");
+    assert_eq!(tree.drain_actions().count(), 1);
+
+    press(&mut tree, root, KeyCode::Escape);
+    let accepted = tree.drain_dismiss_attempts().next().unwrap();
+    assert!(tree.resolve_dismiss_attempt(accepted, true));
+    assert!(!tree.layers().contains(modal));
+    assert_eq!(tree.focused(), Some(previous));
+}
+
+#[test]
+fn mac_option_arrows_move_and_extend_by_paragraph_before_shortcuts() {
+    let mut tree = UiTree::new();
+    tree.set_shortcut_platform(ShortcutPlatform::MacOs);
+    let input = field(&mut tree, "first\r\nsecond\nthird", true);
+    assert!(tree.set_focus_in(input, input));
+    assert!(tree.set_text_selection_utf16(input, [9, 9]));
+    let stroke = |direction, shift| {
+        KeyStroke::logical(
+            KeyCode::Arrow(direction),
+            Modifiers {
+                alt: true,
+                shift,
+                ..Modifiers::default()
+            },
+        )
+    };
+    for (direction, shift) in [
+        (NavDirection::Up, false),
+        (NavDirection::Down, false),
+        (NavDirection::Down, true),
+    ] {
+        tree.keymap_mut().bind(KeyBinding {
+            chord: KeyChord::Single(stroke(direction, shift)),
+            context: None,
+            action: ActionId(90),
+            layer: 0,
+            allow_in_text_input: true,
+            repeat: false,
+        });
+    }
+    key(&mut tree, input, stroke(NavDirection::Up, false));
+    assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 7);
+    key(&mut tree, input, stroke(NavDirection::Up, false));
+    assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 0);
+    key(&mut tree, input, stroke(NavDirection::Down, false));
+    assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 5);
+    key(&mut tree, input, stroke(NavDirection::Down, true));
+    assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 13);
+    assert_eq!(tree.copy_selection(input), Some("\r\nsecond"));
+    assert!(tree.pending_actions().is_empty());
 }
 
 #[test]

@@ -1,8 +1,10 @@
 use std::{collections::HashMap, iter::successors};
 
-use fret_core::behaviors::{Interaction, Layer, LayerKind, Placement, PlacementSide};
+use fret_core::behaviors::{
+    Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementSize, PlacementTarget,
+};
 use fret_core::input::{
-    CaptureIntercept, CaptureRule, ControlKeys, CursorIcon, KeyCode, KeyStroke,
+    CaptureIntercept, CaptureRule, ControlKeys, CursorIcon, HitFilter, KeyCode, KeyStroke,
 };
 use fret_core::layout::{Direction, Display, Length, Overflow};
 use fret_core::semantics::{
@@ -10,7 +12,7 @@ use fret_core::semantics::{
 };
 use fret_core::{
     ActionId, ChangeSource, CueTrigger, EditMode, EditPhase, EventKind, NavDirection, NodeId,
-    NodeKind, NodeStyle, PathId, PseudoState, SeatId, TreeError, UiAction, UiTree, UiValue,
+    NodeKind, NodeStyle, PathId, PseudoState, SeatId, TreeError, UiTree, UiValue,
 };
 use fret_data::{DataStore, patch::MountedBlueprint};
 use smol_str::SmolStr;
@@ -93,6 +95,7 @@ pub(super) struct Menu {
     levels: HashMap<NodeId, Level>,
     selected: Option<ItemAddress>,
     path: Option<PathId>,
+    group: Option<SmolStr>,
     listbox: bool,
     authored: bool,
 }
@@ -106,6 +109,7 @@ struct ItemAddress {
 #[derive(Debug, Default)]
 struct Level {
     rows: Vec<Row>,
+    placement_size: PlacementSize,
     typeahead: Typeahead,
     reveal_after_layout: Option<SeatId>,
     hover_opened: bool,
@@ -250,6 +254,12 @@ impl AuthoredMenu<'_> {
             .and_then(|mut node| node.set_semantics(Some(semantics)));
         Level {
             rows,
+            placement_size: self
+                .mount
+                .active_prop(self.store, popup, "placement-size")
+                .as_ref()
+                .and_then(UiValue::as_str)
+                .map_or_else(PlacementSize::empty, PlacementSize::from_names),
             ..Level::default()
         }
     }
@@ -275,6 +285,7 @@ impl Widgets {
             levels: HashMap::new(),
             selected: None,
             path: config.path,
+            group: None,
             listbox: config
                 .items
                 .iter()
@@ -329,6 +340,12 @@ impl Widgets {
             path: mount
                 .write_binding(owner, "value")
                 .map(|binding| binding.path),
+            group: mount
+                .active_prop(store, owner, "menu-group")
+                .as_ref()
+                .and_then(UiValue::as_str)
+                .filter(|group| !group.is_empty())
+                .map(SmolStr::new),
             listbox,
             authored: true,
         };
@@ -365,6 +382,15 @@ impl Widgets {
 
     pub fn dropdown_layer(&self, id: NodeId) -> Option<NodeId> {
         self.dropdown_parts(id).map(|(_, layer, _)| layer)
+    }
+
+    /// Sets the group of top-level menus that switch on pointer hover on the same surface.
+    pub fn set_menu_bar_group(&mut self, id: NodeId, group: Option<&str>) -> bool {
+        let Some(Control::Menu(menu)) = self.controls.get_mut(&id) else {
+            return false;
+        };
+        menu.group = group.filter(|group| !group.is_empty()).map(SmolStr::new);
+        true
     }
 
     pub(super) fn activate_menu_trigger(
@@ -417,7 +443,9 @@ impl Widgets {
         let Some(Control::Menu(menu)) = self.controls.get_mut(&owner) else {
             return false;
         };
-        menu.activate_item(tree, root, owner, address, source, seat)
+        tree.with_input_origin(root, seat, |tree| {
+            menu.activate_item(tree, root, owner, address, source, seat)
+        })
     }
 
     pub(super) fn set_menu_expanded(
@@ -475,12 +503,15 @@ impl Widgets {
         source: ChangeSource,
         seat: SeatId,
     ) {
-        let Some((owner, address, row)) = self.menu_row(tree, target) else {
+        let Some((owner, address, row)) =
+            routed_targets(tree, target).find_map(|id| self.menu_row(tree, id))
+        else {
             return;
         };
+        let node = row.node;
         if tree.layer_surface(address.layer) != Some(root)
             || !row.available(tree, address.layer)
-            || !tree.can_interact_for_seat(root, seat, target, Interaction::Pointer)
+            || !tree.can_interact_for_seat(root, seat, node, Interaction::Pointer)
         {
             return;
         }
@@ -498,6 +529,73 @@ impl Widgets {
             }
         }
         close_child_popup(tree, root, address.layer, source, seat);
+        if tree.focused_for_seat(seat) != Some(node) {
+            let _ = tree.set_focus_for_seat(root, seat, node);
+        }
+    }
+
+    pub(super) fn menu_bar_hover(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+        source: ChangeSource,
+        seat: SeatId,
+    ) {
+        if !tree.window_has_focus(root) {
+            return;
+        }
+        let Some(top) = tree
+            .layers()
+            .top_overlay(root)
+            .filter(|l| l.kind == LayerKind::Menu)
+        else {
+            return;
+        };
+        let Some((active_owner, _)) = top
+            .anchor
+            .and_then(|anchor| self.menu_popup(tree, anchor))
+            .filter(|&(_, popup)| popup == top.root)
+        else {
+            return;
+        };
+        let Some(Control::Menu(active)) = self.controls.get(&active_owner) else {
+            return;
+        };
+        let Some(group) = active.group.as_ref() else {
+            return;
+        };
+        let Some(hit) = tree.menu_bar_hit_test(root, top.root, point, filter) else {
+            return;
+        };
+        let Some((owner, next)) = routed_targets(tree, hit).find_map(|trigger| {
+            let (owner, _) = self.menu_popup(tree, trigger)?;
+            let Control::Menu(menu) = self.controls.get(&owner)? else {
+                return None;
+            };
+            (menu.trigger == trigger).then_some((owner, menu))
+        }) else {
+            return;
+        };
+        if owner == active_owner
+            || next.group.as_ref() != Some(group)
+            || tree.layers().contains(next.layer)
+            || !tree.eligibility(next.trigger).is_focus_eligible()
+            || tree
+                .visual_bounds(next.trigger)
+                .is_none_or(|bounds| bounds.width <= 0.0 || bounds.height <= 0.0)
+            || tree
+                .semantic_flags(next.trigger)
+                .intersects(F::DISABLED | F::HIDDEN)
+            || !next.can_open(tree, next.layer)
+        {
+            return;
+        }
+        let previous = active.layer;
+        if close_popup(tree, previous, source, seat) {
+            self.set_menu_expanded(tree, root, next.trigger, true, source, seat);
+        }
     }
 
     pub(super) fn sync_dropdown_semantics(&mut self, tree: &mut UiTree) {
@@ -544,6 +642,15 @@ impl Widgets {
             .collect();
         for (surface, focus) in pending {
             let _ = tree.scroll_into_view(surface, focus);
+        }
+        let mut settled = false;
+        while let Some((surface, target, source)) = tree.take_rested_submenu_hover() {
+            self.menu_hover(tree, surface, target, source, SeatId::PRIMARY);
+            tree.request_anim_frame(surface);
+            settled = true;
+        }
+        if settled {
+            self.sync_dropdown_semantics(tree);
         }
     }
 
@@ -924,10 +1031,13 @@ impl Menu {
         let popup = Layer::new(layer, LayerKind::Menu).with(|popup| {
             popup.anchor = Some(anchor);
             popup.parent_layer = parent;
+            popup.placement_target = Some(PlacementTarget::Anchor(anchor));
+            popup.placement_size = level.placement_size;
             popup.placement = Some(Placement {
                 side,
                 ..Placement::default()
             });
+            popup.hide_when_detached = true;
             popup.initial_focus = Some(target);
             popup.dismiss_on_escape = true;
             popup.dismiss_on_backdrop = true;
@@ -935,6 +1045,7 @@ impl Menu {
             popup.block_shortcuts = true;
             popup.hide_on_close = !self.authored;
         });
+        tree.set_deferred_animation_origin(layer, source, seat);
         if tree.open_layer(root, popup).is_err() {
             let _ = tree
                 .node_mut(layer)
@@ -982,7 +1093,7 @@ impl Menu {
                     EditPhase::Commit,
                     source,
                 );
-                emit_item_action(tree, node, action, value, source, "select");
+                emit_item_action(tree, node, action, value, source, seat, "select");
                 if changed {
                     control_cue(tree, owner, CueTrigger::ValueChange, source, seat);
                 }
@@ -1010,7 +1121,7 @@ impl Menu {
                     EditPhase::Commit,
                     source,
                 );
-                emit_item_action(tree, node, action, value, source, "change");
+                emit_item_action(tree, node, action, value, source, seat, "change");
                 control_cue(tree, node, CueTrigger::ValueChange, source, seat);
                 true
             }
@@ -1286,18 +1397,22 @@ fn emit_item_action(
     action: Option<ActionId>,
     value: UiValue,
     source: ChangeSource,
+    seat: SeatId,
     authored_event: &str,
 ) {
     if let Some(action) = action {
-        tree.emit_action(UiAction::Trigger {
-            source: node,
-            action,
-            payload: Some(value),
-            source_kind: source,
-        });
+        tree.emit_trigger(node, action, Some(value), source, seat);
     } else {
-        let _ = tree.trigger(node, &EventKind::named(authored_event), source);
+        let _ = tree.trigger_for_seat(node, &EventKind::named(authored_event), source, seat);
     }
+}
+
+fn routed_targets(tree: &UiTree, target: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    successors(Some(target), |&node| {
+        (!tree.layers().is_layer_root(node))
+            .then(|| tree.parent(node))
+            .flatten()
+    })
 }
 
 fn close_popup(tree: &mut UiTree, layer: NodeId, source: ChangeSource, seat: SeatId) -> bool {

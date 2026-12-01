@@ -115,6 +115,7 @@ impl UiTree {
                 surface,
                 editing,
             } => {
+                self.close_layer_animation(root, surface);
                 match editing {
                     LayerClose::Blur => self.blur_layer_edits(root),
                     LayerClose::Cancel => self.cancel_text_edits_in(root),
@@ -207,7 +208,7 @@ impl UiTree {
                 }
                 self.clear_focus_for_seat(seat);
                 if let Some(scope) = trap {
-                    self.focus_layer(surface, scope, seat, |_| true);
+                    self.focus_layer(surface, scope, seat, |_, _| true);
                 }
             }
         }
@@ -227,6 +228,7 @@ impl UiTree {
     }
 
     fn blur_window(&mut self, root: NodeId, source: ChangeSource, transferring: bool) -> bool {
+        self.clear_dismiss_key(root);
         let target = self
             .focused()
             .filter(|&id| self.can_interact_in(root, id, Interaction::Focus));

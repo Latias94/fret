@@ -224,6 +224,7 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         Some(CueSpec {
             cue: CueId("bounce".into()),
             haptic: HapticKind::None,
+            param: None,
         }),
     );
     ui.tree.set_focus(Some(first));

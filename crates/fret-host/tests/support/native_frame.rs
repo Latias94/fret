@@ -115,6 +115,229 @@ fn overlay_payload(ui: &HostedSurface) -> &[u8] {
 }
 
 #[test]
+fn native_host_decides_before_publishing_modal_dismissal() {
+    use fret_core::behaviors::{DismissAttempt, DismissReason, Layer, LayerKind, PlacementTarget};
+    use fret_core::layout::{LayoutPass, RootSizing};
+    use fret_core::{ActionId, EventKind, PointerButton, UiAction};
+
+    struct App {
+        allow: bool,
+        observations: Vec<(DismissAttempt, Option<NodeId>, String)>,
+        actions: Vec<UiAction>,
+    }
+
+    impl HostApp for App {
+        fn accept_dismiss_attempt(
+            &mut self,
+            surface: SurfaceId,
+            ui: &HostedSurface,
+            attempt: DismissAttempt,
+        ) -> bool {
+            assert_eq!(surface, SURFACE);
+            assert!(ui.tree.layers().contains(attempt.root));
+            assert!(ui.tree.pending_actions().is_empty());
+            let focus = ui.tree.focused();
+            let draft = ui.tree.text_edit(focus.unwrap()).unwrap().draft();
+            self.observations.push((attempt, focus, draft.to_owned()));
+            self.allow
+        }
+
+        fn unhandled_action(&mut self, surface: SurfaceId, action: UiAction) {
+            assert_eq!(surface, SURFACE);
+            self.actions.push(action);
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let previous = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+                style.width = Length::Px(20.0);
+                style.height = Length::Px(20.0);
+            }),
+        )
+        .unwrap();
+    let modal = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(50.0);
+        }),
+    );
+    let field = tree
+        .spawn_child(modal, NodeKind::Text("Saved".into()), NodeStyle::default())
+        .unwrap();
+    tree.set_text_input(field, Some(Default::default()));
+    tree.set_event_actions(modal, &[(EventKind::Dismiss, ActionId(1))]);
+    assert!(tree.set_focus_in(root, previous));
+    tree.open_layer(
+        root,
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(field);
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+            layer.dismiss_on_backdrop = true;
+        }),
+    )
+    .unwrap();
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([200.0, 120.0])).for_root(root, RootSizing::Surface),
+    );
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::TextCommit(" edit".into()),
+            Default::default()
+        )
+        .consumed
+    );
+    let draft = tree.text_edit(field).unwrap().draft().to_owned();
+    assert_ne!(draft, "Saved");
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut app = App {
+        allow: false,
+        observations: Vec::new(),
+        actions: Vec::new(),
+    };
+    let mut clipboard = ClipboardService::default();
+    let point = [5.0, 5.0];
+
+    for allow in [false, true] {
+        app.allow = allow;
+        let down = InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        };
+        let mut response = ui.tree.dispatch(root, down.clone(), Default::default());
+        assert!(response.consumed);
+        assert!(
+            drain_actions(
+                &mut app,
+                &mut clipboard,
+                SURFACE,
+                &mut ui,
+                Some(&down),
+                &mut response
+            )
+            .is_empty()
+        );
+        let (attempt, focus, observed_draft) = app.observations.last().unwrap();
+        assert_eq!(
+            (attempt.root, attempt.surface, attempt.reason),
+            (modal, root, DismissReason::Backdrop)
+        );
+        assert_eq!(*focus, Some(field));
+        assert_eq!(observed_draft, &draft);
+        let up = InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        };
+        assert!(ui.tree.dispatch(root, up, Default::default()).consumed);
+        if !allow {
+            assert_eq!(ui.tree.focused(), Some(field));
+            assert_eq!(ui.tree.text_edit(field).unwrap().draft(), draft);
+            assert!(app.actions.is_empty());
+        }
+    }
+    assert_eq!(app.observations.len(), 2);
+    assert!(!ui.tree.layers().contains(modal));
+    assert_eq!(ui.tree.focused(), Some(previous));
+    assert!(
+        matches!(app.actions.as_slice(), [UiAction::Trigger { source, action: ActionId(1), .. }] if *source == modal)
+    );
+}
+
+#[test]
+fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
+    use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
+    use fret_render::Color;
+    use fret_widgets::WIDGET_TAGS;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = parse_blueprint(
+        r##"
+        template Main {
+            scroll_bar id=area width=120 height=100 visibility=always {
+                scroll_view part=viewport width=120 height=100 focusable=#false {
+                    box width=120 height=400 flex-shrink=0
+                }
+                box part=track {
+                    box part=thumb bg="#ffffff"
+                }
+            }
+        }
+        "##,
+    )
+    .unwrap()
+    .compile(WIDGET_TAGS)
+    .unwrap()
+    .mount(
+        &mut tree,
+        &mut store,
+        "Main",
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let root = mount.root();
+    let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut app = ExternalWidget {
+        id: root,
+        payload: 42,
+        resolve_cursor: Box::new(|_, _| None),
+    };
+    let mut input = SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, 100.0]), 1.0, 0.0);
+    assert!(
+        ui.step_with_overlay(input, [&mut mount], &mut app)
+            .unwrap()
+            .repainted
+    );
+
+    let assert_paint = |ui: &HostedSurface, expected_payload| {
+        let commands = ui.draw_list().commands();
+        let scrollbar = commands
+            .iter()
+            .position(|cmd| {
+                matches!(cmd,
+                    DrawCmd::SdfQuad { bounds, fill, .. }
+                        if *fill == Color::WHITE && bounds.width == 7.0 && bounds.height == 48.0
+                )
+            })
+            .expect("built-in thumb in the embedded draw list");
+        let DrawCmd::CustomMaterial {
+            material: OVERLAY,
+            payload,
+            ..
+        } = commands.last().unwrap()
+        else {
+            panic!("host overlay must follow the retained scrollbar");
+        };
+        assert!(scrollbar + 1 < commands.len());
+        assert_eq!(
+            ui.draw_list().material_payload(*payload),
+            Some(&[expected_payload][..])
+        );
+    };
+    assert_paint(&ui, 42);
+    app.payload = 43;
+    input.force_extract = true;
+    assert!(
+        ui.step_with_app(SURFACE, input, &mut app)
+            .unwrap()
+            .repainted
+    );
+    assert_paint(&ui, 43);
+}
+
+#[test]
 fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() {
     let (mut ui, mut app, input) = fixture();
     assert!(

@@ -25,14 +25,15 @@ pub use input::{
     CommitPolicy, CueId, CueTrigger, CursorIcon, CursorResolver, DispatchOptions, DragPreview,
     EditMode, EditPhase, EventKind, GestureSlop, HapticKind, HitFilter, InputEvent, InputResponse,
     KeyBinding, KeyChord, KeyCode, KeyStroke, Keymap, Modifiers, NavDirection, PhysicalKey,
-    PointerButton, PointerId, Ray3, SeatId, UiAction, UiCue, ValueEdit, WorldPointerRouter,
-    WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
+    PointerButton, PointerId, Ray3, ScrollPhase, SeatId, ShortcutPlatform, TransactionId, UiAction,
+    UiCue, ValueEdit, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit,
+    WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use surface::{SurfaceMapping, UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
-    DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerEvents, PseudoState, Transform2d,
-    TreeError, TreeId, UiTree,
+    DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter, PseudoChange, PseudoState,
+    Transform2d, TreeError, TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};

@@ -3,7 +3,7 @@ use fret_core::behaviors::{Curve, Layer, LayerKind, MotionProperty, TransitionSp
 use fret_core::input::PointerPhase;
 use fret_core::layout::{Display, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::{
-    ActionId, CursorIcon, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents,
+    ActionId, CursorIcon, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter,
     PointerId, PseudoState, Transform2d, UiAction, UiTree,
 };
 use fret_render::{BorderWidths, Color, Rect};
@@ -196,12 +196,14 @@ fn layout_animation_and_availability_update_hover_until_the_pointer_leaves() {
     tree.reconcile_pointer_hover(root);
     assert!(hovered(&tree, second));
     tree.node_mut(second)
-        .and_then(|mut node| node.edit_style(|style| style.pointer_events = PointerEvents::None))
+        .and_then(|mut node| {
+            node.edit_style(|style| style.pointer_filter = PointerFilter::IgnoreTree)
+        })
         .unwrap();
     tree.reconcile_pointer_hover(root);
     assert!(!hovered(&tree, second));
     tree.node_mut(second)
-        .and_then(|mut node| node.edit_style(|style| style.pointer_events = PointerEvents::Auto))
+        .and_then(|mut node| node.edit_style(|style| style.pointer_filter = PointerFilter::Pass))
         .unwrap();
     tree.reconcile_pointer_hover(root);
     assert!(hovered(&tree, second));
@@ -239,7 +241,7 @@ fn passive_layer_preserves_its_trigger_and_closing_a_menu_unmasks_it() {
     let tooltip = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::None;
+            style.pointer_filter = PointerFilter::IgnoreTree;
         }),
     );
     tree.node_mut(tooltip)
@@ -332,7 +334,7 @@ fn newly_covering_sibling_retires_stationary_capture_without_clicking() {
 
 #[test]
 fn stationary_hover_stays_frozen_during_a_locked_explicit_capture() {
-    use fret_core::{CursorIcon, PointerEvents, input::PointerCapture};
+    use fret_core::{CursorIcon, PointerFilter, input::PointerCapture};
 
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -341,7 +343,7 @@ fn stationary_hover_stays_frozen_during_a_locked_explicit_capture() {
             root,
             NodeKind::Box,
             NodeStyle::default().with(|style| {
-                style.pointer_events = PointerEvents::BoxNone;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
             }),
         )
         .unwrap();

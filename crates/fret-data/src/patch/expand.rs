@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::configuration::EventConfig;
+use super::configuration::{EventConfig, focus_link};
 use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
@@ -132,7 +132,7 @@ impl CompiledModule {
         custom_tags: &[CustomTagSpec],
         sandbox: Option<Sandbox>,
     ) -> Checked<Self> {
-        let keyframes = motion::keyframes(&source)?;
+        let keyframes = motion::keyframes(&source, sandbox.as_ref())?;
         let mut program = Self {
             source: source.clone(),
             sandbox,
@@ -468,7 +468,7 @@ impl CompiledModule {
             names.filter_map(move |name| self.themes.get(name)).flat_map(|theme| &theme.sheet.rules);
         pub(super) fn style_links(&self) -> bool = self.base.sheet.rules.iter()
             .chain(self.rules(self.themes.keys().map(SmolStr::as_str)))
-            .any(|rule| rule.properties.iter().any(|(node, _)| node.tag == "anchor" || SemanticProperty::RELATIONS.iter().any(|field| node.tag == field.name())));
+            .any(|rule| rule.properties.iter().any(|(node, _)| node.tag == "anchor" || focus_link(&node.tag) || SemanticProperty::RELATIONS.iter().any(|field| node.tag == field.name())));
     }
     fn compile_template(&mut self, name: &str, span: Span, depth: usize) -> Checked<()> {
         let template = self
@@ -1289,6 +1289,7 @@ impl Expansion<'_> {
         };
         let has_links = props.iter().chain(&rules).any(|Property(name, ..)| {
             name == "anchor"
+                || focus_link(name)
                 || SemanticProperty::RELATIONS
                     .iter()
                     .any(|field| name == field.name())

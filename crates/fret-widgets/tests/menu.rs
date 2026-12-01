@@ -1,14 +1,15 @@
-use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::input::{DispatchOptions, KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{FlexDirection, LayoutPass, Length, ViewportMetrics};
 use fret_core::semantics::{
     HasPopup, SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R,
 };
 use fret_core::{
-    ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NavDirection,
-    NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerId, SeatId, UiAction, UiTree,
+    ActionId, ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse,
+    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerId, SeatId,
+    Transform2d, UiAction, UiTree,
 };
-use fret_data::DataStore;
-use fret_widgets::primitives::{Dropdown, MenuItem, Primitive, Widgets};
+use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
+use fret_widgets::primitives::{Dropdown, MenuItem, Primitive, WIDGET_TAGS, Widgets};
 
 struct MenuUi {
     tree: UiTree,
@@ -543,4 +544,254 @@ fn diagonal_hover_uses_the_core_safe_triangle_instead_of_the_raw_sibling_hit() {
     assert!(ui.tree.layers().contains(child));
     assert_eq!(ui.hover(sibling).target, Some(sibling));
     assert!(!ui.tree.layers().contains(child));
+}
+
+#[test]
+fn submenu_corridor_uses_the_exit_point_and_retargets_after_pointer_rest() {
+    let mut ui = MenuUi::new(
+        vec![
+            MenuItem::submenu(
+                "More",
+                vec![
+                    MenuItem::option("A"),
+                    MenuItem::option("B"),
+                    MenuItem::option("C"),
+                ],
+            ),
+            MenuItem::option("Sibling"),
+        ],
+        None,
+    );
+    let [anchor, sibling]: [NodeId; 2] = ui.tree.children(ui.popup).try_into().unwrap();
+    let child = ui.tree.children(anchor)[0];
+    let leaf = ui.tree.children(child)[0];
+    ui.click(ui.trigger);
+    assert_eq!(ui.hover(anchor).target, Some(anchor));
+    assert_eq!(ui.tree.focused(), Some(leaf));
+
+    let trigger = ui.tree.visual_bounds(anchor).unwrap();
+    let submenu = ui.tree.visual_bounds(child).unwrap();
+    let exit = [
+        trigger.x + trigger.width * 0.32,
+        trigger.y + trigger.height - 0.5,
+    ];
+    assert_eq!(ui.move_to(exit[0], exit[1]).target, Some(anchor));
+    // Cross the sibling before the old center apex and just outside the unpadded triangle.
+    let point = [
+        exit[0] + (submenu.x - exit[0]) * 0.2,
+        exit[1] + (submenu.y + submenu.height + 8.0 - exit[1]) * 0.2 - 0.65,
+    ];
+    assert_eq!(ui.tree.hit_test(ui.root, point), Some(sibling));
+    assert_eq!(ui.move_to(point[0], point[1]).target, Some(anchor));
+    assert!(ui.tree.has_active_animations());
+    assert_eq!(ui.tree.focused(), Some(leaf));
+
+    let _ = ui.tree.tick_animations(0.29);
+    ui.layout();
+    assert!(ui.tree.layers().contains(child));
+    assert_eq!(ui.move_to(point[0] - 0.5, point[1]).target, Some(anchor));
+    let _ = ui.tree.tick_animations(0.011);
+    ui.layout();
+    assert!(!ui.tree.layers().contains(child));
+    assert_eq!(ui.tree.focused(), Some(sibling));
+    assert_eq!(
+        ui.tree.semantic_node(ui.popup).unwrap().active_descendant,
+        Some(sibling)
+    );
+    assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn open_menu_switches_directly_to_a_hovered_trigger_in_the_same_bar() {
+    let mut ui = MenuUi::new(
+        vec![MenuItem::submenu("More", vec![MenuItem::option("First")])],
+        None,
+    );
+    let [edit, tools] = ["Edit", "Tools"].map(|label| {
+        ui.widgets
+            .spawn(
+                &mut ui.tree,
+                Some(ui.root),
+                Primitive::Dropdown(Dropdown {
+                    items: vec![MenuItem::option(label)],
+                    selected: None,
+                    path: Some(ui.path),
+                }),
+                fixed(80.0, 20.0),
+            )
+            .unwrap()
+    });
+    ui.tree
+        .node_mut(ui.root)
+        .unwrap()
+        .edit_style(|style| style.flex_direction = FlexDirection::Row)
+        .unwrap();
+    ui.tree
+        .reorder_children(ui.root, &[ui.trigger, edit, tools, ui.below])
+        .unwrap();
+    assert!(ui.widgets.set_menu_bar_group(ui.trigger, Some("main")));
+    assert!(ui.widgets.set_menu_bar_group(edit, Some("main")));
+    assert!(ui.widgets.set_menu_bar_group(tools, Some("other")));
+    let edit_popup = ui.widgets.dropdown_layer(edit).unwrap();
+    let tools_popup = ui.widgets.dropdown_layer(tools).unwrap();
+    ui.layout();
+
+    assert_eq!(ui.hover(edit).target, Some(edit));
+    assert!(!ui.tree.layers().contains(edit_popup));
+    ui.click(ui.trigger);
+    let more = ui.tree.children(ui.popup)[0];
+    let nested = ui.tree.children(more)[0];
+    ui.hover(more);
+    assert!(ui.tree.layers().contains(nested));
+
+    let bounds = ui.tree.visual_bounds(edit).unwrap();
+    let leaf = ui.tree.children(nested)[0];
+    let leaf_bounds = ui.tree.visual_bounds(leaf).unwrap();
+    ui.tree
+        .node_mut(nested)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [bounds.x - leaf_bounds.x, bounds.y - leaf_bounds.y],
+            ..Default::default()
+        })
+        .unwrap();
+    ui.tree.reconcile_active_pointer_hover();
+    assert_eq!(ui.hover(edit).target, Some(leaf));
+    assert!(ui.tree.layers().contains(nested));
+    assert!(!ui.tree.layers().contains(edit_popup));
+    ui.tree
+        .node_mut(nested)
+        .unwrap()
+        .set_transform(Transform2d::default())
+        .unwrap();
+    ui.tree.reconcile_active_pointer_hover();
+
+    assert!(ui.hover(tools).consumed);
+    assert!(ui.tree.layers().contains(nested));
+    assert!(!ui.tree.layers().contains(tools_popup));
+    let options = DispatchOptions {
+        hit_filter: Some(&|node, _| node != edit),
+        ..Default::default()
+    };
+    let _ = ui.widgets.dispatch(
+        &mut ui.tree,
+        ui.root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: [
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            ],
+            delta: [-8.0, 0.0],
+        },
+        options,
+    );
+    assert!(ui.tree.layers().contains(nested));
+    assert!(!ui.tree.layers().contains(edit_popup));
+
+    assert!(ui.hover(edit).consumed);
+    assert!(!ui.tree.layers().contains(ui.popup));
+    assert!(!ui.tree.layers().contains(nested));
+    assert!(ui.tree.layers().contains(edit_popup));
+    assert_eq!(
+        ui.tree.focused(),
+        ui.tree.children(edit_popup).first().copied()
+    );
+    assert!(!ui.tree.semantic_flags(ui.trigger).contains(F::EXPANDED));
+    assert!(ui.tree.semantic_flags(edit).contains(F::EXPANDED));
+    assert!(ui.tree.pending_actions().is_empty());
+
+    assert!(ui.key(KeyCode::Escape).consumed);
+    assert!(!ui.tree.layers().contains(edit_popup));
+    assert_eq!(ui.tree.focused(), Some(edit));
+}
+
+#[test]
+fn authored_dropdown_applies_popup_placement_size_when_hover_switching() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut widgets = Widgets::default();
+    let mut mount = parse_blueprint(
+        r#"
+        template Main {
+            box id=bar width=300 height=160 gap=6 {
+                menu id=file menu-group=editor {
+                    button "File" part=trigger id=file-trigger width=60 height=20
+                    box part=popup id=file-popup width=50 {
+                        box part=option aria-label=New width=45 height=20
+                    }
+                }
+                dropdown id=edit menu-group=editor {
+                    button "Edit" part=trigger id=edit-trigger width=80 height=20
+                    box part=popup id=edit-popup width=40 placement-size=match-anchor-width {
+                        box part=option id=copy value=copy aria-label=Copy width=36 height=20
+                    }
+                }
+            }
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(WIDGET_TAGS)
+    .unwrap()
+    .mount(
+        &mut tree,
+        &mut store,
+        "Main",
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    mount.flush(&mut tree, &mut store).unwrap();
+    let delta = mount.take_delta(&mut store);
+    widgets.sync_mount(&mut tree, &store, &mount, &delta);
+    let root = mount.root();
+    let trigger = tree.find_by_key(root, "file-trigger").unwrap();
+    let popup = tree.find_by_key(root, "file-popup").unwrap();
+    let edit = tree.find_by_key(root, "edit-trigger").unwrap();
+    let edit_popup = tree.find_by_key(root, "edit-popup").unwrap();
+    let copy = tree.find_by_key(root, "copy").unwrap();
+    let mut ui = MenuUi {
+        tree,
+        widgets,
+        root,
+        trigger,
+        popup,
+        below: edit,
+        path: store.path("unused"),
+    };
+    ui.layout();
+    ui.click(trigger);
+    assert!(ui.tree.layers().contains(popup));
+    assert!(ui.hover(edit).consumed);
+    assert!(!ui.tree.layers().contains(popup));
+    assert!(ui.tree.layers().contains(edit_popup));
+    assert_eq!(ui.tree.visual_bounds(edit_popup).unwrap().width, 80.0);
+    assert_eq!(ui.tree.focused(), Some(copy));
+}
+
+#[test]
+fn menu_item_action_keeps_the_invoking_seat_and_the_presenting_surface() {
+    let mut item = MenuItem::option("Copy");
+    let action = ActionId(19);
+    item.action = Some(action);
+    let mut ui = MenuUi::new(vec![item], None);
+    let seat = SeatId(2);
+    let row = ui.tree.children(ui.popup)[0];
+    assert!(ui.tree.set_focus_for_seat(ui.root, seat, ui.trigger));
+    let confirm = || InputEvent::Confirm {
+        device: ActiveInputDevice::Gamepad,
+        seat,
+    };
+    assert!(ui.send(confirm()).consumed);
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(row));
+    assert!(ui.send(confirm()).consumed);
+
+    assert!(ui.tree.pending_actions().iter().any(|event| matches!(event,
+        UiAction::Trigger {
+            source, action: fired, source_kind: ChangeSource::Gamepad, seat: origin, surface, ..
+        } if *source == row && *fired == action && *origin == seat && *surface == ui.root
+    )));
 }

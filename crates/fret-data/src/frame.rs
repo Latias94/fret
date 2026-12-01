@@ -206,7 +206,8 @@ impl SurfaceFrame<'_> {
         self.tree.clear_dirty();
         SurfaceFrameResult {
             repainted,
-            motion_busy,
+            // Initial placement can start an entrance after the animation tick.
+            motion_busy: motion_busy || self.tree.has_active_animations(),
         }
     }
 }

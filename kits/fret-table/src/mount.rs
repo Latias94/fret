@@ -1,7 +1,7 @@
 use std::{collections::HashMap, iter::successors};
 
 use fret_core::{
-    InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents,
+    InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter,
     PointerId, PseudoState, TreeError, UiTree,
     input::{KeyCode, NavDirection, PointerCapture},
     layout::{EdgeInsets, Length, Position},
@@ -430,7 +430,7 @@ impl MountedTable {
                     TableRowKey::Data(key) => self.table.select_row(
                         &key,
                         stroke.modifiers.shift,
-                        stroke.modifiers.primary(),
+                        tree.shortcut_platform().is_primary(stroke.modifiers),
                     ),
                     TableRowKey::Group { .. } => {
                         let expanded = rows[current].expanded;
@@ -442,7 +442,7 @@ impl MountedTable {
         };
         let key = rows[next].key.clone();
         if let TableRowKey::Data(row) = &key
-            && (!stroke.modifiers.primary() || stroke.modifiers.shift)
+            && (!tree.shortcut_platform().is_primary(stroke.modifiers) || stroke.modifiers.shift)
         {
             self.table.select_row(row, stroke.modifiers.shift, false);
         }
@@ -743,7 +743,7 @@ fn clip_node(
             NodeKind::Box,
             NodeStyle::default().with(|style| {
                 style.clip_children = true;
-                style.pointer_events = PointerEvents::BoxNone;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
                 style.z_index = z_index;
             }),
         )?;

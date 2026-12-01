@@ -7,16 +7,19 @@ mod placement;
 pub mod tooltip;
 
 pub use focus::{
-    FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep, Interaction, NavNeighbors,
-    NavTarget, RovingFocus, SpatialNav,
+    ControllerGlyphFamily, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,
+    Interaction, NavNeighbors, NavTarget, NavTrap, RovingFocus, SpatialNav,
 };
-pub use layers::{Layer, LayerKind, LayerStack};
+pub use layers::{DismissAttempt, DismissReason, Layer, LayerKind, LayerStack};
 pub use motion::{
-    Animation, AnimationDirection, AnimationFill, AnimationIterations, Curve, KeyframeError,
-    KeyframeTrack, MotionProperty, SpringState, TransitionSpec,
+    Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
+    KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty, SpringState,
+    TransitionSpec,
 };
+pub(crate) use placement::PlacementConstraints;
 pub use placement::{
-    Placement, PlacementAdjustments, PlacementAlign, PlacementSide, compute_placement,
+    PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide, PlacementSize,
+    PlacementTarget, compute_placement,
 };
 
 pub(crate) use focus::FocusState;

@@ -233,6 +233,13 @@ fn context_menu_bubbles_to_the_nearest_binding_within_the_surface_and_scope() {
     let target = tree
         .spawn_child(group, NodeKind::Box, NodeStyle::default())
         .unwrap();
+    for (node, bounds) in [
+        (root, fret_render::Rect::new(0.0, 0.0, 120.0, 100.0)),
+        (group, fret_render::Rect::new(0.0, 0.0, 90.0, 80.0)),
+        (target, fret_render::Rect::new(14.0, 21.0, 32.0, 15.0)),
+    ] {
+        tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+    }
     tree.set_event_actions(root, &[(EventKind::ContextMenu, ActionId(1))]);
     assert!(
         tree.semantic_node(target)
@@ -256,7 +263,7 @@ fn context_menu_bubbles_to_the_nearest_binding_within_the_surface_and_scope() {
     assert!(tree.run_semantic_navigation(root, target, A::SHOW_CONTEXT_MENU, None));
     assert!(
         matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger {
-        source, action: ActionId(2), source_kind: ChangeSource::Programmatic, ..
+        source, action: ActionId(2), source_kind: ChangeSource::Programmatic, point: Some([14.0, 36.0]), ..
     }] if *source == group)
     );
 

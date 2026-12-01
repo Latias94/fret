@@ -1,3 +1,4 @@
+use super::{PointerId, submenu::SubmenuHover};
 use crate::{NodeId, UiTree, semantics::SemanticsFlags, tree::accessors};
 use fret_render::{Affine2d, Rect};
 use smallvec::SmallVec;
@@ -11,48 +12,42 @@ pub(super) fn hit_local_point(world: Affine2d, point: [f32; 2]) -> Option<[f32; 
 
 impl UiTree {
     pub(super) fn submenu_hover(
-        &self,
+        &mut self,
         root: NodeId,
-        from: [f32; 2],
+        id: PointerId,
+        from: Option<[f32; 2]>,
         point: [f32; 2],
         hit: Option<NodeId>,
     ) -> Option<NodeId> {
-        let layer = self.top_interactive_overlay(root)?;
-        let anchor = layer.anchor.filter(|_| layer.parent_layer.is_some())?;
-        if hit.is_some_and(|hit| self.is_within(hit, layer.root)) {
+        let index = self
+            .input
+            .pointer_positions
+            .iter()
+            .position(|p| p.root == root && p.id == id)?;
+        let position = self.input.pointer_positions[index];
+        self.input.pointer_positions[index].submenu_hover = None;
+        let (layer, anchor, menu, side) = self.submenu_corridor(root, hit)?;
+        let from = from?;
+        let mut hover = position
+            .submenu_hover
+            .filter(|hover| hover.layer == layer && hover.is_active())
+            .or_else(|| {
+                let over_anchor = if position.filtered {
+                    self.input
+                        .hovers
+                        .iter()
+                        .any(|(pointer, path)| *pointer == id && path.contains(&anchor))
+                } else {
+                    self.visible_anchor_bounds(root, anchor)
+                        .is_some_and(|bounds| bounds.contains(from[0], from[1]))
+                };
+                over_anchor.then(|| SubmenuHover::new(layer, from))
+            })?;
+        if !hover.advance(menu, side, from, point, hit) {
             return None;
         }
-        let anchor_bounds = self.visual_bounds(anchor)?;
-        let menu = self.visual_bounds(layer.root)?;
-        let [x, y] = self.center(anchor);
-        let [mx, my] = self.center(layer.root);
-        let (edge, axis, a, b) = if (mx - x).abs() >= (my - y).abs() {
-            let edge = if mx >= x { menu.x } else { menu.x + menu.width };
-            (edge, 0, [edge, menu.y], [edge, menu.y + menu.height])
-        } else {
-            let edge = if my >= y {
-                menu.y
-            } else {
-                menu.y + menu.height
-            };
-            (edge, 1, [menu.x, edge], [menu.x + menu.width, edge])
-        };
-        let apex = [x, y];
-        if menu.width <= 0.0
-            || menu.height <= 0.0
-            || edge == apex[axis]
-            || (point[axis] - edge).abs() >= (from[axis] - edge).abs()
-        {
-            return None;
-        }
-        let inside = |[px, py]: [f32; 2]| {
-            let cross =
-                |[x, y]: [f32; 2], [ax, ay]: [f32; 2]| (ax - x) * (py - y) - (ay - y) * (px - x);
-            let edges = [cross(apex, a), cross(a, b), cross(b, apex)];
-            edges.iter().all(|&v| v >= 0.0) || edges.iter().all(|&v| v <= 0.0)
-        };
-        ((anchor_bounds.contains(from[0], from[1]) || inside(from)) && inside(point))
-            .then_some(anchor)
+        self.input.pointer_positions[index].submenu_hover = Some(hover);
+        Some(anchor)
     }
 
     accessors! {
@@ -68,7 +63,7 @@ impl UiTree {
         root: NodeId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
-    ) -> (Option<NodeId>, bool) {
+    ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
             || self.surface_mapping(root).is_some_and(|mapping| {
                 mapping.has_letterbox()
@@ -82,14 +77,21 @@ impl UiTree {
             || (!INSPECT && !self.is_available(root))
             || (INSPECT && self.has_presentation_flag(root, SemanticsFlags::HIDDEN))
         {
-            return (None, false);
+            return (None, None);
         }
         let hit = |id| self.hit_branch::<INSPECT>(id, point, filter);
+        let modal = if INSPECT {
+            None
+        } else {
+            self.active_modal(root).map(|layer| layer.root)
+        };
         let mut shield = None;
+        let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
             if !INSPECT
-                && (!self.eligibility(layer.root).is_focus_eligible()
-                    || shield
+                && (!layer.occlude
+                    || !self.eligibility(layer.root).is_focus_eligible()
+                    || menu_group
                         .is_some_and(|group| self.layers().menu_group(layer.root) != Some(group)))
             {
                 continue;
@@ -102,22 +104,23 @@ impl UiTree {
             {
                 continue;
             }
-            if let Some(target) = hit(layer.root) {
-                return (Some(target), !INSPECT && layer.kind.traps_focus());
-            }
             if !INSPECT && layer.kind.traps_focus() {
-                shield = self.layers().menu_group(layer.root);
-                if shield.is_none() {
-                    return (None, true);
-                }
+                shield.get_or_insert(layer.root);
+                menu_group = self.layers().menu_group(layer.root);
+            }
+            if let Some(target) = hit(layer.root) {
+                return (Some(target), shield.or(modal));
+            }
+            if shield.is_some() && menu_group.is_none() {
+                break;
             }
         }
         if shield.is_some() {
-            return (None, true);
+            return (None, shield);
         }
-        (hit(root), false)
+        (hit(root), None)
     }
-    fn hit_branch<const INSPECT: bool>(
+    pub(super) fn hit_branch<const INSPECT: bool>(
         &self,
         root: NodeId,
         point: [f32; 2],

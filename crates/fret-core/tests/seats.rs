@@ -1,9 +1,12 @@
-use fret_core::behaviors::{FocusRecovery, FocusScope, Layer, LayerKind};
+use fret_core::behaviors::{
+    ControllerGlyphFamily, FocusRecovery, FocusScope, Layer, LayerKind, NavNeighbors, NavTarget,
+    NavTrap,
+};
 use fret_core::input::{CueSpec, PointerCapture, PointerPhase};
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, CueId, CueTrigger, EventKind, HapticKind,
-    InputEvent, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState,
-    SeatId, UiAction, UiTree,
+    InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle,
+    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
 };
 use fret_render::Rect;
 
@@ -41,6 +44,65 @@ fn confirm(seat: SeatId) -> InputEvent {
     }
 }
 
+#[test]
+fn gamepad_navigation_confirmation_and_cancel_publish_ordered_cues_and_engagement() {
+    let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 120.0, 60.0))
+        .unwrap();
+    let start = child(&mut tree, root, 0.0);
+    let next = child(&mut tree, root, 60.0);
+    let seat = SeatId(12);
+    assert!(tree.set_focus_for_seat(root, seat, start));
+    tree.set_click_action(next, Some(ActionId(91)));
+    for trigger in [
+        CueTrigger::Navigate,
+        CueTrigger::Confirm,
+        CueTrigger::Cancel,
+    ] {
+        set_cue(&mut tree, next, trigger);
+    }
+    assert!(
+        tree.dispatch(
+            root,
+            navigate(seat, NavDirection::Right),
+            Default::default()
+        )
+        .consumed
+    );
+    assert_eq!(tree.focused_for_seat(seat), Some(next));
+    assert!(
+        tree.dispatch(root, confirm(seat), Default::default())
+            .consumed
+    );
+    assert!(tree.gamepad_engaged_for_seat(seat));
+    assert!(tree.pseudo_state(next).contains(PseudoState::ENGAGED));
+    assert!(
+        tree.dispatch(root, cancel(seat), Default::default())
+            .consumed
+    );
+    assert!(!tree.gamepad_engaged_for_seat(seat));
+    assert!(!tree.pseudo_state(next).contains(PseudoState::ENGAGED));
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::Trigger { action: ActionId(91), seat: actual, .. }] if *actual == seat)
+    );
+    let cues = tree
+        .drain_cues()
+        .map(|cue| (cue.seat, cue.trigger, cue.param))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cues,
+        [
+            (seat, CueTrigger::Navigate, Some(0.75)),
+            (seat, CueTrigger::Confirm, Some(0.75)),
+            (seat, CueTrigger::Cancel, Some(0.75)),
+        ]
+    );
+}
+
 fn cancel(seat: SeatId) -> InputEvent {
     InputEvent::Cancel {
         seat,
@@ -55,8 +117,114 @@ fn set_cue(tree: &mut UiTree, node: NodeId, trigger: CueTrigger) {
         Some(CueSpec {
             cue: CueId(format!("gamepad/{trigger:?}").into()),
             haptic: HapticKind::Medium,
+            param: Some(0.75),
         }),
     );
+}
+
+#[test]
+fn explicit_keys_resolve_inside_the_originating_focus_scope() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let left = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let right = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    for scope in [left, right] {
+        tree.set_focus_scope(scope, Some(FocusScope::default()));
+    }
+    let other = child(&mut tree, right, 20.0);
+    let from = child(&mut tree, left, 0.0);
+    let local = child(&mut tree, left, 50.0);
+    for node in [other, local] {
+        tree.node_mut(node).unwrap().set_key("next").unwrap();
+    }
+    tree.set_nav_neighbors(
+        from,
+        Some(NavNeighbors {
+            right: NavTarget::Key("next".into()),
+            ..Default::default()
+        }),
+    );
+    assert!(tree.set_focus_for_seat(root, P2, from));
+
+    assert_eq!(
+        tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
+            .target,
+        Some(local)
+    );
+}
+
+#[test]
+fn explicit_links_respect_nested_scope_boundaries() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let nested = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.set_focus_scope(nested, Some(FocusScope::default()));
+    let from = child(&mut tree, root, 0.0);
+    let fallback = child(&mut tree, root, 20.0);
+    let inside = child(&mut tree, nested, 70.0);
+    tree.node_mut(inside).unwrap().set_key("inside").unwrap();
+    let action = ActionId(10);
+    tree.set_click_action(inside, Some(action));
+
+    for right in [
+        NavTarget::Node(inside),
+        NavTarget::Key("inside".into()),
+        NavTarget::Action(action),
+    ] {
+        tree.set_nav_neighbors(
+            from,
+            Some(NavNeighbors {
+                right,
+                ..Default::default()
+            }),
+        );
+        assert!(tree.set_focus_for_seat(root, P2, from));
+        assert_eq!(
+            tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
+                .target,
+            Some(fallback)
+        );
+    }
+}
+
+#[test]
+fn explicit_links_follow_disabled_neighbors_and_cycles_fall_back_to_geometry() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let from = child(&mut tree, root, 0.0);
+    let nearer = child(&mut tree, root, 20.0);
+    let disabled = child(&mut tree, root, 40.0);
+    let linked = child(&mut tree, root, 60.0);
+    tree.set_click_action(disabled, Some(ActionId(6)));
+    tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
+    tree.set_nav_neighbors(
+        from,
+        Some(NavNeighbors {
+            right: NavTarget::Action(ActionId(6)),
+            ..Default::default()
+        }),
+    );
+    for (link, expected) in [(linked, linked), (from, nearer)] {
+        tree.set_nav_neighbors(
+            disabled,
+            Some(NavNeighbors {
+                right: NavTarget::Node(link),
+                ..Default::default()
+            }),
+        );
+        assert!(tree.set_focus_for_seat(root, P2, from));
+        assert_eq!(
+            tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
+                .target,
+            Some(expected)
+        );
+    }
 }
 
 #[test]
@@ -80,6 +248,7 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
         );
     }
     let a = child(&mut tree, left, 0.0);
+    let _nearer = child(&mut tree, left, 15.0);
     let b = child(&mut tree, left, 40.0);
     let c = child(&mut tree, right, 20.0);
     let d = child(&mut tree, right, 70.0);
@@ -91,9 +260,27 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
             set_cue(&mut tree, target, trigger);
         }
     }
+    tree.set_nav_neighbors(
+        a,
+        Some(NavNeighbors {
+            right: NavTarget::Action(ActionId(10)),
+            ..Default::default()
+        }),
+    );
+    tree.set_nav_neighbors(
+        c,
+        Some(NavNeighbors {
+            right: NavTarget::Block,
+            down: NavTarget::Node(d),
+            ..Default::default()
+        }),
+    );
 
+    let blocked = tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default());
+    assert!(blocked.consumed);
+    assert_eq!(blocked.target, Some(c));
     assert_eq!(
-        tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
+        tree.dispatch(root, navigate(P2, NavDirection::Down), Default::default())
             .target,
         Some(d)
     );
@@ -127,23 +314,18 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
         tree.dispatch(root, confirm(P1), Default::default()).target,
         Some(b)
     );
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [
-            UiAction::Trigger {
-                payload: None,
-                source: d,
-                action: ActionId(11),
-                source_kind: ChangeSource::Gamepad
-            },
-            UiAction::Trigger {
-                payload: None,
-                source: b,
-                action: ActionId(10),
-                source_kind: ChangeSource::Gamepad
-            },
-        ]
-    );
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert!(matches!(
+        actions.as_slice(),
+        [UiAction::Trigger {
+            source: first, action: ActionId(11), seat: P2, surface: first_surface, tx: first_tx,
+            source_kind: ChangeSource::Gamepad, payload: None, point: None,
+        }, UiAction::Trigger {
+            source: second, action: ActionId(10), seat: P1, surface: second_surface, tx: second_tx,
+            source_kind: ChangeSource::Gamepad, payload: None, point: None,
+        }] if *first == d && *second == b && *first_surface == root && *second_surface == root
+            && first_tx != second_tx
+    ));
     let cues = tree.drain_cues().collect::<Vec<_>>();
     assert_eq!(
         cues.iter()
@@ -156,6 +338,277 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
             (P2, d, CueTrigger::Click, ChangeSource::Gamepad),
             (P1, b, CueTrigger::Click, ChangeSource::Gamepad),
         ]
+    );
+    assert!(cues.iter().all(|cue| cue.param == Some(0.75)));
+}
+
+#[test]
+fn axis_trap_contains_fallback_and_forward_focus_uses_a_live_descendant() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let panel = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let from = child(&mut tree, panel, 0.0);
+    let wrapper = tree
+        .spawn_child(panel, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let inside = child(&mut tree, wrapper, 35.0);
+    let outside = child(&mut tree, root, 70.0);
+    let below = child(&mut tree, root, 35.0);
+    tree.node_mut(below)
+        .unwrap()
+        .set_bounds(Rect::new(35.0, 30.0, 10.0, 10.0))
+        .unwrap();
+    tree.set_click_action(inside, Some(ActionId(16)));
+    tree.set_forward_focus(wrapper, Some(NavTarget::Action(ActionId(16))));
+    tree.set_nav_neighbors(
+        from,
+        Some(NavNeighbors {
+            right: NavTarget::Node(wrapper),
+            ..Default::default()
+        }),
+    );
+    tree.set_nav_trap(panel, NavTrap::HORIZONTAL);
+    assert!(tree.set_focus_for_seat(root, P2, from));
+    assert_eq!(
+        tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
+            .target,
+        Some(inside)
+    );
+    let edge = tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default());
+    assert!(edge.consumed);
+    assert_eq!(edge.target, Some(inside));
+    assert!(tree.pending_actions().is_empty());
+
+    assert_eq!(
+        tree.dispatch(root, navigate(P2, NavDirection::Down), Default::default())
+            .target,
+        Some(below)
+    );
+    assert!(tree.set_focus_for_seat(root, P2, wrapper));
+    assert_eq!(tree.focused_for_seat(P2), Some(inside));
+    tree.set_nav_trap(panel, NavTrap::empty());
+    assert_eq!(
+        tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
+            .target,
+        Some(outside)
+    );
+    tree.set_pseudo_state(inside, PseudoState::DISABLED, true);
+    assert!(tree.set_focus_for_seat(root, P2, wrapper));
+    assert_eq!(tree.focused_for_seat(P2), Some(wrapper));
+}
+
+#[test]
+fn consecutive_directional_moves_keep_each_seats_band_when_the_origin_row_recycles() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let first = child(&mut tree, root, 0.0);
+    let second = child(&mut tree, root, 80.0);
+    let wide = child(&mut tree, root, 0.0);
+    let left = child(&mut tree, root, 0.0);
+    let right = child(&mut tree, root, 80.0);
+    for (node, bounds) in [
+        (wide, Rect::new(0.0, 20.0, 90.0, 10.0)),
+        (left, Rect::new(0.0, 80.0, 10.0, 10.0)),
+        (right, Rect::new(80.0, 80.0, 10.0, 10.0)),
+    ] {
+        tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+    }
+    for (seat, from) in [(P1, first), (P2, second)] {
+        assert!(tree.set_focus_for_seat(root, seat, from));
+        assert_eq!(
+            tree.dispatch(root, navigate(seat, NavDirection::Down), Default::default())
+                .target,
+            Some(wide)
+        );
+    }
+
+    let old_identity = tree.semantics_id(first);
+    tree.reset_interactive_subtrees([first]);
+    tree.rotate_semantic_ids(first);
+    tree.node_mut(first)
+        .unwrap()
+        .set_bounds(Rect::new(80.0, 0.0, 10.0, 10.0))
+        .unwrap();
+    assert_ne!(tree.semantics_id(first), old_identity);
+
+    for (seat, expected) in [(P1, left), (P2, right)] {
+        assert_eq!(
+            tree.dispatch(root, navigate(seat, NavDirection::Down), Default::default())
+                .target,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn removal_skips_a_recovery_wrapper_that_would_forward_back_into_the_removed_subtree() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let wrapper = child(&mut tree, root, 0.0);
+    let old = child(&mut tree, wrapper, 0.0);
+    let fallback = child(&mut tree, root, 40.0);
+    tree.set_focus_recovery(
+        old,
+        FocusRecovery {
+            target: Some(wrapper),
+        },
+    );
+    tree.set_forward_focus(wrapper, Some(NavTarget::Node(old)));
+    assert!(tree.set_focus_for_seat(root, P2, old));
+
+    assert!(tree.remove_subtree(old));
+
+    assert_eq!(tree.focused_for_seat(P2), Some(fallback));
+}
+
+#[test]
+fn recycle_recovery_rejects_forwarding_into_another_member_of_the_batch() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let old = child(&mut tree, root, 0.0);
+    let wrapper = child(&mut tree, root, 10.0);
+    let recycled = child(&mut tree, wrapper, 15.0);
+    let fallback = child(&mut tree, root, 40.0);
+    tree.set_forward_focus(wrapper, Some(NavTarget::Node(recycled)));
+    assert!(tree.set_focus_for_seat(root, P2, old));
+
+    tree.reset_interactive_subtrees([old, recycled]);
+
+    assert_eq!(tree.focused_for_seat(P2), Some(fallback));
+    assert!(!tree.pseudo_state(recycled).contains(PseudoState::FOCUSED));
+}
+
+#[test]
+fn modal_return_focus_skips_a_forwarded_target_in_the_recycle_batch() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let wrapper = child(&mut tree, root, 0.0);
+    let recycled = child(&mut tree, wrapper, 10.0);
+    let fallback = child(&mut tree, root, 40.0);
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let inside = child(&mut tree, modal, 20.0);
+    assert!(tree.set_focus_for_seat(root, P2, wrapper));
+    tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    assert_eq!(tree.focused_for_seat(P2), Some(inside));
+    tree.set_forward_focus(wrapper, Some(NavTarget::Node(recycled)));
+
+    tree.reset_interactive_subtrees([modal, recycled]);
+
+    assert_eq!(tree.focused_for_seat(P2), Some(fallback));
+}
+
+#[test]
+fn a_forwarded_child_uses_its_wrappers_position_in_explicit_tab_order() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let before = child(&mut tree, root, 0.0);
+    let wrapper = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let target = child(&mut tree, wrapper, 20.0);
+    let after = child(&mut tree, root, 40.0);
+    tree.set_forward_focus(wrapper, Some(NavTarget::Node(target)));
+    tree.set_focus_scope(
+        root,
+        Some(FocusScope {
+            tab_order: vec![before, wrapper, after],
+            ..Default::default()
+        }),
+    );
+    assert!(tree.set_focus_in(root, before));
+    for (shift, expected) in [
+        (false, target),
+        (false, after),
+        (true, target),
+        (true, before),
+    ] {
+        let tab = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Tab,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        };
+        assert_eq!(
+            tree.dispatch(root, tab, Default::default()).target,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn shared_engagement_and_controller_metadata_follow_their_seats() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let shared = child(&mut tree, root, 0.0);
+    let other = child(&mut tree, root, 40.0);
+    tree.set_click_action(shared, Some(ActionId(4)));
+    for (seat, family) in [
+        (P1, ControllerGlyphFamily::Xbox),
+        (P2, ControllerGlyphFamily::PlayStation),
+    ] {
+        tree.set_controller_glyph_family_for_seat(seat, family);
+        assert!(tree.set_focus_for_seat(root, seat, shared));
+        assert_eq!(
+            tree.controller_glyph_family_for_seat(seat),
+            ControllerGlyphFamily::Kbm
+        );
+        assert!(
+            tree.dispatch(root, confirm(seat), Default::default())
+                .consumed
+        );
+        tree.set_gamepad_engaged_for_seat(seat, true);
+        assert_eq!(tree.controller_glyph_family_for_seat(seat), family);
+        assert!(tree.gamepad_engaged_for_seat(seat));
+    }
+    assert!(tree.pseudo_state(shared).contains(PseudoState::ENGAGED));
+    tree.set_gamepad_engaged_for_seat(P2, false);
+    assert!(!tree.gamepad_engaged_for_seat(P2));
+    assert!(tree.gamepad_engaged_for_seat(P1));
+    assert!(tree.pseudo_state(shared).contains(PseudoState::ENGAGED));
+    assert_eq!(
+        tree.dispatch(root, navigate(P1, NavDirection::Right), Default::default())
+            .target,
+        Some(other)
+    );
+    assert!(!tree.gamepad_engaged_for_seat(P1));
+    assert!(!tree.pseudo_state(shared).contains(PseudoState::ENGAGED));
+
+    tree.set_gamepad_engaged_for_seat(P2, true);
+    assert!(tree.gamepad_engaged_for_seat(P2));
+    tree.disconnect_gamepad_seat(P2);
+    assert_eq!(tree.focused_for_seat(P2), None);
+    assert_eq!(tree.focused(), Some(other));
+    assert_eq!(
+        tree.controller_glyph_family_for_seat(P2),
+        ControllerGlyphFamily::Kbm
+    );
+    assert!(
+        !tree
+            .pseudo_state(shared)
+            .intersects(PseudoState::FOCUSED | PseudoState::ENGAGED)
+    );
+    tree.set_gamepad_engaged_for_seat(P1, true);
+    assert!(tree.gamepad_engaged_for_seat(P1));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Confirm {
+            seat: P1,
+            device: ActiveInputDevice::Keyboard,
+        },
+        Default::default(),
+    );
+    assert!(!tree.gamepad_engaged_for_seat(P1));
+    assert_eq!(tree.focused(), Some(other));
+    assert_eq!(
+        tree.controller_glyph_family_for_seat(P1),
+        ControllerGlyphFamily::Kbm
     );
 }
 
@@ -231,15 +684,12 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     assert_eq!(response.target, Some(controller));
     assert!(tree.marked_range_utf16(editor).is_some());
     assert_eq!(tree.pointer_capture(PointerId::Mouse), Some(capture));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::Trigger {
-            payload: None,
-            source: controller,
-            action: ActionId(9),
-            source_kind: ChangeSource::Gamepad,
-        }]
-    );
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert!(matches!(
+        actions.as_slice(),
+        [UiAction::Trigger { source, action: ActionId(9), seat: P2, surface,
+            source_kind: ChangeSource::Gamepad, .. }] if *source == controller && *surface == root
+    ));
 }
 
 #[test]

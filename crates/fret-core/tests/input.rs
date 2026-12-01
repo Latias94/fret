@@ -6,7 +6,7 @@ use fret_core::input::{
 };
 use fret_core::{
     ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent,
-    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerEvents, PointerId,
+    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerFilter, PointerId,
     PseudoState, Ray3, Transform2d, UiAction, UiTree, WorldUiHit, WorldUiQuad, WriteBinding,
 };
 use fret_render::{Rect, TextureId};
@@ -206,7 +206,7 @@ fn capture_release_cancel_and_removal_never_leak_a_click() {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let a = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
@@ -310,10 +310,41 @@ fn character(key: &str) -> KeyStroke {
     KeyStroke {
         physical_key: None,
         key: KeyCode::Character(key.into()),
-        modifiers: Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
+        modifiers: Modifiers::PRIMARY,
+    }
+}
+
+#[test]
+fn keyboard_context_menu_bubbles_using_the_focused_nodes_visible_edge() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 50.0)))
+        .unwrap();
+    let group = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 40.0));
+    let target = child(&mut tree, group, Rect::new(18.0, 36.0, 20.0, 26.0));
+    tree.set_event_actions(group, &[(EventKind::ContextMenu, ActionId(1))]);
+    assert!(tree.set_focus_in(root, target));
+    for (code, shift) in [(KeyCode::ContextMenu, false), (KeyCode::Function(10), true)] {
+        let response = tree.dispatch(
+            root,
+            key(
+                code,
+                Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+            ),
+            Default::default(),
+        );
+        assert!(response.consumed);
+        assert!(matches!(tree.pending_actions(), [UiAction::Trigger {
+            source,
+            action: ActionId(1),
+            point: Some([18.0, 50.0]),
+            ..
+        }] if *source == group));
+        assert_eq!(tree.drain_actions().count(), 1);
     }
 }
 
@@ -403,7 +434,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         (Some("editor"), 4),
     ] {
         tree.keymap_mut().bind(KeyBinding {
-            chord: KeyChord::Sequence(character("k"), character("c")),
+            chord: KeyChord::Sequence(character("k"), character("s")),
             context: context.map(|s| ContextTag(s.into())),
             action: ActionId(action),
             layer: 0,
@@ -424,7 +455,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         repeat: false,
     });
     fn chord(tree: &mut UiTree, root: NodeId) {
-        for ch in ["k", "c"] {
+        for ch in ["k", "s"] {
             let response = tree.dispatch(
                 root,
                 InputEvent::KeyDown {
@@ -465,15 +496,16 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
     );
     assert!(tree.drain_actions().next().is_none());
     chord(&mut tree, root);
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
-            source: editor,
+            source,
             action: ActionId(4),
             payload: None,
-            source_kind: ChangeSource::Keyboard
-        }]
-    );
+            source_kind: ChangeSource::Keyboard,
+            ..
+        }] if *source == editor
+    ));
 }
 
 #[test]
@@ -572,6 +604,9 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     assert!(tree.pseudo_state(b).contains(PseudoState::HOVERED));
     let dismissed = tree.dispatch(root, down(PointerId::Mouse, 5.0, 5.0), Default::default());
     assert!(dismissed.consumed && dismissed.target.is_none());
+    assert_eq!(tree.focused(), Some(b));
+    let attempt = tree.drain_dismiss_attempts().next().unwrap();
+    assert!(tree.resolve_dismiss_attempt(attempt, true));
     assert_eq!(tree.focused(), Some(below));
     let release = tree.dispatch(root, up(PointerId::Mouse, 5.0, 5.0), Default::default());
     assert!(release.consumed && release.target.is_none());
@@ -585,12 +620,12 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::BoxNone;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
         }),
     );
     let viewport = tree.spawn(
         NodeKind::Viewport {
-            texture: TextureId(0),
+            texture: None,
             uv: fret_render::UvRect::FULL,
             interactive: true,
         },
@@ -651,6 +686,7 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
             Some(CueSpec {
                 cue: CueId("hud.feedback".into()),
                 haptic: HapticKind::Light,
+                param: None,
             }),
         );
     }
@@ -760,7 +796,7 @@ fn viewport_children_capture_click_and_keep_hover_after_matching_release() {
     let mut tree = UiTree::new();
     let viewport = tree.spawn(
         NodeKind::Viewport {
-            texture: TextureId(0),
+            texture: None,
             uv: fret_render::UvRect::FULL,
             interactive: true,
         },
@@ -938,7 +974,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     );
     tree.set_key_context(input, Some(ContextTag("edit".into())));
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Sequence(character("k"), character("c")),
+        chord: KeyChord::Sequence(character("k"), character("s")),
         context: Some(ContextTag("edit".into())),
         action: ActionId(3),
         layer: 0,
@@ -1886,7 +1922,7 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let viewport = tree.spawn(
         NodeKind::Viewport {
-            texture: TextureId(8),
+            texture: Some(TextureId(8)),
             uv: UvRect::FULL,
             interactive: true,
         },

@@ -118,12 +118,12 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     let source = r#"
         style button {
             cue-hover "audio/hover.ogg"
-            cue-focus "audio/focus.ogg" haptic=medium
+            cue-focus "audio/focus.ogg" haptic=medium param=0.5
             cue-click "audio/style.ogg"
             cue-disabled "audio/disabled.ogg" haptic=heavy
         }
         template Main {
-            button id=target label="Target" cue-click="@kit/audio/click.ogg" haptic=light
+            button id=target label="Target" cue-click="@kit/audio/click.ogg" haptic=light param=0.75
         }
     "#;
     let mut tree = UiTree::new();
@@ -163,7 +163,15 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     let cues = tree.drain_cues().collect::<Vec<_>>();
     let contents: Vec<_> = cues
         .iter()
-        .map(|cue| (cue.source, cue.trigger, cue.cue.0.as_str(), cue.haptic))
+        .map(|cue| {
+            (
+                cue.source,
+                cue.trigger,
+                cue.cue.0.as_str(),
+                cue.haptic,
+                cue.param,
+            )
+        })
         .collect();
     assert_eq!(
         contents,
@@ -172,25 +180,29 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
                 target,
                 CueTrigger::Hover,
                 "audio/hover.ogg",
-                HapticKind::None
+                HapticKind::None,
+                None,
             ),
             (
                 target,
                 CueTrigger::Focus,
                 "audio/focus.ogg",
-                HapticKind::Medium
+                HapticKind::Medium,
+                Some(0.5),
             ),
             (
                 target,
                 CueTrigger::Click,
                 "@kit/audio/click.ogg",
-                HapticKind::Light
+                HapticKind::Light,
+                Some(0.75),
             ),
             (
                 target,
                 CueTrigger::Disabled,
                 "audio/disabled.ogg",
-                HapticKind::Heavy
+                HapticKind::Heavy,
+                None,
             ),
         ]
     );
@@ -198,7 +210,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
 
     tree.set_pseudo_state(target, PseudoState::DISABLED, false);
     let clear = source.replace(
-        r#"cue-click="@kit/audio/click.ogg" haptic=light"#,
+        r#"cue-click="@kit/audio/click.ogg" haptic=light param=0.75"#,
         "cue-click=#null",
     );
     patch_blueprint(
@@ -367,6 +379,22 @@ fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
             r#"style box { cue-focus "audio/focus.ogg" haptic=strong; }"#,
             "light, medium, or heavy",
         ),
+        (
+            r#"style box { cue-navigate "audio/nav.ogg" param=1e40; }"#,
+            "finite cue parameter",
+        ),
+        (
+            r#"keyframes marker { at 0.35 { emit "{action}"; }; }"#,
+            "literal action name",
+        ),
+        (
+            "action allowed\nkeyframes marker { at 0.35 { emit undeclared; }; }",
+            "action is not declared",
+        ),
+        (
+            r#"keyframes marker { at 0 { material-param.vec4.16 "1 2 3"; }; }"#,
+            "material parameter of the declared type",
+        ),
     ] {
         let source =
             format!("{declaration}\nstate discarded 1\ntemplate Main {{ box id=replacement; }}");
@@ -407,6 +435,7 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
         Some(CueSpec {
             cue: CueId("runtime.open".into()),
             haptic: HapticKind::None,
+            param: None,
         }),
     );
     let confirm = InputEvent::Confirm {
@@ -778,4 +807,562 @@ fn layout_transition_spring_advances_in_seconds_and_rebounds_to_rest() {
     let _ = tree.tick_animations(5.0);
     assert_eq!(tree.visual_bounds(moving).unwrap().x, 60.0);
     assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes() {
+    use fret_core::{SeatId, UiAction};
+
+    let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
+    let mut store = DataStore::new();
+    let mounted = mount(
+        r#"
+        keyframes timeline {
+            at 1 { emit far-edge; }
+            at 0.75 { emit late; }
+            at 0 { emit near-edge; }
+            at 0.35 {
+                cue "sounds/impact.ogg" haptic=light param=0.4
+                emit impact
+                emit release
+            }
+        }
+        style ".pulse" {
+            animation timeline "1s" delay="125ms" iterations=2 direction=alternate curve=ease-in
+        }
+        template Main {
+            box class=pulse on-animation-start=started on-animation-end=ended
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let id = tree.children(mounted.root())[0];
+    let names = |tree: &mut UiTree, store: &mut DataStore| {
+        tree.drain_actions()
+            .map(|action| {
+                let UiAction::Trigger {
+                    source,
+                    action,
+                    seat,
+                    ..
+                } = action
+                else {
+                    panic!("unexpected action {action:?}");
+                };
+                assert_eq!((source, seat), (id, SeatId::PRIMARY));
+                store.action_interner().resolve(action).unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(names(&mut tree, &mut store).is_empty());
+    let _ = tree.tick_animations(0.125);
+    assert_eq!(names(&mut tree, &mut store), ["started", "near-edge"]);
+    let _ = tree.tick_animations(1.75);
+    assert_eq!(
+        names(&mut tree, &mut store),
+        [
+            "impact", "release", "late", "far-edge", "late", "impact", "release"
+        ]
+    );
+    let cues = tree.drain_cues().collect::<Vec<_>>();
+    assert_eq!(cues.len(), 2);
+    for cue in cues {
+        assert_eq!(
+            (cue.source, cue.trigger, cue.seat),
+            (id, CueTrigger::AnimationMarker, SeatId::PRIMARY)
+        );
+        assert_eq!(cue.cue.0, "sounds/impact.ogg");
+        assert_eq!((cue.haptic, cue.param), (HapticKind::Light, Some(0.4)));
+    }
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(names(&mut tree, &mut store), ["near-edge", "ended"]);
+    let _ = tree.tick_animations(0.25);
+    assert!(names(&mut tree, &mut store).is_empty());
+    assert!(!tree.animation_running(id));
+}
+
+#[test]
+fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
+    use fret_core::{
+        ChangeSource, NavDirection, SeatId, UiAction,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
+    let mut store = DataStore::new();
+    let mut mounted = mount(
+        r#"
+        keyframes timeline { at 0.125 { emit crossed; }; }
+        style ".pulse:focus" { animation timeline "1s"; }
+        style ".pulse" {
+            cue-animation-start "sounds/start.ogg" param=0.25
+            cue-animation-cancel "sounds/cancel.ogg" param=0.75
+        }
+        template Main {
+            box flex-direction=row {
+                button id=first width=60 height=30
+                button id=second class=pulse width=60 height=30 on-animation-start=started on-animation-cancel=cancelled
+            }
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let [first, second]: [_; 2] = tree.children(tree.children(root)[0]).try_into().unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 100.0])));
+    let seat = SeatId(7);
+    assert!(tree.set_focus_for_seat(root, seat, first));
+    for (direction, focus) in [(NavDirection::Right, second), (NavDirection::Left, first)] {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::Navigate {
+                direction,
+                device: ActiveInputDevice::Gamepad,
+                seat,
+            },
+            Default::default(),
+        );
+        assert_eq!(tree.focused_for_seat(seat), Some(focus));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        let _ = tree.tick_animations(0.25);
+    }
+    let actions = store.drain_actions(&mut tree);
+    let names: Vec<_> = actions
+        .iter()
+        .map(|action| match action {
+            UiAction::Trigger {
+                source,
+                action,
+                source_kind: ChangeSource::Gamepad,
+                seat: origin,
+                ..
+            } => {
+                assert_eq!((*source, *origin), (second, seat));
+                store.action_interner().resolve(*action).unwrap()
+            }
+            _ => panic!("unexpected action {action:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["started", "crossed", "cancelled"]);
+    let cues: Vec<_> = tree
+        .drain_cues()
+        .map(|cue| (cue.trigger, cue.param, cue.seat))
+        .collect();
+    assert_eq!(
+        cues,
+        [
+            (CueTrigger::AnimationStart, Some(0.25), seat),
+            (CueTrigger::AnimationCancel, Some(0.75), seat)
+        ]
+    );
+}
+
+#[test]
+fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
+    use fret_core::{ChangeSource, SeatId, UiAction};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(
+        r#"
+        keyframes focus { at 0 { emit focused; }; }
+        keyframes engaged { at 0 { emit engaged; }; }
+        style "button:focus" { animation focus "1s"; }
+        style "button:engaged" { animation engaged "2s"; }
+        template Main {
+            button "Play" id=play on-click=play on-animation-cancel=cancelled
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let button = tree.children(root)[0];
+    let [one, two] = [SeatId(1), SeatId(2)];
+    assert!(tree.set_focus_for_seat(root, one, button));
+    assert!(tree.set_focus_for_seat(root, two, button));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::Confirm {
+                device: ActiveInputDevice::Gamepad,
+                seat: two
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    assert!(tree.gamepad_engaged_for_seat(two));
+    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let observed = store
+        .drain_actions(&mut tree)
+        .into_iter()
+        .map(|action| match action {
+            UiAction::Trigger {
+                source,
+                action,
+                source_kind,
+                seat,
+                ..
+            } => {
+                assert_eq!(source, button);
+                (
+                    store.action_interner().resolve(action).unwrap(),
+                    source_kind,
+                    seat,
+                )
+            }
+            _ => panic!("unexpected {action:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        observed,
+        [
+            ("focused", ChangeSource::Programmatic, one),
+            ("cancelled", ChangeSource::Programmatic, one),
+            ("engaged", ChangeSource::Gamepad, two),
+        ]
+    );
+}
+
+#[test]
+fn reloaded_timeline_resolves_new_declared_actions_before_reconciling_nodes() {
+    use fret_core::UiAction;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(
+        "action old\ntemplate Main { box id=live width=32; }",
+        &mut tree,
+        &mut store,
+    );
+    let id = tree.children(mounted.root())[0];
+    let candidate = r##"
+        action old
+        action ready
+        keyframes timeline { at 0.25 { emit ready; }; }
+        style "#live" { animation timeline "1s"; }
+        template Main { box id=live width=48; }
+    "##;
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(candidate).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mounted.root()), &[id]);
+    let bad = candidate
+        .replace("emit ready", "emit missing")
+        .replace("width=48", "width=72");
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&bad).unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("action is not declared"));
+    assert_eq!(
+        tree.style(id).unwrap().width,
+        fret_core::layout::Length::Px(48.0)
+    );
+    let _ = tree.tick_animations(0.25);
+    let actions = store.drain_actions(&mut tree);
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == id && store.action_interner().resolve(*action) == Some("ready"))
+    );
+}
+
+#[test]
+fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
+    use fret_core::{
+        UiAction,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount(
+        r#"
+        keyframes entrance { at 0 { opacity 0; emit placed; }; at 1 { opacity 1; }; }
+        style ".entrance" { animation entrance "1s"; }
+        template Main {
+            box id=panel class=entrance layer=modal placement=viewport-center width=80 height=40 on-animation-start=started
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let id = tree.children(mounted.root())[0];
+    assert!(tree.layer_placement(id).is_none());
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(tree.style(id).unwrap().opacity, 1.0);
+    let viewport = ViewportMetrics::new([240.0, 100.0]);
+    tree.layout(LayoutPass::new(viewport));
+    assert!(tree.layer_placement(id).is_some());
+    assert_eq!(tree.style(id).unwrap().opacity, 0.0);
+    let actions = store.drain_actions(&mut tree);
+    let names: Vec<_> = actions
+        .iter()
+        .map(|action| match action {
+            UiAction::Trigger { action, .. } => store.action_interner().resolve(*action).unwrap(),
+            _ => panic!("unexpected action {action:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["started", "placed"]);
+    tree.layout(LayoutPass::new(viewport));
+    assert!(store.drain_actions(&mut tree).is_empty());
+}
+
+#[test]
+fn popup_part_waits_for_placement_and_uses_the_opening_seat() {
+    use fret_core::{
+        ChangeSource, SeatId, UiAction,
+        behaviors::{Layer, LayerKind, PlacementTarget},
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount(
+        r#"
+        keyframes entrance { at 0 { emit opened; }; }
+        style "::part(popup)" { animation entrance "1s"; }
+        template Main { box part=popup width=80 height=40; }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let popup = tree.children(root)[0];
+    tree.park_layer(popup).unwrap();
+    assert!(store.drain_actions(&mut tree).is_empty());
+    let seat = SeatId(3);
+    tree.set_deferred_animation_origin(popup, ChangeSource::Gamepad, seat);
+    tree.open_layer(
+        root,
+        Layer::new(popup, LayerKind::Menu).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+        }),
+    )
+    .unwrap();
+    assert!(store.drain_actions(&mut tree).is_empty());
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 100.0])));
+    assert!(
+        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger {
+        source, action, seat: origin, source_kind: ChangeSource::Gamepad, ..
+    }] if *source == popup && *origin == seat && store.action_interner().resolve(*action) == Some("opened"))
+    );
+}
+
+#[test]
+fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
+    use fret_core::UiAction;
+    use fret_data::{ActionPermission, BlueprintDraft, PatchOp, SandboxPolicy, ValidationKind};
+
+    let source = parse_blueprint(
+        r#"
+        keyframes timeline { at 0.35 { emit strike; cue "sounds/strike.ogg"; }; }
+        style ".anim" { animation timeline "1s"; }
+        template Main { box class=anim; }
+    "#,
+    )
+    .unwrap();
+    let manifest = source.extract_manifest().unwrap();
+    assert!(
+        manifest
+            .actions
+            .iter()
+            .any(|action| action.name == "strike")
+    );
+    assert!(
+        manifest
+            .assets
+            .iter()
+            .any(|asset| asset.name == "sounds/strike.ogg")
+    );
+
+    let mut draft = BlueprintDraft::new(source);
+    let namespace = MountId("mod.hud".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
+    let mut store = DataStore::new();
+    for denied in [ValidationKind::Action, ValidationKind::Asset] {
+        let issues = draft
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                Some(namespace.clone()),
+                &policy,
+            )
+            .unwrap_err();
+        assert_eq!(issues[0].kind, denied);
+        assert!(tree.is_empty());
+        assert!(store.drain_actions(&mut tree).is_empty());
+        policy.allow_action(
+            "mod.hud.strike",
+            ActionPermission {
+                confirmation: Some("Confirm strike".into()),
+            },
+        );
+    }
+    policy.allow_asset("sounds/strike.ogg");
+    let mut mounted = draft
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            Some(namespace.clone()),
+            &policy,
+        )
+        .unwrap();
+    let id = tree.children(mounted.root())[0];
+    let _ = tree.tick_animations(0.5);
+    assert!(
+        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == id && store.action_interner().resolve(*action) == Some("mod.hud.strike")
+            && mounted.action_confirmation(&store, *action) == Some("Confirm strike"))
+    );
+    let cue = tree.drain_cues().next().unwrap();
+    assert_eq!(cue.cue.0, "sounds/strike.ogg");
+
+    let style = parse_blueprint(r#"style ".anim" { animation timeline "2s"; }"#)
+        .unwrap()
+        .declarations
+        .remove(0);
+    let issues = draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &SandboxPolicy::for_mount(namespace),
+            [PatchOp::UpsertStyle { style }],
+        )
+        .unwrap_err();
+    assert_eq!(issues[0].kind, ValidationKind::Action);
+    assert_eq!(tree.children(mounted.root()), &[id]);
+    let _ = tree.tick_animations(0.5);
+    assert!(!tree.animation_running(id));
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(tree.drain_cues().next().is_none());
+}
+
+#[test]
+fn authored_material_values_drive_transitions_and_restore_keyframe_bases() {
+    use fret_core::{
+        layout::{LayoutPass, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{DrawCmd, DrawList, MaterialId};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let amount = store.key::<f64>("amount");
+    let vector = store.key::<[f32; 4]>("vector");
+    assert!(store.set_typed(amount, 2.0));
+    assert!(store.set_typed(vector, [0.0, 1.0, 2.0, 3.0]));
+    let mut mounted = mount(
+        r#"
+        keyframes sweep {
+            at 0 { material-param.float.0 0; material-param.vec4.16 "0 0 0 0"; }
+            at 1 { material-param.float.0 4; material-param.vec4.16 "4 8 12 16"; }
+        }
+        style ".transition" {
+            transition material-param.float.0 "1s"
+            transition material-param.vec4.16 "1s"
+        }
+        style ".sweep" { animation sweep "1s"; }
+        template Main {
+            custom material=1 class=transition width=20 height=20 material-param.float.0="{amount}" material-param.vec4.16="{vector}"
+            custom material=1 class=sweep width=20 height=20 material-param.float.0="{amount}" material-param.vec4.16="1 2 3 4"
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let [transition, animation]: [_; 2] = tree.children(mounted.root()).try_into().unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut inspect = |tree: &UiTree, node| {
+        extract_draw_list(tree, node, &mut text, &mut paint, 1.0, &mut list);
+        let [
+            DrawCmd::CustomMaterial {
+                material: MaterialId(1),
+                payload,
+                ..
+            },
+        ] = list.commands()
+        else {
+            panic!("expected a custom material draw");
+        };
+        let bytes = list.material_payload(*payload).unwrap();
+        let [float, x, y, z, w] = [0, 16, 20, 24, 28]
+            .map(|offset| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()));
+        (float, [x, y, z, w])
+    };
+    assert_eq!(inspect(&tree, transition), (2.0, [0.0, 1.0, 2.0, 3.0]));
+    assert_eq!(inspect(&tree, animation), (0.0, [0.0; 4]));
+    assert!(store.set_typed(amount, 6.0));
+    assert!(store.set_typed(vector, [4.0, 5.0, 6.0, 7.0]));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(inspect(&tree, transition), (2.0, [0.0, 1.0, 2.0, 3.0]));
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(inspect(&tree, transition), (4.0, [2.0, 3.0, 4.0, 5.0]));
+    assert_eq!(inspect(&tree, animation), (2.0, [2.0, 4.0, 6.0, 8.0]));
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(inspect(&tree, transition), (6.0, [4.0, 5.0, 6.0, 7.0]));
+    assert_eq!(inspect(&tree, animation), (6.0, [1.0, 2.0, 3.0, 4.0]));
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn late_bound_material_keeps_parameters_set_before_the_shader_arrives() {
+    use fret_core::{
+        layout::{LayoutPass, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{DrawCmd, DrawList, MaterialId};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shader = store.key::<i64>("shader");
+    let glow = store.key::<f64>("glow");
+    let mut mounted = mount(
+        r#"template Main {
+            box material="{shader}" width=20 height=20 material-param.float.0=0.75 material-param.float.4="{glow}"
+        }"#,
+        &mut tree,
+        &mut store,
+    );
+    let id = tree.children(mounted.root())[0];
+    assert!(matches!(tree.kind(id), Some(NodeKind::Box)));
+    assert!(store.set_typed(glow, 0.25));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(matches!(tree.kind(id), Some(NodeKind::Box)));
+    assert!(store.set_typed(shader, 7));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, id, &mut text, &mut paint, 1.0, &mut list);
+    let expected = [0.75f32, 0.25].map(f32::to_le_bytes);
+    assert!(
+        matches!(list.commands(), [DrawCmd::CustomMaterial { material: MaterialId(7), payload, .. }]
+        if list.material_payload(*payload) == Some(expected.as_flattened()))
+    );
 }

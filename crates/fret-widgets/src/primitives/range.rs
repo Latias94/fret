@@ -1,15 +1,23 @@
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyCode, NavDirection, NodeId,
-    NodeKind, NodeStyle, PathId, PointerButton, PointerEvents, PointerId, PseudoState, SeatId,
+    NodeKind, NodeStyle, PathId, PointerButton, PointerFilter, PointerId, PseudoState, SeatId,
     TreeError, UiTree, UiValue,
     behaviors::Interaction,
     input::{ControlKeys, CursorIcon, PointerCapture},
-    layout::{Display, FlexDirection, FlexWrap, LayoutDirection, Length, Position},
+    layout::{Display, EdgeInsets, FlexDirection, FlexWrap, LayoutDirection, Length, Position},
     semantics::{Orientation, SemanticsActions as A, SemanticsNumeric, SemanticsRole},
 };
 use fret_render::Rect;
 
 use super::{Control, Widgets, emit};
+
+const SCROLL_GUTTER: f32 = 14.0;
+const SCROLL_THUMB_WIDTH: f32 = 7.0;
+const SCROLL_MIN_THUMB: f32 = 48.0;
+const SCROLL_MIN_TRAVEL: f32 = 8.0;
+const SCROLL_IDLE_DELAY: f32 = 0.6;
+const SCROLL_FADE_DURATION: f32 = 0.2;
+const SCROLL_IDLE_HIDDEN: f32 = SCROLL_IDLE_DELAY + SCROLL_FADE_DURATION;
 
 /// A continuous range. Style its track, fill, and thumb directly.
 #[derive(Debug)]
@@ -218,6 +226,22 @@ pub(super) struct Scroll {
     source: ScrollSource,
     min_thumb_length: f32,
     step: f64,
+    overlay: Option<ScrollOverlay>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ScrollBarVisibility {
+    Scrolling,
+    Hover,
+    Always,
+}
+
+#[derive(Debug)]
+struct ScrollOverlay {
+    visibility: ScrollBarVisibility,
+    observed_offset: f64,
+    idle: f32,
+    held: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -267,6 +291,7 @@ impl RangeControl {
     ) -> Result<Self, TreeError> {
         let track = Track::attach(
             tree,
+            id,
             id,
             config.orientation,
             parts.track,
@@ -411,7 +436,10 @@ impl RangeControl {
             NodeKind::Box,
             std::mem::take(&mut config.thumb_style),
         )?;
-        Self::attach_scroll_bar(tree, id, ScrollBarParts { track, thumb }, config)
+        let control =
+            Self::attach_scroll_bar(tree, id, ScrollBarParts { track, thumb }, config, None)?;
+        control.sync_layout(tree, id);
+        Ok(control)
     }
 
     pub(super) fn attach_scroll_bar(
@@ -419,29 +447,98 @@ impl RangeControl {
         id: NodeId,
         parts: ScrollBarParts,
         config: ScrollBar,
+        visibility: Option<ScrollBarVisibility>,
     ) -> Result<Self, TreeError> {
-        if config
-            .source
-            .target()
-            .is_some_and(|target| tree.kind(target).is_none())
-        {
+        let target = config.source.target();
+        if target.is_some_and(|target| tree.kind(target).is_none()) {
             return Err(TreeError::MissingNode);
         }
-        let track = Track::attach(tree, id, config.orientation, parts.track, parts.thumb, None)?;
-        let control = Self::ScrollBar(
+        let viewport = target.filter(|_| visibility.is_some());
+        if visibility.is_some()
+            && viewport.is_none_or(|viewport| {
+                !is_part(tree, id, viewport)
+                    || viewport == parts.track
+                    || viewport == parts.thumb
+                    || !tree.style(viewport).is_some_and(|style| style.scrolls())
+            })
+        {
+            return Err(TreeError::InvalidChildOrder);
+        }
+        let focus = if viewport.is_some() { parts.track } else { id };
+        let track = Track::attach(
+            tree,
+            id,
+            focus,
+            config.orientation,
+            parts.track,
+            parts.thumb,
+            None,
+        )?;
+        if let Some(viewport) = viewport {
+            tree.node_mut(id)?.edit_style(|style| {
+                style.focusable = false;
+                style.tab_index = None;
+            })?;
+            tree.node_mut(parts.track)?.edit_style(|style| {
+                style.position = Position::Absolute;
+                style.z_index = 1;
+            })?;
+            tree.node_mut(parts.thumb)?
+                .edit_style(|style| style.z_index = 2)?;
+            tree.set_wheel_scroll_target(parts.track, Some(viewport));
+            if tree.parent(parts.thumb) == Some(id) {
+                tree.set_wheel_scroll_target(parts.thumb, Some(viewport));
+            }
+        }
+        let minimum = if viewport.is_some() {
+            SCROLL_MIN_THUMB
+        } else {
+            0.0
+        };
+        let requested = if config.min_thumb_length.is_finite() {
+            config.min_thumb_length
+        } else {
+            16.0
+        };
+        Ok(Self::ScrollBar(
             track,
             Scroll {
                 source: config.source.normalized(),
-                min_thumb_length: if config.min_thumb_length.is_finite() {
-                    config.min_thumb_length.max(0.0)
-                } else {
-                    16.0
-                },
+                min_thumb_length: requested.max(minimum),
                 step: positive(config.step, 40.0),
+                overlay: visibility.map(|visibility| ScrollOverlay {
+                    visibility,
+                    observed_offset: 0.0,
+                    idle: SCROLL_IDLE_HIDDEN,
+                    held: false,
+                }),
             },
-        );
-        control.sync_layout(tree, id);
-        Ok(control)
+        ))
+    }
+
+    pub(super) fn inherit_scroll_activity(&mut self, previous: &Self) {
+        if let (Self::ScrollBar(_, scroll), Self::ScrollBar(_, previous)) = (self, previous)
+            && scroll.source == previous.source
+            && let (Some(overlay), Some(previous)) = (&mut scroll.overlay, &previous.overlay)
+        {
+            overlay.observed_offset = previous.observed_offset;
+            overlay.idle = previous.idle;
+            overlay.held = previous.held;
+        }
+    }
+
+    pub(super) fn detach_parts(&self, tree: &mut UiTree) {
+        match self {
+            Self::Slider(track, ..) => {
+                tree.set_pseudo_state(track.thumb, PseudoState::FOCUS_VISIBLE, false);
+            }
+            Self::ScrollBar(track, scroll) if scroll.overlay.is_some() => {
+                tree.set_pseudo_state(track.thumb, PseudoState::FOCUS_VISIBLE, false);
+                tree.set_wheel_scroll_target(track.node, None);
+                tree.set_wheel_scroll_target(track.thumb, None);
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn path(&self) -> Option<PathId> {
@@ -495,8 +592,22 @@ impl RangeControl {
     pub(super) fn focus_target(&self, id: NodeId) -> NodeId {
         match self {
             Self::SplitPane(split) => split.divider,
+            Self::ScrollBar(track, scroll) if scroll.overlay.is_some() => track.node,
             _ => id,
         }
+    }
+
+    fn sync_thumb_focus(&self, tree: &mut UiTree, id: NodeId) {
+        let track = match self {
+            Self::Slider(track, ..) => track,
+            Self::ScrollBar(track, scroll) if scroll.overlay.is_some() => track,
+            _ => return,
+        };
+        let visible = tree
+            .pseudo_state(self.focus_target(id))
+            .contains(PseudoState::FOCUS_VISIBLE)
+            && track.attached(tree, id);
+        tree.set_pseudo_state(track.thumb, PseudoState::FOCUS_VISIBLE, visible);
     }
 
     pub(super) fn is_dragging(&self) -> bool {
@@ -518,11 +629,24 @@ impl RangeControl {
             }
     }
 
+    pub(super) fn refresh_linked_scrollbar(&self, tree: &mut UiTree, id: NodeId) {
+        if let Self::ScrollBar(track, scroll) = self
+            && matches!(scroll.source, ScrollSource::Node(_))
+            && tree
+                .authored_semantics(self.focus_target(id))
+                .and_then(|node| node.numeric)
+                != Some(scroll.numeric(tree, track.orientation))
+        {
+            self.sync_layout(tree, id);
+        }
+    }
+
     /// Synchronizes geometry and semantics after layout and linked scroll changes.
     pub(super) fn sync_layout(&self, tree: &mut UiTree, id: NodeId) {
         if let Self::SplitPane(split) = self {
             split.sync_panes(tree, id);
         }
+        self.sync_thumb_focus(tree, id);
         let focus = self.focus_target(id);
         if tree.kind(focus).is_none() {
             return;
@@ -558,10 +682,31 @@ impl RangeControl {
                 )
             }
             Self::ScrollBar(track, scroll) => {
+                let mut keys =
+                    arrow_keys(track.orientation) | ControlKeys::EDGES | ControlKeys::PAGE;
                 let page = scroll.page(tree, track.orientation);
                 let visible = page / (page + (numeric.max - numeric.min));
                 let visible = finite(visible, 1.0);
-                if track.attached(tree, id) {
+                if let Some(overlay) = &scroll.overlay {
+                    keys |= ControlKeys::SPACE;
+                    let viewport = scroll.source.target().filter(|&viewport| {
+                        is_part(tree, id, viewport) && track.attached(tree, id)
+                    });
+                    let adjustable = viewport.is_some() && numeric.min < numeric.max;
+                    let alpha = if adjustable {
+                        overlay.opacity(tree, id, track, numeric.value)
+                    } else {
+                        0.0
+                    };
+                    track.sync_scroll_overlay(
+                        tree,
+                        viewport,
+                        fraction(numeric),
+                        (visible, scroll.min_thumb_length),
+                        alpha,
+                        adjustable,
+                    );
+                } else if track.attached(tree, id) {
                     track.place_thumb(
                         tree,
                         fraction(numeric),
@@ -571,11 +716,15 @@ impl RangeControl {
                 (
                     SemanticsRole::ScrollBar,
                     track.orientation,
-                    scroll
-                        .source
-                        .target()
-                        .map(|target| (target, tree.kind(target).is_some())),
-                    arrow_keys(track.orientation) | ControlKeys::EDGES | ControlKeys::PAGE,
+                    scroll.source.target().map(|target| {
+                        let linked = if scroll.overlay.is_some() {
+                            is_part(tree, id, target)
+                        } else {
+                            tree.kind(target).is_some()
+                        };
+                        (target, linked)
+                    }),
+                    keys,
                 )
             }
         };
@@ -631,11 +780,25 @@ impl RangeControl {
         }
     }
 
-    pub(super) fn semantic_value(&mut self, tree: &mut UiTree, id: NodeId, value: f64) -> bool {
+    pub(super) fn semantic_value(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        action: A,
+        value: Option<f64>,
+    ) -> bool {
         self.cancel_if_capture_lost(tree, id);
-        value.is_finite()
-            && self.drag().is_none()
-            && self.commit(tree, id, value, ChangeSource::Programmatic)
+        let value = match self {
+            Self::ScrollBar(_, scroll)
+                if matches!(scroll.source, ScrollSource::Node(_))
+                    && matches!(action, A::INCREMENT | A::DECREMENT) =>
+            {
+                self.numeric(tree, id).action_value(action, None)
+            }
+            _ => value.filter(|value| value.is_finite()),
+        };
+        self.drag().is_none()
+            && value.is_some_and(|value| self.commit(tree, id, value, ChangeSource::Programmatic))
     }
 
     pub(super) fn input(
@@ -723,9 +886,11 @@ impl RangeControl {
                 && tree.focused_for_seat(event.seat()) == Some(focus) =>
             {
                 let value = match event {
-                    InputEvent::KeyDown { stroke, .. } => self.key_value(tree, id, &stroke.key),
+                    InputEvent::KeyDown { stroke, .. } => {
+                        self.key_value(tree, id, &stroke.key, stroke.modifiers.shift)
+                    }
                     InputEvent::Navigate { direction, .. } => {
-                        self.key_value(tree, id, &KeyCode::Arrow(*direction))
+                        self.key_value(tree, id, &KeyCode::Arrow(*direction), false)
                     }
                     _ => None,
                 };
@@ -775,10 +940,13 @@ impl RangeControl {
             } else {
                 0.0
             };
-            let value = numeric.value + delta * scroll.page(tree, track.orientation);
-            self.commit(tree, id, value, pointer.source());
-            return true;
+            if delta != 0.0 || scroll.overlay.is_none() {
+                let value = numeric.value + delta * scroll.page(tree, track.orientation);
+                self.commit(tree, id, value, pointer.source());
+                return true;
+            }
         }
+        let focus = self.focus_target(id);
         let mut drag = Drag {
             surface,
             pointer,
@@ -803,8 +971,8 @@ impl RangeControl {
                 let Some(coordinate) = track.coordinate(tree, point) else {
                     return false;
                 };
-                drag.grab = (hit == track.thumb).then_some(coordinate);
-                if !self.capture_drag_pointer(tree, id, pointer) {
+                drag.grab = (hit == track.thumb || focus == track.node).then_some(coordinate);
+                if !self.capture_drag_pointer(tree, focus, pointer) {
                     return false;
                 }
                 drag.active = true;
@@ -894,10 +1062,13 @@ impl RangeControl {
             Self::Slider(track, _, _) => track.attached(tree, id),
             Self::ScrollBar(track, scroll) => {
                 track.attached(tree, id)
-                    && scroll
-                        .source
-                        .target()
-                        .is_none_or(|target| tree.kind(target).is_some())
+                    && scroll.source.target().is_none_or(|target| {
+                        if scroll.overlay.is_some() {
+                            is_part(tree, id, target)
+                        } else {
+                            tree.kind(target).is_some()
+                        }
+                    })
             }
             Self::SplitPane(split) => split
                 .panes
@@ -971,10 +1142,20 @@ impl RangeControl {
         }
     }
 
-    fn key_value(&self, tree: &UiTree, id: NodeId, key: &KeyCode) -> Option<f64> {
+    fn key_value(&self, tree: &UiTree, id: NodeId, key: &KeyCode, shift: bool) -> Option<f64> {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
         let numeric = self.numeric(tree, id);
+        if let Self::ScrollBar(track, scroll) = self
+            && let Some(value) = key.scroll_page_offset(
+                numeric.value,
+                numeric.min + numeric.max,
+                scroll.page(tree, track.orientation),
+                shift,
+            )
+        {
+            return Some(value);
+        }
         let step = numeric.step;
         let delta = match (self, key) {
             (_, Home) => return Some(numeric.min),
@@ -995,8 +1176,6 @@ impl RangeControl {
             (Self::ScrollBar(track, _), Arrow(direction)) => {
                 physical_step(track.orientation, *direction)? * step
             }
-            (Self::ScrollBar(track, scroll), PageUp) => -scroll.page(tree, track.orientation),
-            (Self::ScrollBar(track, scroll), PageDown) => scroll.page(tree, track.orientation),
             _ => return None,
         };
         Some(numeric.value + delta)
@@ -1040,6 +1219,7 @@ impl Track {
     fn attach(
         tree: &mut UiTree,
         id: NodeId,
+        focus: NodeId,
         orientation: Orientation,
         node: NodeId,
         thumb: NodeId,
@@ -1055,10 +1235,8 @@ impl Track {
         if !track.attached(tree, id) {
             return Err(TreeError::MissingNode);
         }
-        tree.node_mut(id)
-            .and_then(|mut node| node.edit_style(|style| style.focusable = true))?;
-        tree.set_control_activation(id, true);
-        tree.set_touch_drag(id, true);
+        tree.set_control_activation(focus, true);
+        tree.set_touch_drag(focus, true);
         let non_focusable = |style: &mut NodeStyle| {
             style.focusable = false;
             style.tab_index = None;
@@ -1072,8 +1250,12 @@ impl Track {
             tree.node_mut(fill)?.edit_style(|style| {
                 non_focusable(style);
                 style.position = Position::Absolute;
-                style.pointer_events = PointerEvents::None;
+                style.pointer_filter = PointerFilter::IgnoreTree;
             })?;
+        }
+        if focus == id {
+            tree.node_mut(id)?
+                .edit_style(|style| style.focusable = true)?;
         }
         Ok(track)
     }
@@ -1128,13 +1310,104 @@ impl Track {
         let [start, extent] = segment(track, self.orientation);
         let [_, thumb_extent] = segment(thumb, self.orientation);
         let length = proportional.map_or(thumb_extent, |(visible, min)| {
-            (extent * visible as f32).max(min).min(extent)
+            scroll_thumb_length(extent, visible, min)
         });
         let origin = (f64::from(start) + f64::from((extent - length).max(0.0)) * position) as f32;
         let rect = self.part_rect(track, thumb, origin, length);
         tree.node_mut(self.thumb)
             .and_then(|mut node| node.set_bounds(rect))
             .unwrap_or_default();
+    }
+
+    fn sync_scroll_overlay(
+        &self,
+        tree: &mut UiTree,
+        viewport: Option<NodeId>,
+        position: f64,
+        (visible, minimum): (f64, f32),
+        opacity: f32,
+        adjustable: bool,
+    ) {
+        if !adjustable && tree.pseudo_state(self.node).contains(PseudoState::FOCUSED) {
+            tree.suspend_input(self.node);
+        }
+        let hit = if opacity > 0.0 {
+            PointerFilter::Pass
+        } else {
+            PointerFilter::IgnoreTree
+        };
+        if tree.style(self.node).is_some_and(|style| {
+            style.opacity != opacity || style.focusable != adjustable || style.pointer_filter != hit
+        }) {
+            let _ = tree.node_mut(self.node).and_then(|mut node| {
+                node.edit_style(|style| {
+                    style.opacity = opacity;
+                    style.focusable = adjustable;
+                    style.pointer_filter = hit;
+                })
+            });
+        }
+
+        let viewport = viewport
+            .and_then(|viewport| {
+                let parent = tree.parent(self.node);
+                let origin = parent.and_then(|id| tree.bounds(id))?;
+                let affine = tree.parent_affine(viewport, parent)?;
+                let rect = tree.scroll_viewport_rect(viewport)?;
+                Some(affine.bounds(rect).translated([origin.x, origin.y]))
+            })
+            .unwrap_or_default();
+        let mut track = viewport;
+        let mut thumb = Rect::default();
+        let slop = match self.orientation {
+            Orientation::Horizontal => {
+                track.height = viewport.height.min(SCROLL_GUTTER);
+                track.y += viewport.height - track.height;
+                thumb.height = track.height.min(SCROLL_THUMB_WIDTH);
+                let extra = Length::Px((track.height - thumb.height) * 0.5);
+                EdgeInsets {
+                    top: extra,
+                    bottom: extra,
+                    ..EdgeInsets::ZERO
+                }
+            }
+            Orientation::Vertical => {
+                track.width = viewport.width.min(SCROLL_GUTTER);
+                track.x += viewport.width - track.width;
+                thumb.width = track.width.min(SCROLL_THUMB_WIDTH);
+                let extra = Length::Px((track.width - thumb.width) * 0.5);
+                EdgeInsets {
+                    left: Some(extra),
+                    right: Some(extra),
+                    ..EdgeInsets::ZERO
+                }
+            }
+        };
+        let [start, extent] = segment(track, self.orientation);
+        let length = scroll_thumb_length(extent, visible, minimum);
+        let origin = start + (extent - length) * position as f32;
+        let thumb = self.part_rect(track, thumb, origin, length);
+        let separate = tree.parent(self.thumb) != Some(self.node);
+        if tree.style(self.thumb).is_some_and(|style| {
+            style.hit_slop != slop
+                || separate && (style.opacity != opacity || style.pointer_filter != hit)
+        }) {
+            let _ = tree.node_mut(self.thumb).and_then(|mut node| {
+                node.edit_style(|style| {
+                    style.hit_slop = slop;
+                    if separate {
+                        style.opacity = opacity;
+                        style.pointer_filter = hit;
+                    }
+                })
+            });
+        }
+        let _ = tree
+            .node_mut(self.node)
+            .and_then(|mut node| node.set_bounds(track));
+        let _ = tree
+            .node_mut(self.thumb)
+            .and_then(|mut node| node.set_bounds(thumb));
     }
 
     fn part_rect(&self, track: Rect, part: Rect, origin: f32, length: f32) -> Rect {
@@ -1278,7 +1551,7 @@ impl Split {
 impl Scroll {
     fn page(&self, tree: &UiTree, orientation: Orientation) -> f64 {
         match self.source {
-            ScrollSource::Node(target) => tree.bounds(target).map_or(0.0, |rect| {
+            ScrollSource::Node(target) => tree.scroll_viewport_rect(target).map_or(0.0, |rect| {
                 f64::from(segment(rect, orientation)[1]).max(0.0)
             }),
             ScrollSource::Virtual { viewport_size, .. } => viewport_size,
@@ -1286,33 +1559,115 @@ impl Scroll {
     }
 
     fn numeric(&self, tree: &UiTree, orientation: Orientation) -> SemanticsNumeric {
-        let (value, min, max) = match self.source {
-            ScrollSource::Node(target) => {
-                let axis = axis(orientation);
-                let limit = f64::from(tree.scroll_limit(target)[axis]);
-                (
-                    f64::from(tree.scroll_offset(target)[axis]),
-                    limit.min(0.0),
-                    limit.max(0.0),
-                )
-            }
+        match self.source {
+            ScrollSource::Node(target) => tree.scroll_numeric(target, orientation, self.step),
             ScrollSource::Virtual {
                 content_size,
                 viewport_size,
                 offset,
                 ..
-            } => (offset, 0.0, (content_size - viewport_size).max(0.0)),
-        };
-        SemanticsNumeric {
-            value: value.clamp(min, max),
-            min,
-            max,
-            step: self.step,
+            } => SemanticsNumeric {
+                value: offset,
+                min: 0.0,
+                max: (content_size - viewport_size).max(0.0),
+                step: self.step,
+            },
+        }
+    }
+}
+
+impl ScrollOverlay {
+    fn held(&self, tree: &UiTree, id: NodeId, track: &Track) -> bool {
+        track.drag.is_some()
+            || tree
+                .pseudo_state(track.node)
+                .contains(PseudoState::FOCUS_VISIBLE)
+            || match self.visibility {
+                ScrollBarVisibility::Always => true,
+                ScrollBarVisibility::Hover => tree.pseudo_state(id).contains(PseudoState::HOVERED),
+                ScrollBarVisibility::Scrolling => false,
+            }
+    }
+
+    fn idle_opacity(&self, reduced_motion: bool) -> f32 {
+        if self.idle <= SCROLL_IDLE_DELAY {
+            1.0
+        } else if reduced_motion || self.idle >= SCROLL_IDLE_HIDDEN {
+            0.0
+        } else {
+            (SCROLL_IDLE_HIDDEN - self.idle) / SCROLL_FADE_DURATION
+        }
+    }
+
+    fn opacity(&self, tree: &UiTree, id: NodeId, track: &Track, offset: f64) -> f32 {
+        if self.held(tree, id, track) || self.observed_offset != offset {
+            1.0
+        } else {
+            self.idle_opacity(tree.reduced_motion())
         }
     }
 }
 
 impl Widgets {
+    pub(crate) fn sync_range_focus(&self, tree: &mut UiTree) {
+        if !self.owns_tree(tree) {
+            return;
+        }
+        for &id in &self.ranges {
+            if let Some(Control::Range(control)) = self.controls.get(&id) {
+                control.sync_thumb_focus(tree, id);
+            }
+        }
+    }
+
+    /// Advances overlay scrollbar fades after layout, before syncing derived geometry.
+    /// Returns whether a fade needs another frame.
+    #[must_use]
+    pub fn tick_scroll_overlays(&mut self, tree: &mut UiTree, delta_seconds: f32) -> bool {
+        if !self.owns_tree(tree) {
+            return false;
+        }
+        let dt = if delta_seconds.is_finite() {
+            delta_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let reduced_motion = tree.reduced_motion();
+        let mut fading = false;
+        for &id in &self.ranges {
+            let Some(Control::Range(RangeControl::ScrollBar(track, scroll))) =
+                self.controls.get_mut(&id)
+            else {
+                continue;
+            };
+            let source = scroll.source;
+            let numeric = scroll.numeric(tree, track.orientation);
+            let Some(overlay) = &mut scroll.overlay else {
+                continue;
+            };
+            let overflowing = numeric.min != numeric.max
+                && source
+                    .target()
+                    .is_some_and(|viewport| is_part(tree, id, viewport))
+                && track.attached(tree, id);
+            let held = overflowing && overlay.held(tree, id, track);
+            overlay.idle = if !overflowing {
+                SCROLL_IDLE_HIDDEN
+            } else if held || overlay.held || overlay.observed_offset != numeric.value {
+                0.0
+            } else {
+                (overlay.idle + dt).min(SCROLL_IDLE_HIDDEN)
+            };
+            overlay.held = held;
+            overlay.observed_offset = numeric.value;
+            if overflowing && !held && overlay.idle_opacity(reduced_motion) > 0.0 {
+                tree.request_anim_frame(track.node);
+                fading = true;
+            }
+        }
+        fading
+    }
+
     pub fn slider_parts(&self, id: NodeId) -> Option<SliderParts> {
         let Control::Range(RangeControl::Slider(track, ..)) = self.controls.get(&id)? else {
             return None;
@@ -1481,6 +1836,14 @@ fn segment(rect: Rect, orientation: Orientation) -> [f32; 2] {
         Orientation::Horizontal => [rect.x, rect.width],
         Orientation::Vertical => [rect.y, rect.height],
     }
+}
+
+fn scroll_thumb_length(extent: f32, visible: f64, minimum: f32) -> f32 {
+    if visible >= 1.0 {
+        return extent;
+    }
+    let travel = SCROLL_MIN_TRAVEL.min(extent * 0.25);
+    (extent * visible as f32).max(minimum).min(extent - travel)
 }
 
 fn arrow_keys(orientation: Orientation) -> ControlKeys {

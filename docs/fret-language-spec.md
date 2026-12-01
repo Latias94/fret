@@ -83,11 +83,12 @@ External crates register `CustomTagSpec { tag, props }` to validate custom tags 
 | --- | --- |
 | `slider` | `track`, `thumb`, optional `fill`; `bind:value`, `min`, `max`, `step`, `orientation` |
 | `drag_number` | `input`, optional `handle`, `decrease`, `increase`, `feedback`; `bind:value`, `min`, `max`, `step`, `precision`, `unit`, `drag-speed` |
-| `dropdown` / `menu` | `trigger`, `popup`, `option`, `check`, `separator`, `submenu`; an option uses `value` as its stable key and a check uses `bind:checked`. A submenu contains its own `popup`. |
+| `dropdown` / `menu` | `trigger`, `popup`, `option`, `check`, `separator`, `submenu`; an option uses `value` as its stable key and a check uses `bind:checked`. A submenu contains its own `popup`. Adjacent top-level menus with the same `menu-group` switch on hover while open. |
 | `tabs` | `strip`, `tab`, `panel`, optional `close`; parts share an `item-key` or `id`, and `bind:value` holds the selected key. `on-close` requests closure rather than removing the tab. |
 | `tree_view` | `row`, optional `row-group`, `children`, `fold`, `label`; rows use stable keys and `bind:selection` / `bind:expanded` hold lists of keys. |
 | `split_pane` | Two `pane` parts and a `divider`; `bind:value` is the primary pane's fraction. |
-| `scroll_bar` | `track`, `thumb`; optional `viewport` part, or virtual `content-size` / `viewport-size` and a bound offset in `bind:value`. |
+| `scroll_bar` | `track`, `thumb`; optional `viewport` part, or virtual `content-size` / `viewport-size` and a bound offset in `bind:value`. With a `scroll_view part=viewport`, the track overlays the viewport without taking layout space. `visibility` accepts `scrolling`, `hover`, or `always`. |
+| `viewport` | An optional `texture` supplies paint. Set `interactive=#true` to route surface-local pointer coordinates even without a texture. |
 | `toggle` / `text_input` | `bind:checked` / `bind:value`; `#null` exposes `:indeterminate`. |
 | `modal` | `trigger`, `popup`, optional `close`; `bind:open` shares open state with the model and core dismiss actions. |
 
@@ -134,8 +135,15 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 ### One-Way & Two-Way Bindings
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
 - **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, mode, phase, source_kind }` with an `EditMode::Absolute` value.
-- **Events** use `on-click="hud.cast"` or `on-click="{on_click}"`. Use `<pkg>.<action>` namespacing in reusable packages. `arg="{row.id}"` supplies the `UiAction::Trigger` payload. A container with `pointer-filter="ignore-self"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container. `on-context-menu` handles a secondary press.
+- **Events** use `on-click="hud.cast"` or `on-click="{on_click}"`. Use `<pkg>.<action>` namespacing in reusable packages. `arg="{row.id}"` supplies the `UiAction::Trigger` payload. Triggers include the seat, presenting root, and transaction. A container with `pointer-filter="ignore-self"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container. `on-context-menu` handles a secondary press, Context Menu, Shift+F10, and accessible invocation. Its action also carries the opening point.
 - `on-double-click="studio.open"` emits a `UiAction::Trigger` on a primary-button double-click.
+
+### Native Overlays and Focus
+
+- An overlay's `placement` can be relative to `anchor="#trigger"` (for example, `below-start`), `viewport-center`, `viewport-top` with `placement-inset`, `point` with a Vec2 `placement-point`, or `context-menu` with the point from its anchor's last context invocation. `placement-size` accepts space-separated `match-anchor-width`, `min-anchor-width`, `fit-available-main`, and `fit-available-cross`. `hide-when-detached` also tracks the opener's identity across virtual row reuse.
+- A `layer=modal` places `scrim-color` and `backdrop-blur` behind the topmost active dialog. Escape and primary backdrop presses request dismissal. The host decides before focus or drafts change. An exiting dialog no longer owns the scrim or blocks new input.
+- `focus-scope=#true` groups navigation, and `focus-scope=trap` also contains sequential focus. `nav-up`, `nav-down`, `nav-left`, and `nav-right` take a scope-local `"#id"` or `block`. `nav-trap` contains automatic focus movement along `horizontal`, `vertical`, or `both`. `forward-focus="#id"` delegates focus to a descendant in the same instance.
+- `tooltip="Text"` registers a native tooltip. Pointer dwell, focus-visible without delay, and warm transfer across gaps share the surface clock.
 
 ### Expression Grammar (`CompiledExpr` Static DAG)
 - **Operators** (lowest to highest precedence):
@@ -165,7 +173,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 - **Clipping and scrolling** use `clip-children=#true` to clip descendants on both axes. `scroll_view` defaults to `scroll-axis="vertical"` and also supports `horizontal` and `both`. `overscroll-behavior=contain` stops scroll chaining at the container boundary. The default is `auto`.
 - **Visual & Hit-Test** properties include `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `cursor` (for example `auto`, `pointer`, `text`, `ew-resize`), `pointer-filter` (`pass|stop|ignore-self|ignore-tree`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, and `rotation`.
 - Use `hit-slop` with a length to expand a pointer target on all four sides without changing layout or paint. For example, `width 1; hit-slop 2.5` makes a 6px-wide divider target. Ancestor clips and input eligibility still apply.
-- **Quad decoration** supports `border-style` (`solid|dashed`) and a one-physical-pixel `rim-color` highlight along the top inner edge. `ring-color`, `ring-width`, and `ring-offset` paint an outer ring around a visible quad. `shadow-color`, `shadow-offset-x`, `shadow-offset-y`, and `shadow-spread` shape the shadow. Positive `shadow-blur` casts an outer shadow and negative values cast an inset shadow. `gradient-start` and `gradient-end` set the fill colors, with `gradient-angle` measured clockwise from positive X in radians. `backdrop-blur` supplies a logical-pixel radius to a floating screen popover, menu, or modal.
+- **Quad decoration** supports `border-style` (`solid|dashed`) and a one-physical-pixel `rim-color` highlight along the top inner edge. `ring-color`, `ring-width`, and `ring-offset` paint an outer ring around a visible quad. `shadow-color`, `shadow-offset-x`, `shadow-offset-y`, and `shadow-spread` shape the shadow. Positive `shadow-blur` casts an outer shadow and negative values cast an inset shadow. `gradient-start` and `gradient-end` set the fill colors, with `gradient-angle` measured clockwise from positive X in radians. `backdrop-blur` supplies a logical-pixel radius to a floating screen popover or menu, or the full backdrop of a declarative modal.
 - **Isolated compositing** uses `isolate-layer=#true` or a `blend-mode` of `multiply`, `screen`, or `additive`. A faded node also isolates when its own paint and its contents overlap. The renderer applies group opacity once after drawing its contents.
 - **Initial dialog focus** uses `autofocus=#true` on a descendant. A modal picks the first available candidate in tree order when it opens. An available `Layer::initial_focus` supplied by the host takes precedence.
 - **Typography (`parley 0.13`)** includes `font-family`, `font-size`, `font-weight`, `font-style` (`normal|italic`), `font-variant-numeric` (`normal|tabular`, OpenType `tnum`), `text-overflow` (`clip|ellipsis`), `max-lines`, `text-align`, `vertical-align` (`top|center|bottom`), `text-direction` (`auto|inherit|ltr|rtl`), and `locale` (BCP-47, for example `"he-IL"` or `"zh-Hans"`). `line-height 20` uses logical pixels and `(x)1.4` or `"1.4x"` multiplies the font's line height. `letter-spacing` accepts `normal` and signed logical pixels.
@@ -180,17 +188,18 @@ input when both states are active. The supported pseudo-states are `:hover`, `:a
 
 `disabled=#true` sets the disabled state for input, focus, and accessibility. It also accepts a
 boolean binding. Descendants match `:disabled` while an ancestor is disabled. A node matches
-`:focus-within` when it or a descendant holds focus.
+`:focus-within` when it or a descendant holds focus. `:engaged` marks a node whose focused gamepad seat has engaged it.
 
 ### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
 - **Animatable properties (`MotionProperty`)** include `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`, and `origin-x`/`origin-y` (normalized to the layout rectangle).
+- **Custom material channels** use `material-param.float.0` and `material-param.vec4.16`, with an aligned byte offset in the 64-byte payload shared with the shader. The same property name works for literal values, bindings, transitions, springs, and keyframes.
 - **Transition**: `transition bg "160ms" ease-out` or `transition opacity duration="200ms" curve=linear`
   - Supported curves: `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier x1 y1 x2 y2`, `spring response damping`, `steps count start|end`.
 - **Animation** uses a named `keyframes` block. For example, `animation pulse "1s" linear delay="80ms" iterations=2 direction=alternate fill=both`. Iterations default to one and also accept `infinite`. Direction defaults to `normal`. Keyframes accept theme tokens and interpolate colors in premultiplied linear space. `animation #null` clears the timeline.
 - **Fill** defaults to `none` and restores the underlying value when the timeline ends. Use `backwards` to apply the first sample during a delay, `forwards` to retain the last sample until the next update, or `both` to combine them.
 - **Exit** uses a finite timeline such as `exit fade-out "160ms" ease-in`. A departing `if` branch, keyed `for` row, or overlay stays visible and becomes inert until the animation finishes. Reopening during exit cancels it and restores the underlying style.
-- **Layout motion** is opt-in with `layout-transition "180ms" ease-out`. Layout solves at the destination, and a temporary transform interpolates from the previous visual bounds. Use `on-animation-end` and `on-transition-end` to handle completed timelines and transitions.
-- **Sensory cues** use an asset URI or `#null` and optional `haptic="none|light|medium|heavy"`. Configure `cue-hover`, `cue-focus`, `cue-click`, `cue-disabled`, `cue-value-change`, `cue-open`, `cue-close`, `cue-drag-start`, `cue-drop`, or `cue-boundary`. `UiTree::drain_cues()` includes the originating `SeatId` and keeps cues separate from Undo.
+- **Layout motion** is opt-in with `layout-transition "180ms" ease-out`. Layout solves at the destination, and a temporary transform interpolates from the previous visual bounds. Use `on-animation-start`, `on-animation-end`, `on-animation-cancel`, and `on-transition-end` for lifecycle events. Inside `keyframes`, `at 0.35 { cue "cues/ready"; emit "hud.ready"; }` queues markers when playback crosses that point.
+- **Sensory cues** use an asset URI or `#null` and optional `haptic="none|light|medium|heavy"` and numeric `param`. In addition to pointer, focus, and overlay cues, controls can configure `cue-navigate`, `cue-confirm`, `cue-cancel`, `cue-invalid`, and `cue-boundary`. `UiTree::drain_cues()` includes the originating `SeatId` and keeps cues separate from Undo.
 
 ---
 

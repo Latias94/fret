@@ -1,6 +1,60 @@
 use serde::{Deserialize, Serialize};
 
 use super::{KeyCode, KeyStroke, Modifiers};
+use crate::UiTree;
+
+/// The keyboard conventions supplied by the host for this UI tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutPlatform {
+    MacOs,
+    Control,
+}
+
+impl ShortcutPlatform {
+    /// Resolves a desktop operating system name such as `std::env::consts::OS`.
+    pub const fn from_os(os: &str) -> Self {
+        match os.as_bytes() {
+            b"macos" => Self::MacOs,
+            _ => Self::Control,
+        }
+    }
+
+    pub const fn primary_modifiers(self) -> Modifiers {
+        Modifiers {
+            shift: false,
+            ctrl: matches!(self, Self::Control),
+            alt: false,
+            meta: matches!(self, Self::MacOs),
+        }
+    }
+
+    pub fn is_primary(self, modifiers: Modifiers) -> bool {
+        Modifiers {
+            shift: false,
+            ..modifiers
+        } == self.primary_modifiers()
+    }
+}
+
+impl Default for ShortcutPlatform {
+    fn default() -> Self {
+        Self::from_os(std::env::consts::OS)
+    }
+}
+
+impl UiTree {
+    /// Configures the primary modifier and text editing commands for the presenting host.
+    pub fn set_shortcut_platform(&mut self, platform: ShortcutPlatform) {
+        if self.input.keyboard_platform != platform {
+            self.input.keyboard_platform = platform;
+            self.reset_key_chord();
+        }
+    }
+
+    pub fn shortcut_platform(&self) -> ShortcutPlatform {
+        self.input.keyboard_platform
+    }
+}
 
 /// Physical key position identified by a USB HID keyboard usage (page 0x07).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,13 +86,8 @@ impl PhysicalKey {
 }
 
 impl Modifiers {
-    /// Command on Apple desktops, Control on Windows and Linux.
-    pub const PRIMARY: Self = Self {
-        shift: false,
-        ctrl: !cfg!(target_os = "macos"),
-        alt: false,
-        meta: cfg!(target_os = "macos"),
-    };
+    /// Primary modifier on the build target. Use `UiTree::shortcut_platform` for a host override.
+    pub const PRIMARY: Self = ShortcutPlatform::from_os(std::env::consts::OS).primary_modifiers();
 
     pub fn shortcut(self) -> bool {
         self.ctrl || self.alt || self.meta
@@ -69,11 +118,12 @@ impl KeyStroke {
         }
     }
 
-    /// Matches a conventional primary command, with a physical fallback for non-Latin layouts.
-    pub fn primary_letter(&self, letter: u8) -> bool {
-        if !self.modifiers.primary() || self.modifiers.shift {
-            return false;
-        }
+    /// Matches an unshifted primary command using the presenting host's keyboard conventions.
+    pub fn primary_letter_for(&self, platform: ShortcutPlatform, letter: u8) -> bool {
+        platform.is_primary(self.modifiers) && !self.modifiers.shift && self.matches_letter(letter)
+    }
+
+    pub(crate) fn matches_letter(&self, letter: u8) -> bool {
         match &self.key {
             KeyCode::Character(text) if text.is_ascii() => {
                 text.as_bytes().eq_ignore_ascii_case(&[letter])
@@ -83,6 +133,14 @@ impl KeyStroke {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn opens_context_menu(&self) -> bool {
+        !self.modifiers.shortcut()
+            && matches!(
+                (&self.key, self.modifiers.shift),
+                (KeyCode::ContextMenu, false) | (KeyCode::Function(10), true)
+            )
     }
 
     pub(super) fn matches(&self, event: &Self) -> bool {

@@ -76,6 +76,7 @@ struct SemanticHost {
     requests: Vec<SemanticActionRequest>,
     claim: bool,
     finish_gesture: bool,
+    scroll_before_fallback: Option<(NodeId, [f32; 2])>,
 }
 
 impl HostApp for SemanticHost {
@@ -88,6 +89,9 @@ impl HostApp for SemanticHost {
         self.requests.push(action);
         if self.finish_gesture {
             ui.tree.reset_interactive_state(action.target);
+        }
+        if let Some((viewport, offset)) = self.scroll_before_fallback.take() {
+            assert!(ui.tree.set_scroll_offset(viewport, offset));
         }
         self.claim
     }
@@ -200,25 +204,22 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
             );
             let mut actions = ui.tree.drain_actions();
             if !claim {
-                assert_eq!(
-                    actions.next(),
-                    Some(if let Some(action) = trigger {
-                        UiAction::Trigger {
-                            source: root,
-                            action,
-                            payload: None,
-                            source_kind: ChangeSource::Programmatic,
-                        }
-                    } else {
-                        UiAction::SetPath {
+                if let Some(action) = trigger {
+                    assert!(matches!(actions.next(), Some(UiAction::Trigger {
+                        source, action: actual, payload: None, source_kind: ChangeSource::Programmatic, ..
+                    }) if (source, actual) == (root, action)));
+                } else {
+                    assert_eq!(
+                        actions.next(),
+                        Some(UiAction::SetPath {
                             source: root,
                             path: PathId(7),
                             mode: EditMode::Absolute(UiValue::F64(numeric.unwrap())),
                             phase: EditPhase::Commit,
                             source_kind: ChangeSource::Programmatic,
-                        }
-                    })
-                );
+                        })
+                    );
+                }
             }
             assert!(actions.next().is_none());
         }
@@ -302,6 +303,93 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
         app.requests.iter().map(|r| r.target).collect::<Vec<_>>(),
         [menu, menu]
     );
+}
+
+#[test]
+fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
+    use fret_core::{
+        layout::{FlexDirection, Length, Overflow},
+        semantics::Orientation,
+    };
+    use fret_widgets::primitives::{Primitive, ScrollBar};
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let viewport = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(100.0);
+                style.overflow_y = Overflow::Scroll;
+                style.flex_direction = FlexDirection::ColumnReverse;
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(
+        viewport,
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(200.0);
+            style.flex_shrink = 0.0;
+        }),
+    )
+    .unwrap();
+    let mut widgets = Widgets::default();
+    let bar = widgets
+        .spawn(
+            &mut tree,
+            Some(root),
+            Primitive::ScrollBar(Box::new(ScrollBar::new(viewport, Orientation::Vertical))),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(14.0);
+                style.height = Length::Px(100.0);
+            }),
+        )
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    ui.layout(UiSurface::ScreenOverlay {
+        width: 220.0,
+        height: 180.0,
+        scale_factor: 1.0,
+    });
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &ui.tree, root, &mut ui.text);
+    assert_eq!(node(&first, access_id(bar)).numeric_value(), Some(0.0));
+    assert_eq!(ui.tree.scroll_limit(viewport), [0.0, -100.0]);
+    assert!(ui.tree.set_scroll_offset(viewport, [0.0, -80.0]));
+
+    let mut app = SemanticHost {
+        claim: true,
+        ..Default::default()
+    };
+    for (claim, action, proposed, offset) in [
+        (true, Action::Increment, -40.0, -80.0),
+        (true, Action::Decrement, -100.0, -80.0),
+        (false, Action::Increment, -40.0, -40.0),
+        (false, Action::Decrement, -80.0, -80.0),
+    ] {
+        app.claim = claim;
+        assert!(ui.accessibility_action(
+            SurfaceId(1),
+            &mut app,
+            &bridge,
+            request(bar, action, None)
+        ));
+        assert_eq!(app.requests.pop().unwrap().numeric, Some(proposed));
+        assert_eq!(ui.tree.scroll_offset(viewport), [0.0, offset]);
+    }
+    app.scroll_before_fallback = Some((viewport, [0.0, -60.0]));
+    assert!(ui.accessibility_action(
+        SurfaceId(1),
+        &mut app,
+        &bridge,
+        request(bar, Action::Increment, None),
+    ));
+    assert_eq!(app.requests.pop().unwrap().numeric, Some(-40.0));
+    assert_eq!(ui.tree.scroll_offset(viewport), [0.0, -20.0]);
 }
 
 #[test]

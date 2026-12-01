@@ -29,7 +29,7 @@ use fret_core::layout::{Display, FlexDirection};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNode, SemanticsRole};
 use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
-    PointerEvents, RemovalCursor, TreeError, UiAction, UiTree, WriteBinding,
+    PointerFilter, RemovalCursor, TreeError, UiAction, UiTree, WriteBinding,
 };
 use fret_render::{TextureId, UvRect};
 use smol_str::SmolStr;
@@ -92,7 +92,7 @@ pub enum Primitive {
     TreeView(TreeView),
     Tabs(Tabs),
     Viewport {
-        texture: TextureId,
+        texture: Option<TextureId>,
         uv: UvRect,
         interactive: bool,
         content_size: Option<[f32; 2]>,
@@ -231,7 +231,7 @@ fn text_child(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<NodeI
         Some(parent),
         NodeKind::Text(label),
         NodeStyle::default().with(|style| {
-            style.pointer_events = PointerEvents::None;
+            style.pointer_filter = PointerFilter::IgnoreTree;
         }),
     )
 }

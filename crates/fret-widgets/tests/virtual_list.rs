@@ -7,6 +7,103 @@ use fret_widgets::virtual_list::{
 };
 
 #[test]
+fn viewport_anchor_corrections_only_write_against_the_sampled_offset() {
+    use fret_core::{
+        layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
+        semantics::Orientation,
+    };
+
+    let mut tree = UiTree::new();
+    let viewport = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(100.0);
+            style.flex_direction = FlexDirection::ColumnReverse;
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    let content = tree
+        .spawn_child(
+            viewport,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(620.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let layout = |tree: &mut UiTree| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 100.0])));
+    };
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(viewport), [0.0, -520.0]);
+    assert!(tree.set_scroll_offset(viewport, [0.0, -120.0]));
+    let mut axis = VirtualAxis::new(62, 1, SizeModel::Uniform(10.0)).unwrap();
+    let sample = |axis: &VirtualAxis, tree: &UiTree| {
+        axis.begin_viewport_frame(tree, viewport, Orientation::Vertical, ScrollAnchor::Start)
+            .unwrap()
+    };
+    let mut frame = sample(&axis, &tree);
+    let unchanged = axis.plan(&frame, 0, &[], &[]);
+    axis.prepend(BandInsert::Uniform(2), &mut frame).unwrap();
+    let correction = axis.plan(&frame, 0, &[], &[]);
+    assert_eq!(
+        (unchanged.scroll_delta, correction.scroll_delta),
+        (0.0, 20.0)
+    );
+    assert!(tree.set_scroll_offset(viewport, [0.0, -170.0]));
+    for plan in [unchanged, correction] {
+        assert!(!plan.apply_scroll_to_viewport(&mut tree, viewport, Orientation::Vertical));
+        assert_eq!(tree.scroll_offset(viewport), [0.0, -170.0]);
+    }
+
+    assert!(tree.set_scroll_offset(viewport, [0.0, -500.0]));
+    let mut frame = sample(&axis, &tree);
+    axis.remove_bands(0..10, &mut frame).unwrap();
+    axis.remove_bands(52..54, &mut frame).unwrap();
+    let correction = axis.plan(&frame, 0, &[], &[]);
+    assert_eq!(
+        (correction.scroll_offset, correction.scroll_delta),
+        (400.0, -100.0)
+    );
+    tree.node_mut(content)
+        .and_then(|mut node| node.edit_style(|style| style.height = Length::Px(520.0)))
+        .unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.scroll_offset(viewport), [0.0, -420.0]);
+    assert!(correction.apply_scroll_to_viewport(&mut tree, viewport, Orientation::Vertical));
+    assert_eq!(tree.scroll_offset(viewport), [0.0, -400.0]);
+    assert!(!correction.apply_scroll_to_viewport(&mut tree, viewport, Orientation::Vertical));
+}
+
+#[test]
+fn virtual_viewport_uses_the_padding_box_inside_its_border() {
+    use fret_core::{
+        layout::{EdgeInsets, LayoutPass, Length, Overflow, ViewportMetrics},
+        semantics::Orientation,
+    };
+
+    let mut tree = UiTree::new();
+    let viewport = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(100.0);
+            style.border_width = 10.0;
+            style.padding = EdgeInsets::all(Length::Px(5.0));
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 100.0])));
+    let axis = VirtualAxis::new(100, 1, SizeModel::Uniform(10.0)).unwrap();
+    let frame = axis
+        .begin_viewport_frame(&tree, viewport, Orientation::Vertical, ScrollAnchor::Start)
+        .unwrap();
+    assert_eq!(axis.plan(&frame, 0, &[], &[]).visible, 0..8);
+}
+
+#[test]
 fn shrinking_a_dominant_band_never_loses_its_siblings() {
     let mut tree = SegmentTree::new(vec![3.0, 1e30, 1.0, 7.0, 2.0]).unwrap();
     for _ in 0..50 {
