@@ -1,0 +1,52 @@
+style ".app-accordion" { width "100%"; flex-direction column; }
+
+style ".app-accordion-section" {
+    flex-direction column
+    border-bottom-width 1
+    border-color $border.subtle
+}
+
+style ".app-accordion-toggle" {
+    min-height $control.height
+    padding $space.sm
+    align-items center
+    justify-content space-between
+    gap $space.md
+    radius $radius.sm
+}
+style ".app-accordion-toggle:hover" { bg $accent.subtle; }
+style ".app-accordion-toggle:active" { bg $surface.elevated; }
+style ".app-accordion-toggle:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-accordion-toggle:disabled" { opacity 0.5; }
+
+style ".app-accordion-title" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-accordion-icon" { width 16; height 16; flex-shrink 0; color $text.muted; pointer-filter ignore-tree; }
+style ".app-accordion-icon.expanded" { rotation 3.1415927; }
+style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
+style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
+
+export template Accordion {
+    param items
+    param expanded #null
+    param on_toggle #null
+    box id=accordion-sections part=root class=app-accordion ...rest {
+        slot sections id=slot-sections {
+            for item=section in="{items}" key=id id=sections {
+                box id=accordion-section part=section class=app-accordion-section {
+                    button id=accordion-toggle part=trigger class=app-accordion-toggle labelled-by="#accordion-title" \
+                        on-click="{on_toggle}" arg="{section.id}" disabled="{section.disabled == true}" {
+                        text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-filter=ignore-tree
+                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon class:expanded="{section.id == expanded}"
+                    }
+                    if "{section.id == expanded}" id=accordion-expanded {
+                        box id=accordion-body part=content class=app-accordion-body {
+                            slot content id=slot-content section="{section}" {
+                                text id=accordion-content class=app-accordion-copy value="{section.content}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

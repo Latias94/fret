@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Deterministic headless testing and sRGB goldens for Fret UIs."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

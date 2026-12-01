@@ -40,6 +40,11 @@ static BREAKPOINTS: LazyLock<[Arc<str>; 3]> = LazyLock::new(|| ["sm", "md", "lg"
 static COLOR_SCHEMES: LazyLock<[Arc<str>; 2]> = LazyLock::new(|| ["light", "dark"].map(Arc::from));
 
 impl SurfaceEnvironment {
+    /// Whether `name` identifies a value published independently for each presenting surface.
+    pub fn supports_token(name: &str) -> bool {
+        NAMES.contains(&name)
+    }
+
     pub fn new(viewport: ViewportMetrics, dpi: f32, scale: f32) -> Self {
         Self {
             viewport,

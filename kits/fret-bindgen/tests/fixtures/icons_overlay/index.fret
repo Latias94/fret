@@ -1,0 +1,1 @@
+export template Icon { button "Override" on-click="overlay.activate"; }

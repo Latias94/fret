@@ -1,0 +1,51 @@
+style ".app-button" {
+    padding-start $space.lg
+    padding-end $space.lg
+    height $control.height
+    align-items center
+    justify-content center
+    gap $space.xs
+    bg $accent.primary
+    color $text.on-accent
+    border-width 1
+    border-color $accent.primary
+    radius $radius.md
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 500
+    rim-color $rim.highlight
+    text-align "center"
+    cue-click "@fret-ui/app/cues/click" haptic="light"
+}
+style ".app-button:hover" {
+    bg $accent.hover
+    border-color $accent.hover
+}
+style ".app-button:active" {
+    bg $accent.active
+    border-color $accent.active
+}
+style ".app-button:focus-visible" {
+    ring-width 2
+    ring-offset 1
+    ring-color $border.focus
+}
+style ".app-button[variant='outline']" { bg $surface.raised; color $text.primary; border-color $border.default; }
+style ".app-button[variant='outline']:hover" { bg $surface.elevated; border-color $border.strong; }
+style ".app-button:disabled" {
+    bg $surface.elevated
+    color $text.disabled
+    border-color $border.default
+}
+
+export template "Button" {
+    param label "Apply"
+    param variant "solid"
+    param action #null
+    param payload #null
+    button id=button part=control class=app-button variant="{variant}" aria-label="{label}" on-click="{action}" arg="{payload}" ...rest {
+        slot prefix id=prefix
+        text id=caption part=label value="{label}" font-family=$font.ui font-size=$font.size-md font-weight=500 color="{variant == 'outline' ? $text.primary : $text.on-accent}" pointer-filter=ignore-tree
+        slot suffix id=suffix
+    }
+}

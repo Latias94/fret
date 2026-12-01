@@ -1,0 +1,51 @@
+import "field.fret"
+
+style ".app-select" { width "100%"; }
+style ".app-select-trigger" { justify-content space-between; color $text.primary; font-family $font.ui; font-size $font.size-md; }
+style ".app-select-trigger:hover" { border-color $border.strong; }
+style ".app-select-options" {
+    width 212
+    flex-direction column
+    padding $space.xs
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    shadow-color $shadow.overlay
+    shadow-blur 14
+    shadow-offset-y 6
+    clip-children #true
+}
+style ".app-select-option" {
+    width "100%"
+    height 30
+    align-items center
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    color $text.primary
+}
+style ".app-select-option:hover" { bg $surface.elevated; }
+style ".app-select-option:selected" { bg $accent.subtle; }
+style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 2; }
+
+export template Select {
+    param label "Option"
+    param value
+    param options
+    use Field id=select-field label="{label}" {
+        dropdown id=select class=app-select bind:value="{value}" focusable=#false {
+            button id=select-trigger part=trigger class="app-input-group app-select-trigger" labelled-by="{label_ref}" aria-label="{label}: {value ?? 'Choose an option'}" {
+                text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
+                icon "m6 9 6 6 6-6" stroke-width=2 width=16 height=16 color=$text.secondary
+            }
+            box id=select-options part=popup class=app-select-options placement-size=match-anchor-width {
+                for id=select-option-list item=option in="{options}" key=self {
+                    box id=select-option part=option class=app-select-option value="{option}" aria-label="{option}" {
+                        text "{option}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
+                    }
+                }
+            }
+        }
+    }
+}

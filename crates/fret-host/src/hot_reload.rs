@@ -87,6 +87,7 @@ impl LiveBlueprint {
     /// Reloads the existing mount in place. `surface` is the root passed to frame extraction.
     /// Source errors publish a passive banner and leave the mount and its editing state intact.
     /// An applied save clears the banner. Pending assets keep the current banner visible.
+    /// An applied reload leaves tracked mount deltas queued for the next surface flush.
     pub fn reload(
         &mut self,
         provider: &mut dyn AssetProvider,

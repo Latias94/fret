@@ -1,6 +1,11 @@
 #![doc = include_str!("../README.md")]
 
+pub mod dtcg;
+mod paths;
+mod project_schema;
 mod render;
+
+pub use project_schema::ProjectSchema;
 
 use std::{
     borrow::Cow,
@@ -10,23 +15,47 @@ use std::{
 use fret_data::{
     BlueprintError, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
+    patch::CustomTagSpec,
 };
-use quote::ToTokens;
 use thiserror::Error;
 
 /// Configures which handles are emitted and their Rust names and types.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// Canonical template name to generate for. `None` describes the whole document.
     pub entry: Option<String>,
     /// Wraps the output in a public Rust module with this snake-case identifier.
     pub module: Option<String>,
-    /// Rust types with a `UiValueCodec` implementation, keyed by canonical path name.
+    /// Rust types with a `UiValueCodec` implementation. Instance state uses `local:Template::state`.
     pub path_types: BTreeMap<String, String>,
     /// Field names for paths. Constants use the corresponding uppercase names.
     pub path_names: BTreeMap<String, String>,
     /// Field names for actions. These also determine the constant and enum variant names.
     pub action_names: BTreeMap<String, String>,
+    /// Tags recognized by the compiler. Defaults to [`standard_tags`].
+    pub custom_tags: Vec<CustomTagSpec>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            module: None,
+            path_types: BTreeMap::new(),
+            path_names: BTreeMap::new(),
+            action_names: BTreeMap::new(),
+            custom_tags: standard_tags(),
+        }
+    }
+}
+
+/// Descriptors for the built-in widget controllers and the table and grid kits.
+pub fn standard_tags() -> Vec<CustomTagSpec> {
+    fret_widgets::WIDGET_TAGS
+        .iter()
+        .copied()
+        .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
+        .collect()
 }
 
 /// Rust source and the deduplicated source documents that produced it.
@@ -56,6 +85,8 @@ pub enum Error {
         ty: String,
         source: syn::Error,
     },
+    #[error("vector component {path:?} requires f32 or f64, got {ty:?}")]
+    InvalidChannelType { path: String, ty: String },
     #[error("invalid snake-case identifier {identifier:?} for {kind} {name:?}")]
     InvalidIdentifier {
         kind: &'static str,
@@ -71,6 +102,8 @@ pub enum Error {
     },
     #[error("the manifest has no {kind} named {name:?} for this override")]
     UnusedOverride { kind: &'static str, name: String },
+    #[error("more than one override for vector component {path:?}")]
+    DuplicateOverride { path: String },
 }
 
 /// Generates Rust handles for a single document or a blueprint with loaded imports.
@@ -96,70 +129,12 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
     }
 
     let externs = extern_contracts(blueprint)?;
+    let compiled = blueprint.clone().compile(&options.custom_tags)?;
     let manifest = match &options.entry {
-        Some(entry) => blueprint.clone().compile(&[])?.manifest(entry)?,
-        None => blueprint.extract_manifest()?,
+        Some(entry) => compiled.manifest(entry)?,
+        None => compiled.manifest_all()?,
     };
-    let writes: BTreeSet<_> = manifest
-        .write_paths
-        .iter()
-        .filter(|entry| !entry.instance_local)
-        .map(|entry| entry.name.as_str())
-        .collect();
-    let path_names: BTreeSet<_> = manifest
-        .read_paths
-        .iter()
-        .filter(|entry| !entry.instance_local)
-        .map(|entry| entry.name.as_str())
-        .chain(writes.iter().copied())
-        .collect();
-    validate_overrides(&options.path_types, &path_names, "path")?;
-    let locals: BTreeMap<_, _> = blueprint
-        .declarations
-        .iter()
-        .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
-        .filter_map(|node| Some((canonical_name(blueprint, node)?, node.tag == "state")))
-        .collect();
-    let paths = names(path_names, Some(&options.path_names), "path")?
-        .into_iter()
-        .map(|name| {
-            let path = name.source;
-            let (origin, writable) = if let Some(contract) = externs.get(path) {
-                (None, !contract.read_only)
-            } else if let Some(writable) = locals.get(path) {
-                (Some("Local"), *writable)
-            } else if path.starts_with('$') || path == "ui.input.device" {
-                let global = path == "ui.input.device"
-                    || ["$env.", "$locale.", "$asset::"]
-                        .iter()
-                        .any(|p| path.starts_with(p));
-                ((!global).then_some("Token"), false)
-            } else {
-                (None, writes.contains(path))
-            };
-            let ty = match options.path_types.get(path) {
-                Some(ty) => {
-                    let parsed =
-                        syn::parse_str::<syn::Type>(ty).map_err(|source| Error::InvalidType {
-                            path: path.to_owned(),
-                            ty: ty.clone(),
-                            source,
-                        })?;
-                    Some(Cow::Owned(parsed.to_token_stream().to_string()))
-                }
-                None => externs
-                    .get(path)
-                    .and_then(|contract| contract.ty)
-                    .map(Cow::Borrowed),
-            };
-            Ok(PathHandle {
-                name,
-                ty,
-                origin,
-                writable,
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let paths = paths::Handles::collect(blueprint, &manifest, &externs, options)?;
 
     let actions = actions(names(
         manifest
@@ -173,15 +148,18 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
     let reachable: BTreeSet<_> = manifest
         .templates
         .iter()
-        .map(|entry| entry.name.as_str())
+        .map(|entry| paths::span_key(entry.span))
         .collect();
     let mut templates = BTreeSet::new();
     let mut slots = BTreeSet::new();
     for node in blueprint.declarations("template") {
-        if let Some(name) = canonical_name(blueprint, node)
-            && reachable.contains(name.as_ref())
-        {
-            templates.insert(name);
+        if reachable.contains(&paths::span_key(node.span)) {
+            if (node.span.file_id == 0 || node.exported || blueprint.dependencies.is_empty())
+                && let Some(name) = canonical_name(blueprint, node)
+                && compiled.is_entry_template(&name)
+            {
+                templates.insert(name);
+            }
             collect_slots(&node.children, false, &mut slots);
         }
     }
@@ -327,25 +305,18 @@ fn extern_kind(kind: &str) -> Option<(&'static str, Option<&'static str>)> {
     })
 }
 
-struct Name<'a> {
-    source: &'a str,
+struct Name {
+    source: String,
     ident: String,
     constant: String,
 }
 
-struct PathHandle<'a> {
-    name: Name<'a>,
-    ty: Option<Cow<'static, str>>,
-    origin: Option<&'static str>,
-    writable: bool,
-}
-
-struct ActionHandle<'a> {
-    name: Name<'a>,
+struct ActionHandle {
+    name: Name,
     variant: String,
 }
 
-fn actions(names: Vec<Name<'_>>) -> Result<Vec<ActionHandle<'_>>, Error> {
+fn actions(names: Vec<Name>) -> Result<Vec<ActionHandle>, Error> {
     let mut used = BTreeMap::new();
     names
         .into_iter()
@@ -361,17 +332,17 @@ fn actions(names: Vec<Name<'_>>) -> Result<Vec<ActionHandle<'_>>, Error> {
             } else if variant == "Self" {
                 variant.push_str("Action");
             }
-            unique(&mut used, "action variant", name.source, &variant)?;
+            unique(&mut used, "action variant", &name.source, &variant)?;
             Ok(ActionHandle { name, variant })
         })
         .collect()
 }
 
-fn names<'a>(
-    names: BTreeSet<&'a str>,
+fn names(
+    names: BTreeSet<&str>,
     overrides: Option<&BTreeMap<String, String>>,
     kind: &'static str,
-) -> Result<Vec<Name<'a>>, Error> {
+) -> Result<Vec<Name>, Error> {
     if let Some(overrides) = overrides {
         validate_overrides(overrides, &names, kind)?;
     }
@@ -379,41 +350,57 @@ fn names<'a>(
     names
         .into_iter()
         .map(|source| {
-            let ident = match overrides.and_then(|map| map.get(source)) {
-                Some(ident) if is_identifier(ident) => ident.clone(),
-                Some(ident) => {
-                    return Err(Error::InvalidIdentifier {
-                        kind,
-                        name: source.to_owned(),
-                        identifier: ident.clone(),
-                    });
-                }
-                None if kind == "path" && source.starts_with('$') => {
-                    default_identifier(&format!("token {source}"))
-                }
-                None => default_identifier(source),
-            };
-            unique(&mut used, kind, source, &ident)?;
-            let constant = ident.to_ascii_uppercase();
-            Ok(Name {
+            name(
                 source,
-                ident,
-                constant,
-            })
+                source,
+                overrides.and_then(|map| map.get(source)),
+                kind,
+                &mut used,
+            )
         })
         .collect()
 }
 
-fn unique<'a>(
-    used: &mut BTreeMap<String, &'a str>,
+fn name(
+    source: &str,
+    hint: &str,
+    rename: Option<&String>,
     kind: &'static str,
-    name: &'a str,
+    used: &mut BTreeMap<String, String>,
+) -> Result<Name, Error> {
+    let ident = match rename {
+        Some(ident) if is_identifier(ident) => ident.clone(),
+        Some(ident) => {
+            return Err(Error::InvalidIdentifier {
+                kind,
+                name: source.to_owned(),
+                identifier: ident.clone(),
+            });
+        }
+        None if kind == "path" && source.starts_with('$') => {
+            default_identifier(&format!("token {hint}"))
+        }
+        None => default_identifier(hint),
+    };
+    unique(used, kind, source, &ident)?;
+    let constant = ident.to_ascii_uppercase();
+    Ok(Name {
+        source: source.to_owned(),
+        ident,
+        constant,
+    })
+}
+
+fn unique(
+    used: &mut BTreeMap<String, String>,
+    kind: &'static str,
+    name: &str,
     ident: &str,
 ) -> Result<(), Error> {
-    if let Some(first) = used.insert(ident.to_owned(), name) {
+    if let Some(first) = used.insert(ident.to_owned(), name.to_owned()) {
         return Err(Error::NameCollision {
             kind,
-            first: first.to_owned(),
+            first,
             second: name.to_owned(),
             identifier: ident.to_owned(),
         });

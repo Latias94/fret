@@ -1,0 +1,56 @@
+extern pos vec3
+extern "pos.x" int
+extern locked vec2 read-only=#true
+extern initial vec2
+
+tokens { caption "base"; }
+theme banner { tokens { caption "named"; }; }
+
+template Row {
+    state draft: string = "row draft"
+    state offset: vec2 = "{initial}"
+    text id=draft "{draft}"
+    text "{offset.x}"
+}
+
+template Switch {
+    state draft: bool = #true
+    text id=switch "{draft}"
+}
+
+template A {
+    state choice: int = 1
+    state pos: vec2 = "{initial}"
+    state on_hit: action = #null
+    state host_only: int = 4
+    text id=a "{choice}"
+    text "{pos[0]}"
+}
+
+template B {
+    state choice: int = 2
+    text id=b "{choice}"
+}
+
+export template Main {
+    state counter 0
+    box {
+        use Row id=first
+        use Row id=second
+        use Switch id=switch
+        text "{counter}"
+        text "{pos}"
+        text "{pos.x}"
+        text_input bind:value="{pos[0]}"
+        text_input bind:value="{pos.y}"
+        text "{locked.x}"
+        use A id=a
+        use B id=b
+        box width="{$env.vw}"
+        text id=named theme=banner $caption
+        box {
+            tokens { caption "lexical"; }
+            text id=scoped $caption
+        }
+    }
+}

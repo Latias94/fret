@@ -86,7 +86,7 @@ jobs:
 
       - name: Run companion kits & CPU registry tests
         run: |
-          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-fluent
+          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-fluent -p fret-ui-assets
           cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
           cargo check --manifest-path kits/Cargo.toml --no-default-features --features golden --tests -p fret-test
 
@@ -106,8 +106,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build workspace archives without compiling them
-        run: cargo package --workspace --locked --no-verify --target-dir target/ci-package
+      - name: Build workspace and companion archives without compiling them
+        run: |
+          cargo package --workspace --locked --no-verify --target-dir target/ci-package
+          # The core crates are unpublished until the release. Resolve the normalized kit manifest locally.
+          cargo package --manifest-path kits/Cargo.toml -p fret-ui-assets -p fret-bindgen -p fret-table -p fret-grid -p fret-test \
+            --locked --no-verify --target-dir target/ci-package-kits \
+            --config 'patch.crates-io.fret-data.path="crates/fret-data"' \
+            --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
+            --config 'patch.crates-io.fret-render.path="crates/fret-render"' \
+            --config 'patch.crates-io.fret-widgets.path="crates/fret-widgets"' \
+            --config 'patch.crates-io.fret-wgpu.path="crates/fret-wgpu"'
 
       - name: Verify workspace archive contents
-        run: python3 tools/check_package.py target/ci-package/package
+        run: |
+          python3 -B -m unittest discover -s tools -p test_check_package.py
+          python3 tools/check_package.py target/ci-package/package --kits-archive-dir target/ci-package-kits/package
+
+      - name: Run packaged builtin and filesystem overlay consumers
+        run: python3 -B tools/smoke_packaged_crates.py target/ci-package/package target/ci-package-kits/package --scratch-dir "$RUNNER_TEMP"

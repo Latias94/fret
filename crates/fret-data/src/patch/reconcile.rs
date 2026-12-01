@@ -17,6 +17,7 @@ use super::expand::{Expansion, Scope};
 use super::instances::{InstanceId, Instances};
 use super::semantics::{self, LinkIndex, SemanticProperty};
 use super::style::{find_prop, kind, refresh_node, refresh_node_for_input, selector_state};
+use super::theme_scope::ThemeScope;
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
     Property, PropertyValue, ThemeStack, canonical_property,
@@ -218,6 +219,7 @@ data_records! {
         key_contexts: FxHashSet<NodeId>,
         instances: Instances,
         node_instances: SparseSecondaryMap<NodeId, InstanceId>,
+        root_theme: ThemeScope,
         lifetime: Arc<()>,
         exiting: FxHashSet<NodeId>,
         exit_paint: FxHashSet<NodeId>,
@@ -245,6 +247,19 @@ impl MountedBlueprint {
         /// Resolves a local declaration while the instance is live.
         pub fn local_path(&self, instance: InstanceId, name: &str) -> Option<PathId> =
             self.instances.get(instance, name).map(|(_, path)| path);
+        /// Resolves a local declaration only for an instance owned by `template`.
+        pub fn local_path_for(&self, template: &str, instance: InstanceId, name: &str) -> Option<PathId> = {
+            (self.instances.owner(instance)? == template).then_some(())?;
+            self.local_path(instance, name)
+        };
+        pub fn get_local_for<'a>(&self, store: &'a DataStore, template: &str, instance: InstanceId, name: &str) -> Option<&'a UiValue> = {
+            self.ensure_mounted(store).ok()?;
+            store.get(self.local_path_for(template, instance, name)?)
+        };
+        #[must_use]
+        pub fn set_local_for(&self, store: &mut DataStore, template: &str, instance: InstanceId, name: &str, value: UiValue) -> bool =
+            self.ensure_mounted(store).is_ok()
+                && self.local_path_for(template, instance, name).is_some_and(|path| store.set(path, value));
         pub fn get_local<'a>(&self, store: &'a DataStore, instance: InstanceId, name: &str) -> Option<&'a UiValue> = {
             self.check_store(store).ok()?;
             store.mount_changes(self.token)?;
@@ -255,6 +270,17 @@ impl MountedBlueprint {
             self.check_store(store).is_ok() && store.mount_changes(self.token).is_some()
                 && self.local_path(instance, name).is_some_and(|path| store.set(path, value));
         pub fn tree_id(&self) -> TreeId = self.tree;
+        pub(crate) fn surface_token_path(&self, store: &DataStore, name: &str) -> Option<PathId> = {
+            self.ensure_mounted(store).ok()?;
+            store.surface_environment_path(self.tree, self.surface, name)
+        };
+        pub(crate) fn design_token_path(&self, store: &DataStore, node: NodeId, name: &str, fallback: Option<&str>) -> Option<PathId> = {
+            self.ensure_mounted(store).ok()?;
+            let scope = if node == self.root { &self.root_theme } else { &self.nodes.get(node)?.style.theme };
+            let primary = scope.find_path(store, &self.namespace, name);
+            if primary.is_some_and(|path| store.get(path).is_some_and(|value| *value != UiValue::Null)) { return primary; }
+            fallback.and_then(|name| scope.find_path(store, &self.namespace, name)).or(primary)
+        };
         pub(crate) fn source(&self) -> &Arc<UiBlueprint> = &self.program.source;
         pub fn module(&self) -> &Arc<CompiledModule> = &self.program;
         /// The prefix for this mount's local declarations and design tokens.
@@ -835,6 +861,7 @@ impl MountedBlueprint {
             self.links = None;
             self.instances = Instances::default();
             self.node_instances.clear();
+            self.root_theme = ThemeScope::default();
             self.key_contexts.clear();
             self.remove(tree, store, root);
             store.preserve_unmount_edits(tree, self.token);
@@ -891,7 +918,9 @@ impl MountedBlueprint {
                     let template = program.template(&self.template, Span::default())?;
                     let mut root = Scope::default();
                     if program.sites.is_some() {
-                        root.instance = Some(self.root_instance());
+                        let instance = self.root_instance();
+                        root.instance = Some(instance);
+                        expansion.instances.set_owner(instance, &self.template);
                         expansion.previous_instances = Some(&self.instances);
                     }
                     let nodes = expansion.root_children(root, template)?;
@@ -905,7 +934,7 @@ impl MountedBlueprint {
                     sources.scoped_tokens = expansion.scoped_tokens;
                     Some((
                         nodes, expansion.watched, expansion.watched_rows,
-                        expansion.has_links, expansion.instances, retired_tokens,
+                        expansion.has_links, expansion.instances, expansion.root_theme, retired_tokens,
                     ))
                 } else { None };
                 if let Some(defs) = definitions { sources.definitions = defs; }
@@ -916,7 +945,7 @@ impl MountedBlueprint {
             let (desired, derived, keymap) = prepared?;
             if let Some(themes) = themes { self.themes = themes; }
             store.sync_tree_language(tree);
-            let Some((desired, watched, watched_rows, has_links, instances, retired_tokens)) = desired else {
+            let Some((desired, watched, watched_rows, has_links, instances, root_theme, retired_tokens)) = desired else {
                 return Ok(self.flush_changes(tree, store, derived));
             };
             store.watch(self.token, watched);
@@ -951,6 +980,7 @@ impl MountedBlueprint {
             }
             for path in self.instances.retired(&instances) { store.retire_instance_path(self.token, path); }
             self.instances = instances;
+            self.root_theme = root_theme;
             store.finish_rows(tree, self.token);
             if let Some(links) = &mut self.links {
                 links.finish(tree, store.mount_changes_mut(self.token));
@@ -1413,6 +1443,9 @@ accessors! {
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
         template: &str, options: MountOptions) -> Checked<MountedBlueprint> = {
+        if !program.is_entry_template(template) {
+            return Err(invalid(Span::default(), format!("unknown template `{template}`")).into());
+        }
         if let super::EnvironmentScope::Shared(surface) = options.environment {
             tree.kind(surface).ok_or(PatchError::MissingNode(surface))?;
         }
@@ -1439,6 +1472,7 @@ accessors! {
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
             layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), exit_paint: FxHashSet::default(), focus_rules: FxHashMap::default(),
             instances: Instances::default(), node_instances: SparseSecondaryMap::new(),
+            root_theme: ThemeScope::default(),
             key_contexts: FxHashSet::default(),
             lifetime: Arc::new(()),
         };

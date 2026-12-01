@@ -4,7 +4,7 @@ use fret_bindgen::{Error, Generated, Options, generate, generate_with_provider};
 use fret_core::{ChangeSource, UiAction, UiTree, layout::Length};
 use fret_data::{
     DataStore, MountId, PathKey, PathOrigin, UiValue, UiValueCodec,
-    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri},
+    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, MemoryAssetProvider, PackageRoots},
     parse_blueprint,
     patch::{mount_blueprint, patch_blueprint},
 };
@@ -95,7 +95,7 @@ fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
         "hud_tools",
         "footer",
         "host.message",
-        "shared.fret",
+        "@kit/project/shared.fret",
         "@kit/hud.fret",
         "@kit/fx/glow.wgsl",
     ] {
@@ -125,6 +125,54 @@ fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
     let unknown = run("Missing", true);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown template `Missing`"));
+}
+
+#[test]
+fn reachable_private_state_is_generated_without_a_private_entry_constant() {
+    let mut provider = MemoryAssetProvider::new(PackageRoots::new());
+    provider
+        .insert(
+            "main.fret",
+            AssetBytes::Static(
+                br#"
+        import "kit.fret" as=kit
+        template Main { use "kit::Visible"; }
+    "#,
+            ),
+        )
+        .unwrap();
+    provider
+        .insert(
+            "kit.fret",
+            AssetBytes::Static(
+                br#"
+        export template Visible { use Private; }
+        template Private { state host_control: bool = #false; box; }
+    "#,
+            ),
+        )
+        .unwrap();
+    let uri = AssetUri::new("main.fret").unwrap();
+    let options = Options {
+        entry: Some("Main".into()),
+        ..Options::default()
+    };
+    let code = generate_with_provider(&mut provider, &uri, &options)
+        .unwrap()
+        .unwrap()
+        .code;
+    assert!(code.contains("pub const KIT_VISIBLE: &str"));
+    assert!(!code.contains("pub const KIT_PRIVATE: &str"));
+    assert!(code.contains("pub const HOST_CONTROL: ::fret_data::patch::LocalPath"));
+    assert!(code.contains("LocalPath::new(\"kit.fret#kit::Private\", \"host_control\")"));
+    for entry in ["kit::Private", "@1::Private"] {
+        let options = Options {
+            entry: Some(entry.into()),
+            ..options.clone()
+        };
+        let error = generate_with_provider(&mut provider, &uri, &options).unwrap_err();
+        assert!(error.to_string().contains("unknown template"));
+    }
 }
 
 #[test]
@@ -207,13 +255,14 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         Some("Draft")
     );
     assert_eq!(store.resolve_path(paths.host_message), Some("host.message"));
+    let draft_token = paths.token_draft.id(&store, &mount).unwrap();
+    assert_eq!(store.origin(draft_token), Some(PathOrigin::Token));
+    assert_ne!(paths.draft, draft_token);
     assert_eq!(
-        store.origin(paths.token_draft.id()),
-        Some(PathOrigin::Token)
-    );
-    assert_ne!(paths.draft, paths.token_draft.id());
-    assert_eq!(
-        paths.token_draft.get(&store).and_then(UiValue::as_str),
+        paths
+            .token_draft
+            .get(&store, &mount)
+            .and_then(UiValue::as_str),
         Some("Theme draft")
     );
     assert_eq!(

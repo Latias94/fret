@@ -18,7 +18,7 @@ use super::super::input::{
 };
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
-use super::super::{HostApp, HostEnvironment, LockOwner, NativeKey};
+use super::super::{HostApp, HostEnvironment, HostError, LockOwner, NativeKey};
 use super::drag::{Drag, MOUSE_CANCEL};
 use super::{Driver, drain_actions};
 use crate::dock::HostWindowId;
@@ -176,7 +176,7 @@ impl<A: HostApp> Driver<A> {
             }
         }
         if ui.store.value_revision() != revision
-            && let Err(error) = ui.flush_mounts(self.app.frame_mounts(surface))
+            && let Err(error) = ui.flush_mounts_with_app(surface, &mut self.app)
         {
             self.app.on_error(id, &error.to_string());
         }
@@ -216,7 +216,7 @@ impl<A: HostApp> Driver<A> {
                 ..
             } if delta != [0.0; 2]
         ) {
-            ui.flush_mounts(self.app.frame_mounts(surface))
+            ui.flush_mounts_with_app(surface, &mut self.app)
                 .map(|()| ui.layout_with_app(surface, input, &mut self.app))
         } else {
             refresh_input_layout(ui, &event, surface, input, &mut self.app)
@@ -391,7 +391,13 @@ impl<A: HostApp> Driver<A> {
                 if let Err(error) = self.redraw(event_loop, id)
                     && self.session.lost_gpu().is_none()
                 {
-                    if !self.close_popup_at(event_loop, id) {
+                    let popup_flush_failed = matches!(&error, HostError::Blueprint(_))
+                        && self
+                            .session
+                            .windows
+                            .get(&id)
+                            .is_some_and(|window| window.popup.is_some());
+                    if !popup_flush_failed && !self.close_popup_at(event_loop, id) {
                         self.drop_frame(event_loop, id);
                     }
                     self.app.on_error(id, &error.to_string());

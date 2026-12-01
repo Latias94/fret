@@ -1,0 +1,431 @@
+use std::{
+    collections::BTreeMap,
+    fs::{File, Metadata},
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+};
+
+use fret_data::asset::{
+    AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, PackageRoots,
+};
+use fret_ui_assets::BuiltinAssetProvider;
+
+use super::CliResult;
+
+#[derive(Default)]
+pub(super) struct Sources {
+    pub root: Option<PathBuf>,
+    pub packages: BTreeMap<String, PathBuf>,
+    pub builtin: bool,
+}
+
+impl Sources {
+    pub fn resolve(&self, input: &Path) -> CliResult<(Files, PathBuf)> {
+        let mut path = input.to_owned();
+        if !package_path(input)
+            && !input.is_absolute()
+            && let Some(root) = &self.root
+        {
+            let rooted = root.join(input);
+            if rooted.try_exists()? || !input.try_exists()? {
+                path = rooted;
+            }
+        }
+        let root = match self.root.as_deref() {
+            Some(root) => root,
+            None if package_path(input) => Path::new("."),
+            None if path.is_dir() => &path,
+            None => path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        };
+        let mut roots = PackageRoots::new();
+        for package in self.packages.keys() {
+            roots.insert(package)?;
+        }
+        let packages = self
+            .packages
+            .iter()
+            .map(|(name, dir)| Ok((name.clone(), DiskRoot::new(dir)?)))
+            .collect::<CliResult<_>>()?;
+        let files = Files {
+            root: DiskRoot::new(root)?,
+            packages,
+            roots,
+            builtin: self.builtin,
+        };
+        Ok((files, path))
+    }
+}
+
+pub(super) struct Files {
+    root: DiskRoot,
+    packages: BTreeMap<String, DiskRoot>,
+    roots: PackageRoots,
+    builtin: bool,
+}
+
+struct DiskRoot {
+    logical: PathBuf,
+    canonical: PathBuf,
+}
+
+impl DiskRoot {
+    fn new(path: &Path) -> CliResult<Self> {
+        Ok(Self {
+            logical: std::path::absolute(path)?,
+            canonical: directory(path)?,
+        })
+    }
+
+    fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.strip_prefix(&self.logical)
+            .or_else(|_| path.strip_prefix(&self.canonical))
+            .ok()
+            .filter(|relative| {
+                !relative
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+            })
+    }
+}
+
+impl Files {
+    pub fn into_provider(self) -> CliResult<Box<dyn AssetProvider>> {
+        if self.builtin {
+            Ok(Box::new(CompositeAssetProvider::new(
+                self,
+                BuiltinAssetProvider::default(),
+            )?))
+        } else {
+            Ok(Box::new(self))
+        }
+    }
+
+    /// Project paths under explicitly mounted package directories have the same identity as package imports.
+    pub fn project_uri(&self, path: &Path) -> CliResult<AssetUri> {
+        if package_path(path) {
+            return logical_uri(path);
+        }
+        let absolute = std::path::absolute(path)?;
+        if let Some(package) = self.package_uri(&absolute) {
+            return package;
+        }
+        let canonical = path.canonicalize().ok();
+        if let Some(package) = canonical.as_deref().and_then(|path| self.package_uri(path)) {
+            return package;
+        }
+        logical_uri(
+            self.root
+                .relative(&absolute)
+                .or_else(|| self.root.relative(canonical.as_deref()?))
+                .ok_or_else(|| format!("{} is outside --root", path.display()))?,
+        )
+    }
+
+    pub fn project_directory(&self, path: &Path) -> CliResult<PathBuf> {
+        let canonical = directory(path)?;
+        if std::iter::once(&self.root)
+            .chain(self.packages.values())
+            .any(|root| canonical.starts_with(&root.canonical))
+        {
+            Ok(canonical)
+        } else {
+            Err(format!(
+                "{} is outside --root and its package directories",
+                path.display()
+            )
+            .into())
+        }
+    }
+
+    fn package_uri(&self, path: &Path) -> Option<CliResult<AssetUri>> {
+        if let Some((package, relative, _)) = self
+            .packages
+            .iter()
+            .filter_map(|(package, dir)| {
+                let relative = dir.relative(path)?;
+                let depth = path.components().count() - relative.components().count();
+                Some((package, relative, depth))
+            })
+            .max_by_key(|(_, _, depth)| *depth)
+        {
+            return Some(
+                logical_name(relative)
+                    .and_then(|name| Ok(AssetUri::new(&format!("{package}/{name}"))?)),
+            );
+        }
+        None
+    }
+}
+
+fn directory(path: &Path) -> CliResult<PathBuf> {
+    let dir = path
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !dir.is_dir() {
+        return Err(format!("{} is not a directory", path.display()).into());
+    }
+    Ok(dir)
+}
+
+pub(super) fn package_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| path.starts_with('@'))
+}
+
+fn logical_uri(path: &Path) -> CliResult<AssetUri> {
+    Ok(AssetUri::new(&logical_name(path)?)?)
+}
+
+fn logical_name(path: &Path) -> CliResult<String> {
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or("expected a UTF-8 source path")?)
+            }
+            Component::CurDir => {}
+            _ => return Err("expected a source path relative to its root".into()),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+impl AssetProvider for Files {
+    fn package_roots(&self) -> &PackageRoots {
+        &self.roots
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        let resolved = match self.roots.resolve(uri) {
+            Ok(resolved) => resolved,
+            Err(error) => return AssetStatus::Error(format!("{uri}: {error}").into()),
+        };
+        let base = match resolved.package_id() {
+            Some(package) => match self.packages.get(package) {
+                Some(base) => base,
+                None => {
+                    return AssetStatus::Error(
+                        format!("no directory mapped for package {package:?}").into(),
+                    );
+                }
+            },
+            None => &self.root,
+        };
+        let base = &base.canonical;
+        let result = read_source(base, &base.join(resolved.rel_path()));
+        match result {
+            Ok(bytes) => AssetStatus::Ready {
+                bytes: AssetBytes::Shared(bytes.into()),
+                rev: 0,
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => AssetStatus::NotFound,
+            Err(error) => AssetStatus::Error(format!("{uri}: {error}").into()),
+        }
+    }
+
+    fn revision(&self, _uri: &str) -> Option<u64> {
+        None
+    }
+}
+
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_source(base: &Path, logical: &Path) -> io::Result<Vec<u8>> {
+    let path = logical.canonicalize()?;
+    if !path.starts_with(base) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "source is outside its mapped directory",
+        ));
+    }
+    let expected = path.symlink_metadata()?;
+    if !expected.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let opened = OpenSource::open(base, &path)?;
+    let file = &opened.file;
+    let before = file.metadata()?;
+    verify_opened_path(logical, &path, file, &expected, &before)?;
+    if before.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source exceeds 64 MiB",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(before.len() + 1).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    verify_opened_path(logical, &path, file, &before, &after)?;
+    if bytes.len() as u64 != before.len() {
+        return Err(changed_during_read());
+    }
+    Ok(bytes)
+}
+
+struct OpenSource {
+    file: File,
+    #[cfg(windows)]
+    _parents: Vec<File>,
+}
+
+impl OpenSource {
+    #[cfg(not(windows))]
+    fn open(_base: &Path, path: &Path) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
+            const O_NONBLOCK: i32 = 0x4;
+            options.custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NONBLOCK: i32 = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+                0x80
+            } else if cfg!(target_arch = "sparc64") {
+                0x4000
+            } else {
+                0x800
+            };
+            options.custom_flags(O_NONBLOCK);
+        }
+        Ok(Self {
+            file: options.open(path)?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn open(base: &Path, path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const SHARE_READ: u32 = 0x1;
+        const SHARE_WRITE: u32 = 0x2;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const REPARSE_POINT: u32 = 0x400;
+        const DEVICE: u32 = 0x40;
+
+        // Keep the canonical path pinned from the package root until the read finishes.
+        let ancestors: Vec<_> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(base))
+            .collect();
+        let mut parents = Vec::with_capacity(ancestors.len());
+        for parent in ancestors.into_iter().rev() {
+            let dir = File::options()
+                .read(true)
+                .share_mode(SHARE_READ | SHARE_WRITE)
+                .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                .open(parent)?;
+            let metadata = dir.metadata()?;
+            if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                return Err(changed_during_read());
+            }
+            parents.push(dir);
+        }
+        let file = File::options()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & (REPARSE_POINT | DEVICE) != 0 {
+            return Err(changed_during_read());
+        }
+        Ok(Self {
+            file,
+            _parents: parents,
+        })
+    }
+}
+
+fn verify_opened_path(
+    logical: &Path,
+    path: &Path,
+    _file: &File,
+    expected: &Metadata,
+    opened: &Metadata,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let descriptor = Path::new("/proc/self/fd").join(_file.as_raw_fd().to_string());
+        if descriptor.read_link()? != path {
+            return Err(changed_during_read());
+        }
+    }
+    if same_file_version(expected, opened)
+        && logical.canonicalize()? == path
+        && same_file_version(opened, &path.symlink_metadata()?)
+    {
+        Ok(())
+    } else {
+        Err(changed_during_read())
+    }
+}
+
+fn changed_during_read() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "source changed while opening or reading",
+    )
+}
+
+fn same_file_version(expected: &Metadata, actual: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |metadata: &Metadata| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        };
+        if identity(expected) != identity(actual) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if expected.creation_time() != actual.creation_time() {
+            return false;
+        }
+    }
+    actual.is_file()
+        && expected.len() == actual.len()
+        && expected.modified().ok() == actual.modified().ok()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_a_handle_with_the_wrong_identity() {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
+            .canonicalize()
+            .unwrap();
+        let expected = path.symlink_metadata().unwrap();
+        let wrong_file = File::open(path.with_file_name("main.rs")).unwrap();
+        let error = verify_opened_path(
+            &path,
+            &path,
+            &wrong_file,
+            &expected,
+            &wrong_file.metadata().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("source changed"));
+    }
+}

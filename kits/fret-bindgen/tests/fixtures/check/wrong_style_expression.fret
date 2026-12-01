@@ -1,0 +1,3 @@
+extern host.enabled bool
+style ".card" { opacity "{host.enabled}"; }
+template Main { box class=card; }

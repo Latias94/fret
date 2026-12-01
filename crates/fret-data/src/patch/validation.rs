@@ -6,11 +6,13 @@ use smol_str::SmolStr;
 
 use super::{CompiledModule, Desired, MountedNode, Template, is_flow};
 use crate::blueprint::{
-    BlueprintEntry as Entry, BlueprintNode as Node, Parsed, PropExpr, SourceSpan as Span,
-    UiBlueprint, fail, invalid, namespace_segment, path_head, use_argument,
+    BlueprintEntry as Entry, BlueprintError, BlueprintNode as Node, Parsed, PropExpr,
+    SourceSpan as Span, UiBlueprint, fail, invalid, namespace_segment, path_head, use_argument,
 };
 use crate::expr::{CompiledExpr, EvalScratch, PathAccess};
-use crate::schema::{PartPlacement, PartSpec, TagSpec, canonical_property, property_kind};
+use crate::schema::{
+    BUILTIN_TAGS, PartPlacement, PartSpec, PropType, TagSpec, canonical_property, property_kind,
+};
 use crate::{UiValue, ValueKind};
 
 #[derive(Clone, Copy)]
@@ -96,42 +98,23 @@ fn forwards_properties(node: &Node) -> bool {
 }
 
 pub(super) fn validate_source(module: &CompiledModule, source: &UiBlueprint) -> Parsed<()> {
-    let mut validation = SourceValidation {
-        module,
-        source,
-        signatures: FxHashMap::default(),
-        states: FxHashMap::default(),
-        empty_part_calls: FxHashSet::default(),
-        template_parts: FxHashMap::default(),
+    SourceValidation::new(module, source, false)?.declarations()
+}
+
+pub(super) fn validate_properties(module: &CompiledModule) -> Vec<BlueprintError> {
+    let mut validation = match SourceValidation::new(module, &module.source, true) {
+        Ok(validation) => validation,
+        Err(error) => return vec![error],
     };
-    for (index, node) in source.declarations.iter().enumerate() {
-        match node.tag.as_str() {
-            "template" => {
-                validation
-                    .signatures
-                    .insert(index, Signature::read(&node.children)?);
-            }
-            "state" => {
-                validation
-                    .states
-                    .insert(source.qualified(node)?.into(), DeclaredType::read(node)?);
-            }
-            _ => {}
-        }
-    }
-    for node in &source.declarations {
-        match node.tag.as_str() {
-            "template" => validation.template(node)?,
-            "state" => validation.default(node, &[])?,
-            _ => {}
-        }
-    }
-    Ok(())
+    let mut errors: Vec<_> = validation.declarations().err().into_iter().collect();
+    validation.style_properties(&mut errors);
+    errors
 }
 
 struct SourceValidation<'a> {
     module: &'a CompiledModule,
     source: &'a UiBlueprint,
+    check_properties: bool,
     signatures: FxHashMap<usize, Signature<'a>>,
     states: FxHashMap<SmolStr, Option<DeclaredType<'a>>>,
     empty_part_calls: FxHashSet<usize>,
@@ -139,6 +122,49 @@ struct SourceValidation<'a> {
 }
 
 impl<'a> SourceValidation<'a> {
+    fn new(
+        module: &'a CompiledModule,
+        source: &'a UiBlueprint,
+        check_properties: bool,
+    ) -> Parsed<Self> {
+        let mut validation = Self {
+            module,
+            source,
+            check_properties,
+            signatures: FxHashMap::default(),
+            states: FxHashMap::default(),
+            empty_part_calls: FxHashSet::default(),
+            template_parts: FxHashMap::default(),
+        };
+        for (index, node) in source.declarations.iter().enumerate() {
+            match node.tag.as_str() {
+                "template" => {
+                    validation
+                        .signatures
+                        .insert(index, Signature::read(&node.children)?);
+                }
+                "state" => {
+                    validation
+                        .states
+                        .insert(source.qualified(node)?.into(), DeclaredType::read(node)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(validation)
+    }
+
+    fn declarations(&mut self) -> Parsed<()> {
+        for node in &self.source.declarations {
+            match node.tag.as_str() {
+                "template" => self.template(node)?,
+                "state" => self.default(node, &[])?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn template(&mut self, template: &'a Node) -> Parsed<()> {
         let mut locals = Locals::new();
         let mut names = FxHashSet::default();
@@ -177,7 +203,9 @@ impl<'a> SourceValidation<'a> {
             && let Some(entry) = node.arg(1).or_else(|| node.prop("default"))
         {
             let name = node.name()?;
-            self.check_type(entry, locals, expected, || format!("default of `{name}`"))?;
+            self.check_type(entry, locals, expected, node.tag == "param", || {
+                format!("default of `{name}`")
+            })?;
         }
         Ok(())
     }
@@ -207,16 +235,28 @@ impl<'a> SourceValidation<'a> {
                     };
                     if let Some(expected) = signature.params.get(name) {
                         if let Some(expected) = expected {
-                            self.check_type(entry, locals, *expected, || {
+                            self.check_type(entry, locals, *expected, true, || {
                                 format!("argument `{name}`")
                             })?;
                         }
                     } else if !self.accepts_argument(index, name) {
                         return fail(entry.span, format!("unknown argument `{name}`"));
+                    } else if self.check_properties {
+                        for (tag, kind) in self.forwarded_kinds(index, name) {
+                            self.check_property(
+                                tag,
+                                canonical_property(tag, name),
+                                kind,
+                                entry,
+                                locals,
+                            )?;
+                        }
                     }
                 }
                 let scope = PartScope::default();
-                self.validate_part_call(index, node, &scope)?;
+                if !self.check_properties {
+                    self.validate_part_call(index, node, &scope)?;
+                }
                 let exports = self.call_slot_exports(index, node, locals, &scope)?;
                 for child in &node.children {
                     let (slot, content) = if child.tag == "slot" {
@@ -243,13 +283,140 @@ impl<'a> SourceValidation<'a> {
             "param" | "state" => {
                 return fail(node.span, "declaration must be a direct template child");
             }
-            _ => self.validate_static_parts(node, &PartScope::default())?,
+            "on" | "emit" => {}
+            _ if self.check_properties && !is_flow(&node.tag) => {
+                self.element_properties(node, locals)?
+            }
+            _ if !self.check_properties => {
+                self.validate_static_parts(node, &PartScope::default())?
+            }
+            _ => {}
         }
         for child in &node.children {
             self.visit(child, locals)?;
         }
         locals.truncate(count);
         Ok(())
+    }
+
+    fn element_properties(&self, node: &Node, locals: &Locals<'a>) -> Parsed<()> {
+        let tag = &node.tag;
+        if !BUILTIN_TAGS
+            .iter()
+            .chain(self.module.custom_tags())
+            .any(|spec| spec.tag == tag)
+        {
+            return fail(node.span, format!("unknown element `{tag}`"));
+        }
+        for entry in &*node.entries {
+            if super::expand::is_rest_marker(entry) {
+                continue;
+            }
+            let name = canonical_property(tag, entry.field());
+            if entry.name.is_none() && !super::is_text_tag(tag) && tag != "icon" {
+                return fail(
+                    entry.span,
+                    format!("unexpected positional value for `{tag}`"),
+                );
+            }
+            if crate::motion::Effect::inline(self.source, node, entry.field(), entry)?.is_some() {
+                continue;
+            }
+            let Some(kind) = property_kind(tag, name, self.module.custom_tags()) else {
+                if self.selector_argument(node, name) || entry.field() == "haptic" {
+                    continue;
+                }
+                return fail(
+                    entry.span,
+                    format!("unknown property `{}` on `{tag}`", entry.field()),
+                );
+            };
+            self.check_property(tag, name, kind, entry, locals)?;
+        }
+        Ok(())
+    }
+
+    fn check_property(
+        &self,
+        tag: &str,
+        name: &str,
+        kind: PropType,
+        entry: &Entry,
+        locals: &[(&str, Option<DeclaredType<'a>>)],
+    ) -> Parsed<()> {
+        let subject = || {
+            if tag.is_empty() {
+                format!("style property `{name}`")
+            } else {
+                format!("`{tag}` property `{name}`")
+            }
+        };
+        if let Some(value) = constant(self.module, entry) {
+            if !valid_property_value(name, kind, &value) {
+                return fail(
+                    entry.span,
+                    format!("invalid value for {} (expected {kind:?})", subject()),
+                );
+            }
+        } else if let Some(actual) = self.entry_kind(entry, locals)
+            && !valid_property_kind(name, kind, actual)
+        {
+            return fail(
+                entry.span,
+                format!(
+                    "{} expects {kind:?}, got `{}`",
+                    subject(),
+                    kind_name(actual)
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn style_properties(&self, errors: &mut Vec<BlueprintError>) {
+        let module = self.module;
+        let rules = module
+            .base
+            .sheet
+            .rules
+            .iter()
+            .chain(module.rules(module.themes.keys().map(SmolStr::as_str)));
+        for rule in rules {
+            let tag = &rule.selector.tag;
+            for (node, effect) in &rule.properties {
+                let name = canonical_property(tag, &node.tag);
+                if effect.is_none()
+                    && let Some(kind) = property_kind(tag, name, module.custom_tags())
+                    && let Some(entry) = node.arg(0)
+                    && let Err(error) = self.check_property("", name, kind, entry, &[])
+                {
+                    errors.push(error);
+                }
+            }
+        }
+    }
+
+    fn forwarded_kinds(&self, index: usize, name: &str) -> SmallVec<[(&'a str, PropType); 2]> {
+        let mut tags = SmallVec::new();
+        let mut pending: SmallVec<[usize; 4]> = smallvec::smallvec![index];
+        let mut seen = FxHashSet::default();
+        while let Some(index) = pending.pop() {
+            let signature = &self.signatures[&index];
+            if !seen.insert(index) || signature.params.contains_key(name) {
+                continue;
+            }
+            for node in &signature.rest {
+                if node.tag == "use" {
+                    if let Ok(callee) = self.callee(node) {
+                        pending.push(callee);
+                    }
+                } else if let Some(kind) = property_kind(&node.tag, name, self.module.custom_tags())
+                {
+                    tags.push((node.tag.as_str(), kind));
+                }
+            }
+        }
+        tags
     }
 
     fn accepts_argument(&self, index: usize, name: &str) -> bool {
@@ -434,7 +601,9 @@ impl<'a> SourceValidation<'a> {
         } else if let Some(base) = self.module.symbols.resolve(access.base)
             && let Some(expected) = self.path_type(locals, target.span.file_id, base)
         {
-            self.check_type(entry, locals, expected, || format!("write to `{name}`"))?;
+            self.check_type(entry, locals, expected, false, || {
+                format!("write to `{name}`")
+            })?;
         }
         Ok(())
     }
@@ -493,11 +662,13 @@ impl<'a> SourceValidation<'a> {
         entry: &Entry,
         locals: &[(&str, Option<DeclaredType<'a>>)],
         expected: DeclaredType<'_>,
+        widen_parameter: bool,
         subject: impl FnOnce() -> String,
     ) -> Parsed<()> {
         if let Some(actual) = self.entry_kind(entry, locals)
             && actual != expected.kind
             && !(actual == ValueKind::Null && expected.name == "action")
+            && !(widen_parameter && expected.kind == ValueKind::F64 && actual == ValueKind::I64)
         {
             return fail(
                 entry.span,
@@ -751,24 +922,11 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn static_value(&self, entry: &Entry, scope: &PartScope<'_>) -> Option<UiValue> {
-        constant(self.module, entry).or_else(|| {
-            let call = scope.call?;
-            let expression = self.module.expression(entry)?;
-            let slot = |path| self.module.symbols.resolve(path)?.strip_prefix("@slot:");
-            if expression.dependencies().any(|path| slot(path).is_none()) {
-                return None;
-            }
-            let mut resolve = |path| {
-                slot(path).map_or(CompiledExpr::Direct(path), |name| {
-                    CompiledExpr::literal(UiValue::Bool(slot_content(call.node, name).is_some()))
-                })
-            };
-            Some(expression.substitute(&mut resolve).evaluate(
-                &[],
-                None,
-                &mut EvalScratch::default(),
-                None,
-            ))
+        let Some(call) = scope.call else {
+            return constant(self.module, entry);
+        };
+        known_value(self.module, entry, |name| {
+            slot_content(call.node, name).is_some()
         })
     }
 }
@@ -830,27 +988,40 @@ impl<'a> PartScope<'a> {
     }
 }
 
-// Named content takes priority, including an explicitly empty slot.
 fn slot_content<'a>(call: &'a Node, name: &str) -> Option<(&'a [Node], bool)> {
-    if let Some(named) = call
-        .children
-        .iter()
-        .find(|node| node.tag == "slot" && node.name().ok() == Some(name))
-    {
-        return Some((&named.children, false));
-    }
-    (name == "default"
-        && call
-            .children
-            .iter()
-            .any(|node| !matches!(node.tag.as_str(), "slot" | "tokens")))
-    .then_some((&call.children, true))
+    let (nodes, owner) = super::expand::projected_slot(&call.children, name)?;
+    Some((nodes, owner.is_none()))
 }
 
 fn has_slot_projections(nodes: &[Node], named_arguments: bool) -> bool {
     nodes.iter().any(|node| {
         !named_arguments && node.tag == "slot"
             || has_slot_projections(&node.children, node.tag == "use")
+    })
+}
+
+pub(super) fn known_value(
+    module: &CompiledModule,
+    entry: &Entry,
+    has_slot: impl Fn(&str) -> bool,
+) -> Option<UiValue> {
+    constant(module, entry).or_else(|| {
+        let expression = module.expression(entry)?;
+        let slot = |path| module.symbols.resolve(path)?.strip_prefix("@slot:");
+        if expression.dependencies().any(|path| slot(path).is_none()) {
+            return None;
+        }
+        let mut resolve = |path| {
+            slot(path).map_or(CompiledExpr::Direct(path), |name| {
+                CompiledExpr::literal(UiValue::Bool(has_slot(name)))
+            })
+        };
+        Some(expression.substitute(&mut resolve).evaluate(
+            &[],
+            None,
+            &mut EvalScratch::default(),
+            None,
+        ))
     })
 }
 
@@ -869,6 +1040,50 @@ fn constant(module: &CompiledModule, entry: &Entry) -> Option<UiValue> {
                 .is_none()
                 .then(|| expression.evaluate(&[], None, &mut EvalScratch::default(), None))
         }
+    }
+}
+
+fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> bool {
+    use PropType::*;
+    use ValueKind as K;
+    actual == K::Null
+        || match expected {
+            Any => true,
+            Bool => actual == K::Bool,
+            Text if name == "value" => true,
+            Text | Enum(_) => actual == K::Str,
+            Color | Value(K::Color) => matches!(actual, K::Color | K::Str),
+            Length => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
+            Scalar => matches!(actual, K::Length | K::I64 | K::F64),
+            Asset => matches!(actual, K::Str | K::Texture),
+            Value(K::Length) => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
+            Value(kind) => kind == actual || matches!((kind, actual), (K::F64, K::I64)),
+        }
+}
+
+fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool {
+    use PropType::*;
+    let coerced = match expected {
+        Color | Value(ValueKind::Color) => {
+            Some(super::style::coerce_kind(value.clone(), ValueKind::Color))
+        }
+        Length | Value(ValueKind::Length) => {
+            Some(super::style::coerce_kind(value.clone(), ValueKind::Length))
+        }
+        _ => None,
+    };
+    let value = coerced.as_ref().unwrap_or(value);
+    if *value == UiValue::Null {
+        return true;
+    }
+    if !super::style::valid_authored_value(name, value) {
+        return false;
+    }
+    match expected {
+        Enum(values) => value.as_str().is_some_and(|value| values.contains(&value)),
+        Color | Value(ValueKind::Color) => value.as_color().is_some(),
+        Length | Value(ValueKind::Length) if name != "line-height" => value.length().is_some(),
+        _ => valid_property_kind(name, expected, value.into()),
     }
 }
 

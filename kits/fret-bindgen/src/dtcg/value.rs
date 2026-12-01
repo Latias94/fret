@@ -1,0 +1,574 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value, json};
+
+use super::{Error, Object, invalid, join, object};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Kind {
+    Color,
+    Dimension,
+    FontFamily,
+    FontWeight,
+    Number,
+    Duration,
+    CubicBezier,
+    Shadow,
+    Border,
+    Typography,
+    String,
+    StrokeStyle,
+    Gradient,
+    Transition,
+}
+
+impl Kind {
+    pub(super) fn declared(properties: &Object, path: &str) -> Result<Option<Self>, Error> {
+        properties
+            .get("$type")
+            .map(|kind| {
+                kind.as_str()
+                    .and_then(|_| serde_json::from_value(kind.clone()).ok())
+                    .ok_or_else(|| invalid(path, format!("unsupported $type {kind}")))
+            })
+            .transpose()
+    }
+}
+
+pub(super) type ReferenceKinds = BTreeMap<String, Kind>;
+
+pub(super) fn check_kind(expected: Option<Kind>, actual: Kind, path: &str) -> Result<(), Error> {
+    if let Some(expected) = expected
+        && expected != actual
+    {
+        return Err(invalid(
+            path,
+            format!("reference type mismatch: expected {expected:?}, got {actual:?}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate(
+    kind: Kind,
+    value: &Value,
+    path: &str,
+    types: &ReferenceKinds,
+) -> Result<(), Error> {
+    use Kind::*;
+    if let Some(&actual) = types.get(path) {
+        check_kind(Some(kind), actual, path)?;
+    }
+    match kind {
+        Color => {
+            if let Some(fields) = value.as_object() {
+                check_number_reference(types, &join(path, "alpha"))?;
+                if let Some(components) = fields.get("components").and_then(Value::as_array) {
+                    for (index, component) in components.iter().enumerate() {
+                        if component.as_str() != Some("none") {
+                            check_number_reference(types, &format!("{path}.components[{index}]"))?;
+                        }
+                    }
+                }
+            }
+            rgba(value, path)?;
+        }
+        Dimension | Duration => {
+            check_number_reference(types, &join(path, "value"))?;
+            unit_value(kind, value, path)?;
+        }
+        FontFamily => {
+            families(value, path)?;
+        }
+        FontWeight => {
+            weight(value, path)?;
+        }
+        Number => {
+            let number = number(value, path)?;
+            if !number.to_string().contains(['.', 'e', 'E']) && !number.is_i64() {
+                return Err(invalid(path, "integer is outside the .fret i64 range"));
+            }
+        }
+        String if value.is_string() => {}
+        String => return Err(invalid(path, "expected a string")),
+        CubicBezier => {
+            let [x1, y1, x2, y2]: &[Value; 4] = value
+                .as_array()
+                .and_then(|values| values.as_slice().try_into().ok())
+                .ok_or_else(|| invalid(path, "expected four cubic Bézier coordinates"))?;
+            for index in 0..4 {
+                check_number_reference(types, &format!("{path}[{index}]"))?;
+            }
+            interval(x1, path, "first x coordinate")?;
+            interval(x2, path, "second x coordinate")?;
+            number(y1, path)?;
+            number(y2, path)?;
+        }
+        Shadow => match value.as_array() {
+            Some(layers) => {
+                for (index, layer) in layers.iter().enumerate() {
+                    let location = format!("{path}[{index}]");
+                    if layer.is_array() {
+                        return Err(invalid(
+                            &location,
+                            "a shadow layer must reference one shadow",
+                        ));
+                    }
+                    validate(Shadow, layer, &location, types)?;
+                }
+            }
+            None => composite(value, path, SHADOW, &["inset"], types)?,
+        },
+        Border => composite(value, path, BORDER, &[], types)?,
+        Typography => composite(value, path, TYPOGRAPHY, &[], types)?,
+        Transition => composite(value, path, TRANSITION, &[], types)?,
+        Gradient => gradient(value, path, types)?,
+        StrokeStyle => stroke_style(value, path, types)?,
+    }
+    Ok(())
+}
+
+fn check_number_reference(types: &ReferenceKinds, path: &str) -> Result<(), Error> {
+    if let Some(&actual) = types.get(path) {
+        check_kind(Some(Kind::Number), actual, path)?;
+    }
+    Ok(())
+}
+
+const SHADOW: &[(&str, Kind)] = &[
+    ("color", Kind::Color),
+    ("offsetX", Kind::Dimension),
+    ("offsetY", Kind::Dimension),
+    ("blur", Kind::Dimension),
+    ("spread", Kind::Dimension),
+];
+const BORDER: &[(&str, Kind)] = &[
+    ("color", Kind::Color),
+    ("width", Kind::Dimension),
+    ("style", Kind::StrokeStyle),
+];
+const TYPOGRAPHY: &[(&str, Kind)] = &[
+    ("fontFamily", Kind::FontFamily),
+    ("fontSize", Kind::Dimension),
+    ("fontWeight", Kind::FontWeight),
+    ("letterSpacing", Kind::Dimension),
+    ("lineHeight", Kind::Number),
+];
+
+const TRANSITION: &[(&str, Kind)] = &[
+    ("duration", Kind::Duration),
+    ("delay", Kind::Duration),
+    ("timingFunction", Kind::CubicBezier),
+];
+const GRADIENT_STOP: &[(&str, Kind)] = &[("color", Kind::Color), ("position", Kind::Number)];
+
+fn gradient(value: &Value, path: &str, types: &ReferenceKinds) -> Result<(), Error> {
+    let stops = value
+        .as_array()
+        .ok_or_else(|| invalid(path, "expected an array of gradient stops"))?;
+    for (index, stop) in stops.iter().enumerate() {
+        let location = format!("{path}[{index}]");
+        if let Some(&kind) = types.get(&location) {
+            check_kind(Some(Kind::Gradient), kind, &location)?;
+            if stop.as_array().is_some_and(|stops| stops.len() == 1) {
+                // A gradient reference in a stop slot contributes exactly one stop.
+                continue;
+            }
+            return Err(invalid(
+                &location,
+                "a gradient stop must reference one stop",
+            ));
+        }
+        composite(stop, &location, GRADIENT_STOP, &[], types)?;
+    }
+    Ok(())
+}
+
+fn composite(
+    value: &Value,
+    path: &str,
+    required: &[(&str, Kind)],
+    optional: &[&str],
+    types: &ReferenceKinds,
+) -> Result<(), Error> {
+    let fields = object(value, path, "expected a composite object")?;
+    for (key, kind) in required {
+        let location = join(path, key);
+        let value = fields
+            .get(*key)
+            .ok_or_else(|| invalid(&location, "missing required field"))?;
+        validate(*kind, value, &location, types)?;
+    }
+    for key in fields.keys() {
+        if !optional.contains(&key.as_str()) && !required.iter().any(|(name, _)| name == key) {
+            return Err(invalid(&join(path, key), "unexpected composite field"));
+        }
+    }
+    if fields.get("inset").is_some_and(|value| !value.is_boolean()) {
+        return Err(invalid(&join(path, "inset"), "expected a boolean"));
+    }
+    Ok(())
+}
+
+fn stroke_style(value: &Value, path: &str, types: &ReferenceKinds) -> Result<(), Error> {
+    if let Some(style) = value.as_str() {
+        return if matches!(
+            style,
+            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "outset" | "inset"
+        ) {
+            Ok(())
+        } else {
+            Err(invalid(path, "unknown stroke style"))
+        };
+    }
+    let fields = object(value, path, "expected a stroke style keyword or object")?;
+    let dash = fields
+        .get("dashArray")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid(&join(path, "dashArray"), "expected an array"))?;
+    if !matches!(
+        fields.get("lineCap").and_then(Value::as_str),
+        Some("butt" | "round" | "square")
+    ) {
+        return Err(invalid(
+            &join(path, "lineCap"),
+            "expected butt, round or square",
+        ));
+    }
+    if fields.len() != 2 {
+        return Err(invalid(path, "unexpected stroke style field"));
+    }
+    for (index, dimension) in dash.iter().enumerate() {
+        validate(
+            Kind::Dimension,
+            dimension,
+            &format!("{path}.dashArray[{index}]"),
+            types,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+pub(super) enum Projection {
+    Number(Number),
+    Text(String),
+    Json,
+}
+
+pub(super) fn project(kind: Kind, value: &Value, path: &str) -> Result<Projection, Error> {
+    Ok(match kind {
+        Kind::Color => Projection::Text(hex(rgba(value, path)?)),
+        Kind::Dimension | Kind::Duration => {
+            let (number, unit) = unit_value(kind, value, path)?;
+            Projection::Text(format!("{number}{unit}"))
+        }
+        Kind::FontFamily if value.is_string() => {
+            Projection::Text(value.as_str().unwrap_or_default().to_owned())
+        }
+        Kind::FontFamily => {
+            let names = families(value, path)?;
+            let css = names
+                .into_iter()
+                .map(css_family)
+                .collect::<Option<Vec<_>>>();
+            css.filter(|names| !names.is_empty())
+                .map_or(Projection::Json, |names| Projection::Text(names.join(", ")))
+        }
+        Kind::FontWeight => Projection::Number(weight(value, path)?),
+        Kind::Number => Projection::Number(number(value, path)?.clone()),
+        Kind::StrokeStyle | Kind::String if value.is_string() => {
+            Projection::Text(value.as_str().unwrap_or_default().to_owned())
+        }
+        _ => Projection::Json,
+    })
+}
+
+pub(super) fn number<'a>(value: &'a Value, path: &str) -> Result<&'a Number, Error> {
+    value
+        .as_number()
+        .filter(|number| number.as_f64().is_some_and(f64::is_finite))
+        .ok_or_else(|| invalid(path, "expected a finite number"))
+}
+
+fn interval(value: &Value, path: &str, label: &str) -> Result<f64, Error> {
+    value
+        .as_f64()
+        .filter(|number| (0.0..=1.0).contains(number))
+        .ok_or_else(|| invalid(path, format!("{label} must be between 0 and 1")))
+}
+
+fn unit_value<'a>(
+    kind: Kind,
+    value: &'a Value,
+    path: &str,
+) -> Result<(&'a Number, &'a str), Error> {
+    let fields = object(value, path, "expected an object with value and unit")?;
+    let unit = fields.get("unit").and_then(Value::as_str);
+    let unit = match (kind, unit) {
+        (Kind::Dimension, Some(unit @ ("px" | "rem")))
+        | (Kind::Duration, Some(unit @ ("ms" | "s"))) => unit,
+        (Kind::Dimension, _) => return Err(invalid(path, "dimension unit must be px or rem")),
+        _ => return Err(invalid(path, "duration unit must be ms or s")),
+    };
+    let number = fields
+        .get("value")
+        .and_then(Value::as_number)
+        .filter(|_| fields.len() == 2)
+        .ok_or_else(|| invalid(path, "expected only a numeric value and a unit"))?;
+    let magnitude = number
+        .as_f64()
+        .ok_or_else(|| invalid(path, "expected a finite value"))?;
+    if kind == Kind::Dimension && !(magnitude as f32).is_finite()
+        || unit == "s" && !(magnitude * 1000.0).is_finite()
+    {
+        return Err(invalid(
+            path,
+            "unit value is outside the .fret numeric range",
+        ));
+    }
+    Ok((number, unit))
+}
+
+pub(super) fn weight(value: &Value, path: &str) -> Result<Number, Error> {
+    if let Some(number) = value.as_number().filter(|number| {
+        number
+            .as_f64()
+            .is_some_and(|weight| (1.0..=1000.0).contains(&weight))
+    }) {
+        return Ok(number.clone());
+    }
+    let weight = match value.as_str() {
+        Some("thin" | "hairline") => 100,
+        Some("extra-light" | "ultra-light") => 200,
+        Some("light") => 300,
+        Some("normal" | "regular" | "book") => 400,
+        Some("medium") => 500,
+        Some("semi-bold" | "demi-bold") => 600,
+        Some("bold") => 700,
+        Some("extra-bold" | "ultra-bold") => 800,
+        Some("black" | "heavy") => 900,
+        Some("extra-black" | "ultra-black") => 950,
+        _ => {
+            return Err(invalid(
+                path,
+                "expected a font weight from 1 to 1000 or a weight keyword",
+            ));
+        }
+    };
+    Ok(Number::from(weight))
+}
+
+fn families<'a>(value: &'a Value, path: &str) -> Result<Vec<&'a str>, Error> {
+    let single = std::slice::from_ref(value);
+    let names = value.as_array().map_or(single, Vec::as_slice);
+    names
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| invalid(path, "expected a font name or an array of font names"))
+        })
+        .collect()
+}
+
+fn css_family(name: &str) -> Option<String> {
+    if name.trim() == name && !name.contains(',') && !name.starts_with(['\'', '"']) {
+        Some(name.to_owned())
+    } else {
+        ['"', '\'']
+            .into_iter()
+            .find(|&quote| !name.contains(quote))
+            .map(|quote| format!("{quote}{name}{quote}"))
+    }
+}
+
+pub(super) fn read_family(mut text: &str, array: bool, path: &str) -> Result<Value, Error> {
+    let mut families = Vec::new();
+    loop {
+        text = text.trim_start();
+        let (name, rest) = if let Some(quote @ ('"' | '\'')) = text.chars().next() {
+            let (name, rest) = text[1..]
+                .split_once(quote)
+                .ok_or_else(|| invalid(path, "unterminated font family quote"))?;
+            (name, rest.trim_start())
+        } else {
+            let end = text.find(',').unwrap_or(text.len());
+            (text[..end].trim_end(), &text[end..])
+        };
+        if name.trim().is_empty() {
+            return Err(invalid(path, "expected a font family name"));
+        }
+        families.push(Value::String(name.to_owned()));
+        if rest.is_empty() {
+            break;
+        }
+        text = rest
+            .strip_prefix(',')
+            .ok_or_else(|| invalid(path, "expected a comma after the font family"))?;
+    }
+    if array || families.len() > 1 {
+        Ok(Value::Array(families))
+    } else {
+        families
+            .pop()
+            .ok_or_else(|| invalid(path, "expected a font family name"))
+    }
+}
+
+pub(super) fn rgba(value: &Value, path: &str) -> Result<[u8; 4], Error> {
+    if let Some(hex) = value.as_str() {
+        return parse_hex(hex).ok_or_else(|| invalid(path, "expected #rrggbb or #rrggbbaa"));
+    }
+    let fields = object(value, path, "expected a structured color")?;
+    let space = match fields.get("colorSpace").and_then(Value::as_str) {
+        Some(space @ ("srgb" | "srgb-linear" | "display-p3")) => space,
+        _ => {
+            return Err(invalid(
+                path,
+                "expected the srgb, srgb-linear, or display-p3 color space",
+            ));
+        }
+    };
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "colorSpace" | "components" | "alpha" | "hex"))
+    {
+        return Err(invalid(path, "unexpected color field"));
+    }
+    let components = fields
+        .get("components")
+        .and_then(Value::as_array)
+        .filter(|components| components.len() == 3)
+        .ok_or_else(|| invalid(path, "expected three color components"))?;
+    let mut rgb = [0.0; 3];
+    for (channel, component) in rgb.iter_mut().zip(components) {
+        if component.as_str() != Some("none") {
+            *channel = interval(component, path, "color component")?;
+        }
+    }
+    let alpha = fields
+        .get("alpha")
+        .map(|alpha| interval(alpha, path, "alpha"))
+        .transpose()?
+        .unwrap_or(1.0);
+    let fallback = fields
+        .get("hex")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|hex| hex.len() == 7)
+                .and_then(parse_hex)
+                .ok_or_else(|| invalid(path, "hex fallback must be #rrggbb"))
+        })
+        .transpose()?;
+    let [r, g, b] = match (space, fallback) {
+        ("srgb", _) => rgb.map(byte_channel),
+        (_, Some([r, g, b, _])) => [r, g, b],
+        ("srgb-linear", None) => rgb.map(|channel| byte_channel(linear_to_srgb(channel))),
+        _ => {
+            // Display P3 and sRGB share a D65 white point. Transform between
+            // their linear primaries, then clip to the destination gamut.
+            let [r, g, b] = rgb.map(srgb_to_linear);
+            [
+                1.2249401763 * r - 0.2249401763 * g,
+                -0.0420569547 * r + 1.0420569547 * g,
+                -0.0196375546 * r - 0.0786360456 * g + 1.0982736001 * b,
+            ]
+            .map(|channel| byte_channel(linear_to_srgb(channel.clamp(0.0, 1.0))))
+        }
+    };
+    Ok([r, g, b, byte_channel(alpha)])
+}
+
+pub(super) fn linear_to_srgb(linear: f64) -> f64 {
+    if linear <= 0.0031308 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_linear(channel: f64) -> f64 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(super) fn edited_color(rgba: [u8; 4], previous: [u8; 4], original: &Value) -> Value {
+    if rgba == previous {
+        return original.clone();
+    }
+    let Some(mut fields) = original
+        .as_object()
+        .filter(|fields| fields.contains_key("colorSpace"))
+        .cloned()
+    else {
+        return color_json(rgba);
+    };
+    let space = fields["colorSpace"].as_str().unwrap_or_default();
+    let [r, g, b, a] = rgba;
+    if rgba[..3] != previous[..3] {
+        // For Display P3, the original components jointly determine the sRGB
+        // channels. An edit to the projected color updates its sRGB fallback.
+        if space != "display-p3"
+            && let Some(components) = fields.get_mut("components").and_then(Value::as_array_mut)
+        {
+            let linear = original["colorSpace"] == "srgb-linear";
+            for (index, component) in components.iter_mut().take(3).enumerate() {
+                if rgba[index] != previous[index] {
+                    let channel = f64::from(rgba[index]) / 255.0;
+                    *component = json!(if linear {
+                        srgb_to_linear(channel)
+                    } else {
+                        channel
+                    });
+                }
+            }
+        }
+        fields.insert("hex".into(), json!(hex([r, g, b, 255])));
+    }
+    if a != previous[3] {
+        fields.insert("alpha".into(), json!(f64::from(a) / 255.0));
+    }
+    Value::Object(fields)
+}
+
+fn parse_hex(hex: &str) -> Option<[u8; 4]> {
+    let digits = hex.strip_prefix('#')?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    Some(match digits.len() {
+        6 => (value << 8 | 0xff).to_be_bytes(),
+        8 => value.to_be_bytes(),
+        _ => return None,
+    })
+}
+
+pub(super) fn hex([r, g, b, a]: [u8; 4]) -> String {
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+pub(super) fn byte_channel(component: f64) -> u8 {
+    (component * 255.0).round() as u8
+}
+
+pub(super) fn color_json([r, g, b, a]: [u8; 4]) -> Value {
+    let components = [r, g, b].map(|channel| f64::from(channel) / 255.0);
+    let fallback = hex([r, g, b, 255]);
+    let mut color = json!({ "colorSpace": "srgb", "components": components, "hex": fallback });
+    if a != 255 {
+        color["alpha"] = json!(f64::from(a) / 255.0);
+    }
+    color
+}

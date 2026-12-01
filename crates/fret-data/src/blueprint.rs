@@ -49,6 +49,8 @@ data_records! {
         pub channel: Option<VectorChannel>,
         /// A declaration owned by a template instance.
         pub instance_local: bool,
+        /// The declaring `state` node for an instance-local access, even when forwarded through a parameter or slot.
+        pub local_declaration: Option<SourceSpan>,
     }
     [Clone, PartialEq, Eq, Default] pub struct BlueprintManifest {
         pub read_paths: Vec<ManifestEntry>, pub write_paths: Vec<ManifestEntry>, pub actions: Vec<ManifestEntry>,
@@ -167,6 +169,21 @@ impl UiBlueprint {
             let local = self.canonical_name(file, name);
             if is_local(&local) { (local, PathOrigin::Local) } else { (Cow::Borrowed(name), PathOrigin::Host) }
         };
+    }
+
+    /// Stable owner name for instance-local state. Imported private templates include
+    /// their source URI because several files may declare the same private name.
+    pub fn template_owner<'a>(&self, template: &'a BlueprintNode) -> Option<Cow<'a, str>> {
+        if template.tag != "template" {
+            return None;
+        }
+        let name = self.qualified(template).ok()?;
+        match self.source(template.span.file_id) {
+            Some(source) if !template.exported && source.file_id != 0 => {
+                Some(Cow::Owned(format!("{}#{name}", source.uri)))
+            }
+            _ => Some(name),
+        }
     }
 
     pub(crate) fn attach_error_source(&self, error: BlueprintError) -> BlueprintError {
@@ -550,6 +567,10 @@ accessors! {
         let string = match raw { RawKind::String(text) => Some(text.as_ref()), _ => None };
         let is_quoted = entry.value.quoted;
         let unit = match entry.annotation.as_deref().unwrap_or_default() {
+            "string" => {
+                let text = string.filter(|_| is_quoted && role == Value);
+                return need(text, span, "expected a quoted string").map(|text| Literal(V::Str(text.into())));
+            }
             "t" => {
                 let key = string.filter(|key| matches!(role, Code | Value) && !key.trim().is_empty());
                 return need(key, span, "expected a translation key").map(|key| Localize(key.into()));

@@ -1,0 +1,58 @@
+style ".studio-inspector-section" {
+    width "100%"
+    flex-direction "column"
+    bg $surface.raised
+}
+export style ".studio-panel-header" {
+    height $control.height
+    flex-shrink 0
+    align-items center
+    gap $space.lg
+    padding-start $space.lg
+    padding-end $space.lg
+    border-bottom-width 1
+    border-color $border.subtle
+    bg $surface.elevated
+}
+export style ".studio-panel-title" {
+    width 0
+    flex-grow 1
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 600
+    line-height 20
+    color $text.primary
+    wrap #false
+    text-overflow ellipsis
+}
+style ".studio-inspector-toggle" {
+    width 0
+    height "100%"
+    flex-grow 1
+    align-items center
+    gap $space.sm
+    radius $radius.sm
+}
+style ".studio-inspector-toggle:hover" { bg $surface.hover; }
+style ".studio-inspector-toggle:active" { bg $surface.pressed; }
+style ".studio-inspector-toggle:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+
+export template "InspectorSection" {
+    param label "Inspector"
+    param expanded
+
+    box id=section part=section class=studio-inspector-section ...rest {
+        box id=header part=header class=studio-panel-header {
+            toggle id=toggle part=toggle class=studio-inspector-toggle role=checkbox aria-label="Show {label}" \
+                bind:checked="{expanded}" cue-click="@fret-ui/studio/cues/click" haptic=light {
+                icon "M9 18l6-6-6-6" id=disclosure stroke-width=2 width=16 height=16 flex-shrink=0 \
+                    rotation="{expanded ? 1.570796 : 0}" color=$text.secondary pointer-filter=ignore-tree
+                text id=title part=title class=studio-panel-title value="{label}" pointer-filter=ignore-tree
+            }
+            slot tools id=slot-tools
+        }
+        box id=body part=body display="{expanded ? 'flex' : 'none'}" flex-direction=column {
+            slot default id=slot-default
+        }
+    }
+}

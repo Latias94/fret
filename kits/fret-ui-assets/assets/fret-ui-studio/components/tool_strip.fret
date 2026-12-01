@@ -1,0 +1,58 @@
+style ".studio-tool-strip" {
+    width "100%"
+    height 32
+    flex-shrink 0
+    align-items center
+    gap $space.lg
+    padding-start $space.sm
+    padding-end $space.lg
+    border-bottom-width 1
+    border-color $border.subtle
+    bg $surface.elevated
+}
+style ".studio-tool-list" { width 0; height "100%"; min-width 0; flex-grow 1; align-items center; gap $space.xs; }
+style ".studio-tool-button" {
+    height 24
+    flex-shrink 0
+    align-items center
+    gap $space.sm
+    padding-start $space.md
+    padding-end $space.md
+    radius $radius.sm
+    color $text.secondary
+}
+style ".studio-tool-button:hover" { bg $surface.hover; color $text.primary; }
+style ".studio-tool-button:active" { bg $surface.pressed; }
+style ".studio-tool-button:selected" { bg $accent.subtle; color $text.primary; }
+style ".studio-tool-button:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-tool-button:disabled" { color $text.disabled; }
+style ".studio-tool-label" {
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+    color $text.primary
+    wrap #false
+}
+style ".studio-tool-label:disabled" { color $text.disabled; }
+
+export template "ToolStrip" {
+    param label "Viewport tools"
+    param tools #null
+    param active_key #null
+    param on_activate "fret-ui-studio.tools.activate"
+
+    box id=tool-strip part=toolbar class=studio-tool-strip aria-label="{label}" ...rest {
+        scroll_view id=tools part=tools class=studio-tool-list focusable=#false scroll-axis=horizontal {
+            for id=tool-items item=tool in="{tools}" key=id {
+                button id=activate part=tool class=studio-tool-button aria-label="{tool.label}" \
+                    selected="{tool.id == active_key}" disabled="{tool.disabled == true}" on-click="{on_activate}" arg="{tool.id}" {
+                    if "{tool.icon != null}" id=has-icon {
+                        icon id=tool-icon path="{tool.icon}" width=16 height=16 color=$text.secondary pointer-filter=ignore-tree
+                    }
+                    text id=label part=label class=studio-tool-label value="{tool.label}" pointer-filter=ignore-tree
+                }
+            }
+        }
+        slot trailing id=slot-trailing
+    }
+}

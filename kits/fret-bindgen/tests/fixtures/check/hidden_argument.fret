@@ -1,0 +1,2 @@
+template Card { param label: string = ""; text "{label}"; }
+template Main { if "false" { use Card lable="typo"; }; }

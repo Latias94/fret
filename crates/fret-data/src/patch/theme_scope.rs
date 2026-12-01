@@ -48,6 +48,24 @@ impl ThemeScope {
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.frames().filter_map(|frame| frame.named.as_deref())
     }
+
+    pub(super) fn find_path(
+        &self,
+        store: &DataStore,
+        namespace: &MountId,
+        name: &str,
+    ) -> Option<PathId> {
+        self.frames()
+            .find_map(|frame| frame.tokens.get(name).copied())
+            .or_else(|| {
+                store.find_path(&namespace.qualify(&theme_token_name(self.id()?, "named", name)))
+            })
+            .or_else(|| store.find_path(&namespace.qualify(name)))
+    }
+}
+
+fn theme_token_name(scope: InstanceId, layer: &str, name: &str) -> SmolStr {
+    format_smolstr!("$theme::{}::{layer}::{name}", scope.0)
 }
 
 /// Authored opener paths and guard results for one expansion of a template, row, or slot.
@@ -363,7 +381,7 @@ impl Expansion<'_> {
         span: Span,
     ) -> Checked<PathId> {
         // The mount namespace already belongs to one tree and presenting surface.
-        let qualified = format_smolstr!("$theme::{}::{layer}::{name}", scope.0);
+        let qualified = theme_token_name(scope, layer, name);
         self.program.intern(
             self.store,
             Some(self.namespace),

@@ -1,0 +1,80 @@
+style ".app-tooltip" {
+    flex-direction column
+    align-items start
+    gap $space.xs
+}
+
+style ".app-tooltip-trigger" {
+    min-height 28
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    align-items center
+    gap $space.xs
+    bg $surface.raised
+    border-width 1
+    border-color $border.subtle
+    rim-color $rim.highlight
+    radius $radius.sm
+}
+
+style ".app-tooltip-trigger:hover" { border-color $border.strong; }
+style ".app-tooltip-trigger:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-tooltip-label" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+    pointer-filter ignore-tree
+}
+style ".app-tooltip-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
+
+style ".app-tooltip-panel" {
+    flex-direction column
+    max-width 240
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.sm
+    pointer-filter ignore-tree
+}
+
+style ".app-tooltip-message" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
+export template Tooltip {
+    param open #false
+    param presentation "tooltip"
+    param placement "above-center"
+    param trigger_label "Help"
+    param message ""
+    param on_show #null
+    param on_hide #null
+    box id=tooltip part=root class=app-tooltip ...rest {
+        box id=tooltip-anchor part=anchor on-pointer-enter="{on_show}" on-pointer-leave="{on_hide}" {
+            slot trigger id=slot-trigger {
+                box id=tooltip-trigger part=trigger class=app-tooltip-trigger focusable=#true \
+                    labelled-by="#tooltip-label" described-by="#tooltip-message" {
+                    icon "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 16v-4m0-4h.01" stroke-width=2 class=app-tooltip-icon
+                    text id=tooltip-label part=label class=app-tooltip-label value="{trigger_label}"
+                }
+            }
+        }
+        if "{presentation != 'embedded' || open}" id=tooltip-present {
+            box id=tooltip-panel part=panel class=app-tooltip-panel \
+                layer="{presentation == 'embedded' ? null : 'tooltip'}" open="{open}" \
+                anchor="{presentation == 'embedded' ? null : '#tooltip-anchor'}" placement="{placement}" {
+                slot body id=slot-body {
+                    text id=tooltip-message part=message class=app-tooltip-message value="{message}"
+                }
+            }
+        }
+    }
+}

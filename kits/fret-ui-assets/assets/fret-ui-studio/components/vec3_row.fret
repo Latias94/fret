@@ -1,0 +1,31 @@
+import "property_row.fret"
+import "scrub_number.fret"
+
+style ".studio-vec3-row" { width "100%"; }
+style ".studio-vec3-axes" { width "100%"; min-width 0; align-items center; gap $space.sm; }
+
+export template "Vec3Row" {
+    param label "Position"
+    param label_width "34%"
+    param x
+    param y
+    param z
+    param step #null
+    param precision 2
+    param drag_speed 0.01
+
+    box id=vec3-row part=vector class=studio-vec3-row ...rest {
+        use "PropertyRow" id=property-row label="{label}" label_width="{label_width}" {
+            slot control {
+                box id=axes part=axes class=studio-vec3-axes {
+                    use "ScrubNumber" id=scrub-x label="X" axis=x width=0 flex-grow=1 \
+                        accessible_name="{label} X" target="{x}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
+                    use "ScrubNumber" id=scrub-y label="Y" axis=y width=0 flex-grow=1 \
+                        accessible_name="{label} Y" target="{y}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
+                    use "ScrubNumber" id=scrub-z label="Z" axis=z width=0 flex-grow=1 \
+                        accessible_name="{label} Z" target="{z}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
+                }
+            }
+        }
+    }
+}

@@ -22,6 +22,7 @@ fn path(name: &str) -> PathId {
         "$2d::size" => PathId(5),
         "$space.lg" | "items" | "vector" => PathId(6),
         "$font.size-md" | "obj.flag" => PathId(7),
+        "$design::palette.gray-500" | "$font.size-2xl" => PathId(8),
         _ => panic!("unexpected path {name}"),
     }
 }
@@ -103,6 +104,14 @@ fn accepts_digits_in_token_segments_without_changing_numeric_subtraction() {
     assert_eq!(template("{$color-500}"), CompiledExpr::Direct(PathId(3)));
     assert_eq!(template("{$space.2}"), CompiledExpr::Direct(PathId(4)));
     assert_eq!(expression("$2d::size"), CompiledExpr::Direct(PathId(5)));
+    assert_eq!(
+        template("{$design::palette.gray-500}"),
+        CompiledExpr::Direct(PathId(8))
+    );
+    assert_eq!(
+        template("{$font.size-2xl}"),
+        CompiledExpr::Direct(PathId(8))
+    );
 }
 
 #[test]
@@ -114,8 +123,8 @@ fn subtracts_from_dotted_tokens_and_preserves_length_units() {
     values[7] = Measure(Length::Px(6.0));
     assert_eq!(expression("$font.size-md"), CompiledExpr::Direct(PathId(7)));
     for (source, expected) in [
-        ("{$space.lg-4}", Measure(Length::Px(8.0))),
-        ("$space.lg-2.5", Measure(Length::Px(9.5))),
+        ("{$space.lg -4}", Measure(Length::Px(8.0))),
+        ("$space.lg- 2.5", Measure(Length::Px(9.5))),
         ("$space.lg + $font.size-md", Measure(Length::Px(18.0))),
         ("$space.lg / $font.size-md", F64(2.0)),
         ("$space.lg % $font.size-md", Measure(Length::Px(0.0))),

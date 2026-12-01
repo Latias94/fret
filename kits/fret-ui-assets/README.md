@@ -1,0 +1,52 @@
+# fret-ui-assets
+
+Embed the official `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons` packages with
+`BuiltinAssetProvider`. The provider serves static bytes through `fret_data::asset::AssetProvider`.
+The crate builds from its own `assets/` directory, and applications can load these packages
+without a registry directory at runtime.
+
+```rust
+use fret_data::asset::{AssetProvider, load_blueprint};
+use fret_ui_assets::BuiltinAssetProvider;
+
+let mut assets = BuiltinAssetProvider::new();
+let uri = assets.package_roots().resolve("@fret-ui/app/gallery.fret")?;
+let gallery = load_blueprint(&mut assets, &uri)?;
+let manifest_json = assets.manifest().to_json()?;
+```
+
+Import a matching theme alongside the App or Studio catalog. Compile with
+`fret_widgets::WIDGET_TAGS` and the external table and grid tags required by the package.
+To substitute assets, use a `CompositeAssetProvider` with a memory or filesystem provider
+first and `BuiltinAssetProvider` as the fallback. Register the same package root in the
+overlay when replacing files in an embedded package.
+
+## Icons
+
+The catalog exports named SVG paths and the `Icon` template. Icons default to 16 logical
+pixels, with a 1.5-unit stroke inside a 24 × 24 view box and round caps and joins. Set
+`color` with a token or a `(color)"#rrggbb"` literal, or override `icon.default-color` in
+a subtree. Imports with aliases qualify both the template and the corresponding tokens.
+
+```kdl
+import "@fret-ui/icons/index.fret"
+
+template Main {
+    use Icon path=$icon.search
+    box {
+        tokens { icon.default-color "#2563eb"; }
+        use Icon path=$icon.check size=24.0 aria-label="Complete"
+    }
+}
+```
+
+## Bundle manifest
+
+Schema version 1 describes each package, its required external kits, and its assets in
+canonical URI order. Each asset carries a SHA-256 hex digest, a byte count, and a revision
+derived from the first eight digest bytes in big-endian order. `sprite_uris` covers both
+images and atlas descriptors. `cue_uris` also lists logical cues for which the application
+supplies audio or haptics. The provider serves the files listed in `assets`.
+
+When updating a registry, copy the new source bytes to the matching crate-local asset
+directory. The parity suite checks both file lists and exact bytes.

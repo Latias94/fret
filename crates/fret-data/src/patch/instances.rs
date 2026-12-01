@@ -30,17 +30,36 @@ pub(super) struct InstanceKey {
 #[derive(Debug, Default)]
 pub(super) struct Instances {
     ids: FxHashMap<InstanceKey, InstanceId>,
+    owners: FxHashMap<InstanceId, SmolStr>,
     values: FxHashMap<InstanceId, FxHashMap<SmolStr, (Option<LocalKind>, PathId)>>,
 }
 
 impl Instances {
-    pub fn preserve(&mut self, previous: &Self, key: InstanceKey) -> InstanceId {
+    pub fn preserve(
+        &mut self,
+        previous: &Self,
+        key: InstanceKey,
+        owner: Option<&str>,
+    ) -> InstanceId {
         let instance = previous
             .ids
             .get(&key)
             .copied()
+            .filter(|&instance| previous.owner(instance) == owner)
             .unwrap_or_else(|| InstanceId(next_id()));
-        *self.ids.entry(key).or_insert(instance)
+        let instance = *self.ids.entry(key).or_insert(instance);
+        if let Some(owner) = owner {
+            self.set_owner(instance, owner);
+        }
+        instance
+    }
+
+    pub fn set_owner(&mut self, instance: InstanceId, template: &str) {
+        self.owners.insert(instance, template.into());
+    }
+
+    pub fn owner(&self, instance: InstanceId) -> Option<&str> {
+        self.owners.get(&instance).map(SmolStr::as_str)
     }
 
     pub fn get(&self, instance: InstanceId, name: &str) -> Option<(Option<LocalKind>, PathId)> {

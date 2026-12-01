@@ -27,7 +27,7 @@ pub(super) struct ManifestBody {
     sites: Vec<SiteEntry>,
     calls: Vec<Call>,
     parameters: SmallVec<[Parameter; 4]>,
-    state: FxHashSet<SmolStr>,
+    state: FxHashMap<SmolStr, Span>,
     implicit_parameters: bool,
     forwards_rest: bool,
     rest_nodes: SmallVec<[usize; 4]>,
@@ -107,6 +107,13 @@ struct Incoming {
 }
 
 type IncomingCalls = FxHashMap<usize, SmallVec<[Incoming; 2]>>;
+
+#[derive(Clone, Copy)]
+enum ManifestScope {
+    Entry(usize),
+    LegacyDocument(Option<usize>),
+    Document,
+}
 
 impl ManifestGraph {
     pub(super) fn declare(
@@ -203,7 +210,7 @@ impl ManifestBody {
             });
         }
         for node in template.iter().filter(|node| node.tag == "state") {
-            self.state.insert(node.name()?.into());
+            self.state.insert(node.name()?.into(), node.span);
         }
         self.implicit_parameters = self.parameters.is_empty() && !forwards_rest;
         self.forwards_rest = forwards_rest;
@@ -457,35 +464,52 @@ impl CompiledModule {
     }
 
     pub(super) fn reachable_manifest(&self, template: &str) -> Parsed<BlueprintManifest> {
+        if !self.is_entry_template(template) {
+            return Err(invalid(
+                Span::default(),
+                format!("unknown template `{template}`"),
+            ));
+        }
         let root = self
             .templates
             .get(template)
             .and_then(Template::index)
             .ok_or_else(|| invalid(Span::default(), format!("unknown template `{template}`")))?;
         let reachable = self.manifest.reachable(root);
-        Ok(self.describe(reachable.into_iter(), Some(root), false))
+        Ok(self.describe(reachable.into_iter(), ManifestScope::Entry(root)))
     }
 
     pub(super) fn document_manifest(&self) -> BlueprintManifest {
         let root = self.templates.get("Main").and_then(Template::index);
-        self.describe(0..self.manifest.bodies.len(), root, true)
+        self.describe(
+            0..self.manifest.bodies.len(),
+            ManifestScope::LegacyDocument(root),
+        )
+    }
+
+    /// Describes every compiled template, its default invocation, and all global declarations.
+    pub fn manifest_all(&self) -> Result<BlueprintManifest, crate::BlueprintError> {
+        Ok(self.describe(0..self.manifest.bodies.len(), ManifestScope::Document))
     }
 
     fn describe(
         &self,
         bodies: impl Iterator<Item = usize> + Clone,
-        root: Option<usize>,
-        document: bool,
+        scope: ManifestScope,
     ) -> BlueprintManifest {
-        let incoming = self
-            .manifest
-            .incoming(bodies.clone(), root.filter(|_| !document));
-        let mut trace = actions::Trace::new(self, &incoming, document, root.filter(|_| document));
+        let incoming = self.manifest.incoming(
+            bodies.clone(),
+            match scope {
+                ManifestScope::Entry(root) => Some(root),
+                _ => None,
+            },
+        );
+        let mut trace = actions::Trace::new(self, &incoming, scope);
         let mut out = BlueprintManifest {
             assets: self.manifest.imports.clone(),
             ..BlueprintManifest::default()
         };
-        if document {
+        if matches!(scope, ManifestScope::LegacyDocument(_)) {
             out.templates.extend(
                 self.manifest
                     .bodies
@@ -511,5 +535,6 @@ fn site(name: &str, span: Span) -> ManifestEntry {
         span,
         channel: None,
         instance_local: false,
+        local_declaration: None,
     }
 }

@@ -1,0 +1,43 @@
+style ".app-checkbox" {
+    min-height $control.height
+    align-items center
+    gap $space.sm
+    padding-start $space.xs
+    padding-end $space.xs
+    radius $radius.sm
+    cursor pointer
+    cue-value-change "@fret-ui/app/cues/click" haptic=light
+}
+style ".app-checkbox:hover" { bg $accent.subtle; }
+style ".app-checkbox:active" { bg $surface.elevated; }
+style ".app-checkbox:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-checkbox:disabled" { opacity 0.5; cursor auto; }
+
+style ".app-checkbox-mark" {
+    width 16
+    height 16
+    flex-shrink 0
+    align-items center
+    justify-content center
+    border-width 1
+    border-color $border.strong
+    bg $surface.input
+    radius $radius.sm
+    pointer-filter ignore-tree
+}
+style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
+style ".app-checkbox-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }
+
+export template Checkbox {
+    param checked
+    param label "Show grid"
+    toggle id=checkbox part=control class=app-checkbox role=checkbox labelled-by="#checkbox-label" bind:checked="{checked}" ...rest {
+        box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{$self.checked != false}" {
+            if "{$self.checked != false}" id=checkbox-mark-visible {
+                icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{$self.checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
+            }
+        }
+        text id=checkbox-label part=label class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
+    }
+}

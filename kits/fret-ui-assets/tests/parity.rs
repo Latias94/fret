@@ -1,0 +1,597 @@
+use std::{collections::BTreeSet, fmt::Write, fs, path::Path, sync::Arc};
+
+use fret_core::{
+    NodeId, NodeKind, UiTree,
+    layout::{Length, ViewportMetrics},
+    paint::PaintCache,
+    text::TextLayoutCache,
+};
+use fret_data::{
+    BlueprintError, DataStore, UiBlueprint,
+    asset::{
+        AssetBytes, AssetProvider, AssetStatus, CompositeAssetProvider, LoadOutcome,
+        MemoryAssetProvider, load_blueprint,
+    },
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    patch::{CustomTagSpec, MountOptions},
+};
+use fret_grid::DATA_GRID_TAG;
+use fret_render::{
+    Color, DrawCmd, DrawList, GlyphRunSource, IconStyle, Rect, StrokeLineCap, StrokeLineJoin,
+};
+use fret_table::DATA_TABLE_TAG;
+use fret_ui_assets::{AssetBundleManifest, AssetKind, BuiltinAssetProvider, PackageManifest};
+use fret_widgets::WIDGET_TAGS;
+
+#[path = "../build/classification.rs"]
+mod classification;
+#[path = "../build/sha256.rs"]
+mod sha256;
+
+const ICONS: &str = "@fret-ui/icons/index.fret";
+
+fn tags() -> Vec<CustomTagSpec> {
+    WIDGET_TAGS
+        .iter()
+        .copied()
+        .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
+        .collect()
+}
+
+fn load(assets: &mut dyn AssetProvider, name: &str) -> Result<UiBlueprint, BlueprintError> {
+    let uri = assets.package_roots().resolve(name).unwrap();
+    match load_blueprint(assets, &uri)? {
+        LoadOutcome::Ready(source) => Ok(source),
+        LoadOutcome::Pending { uris, .. } => panic!("{name} unexpectedly pending: {uris:?}"),
+    }
+}
+
+fn embedded(assets: &mut BuiltinAssetProvider, uri: &str) -> (&'static [u8], u64) {
+    match assets.fetch(uri) {
+        AssetStatus::Ready {
+            bytes: AssetBytes::Static(bytes),
+            rev,
+        } => (bytes, rev),
+        _ => panic!("expected static asset {uri}"),
+    }
+}
+
+fn compare_tree(assets: &mut BuiltinAssetProvider, package: &PackageManifest, root: &Path) {
+    fn walk(root: &Path, dir: &Path, uris: &mut BTreeSet<String>, package_id: &str) {
+        for entry in fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(root, &path, uris, package_id);
+            } else {
+                assert!(kind.is_file(), "{} must be a regular file", path.display());
+                let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+                uris.insert(format!("{package_id}/{}", relative.replace('\\', "/")));
+            }
+        }
+    }
+
+    let mut expected = BTreeSet::new();
+    walk(root, root, &mut expected, &package.package_id);
+    assert!(
+        package.assets.iter().map(|asset| &asset.uri).eq(&expected),
+        "asset paths differ for {} in {}. Expected {expected:?}",
+        package.package_id,
+        root.display(),
+    );
+    for uri in expected {
+        let relative = assets.package_roots().resolve(&uri).unwrap();
+        let file = root.join(relative.rel_path());
+        let bytes = fs::read(&file).unwrap();
+        assert!(
+            embedded(assets, &uri).0 == bytes,
+            "{uri} differs from {}",
+            file.display(),
+        );
+    }
+}
+
+#[test]
+fn bundled_files_are_exact_copies() {
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = crate_root.join("../..");
+    let source = repo_root.join("registries");
+    let mut assets = BuiltinAssetProvider::new();
+    for package in &assets.manifest().packages {
+        let name = package.package_id[1..].replace('/', "-");
+        compare_tree(&mut assets, package, &crate_root.join("assets").join(&name));
+        if source.is_dir() {
+            compare_tree(&mut assets, package, &source.join(&name));
+        }
+    }
+    if source.is_dir() {
+        for license in ["LICENSE-APACHE", "LICENSE-MIT"] {
+            assert_eq!(
+                fs::read(crate_root.join(license)).unwrap(),
+                fs::read(repo_root.join(license)).unwrap(),
+                "{license}",
+            );
+        }
+    }
+}
+
+#[test]
+fn sha256_matches_known_vectors() {
+    let vectors: &[(&[u8], &str)] = &[
+        (
+            b"",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+        (
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno\
+              ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+        ),
+    ];
+    for &(bytes, expected) in vectors {
+        assert_eq!(sha256::hex(sha256::digest(bytes)), expected);
+    }
+}
+
+#[test]
+fn manifest_describes_the_static_bytes_and_revisions() {
+    let mut assets = BuiltinAssetProvider::new();
+    let manifest = assets.manifest();
+    assert_eq!(manifest.schema_version, 1);
+    assert_eq!(manifest.bundle_id, "fret-ui-assets");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+    let json = manifest.to_json().unwrap();
+    assert_eq!(
+        json,
+        BuiltinAssetProvider::default()
+            .manifest()
+            .to_json()
+            .unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<AssetBundleManifest>(&json).unwrap(),
+        *manifest
+    );
+
+    let packages = [
+        ("@fret-ui/app", &["fret-grid", "fret-table"][..]),
+        ("@fret-ui/icons", &[][..]),
+        ("@fret-ui/studio", &["fret-grid"][..]),
+    ];
+    assert_eq!(
+        assets.package_roots().iter().collect::<Vec<_>>(),
+        packages.map(|(id, _)| id)
+    );
+    assert_eq!(manifest.packages.len(), packages.len());
+    for (package, (id, required_kits)) in manifest.packages.iter().zip(packages) {
+        assert_eq!(package.package_id, id);
+        assert_eq!(package.required_kits, required_kits);
+        assert!(
+            package
+                .assets
+                .windows(2)
+                .all(|pair| pair[0].uri < pair[1].uri)
+        );
+        for entry in &package.assets {
+            let uri = assets.package_roots().resolve(&entry.uri).unwrap();
+            assert_eq!(uri.package_id(), Some(id));
+            assert_eq!(uri.as_str(), entry.uri);
+            let (bytes, revision) = embedded(&mut assets, &entry.uri);
+            assert_eq!(bytes.len(), entry.byte_len, "{uri}");
+            let digest = sha256::digest(bytes);
+            assert_eq!(entry.content_hash, sha256::hex(digest), "{uri}");
+            assert_eq!(entry.revision, sha256::revision(digest), "{uri}");
+            assert_eq!(assets.revision(&entry.uri), Some(revision), "{uri}");
+            assert_eq!(revision, entry.revision, "{uri}");
+            if entry.uri.ends_with(".fret") {
+                assert_eq!(entry.kind, AssetKind::Blueprint);
+            }
+        }
+    }
+
+    let (bytes, revision) = embedded(&mut assets, ICONS);
+    let uri = assets.package_roots().resolve(ICONS).unwrap();
+    assets.release(&uri);
+    let (same, same_revision) = embedded(&mut assets, "@fret-ui//icons/./index.fret");
+    assert!(std::ptr::eq(bytes, same));
+    assert_eq!(revision, same_revision);
+    assert_eq!(assets.revision(ICONS), Some(revision));
+    let missing = "@fret-ui/icons/missing.fret";
+    assert!(matches!(assets.fetch(missing), AssetStatus::NotFound));
+    assert_eq!(assets.revision(missing), None);
+    let outside = "@fret-ui/icons/../app/index.fret";
+    assert!(matches!(assets.fetch(outside), AssetStatus::Error(_)));
+    assert_eq!(assets.revision(outside), None);
+}
+
+#[test]
+fn manifest_revision_is_a_lossless_decimal_string() {
+    let mut entry = BuiltinAssetProvider::new().manifest().packages[0].assets[0].clone();
+    entry.revision = u64::MAX;
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["revision"].as_str(), Some("18446744073709551615"));
+    assert_eq!(
+        serde_json::from_value::<fret_ui_assets::AssetEntry>(json).unwrap(),
+        entry
+    );
+}
+
+#[test]
+fn atlas_and_cue_assets_are_classified_by_name_and_reference() {
+    let builtin = BuiltinAssetProvider::new();
+    let roots = builtin.package_roots();
+    let uri = roots
+        .resolve("@fret-ui/app/components/feedback.fret")
+        .unwrap();
+    let mut cues = BTreeSet::new();
+    classification::record_document_cues(
+        br#"
+        style "button" { cue-click "../sounds/click.bin"; }
+        template Main { button cue-click="../sounds/press.bin"; }
+        keyframes motion { at 0 { cue "@fret-ui/studio/media/bump.bin"; }; }
+        "#,
+        &uri,
+        roots,
+        &mut cues,
+    )
+    .unwrap();
+    assert_eq!(
+        cues.iter().map(|uri| uri.as_str()).collect::<Vec<_>>(),
+        [
+            "@fret-ui/app/sounds/click.bin",
+            "@fret-ui/app/sounds/press.bin",
+            "@fret-ui/studio/media/bump.bin",
+        ]
+    );
+    for uri in cues {
+        assert_eq!(classification::asset_kind(uri.rel_path(), true), "Cue");
+    }
+    for file in ["tiles_atlas.json", "tiles.atlas.json"] {
+        assert_eq!(classification::asset_kind(file, false), "Atlas");
+    }
+    for file in [
+        "click.ogg",
+        "click.wav",
+        "click.mp3",
+        "click.flac",
+        "rumble.cue",
+    ] {
+        assert_eq!(classification::asset_kind(file, false), "Cue");
+    }
+}
+
+#[test]
+fn every_embedded_blueprint_compiles() {
+    fn check(
+        provider: &mut BuiltinAssetProvider,
+        uri: &str,
+        tags: &[CustomTagSpec],
+    ) -> Result<(), BlueprintError> {
+        let program = load(provider, uri)?.compile(tags)?;
+        if uri.ends_with("/gallery.fret") {
+            program.manifest("Gallery")?;
+        } else if uri == ICONS {
+            program.manifest("Icon")?;
+        }
+        Ok(())
+    }
+
+    let tags = tags();
+    let mut assets = BuiltinAssetProvider::new();
+    let mut failures = Vec::new();
+    for package in &assets.manifest().packages {
+        for entry in &package.assets {
+            if entry.kind == AssetKind::Blueprint
+                && let Err(error) = check(&mut assets, &entry.uri, &tags)
+            {
+                failures.push(format!("{}\n{error}", entry.uri));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn manifest_lists_declared_cues() {
+    let mut assets = BuiltinAssetProvider::new();
+    for package in &assets.manifest().packages {
+        let prefix = format!("{}/cues/", package.package_id);
+        let mut cues = BTreeSet::new();
+        for entry in &package.assets {
+            if entry.kind == AssetKind::Cue {
+                cues.insert(entry.uri.clone());
+            } else if entry.kind == AssetKind::Blueprint {
+                cues.extend(
+                    load(&mut assets, &entry.uri)
+                        .unwrap()
+                        .extract_manifest()
+                        .unwrap()
+                        .assets
+                        .into_iter()
+                        .filter(|asset| asset.name.starts_with(&prefix))
+                        .map(|asset| asset.name.to_string()),
+                );
+            }
+        }
+        assert_eq!(package.cue_uris, cues.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn registries_coexist_in_one_blueprint() {
+    const MAIN: &str = "coexistence.fret";
+    let mut provider = overlay();
+    provider
+        .primary_mut()
+        .insert(
+            MAIN,
+            AssetBytes::Static(
+                br#"import "@fret-ui/app/gallery.fret" as=app
+import "@fret-ui/studio/gallery.fret" as=studio
+import "@fret-ui/icons/index.fret" as=icons
+
+theme dark color-scheme=dark {
+    import "@fret-ui/app/themes/dark.fret" as=app
+    import "@fret-ui/studio/themes/dark.fret" as=studio
+}
+theme light color-scheme=light {
+    import "@fret-ui/app/themes/light.fret" as=app
+    import "@fret-ui/studio/themes/light.fret" as=studio
+}
+
+template Fixture {
+    use "app::Gallery"
+    use "studio::Gallery"
+    use "icons::Icon" path=$icons::icon.settings color=$app::text.primary
+}
+"#,
+            ),
+        )
+        .unwrap();
+    let program = load(&mut provider, MAIN).unwrap().compile(&tags()).unwrap();
+    let manifest = program.manifest("Fixture").unwrap();
+    for template in ["app::Gallery", "studio::Gallery", "icons::Icon"] {
+        assert!(
+            manifest
+                .templates
+                .iter()
+                .any(|entry| entry.name == template)
+        );
+    }
+}
+
+#[test]
+fn memory_overlay_replaces_a_transitive_component() {
+    const MAIN: &str = "main.fret";
+    const BUTTON: &str = "@fret-ui/app/components/button.fret";
+    let mut provider = overlay();
+    let memory = provider.primary_mut();
+    memory
+        .insert(
+            MAIN,
+            AssetBytes::Static(
+                br#"import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/index.fret"
+template Main { use Button; }
+"#,
+            ),
+        )
+        .unwrap();
+    let replacement = br#"export template Button { button "Override" on-click="overlay.click"; }"#;
+    memory
+        .insert(BUTTON, AssetBytes::Static(replacement))
+        .unwrap();
+    let source = load(&mut provider, MAIN).unwrap();
+    let button = source
+        .dependencies
+        .iter()
+        .find(|dep| dep.uri.as_str() == BUTTON)
+        .unwrap();
+    assert_eq!(
+        source.source_snapshot(button.file_id).unwrap().bytes(),
+        replacement
+    );
+    assert_eq!(provider.revision(BUTTON), Some(button.rev));
+    assert!(
+        source
+            .dependencies
+            .iter()
+            .any(|dep| dep.uri.as_str() == "@fret-ui/app/components/field.fret")
+    );
+    let manifest = source.compile(&tags()).unwrap().manifest("Main").unwrap();
+    assert!(
+        manifest
+            .actions
+            .iter()
+            .any(|entry| entry.name == "overlay.click")
+    );
+    assert_ne!(embedded(provider.fallback_mut(), BUTTON).0, replacement);
+}
+
+fn overlay() -> CompositeAssetProvider<MemoryAssetProvider, BuiltinAssetProvider> {
+    let builtin = BuiltinAssetProvider::new();
+    let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
+    CompositeAssetProvider::new(memory, builtin).unwrap()
+}
+
+#[test]
+fn named_icons_share_geometry_and_use_scoped_color() {
+    let mut assets = overlay();
+    let catalog = load(&mut assets, ICONS).unwrap();
+    let mut paths = Vec::new();
+    let mut distinct = BTreeSet::new();
+    let mut source =
+        String::from("import \"@fret-ui/icons/index.fret\" as=icons\ntemplate Main {\n");
+    for token in catalog
+        .declarations("tokens")
+        .flat_map(|block| &block.children)
+    {
+        let name = token.tag.strip_prefix("icon.").unwrap();
+        if name == "default-color" {
+            continue;
+        }
+        let data = token.arg(0).and_then(|entry| entry.as_str()).unwrap();
+        assert!(distinct.insert(data), "duplicate path for {name}");
+        paths.push(data);
+        writeln!(source, "    use \"icons::Icon\" path=$icons::icon.{name}").unwrap();
+    }
+    assert!(paths.len() >= 58);
+    source.push_str(
+        r##"    box {
+        tokens { icons::icon.default-color "#2563eb"; }
+        use "icons::Icon" path=$icons::icon.plus size=24.0 stroke_width=2.0
+    }
+    use "icons::Icon" path=$icons::icon.minus color=(color)"#df491f"
+}
+"##,
+    );
+    assets
+        .primary_mut()
+        .insert(
+            "icons.fret",
+            AssetBytes::Shared(Arc::from(source.into_bytes())),
+        )
+        .unwrap();
+    let program = load(&mut assets, "icons.fret")
+        .unwrap()
+        .compile(&tags())
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+
+    let children = tree.children(mounted.root());
+    assert_eq!(children.len(), paths.len() + 2);
+    for (&node, &data) in children.iter().zip(&paths) {
+        assert_icon(
+            &tree,
+            node,
+            data,
+            16.0,
+            2.25,
+            Color::from_srgb8(117, 117, 117, 255),
+        );
+    }
+    let scoped = tree.children(children[paths.len()])[0];
+    assert_icon(
+        &tree,
+        scoped,
+        "M12 5v14 M5 12h14",
+        24.0,
+        2.0,
+        Color::from_srgb8(37, 99, 235, 255),
+    );
+    let explicit = children[paths.len() + 1];
+    assert_icon(
+        &tree,
+        explicit,
+        "M5 12h14",
+        16.0,
+        2.25,
+        Color::from_srgb8(223, 73, 31, 255),
+    );
+}
+
+#[test]
+fn integer_icon_sizes_keep_a_one_and_a_half_pixel_painted_stroke() {
+    let mut assets = overlay();
+    assets
+        .primary_mut()
+        .insert(
+            "stroke.fret",
+            AssetBytes::Static(
+                br#"
+        import "@fret-ui/icons/index.fret" as=icons
+        template Main {
+            use "icons::Icon" path=$icons::icon.minus size=16
+            use "icons::Icon" path=$icons::icon.plus size=24
+        }
+    "#,
+            ),
+        )
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = load(&mut assets, "stroke.fret")
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let mut text = TextLayoutCache::default();
+    let mut paint = PaintCache::default();
+    let mut draw = DrawList::default();
+    let input = SurfaceFrameInput::new(mount.root(), ViewportMetrics::new([64., 48.]), 1., 0.);
+    SurfaceFrame {
+        tree: &mut tree,
+        store: &mut store,
+        text: &mut text,
+        paint_cache: &mut paint,
+        draw_list: &mut draw,
+    }
+    .step(input, [&mut mount], |_| {})
+    .unwrap();
+    let painted: Vec<_> = draw
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::Icon { index, bounds },
+                ..
+            } => Some((*index, *bounds)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(painted.len(), 2);
+    for ((index, bounds), size) in painted.into_iter().zip([16., 24.]) {
+        assert_eq!(bounds.width, size);
+        let icon = &draw.icons()[index as usize];
+        let painted_width = icon.paint_bounds(bounds, None).width - icon.fit_rect(bounds).width;
+        assert!(
+            (painted_width - 1.5).abs() < 0.001,
+            "{size}px icon painted a {painted_width}px stroke"
+        );
+    }
+}
+
+fn assert_icon(
+    tree: &UiTree,
+    node: NodeId,
+    data: &str,
+    size: f32,
+    stroke_width: f32,
+    color: Color,
+) {
+    let Some(NodeKind::Icon(icon)) = tree.kind(node) else {
+        panic!("expected icon with path {data}");
+    };
+    assert_eq!(icon.view_box(), Rect::new(0.0, 0.0, 24.0, 24.0));
+    let [path] = icon.paths() else {
+        panic!("expected one path for {data}");
+    };
+    assert_eq!(path.data, data);
+    assert_eq!(
+        path.style,
+        IconStyle::Stroke {
+            width: stroke_width
+        }
+    );
+    assert_eq!(path.line_cap, StrokeLineCap::Round);
+    assert_eq!(path.line_join, StrokeLineJoin::Round);
+    let style = tree.style(node).unwrap();
+    assert_eq!(style.width, Length::Px(size));
+    assert_eq!(style.height, Length::Px(size));
+    assert_eq!(style.text_color, color);
+}

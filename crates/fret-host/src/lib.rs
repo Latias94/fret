@@ -11,5 +11,5 @@ pub use fret_a11y as a11y;
 pub use session::{
     ClipboardError, ClipboardImage, ClipboardService, CloseReason, DeviceErrorState, FrameRequests,
     HostApp, HostConfig, HostEnvironment, HostError, HostSession, SharedGpuConfig,
-    SharedGpuContext,
+    SharedGpuContext, UiSurfaceRuntime,
 };

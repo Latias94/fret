@@ -1,0 +1,10 @@
+extern host.size int
+template Icon {
+    param size: float = 16
+    button width="{size}" on-click="icon.click" arg="{size}"
+}
+template Main {
+    use Icon
+    use Icon size=16
+    use Icon size="{host.size}"
+}

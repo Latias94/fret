@@ -1,9 +1,9 @@
 use std::ops::Range;
 
 use super::{
-    CompiledModule, Element, Entry, IncomingCalls, ManifestBody, ManifestEntry, Node, Parsed,
-    PathId, PathSite, PropExpr, Property, SiteEntry, Span, UiBlueprint, ValueSite, path_head, site,
-    token_path, use_argument,
+    CompiledModule, Element, Entry, IncomingCalls, ManifestBody, ManifestEntry, ManifestScope,
+    Node, Parsed, PathId, PathSite, PropExpr, Property, SiteEntry, Span, UiBlueprint, ValueSite,
+    path_head, site, token_path, use_argument,
 };
 use crate::blueprint::BlueprintManifest;
 use crate::expr::{ActionResult, VectorChannel};
@@ -223,7 +223,7 @@ type Aliases<'a> = SmallVec<[(Context, &'a ValueSite); 2]>;
 #[derive(Clone, Copy)]
 enum Origin {
     Free,
-    Instance,
+    Instance(Span),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,8 +236,7 @@ enum Access {
 pub(super) struct Trace<'a, 'graph> {
     program: &'a CompiledModule,
     incoming: &'graph IncomingCalls,
-    document: bool,
-    document_root: Option<usize>,
+    scope: ManifestScope,
     invocations: Vec<(Context, usize)>,
     contexts: FxHashMap<(Context, usize), usize>,
     resolving_rest: FxHashSet<usize>,
@@ -252,14 +251,12 @@ impl<'a, 'graph> Trace<'a, 'graph> {
     pub(super) fn new(
         program: &'a CompiledModule,
         incoming: &'graph IncomingCalls,
-        document: bool,
-        document_root: Option<usize>,
+        scope: ManifestScope,
     ) -> Self {
         Self {
             program,
             incoming,
-            document,
-            document_root,
+            scope,
             invocations: Vec::new(),
             contexts: FxHashMap::default(),
             resolving_rest: FxHashSet::default(),
@@ -312,7 +309,8 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             return;
         };
         let mut contexts = self.concrete(context);
-        if self.document && matches!(context.arguments, Arguments::Incoming) {
+        if matches!((self.scope, context.arguments), (ManifestScope::LegacyDocument(root), Arguments::Incoming) if root != Some(context.body))
+        {
             contexts.push(Context {
                 arguments: Arguments::Defaults,
                 ..context
@@ -427,19 +425,23 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             let (origin, aliases) = self.resolve(context, name, path.scope, false);
             let follow = name == path_head(name) && (access != Access::Read || channel.is_some());
             if let Some(origin) = origin {
-                let instance = matches!(origin, Origin::Instance);
+                let local = match origin {
+                    Origin::Instance(span) => Some(span),
+                    Origin::Free => None,
+                };
                 // Arguments and slot exports record their own reads. Keep the additional
                 // channel here when the consumer projects a component of an aliased vector.
                 if access != Access::Set && (std::ptr::eq(source, path) || projected.is_some()) {
-                    self.record_read(path, channel, instance, out);
+                    self.record_read(path, channel, local, out);
                 }
                 if access != Access::Read
-                    && self
-                        .emitted_writes
-                        .insert((std::ptr::from_ref(path), channel, instance))
+                    && self.emitted_writes.insert((
+                        std::ptr::from_ref(path),
+                        channel,
+                        local.is_some(),
+                    ))
                 {
-                    out.write_paths
-                        .push(self.path_entry(path, channel, instance));
+                    out.write_paths.push(self.path_entry(path, channel, local));
                 }
             }
             if follow
@@ -459,15 +461,14 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         &mut self,
         path: &'a PathSite,
         channel: Option<VectorChannel>,
-        instance: bool,
+        local: Option<Span>,
         out: &mut BlueprintManifest,
     ) {
         if self
             .emitted_reads
-            .insert((std::ptr::from_ref(path), channel, instance))
+            .insert((std::ptr::from_ref(path), channel, local.is_some()))
         {
-            out.read_paths
-                .push(self.path_entry(path, channel, instance));
+            out.read_paths.push(self.path_entry(path, channel, local));
         }
     }
 
@@ -475,12 +476,13 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         &self,
         path: &PathSite,
         channel: Option<VectorChannel>,
-        instance_local: bool,
+        local: Option<Span>,
     ) -> ManifestEntry {
         let mut entry = path.entry.clone();
         entry.channel = channel;
-        entry.instance_local = instance_local;
-        if instance_local {
+        entry.instance_local = local.is_some();
+        entry.local_declaration = local;
+        if local.is_some() {
             entry.name = self.program.symbol(path.symbol).into();
         }
         entry
@@ -511,7 +513,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     }
                     Source::Lookup(path, scope) => {
                         let name = self.program.symbol(*path);
-                        let (_, aliases) = self.resolve(context, name, *scope, self.document);
+                        let (_, aliases) = self.resolve(context, name, *scope, true);
                         pending.extend(
                             aliases
                                 .into_iter()
@@ -578,7 +580,9 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             return SmallVec::new();
         }
         let mut contexts = SmallVec::new();
-        if self.document_root == Some(context.body) {
+        if matches!(self.scope, ManifestScope::Document)
+            || matches!(self.scope, ManifestScope::LegacyDocument(Some(root)) if root == context.body)
+        {
             contexts.push(Context {
                 arguments: Arguments::Defaults,
                 ..context
@@ -675,14 +679,18 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         if scope.after != 0 {
             return (None, aliases);
         }
-        if context.before.is_none() && body.state.contains(name) {
-            return (Some(Origin::Instance), aliases);
+        if context.before.is_none()
+            && let Some(&span) = body.state.get(name)
+        {
+            return (Some(Origin::Instance(span)), aliases);
         }
         if !body.receives(name) {
             return (Some(Origin::Free), aliases);
         }
         let free = if matches!(context.arguments, Arguments::Incoming) {
-            if document_defaults {
+            if document_defaults
+                && matches!(self.scope, ManifestScope::LegacyDocument(root) if root != Some(context.body))
+            {
                 self.parameter(
                     Context {
                         arguments: Arguments::Defaults,

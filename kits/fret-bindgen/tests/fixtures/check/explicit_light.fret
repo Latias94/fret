@@ -1,0 +1,8 @@
+theme dark color-scheme=dark { dark-only "#222222"; }
+theme light color-scheme=light { light-only "#dddddd"; }
+style ".swatch" { border-color $dark-only; }
+template Child { box class=swatch bg=$dark-only; }
+template Main {
+    use Child theme=dark
+    box theme=light color=$light-only { use Child; }
+}

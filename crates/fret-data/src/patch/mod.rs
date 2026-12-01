@@ -4,6 +4,7 @@
 //! Timeline blocks use `keyframes pulse { at 0.0 { opacity 0; }; }`. Cues can be declared in
 //! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
 
+mod analysis;
 mod configuration;
 pub(crate) mod events;
 mod expand;
@@ -16,8 +17,10 @@ mod style;
 mod theme_scope;
 mod validation;
 
+pub use crate::handles::{LocalChannelPath, LocalPath, UntypedLocalPath};
 pub use crate::schema::canonical_property;
 pub(crate) use crate::schema::is_text_tag;
+pub use analysis::StaticAnalysis;
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
@@ -25,6 +28,10 @@ pub use reconcile::{
     MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
 pub(crate) use style::coerce_kind;
+
+pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
+    style::selector_variants(selector)
+}
 
 use std::sync::Arc;
 

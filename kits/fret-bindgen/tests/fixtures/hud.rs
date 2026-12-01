@@ -42,7 +42,7 @@ pub mod bindings {
     #[allow(dead_code)]
     #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
     pub struct Paths {
-        pub token_draft: ReadPath,
+        pub token_draft: ::fret_data::ReadScopedPath,
         pub camera_offset: ::fret_data::PathKey<[::core::primitive::f32; 2]>,
         pub camera_position: ::fret_data::PathKey<[::core::primitive::f32; 3]>,
         pub camera_rotation: ::fret_data::PathKey<[::core::primitive::f32; 4]>,
@@ -90,10 +90,7 @@ pub mod bindings {
             namespace: &::fret_data::MountId,
         ) -> Self {
             Self {
-                token_draft: {
-                    let name = namespace.qualify(Self::TOKEN_DRAFT);
-                    ReadPath(store.path_with_origin(&name, ::fret_data::PathOrigin::Token))
-                },
+                token_draft: ::fret_data::ReadScopedPath::token(Self::TOKEN_DRAFT, ::core::option::Option::None),
                 camera_offset: store.key(Self::CAMERA_OFFSET),
                 camera_position: store.key(Self::CAMERA_POSITION),
                 camera_rotation: store.key(Self::CAMERA_ROTATION),

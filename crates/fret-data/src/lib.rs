@@ -7,6 +7,7 @@ pub mod blueprint;
 mod environment;
 pub mod expr;
 pub mod frame;
+mod handles;
 pub mod i18n;
 mod macros;
 mod motion;
@@ -22,6 +23,7 @@ pub use blueprint::{
 };
 pub use environment::{ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner};
+pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
 pub use patch::InstanceId;
 pub use reflect::{FieldKind, FieldMeta, UiReflect, UiSchema};
 pub use sandbox::{

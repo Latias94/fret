@@ -1,24 +1,39 @@
 use std::fmt::Write;
 
-use super::{ActionHandle, Name, PathHandle};
+use super::{
+    ActionHandle, Name,
+    paths::{Handles, LocalHandle, PathHandle, PathScope, axis},
+};
 
 const DEAD_CODE: &str = "#[allow(dead_code)]\n";
 const COPY: &str = "#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]\n";
 
 pub(super) fn code(
     module: Option<&str>,
-    paths: &[PathHandle<'_>],
-    actions: &[ActionHandle<'_>],
-    catalog: &[(&str, Vec<Name<'_>>)],
+    handles: &Handles,
+    actions: &[ActionHandle],
+    catalog: &[(&str, Vec<Name>)],
 ) -> String {
     let mut body = String::new();
-    if paths.iter().any(|path| !path.writable && path.ty.is_some()) {
+    let paths = &handles.paths;
+    if paths.iter().any(|path| {
+        !path.scope.is_scoped_token()
+            && path.channel.is_none()
+            && !path.writable
+            && path.ty.is_some()
+    }) {
         body.push_str(READ_KEY);
     }
-    if paths.iter().any(|path| !path.writable && path.ty.is_none()) {
+    if paths
+        .iter()
+        .any(|path| !path.scope.is_scoped_token() && !path.writable && path.ty.is_none())
+    {
         body.push_str(READ_PATH);
     }
     render_paths(&mut body, paths);
+    if !handles.locals.is_empty() {
+        render_locals(&mut body, &handles.locals);
+    }
     render_actions(&mut body, actions);
     for (group, names) in catalog {
         let _ = writeln!(body, "\n{DEAD_CODE}pub struct {group};");
@@ -44,22 +59,39 @@ pub(super) fn code(
     out
 }
 
-fn render_paths(out: &mut String, paths: &[PathHandle<'_>]) {
+fn render_paths(out: &mut String, paths: &[PathHandle]) {
     let _ = writeln!(out, "{DEAD_CODE}{COPY}pub struct Paths {{");
     for path in paths {
         let ident = &path.name.ident;
-        let ty = match (&path.ty, path.writable) {
-            (Some(ty), true) => format!("::fret_data::PathKey<{ty}>"),
-            (Some(ty), false) => format!("ReadKey<{ty}>"),
-            (None, true) => "::fret_data::PathId".to_owned(),
-            (None, false) => "ReadPath".to_owned(),
+        let ty = if path.scope.is_scoped_token() {
+            path.ty.as_ref().map_or_else(
+                || "::fret_data::ReadScopedPath".to_owned(),
+                |ty| format!("::fret_data::ReadScopedPath<{ty}>"),
+            )
+        } else {
+            match (path.channel, &path.ty, path.writable) {
+                (Some(_), Some(ty), _) => {
+                    format!("::fret_data::{}<{ty}>", channel_handle(path.writable))
+                }
+                (_, Some(ty), true) => format!("::fret_data::PathKey<{ty}>"),
+                (_, Some(ty), false) => format!("ReadKey<{ty}>"),
+                (_, None, true) => "::fret_data::PathId".to_owned(),
+                (_, None, false) => "ReadPath".to_owned(),
+            }
         };
         let _ = writeln!(out, "    pub {ident}: {ty},");
     }
     out.push_str("}\n");
     begin_impl(out, "Paths", paths.iter().map(|path| &path.name));
-    let store = if paths.is_empty() { "_store" } else { "store" };
-    let namespace = if paths.iter().any(|path| path.origin.is_some()) {
+    let store = if paths.iter().any(|path| !path.scope.is_scoped_token()) {
+        "store"
+    } else {
+        "_store"
+    };
+    let namespace = if paths
+        .iter()
+        .any(|path| matches!(path.scope, PathScope::MountLocal))
+    {
         "namespace"
     } else {
         "_namespace"
@@ -80,10 +112,65 @@ fn render_paths(out: &mut String, paths: &[PathHandle<'_>]) {
     out.push_str("    }\n}\n");
 }
 
-fn render_path_init(out: &mut String, path: &PathHandle<'_>) {
+fn channel_handle(writable: bool) -> &'static str {
+    if writable {
+        "ChannelPath"
+    } else {
+        "ReadChannelPath"
+    }
+}
+
+fn render_path_init(out: &mut String, path: &PathHandle) {
     let Name {
         ident, constant, ..
     } = &path.name;
+    if path.scope.is_scoped_token() {
+        let key = if path.channel.is_some() {
+            format!("{:?}", path.base)
+        } else {
+            format!("Self::{constant}")
+        };
+        let value = match &path.scope {
+            PathScope::Environment => {
+                format!("::fret_data::ReadScopedPath::environment({key})")
+            }
+            PathScope::Token { fallback } => {
+                let fallback = fallback.as_ref().map_or_else(
+                    || "::core::option::Option::None".to_owned(),
+                    |name| format!("::core::option::Option::Some({name:?})"),
+                );
+                format!("::fret_data::ReadScopedPath::token({key}, {fallback})")
+            }
+            _ => unreachable!("scoped token"),
+        };
+        let value = if let Some(channel) = path.channel {
+            format!(
+                "{value}.with_channel(::fret_data::expr::VectorChannel::{})",
+                axis(channel)
+            )
+        } else {
+            value
+        };
+        let _ = writeln!(out, "            {ident}: {value},");
+        return;
+    }
+    if let Some(channel) = path.channel {
+        let base = &path.base;
+        let intern = if matches!(path.scope, PathScope::MountLocal) {
+            format!(
+                "store.path_with_origin(&namespace.qualify({base:?}), ::fret_data::PathOrigin::Local)"
+            )
+        } else {
+            format!("store.path({base:?})")
+        };
+        let _ = writeln!(
+            out,
+            "            {ident}: ::fret_data::{}::new({intern}, ::fret_data::expr::VectorChannel::{}),",
+            channel_handle(path.writable),
+            axis(channel)
+        );
+        return;
+    }
     let wrap = match (path.ty.is_some(), path.writable) {
         (_, true) => None,
         (true, false) => Some("ReadKey"),
@@ -94,17 +181,17 @@ fn render_path_init(out: &mut String, path: &PathHandle<'_>) {
         Some(wrapper) => format!("{wrapper}({value})"),
         None => value,
     };
-    if let Some(origin) = path.origin {
+    if matches!(path.scope, PathScope::MountLocal) {
         let _ = writeln!(
             out,
             "            {ident}: {{\n                let name = namespace.qualify(Self::{constant});"
         );
-        let scoped = format!("store.path_with_origin(&name, ::fret_data::PathOrigin::{origin})");
+        let scoped = "store.path_with_origin(&name, ::fret_data::PathOrigin::Local)";
         let value = if path.ty.is_some() {
             let _ = writeln!(out, "                {scoped};");
             "store.key(&name)".to_owned()
         } else {
-            scoped
+            scoped.to_owned()
         };
         let _ = writeln!(out, "                {}\n            }},", wrapped(value));
     } else {
@@ -113,7 +200,39 @@ fn render_path_init(out: &mut String, path: &PathHandle<'_>) {
     }
 }
 
-fn render_actions(out: &mut String, actions: &[ActionHandle<'_>]) {
+fn render_locals(out: &mut String, locals: &[LocalHandle]) {
+    let _ = writeln!(
+        out,
+        "\n{DEAD_CODE}pub struct Locals;\n\n{DEAD_CODE}impl Locals {{"
+    );
+    for local in locals {
+        let constant = &local.name.constant;
+        let owner = &local.owner;
+        let state = &local.state;
+        let prefix = "::fret_data::patch";
+        if let Some(channel) = local.channel {
+            let ty = local.ty.as_deref().expect("typed vector component");
+            let _ = writeln!(
+                out,
+                "    pub const {constant}: {prefix}::LocalChannelPath<{ty}> = {prefix}::LocalChannelPath::new({owner:?}, {state:?}, ::fret_data::expr::VectorChannel::{});",
+                axis(channel)
+            );
+        } else if let Some(ty) = &local.ty {
+            let _ = writeln!(
+                out,
+                "    pub const {constant}: {prefix}::LocalPath<{ty}> = {prefix}::LocalPath::new({owner:?}, {state:?});"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    pub const {constant}: {prefix}::UntypedLocalPath = {prefix}::UntypedLocalPath::new({owner:?}, {state:?});"
+            );
+        }
+    }
+    out.push_str("}\n");
+}
+
+fn render_actions(out: &mut String, actions: &[ActionHandle]) {
     let _ = writeln!(
         out,
         "\n{DEAD_CODE}{COPY}#[derive(::core::cmp::PartialEq, ::core::cmp::Eq)]\npub enum Action {{"
@@ -171,11 +290,7 @@ fn render_actions(out: &mut String, actions: &[ActionHandle<'_>]) {
     out.push_str("    }\n}\n");
 }
 
-fn begin_impl<'a>(
-    out: &mut String,
-    group: &str,
-    names: impl ExactSizeIterator<Item = &'a Name<'a>>,
-) {
+fn begin_impl<'a>(out: &mut String, group: &str, names: impl ExactSizeIterator<Item = &'a Name>) {
     let _ = writeln!(out, "\n{DEAD_CODE}impl {group} {{");
     let has_constants = names.len() != 0;
     for name in names {

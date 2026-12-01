@@ -1,0 +1,5 @@
+template Main {
+    if "false" {
+        slider value=3 { box part=track; }
+    }
+}

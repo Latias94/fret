@@ -6,15 +6,20 @@ readouts. Every theme defines the 36 canonical
 [semantic tokens](../docs/fret-language-spec.md#6-the-36-canonical-semantic-tokens-adr-0009), plus
 its registry's density and decoration tokens.
 
-For package imports, map the `@fret-ui/app/` and `@fret-ui/studio/` URI prefixes in your
-`AssetProvider` to `fret-ui-app/` and `fret-ui-studio/` respectively. Keep the theme import
-unaliased unless you also alias the component imports to the same namespace. Copy ownership uses
-the same assets and relative paths instead. You can import the `index.fret` catalog or only
-`components/<name>.fret`.
+`fret_ui_assets::BuiltinAssetProvider` ships `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons`
+without disk I/O. To override assets, put your filesystem or memory provider first in a
+`CompositeAssetProvider` and register the same package roots. The local directories also support
+copy-and-own use. Keep theme and component imports in the same namespace. You can import the
+`index.fret` catalog or only `components/<name>.fret`.
 
 ```kdl
 import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/index.fret"
+import "@fret-ui/icons/index.fret"
+
+template SearchMark {
+    use "Icon" path=$icon.search color=$text.primary
+}
 ```
 
 ```kdl
@@ -37,12 +42,22 @@ Route value edits through `DataStore`, handle application actions with the paylo
 `UiAction::Trigger`, and drain `UiCue` separately. Registry actions are namespaced. Feedback
 identifiers under `@fret-ui/*/cues/` are host-resolved; the packs do not include audio files.
 
-Table and grid skins declare `data_table` and `data_grid` roots. Register the matching kits' tag
-specs, share the mount delta with them before layout, and populate the visible rows and tiles
-from your model. Leave the preview row or tile slots empty when a kit supplies the nodes.
+Table and grid skins declare `data_table` and `data_grid` roots. Register `DATA_TABLE_TAG` and
+`DATA_GRID_TAG`, enable `MountOptions::track_changes`, and forward mount deltas to both kits before
+layout. Override `HostApp::flush_surface_mounts` with `runtime.flush_with_mount_deltas` in a native
+host, or use `HostedSurface::step_with_mount_deltas` in a caller-managed frame. Forward the final
+delta from an explicit `MountedBlueprint::unmount` when it returns. Populate the visible rows and
+tiles from your model and leave the preview row or tile slots empty when the kit supplies nodes.
 The [app](fret-ui-app/gallery.fret) and [studio](fret-ui-studio/gallery.fret) galleries demonstrate
 arguments and slots. Their sample host paths are initialized in the
 [registry harness](../kits/fret-grid/tests/registries.rs).
+
+Keep one panel per file and declare its host paths with `extern`. Generate the panel's Rust
+paths and actions in `build.rs` with `fret-bindgen`, then validate the project with
+`fret check ui/ --builtin --schema-json schema.json`. Use `fret tokens dtcg-to-fret` and
+`fret tokens fret-to-dtcg` to exchange W3C DTCG 2025.10 palettes with design tools.
+When checking App or Studio sources directly, register their package roots, or use
+`fret check @fret-ui/app/gallery.fret --builtin` to check the embedded package and palettes.
 
 The registry suite parses all assets with Fret, validates tokens, exercises template reload and
 input, and compares offscreen sRGB fixtures. The fixtures embed Noto Sans and a Fira Mono subset

@@ -9,14 +9,17 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::reconcile::ActiveProps;
 use super::{
     CompiledModule, CustomPropSpec, CustomTagSpec, MountedNode, NodeStyleState, Property,
     PropertyValue, canonical_property, is_text_tag,
 };
+use super::{
+    expand::{PropertyWinner, selector_key},
+    reconcile::ActiveProps,
+};
 use crate::blueprint::{
-    BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SpanCheck, UiBlueprint, fail,
-    invalid, literal_string, namespace_segment,
+    BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SourceSpan, SpanCheck,
+    UiBlueprint, fail, invalid, literal_string, namespace_segment,
 };
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
@@ -29,7 +32,7 @@ use UiValue::{I64, Null};
 type Specificity = (u8, usize, u32, bool);
 
 data_records! { [] pub(super) struct Selector {
-    tag: SmolStr, parts: Vec<(bool, SmolStr)>, part: Option<SmolStr>,
+    pub(super) tag: SmolStr, parts: Vec<(bool, SmolStr)>, part: Option<SmolStr>,
     attrs: Vec<(SmolStr, Option<SmolStr>)>, class_bits: u64, rtl: bool,
     pub(super) states: PseudoState, pub(super) specificity: Specificity,
 } }
@@ -142,6 +145,55 @@ impl Selector {
             }) && self.attrs.iter().all(|(name, expected)| node.attrs.iter().any(|(attr, value)|
                 attr == name && *value != Null && expected.as_ref().is_none_or(|expected| attribute_eq(value, expected))));
     }
+
+    /// Dynamic values can match any predicate on that property. Pseudo states can change at runtime.
+    pub(super) fn could_match<T>(&self, node: &Node, properties: &[PropertyWinner<'_, T>]) -> bool {
+        if !self.tag.is_empty() && self.tag != node.tag {
+            return false;
+        }
+        let property = |name: &str| {
+            properties
+                .iter()
+                .find_map(|(field, _, entry, _)| (*field == name).then_some(*entry))
+        };
+        let field_matches = |entry: &Entry, expected: Option<&str>| match &entry.value {
+            crate::PropExpr::Literal(value) => {
+                *value != Null && expected.is_none_or(|value_text| attribute_eq(value, value_text))
+            }
+            _ => true,
+        };
+        let class_matches = |entry: &Entry, name: &str| match &entry.value {
+            crate::PropExpr::Literal(value) => value
+                .as_str()
+                .is_some_and(|classes| classes.split_whitespace().any(|class| class == name)),
+            _ => true,
+        };
+        self.part.as_ref().is_none_or(|part| {
+            property("part").is_some_and(|entry| field_matches(entry, Some(part)))
+        }) && self.parts.iter().all(|(id, name)| {
+            if *id {
+                return selector_key(node, properties) == Some(name.as_str());
+            }
+            property(&format_smolstr!("class:{name}")).is_some_and(|entry| match &entry.value {
+                crate::PropExpr::Literal(value) => *value == UiValue::Bool(true),
+                _ => true,
+            }) || ["class", "@caller-class"]
+                .into_iter()
+                .any(|field| property(field).is_some_and(|entry| class_matches(entry, name)))
+        }) && self.attrs.iter().all(|(name, expected)| {
+            property(name).is_some_and(|entry| field_matches(entry, expected.as_deref()))
+        })
+    }
+}
+
+pub(in crate::patch) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
+    Some(
+        Selector::from_text(selector)?
+            .attrs
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.map(|value| value.to_string())))
+            .collect(),
+    )
 }
 
 fn take_name<'a>(selector: &mut &'a str) -> &'a str {
@@ -236,6 +288,7 @@ fn state_priority(states: PseudoState) -> u8 {
 data_records! {
     [] pub(super) struct Rule {
         pub(super) selector: Selector, pub(super) file: u32, pub(super) exported: bool,
+        pub(super) span: SourceSpan,
         pub(super) properties: Vec<(Node, Option<Effect>)>,
     }
     [Default] pub(super) struct Theme { pub(super) sheet: StyleSheet, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
@@ -402,6 +455,7 @@ impl Theme {
             selector,
             file: node.span.file_id,
             exported: node.exported,
+            span: node.span,
             properties,
         });
         Ok(())

@@ -1,0 +1,40 @@
+theme wrapper { fallback-color "#0000ff"; }
+theme light { light-only "#dddddd"; }
+theme toolbar {
+    opener-width 42
+    style ".popup-content" { border-color $opener-accent; }
+}
+style ".popup-content" { width $opener-width; }
+
+template Content {
+    param tint: color = $caller-accent
+    box bg="{tint}" {
+        slot body { box bg=$fallback-color; }
+    }
+}
+
+template Wrapper {
+    use Content theme=wrapper {
+        slot body { slot body { box bg=$fallback-color; }; }
+    }
+}
+
+template Main {
+    box id=popup-parent {
+        box layer=popover anchor="#opener" open=#true border-color=$opener-accent {
+            box class=popup-content bg=$opener-accent
+        }
+    }
+    box theme=toolbar {
+        tokens { opener-accent "#123456"; }
+        if "false" { box id=opener; }
+        box id=opener
+    }
+    box theme=light {
+        tokens { caller-accent "#abcdef"; }
+        use Content theme=wrapper
+        use Wrapper {
+            slot body { box bg=$caller-accent border-color=$light-only; }
+        }
+    }
+}

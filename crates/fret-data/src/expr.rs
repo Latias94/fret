@@ -181,6 +181,7 @@ impl CompiledExpr {
         match self {
             Direct(base) => Some(PathAccess::whole(*base)),
             StackOps(code) => match code.0.ops.as_slice() {
+                [Path(base), Coerce(ValueKind::F64)] => Some(PathAccess::whole(*base)),
                 [Path(base), Channel(channel)] => Some(PathAccess {
                     base: *base,
                     channel: Some(*channel),
@@ -349,11 +350,21 @@ impl CompiledExpr {
     }
 
     pub(crate) fn coerce(mut self, kind: ValueKind) -> Self {
-        if !matches!(kind, ValueKind::Color | ValueKind::Length) {
+        if !matches!(kind, ValueKind::Color | ValueKind::Length | ValueKind::F64) {
             return self;
         }
+        if kind == ValueKind::F64
+            && let Some(value) = self.constant()
+        {
+            return match value {
+                I64(value) => Self::literal(F64(*value as f64)),
+                _ => self,
+            };
+        }
         if let StackOps(code) = &mut self {
-            code.0.ops.push(Coerce(kind));
+            if !matches!(code.0.ops.last(), Some(Coerce(last)) if *last == kind) {
+                code.0.ops.push(Coerce(kind));
+            }
             return self;
         }
         Self::stack(smallvec![self.into_operand(), Coerce(kind)])

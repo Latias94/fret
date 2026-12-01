@@ -1,0 +1,26 @@
+style ".app-badge" {
+    min-height 24
+    padding-start $space.sm
+    padding-end $space.sm
+    align-items center
+    align-self start
+    gap $space.xs
+    bg $surface.elevated
+    radius $radius.pill
+}
+
+style ".app-badge[tone='info']" { bg "{alpha($status.info, 0.14)}"; }
+style ".app-badge[tone='success']" { bg $status.success-tint; }
+style ".app-badge[tone='warning']" { bg $status.warning-tint; }
+style ".app-badge[tone='danger']" { bg $status.danger-tint; }
+style ".app-badge-label" { font-family $font.ui; font-size $font.size-sm; font-weight 500; }
+
+export template Badge {
+    param label "Ready"
+    param tone "info"
+    box id=badge part=root class=app-badge tone="{tone}" pointer-filter=ignore-tree ...rest {
+        slot prefix id=slot-prefix
+        text id=badge-label part=label class=app-badge-label value="{label}" \
+            color="{tone == 'info' ? $status.info : tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : tone == 'neutral' ? $text.secondary : tone}"
+    }
+}

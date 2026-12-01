@@ -11,7 +11,8 @@ use super::super::gpu::VectorFrame;
 use super::super::gpu::gpu_error;
 use super::super::window::{NativeWindow, WindowGpu, live_window, native_drop_target};
 use super::super::{
-    DeviceErrorState, FrameRequests, HostApp, HostError, RedrawPolicy, Surfaces, restore_surface,
+    DeviceErrorState, FrameRequests, HostApp, HostError, HostedSurface, RedrawPolicy, Surfaces,
+    restore_surface,
 };
 use super::Driver;
 use super::drag::Drag;
@@ -38,24 +39,43 @@ fn redraw_after_frame(tree: &mut UiTree, policy: RedrawPolicy) -> bool {
     requested || policy == RedrawPolicy::Continuous || tree.has_active_animations()
 }
 
+fn flush_active_semantics<'ui>(
+    active: Option<(SurfaceId, &'ui mut HostedSurface)>,
+    pending: &mut bool,
+    app: &mut impl HostApp,
+) -> Result<(Option<&'ui mut HostedSurface>, bool), HostError> {
+    let Some((surface, ui)) = active else {
+        return Ok((None, false));
+    };
+    let redraw = if *pending {
+        ui.flush_mounts_with_app(surface, app)?;
+        *pending = false;
+        redraw_after_input(&ui.tree, false)
+    } else {
+        false
+    };
+    Ok((Some(ui), redraw))
+}
+
 fn flush_window_semantics(
     id: HostWindowId,
     window: &mut NativeWindow,
     surfaces: &mut Surfaces,
     app: &mut impl HostApp,
-) {
-    let ui = window.active_surface(surfaces).map(|(surface, ui)| {
-        if std::mem::take(&mut window.semantic_flush) {
-            if let Err(error) = ui.flush_mounts(app.frame_mounts(surface)) {
-                app.on_error(id, &error.to_string());
-            }
-            if redraw_after_input(&ui.tree, false) {
-                window.window.request_redraw();
-            }
+) -> bool {
+    let active = window.active_surface(surfaces);
+    let (ui, redraw) = match flush_active_semantics(active, &mut window.semantic_flush, app) {
+        Ok(update) => update,
+        Err(error) => {
+            app.on_error(id, &error.to_string());
+            return false;
         }
-        ui
-    });
+    };
+    if redraw {
+        window.window.request_redraw();
+    }
     window.publish_accessibility(ui);
+    true
 }
 
 pub(super) fn finish_presentation<H>(
@@ -252,8 +272,10 @@ impl<A: HostApp> Driver<A> {
     ) -> Result<(), HostError> {
         self.advance_window_shortcut_clock(event_loop, id, Instant::now());
         let host = &mut self.session;
-        if let Some(window) = live_window(&mut host.windows, id) {
-            flush_window_semantics(id, window, &mut host.surfaces, &mut self.app);
+        if let Some(window) = live_window(&mut host.windows, id)
+            && !flush_window_semantics(id, window, &mut host.surfaces, &mut self.app)
+        {
+            return Ok(());
         }
         if self
             .session
@@ -263,8 +285,7 @@ impl<A: HostApp> Driver<A> {
         {
             return Ok(());
         }
-        if self.sync_popup(id, false).is_none() {
-            self.close_popup_at(event_loop, id);
+        if !self.sync_popup(event_loop, id, false) {
             return Ok(());
         }
         use wgpu::CurrentSurfaceTexture as Acquire;
@@ -348,7 +369,7 @@ impl<A: HostApp> Driver<A> {
         let screen = input.render_surface();
         input.force_extract = window.extracted != Some(surface);
         if input.force_extract && window.popup.is_none() {
-            ui.flush_mounts(self.app.frame_mounts(surface))?;
+            ui.flush_mounts_with_app(surface, &mut self.app)?;
             ui.layout_with_app(surface, input, &mut self.app);
         }
         let FrameRequests { redraw, siblings } =

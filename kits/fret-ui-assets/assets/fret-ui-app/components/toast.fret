@@ -1,0 +1,102 @@
+style ".app-toast" { width "100%"; flex-direction column; }
+
+style ".app-toast-panel" {
+    align-items start
+    gap $space.sm
+    padding $space.md
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.lg
+}
+style ".app-toast-panel[presentation='floating']" { shadow-color $shadow.overlay; shadow-blur 16; shadow-offset-y 4; }
+
+style ".app-toast-indicator" {
+    width 24
+    height 24
+    flex-shrink 0
+    align-items center
+    justify-content center
+    radius $radius.pill
+    bg "{alpha($status.info, 0.14)}"
+    pointer-filter ignore-tree
+}
+style ".app-toast-indicator[tone='success']" { bg $status.success-tint; }
+style ".app-toast-indicator[tone='warning']" { bg $status.warning-tint; }
+style ".app-toast-indicator[tone='danger']" { bg $status.danger-tint; }
+style ".app-toast-glyph" { width 15; height 15; }
+
+style ".app-toast-content" {
+    min-width 0
+    flex-grow 1
+    flex-direction column
+    gap $space.xs
+}
+
+style ".app-toast-title" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 500
+}
+
+style ".app-toast-message" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
+style ".app-toast-dismiss" {
+    width 24
+    height 24
+    flex-shrink 0
+    align-items center
+    justify-content center
+    radius $radius.sm
+}
+
+style ".app-toast-dismiss:hover" { bg $accent.subtle; }
+style ".app-toast-dismiss:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-toast-close-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
+
+export template Toast {
+    param open #false
+    param presentation "embedded"
+    param placement "above-end"
+    param title "Notification"
+    param message ""
+    param tone "info"
+    param dismiss_label "Dismiss notification"
+    param on_dismiss #null
+    box id=toast part=root class=app-toast ...rest {
+        if "{presentation == 'floating' || open}" id=toast-present {
+            box id=toast-panel part=panel class=app-toast-panel presentation="{presentation}" \
+                width="{presentation == 'floating' ? 320 : '100%'}" role="{tone == 'danger' ? 'alert' : 'status'}" \
+                layer="{presentation == 'floating' ? 'persistent' : null}" open="{open}" \
+                anchor="{presentation == 'floating' ? '#toast' : null}" placement="{placement}" \
+                labelled-by="#toast-title" described-by="#toast-message" {
+                box id=toast-indicator part=indicator class=app-toast-indicator tone="{tone}" {
+                    icon class=app-toast-glyph stroke-width=2 \
+                        path="{tone == 'success' ? 'm5 12 4 4L19 6' : tone == 'warning' || tone == 'danger' ? 'M12 8v4m0 4h.01' : 'M12 16v-4m0-4h.01'}" \
+                        color="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : $status.info}"
+                }
+                box id=toast-content part=content class=app-toast-content {
+                    text id=toast-title part=title class=app-toast-title value="{title}"
+                    slot body id=slot-body {
+                        if "{message != ''}" id=toast-has-message {
+                            text id=toast-message part=message class=app-toast-message value="{message}"
+                        }
+                    }
+                }
+                slot actions id=slot-actions {
+                    if "{on_dismiss != null}" id=toast-can-dismiss {
+                        button id=toast-dismiss part=close class=app-toast-dismiss aria-label="{dismiss_label}" on-click="{on_dismiss}" {
+                            icon "m18 6-12 12M6 6l12 12" stroke-width=2 class=app-toast-close-icon
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

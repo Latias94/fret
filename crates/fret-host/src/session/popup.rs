@@ -11,7 +11,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes, WindowLevel};
 
-use super::driver::Driver;
+use super::driver::{Driver, remove_surface};
 use super::window::NativeWindow;
 use super::{
     HostApp, HostEnvironment, HostError, HostedSurface, SurfaceCoordinates, restore_surface,
@@ -58,7 +58,7 @@ impl NativePopup {
         let scale = coordinates.scale() as f32;
         let mut input = self.frame_input(ui.root, area, scale, 0.0);
         preferences.sync(self.surface, ui, app, &mut input, coordinates);
-        ui.flush_mounts(app.frame_mounts(self.surface))?;
+        ui.flush_mounts_with_app(self.surface, app)?;
         ui.layout_with_app(self.surface, input, app);
         let size = ui.tree.bounds(ui.root).ok_or(HostError::PopupUnavailable)?;
         popup_frame(
@@ -191,7 +191,7 @@ impl<A: HostApp> Driver<A> {
             Ok(frame) => frame,
             Err(error) => {
                 if !registered {
-                    self.session.surfaces.remove(&request.surface);
+                    remove_surface(&mut self.app, &mut self.session.surfaces, request.surface);
                 }
                 return Err(error);
             }
@@ -287,9 +287,8 @@ impl<A: HostApp> Driver<A> {
             })
             .collect();
         for id in popups {
-            if self.sync_popup(id, true).is_none() {
-                self.close_popup_at(event_loop, id);
-            } else if let Some(window) = self.session.windows.get(&id)
+            if self.sync_popup(event_loop, id, true)
+                && let Some(window) = self.session.windows.get(&id)
                 && (window.extracted.is_none()
                     || window
                         .active
@@ -301,17 +300,41 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn sync_popup(&mut self, id: HostWindowId, placement_only: bool) -> Option<()> {
+    pub(super) fn sync_popup(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        placement_only: bool,
+    ) -> bool {
+        match self.position_popup(id, placement_only) {
+            Ok(()) => true,
+            Err(HostError::PopupUnavailable) => {
+                self.close_popup_at(event_loop, id);
+                false
+            }
+            Err(error) => {
+                self.app.on_error(id, &error.to_string());
+                false
+            }
+        }
+    }
+
+    fn position_popup(&mut self, id: HostWindowId, placement_only: bool) -> Result<(), HostError> {
         let host = &mut self.session;
-        let window = host.windows.get(&id)?;
+        let window = host.windows.get(&id).ok_or(HostError::PopupUnavailable)?;
         let Some(popup) = window.popup.as_ref() else {
-            return Some(());
+            return Ok(());
         };
         let owner = host
             .windows
             .get(&popup.request.owner)
-            .filter(|owner| !owner.retiring && owner.active == Some(popup.owner_surface))?;
-        let owner_ui = &host.surfaces.get(&popup.owner_surface)?.0;
+            .filter(|owner| !owner.retiring && owner.active == Some(popup.owner_surface))
+            .ok_or(HostError::PopupUnavailable)?;
+        let owner_ui = &host
+            .surfaces
+            .get(&popup.owner_surface)
+            .ok_or(HostError::PopupUnavailable)?
+            .0;
         let target = popup_target(
             owner,
             owner_ui,
@@ -319,44 +342,62 @@ impl<A: HostApp> Driver<A> {
             Some(&popup.target),
             #[cfg(target_os = "linux")]
             host.x11.get().as_deref(),
-        )?;
+        )
+        .ok_or(HostError::PopupUnavailable)?;
         let zoom = owner.coordinates.zoom();
         let environment = owner.environment.clone();
-        let window = host.windows.get_mut(&id)?;
-        let popup = window.popup.as_ref()?;
-        let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
+        let window = host
+            .windows
+            .get_mut(&id)
+            .ok_or(HostError::PopupUnavailable)?;
+        let popup = window.popup.as_ref().ok_or(HostError::PopupUnavailable)?;
+        let ui = &mut host
+            .surfaces
+            .get_mut(&popup.request.surface)
+            .ok_or(HostError::PopupUnavailable)?
+            .0;
         let target_unchanged =
             target.area == popup.target.area && target.scale == popup.target.scale;
         let frame = if target_unchanged && (placement_only || !ui.tree.has_dirty_visuals()) {
             if target.anchor == popup.target.anchor {
                 popup.frame
             } else {
-                let bounds = ui.tree.bounds(ui.root)?;
+                let bounds = ui.tree.bounds(ui.root).ok_or(HostError::PopupUnavailable)?;
                 popup_frame(
                     target.anchor,
                     [bounds.width, bounds.height],
                     target.area,
                     target.scale,
                     popup.request.placement,
-                )?
+                )
+                .ok_or(HostError::PopupUnavailable)?
             }
         } else if placement_only {
             window.extracted = None;
-            return Some(());
+            return Ok(());
         } else {
-            popup
-                .request
-                .measure(
+            let measured = popup.request.measure(
+                ui,
+                &mut self.app,
+                target.anchor,
+                target.area,
+                (
+                    &environment,
+                    measurement_coordinates(target.area, target.monitor.scale_factor(), zoom),
+                ),
+            );
+            if let Err(HostError::Blueprint(_)) = &measured {
+                // Restore the client metrics after a failed working-area probe.
+                let mut input = window.frame_input(ui, 0.0);
+                window.environment.sync(
+                    popup.request.surface,
                     ui,
                     &mut self.app,
-                    target.anchor,
-                    target.area,
-                    (
-                        &environment,
-                        measurement_coordinates(target.area, target.monitor.scale_factor(), zoom),
-                    ),
-                )
-                .ok()?
+                    &mut input,
+                    window.coordinates,
+                );
+            }
+            measured?
         };
         if window.coordinates.zoom() != zoom {
             window.coordinates.set_zoom(zoom);
@@ -374,11 +415,11 @@ impl<A: HostApp> Driver<A> {
         {
             window.resize(host.gpu.as_ref(), size);
         }
-        let popup = window.popup.as_mut()?;
+        let popup = window.popup.as_mut().ok_or(HostError::PopupUnavailable)?;
         popup.target = target;
         popup.frame = frame;
         popup.dpi_resize_pending = false;
-        Some(())
+        Ok(())
     }
 }
 

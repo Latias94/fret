@@ -1,0 +1,56 @@
+style ".app-tabs" { width "100%"; flex-direction column; gap $space.sm; }
+
+style ".app-tabs-list" {
+    flex-wrap wrap
+    gap $space.xs
+    padding $space.xs
+    bg $surface.input
+    border-width 1
+    border-color $border.subtle
+    radius $radius.md
+}
+
+style ".app-tab" {
+    min-height 28
+    flex-grow 1
+    padding-start $space.md
+    padding-end $space.md
+    align-items center
+    justify-content center
+    radius $radius.sm
+    cursor pointer
+}
+
+style ".app-tab:hover" { bg $surface.raised; }
+style ".app-tab:active" { bg $surface.elevated; }
+style ".app-tab:selected" { bg $accent.subtle; rim-color $rim.highlight; }
+style ".app-tab:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-tab:disabled" { opacity 0.5; cursor auto; }
+
+style ".app-tab-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-tabs-panel" { flex-direction column; gap $space.xs; padding $space.sm; }
+style ".app-tabs-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
+
+export template Tabs {
+    param items
+    param selected
+    param label "Tabs"
+    tabs id=tabs part=root class=app-tabs bind:value="{selected}" ...rest {
+        box id=tabs-list part=strip class=app-tabs-list aria-label="{label}" {
+            slot tabs id=slot-tabs {
+                for item=tab in="{items}" key=id id=tab-items {
+                    box id=tab part=tab class=app-tab item-key="{tab.id}" labelled-by="#tab-label" disabled="{tab.disabled == true}" {
+                        text id=tab-label part=label class=app-tab-label value="{tab.label}" pointer-filter=ignore-tree
+                    }
+                }
+            }
+        }
+        for item=tab in="{items}" key=id id=tab-panels {
+            box id=tabs-panel part=panel class=app-tabs-panel item-key="{tab.id}" aria-label="{tab.label}" {
+                slot panel id=slot-panel tab="{tab}" {
+                    text id=tabs-content class=app-tabs-copy value="{tab.content}"
+                }
+            }
+        }
+    }
+}

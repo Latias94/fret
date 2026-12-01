@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Headless data tables and tree tables for Fret."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

@@ -629,6 +629,95 @@ impl Consumer {
 }
 
 #[test]
+fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
+    use crate::a11y::Accessibility;
+    use crate::session::{HostError, SurfaceCoordinates, UiSurfaceRuntime};
+    use accesskit::NodeId as AccessId;
+    use fret_core::semantics::{SemanticsNode, SemanticsRole};
+    use fret_data::BlueprintError;
+
+    fn set_label(tree: &mut UiTree, status: NodeId, label: &str) {
+        tree.node_mut(status)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.role = SemanticsRole::Status;
+                node.label = Some(label.into());
+            })))
+            .unwrap();
+    }
+
+    struct App {
+        status: NodeId,
+        fail_next: bool,
+    }
+    impl HostApp for App {
+        fn flush_surface_mounts(
+            &mut self,
+            surface: SurfaceId,
+            runtime: &mut UiSurfaceRuntime<'_>,
+        ) -> Result<(), BlueprintError> {
+            assert_eq!(surface, SURFACE);
+            if std::mem::take(&mut self.fail_next) {
+                set_label(runtime.frame.tree, self.status, "Partial");
+                return Err(BlueprintError::new(
+                    Default::default(),
+                    "status refresh failed",
+                ));
+            }
+            set_label(runtime.frame.tree, self.status, "Saved");
+            Ok(())
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let status = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    set_label(&mut tree, status, "Idle");
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    ui.layout(coordinates.surface());
+    let (node_id, tree_id) = (AccessId(ui.tree.semantics_id(status)), ui.tree_id);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut consumer = Consumer::default();
+    consumer.publish(&mut bridge, Some(&mut ui), coordinates);
+    let updates = consumer.updates;
+    let assert_label = |consumer: &Consumer, label| {
+        let status = consumer
+            .tree()
+            .state()
+            .node_by_tree_local_id(node_id, tree_id)
+            .unwrap();
+        assert_eq!(status.label().as_deref(), Some(label));
+    };
+    let mut publish =
+        |ui: &mut HostedSurface, pending: &mut bool, app: &mut App, consumer: &mut Consumer| {
+            let (ui, _) = super::flush_active_semantics(Some((SURFACE, ui)), pending, app)?;
+            consumer.publish(&mut bridge, ui, coordinates);
+            Ok::<(), HostError>(())
+        };
+    let mut pending = true;
+    let mut app = App {
+        status,
+        fail_next: true,
+    };
+    assert!(matches!(
+        publish(&mut ui, &mut pending, &mut app, &mut consumer),
+        Err(HostError::Blueprint(_))
+    ));
+    assert!(pending);
+    assert_eq!(consumer.updates, updates);
+    assert_label(&consumer, "Idle");
+
+    publish(&mut ui, &mut pending, &mut app, &mut consumer).unwrap();
+    assert!(!pending);
+    assert_eq!(consumer.updates, updates + 1);
+    assert_label(&consumer, "Saved");
+}
+
+#[test]
 fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     use crate::a11y::Accessibility;
     use crate::session::{HostConfig, HostSession, SurfaceCoordinates};

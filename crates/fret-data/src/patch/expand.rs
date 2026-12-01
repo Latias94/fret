@@ -222,6 +222,18 @@ impl CompiledModule {
         format_smolstr!("@{file}::{reference}")
     }
 
+    /// Whether the named template is callable as an entry from the root document.
+    pub fn is_entry_template(&self, name: &str) -> bool {
+        let Some(index) = self.templates.get(name).and_then(Template::index) else {
+            return false;
+        };
+        let node = &self.source.declarations[index];
+        let file = node.span.file_id;
+        file == 0
+            || self.source.dependencies.is_empty()
+            || node.exported && self.visible_from(0, file)
+    }
+
     pub(super) fn lower(
         source: Arc<UiBlueprint>,
         custom_tags: &[CustomTagSpec],
@@ -744,7 +756,7 @@ pub(super) struct Scope<'a> {
     skip_named_slots: bool,
 }
 
-type Forwarded<'a> = (&'a str, &'a Entry, &'a Scope<'a>);
+type Forwarded<'a> = CallProperty<'a, &'a Scope<'a>>;
 
 #[derive(Default)]
 struct InstanceLocals<'a> {
@@ -800,11 +812,8 @@ impl<'a> Scope<'a> {
         };
         fn project_slot(&self, name: &str) -> Option<SlotContent<'a>> = {
             let (caller, nodes) = self.slots?;
-            if let Some(slot) = nodes.iter().find(|node| node.tag == "slot" && node.name().ok() == Some(name)) {
-                return Some(SlotContent { caller, children: &slot.children, slot: Some(slot) });
-            }
-            (name == "default" && nodes.iter().any(|node| !matches!(node.tag.as_str(), "slot" | "tokens")))
-                .then_some(SlotContent { caller, children: nodes, slot: None })
+            let (children, slot) = projected_slot(nodes, name)?;
+            Some(SlotContent { caller, children, slot })
         };
     }
 }
@@ -825,16 +834,22 @@ pub(super) struct Expansion<'a> {
     pub(super) has_links: bool,
     pub(super) instances: Instances,
     pub(super) previous_instances: Option<&'a Instances>,
+    pub(super) root_theme: ThemeScope,
 }
 impl Expansion<'_> {
-    fn instance(&mut self, scope: &Scope<'_>, node: &Node) -> Option<InstanceId> {
+    fn instance(
+        &mut self,
+        scope: &Scope<'_>,
+        node: &Node,
+        owner: Option<&str>,
+    ) -> Option<InstanceId> {
         let previous = self.previous_instances?;
         let key = InstanceKey {
             parent: scope.instance?,
             site: self.program.sites.as_ref()?.key(node)?.clone(),
             rows: scope.rows.clone(),
         };
-        Some(self.instances.preserve(previous, key))
+        Some(self.instances.preserve(previous, key, owner))
     }
 
     pub(super) fn theme_instance(&mut self, scope: &Scope<'_>, owner: Option<&Node>) -> InstanceId {
@@ -854,8 +869,11 @@ impl Expansion<'_> {
             site,
             rows: scope.rows.clone(),
         };
-        self.instances
-            .preserve(self.previous_instances.expect("previous instances"), key)
+        self.instances.preserve(
+            self.previous_instances.expect("previous instances"),
+            key,
+            None,
+        )
     }
 
     fn instance_locals<'a>(
@@ -941,6 +959,7 @@ impl Expansion<'_> {
             ..root
         };
         root.theme = self.theme_scope(&root, None, nodes)?;
+        self.root_theme = root.theme.clone();
         self.initialize_instance(&root, &locals)?;
         self.children(&root, nodes, 1)
     }
@@ -1285,7 +1304,7 @@ impl Expansion<'_> {
                     child.outer = Some(caller);
                     child.theme = caller.theme.clone();
                     child.theme_links = None;
-                    child.instance = self.instance(scope, node).or(scope.instance);
+                    child.instance = self.instance(scope, node, None).or(scope.instance);
                     child.local_instance = caller.local_instance;
                     child.slots = caller.slots;
                     if values.is_empty() {
@@ -1326,28 +1345,27 @@ impl Expansion<'_> {
         out: &mut Vec<Desired>,
         depth: usize,
     ) -> Checked<()> {
-        let template = self.program.template(
-            &self.program.template_name(call.span.file_id, call.name()?),
-            call.span,
-        )?;
+        let name = self.program.template_name(call.span.file_id, call.name()?);
+        let template = self.program.template(&name, call.span)?;
+        let owner = self.previous_instances.and_then(|_| {
+            let index = self.program.templates.get(&name)?.index()?;
+            self.program
+                .source
+                .template_owner(&self.program.source.declarations[index])
+        });
         let params = || template.iter().filter(|node| node.tag == "param");
         let explicit = params().next().is_some();
         let rest = template.iter().any(forwards_rest);
         let mut arguments = SmallVec::<[Forwarded<'_>; 4]>::new();
         let mut forwarded = SmallVec::<[Forwarded<'_>; 4]>::new();
         let mut caller_class = None;
-        let own = call
-            .entries
-            .iter()
-            .filter_map(|entry| Some((use_argument(entry)?, entry, caller)));
-        let pass_rest = forwards_rest(call);
-        let inherited = caller.forwarded.iter().copied().filter(|_| pass_rest);
-        let inherited_class = caller
-            .caller_class
-            .filter(|_| pass_rest)
-            .map(|(entry, scope)| ("class", entry, scope));
-        for (name, entry, declaring_scope) in own.chain(inherited).chain(inherited_class) {
-            if params().any(|param| param.name().ok() == Some(name))
+        let properties = call_properties(call, caller, caller.forwarded, caller.caller_class);
+        for (name, entry, declaring_scope) in properties {
+            if matches!(name, "id" | "key") {
+                if rest {
+                    forwarded.push((name, entry, declaring_scope));
+                }
+            } else if params().any(|param| param.name().ok() == Some(name))
                 || !explicit && !rest
                 || name == "class"
             {
@@ -1364,7 +1382,9 @@ impl Expansion<'_> {
         }
         let mut values = SmallVec::<[_; 4]>::new();
         for (name, entry, declaring_scope) in arguments {
-            values.push((name, self.bind(declaring_scope, entry)?));
+            let param = params().find(|param| param.name().ok() == Some(name));
+            let value = self.bind(declaring_scope, entry)?;
+            values.push((name, parameter_value(param, value)));
         }
         for param in params() {
             let name = param.name()?;
@@ -1379,7 +1399,7 @@ impl Expansion<'_> {
             let entry = param.arg(1).or_else(|| param.prop("default"));
             let value =
                 entry.map_or_else(|| Ok(Expr::literal(Null)), |entry| self.bind(&scope, entry))?;
-            values.push((name, value));
+            values.push((name, parameter_value(Some(param), value)));
         }
         let frame = Scope {
             locals: &values,
@@ -1389,7 +1409,9 @@ impl Expansion<'_> {
             theme_links: None,
             forwarded: &forwarded,
             caller_class,
-            instance: self.instance(caller, call).or(caller.instance),
+            instance: self
+                .instance(caller, call, owner.as_deref())
+                .or(caller.instance),
             ..frame
         };
         let locals = self.instance_locals(&frame, template)?;
@@ -1560,7 +1582,7 @@ impl Expansion<'_> {
         if node.prop("anchor").is_none() && !forwarded_anchor && !program.style_anchors {
             return Ok(None);
         }
-        let props = element_declarations(scope, component, node);
+        let props = element_declarations(node, scope, component.forwarded, component.caller_class);
         let anchor = if let Some((_, _, entry, declaring_scope)) =
             props.iter().find(|(name, ..)| *name == "anchor")
         {
@@ -1568,7 +1590,7 @@ impl Expansion<'_> {
         } else if program.style_anchors {
             let mut state = NodeStyleState {
                 theme: scope.theme.clone(),
-                selector_id: node.key().map(Into::into),
+                selector_id: selector_key(node, &props).map(Into::into),
                 rtl: self.rtl,
                 ..NodeStyleState::default()
             };
@@ -1626,20 +1648,20 @@ impl Expansion<'_> {
         depth: usize,
     ) -> Checked<Desired> {
         let mut props = Vec::new();
-        let key = node.key();
         let text_selectable = node.text_selectable()?;
         let text_edit = node.text_edit_config()?;
         let spec = self.program.custom_tag(&node.tag);
+        let effective =
+            element_declarations(node, scope, component.forwarded, component.caller_class);
         let mut style = NodeStyleState {
             theme: scope.theme.clone(),
-            selector_id: key.map(Into::into),
+            selector_id: selector_key(node, &effective).map(Into::into),
             part: node.text("part").map(Into::into),
             rtl: self.rtl,
             ..NodeStyleState::default()
         };
         let mut writes = WriteBindings::new();
         let sandbox = self.program.sandbox.as_ref();
-        let effective = element_declarations(scope, component, node);
         let commit = effective
             .iter()
             .find(|(field, ..)| *field == "commit")
@@ -1647,10 +1669,9 @@ impl Expansion<'_> {
             .unwrap_or_default();
         let mut child_values = SmallVec::<[_; 1]>::new();
         for (prop, binding, entry, scope) in effective {
-            if matches!(
-                prop,
-                "id" | "key" | "commit" | "theme" | "fallback" | "when"
-            ) || text_edit.is_some() && matches!(prop, "multiline" | "primary-enter-submit")
+            if matches!(prop, "commit" | "theme" | "fallback" | "when")
+                || matches!(prop, "id" | "key") && !self.program.selector_attrs.contains(prop)
+                || text_edit.is_some() && matches!(prop, "multiline" | "primary-enter-submit")
                 || node.tag == "text" && prop == "selectable"
             {
                 continue;
@@ -1662,7 +1683,10 @@ impl Expansion<'_> {
             } else {
                 self.property(scope, prop, entry, spec, node.text("fallback"))?
             };
-            if binding && !matches!(value, PropertyValue::Literal(_)) {
+            if binding
+                && !matches!(prop, "id" | "key")
+                && !matches!(value, PropertyValue::Literal(_))
+            {
                 let path = entry.need(
                     value.path(),
                     "cannot bind to a computed loop variable or other non-writable scoped value",
@@ -1934,6 +1958,7 @@ impl<'a> Expansion<'a> {
             has_links: false,
             instances: Instances::default(),
             previous_instances: None,
+            root_theme: ThemeScope::default(),
         }
     }
 }
@@ -1948,6 +1973,18 @@ pub(super) fn declaration_kind(node: &Node) -> Option<ValueKind> {
             .or_else(|| node.prop("default"))
             .and_then(Entry::literal)
             .map(|value| ValueKind::from(&value)),
+    }
+}
+
+fn parameter_value(param: Option<&Node>, value: Expr) -> Expr {
+    if param
+        .and_then(|param| param.text("type"))
+        .and_then(ValueKind::named)
+        == Some(ValueKind::F64)
+    {
+        value.coerce(ValueKind::F64)
+    } else {
+        value
     }
 }
 
@@ -1969,26 +2006,71 @@ pub(super) fn forwards_rest(node: &Node) -> bool {
             && node.children.iter().any(forwards_rest)
 }
 
+pub(super) fn projected_slot<'a>(
+    nodes: &'a [Node],
+    name: &str,
+) -> Option<(&'a [Node], Option<&'a Node>)> {
+    if let Some(slot) = nodes
+        .iter()
+        .find(|node| node.tag == "slot" && node.name().ok() == Some(name))
+    {
+        return Some((&slot.children, Some(slot)));
+    }
+    (name == "default"
+        && nodes
+            .iter()
+            .any(|node| !matches!(node.tag.as_str(), "slot" | "tokens")))
+    .then_some((nodes, None))
+}
+
+pub(super) type CallProperty<'a, T> = (&'a str, &'a Entry, T);
 pub(super) type PropertyWinner<'a, T> = (&'a str, bool, &'a Entry, T);
 
-fn element_declarations<'a>(
-    scope: &'a Scope<'a>,
-    component: &'a Scope<'a>,
+pub(super) fn call_properties<'a, T: Copy + 'a>(
     node: &'a Node,
-) -> SmallVec<[PropertyWinner<'a, &'a Scope<'a>>; 12]> {
+    scope: T,
+    forwarded: &'a [CallProperty<'a, T>],
+    caller_class: Option<(&'a Entry, T)>,
+) -> impl Iterator<Item = CallProperty<'a, T>> {
+    let own = node.entries.iter().filter_map(move |entry| {
+        let field = entry.field();
+        let name =
+            use_argument(entry).or_else(|| matches!(field, "id" | "key").then_some(field))?;
+        Some((name, entry, scope))
+    });
+    let pass_rest = forwards_rest(node);
+    let rest = forwarded.iter().copied().filter(move |_| pass_rest);
+    let class = caller_class
+        .filter(|_| pass_rest)
+        .map(|(entry, scope)| ("class", entry, scope));
+    own.chain(rest).chain(class)
+}
+
+pub(super) fn element_declarations<'a, T: Copy>(
+    node: &'a Node,
+    scope: T,
+    forwarded: &'a [CallProperty<'a, T>],
+    caller_class: Option<(&'a Entry, T)>,
+) -> SmallVec<[PropertyWinner<'a, T>; 12]> {
     let inline = node
         .entries
         .iter()
         .map(|entry| (entry.field(), entry, scope));
-    let rest = component
-        .forwarded
-        .iter()
-        .copied()
-        .filter(|_| forwards_rest(node));
-    let caller_class = component
-        .caller_class
-        .map(|(entry, scope)| ("@caller-class", entry, scope));
+    let rest = forwarded.iter().copied().filter(|_| forwards_rest(node));
+    let caller_class = caller_class.map(|(entry, scope)| ("@caller-class", entry, scope));
     property_winners(&node.tag, inline.chain(rest).chain(caller_class))
+}
+
+pub(super) fn selector_key<'a, T>(
+    node: &'a Node,
+    properties: &[PropertyWinner<'a, T>],
+) -> Option<&'a str> {
+    // A root without an authored key can use a forwarded literal for selector matching.
+    let text = |field| {
+        let (_, _, entry, _) = properties.iter().find(|(name, ..)| *name == field)?;
+        entry.as_str()
+    };
+    node.key().or_else(|| text("id")).or_else(|| text("key"))
 }
 
 pub(super) fn property_winners<'a, T>(

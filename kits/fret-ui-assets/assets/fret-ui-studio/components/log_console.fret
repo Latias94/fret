@@ -1,0 +1,97 @@
+import "inspector_section.fret"
+
+style ".studio-console" { width "100%"; flex-direction column; bg $surface.raised; }
+style ".studio-console-well" { width "100%"; flex-direction column; bg $surface.input; }
+style ".studio-console-meta" {
+    flex-shrink 0
+    font-family $font.mono
+    font-size $font.size-sm
+    font-variant-numeric tabular
+    text-direction ltr
+    color $text.muted
+    wrap #false
+}
+style ".studio-console-clear" {
+    height 24
+    flex-shrink 0
+    align-items center
+    gap $space.sm
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    color $text.secondary
+}
+style ".studio-console-clear:hover" { bg $surface.hover; color $text.primary; }
+style ".studio-console-clear:active" { bg $surface.pressed; }
+style ".studio-console-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-console-entry" {
+    height 24
+    flex-shrink 0
+    gap $space.lg
+    align-items center
+    padding-start $space.lg
+    padding-end $space.lg
+    border-bottom-width 1
+    border-color $border.subtle
+}
+style ".studio-console-level" {
+    min-width 48
+    flex-shrink 0
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    font-family $font.mono
+    font-size $font.size-sm
+    line-height 18
+    text-align center
+    wrap #false
+}
+style ".studio-console-message" {
+    width 0
+    min-width 0
+    flex-grow 1
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.primary
+    wrap #false
+    text-overflow ellipsis
+}
+
+export template "LogConsole" {
+    param label "Output"
+    param count #null
+    param rows #null
+    param clear_label "Clear"
+    param on_clear "fret-ui-studio.console.clear"
+    param view_height 120
+
+    box id=console part=console class=studio-console ...rest {
+        box id=header part=header class=studio-panel-header {
+            text id=title part=title class=studio-panel-title value="{label}"
+            if "{count != null}" id=has-count {
+                text id=count part=count class=studio-console-meta value="{count}"
+            }
+            if "{on_clear != null}" id=clear-control {
+                button id=clear part=clear class=studio-console-clear aria-label="{clear_label} {label}" on-click="{on_clear}" {
+                    icon "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7" stroke-width=2 \
+                        width=14 height=14 color=$text.secondary pointer-filter=ignore-tree
+                    text value="{clear_label}" font-family=$font.ui font-size=$font.size-sm color=$text.secondary pointer-filter=ignore-tree
+                }
+            }
+            slot tools id=slot-tools
+        }
+        scroll_view id=entries part=viewport class=studio-console-well height="{view_height}" labelled-by="#title" {
+            slot default id=slot-default {
+                for id=log-items item=entry in="{rows}" key=id {
+                    box id=entry part=entry class=studio-console-entry {
+                        text id=time part=time class=studio-console-meta value="{entry.time}"
+                        text id=level part=severity class=studio-console-level value="{entry.level_label}" \
+                            color="{entry.level == 'error' ? $status.danger : entry.level == 'warning' ? $status.warning : entry.level == 'success' ? $status.success : $status.info}" \
+                            bg="{entry.level == 'error' ? $status.danger-tint : entry.level == 'warning' ? $status.warning-tint : entry.level == 'success' ? $status.success-tint : $accent.subtle}"
+                        text id=message part=message class=studio-console-message value="{entry.message}" selectable=#true
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,101 @@
+style ".app-menu" { flex-direction column; align-items start; }
+
+style ".app-menu-trigger" {
+    min-height $control.height
+    padding-start $space.md
+    padding-end $space.md
+    align-items center
+    gap $space.sm
+    bg $surface.raised
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.md
+}
+
+style ".app-menu-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
+style ".app-menu-trigger:open" { bg $accent.subtle; }
+style ".app-menu-trigger:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-menu-trigger:disabled" { opacity 0.5; }
+
+style ".app-menu-panel" {
+    min-width 196
+    flex-direction column
+    padding $space.xs
+    gap "{$space.xs / 2}"
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.md
+    shadow-color $shadow.overlay
+    shadow-blur 16
+    shadow-offset-y 4
+}
+
+style ".app-menu-title" {
+    padding $space.sm
+    color $text.muted
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+}
+
+style ".app-menu-option" {
+    min-height 28
+    padding-start $space.sm
+    padding-end $space.sm
+    align-items center
+    justify-content space-between
+    gap $space.md
+    radius $radius.sm
+    cursor pointer
+    cue-click "@fret-ui/app/cues/menu-select" haptic=light
+}
+style ".app-menu-option:hover" { bg $accent.subtle; }
+style ".app-menu-option:active" { bg $surface.elevated; }
+style ".app-menu-option:selected" { bg $accent.subtle; }
+style ".app-menu-option:focus-visible" { ring-color $border.focus; ring-width 2; }
+style ".app-menu-option:disabled" { opacity 0.5; cursor auto; }
+
+style ".app-menu-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; }
+style ".app-menu-chevron" { width 14; height 14; color $text.muted; flex-shrink 0; pointer-filter ignore-tree; }
+style ".app-menu-accessory" { align-items center; gap $space.xs; pointer-filter ignore-tree; }
+style ".app-menu-shortcut" { color $text.muted; font-family $font.mono; font-size $font.size-sm; wrap #false; }
+style ".app-menu-check" { width 14; height 14; color $text.primary; flex-shrink 0; }
+
+export template Menu {
+    param items
+    param selected
+    param title ""
+    param trigger_label "Open menu"
+    param on_select #null
+    param on_dismiss #null
+    menu id=menu part=root class=app-menu bind:value="{selected}" ...rest {
+        button id=menu-trigger part=trigger class=app-menu-trigger aria-label="{trigger_label}" {
+            slot trigger id=slot-trigger {
+                text id=menu-trigger-label class=app-menu-label value="{trigger_label}" pointer-filter=ignore-tree
+                icon "m6 9 6 6 6-6" id=menu-chevron stroke-width=2 class=app-menu-chevron
+            }
+        }
+        box id=menu-panel part=popup class=app-menu-panel labelled-by="#menu-title" on-dismiss="{on_dismiss}" {
+            if "{title != ''}" id=menu-has-title {
+                text id=menu-title part=title class=app-menu-title value="{title}"
+            }
+            slot items id=slot-items {
+                for item=option in="{items}" key=id id=menu-items {
+                    box id=menu-option part=option class=app-menu-option item-key="{option.id}" aria-label="{option.label}" \
+                        disabled="{option.disabled == true}" on-select="{on_select}" arg="{option.id}" {
+                        text id=menu-option-label class=app-menu-label value="{option.label}" pointer-filter=ignore-tree
+                        box id=menu-accessory part=accessory class=app-menu-accessory {
+                            if "{option.shortcut != null}" id=menu-has-shortcut {
+                                text id=menu-shortcut part=shortcut class=app-menu-shortcut value="{option.shortcut}"
+                            }
+                            icon "m5 12 4 4L19 6" id=menu-mark part=indicator stroke-width=2 class=app-menu-check opacity="{option.id == selected ? 1 : 0}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

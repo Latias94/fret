@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use fret_core::{NodeId, UiAction, UiTree, UiValue, layout::Length, semantics::SemanticsRole};
+use fret_core::{
+    NodeId, RemovalCursor, TreeId, UiAction, UiTree, UiValue, layout::Length,
+    semantics::SemanticsRole,
+};
 use fret_data::{
     DataStore,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
@@ -32,10 +35,11 @@ const fn prop(name: &'static str, kind: ValueKind) -> CustomPropSpec {
     }
 }
 
-/// Owns the runtime grids for a single mounted blueprint and its tree.
+/// Owns the runtime grids for one tree.
 #[derive(Debug, Default)]
 pub struct GridMounts {
     entries: HashMap<NodeId, Entry>,
+    removals: Option<(TreeId, RemovalCursor)>,
 }
 
 #[derive(Debug)]
@@ -88,6 +92,13 @@ impl GridMounts {
         delta: &MountDelta,
         mut on_remove: impl FnMut(&UiTree, NodeId),
     ) -> Vec<(NodeId, GridError)> {
+        if self
+            .removals
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner != tree.id())
+        {
+            return Vec::new();
+        }
         for &node in &delta.removed {
             self.remove(tree, node, &mut on_remove);
         }
@@ -128,15 +139,28 @@ impl GridMounts {
         errors
     }
 
-    /// Discards grids whose roots were removed directly from the tree.
+    /// Discards grids whose roots were removed directly from the tree, even without a mount delta.
     pub fn prune(&mut self, tree: &mut UiTree, mut on_remove: impl FnMut(&UiTree, NodeId)) {
-        self.entries.retain(|&root, entry| {
-            if tree.kind(root).is_some() {
-                return true;
-            }
-            detach(tree, &mut entry.grid, &mut on_remove);
-            false
-        });
+        let Some((owner, cursor)) = &mut self.removals else {
+            return;
+        };
+        if *owner != tree.id() {
+            return;
+        }
+        let removed: Vec<_> = match tree.drain_removals(cursor) {
+            Ok(removed) => removed
+                .filter(|root| self.entries.contains_key(root))
+                .collect(),
+            Err(_) => self
+                .entries
+                .keys()
+                .copied()
+                .filter(|&root| tree.kind(root).is_none())
+                .collect(),
+        };
+        for root in removed {
+            self.remove(tree, root, &mut on_remove);
+        }
     }
 
     fn update(
@@ -174,6 +198,8 @@ impl GridMounts {
             let mut grid = Grid::new(layout.clone())?;
             grid.set_options(options);
             grid.publish_collection_semantics(tree, node);
+            self.removals
+                .get_or_insert_with(|| (tree.id(), tree.removal_cursor()));
             self.entries.insert(
                 node,
                 Entry {
@@ -194,6 +220,9 @@ impl GridMounts {
     ) {
         if let Some(mut entry) = self.entries.remove(&node) {
             detach(tree, &mut entry.grid, on_remove);
+            if self.entries.is_empty() {
+                self.removals = None;
+            }
         }
     }
 }

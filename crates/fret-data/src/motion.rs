@@ -92,12 +92,14 @@ pub(crate) fn marker_dependencies<'a>(
                         span,
                         channel: None,
                         instance_local: false,
+                        local_declaration: None,
                     }),
                     AuthoredMarkerEvent::Emit(name) => MarkerDependency::Action(ManifestEntry {
                         name: name.as_ref().into(),
                         span,
                         channel: None,
                         instance_local: false,
+                        local_declaration: None,
                     }),
                 })
             })

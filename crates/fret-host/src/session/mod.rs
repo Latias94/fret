@@ -8,11 +8,15 @@ mod gpu;
 mod input;
 mod inspector;
 mod key;
+#[cfg(test)]
+#[path = "../../tests/support/mount_delta.rs"]
+mod mount_delta_tests;
 mod popup;
 mod window;
 
 pub use clipboard::{ClipboardError, ClipboardImage, ClipboardService};
 pub use environment::HostEnvironment;
+pub use fret_widgets::UiSurfaceRuntime;
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
@@ -36,12 +40,12 @@ use fret_core::{
     CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, PointerId,
     ShortcutPlatform, SurfaceOrigin, UiAction, UiCue, UiTree,
 };
-use fret_data::DataStore;
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
-use fret_data::patch::MountedBlueprint;
+use fret_data::patch::{MountDelta, MountedBlueprint};
+use fret_data::{BlueprintError, DataStore};
 use fret_render::{Color, DrawList, UiSurface};
 use fret_wgpu::FrameStats;
-use fret_widgets::{UiSurfaceRuntime, Widgets};
+use fret_widgets::Widgets;
 use thiserror::Error;
 use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::window::WindowId;
@@ -209,6 +213,22 @@ impl HostedSurface {
         &self.list
     }
 
+    /// Resolves mounts and shares their drained deltas with built-in and external controllers.
+    ///
+    /// Enable [`fret_data::patch::MountOptions::track_changes`] to record changes.
+    /// The runtime retires mounts whose roots have already been removed.
+    /// Explicitly unmounting a blueprint returns its final delta from [`MountedBlueprint::unmount`].
+    /// Dispatch that delta to the external controllers at the point of unmount.
+    pub fn flush_with_mount_deltas<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<(), HostError> {
+        self.widget_frame()
+            .flush_with_mount_deltas(mounts, receive)?;
+        Ok(())
+    }
+
     /// Runs the same retained frame step as the window driver.
     pub fn step<'mount>(
         &mut self,
@@ -232,6 +252,33 @@ impl HostedSurface {
             .step_with_overlay(input, mounts, overlay)?)
     }
 
+    /// Dispatches mount deltas before layout and paint in an embedded frame.
+    pub fn step_with_mount_deltas<'mount>(
+        &mut self,
+        mut input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        Ok(self
+            .widget_frame()
+            .step_with_mount_deltas(input, mounts, receive)?)
+    }
+
+    /// Dispatches mount deltas before layout and paints the application overlay in retained order.
+    pub fn step_with_overlay_and_mount_deltas<'mount>(
+        &mut self,
+        mut input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        overlay: &mut dyn PaintOverlay,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        Ok(self
+            .widget_frame()
+            .step_with_overlay_and_mount_deltas(input, mounts, overlay, receive)?)
+    }
+
     /// Resolves the application's mounts, advances time, and extracts paint with its measurements.
     pub fn step_with_app(
         &mut self,
@@ -241,8 +288,7 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         input.publish_metrics(&self.tree, &mut self.store);
-        let mounts = app.frame_mounts(surface);
-        self.flush_mounts(mounts)?;
+        self.flush_mounts_with_app(surface, app)?;
         self.sync_inspector(surface, input, app)?;
         Ok(self.widget_frame().finish(input, |input, tree, text| {
             input.layout_with_measure(tree, text, app_measure(app, surface));
@@ -255,12 +301,12 @@ impl HostedSurface {
             .cursor_icon_with(PointerId::Mouse, app.cursor_resolver(surface))
     }
 
-    fn flush_mounts<'mount>(
+    fn flush_mounts_with_app(
         &mut self,
-        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        surface: SurfaceId,
+        app: &mut impl HostApp,
     ) -> Result<(), HostError> {
-        self.widget_frame().flush(mounts)?;
-        Ok(())
+        Ok(app.flush_surface_mounts(surface, &mut self.widget_frame())?)
     }
 
     fn widget_frame(&mut self) -> UiSurfaceRuntime<'_> {
@@ -401,10 +447,27 @@ impl From<AccessEvent> for HostEvent {
 }
 
 pub trait HostApp {
-    /// Mounts whose bindings the host resolves before input and during a surface frame.
+    /// Mounts for the default surface flush and visual inspector.
     fn frame_mounts(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         std::iter::empty()
     }
+
+    /// Resolves mounts before input layout, presentation, or accessibility publication.
+    ///
+    /// Override this to call [`UiSurfaceRuntime::flush_with_mount_deltas`] for external kit
+    /// controllers. See [`HostedSurface::flush_with_mount_deltas`] for tracking and unmount
+    /// behavior. Expose the same mounts through [`Self::frame_mounts`] for the visual inspector.
+    fn flush_surface_mounts(
+        &mut self,
+        id: SurfaceId,
+        runtime: &mut UiSurfaceRuntime<'_>,
+    ) -> Result<(), BlueprintError> {
+        runtime.flush(self.frame_mounts(id))
+    }
+
+    /// Runs before the session destroys a surface, while its tree and store are still available.
+    /// Application-owned mounts can unmount here and dispatch their final deltas.
+    fn on_surface_destroyed(&mut self, _id: SurfaceId, _ui: &mut HostedSurface) {}
 
     /// Borrows a painter for overlays drawn after a widget's children in this surface.
     /// Invalidate paint or request an animation frame when application-owned overlay state changes.

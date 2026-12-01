@@ -151,28 +151,15 @@ pub(super) fn literal_index(tail: &str) -> Option<(&str, &str)> {
 pub(super) fn path_tail(source: &str) -> Option<&str> {
     let token = source.starts_with('$');
     let mut rest = name_part(&source[usize::from(token)..], token)?;
-    let mut dotted = false;
     loop {
-        if let Some(next) = rest
+        let tail = rest
             .strip_prefix("::")
-            .and_then(|tail| name_part(tail, token))
-        {
-            rest = next;
-            dotted = false;
-        } else if let Some(tail) = rest.strip_prefix('.') {
-            let Some(next) = name_part(tail, token) else {
-                break;
-            };
-            rest = next;
-            dotted = true;
-        } else if token
-            && let Some(tail) = rest.strip_prefix('-')
-            && let Some(next) = name_part(tail, !dotted)
-        {
-            rest = next;
-        } else {
+            .or_else(|| rest.strip_prefix('.'))
+            .or_else(|| if token { rest.strip_prefix('-') } else { None });
+        let Some(next) = tail.and_then(|tail| name_part(tail, token)) else {
             break;
-        }
+        };
+        rest = next;
     }
     Some(rest)
 }

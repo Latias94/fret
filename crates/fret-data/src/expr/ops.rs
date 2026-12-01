@@ -350,6 +350,7 @@ fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
 fn coerce(kind: ValueKind, value: &UiValue) -> UiValue {
     let converted = match kind {
         ValueKind::Color => color(value).map(UiValue::Color),
+        ValueKind::F64 => number(value).map(F64),
         ValueKind::Length if !matches!(value, Null) => value
             .length()
             .or_else(|| literal_string(value.as_str()?)??.as_length())

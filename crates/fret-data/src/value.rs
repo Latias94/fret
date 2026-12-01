@@ -421,6 +421,42 @@ codec!(Arc<str>, Str, value => value, value => Some(Arc::clone(value)));
 codec!(SmolStr, Str, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))));
 codec!(String, Str, value => Arc::from(value), value => Some(value.to_string()));
 codec!(u32, I64, value => i64::from(value), value => u32::try_from(*value).ok());
+codec!(Arc<[UiValue]>, List, value => value, value => Some(Arc::clone(value)));
+
+/// The map held by a [`UiValue::Object`].
+pub type UiObject = std::collections::BTreeMap<SmolStr, UiValue>;
+
+codec!(Arc<UiObject>, Object, value => value, value => Some(Arc::clone(value)));
+
+impl private::Sealed for Option<Arc<str>> {}
+impl UiValueCodec for Option<Arc<str>> {
+    const KIND: ValueKind = ValueKind::Str;
+
+    fn encode(self) -> Option<UiValue> {
+        Some(self.map_or(UiValue::Null, UiValue::Str))
+    }
+
+    fn decode(value: &UiValue) -> Option<Self> {
+        match value {
+            UiValue::Null => Some(None),
+            UiValue::Str(value) => Some(Some(Arc::clone(value))),
+            _ => None,
+        }
+    }
+}
+
+impl private::Sealed for () {}
+impl UiValueCodec for () {
+    const KIND: ValueKind = ValueKind::Null;
+
+    fn encode(self) -> Option<UiValue> {
+        Some(UiValue::Null)
+    }
+
+    fn decode(value: &UiValue) -> Option<Self> {
+        matches!(value, UiValue::Null).then_some(())
+    }
+}
 
 macro_rules! unsigned_codecs {
     ($($ty:ty),+) => {$ (

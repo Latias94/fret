@@ -1,0 +1,23 @@
+import "field.fret"
+
+style ".app-slider" { width "100%"; height $control.height; align-items center; }
+style ".app-slider-track" { width "100%"; height 6; radius $radius.pill; bg $accent.subtle; hit-slop 6; }
+style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primary; pointer-filter ignore-tree; }
+style ".app-slider-thumb" { width 16; height 16; radius $radius.pill; bg $surface.overlay; border-width 1; border-color $border.strong; }
+style ".app-slider-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+
+export template Slider {
+    param label "Level"
+    param value
+    param min 0
+    param max 100
+    param step 1
+    use Field id=slider-field label="{label}" {
+        slider id=slider part=control class=app-slider labelled-by="{label_ref}" bind:value="{value}" min="{min}" max="{max}" step="{step}" {
+            box id=slider-track part=track class=app-slider-track {
+                box id=slider-fill part=fill class=app-slider-fill
+                box id=slider-thumb part=thumb class=app-slider-thumb
+            }
+        }
+    }
+}

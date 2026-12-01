@@ -1,0 +1,28 @@
+style ".app-scroll-area" {
+    width "100%"
+    height "100%"
+    min-width 0
+    min-height 0
+    flex-direction column
+    pointer-filter ignore-self
+}
+style ".app-scroll-area-viewport" { width "100%"; height "100%"; min-width 0; min-height 0; }
+style ".app-scroll-area-thumb" { bg $border.strong; radius $radius.pill; }
+style ".app-scroll-area-thumb:hover" { bg $text.muted; }
+style ".app-scroll-area-thumb:focus-visible" { ring-width 2; ring-color $border.focus; }
+
+export template ScrollArea {
+    param label "Scroll area"
+    param orientation "vertical"
+    param visibility "scrolling"
+    param reverse #false
+    scroll_bar id=scroll-area class=app-scroll-area orientation="{orientation}" visibility="{visibility}" ...rest {
+        scroll_view id=scroll-area-viewport part=viewport class=app-scroll-area-viewport focusable=#false scroll-axis="{orientation}" \
+            flex-direction="{orientation == 'horizontal' ? (reverse ? 'row-reverse' : 'row') : (reverse ? 'column-reverse' : 'column')}" {
+            slot default id=content
+        }
+        box id=scroll-area-track part=track aria-label="{label}" {
+            box id=scroll-area-thumb part=thumb class=app-scroll-area-thumb
+        }
+    }
+}

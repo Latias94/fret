@@ -127,7 +127,7 @@ general_properties! {
         "secret", "selected", "stop-propagation", "wrap", "when", "closable", "expanded",
     ],
     Text => [
-        "align-items", "anchor", "aria-label", "class", "cursor", "described-by", "fallback", "font-family",
+        "anchor", "aria-label", "class", "cursor", "described-by", "fallback", "font-family",
         "forward-focus", "grid-template-columns", "grid-template-rows", "id", "item-key", "key", "key-context",
         "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up", "part",
         "placement", "placement-size", "placeholder", "role", "test-id", "theme", "tooltip", "value",
@@ -155,7 +155,8 @@ general_properties! {
     ],
     Value(ValueKind::Vec2) => ["placement-point", "shadow-offset"],
     Value(ValueKind::I64) => ["vertex-count"],
-    Asset => ["material"],
+    Asset => ["font", "font-src", "image", "material", "src"],
+    Enum(&["start", "center", "end", "bottom-left", "stretch"]) => ["align-items"],
     Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self"],
     Enum(&["off", "polite", "assertive"]) => ["aria-live"],
     Enum(&["src-over", "multiply", "screen", "additive"]) => ["blend-mode"],
@@ -225,6 +226,25 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("custom", &[]),
 ];
 
+/// Authored spellings supported alongside the primary built-in tag names.
+pub fn tag_aliases(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "text_input" => &["text-input"],
+        "text_area" => &["text-area"],
+        "scroll_view" => &["scroll-view"],
+        _ => &[],
+    }
+}
+
+/// Properties with a variable suffix. Material parameters require aligned byte offsets.
+pub const PATTERNED_PROPS: &[PropSpec] = &[
+    PropSpec::new("class:*", Bool),
+    PropSpec::new("on-*", Text),
+    PropSpec::new("cue-*", Asset),
+    PropSpec::new("material-param.float.*", Scalar),
+    PropSpec::new("material-param.vec4.*", Value(ValueKind::Vec4)),
+];
+
 /// Returns the kind of an authored property, including registered extension properties.
 /// An empty tag looks up properties shared by possible matches of a class or part selector.
 pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropType> {
@@ -243,34 +263,12 @@ fn tag_property_kind(tags: &[TagSpec], tag: &str, name: &str) -> Option<PropType
 }
 
 fn patterned_kind(name: &str) -> Option<PropType> {
-    if let Some(param) = name.strip_prefix("material-param.")
-        && MaterialParam::from_name(name).is_some()
-    {
-        return Some(if param.starts_with("float.") {
-            Scalar
-        } else {
-            Value(ValueKind::Vec4)
-        });
-    }
-    if name
-        .strip_prefix("class:")
-        .is_some_and(|name| !name.is_empty())
-    {
-        return Some(Bool);
-    }
-    if name
-        .strip_prefix("on-")
-        .is_some_and(|name| !name.is_empty())
-    {
-        return Some(Text);
-    }
-    if name
-        .strip_prefix("cue-")
-        .is_some_and(|name| !name.is_empty())
-    {
-        return Some(Asset);
-    }
-    None
+    let spec = PATTERNED_PROPS.iter().find(|spec| {
+        name.strip_prefix(spec.name.trim_end_matches('*'))
+            .is_some_and(|suffix| !suffix.is_empty())
+    })?;
+    (!name.starts_with("material-param.") || MaterialParam::from_name(name).is_some())
+        .then_some(spec.kind)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,10 +284,7 @@ impl<'a> PropSchema<'a> {
         let edge = edges(name);
         let kind = match name {
             "duration" | "delay" | "aspect-ratio" => Scalar,
-            // The asset manifest also collects URI-valued metadata on elements.
-            "font" | "font-src" | "image" | "src" => Asset,
             "text" | "item" | "haptic" => Text,
-            field if field.starts_with("cue-") => Asset,
             _ => property_kind(tag, name, &[])
                 .or_else(|| tag_property_kind(BUILTIN_TAGS, "", name))
                 .unwrap_or(Any),
@@ -309,6 +304,23 @@ pub fn canonical_property<'a>(tag: &str, name: &'a str) -> &'a str {
         "atlas" => "texture",
         name => name,
     }
+}
+
+/// Authored aliases that resolve to a property on the supplied tag.
+pub fn property_aliases<'a>(
+    tag: &'a str,
+    canonical: &'a str,
+) -> impl Iterator<Item = &'static str> + 'a {
+    [
+        "bg", "color", "align", "text", "label", "value", "path", "atlas",
+    ]
+    .into_iter()
+    .filter(move |&alias| alias != canonical && canonical_property(tag, alias) == canonical)
+}
+
+/// Attribute predicates on a style selector, including variant selectors such as `[variant='outline']`.
+pub fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
+    crate::patch::selector_variants(selector)
 }
 
 pub(crate) fn replacement_for(name: &str) -> Option<&'static str> {

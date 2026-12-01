@@ -1,0 +1,11 @@
+style "#keyed" { opacity 0.8; }
+style ".caller.active::part(exposed)[variant='outline'][id='outer'][key='outer-key']" { height 21; }
+style "#forwarded-key" { width 32; }
+
+template Child { box key=keyed class:active=#false part=internal ...rest; }
+template Wrapper { if "true" { use Child ...rest; }; }
+template Unkeyed { box ...rest; }
+template Main {
+    use Wrapper id=outer key=outer-key class=caller class:active=#true part=exposed variant=outline
+    use Unkeyed key=forwarded-key
+}

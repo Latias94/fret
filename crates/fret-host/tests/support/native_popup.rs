@@ -3,14 +3,16 @@ use super::{
     popup_dismissals, popup_frame,
 };
 use crate::dock::{Dockspace, HostWindowId, PresentationOutcome, PresentationReceipt, SurfaceId};
-use crate::session::{HostApp, SurfaceCoordinates, driver::suspend_surface, frame_input};
+use crate::session::{
+    HostApp, HostError, SurfaceCoordinates, UiSurfaceRuntime, driver::suspend_surface, frame_input,
+};
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
 use fret_core::layout::{AvailableSpace, Display, Length, Size};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::ResolvedTextStyle;
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
-use fret_data::{DataStore, parse_blueprint};
+use fret_data::{BlueprintError, DataStore, parse_blueprint};
 use fret_render::{Color, Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
@@ -132,14 +134,24 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
 #[test]
 fn popup_measurement_flushes_conditional_content_before_sizing() {
     const POPUP: SurfaceId = SurfaceId(4);
-    struct App(MountedBlueprint);
+    struct App {
+        mount: MountedBlueprint,
+        fail_next: bool,
+    }
     impl HostApp for App {
-        fn frame_mounts(
+        fn flush_surface_mounts(
             &mut self,
             surface: SurfaceId,
-        ) -> impl Iterator<Item = &mut MountedBlueprint> {
+            runtime: &mut UiSurfaceRuntime<'_>,
+        ) -> Result<(), BlueprintError> {
             assert_eq!(surface, POPUP);
-            std::iter::once(&mut self.0)
+            if std::mem::take(&mut self.fail_next) {
+                return Err(BlueprintError::new(
+                    Default::default(),
+                    "popup refresh failed",
+                ));
+            }
+            runtime.flush([&mut self.mount])
         }
     }
 
@@ -160,7 +172,10 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
     .unwrap();
     let mount = mount_blueprint(&mut tree, &mut store, source, "Popup", None).unwrap();
     let root = mount.root();
-    let mut app = App(mount);
+    let mut app = App {
+        mount,
+        fail_next: false,
+    };
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     let request = NativePopup {
         owner: HostWindowId::PRIMARY,
@@ -172,13 +187,23 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
     let area = Rect::new(0.0, 0.0, 500.0, 300.0);
     let anchor = Rect::new(40.0, 30.0, 20.0, 10.0);
     let preferences = HostEnvironment::default();
-    assert_eq!(ui.tree.children(root).len(), 1);
+    let content = ui.tree.children(root)[0];
     for (value, size) in [
         (true, PhysicalSize::new(120, 75)),
         (false, PhysicalSize::new(40, 25)),
     ] {
         assert!(ui.store.set_typed(expanded, value));
         let coords = measurement_coordinates(area, 1.25, 1.0);
+        if !value {
+            let previous = ui.tree.bounds(root);
+            app.fail_next = true;
+            assert!(matches!(
+                request.measure(&mut ui, &mut app, anchor, area, (&preferences, coords)),
+                Err(HostError::Blueprint(error)) if error.message == "popup refresh failed"
+            ));
+            assert_eq!(ui.tree.bounds(root), previous);
+            assert_eq!(ui.tree.children(content).len(), 2);
+        }
         let frame = request
             .measure(&mut ui, &mut app, anchor, area, (&preferences, coords))
             .unwrap();
@@ -211,6 +236,15 @@ fn anchor_must_stay_visible_on_the_original_surface() {
         .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     assert_eq!(anchor_bounds(&ui, anchor), Some(rect));
+    let removed = ui
+        .tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    ui.tree.node_mut(removed).unwrap().set_bounds(rect).unwrap();
+    assert_eq!(anchor_bounds(&ui, removed), Some(rect));
+    assert!(ui.tree.remove_subtree(removed));
+    assert_eq!(anchor_bounds(&ui, removed), None);
+
     ui.tree
         .node_mut(root)
         .and_then(|mut node| node.edit_style(|style| style.display = Display::None))

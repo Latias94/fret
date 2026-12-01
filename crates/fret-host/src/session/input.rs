@@ -91,7 +91,7 @@ records! {
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
             | ExternalFileHover { .. } | ExternalFileDrop { .. }
             | KeyDown { .. } | Navigate { .. }) {
-            ui.flush_mounts(app.frame_mounts(surface))?;
+            ui.flush_mounts_with_app(surface, app)?;
             ui.layout_with_app(surface, input, app);
         }
         Ok(())

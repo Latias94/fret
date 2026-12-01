@@ -6,13 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
 description = "Generate Rust path and action handles from a .fret manifest."
+default-run = "fret-bindgen"
+exclude = ["/tests/"]
+
+[[bin]]
+name = "fret-bindgen"
+path = "src/main.rs"
+
+[[bin]]
+name = "fret"
+path = "src/bin/fret.rs"
 
 [lints]
 workspace = true
 
 [dependencies]
 fret-data = { workspace = true }
+fret-grid = { workspace = true }
+fret-table = { workspace = true }
+fret-ui-assets = { workspace = true }
+fret-widgets = { workspace = true }
 quote = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 syn = { workspace = true }
 thiserror = { workspace = true }
 

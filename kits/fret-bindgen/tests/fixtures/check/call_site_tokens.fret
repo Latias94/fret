@@ -1,0 +1,8 @@
+style ".child" { border-color $accent; }
+template Child { box class=child bg=$accent; }
+template Wrapper { use Child; }
+template WithAccent {
+    tokens { accent "#123456"; }
+    use Wrapper
+}
+template WithoutAccent { use Wrapper; }

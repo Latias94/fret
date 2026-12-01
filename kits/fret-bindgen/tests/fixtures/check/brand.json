@@ -1,0 +1,4 @@
+{
+  "primitive": { "blue": { "500": { "$type": "color", "$value": "#2266ee" } } },
+  "semantic": { "primary": { "$type": "color", "$value": "{primitive.blue.500}" } }
+}

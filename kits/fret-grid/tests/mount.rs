@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeKind, PseudoState, UiTree, UiValue};
+use fret_core::{NodeKind, NodeStyle, PseudoState, UiTree, UiValue};
 use fret_data::{
     DataStore,
     expr::CompiledExpr,
@@ -23,6 +23,67 @@ const TRACK_CHANGES: MountOptions = MountOptions {
     track_changes: true,
     environment: fret_data::patch::EnvironmentScope::Surface,
 };
+
+#[test]
+fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
+    let source = r#"template Main {
+        data_grid id=first tile-width=20 tile-height=20
+        data_grid id=second tile-width=20 tile-height=20
+    }"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = parse_blueprint(source)
+        .unwrap()
+        .compile(&[DATA_GRID_TAG])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
+    let [first, second] = tree.children(mount.root()).try_into().unwrap();
+    let delta = mount.take_delta(&mut store);
+    let mut grids = GridMounts::default();
+    assert!(
+        grids
+            .apply_delta(&mut tree, &store, Some(&mount), &delta, |_, _| {})
+            .is_empty()
+    );
+
+    let [first_slot, second_slot] = [first, second].map(|root| {
+        let grid = grids.get_mut(root).unwrap();
+        grid.set_viewport([60.0, 40.0]).unwrap();
+        grid.set_sections(vec![GridSection {
+            items: vec![GridItem {
+                key: "asset".into(),
+                value: UiValue::Null,
+            }],
+            ..Default::default()
+        }])
+        .unwrap();
+        grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
+        let slot = grid.node(&GridSlot::Item("asset".into())).unwrap();
+        tree.detach_subtree(slot).unwrap();
+        slot
+    });
+    let mut removed = Vec::new();
+    assert!(tree.remove_subtree(first));
+    grids.prune(&mut tree, |_, slot| removed.push(slot));
+    assert!(grids.get(first).is_none());
+    assert!(grids.get(second).is_some());
+    assert_eq!(removed, [first_slot]);
+    grids.prune(&mut tree, |_, slot| removed.push(slot));
+    assert_eq!(removed, [first_slot]);
+
+    assert!(tree.remove_subtree(second));
+    // Advance the bounded removal log past the second grid before the next prune.
+    for _ in 0..5000 {
+        let unrelated = tree.spawn(NodeKind::Box, NodeStyle::default());
+        assert!(tree.remove_subtree(unrelated));
+    }
+    grids.prune(&mut tree, |_, slot| removed.push(slot));
+    assert!(grids.get(second).is_none());
+    assert_eq!(removed, [first_slot, second_slot]);
+    assert!(tree.kind(first_slot).is_none());
+    assert!(tree.kind(second_slot).is_none());
+}
 
 #[test]
 fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {

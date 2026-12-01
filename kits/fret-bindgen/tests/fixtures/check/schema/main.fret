@@ -1,0 +1,2 @@
+import "shared.fret" as=left
+import "shared.fret" as=right

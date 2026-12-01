@@ -87,13 +87,18 @@ pub(super) fn suspend_surface(
     );
     match lifecycle {
         KeepLifecycle::Release => ui.list = DrawList::new(),
-        KeepLifecycle::Destroy => {
-            ui.store.remove_tree(ui.tree.id());
-            surfaces.remove(&surface);
-        }
+        KeepLifecycle::Destroy => remove_surface(app, surfaces, surface),
         KeepLifecycle::Keep => {}
     }
     commands
+}
+
+pub(super) fn remove_surface(app: &mut impl HostApp, surfaces: &mut Surfaces, surface: SurfaceId) {
+    if let Some((mut ui, _)) = surfaces.remove(&surface) {
+        let tree = ui.tree.id();
+        app.on_surface_destroyed(surface, &mut ui);
+        ui.store.remove_tree(tree);
+    }
 }
 
 impl<A: HostApp> Driver<A> {

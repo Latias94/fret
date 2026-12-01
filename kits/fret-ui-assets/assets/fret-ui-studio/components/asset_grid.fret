@@ -1,0 +1,87 @@
+import "inspector_section.fret"
+
+style ".studio-asset-grid" { width "100%"; flex-direction column; bg $surface.raised; }
+style ".studio-asset-viewport" {
+    width "100%"
+    flex-wrap wrap
+    align-items start
+    gap $space.sm
+    padding $space.sm
+    clip-children #true
+    bg $surface.input
+}
+style ".studio-asset-card" {
+    width "100%"
+    height "100%"
+    flex-direction column
+    border-width 1
+    border-color $border.subtle
+    radius $radius.sm
+    bg $surface.raised
+}
+style ".studio-asset-card:hover" { bg $surface.hover; border-color $border.strong; }
+style ".studio-asset-card:active" { bg $surface.pressed; }
+style ".studio-asset-card:selected" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-asset-card:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+style ".studio-asset-preview" {
+    height 0
+    flex-grow 1
+    align-items center
+    justify-content center
+    gap $space.sm
+    bg $surface.input
+}
+style ".studio-asset-caption" {
+    width "100%"
+    height 22
+    flex-shrink 0
+    padding-top $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    font-family $font.ui
+    font-size $font.size-sm
+    line-height 18
+    color $text.primary
+    wrap #false
+    text-overflow ellipsis
+}
+
+export template "AssetGrid" {
+    param label "Assets"
+    param tile_width 96
+    param tile_height 64
+    param view_height 144
+    param sticky_headers #true
+
+    box id=asset-browser part=asset-browser class=studio-asset-grid ...rest {
+        box id=header part=header class=studio-panel-header {
+            text id=title part=title class=studio-panel-title value="{label}"
+            slot tools id=slot-tools
+        }
+        data_grid id=grid part=grid class=studio-asset-viewport height="{view_height}" \
+            tile-width="{tile_width}" tile-height="{tile_height}" header-height=24 \
+            sticky-headers="{sticky_headers}" labelled-by="#title" {
+            slot default id=slot-default
+        }
+    }
+}
+
+export template "AssetTile" {
+    param asset_key ""
+    param label "Untitled"
+    param kind_label "Asset"
+    param selected #false
+    param on_select "fret-ui-studio.assets.select"
+
+    button id=tile part=tile class=studio-asset-card selected="{selected}" \
+        aria-label="{label}" on-click="{on_select}" arg="{asset_key}" ...rest {
+        box id=preview part=preview class=studio-asset-preview pointer-filter=ignore-tree {
+            slot preview id=slot-preview {
+                icon "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7" \
+                    stroke-width=2 width=16 height=16 color=$text.secondary
+                text id=type part=type value="{kind_label}" font-family=$font.ui font-size=$font.size-sm color=$text.muted wrap=#false
+            }
+        }
+        text id=caption part=caption class=studio-asset-caption value="{label}" pointer-filter=ignore-tree
+    }
+}

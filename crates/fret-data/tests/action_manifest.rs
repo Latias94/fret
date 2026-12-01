@@ -232,3 +232,34 @@ fn hidden_static_action_requires_a_grant_and_dynamic_source_remains_a_read() {
         .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
         .unwrap();
 }
+#[test]
+fn compiled_document_includes_default_invocations_and_globals() {
+    let source = r#"
+        extern "host.caption" string
+        template Control {
+            param action_name: action = "control.default"
+            button "{host.caption}" on-click="{action_name}"
+        }
+        template Main { use Control action_name="control.override"; }
+        template Other { button "Auxiliary" on-click="other.open"; }
+    "#;
+    let module = fret_data::parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    assert_eq!(
+        action_names(&module.manifest("Main").unwrap()),
+        ["control.override"]
+    );
+    let document = module.manifest_all().unwrap();
+    assert_eq!(
+        action_names(&document),
+        ["control.default", "control.override", "other.open"]
+    );
+    assert!(
+        document
+            .read_paths
+            .iter()
+            .any(|path| path.name == "host.caption")
+    );
+}

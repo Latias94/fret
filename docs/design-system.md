@@ -124,3 +124,26 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 2. **Layer 2 — Declarative `.fret` Composition & File-Scoped Governance (`ADR-0012`)**: File-private `style` rules by default (`export style` / `export template` for cross-file sharing), optional static `param`/`state` type annotations, single-node `O(1)` selectors (`.class[attr]:pseudo`, zero ancestor/descendant/sibling combinators; primitives mirror state onto child parts directly), single-winner `bind:` + `...rest` forwarding, dynamic `on-click` + bounded atomic `set`/`emit` local handlers, mixed named+default slots + `has_slot(...)`, and declarative `labelled-by` / `described-by` / `aria-label` / `aria-invalid` a11y wiring.
 3. **Layer 3 — Compound Templates + Headless Rust Behaviors**: Compound `.fret` templates (`Field` + `InputGroup`, `PropertyRow` + `ScrubNumber`/`Vec3Row`, `ScrollArea` viewport-pinned overlay `ScrollBar`) attached to Fret's unstyled headless behaviors (`fret-widgets`, `RovingFocus`, `SelectionModel`, `LayerStack`, `Tooltip`, `ToastQueue`, `VirtualAxis`).
 4. **Layer 4 — Ecosystem Distribution**: Both **copy-and-own** local `.fret` registries AND zero-I/O embedded **`kits/fret-ui-assets`** (`BuiltinAssetProvider` for `@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`) or disk overlays (`FsAssetProvider::mount_package`), backed by panel-per-file `build.rs` `fret-bindgen` and `fret check` CI validation.
+
+## 8. Panel contracts and tooling
+
+Keep each panel in its own `.fret` file. Declare host-owned paths with `extern` and
+declare action names in the panel contract. Use typed `param` declarations at component
+boundaries and export only the templates and styles that another file needs.
+
+In `build.rs`, call `fret_bindgen::generate_with_provider` for each panel entry, emit
+`cargo:rerun-if-changed` for the returned source dependencies, and write the generated
+Rust into `OUT_DIR`. Include it with `include!` so renaming a path or action updates the
+Rust contract at build time. Use `Locals` with the mounted `InstanceId` for instance state.
+Read and edit vector components with the generated channel handles.
+
+Run `fret check ui/ --builtin --deny-warnings` in CI. Add `--schema-json schema.json`
+to export the versioned tag, property, part, template, token, style, action, and asset
+descriptors for tooling. `fret tokens dtcg-to-fret tokens.json -o ui/palette.fret --theme brand`
+imports a W3C DTCG 2025.10 palette. `fret tokens fret-to-dtcg ui/palette.fret --theme brand`
+exports it, including aliases between primitive, semantic, and component tokens.
+
+Use `BuiltinAssetProvider` to mount packaged registries without filesystem access. Put
+`FsAssetProvider` or `MemoryAssetProvider` first in a `CompositeAssetProvider` to override
+selected files. Import `@fret-ui/icons/index.fret` for the `Icon` template and its named
+path tokens. Pass a semantic color token to tint it for the active palette.

@@ -1,0 +1,3 @@
+template Wrapper { box ...rest; }
+template Nested { use Wrapper ...rest; }
+template Main { if "false" { use Nested width=#true; }; }

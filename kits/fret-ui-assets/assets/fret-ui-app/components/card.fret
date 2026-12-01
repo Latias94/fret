@@ -1,0 +1,46 @@
+style ".app-card" {
+    flex-direction column
+    gap $space.lg
+    padding $space.lg
+    bg $surface.raised
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.lg
+    pointer-filter ignore-self
+}
+
+style ".app-card-header" { flex-direction column; gap $space.xs; }
+style ".app-card-body" { flex-direction column; gap $space.sm; }
+style ".app-card-footer" { align-items center; justify-content end; flex-wrap wrap; gap $space.sm; }
+style ".app-card-title" { color $text.primary; font-family $font.ui; font-size $font.size-lg; font-weight 500; }
+style ".app-card-description" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
+
+export template Card {
+    param title "Workspace"
+    param description ""
+    box id=card part=root class=app-card ...rest {
+        if "{title != '' || description != '' || has_slot('header')}" id=card-has-header {
+            box id=card-header part=header class=app-card-header {
+                slot header id=slot-header {
+                    if "{title != ''}" id=card-has-title {
+                        text id=card-title part=title class=app-card-title value="{title}"
+                    }
+                    if "{description != ''}" id=card-has-description {
+                        text id=card-description part=description class=app-card-description value="{description}"
+                    }
+                }
+            }
+        }
+        if "{has_slot('default')}" id=card-has-body {
+            box id=card-body part=body class=app-card-body {
+                slot default id=slot-default
+            }
+        }
+        if "{has_slot('footer')}" id=card-has-footer {
+            box id=card-footer part=footer class=app-card-footer {
+                slot footer id=slot-footer
+            }
+        }
+    }
+}
