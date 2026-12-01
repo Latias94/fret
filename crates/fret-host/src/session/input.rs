@@ -2,9 +2,7 @@ use std::collections::HashMap;
 
 use fret_core::behaviors::Interaction;
 use fret_core::input::PointerPhase as Mouse;
-use fret_core::{
-    CursorIcon, InputEvent, InputResponse, PointerButton, PointerId, ShortcutPlatform,
-};
+use fret_core::{CursorIcon, InputEvent, InputResponse, KeyCode, PointerButton, PointerId};
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, MouseButton, Touch, TouchPhase};
@@ -90,9 +88,6 @@ records! {
     pub(super) fn refresh_input_layout(ui: &mut HostedSurface, event: &InputEvent,
         surface: SurfaceId, input: SurfaceFrameInput, app: &mut impl HostApp) -> Result<(), HostError> {
         use InputEvent::*;
-        if matches!(event, KeyDown { .. } | KeyUp { .. }) {
-            ui.tree.set_shortcut_platform(ShortcutPlatform::from_os(std::env::consts::OS));
-        }
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
             | ExternalFileHover { .. } | ExternalFileDrop { .. }
             | KeyDown { .. } | Navigate { .. }) {
@@ -102,8 +97,12 @@ records! {
         Ok(())
     }
     pub(super) fn surface_input(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> InputResponse {
-        if clipboard_key(ui, event, clipboard) { InputResponse { consumed: true, ..Default::default() } }
-        else { ui.widgets.dispatch(&mut ui.tree, ui.root, event.clone(), Default::default()) }
+        if clipboard_key(ui, event, clipboard) {
+            cancel_intercepted_key_chord(ui, event);
+            InputResponse { consumed: true, ..Default::default() }
+        } else {
+            ui.widgets.dispatch(&mut ui.tree, ui.root, event.clone(), Default::default())
+        }
     }
     fn clipboard_key(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
         use fret_core::ChangeSource::Keyboard;
@@ -138,13 +137,28 @@ records! {
     }
 }
 
+pub(super) fn cancel_intercepted_key_chord(ui: &mut HostedSurface, event: &InputEvent) {
+    let cancels = match event {
+        InputEvent::KeyDown { stroke, .. } => stroke.key != KeyCode::Modifier,
+        InputEvent::ImePreedit { text, .. } => !text.is_empty(),
+        InputEvent::TextCommit(_) => true,
+        _ => false,
+    };
+    if cancels {
+        ui.tree.cancel_key_chord(ui.root);
+    }
+}
+
 #[cfg(test)]
 use super::NativeKey;
 
 #[cfg(test)]
 #[test]
 fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
-    use fret_core::{KeyCode, KeyStroke, NodeKind, NodeStyle, PseudoState, UiTree};
+    use fret_core::{KeyStroke, NodeKind, NodeStyle, PseudoState, ShortcutPlatform, UiTree};
+
+    struct App;
+    impl HostApp for App {}
 
     for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
         let mut tree = UiTree::new();
@@ -166,6 +180,21 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
             ShortcutPlatform::MacOs => ShortcutPlatform::Control,
             ShortcutPlatform::Control => ShortcutPlatform::MacOs,
         };
+        let input = SurfaceFrameInput::new(
+            root,
+            fret_core::layout::ViewportMetrics::new([100.0, 30.0]),
+            1.0,
+            0.0,
+        );
+        refresh_input_layout(
+            &mut ui,
+            &key("c", platform, false),
+            SurfaceId::ROOT,
+            input,
+            &mut App,
+        )
+        .unwrap();
+        assert_eq!(ui.tree.shortcut_platform(), platform);
         let reject = |_: Option<&str>| panic!("unexpected clipboard access");
         assert!(!surface_input(&mut ui, &key("c", other, false), reject).consumed);
         assert!(
@@ -182,6 +211,112 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
         assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "copy me");
         assert!(ui.tree.pending_actions().is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_clipboard_and_ime_commit_cancel_the_shortcut_prefix() {
+    use std::time::Duration;
+
+    use fret_core::{ActionId, KeyBinding, KeyChord, KeyStroke, NodeKind, NodeStyle, UiTree};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("copy me".into()), NodeStyle::default());
+    tree.set_text_input(root, Some(Default::default()));
+    assert!(tree.set_focus_in(root, root));
+    assert!(tree.set_text_selection_utf16(root, [0, 4]));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let primary = ui.tree.shortcut_platform().primary_modifiers();
+    let letter = |letter: &str| KeyStroke::logical(KeyCode::Character(letter.into()), primary);
+    let prefix = letter("k");
+    ui.tree.keymap_mut().bind(KeyBinding::new(
+        KeyChord::single(prefix.clone()),
+        ActionId(1),
+    ));
+    ui.tree.keymap_mut().bind(KeyBinding::new(
+        KeyChord::new([prefix.clone().into(), letter("r").into()]).unwrap(),
+        ActionId(2),
+    ));
+    let key = |stroke| InputEvent::KeyDown {
+        stroke,
+        repeat: false,
+    };
+    let reject = |_: Option<&str>| panic!("unexpected clipboard access");
+    let start = ui.shortcut_epoch + Duration::from_secs(5);
+    assert!(!ui.advance_shortcut_clock(start));
+    assert!(surface_input(&mut ui, &key(prefix.clone()), reject).consumed);
+    assert!(ui.shortcut_deadline().is_some());
+    assert!(
+        surface_input(&mut ui, &key(letter("c")), |write| {
+            assert_eq!(write, Some("copy"));
+            Some(String::new())
+        })
+        .consumed
+    );
+    assert!(ui.shortcut_deadline().is_none());
+    assert!(!ui.advance_shortcut_clock(start + Duration::from_secs(2)));
+    assert!(ui.tree.pending_actions().is_empty());
+
+    assert!(surface_input(&mut ui, &key(prefix), reject).consumed);
+    assert!(ui.shortcut_deadline().is_some());
+    assert!(ui.tree.marked_range_utf16(root).is_none());
+    let commit = ime_input(Ime::Commit("あ".into())).unwrap();
+    assert!(surface_input(&mut ui, &commit, reject).consumed);
+    assert!(ui.shortcut_deadline().is_none());
+    assert!(!ui.advance_shortcut_clock(start + Duration::from_secs(4)));
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "あ me");
+    assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn shortcut_timeout_uses_monotonic_clock_without_animation_frames() {
+    use std::time::Duration;
+
+    use fret_core::{
+        ActionId, KeyBinding, KeyChord, KeyStroke, NodeKind, NodeStyle, UiAction, UiTree,
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let stroke = |key| KeyStroke::logical(KeyCode::Function(key), Default::default());
+    let prefix = stroke(2);
+    let mut binding = KeyBinding::new(KeyChord::single(prefix.clone()), ActionId(1));
+    binding.args = Some("short".into());
+    tree.keymap_mut().bind(binding);
+    tree.keymap_mut().bind(KeyBinding::new(
+        KeyChord::new([prefix.clone().into(), stroke(3).into()]).unwrap(),
+        ActionId(2),
+    ));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let start = ui.shortcut_epoch + Duration::from_secs(10);
+    assert!(!ui.advance_shortcut_clock(start));
+    assert!(
+        surface_input(
+            &mut ui,
+            &InputEvent::KeyDown {
+                stroke: prefix,
+                repeat: false
+            },
+            |_| None
+        )
+        .consumed
+    );
+    let deadline = start + Duration::from_secs(1);
+    assert_eq!(ui.shortcut_deadline(), Some(deadline));
+    assert!(!ui.tree.tick_animations(5.0));
+    assert!(ui.tree.pending_actions().is_empty());
+    assert!(!ui.advance_shortcut_clock(deadline - Duration::from_millis(1)));
+    assert!(!ui.advance_shortcut_clock(start));
+    assert_eq!(
+        ui.tree.pending_key_chord().unwrap().remaining_seconds,
+        0.001
+    );
+    assert!(ui.advance_shortcut_clock(deadline + Duration::from_secs(2)));
+    assert!(ui.shortcut_deadline().is_none());
+    assert!(matches!(ui.tree.pending_actions(), [UiAction::Trigger {
+        action: ActionId(1), payload: Some(payload), ..
+    }] if payload.as_str() == Some("short")));
 }
 
 #[cfg(test)]

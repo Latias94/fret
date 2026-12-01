@@ -427,7 +427,8 @@ mod tests {
                 tree.set_text_input(node, Some(Default::default()));
                 tree.set_focus(Some(node));
                 tree.keymap_mut().bind(KeyBinding {
-                    chord: KeyChord::Single(KeyStroke::logical(command, modifiers)),
+                    args: None,
+                    chord: KeyChord::single(KeyStroke::logical(command, modifiers)),
                     context: None,
                     action: ActionId(1),
                     layer: 0,

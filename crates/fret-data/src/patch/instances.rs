@@ -1,0 +1,152 @@
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use smol_str::{SmolStr, format_smolstr};
+
+use super::CompiledModule;
+use crate::{
+    BlueprintEntry, BlueprintNode, PathId, ValueKey,
+    store::{LocalKind, next_id},
+};
+
+#[derive(Debug)]
+pub(super) struct Definition {
+    pub name: SmolStr,
+    pub entry: BlueprintEntry,
+    pub computed: bool,
+    pub kind: Option<LocalKind>,
+}
+
+/// Identifies one live template or projected slot instance. IDs are never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstanceId(pub(super) u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct InstanceKey {
+    pub parent: InstanceId,
+    pub site: SmolStr,
+    pub rows: SmallVec<[ValueKey; 4]>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Instances {
+    ids: FxHashMap<InstanceKey, InstanceId>,
+    values: FxHashMap<InstanceId, FxHashMap<SmolStr, (Option<LocalKind>, PathId)>>,
+}
+
+impl Instances {
+    pub fn preserve(&mut self, previous: &Self, key: InstanceKey) -> InstanceId {
+        let instance = previous
+            .ids
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| InstanceId(next_id()));
+        *self.ids.entry(key).or_insert(instance)
+    }
+
+    pub fn get(&self, instance: InstanceId, name: &str) -> Option<(Option<LocalKind>, PathId)> {
+        self.values.get(&instance)?.get(name).copied()
+    }
+
+    pub fn insert(
+        &mut self,
+        instance: InstanceId,
+        name: SmolStr,
+        kind: Option<LocalKind>,
+        path: PathId,
+    ) {
+        self.values
+            .entry(instance)
+            .or_default()
+            .insert(name, (kind, path));
+    }
+
+    pub fn retired<'a>(&'a self, next: &'a Self) -> impl Iterator<Item = PathId> + 'a {
+        self.values.iter().flat_map(move |(&instance, values)| {
+            values.iter().filter_map(move |(name, &(_, path))| {
+                next.get(instance, name)
+                    .is_none_or(|(_, next)| path != next)
+                    .then_some(path)
+            })
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AuthoredSites {
+    indices: FxHashMap<usize, usize>,
+    keys: Vec<SmolStr>,
+}
+
+impl AuthoredSites {
+    pub fn key(&self, node: &BlueprintNode) -> Option<&SmolStr> {
+        let index = self.indices.get(&std::ptr::from_ref(node).addr())?;
+        self.keys.get(*index)
+    }
+
+    fn visit(&mut self, program: &CompiledModule, nodes: &[BlueprintNode], parent: &str) {
+        let mut sources = FxHashMap::default();
+        for node in nodes
+            .iter()
+            .filter(|node| node.tag == "for" && node.key().is_none())
+        {
+            if let Some(source) = program.for_source(node) {
+                *sources.entry(source).or_insert(0_usize) += 1;
+            }
+        }
+        let mut ordinals = FxHashMap::default();
+        for node in nodes
+            .iter()
+            .filter(|node| !matches!(node.tag.as_str(), "param" | "state" | "on" | "tokens"))
+        {
+            let reference = matches!(node.tag.as_str(), "use" | "slot")
+                .then(|| node.name().ok())
+                .flatten();
+            let key = if let Some(key) = node.key() {
+                format_smolstr!("{parent}/{:?}:{reference:?}:id={key:?}", node.tag)
+            } else if node.tag == "for"
+                && let Some((path, field)) = program
+                    .for_source(node)
+                    .filter(|source| sources.get(source) == Some(&1))
+            {
+                format_smolstr!("{parent}/for:{path:?}:{field:?}")
+            } else {
+                let ordinal = ordinals
+                    .entry((node.tag.as_str(), reference))
+                    .or_insert(0_u32);
+                let key = format_smolstr!("{parent}/{:?}:{reference:?}:{ordinal}", node.tag);
+                *ordinal += 1;
+                key
+            };
+            // The immutable module owns these AST nodes. Their addresses only locate the index
+            // in this compilation. Reconciliation uses the authored key across revisions.
+            self.indices
+                .insert(std::ptr::from_ref(node).addr(), self.keys.len());
+            self.keys.push(key.clone());
+            self.visit(program, &node.children, &key);
+        }
+    }
+
+    pub(super) fn compile(program: &CompiledModule) -> Option<Self> {
+        fn needs_sites(nodes: &[BlueprintNode]) -> bool {
+            nodes.iter().any(|node| {
+                matches!(node.tag.as_str(), "state" | "tokens" | "on")
+                    || node.prop("theme").is_some()
+                    || needs_sites(&node.children)
+            })
+        }
+
+        let source = &program.source;
+        let templates = || source.declarations("template");
+        if !templates().any(|template| needs_sites(&template.children)) {
+            return None;
+        }
+        let mut sites = Self::default();
+        for template in templates() {
+            let file = source.dependencies.get(template.span.file_id as usize);
+            let module = file.map(|file| (file.uri.as_str(), file.namespace.as_str()));
+            let key = format_smolstr!("{module:?}:{:?}", template.name().ok());
+            sites.visit(program, &template.children, &key);
+        }
+        Some(sites)
+    }
+}

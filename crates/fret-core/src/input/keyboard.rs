@@ -1,87 +1,23 @@
 use super::{
-    ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, ContextTag,
-    CueTrigger, InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke,
-    NavDirection, SeatId,
+    ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, CueTrigger, InputEvent,
+    InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, SeatId,
 };
 use crate::EventKind;
 use crate::{
     NodeId, UiTree,
     behaviors::{Interaction, LayerKind},
-    tree::{accessors, records},
+    tree::accessors,
 };
-
-records! {
-    #[derive(Default)]
-    pub struct Keymap { bindings: Vec<KeyBinding>, pending: Option<KeyStroke> }
-}
-
-impl Keymap {
-    pub fn bind(&mut self, binding: KeyBinding) {
-        self.bindings.push(binding);
-        self.pending = None;
-    }
-    accessors! { pub fn clear(&mut self) -> () = { self.bindings.clear(); self.pending = None; }; }
-    fn resolve(
-        &mut self,
-        stroke: &KeyStroke,
-        repeat: bool,
-        editing: bool,
-        depth: impl Fn(&ContextTag) -> Option<usize>,
-        globals: bool,
-    ) -> Option<Option<ActionId>> {
-        let pending = if repeat { None } else { self.pending.take() };
-        let typing = editing && !stroke.modifiers.shortcut();
-        let candidates = self.bindings.iter().filter_map(|binding| {
-            if repeat && !binding.repeat || typing && !binding.allow_in_text_input {
-                return None;
-            }
-            let (followed, complete) = match &binding.chord {
-                KeyChord::Sequence(first, next)
-                    if pending
-                        .as_ref()
-                        .is_some_and(|pending| first.matches(pending))
-                        && next.matches(stroke) =>
-                {
-                    (true, true)
-                }
-                KeyChord::Single(first) if first.matches(stroke) => (false, true),
-                KeyChord::Sequence(first, _) if first.matches(stroke) && !repeat => (false, false),
-                _ => return None,
-            };
-            let depth = binding
-                .context
-                .as_ref()
-                .map_or_else(|| globals.then_some(0), &depth)?;
-            Some((
-                (followed, binding.layer, depth),
-                complete.then_some(binding.action),
-            ))
-        });
-        let (_, action) = candidates.max_by_key(|(score, _)| *score)?;
-        if action.is_none() {
-            self.pending = Some(stroke.clone());
-        }
-        Some(action)
-    }
-}
 
 impl UiTree {
     accessors! {
-        pub fn keymap(&self) -> &Keymap = &self.input.keymap;
-        pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
         /// Reports whether the surface needs first refusal on keyboard input.
-        pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layer_input_scope(root),
+        pub fn wants_keyboard(&self, root: NodeId) -> bool = self.pending_key_chord().is_some_and(|pending| pending.surface == root)
+            || [self.layer_input_scope(root),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
                 || self.is_text_input(id) && self.selection_edit(id).is_some()
                 || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles.flags[node].scrolls()))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
-        pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
-            let has_context = context.is_some();
-            if let Some(node) = self.input_node(id, has_context) { node.context = context; }
-            if !has_context { self.prune_input_node(id); }
-            self.reset_key_chord();
-        };
-        pub(crate) fn reset_key_chord(&mut self) -> () = self.input.keymap.pending = None;
     }
 
     pub(crate) fn clear_dismiss_key(&mut self, root: NodeId) {
@@ -151,9 +87,6 @@ impl UiTree {
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
-        let global_shortcuts = !self
-            .interactive_layers(root)
-            .any(|layer| layer.block_shortcuts || layer.kind == LayerKind::Modal);
         let editor = target
             .filter(|_| primary)
             .and_then(|id| self.selection_edit(id));
@@ -164,6 +97,9 @@ impl UiTree {
             && matches!(event, KeyDown { .. } | KeyUp { .. })
             && let Some(intercepted) = self.capture_route(path, CaptureIntercept::KEY, source)
         {
+            if matches!(event, KeyDown { .. }) {
+                self.cancel_key_chord(root);
+            }
             return InputResponse::routed(Some(intercepted), true);
         }
         let cancel = matches!(event, Cancel { .. })
@@ -196,12 +132,16 @@ impl UiTree {
             } if window_focused || text.is_empty() && composing => editing.is_some_and(|id| {
                 let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
-                    self.reset_key_chord();
+                    self.cancel_key_chord(root);
                 }
                 changed
             }),
             TextCommit(text) if window_focused || composing => {
-                editing.is_some_and(|id| self.commit_text(root, id, &text, source))
+                let accepted = editing.is_some_and(|id| self.commit_text(root, id, &text, source));
+                if accepted {
+                    self.cancel_key_chord(root);
+                }
+                accepted
             }
             _ if cancel && primary && composing => {
                 if let Some(id) = editing {
@@ -218,7 +158,7 @@ impl UiTree {
                 };
                 let interrupted = primary
                     && ((self.drag_surface() == Some(root) && self.end_drag(true).is_some())
-                        || available && self.input.keymap.pending.take().is_some()
+                        || available && self.cancel_key_chord(root)
                         || self.clear_pointers(root, true)
                         || editing.is_some_and(|id| self.cancel_text_draft(id, source)));
                 let dismiss = overlay.filter(|layer| {
@@ -292,41 +232,26 @@ impl UiTree {
                 }
                 if stroke.opens_context_menu()
                     && path.iter().any(|&id| {
-                        self.event_action(id, &EventKind::ContextMenu).is_some()
+                        self.has_node_event(id, &EventKind::ContextMenu)
                             && (repeat
                                 || self
                                     .context_menu_anchor(root, target.unwrap_or(id))
                                     .is_some_and(|point| {
-                                        self.trigger_context_menu(id, source, Some(point))
+                                        self.trigger_context_menu_for_target(
+                                            id,
+                                            target.unwrap_or(id),
+                                            source,
+                                            Some(point),
+                                        )
                                     }))
                     })
                 {
                     self.reset_key_chord();
                     return InputResponse::routed(target, true);
                 }
-                let input = &mut self.input;
-                let depth = |tag: &ContextTag| {
-                    path.iter()
-                        .position(|&id| {
-                            input.nodes.get(id).and_then(|n| n.context.as_ref()) == Some(tag)
-                        })
-                        .map(|i| path.len() - i)
-                };
-                let action = input.keymap.resolve(
-                    &stroke,
-                    repeat,
-                    editing.is_some(),
-                    depth,
-                    global_shortcuts,
-                );
-                if let Some(action) = action {
-                    if let Some((action, source)) = action.zip(path.first().copied())
-                        && self.kind(source).is_some()
-                    {
-                        self.trigger_id(source, action, ChangeSource::Keyboard);
-                    }
-                    true
-                } else if editing.is_none()
+                if path.first().copied().is_some_and(|source| {
+                    self.dispatch_keymap(root, target, source, &stroke, repeat, editing.is_some())
+                }) || editing.is_none()
                     && (target.is_some() && self.claim_control_key(path, &stroke, true)
                         || stroke.modifiers.shift
                             && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)

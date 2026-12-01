@@ -587,6 +587,59 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
 }
 
 #[test]
+fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_handlers() {
+    use fret_core::{ChangeSource, EventKind, NodeKind};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let label = store.path("label");
+    assert!(store.set(rows, vec![UiValue::I64(7)].into()));
+    assert!(store.set(label, "Before exit".into()));
+    let mut mounted = mount(
+        r#"
+        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+        style ".row" { exit leave "1s"; }
+        template Main {
+            for item=row in="{rows}" key=self {
+                box class=row {
+                    box {
+                        button {
+                            on click { emit "clicked"; }
+                            text "{label}"
+                        }
+                    }
+                }
+            }
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let row = tree.children(mounted.root())[0];
+    let button = tree.children(tree.children(row)[0])[0];
+    let text = tree.children(button)[0];
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    assert!(store.set(rows, Vec::<UiValue>::new().into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.animation_running(row));
+    assert!(store.drain_actions(&mut tree).is_empty());
+
+    assert!(store.set(label, "After exit".into()));
+    let _ = tree.tick_animations(0.5);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(text), Some(&NodeKind::Text("Before exit".into())));
+    assert_eq!(tree.style(row).unwrap().opacity, 0.5);
+
+    assert!(store.set(rows, vec![UiValue::I64(7)].into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mounted.root()), [row]);
+    assert_eq!(tree.kind(text), Some(&NodeKind::Text("After exit".into())));
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+}
+
+#[test]
 fn an_exiting_keyed_row_keeps_its_last_label_until_it_is_removed() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

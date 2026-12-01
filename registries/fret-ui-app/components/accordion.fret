@@ -25,7 +25,7 @@ style ".app-accordion-icon.expanded" { rotation 3.1415927; }
 style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
-template Accordion {
+export template Accordion {
     param items
     param expanded #null
     param on_toggle #null

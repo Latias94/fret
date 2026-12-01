@@ -137,7 +137,8 @@ fn control_y_redoes_only_on_the_control_platform() {
             ShortcutPlatform::Control.primary_modifiers(),
         );
         tree.keymap_mut().bind(KeyBinding {
-            chord: KeyChord::Single(ctrl_y.clone()),
+            args: None,
+            chord: KeyChord::single(ctrl_y.clone()),
             context: None,
             action: ActionId(1),
             layer: 0,
@@ -197,7 +198,8 @@ fn escape_cancels_ime_then_requests_modal_dismissal_without_ending_a_change_edit
 
     let shortcut = KeyStroke::logical(KeyCode::Function(2), Modifiers::default());
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(shortcut.clone()),
+        args: None,
+        chord: KeyChord::single(shortcut.clone()),
         context: None,
         action: ActionId(1),
         layer: 0,
@@ -263,7 +265,8 @@ fn mac_option_arrows_move_and_extend_by_paragraph_before_shortcuts() {
         (NavDirection::Down, true),
     ] {
         tree.keymap_mut().bind(KeyBinding {
-            chord: KeyChord::Single(stroke(direction, shift)),
+            args: None,
+            chord: KeyChord::single(stroke(direction, shift)),
             context: None,
             action: ActionId(90),
             layer: 0,
@@ -421,18 +424,14 @@ fn bind(tree: &mut UiTree, id: NodeId, commit: CommitPolicy) {
 }
 
 fn assert_actions(tree: &mut UiTree, id: NodeId, changes: &[(EditPhase, &str, ChangeSource)]) {
-    assert!(
-        tree.drain_actions()
-            .eq(changes.iter().map(|&(phase, value, source_kind)| {
-                UiAction::SetPath {
-                    source: id,
-                    path: PathId(7),
-                    mode: EditMode::Absolute(value.into()),
-                    phase,
-                    source_kind,
-                }
-            }))
-    );
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert_eq!(actions.len(), changes.len());
+    for (action, &(expected_phase, value, expected_source)) in actions.iter().zip(changes) {
+        assert!(
+            matches!(action, UiAction::SetPath { source, path: PathId(7), mode: EditMode::Absolute(current),
+            phase, source_kind, channel: None, .. } if *source == id && *phase == expected_phase && *source_kind == expected_source && current.as_str() == Some(value))
+        );
+    }
 }
 
 #[test]

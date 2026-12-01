@@ -29,12 +29,13 @@ without recompiling Rust. Invalid reloads leave the live UI intact.
 | --- | --- | --- |
 | `import` | `import "theme.fret"` / `import "@fret-ui/app/button.fret" as="ui"` | Multi-file composition via hostless `AssetProvider`; tracked for transitive hot-reload |
 | `tokens` | `tokens { surface.base "#101419"; accent.primary "#77f5df"; }` | Base design tokens lowered into `PathOrigin::Token` |
-| `theme` | `theme "amber" { tokens { ... }; style ".panel" { ... }; }` | Runtime-switchable overlay; `color-scheme=light` or `color-scheme=dark` follows the host's shared token |
-| `style` | `style ".btn:hover" { bg $accent.hover; transition bg "160ms" ease-out; }` | Selector rules, pseudo-states, transitions, animations, and cues |
+| `theme` | `theme "amber" { tokens { ... }; style ".panel" { ... }; }` | Runtime layer. `color-scheme` and `high-contrast` can select separate layers from the presenting surface's preferences |
+| `style` | `style ".btn:hover" { bg $accent.hover; transition bg "160ms" ease-out; }` | File-private selector rules, pseudo-states, transitions, animations, and cues. Use `export style` to share a rule through imports |
 | `state` | `state "draft_note" "Hello"` | UI-local state defaults (`PathOrigin::Local`), preserved across hot-reload |
 | `computed` | `computed "hp_pct" "{clamp(player.hp / player.max_hp, 0, 1)}"` | Glitch-free static-DAG derived paths evaluated in topological `rank` order |
 | `keyframes` | `keyframes "pulse" { at 0.0 { opacity 0.4; }; at 1.0 { opacity 1; }; }` | Timeline animations (`offset` in `0.0..=1.0`, paint/transform properties only) |
-| `template` | `template "PlayerHud" { ... }` | Reusable UI subtree with optional `slot "name"` projection points |
+| `keymap` / `key-context` | `key-context Outliner { bind "F2" "studio.rename"; }` | Installs command shortcuts for one mount |
+| `template` | `export template "PlayerHud" { ... }` | Reusable UI subtree with optional `slot "name"` projection points. `export` makes it accessible through imports |
 | `extern` *(opt)* | `extern "player.hp" f64 read-only=#true` | Shared host path kind and UI write policy, also recorded in `UiBlueprint::extract_manifest()` |
 | `action` *(opt)* | `action "hud.cast"` | Optional action contract recorded in `UiBlueprint::extract_manifest()` |
 
@@ -44,6 +45,10 @@ Compatible local state survives reload and resets on unmount. Host paths and sys
 shared. Conflicting `extern` declarations are rejected, including conflicts across imports or
 with another active mount. The declared kind constrains host and UI writes until the final mount
 releases the contract. `read-only=#true` blocks UI writes while allowing host updates.
+
+Register `@kit` or `@org/pkg` roots with `PackageRoots` and resolve assets against that table. An
+import is resolved from its declaring file, with `..` confined to the current package. Registering a
+scope and a nested package under that same scope is an error.
 
 ---
 
@@ -69,13 +74,14 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 - `if "{cond}" { ... }`, followed by `else-if` or `else`, picks one branch. `when="{$env.bp == 'sm'}"` guards an individual element.
 - `for item="row" in="{items}" key="meta.id" { ... }` exposes `index` and the current row. A direct list source also supports `bind:value="{row.name}"`. That write addresses the keyed row regardless of reorder.
 - `use "TemplateName" prop=val { ... }` instantiates a template. Declare `param prop "default"` in a template to specify its arguments; an element with `...rest` forwards remaining properties from the caller. The caller's `class` is merged into the component roots.
+- Use `param disabled: bool = #false` or `state count: int = 0` to declare a type. Types include `bool`, `int`, `float`, `string`, `color`, `action`, `vec2`, `vec3`, `vec4`, `list`, and `any`. An `action` can default to `#null`. Declare `state` directly inside a template for one value per live instance. Use `MountedBlueprint::instance` to obtain a node's instance and `local_path`, `get_local`, or `set_local` to access its declarations. Keyed reorder and compatible reload retain the instance. Removing an instance retires its handles and local paths.
 - A `use` body may mix ordinary content for `slot default` and `slot footer { ... }`. A template can check `has_slot('footer')` and supply `slot cell item="{row}"` to expose `item` to the caller's projected content.
 - Classes can interpolate strings (`class="button {variant}"`) or depend on booleans (`class:is-open="{open}"`). Style selectors support attributes (`[variant='outline']`), `:rtl`, and exposed component parts (`::part(header)` matches `part="header"`).
 - Declare `layer="popover" anchor="#trigger" placement="below-start" bind:open="{is_open}"` for an anchored overlay. `layer` accepts `modal`, `popover`, `menu`, `tooltip`, and `persistent`; Escape and backdrop dismissal update the open binding when enabled.
 - Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, write bindings, and editor configuration match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
-External crates register `CustomTagSpec { tag, props }` to validate custom tags with `SourceSpan` diagnostics. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
+External crates register `TagSpec` descriptors with `PropSpec` and `PartSpec` entries for custom tags. Static checks and candidate mounts use the same widget descriptors as the controller. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
 
 ### Widget Parts
 
@@ -134,9 +140,48 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 
 ### One-Way & Two-Way Bindings
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
-- **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, mode, phase, source_kind }` with an `EditMode::Absolute` value.
+- **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). The last declaration of the canonical property supplies the binding and value. A caller's forwarded property overrides template defaults. A literal or one-way property clears the write target. Direct authored children of a toggle can read its effective `checked` value using `$self.checked`.
+- `UiAction::SetPath` carries the originating `seat`, presenting root (`surface`), `tx`, and optional `channel`. An explicitly declared flat key such as `position.x` takes precedence over the dotted vector component. `position[0]` always selects the first channel of a declared vector. For host edits, use the canonical `path` to fetch the latest vector and merge the action's channel onto it. Capture that channel's baseline on `Begin` and merge it back on `Cancel`.
 - **Events** use `on-click="hud.cast"` or `on-click="{on_click}"`. Use `<pkg>.<action>` namespacing in reusable packages. `arg="{row.id}"` supplies the `UiAction::Trigger` payload. Triggers include the seat, presenting root, and transaction. A container with `pointer-filter="ignore-self"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container. `on-context-menu` handles a secondary press, Context Menu, Shift+F10, and accessible invocation. Its action also carries the opening point.
 - `on-double-click="studio.open"` emits a `UiAction::Trigger` on a primary-button double-click.
+
+```kdl
+button "Save" {
+    on "click" {
+        set "saved" "{true}"
+        emit "document.save" arg="{draft}"
+    }
+}
+```
+
+Each bounded `on` block evaluates in source order against its staged local values. A host path
+written in the block cannot be read by a later operation. Fret validates the entire block and any
+required confirmation before publishing local writes or host actions. Host writes from a single
+invocation share a transaction ID.
+
+### Shortcuts and Commands
+
+```kdl
+keymap {
+    key-context Outliner {
+        bind "F2" "studio.rename"
+        bind "Primary+K R" "studio.rename"
+    }
+}
+template Main { box key-context=Outliner focusable=#true; }
+```
+
+Shortcuts use the focused target's context. When a complete shortcut is also a prefix, Fret waits
+one second for another stroke. A completed longer sequence wins. On timeout the complete prefix
+fires, and a mismatching key goes through normal dispatch. An opening modal or active IME cancels
+the pending chord. The host can display it with `UiTree::pending_key_chord`.
+
+Register command descriptions, default arguments and enablement with `UiTree::commands_mut`.
+Before moving focus to a command palette, capture a `CommandContext` from its presenting surface.
+Use that context for effective shortcut labels and enablement, and pass it to
+`UiTree::execute_overlay_command` to restore the original focus and route the action to the original
+entity. Context-menu triggers can carry their captured `CommandContext` together with the opening
+point.
 
 ### Native Overlays and Focus
 
@@ -152,7 +197,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
   - Equality & comparison: `==`, `!=`, `<=`, `>=`, `<`, `>`
   - Arithmetic: `+`, `-`, `*`, `/`, `%`, unary `-`
   - Field, vector component, and index access: `row.stats.hp`, `position.x`, `items[index]`
-- **Built-in Functions**: `clamp`, `min`, `max`, `round`, `len`, `abs`, `floor`, `ceil`, `lerp`, `alpha`, `mix`, and `t('key', arg=expr, fallback='…')`. Format a number with `{value:.2}` and escape braces with `{{` or `}}`.
+- **Built-in Functions** include `clamp`, `min`, `max`, `round`, `len`, `abs`, `floor`, `ceil`, `lerp`, `alpha`, `mix`, `pct`, `px`, `contains`, `lower`, `trim`, and `t('key', domain='inventory', context='toolbar', plural=count, fallback='…')`. Format a number with `{value:.2}` and escape braces with `{{` or `}}`.
 - **No loops, closures, or arbitrary side effects**: All expressions compile to a flat bounded RPN instruction stream (`max_expr_ops`), guaranteeing deterministic sandbox execution.
 
 ---
@@ -218,7 +263,32 @@ Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) share these 36 sem
 | **Radius (4)** | `radius.sm`, `radius.md`, `radius.lg`, `radius.pill` |
 | **Font (5)** | `font.ui`, `font.mono`, `font.size-sm`, `font.size-md`, `font.size-lg` |
 
-Trusted documents may register one `theme` per system color scheme. On mount and flush, Fret selects the layer matching the host-owned `$env.color-scheme` token; explicitly supplied `set_themes` layers apply afterward. With no recognized host value, only the base and explicit layers apply. A single scheme layer can import both registries' corresponding palettes with different aliases. Sandboxed modules cannot register automatic system theme layers.
+### Surface palettes and density
+
+Trusted documents can register one palette for each of `color-scheme=light` and `color-scheme=dark`, plus one separate layer with `high-contrast=#true`. On mount and flush, Fret selects the palette and then the contrast layer from the presenting surface's `$env.color-scheme` and `$env.high-contrast`. Layers supplied to `MountedBlueprint::set_themes` apply afterward in the given order. A palette can import both registries under separate aliases. Sandboxed modules use explicit layers.
+
+Keep density in a named layer that sets metric tokens such as `control.height` and `space.sm`. Apply it to a mount with `set_themes` or to a subtree with `theme="compact"`. The selected palette and contrast continue to supply colors while the density layer supplies its metrics.
+
+### Lexical subtree tokens
+
+```kdl
+tokens { accent "#336699"; control.height 36; }
+theme compact { control.height 28; }
+theme contrast high-contrast=#true { accent "#ffffff"; }
+
+template Toolbar {
+    box theme=compact {
+        tokens { accent "{project_accent}"; }
+        box bg=$accent height=$control.height
+    }
+}
+```
+
+An inline `tokens` block applies to its containing element and descendants, or to the body of its enclosing template or flow. Fret looks up the nearest inline declaration, then searches named subtree layers from inner to outer, then the active mount layers and package defaults. Imported references first try their source namespace. Inline expressions use the declaring scope's bindings and update only readers of that token. A literal `$token` alias inside the block uses the same lookup rules.
+
+Projected slot content keeps its caller's theme scope. A slot's fallback content uses the template's scope. An overlay presented in a layer inherits the theme of a unique active opener in the same authored body. The opener can sit under a different parent or be declared later. `anchor` accepts a literal `"#id"` or a binding that resolves to that reference. Changes to a bound anchor re-resolve the opener and its theme. Local tokens and named layers on the overlay extend the inherited scope.
+
+Fret prepares opener paths through ordinary containers and conditional branches during candidate expansion. Template instances, loop rows, slot bodies, and toggle bodies that introduce `$self.checked` are prepared independently. An overlay keeps its declaration theme when its opener is outside that authored body or cannot be resolved. Anchor placement follows the regular link scope rules.
 
 ---
 
@@ -227,7 +297,7 @@ Trusted documents may register one `theme` per system color scheme. On mount and
 Untrusted `.fret` files (game mods, plugins, AI streaming `PatchOp`s) run under `SandboxPolicy` + `SandboxLimits`:
 - Sandbox mounts accept only the granted primitive categories. `host_slot` is disallowed.
 - Raw `UiValue::Texture(_)` literals are rejected; textures must come from allowlisted `readable_host_paths` or `allowed_assets`.
-- Limits cover expanded edge shorthand bindings and operations as well as authored entries. Theme overrides intern only the token paths the mount uses.
+- Limits cover expanded edge shorthand bindings and operations as well as authored entries. Reactive inline token definitions count toward the computed path limit.
 - Every `Format`/`Localize`/`state` output enforces `max_string_bytes` before allocation.
 - `AssetUri`s use `@<pkg>/<rel-path>` or relative paths and reject `:` / path traversal.
 - `BlueprintDraft::apply` validates into a shadow copy first — any syntax, limit, or policy failure rolls back atomically without touching the live UI.

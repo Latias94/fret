@@ -13,7 +13,9 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
-use super::super::input::{ime_input, mouse_button, refresh_input_layout, surface_input};
+use super::super::input::{
+    cancel_intercepted_key_chord, ime_input, mouse_button, refresh_input_layout, surface_input,
+};
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
 use super::super::{HostApp, HostEnvironment, LockOwner, NativeKey};
@@ -113,6 +115,21 @@ pub(super) fn redraw_after_input(tree: &UiTree, changed: bool) -> bool {
 }
 
 impl<A: HostApp> Driver<A> {
+    pub(super) fn advance_window_shortcut_clock(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        now: Instant,
+    ) {
+        if self
+            .session
+            .active_mut(id)
+            .is_some_and(|(_, _, ui)| ui.advance_shortcut_clock(now))
+        {
+            self.actions(event_loop, id, None, InputResponse::default());
+        }
+    }
+
     pub(super) fn actions(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -178,6 +195,8 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
         event: InputEvent,
     ) -> InputResponse {
+        let now = Instant::now();
+        self.advance_window_shortcut_clock(event_loop, id, now);
         let host = &mut self.session;
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
@@ -187,7 +206,7 @@ impl<A: HostApp> Driver<A> {
         };
         let caret_changed = !window.occluded
             && window.window.is_minimized() != Some(true)
-            && window.caret_clock.tick(ui, Instant::now());
+            && window.caret_clock.tick(ui, now);
         let input = window.frame_input(ui, 0.0);
         let layout = if matches!(
             event,
@@ -222,6 +241,7 @@ impl<A: HostApp> Driver<A> {
                     true
                 })
         {
+            cancel_intercepted_key_chord(ui, &event);
             let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
             if redraw_after_input(&ui.tree, caret_changed || cursor_changed) {
                 window.window.request_redraw();

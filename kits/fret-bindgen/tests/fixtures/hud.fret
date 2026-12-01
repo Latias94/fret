@@ -20,7 +20,7 @@ computed "caption" "{host.message}"
 tokens { draft "Theme draft"; }
 theme "night" { tokens { draft "Night draft"; }; }
 
-template Hud {
+export template Hud {
     text "{host.message}"
     text_input bind:value="{host.message}"
     button "Cast" on-click="hud.cast"

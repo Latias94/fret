@@ -2,14 +2,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
 
-use super::{CompiledModule, Template};
+use super::expand::is_rest_marker;
+use super::{CompiledModule, Template, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, ManifestEntry, Parsed,
     PropExpr, SourceSpan as Span, UiBlueprint, invalid, path_head, use_argument,
 };
-use crate::expr::CompiledExpr as Expr;
+use crate::expr::{CompiledExpr as Expr, PathAccess};
 use crate::motion::{MarkerDependency, marker_dependencies};
 use crate::value::{PathId, token_path};
+
+mod actions;
 
 #[derive(Debug, Default)]
 pub(super) struct ManifestGraph {
@@ -21,25 +24,27 @@ pub(super) struct ManifestGraph {
 #[derive(Debug, Default)]
 pub(super) struct ManifestBody {
     template: Option<ManifestEntry>,
-    sites: Vec<Site>,
+    sites: Vec<SiteEntry>,
     calls: Vec<Call>,
-    parameters: SmallVec<[(SmolStr, Option<PathSite>); 4]>,
+    parameters: SmallVec<[Parameter; 4]>,
+    state: FxHashSet<SmolStr>,
     implicit_parameters: bool,
-}
-
-#[derive(Debug)]
-struct Site {
-    entry: SiteEntry,
-    default: Option<usize>,
+    forwards_rest: bool,
+    rest_nodes: SmallVec<[usize; 4]>,
+    action_scopes: actions::Scopes,
 }
 
 #[derive(Debug)]
 enum SiteEntry {
-    Read(PathSite),
-    Binding(PathSite),
+    Value(Box<ValueSite>),
+    Default(usize),
+    Element(Element),
+    Call(usize),
+    SetTarget(PathSite),
     Write(ManifestEntry),
     Extern(ManifestEntry),
     Action(ManifestEntry),
+    ActionResult(actions::Value),
     Asset(ManifestEntry),
 }
 
@@ -47,22 +52,61 @@ enum SiteEntry {
 pub(super) struct PathSite {
     symbol: PathId,
     entry: ManifestEntry,
+    scope: actions::LexicalScope,
 }
 
 #[derive(Debug)]
 struct Call {
     callee: Option<usize>,
     reference: ManifestEntry,
-    arguments: SmallVec<[(SmolStr, Option<PathSite>); 4]>,
+    arguments: Vec<Property>,
+    rest: bool,
+}
+
+#[derive(Debug)]
+struct Parameter {
+    name: SmolStr,
+    default: Option<ValueSite>,
+}
+
+#[derive(Debug)]
+struct Element {
+    tag: SmolStr,
+    properties: Vec<Property>,
+    rest: bool,
+}
+
+#[derive(Debug)]
+struct Property {
+    entry: Entry,
+    value: ValueSite,
+}
+
+#[derive(Debug)]
+struct ValueSite {
+    paths: SmallVec<[PathSite; 1]>,
+    direct: bool,
+    action: Option<actions::Value>,
+    asset: Option<ManifestEntry>,
+}
+
+impl ValueSite {
+    fn direct(&self) -> Option<&PathSite> {
+        self.paths.first().filter(|_| self.direct)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.asset.is_none() && self.action.is_none()
+    }
 }
 
 #[derive(Clone, Copy)]
-struct Incoming<'a> {
+struct Incoming {
     caller: usize,
-    call: &'a Call,
+    index: usize,
 }
 
-type IncomingCalls<'a> = FxHashMap<usize, SmallVec<[Incoming<'a>; 2]>>;
+type IncomingCalls = FxHashMap<usize, SmallVec<[Incoming; 2]>>;
 
 impl ManifestGraph {
     pub(super) fn declare(
@@ -101,14 +145,14 @@ impl ManifestGraph {
                             MarkerDependency::Action(entry) => SiteEntry::Action(entry),
                             MarkerDependency::Asset(entry) => SiteEntry::Asset(entry),
                         };
-                        body.push(entry, None);
+                        body.sites.push(entry);
                     }
                     None
                 }
                 _ => None,
             };
             if let Some(declaration) = declaration {
-                body.push(declaration, None);
+                body.sites.push(declaration);
             }
         }
         self.bodies.push(body);
@@ -134,19 +178,15 @@ impl ManifestGraph {
         ordered
     }
 
-    fn incoming(
-        &self,
-        bodies: impl Iterator<Item = usize>,
-        root: Option<usize>,
-    ) -> IncomingCalls<'_> {
+    fn incoming(&self, bodies: impl Iterator<Item = usize>, root: Option<usize>) -> IncomingCalls {
         let mut incoming = IncomingCalls::default();
         for caller in bodies {
-            for call in &self.bodies[caller].calls {
+            for (index, call) in self.bodies[caller].calls.iter().enumerate() {
                 if let Some(callee) = call.callee.filter(|callee| Some(*callee) != root) {
                     incoming
                         .entry(callee)
                         .or_default()
-                        .push(Incoming { caller, call });
+                        .push(Incoming { caller, index });
                 }
             }
         }
@@ -157,10 +197,40 @@ impl ManifestGraph {
 impl ManifestBody {
     pub(super) fn signature(&mut self, template: &[Node], forwards_rest: bool) -> Parsed<()> {
         for node in template.iter().filter(|node| node.tag == "param") {
-            self.parameters.push((node.name()?.into(), None));
+            self.parameters.push(Parameter {
+                name: node.name()?.into(),
+                default: None,
+            });
+        }
+        for node in template.iter().filter(|node| node.tag == "state") {
+            self.state.insert(node.name()?.into());
         }
         self.implicit_parameters = self.parameters.is_empty() && !forwards_rest;
+        self.forwards_rest = forwards_rest;
+        if forwards_rest {
+            self.index_rest_nodes(template);
+        }
         Ok(())
+    }
+
+    fn index_rest_nodes(&mut self, nodes: &[Node]) {
+        for node in nodes {
+            if matches!(node.tag.as_str(), "if" | "else-if" | "else") {
+                self.index_rest_nodes(&node.children);
+            } else if node.entries.iter().any(is_rest_marker) {
+                // This address identifies a node only during the manifest's compilation.
+                self.rest_nodes.push(std::ptr::from_ref(node).addr());
+            }
+        }
+    }
+
+    fn take_rest_marker(&mut self, node: &Node) -> bool {
+        let address = std::ptr::from_ref(node).addr();
+        if let Some(index) = self.rest_nodes.iter().position(|&site| site == address) {
+            self.rest_nodes.swap_remove(index);
+            return true;
+        }
+        false
     }
 
     pub(super) fn parameter_node<'a>(&self, node: &'a Node) -> Option<(usize, Option<&'a Entry>)> {
@@ -171,22 +241,59 @@ impl ManifestBody {
         ))
     }
 
-    pub(super) fn parameter_default(&mut self, index: usize, path: Option<PathSite>) {
-        self.parameters[index].1 = path;
-    }
-
     fn parameter(&self, name: &str) -> Option<usize> {
         self.parameters
             .iter()
-            .position(|(parameter, _)| parameter == name)
+            .position(|parameter| parameter.name == name)
     }
 
     fn receives(&self, name: &str) -> bool {
         self.implicit_parameters || name == "class" || self.parameter(name).is_some()
     }
 
-    fn push(&mut self, entry: SiteEntry, default: Option<usize>) {
-        self.sites.push(Site { entry, default });
+    pub(super) fn action(&mut self, name: &str, span: Span) {
+        self.sites.push(SiteEntry::Action(site(name, span)));
+    }
+
+    pub(super) fn set_target(
+        &mut self,
+        program: &CompiledModule,
+        source: &UiBlueprint,
+        entry: &Entry,
+        locals: &[&str],
+    ) -> Parsed<()> {
+        let access = entry.need(
+            program.expression(entry).and_then(Expr::path_access),
+            "expected a writable path",
+        )?;
+        if let Some(path) = self.reference(program, source, access, entry.span, locals) {
+            self.sites.push(SiteEntry::SetTarget(path));
+        }
+        Ok(())
+    }
+
+    fn reference(
+        &self,
+        program: &CompiledModule,
+        source: &UiBlueprint,
+        access: PathAccess<PathId>,
+        span: Span,
+        locals: &[&str],
+    ) -> Option<PathSite> {
+        let name = program.symbol(access.base);
+        if name.starts_with("@slot:") || name == "$self.checked" {
+            return None;
+        }
+        let (canonical, _) =
+            source.path_name(span.file_id, name, |name| program.local.contains(name));
+        Some(PathSite {
+            symbol: access.base,
+            entry: ManifestEntry {
+                channel: access.channel,
+                ..site(canonical.as_ref(), span)
+            },
+            scope: self.action_scopes.capture(path_head(name), locals),
+        })
     }
 
     pub(super) fn entry(
@@ -197,42 +304,106 @@ impl ManifestBody {
         locals: &[&str],
         default: Option<usize>,
     ) -> Parsed<()> {
+        let value = self.value(program, source, entry, locals, default.is_some())?;
+        if let Some(index) = default {
+            self.parameters[index].default = Some(value);
+            self.sites.push(SiteEntry::Default(index));
+        } else if !value.is_empty() {
+            self.sites.push(SiteEntry::Value(Box::new(value)));
+        }
+        Ok(())
+    }
+
+    fn value(
+        &self,
+        program: &CompiledModule,
+        source: &UiBlueprint,
+        entry: &Entry,
+        locals: &[&str],
+        traces_action: bool,
+    ) -> Parsed<ValueSite> {
         let span = entry.span;
-        let field = entry.field();
-        if field.starts_with("on-")
-            && let Some(action) = entry.as_str()
-        {
-            self.push(SiteEntry::Action(site(action, span)), default);
-        }
-        if let PropExpr::Asset(reference) = &entry.value {
-            let uri = source.asset_uri(span, reference)?;
-            self.push(SiteEntry::Asset(site(uri.as_str(), span)), default);
-        }
+        let asset = match &entry.value {
+            PropExpr::Asset(reference) => {
+                Some(site(source.asset_uri(span, reference)?.as_str(), span))
+            }
+            _ => None,
+        };
         let compiled = program.expression(entry);
         let direct = if let PropExpr::Token(name) = &entry.value {
-            program.symbols.id(name)
+            program.symbols.id(name).map(PathAccess::whole)
         } else {
-            compiled.and_then(Expr::direct_path)
+            compiled.and_then(Expr::path_access)
         };
-        if field.starts_with("bind:") {
+        if entry.field().starts_with("bind:") {
             entry.need(direct, "two-way binding requires a path")?;
         }
+        let reference = |path| self.reference(program, source, path, span, locals);
         let paths = if let Some(path) = direct {
-            smallvec![path]
+            reference(path).into_iter().collect()
         } else {
             compiled
                 .into_iter()
-                .flat_map(Expr::dependencies)
-                .collect::<SmallVec<[_; 4]>>()
+                .flat_map(Expr::path_accesses)
+                .filter_map(reference)
+                .collect()
         };
-        for path in paths {
-            if let Some(reference) = program.manifest_path(source, path, span, locals) {
-                let reference = if field.starts_with("bind:") {
-                    SiteEntry::Binding(reference)
-                } else {
-                    SiteEntry::Read(reference)
-                };
-                self.push(reference, default);
+        let action = if traces_action {
+            self.action_value(program, source, entry, locals)?
+        } else {
+            None
+        };
+        Ok(ValueSite {
+            paths,
+            direct: direct.is_some(),
+            action,
+            asset,
+        })
+    }
+
+    pub(super) fn node_entries(
+        &mut self,
+        program: &CompiledModule,
+        source: &UiBlueprint,
+        node: &Node,
+        locals: &[&str],
+        parameter: Option<(usize, Option<&Entry>)>,
+        in_template: bool,
+    ) -> Parsed<()> {
+        if in_template && !is_flow(&node.tag) && !matches!(node.tag.as_str(), "param" | "state") {
+            let rest = self.take_rest_marker(node);
+            let mut properties = Vec::new();
+            for entry in &*node.entries {
+                if entry.field() == "when" {
+                    self.entry(program, source, entry, locals, None)?;
+                    continue;
+                }
+                let event = super::style::prop_name(&node.tag, entry.field())
+                    .0
+                    .starts_with("on-");
+                properties.push(Property {
+                    entry: entry.clone(),
+                    value: self.value(program, source, entry, locals, event)?,
+                });
+            }
+            if rest || properties.iter().any(|property| !property.value.is_empty()) {
+                self.sites.push(SiteEntry::Element(Element {
+                    tag: node.tag.clone(),
+                    properties,
+                    rest,
+                }));
+            }
+        } else {
+            for entry in &*node.entries {
+                if in_template && node.tag == "use" && use_argument(entry).is_some() {
+                    continue;
+                }
+                let default = parameter.and_then(|(index, value)| {
+                    value
+                        .filter(|value| std::ptr::eq(*value, entry))
+                        .map(|_| index)
+                });
+                self.entry(program, source, entry, locals, default)?;
             }
         }
         Ok(())
@@ -245,37 +416,34 @@ impl ManifestBody {
         callee: &str,
         node: &Node,
         locals: &[&str],
-    ) -> Parsed<()> {
-        let reference = site(callee, node.require_arg(0)?.span);
+    ) -> Parsed<usize> {
+        let reference = site(source.qualified(node)?.as_ref(), node.require_arg(0)?.span);
         let arguments = node
             .entries
             .iter()
-            .filter_map(|entry| {
-                let name = use_argument(entry)?;
-                let target = program.manifest_direct(source, entry, locals);
-                Some((name.into(), target))
+            .filter(|entry| use_argument(entry).is_some())
+            .map(|entry| {
+                Ok(Property {
+                    entry: entry.clone(),
+                    value: self.value(program, source, entry, locals, true)?,
+                })
             })
-            .collect();
+            .collect::<Parsed<_>>()?;
+        let index = self.calls.len();
+        let rest = self.take_rest_marker(node);
         self.calls.push(Call {
             callee: program.templates.get(callee).and_then(Template::index),
             reference,
             arguments,
+            rest,
         });
-        Ok(())
-    }
-}
-
-impl Call {
-    fn argument(&self, name: &str) -> Option<&Option<PathSite>> {
-        self.arguments
-            .iter()
-            .rfind(|(key, _)| key == name)
-            .map(|(_, source)| source)
+        self.sites.push(SiteEntry::Call(index));
+        Ok(index)
     }
 }
 
 impl Template {
-    fn index(&self) -> Option<usize> {
+    pub(super) fn index(&self) -> Option<usize> {
         match self {
             Self::Source(index) | Self::Compiled(index) => Some(*index),
             Self::Checking => None,
@@ -284,34 +452,6 @@ impl Template {
 }
 
 impl CompiledModule {
-    fn manifest_path(
-        &self,
-        source: &UiBlueprint,
-        symbol: PathId,
-        span: Span,
-        locals: &[&str],
-    ) -> Option<PathSite> {
-        let name = self.symbol(symbol);
-        if name.starts_with("@slot:") || !token_path(name) && locals.contains(&path_head(name)) {
-            return None;
-        }
-        let (canonical, _) = source.path_name(span.file_id, name, |name| self.local.contains(name));
-        Some(PathSite {
-            symbol,
-            entry: site(canonical.as_ref(), span),
-        })
-    }
-
-    pub(super) fn manifest_direct(
-        &self,
-        source: &UiBlueprint,
-        entry: &Entry,
-        locals: &[&str],
-    ) -> Option<PathSite> {
-        let symbol = self.expression(entry)?.direct_path()?;
-        self.manifest_path(source, symbol, entry.span, locals)
-    }
-
     fn symbol(&self, path: PathId) -> &str {
         self.symbols.resolve(path).expect("compiled manifest path")
     }
@@ -337,7 +477,10 @@ impl CompiledModule {
         root: Option<usize>,
         document: bool,
     ) -> BlueprintManifest {
-        let incoming = self.manifest.incoming(bodies.clone(), root);
+        let incoming = self
+            .manifest
+            .incoming(bodies.clone(), root.filter(|_| !document));
+        let mut trace = actions::Trace::new(self, &incoming, document, root.filter(|_| document));
         let mut out = BlueprintManifest {
             assets: self.manifest.imports.clone(),
             ..BlueprintManifest::default()
@@ -353,148 +496,20 @@ impl CompiledModule {
         }
         for id in bodies {
             let body = &self.manifest.bodies[id];
-            let calls = incoming.get(&id).map_or(&[][..], SmallVec::as_slice);
             out.templates.extend(body.template.clone());
             for site in &body.sites {
-                if let Some(default) = site.default {
-                    let (name, _) = &body.parameters[default];
-                    if !document
-                        && (calls.is_empty()
-                            || calls
-                                .iter()
-                                .all(|incoming| incoming.call.argument(name).is_some()))
-                    {
-                        continue;
-                    }
-                }
-                match &site.entry {
-                    SiteEntry::Read(path) | SiteEntry::Binding(path) => {
-                        if matches!(site.entry, SiteEntry::Binding(_)) {
-                            self.describe_writes(id, path, &incoming, &mut out.write_paths);
-                        }
-                        let name = self.symbol(path.symbol);
-                        if token_path(name) || free_read(body, calls, path_head(name), site.default)
-                        {
-                            out.read_paths.push(path.entry.clone());
-                        }
-                    }
-                    SiteEntry::Write(entry) => out.write_paths.push(entry.clone()),
-                    SiteEntry::Extern(entry) => out.read_paths.push(entry.clone()),
-                    SiteEntry::Action(entry) => out.actions.push(entry.clone()),
-                    SiteEntry::Asset(entry) => out.assets.push(entry.clone()),
-                }
+                trace.describe(id, site, &mut out);
             }
         }
         out
     }
-
-    fn describe_writes<'a>(
-        &'a self,
-        body: usize,
-        path: &'a PathSite,
-        incoming: &IncomingCalls<'a>,
-        out: &mut Vec<ManifestEntry>,
-    ) {
-        let Some(calls) = incoming.get(&body) else {
-            out.push(path.entry.clone());
-            return;
-        };
-        let mut pending: SmallVec<[_; 4]> = smallvec![(body, path, calls.as_slice())];
-        let mut seen = FxHashSet::default();
-        let mut emitted = FxHashSet::default();
-        while let Some((id, path, calls)) = pending.pop() {
-            if !seen.insert((id, path.symbol, path.entry.span)) {
-                continue;
-            }
-            if calls.is_empty() {
-                if emitted.insert((&path.entry.name, path.entry.span)) {
-                    out.push(path.entry.clone());
-                }
-                continue;
-            }
-            for incoming_call in calls {
-                match self.write_source(&self.manifest.bodies[id], incoming_call.call, path) {
-                    WriteSource::Local => {}
-                    WriteSource::Argument(path) => {
-                        let caller = incoming_call.caller;
-                        let calls = incoming.get(&caller).map_or(&[][..], SmallVec::as_slice);
-                        pending.push((caller, path, calls));
-                    }
-                    WriteSource::Free(path) => {
-                        if emitted.insert((&path.entry.name, path.entry.span)) {
-                            out.push(path.entry.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn write_source<'a>(
-        &self,
-        body: &'a ManifestBody,
-        call: &'a Call,
-        mut path: &'a PathSite,
-    ) -> WriteSource<'a> {
-        let mut before = body.parameters.len();
-        loop {
-            let name = self.symbol(path.symbol);
-            let head = path_head(name);
-            if token_path(name) || !body.receives(head) {
-                return WriteSource::Free(path);
-            }
-            if let Some(argument) = call.argument(head) {
-                return match argument {
-                    Some(path) if head == name => WriteSource::Argument(path),
-                    _ => WriteSource::Local,
-                };
-            }
-            let Some(parameter) = body.parameter(head).filter(|index| *index < before) else {
-                return WriteSource::Free(path);
-            };
-            let Some(default) = body.parameters[parameter]
-                .1
-                .as_ref()
-                .filter(|_| head == name)
-            else {
-                return WriteSource::Local;
-            };
-            before = parameter;
-            path = default;
-        }
-    }
-}
-
-enum WriteSource<'a> {
-    Local,
-    Argument(&'a PathSite),
-    Free(&'a PathSite),
-}
-
-fn free_read(
-    body: &ManifestBody,
-    calls: &[Incoming<'_>],
-    name: &str,
-    default: Option<usize>,
-) -> bool {
-    if calls.is_empty() || !body.receives(name) {
-        return true;
-    }
-    if body
-        .parameter(name)
-        .is_some_and(|index| index < default.unwrap_or(body.parameters.len()))
-    {
-        return false;
-    }
-    calls.iter().any(|incoming| {
-        default.is_none_or(|index| incoming.call.argument(&body.parameters[index].0).is_none())
-            && incoming.call.argument(name).is_none()
-    })
 }
 
 fn site(name: &str, span: Span) -> ManifestEntry {
     ManifestEntry {
         name: name.into(),
         span,
+        channel: None,
+        instance_local: false,
     }
 }

@@ -49,7 +49,7 @@ style ".app-tooltip-message" {
     font-size $font.size-sm
 }
 
-template Tooltip {
+export template Tooltip {
     param open #false
     param presentation "tooltip"
     param placement "above-center"

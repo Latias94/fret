@@ -412,7 +412,8 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
     tree.set_click_action(root, Some(ActionId(7)));
     let command = KeyStroke::logical(KeyCode::Character("k".into()), Modifiers::default());
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(command.clone()),
+        args: None,
+        chord: KeyChord::single(command.clone()),
         context: None,
         action: ActionId(9),
         layer: 0,

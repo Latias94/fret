@@ -337,6 +337,7 @@ impl UiTree {
                             payload,
                             zone,
                             source_kind: id.source(),
+                            surface: self.surface_origin(root),
                         });
                         let _ = self.emit_cue(
                             target,

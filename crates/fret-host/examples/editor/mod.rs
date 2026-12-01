@@ -333,7 +333,8 @@ impl Editor {
         style_inspector(&mut primary, &inspector, mount.namespace());
         let undo_action = primary.store.action_interner_mut().intern("editor.undo");
         primary.tree.keymap_mut().bind(KeyBinding {
-            chord: KeyChord::Single(KeyStroke::logical(
+            args: None,
+            chord: KeyChord::single(KeyStroke::logical(
                 KeyCode::Character("z".into()),
                 Modifiers::PRIMARY,
             )),

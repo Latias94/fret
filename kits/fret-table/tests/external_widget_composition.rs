@@ -223,18 +223,18 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     assert!(enter.consumed);
     assert!(!ui.tree.pseudo_state(toggle).contains(PseudoState::CHECKED));
     assert!(!ui.tree.is_text_editing(field));
-    assert_eq!(
-        ui.take_output().actions,
-        [(true, ChangeSource::Mouse), (false, ChangeSource::Keyboard)].map(
-            |(value, source_kind)| UiAction::SetPath {
-                source: toggle,
-                path: snap.id(),
-                mode: EditMode::Absolute(UiValue::Bool(value)),
-                phase: EditPhase::Commit,
-                source_kind,
-            }
-        )
-    );
+    let actions = ui.take_output().actions;
+    assert_eq!(actions.len(), 2);
+    for (action, (expected, kind)) in actions
+        .iter()
+        .zip([(true, ChangeSource::Mouse), (false, ChangeSource::Keyboard)])
+    {
+        assert!(
+            matches!(action, UiAction::SetPath { source, path, mode: EditMode::Absolute(UiValue::Bool(value)),
+            phase: EditPhase::Commit, source_kind, surface, channel: None, .. }
+            if *source == toggle && *path == snap.id() && *value == expected && *source_kind == kind && *surface == ui.tree.surface_origin(root))
+        );
+    }
     assert_eq!(ui.pump(Duration::ZERO).unwrap().stats.input_events, 9);
     check_a11y_invariants(&ui.snapshot()).unwrap();
 }

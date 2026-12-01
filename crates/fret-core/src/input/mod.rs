@@ -1,6 +1,7 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
 mod capture;
+mod commands;
 mod control;
 mod drag;
 mod files;
@@ -8,17 +9,19 @@ mod gestures;
 mod hit;
 mod hover;
 mod keyboard;
+mod keymap;
 mod keys;
 mod pointer;
 mod submenu;
 mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
+pub use commands::{CommandContext, CommandDescriptor, CommandRegistry};
 pub use control::ControlKeys;
 pub use drag::{DragPreview, DragSession};
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
-pub use keyboard::Keymap;
+pub use keymap::{KeyBinding, KeyChord, Keymap, PendingKeyChord, ShortcutStroke};
 pub use keys::{PhysicalKey, ShortcutPlatform};
 pub use world::{
     Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
@@ -34,10 +37,14 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    NodeId, NodeKind, PathId, UiTree, UiValue, Utf16Range,
+    NodeId, NodeKind, PathId, TreeId, UiTree, UiValue, Utf16Range,
     behaviors::{FocusCause, Interaction},
     tree::{accessors, records},
+    value::VectorChannel,
 };
+
+mod edits;
+pub use edits::AuthoredEvent;
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
@@ -49,8 +56,11 @@ records! {
     pub struct SeatId(pub u32);
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(transparent)]
-    /// Identifies the input dispatch that emitted a group of actions.
+    /// Identifies an input gesture or an atomic group of actions.
     pub struct TransactionId(pub u64);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    /// The logical surface that produced an action, independent of window presentation.
+    pub struct SurfaceOrigin { pub tree: TreeId, pub root: NodeId }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     /// Gamepad/keyboard directional navigation inputs.
@@ -96,15 +106,6 @@ records! {
     pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers, pub physical_key: Option<PhysicalKey> }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub struct ContextTag(pub SmolStr);
-    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
-    #[non_exhaustive]
-    pub enum KeyChord { Single(KeyStroke), Sequence(KeyStroke, KeyStroke), }
-    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
-    pub struct KeyBinding {
-        pub chord: KeyChord, pub context: Option<ContextTag>, pub action: ActionId,
-        pub layer: i32, pub allow_in_text_input: bool, pub repeat: bool,
-    }
-
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     pub struct DragKindId(pub u32);
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
@@ -126,14 +127,22 @@ records! {
     pub enum UiAction {
         Trigger {
             source: NodeId, action: ActionId, payload: Option<UiValue>, source_kind: ChangeSource,
-            seat: SeatId, surface: NodeId, tx: TransactionId,
+            seat: SeatId, surface: SurfaceOrigin, tx: TransactionId,
             /// Surface-local opening point for a context menu request.
             point: Option<[f32; 2]>,
+            /// Opening route carried by commands and context menu requests.
+            #[serde(default)]
+            command_context: Option<Arc<CommandContext>>,
         },
-        SetPath { source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource },
+        SetPath {
+            source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource,
+            seat: SeatId, surface: SurfaceOrigin, tx: TransactionId,
+            /// A scalar edit of one component in the canonical vector path.
+            channel: Option<VectorChannel>,
+        },
         /// A foreign source has no local node ID. Its identity travels in the payload.
-        DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource },
-        ExternalFileDrop { target: NodeId, #[serde(with = "files::paths")] paths: Vec<PathBuf> },
+        DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource, surface: SurfaceOrigin },
+        ExternalFileDrop { target: NodeId, #[serde(with = "files::paths")] paths: Vec<PathBuf>, surface: SurfaceOrigin },
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     pub enum PointerId { Mouse, Touch(u64), Pen(u64), Ray(u32), }
@@ -185,6 +194,18 @@ records! {
     #[derive(Clone, Default)]
     /// Interns action names into stable identifiers.
     pub struct ActionInterner { ids: FxHashMap<SmolStr, ActionId>, names: Vec<SmolStr> }
+}
+
+impl UiAction {
+    /// Returns the presenting surface recorded when the action was queued.
+    pub const fn surface(&self) -> SurfaceOrigin {
+        match self {
+            Self::Trigger { surface, .. }
+            | Self::SetPath { surface, .. }
+            | Self::DragDrop { surface, .. }
+            | Self::ExternalFileDrop { surface, .. } => *surface,
+        }
+    }
 }
 
 impl Default for GestureSlop {
@@ -251,13 +272,6 @@ impl PointerId {
     }
 }
 
-impl WriteBinding {
-    accessors! {
-        pub(crate) fn action(self, source: NodeId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource) -> UiAction =
-            UiAction::SetPath { source, path: self.path, mode, phase, source_kind };
-    }
-}
-
 impl EditMode {
     /// Resolves the value to apply on `Live` or `Commit` using the caller's baseline.
     /// Integer deltas round to the nearest integer and saturate when added to an `I64`.
@@ -282,6 +296,18 @@ impl EditMode {
             }
             _ => None,
         }
+    }
+
+    /// Applies a channel edit onto the latest whole value. A cancel should merge the
+    /// channel from the captured `Begin` value onto the latest value using `VectorChannel::merge`.
+    pub fn apply_channel(
+        &self,
+        channel: VectorChannel,
+        baseline: &UiValue,
+        latest: &UiValue,
+    ) -> Option<UiValue> {
+        let component = self.apply_to(&channel.project(baseline)?)?;
+        channel.merge(latest, &component)
     }
 }
 
@@ -470,7 +496,7 @@ impl std::fmt::Debug for DispatchOptions<'_> {
 records! {
     #[derive(Default)]
     struct NodeInput {
-        context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>,
+        cues: SmallVec<[(CueTrigger, CueSpec); 2]>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
         event_argument: Option<Box<UiValue>>,
         capture: SmallVec<[CaptureRule; 1]>,
@@ -479,7 +505,9 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, edit: bool }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CaptureMode { Pointer, BoundEdit, ControllerEdit }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -502,9 +530,10 @@ records! {
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
+        edits: edits::Edits, handlers: edits::Handlers,
         action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
         cue_origin: Option<(ChangeSource, SeatId)>,
-        keyboard_platform: ShortcutPlatform,
+        keyboard_platform: Option<ShortcutPlatform>,
         dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
         context_points: SparseSecondaryMap<NodeId, (NodeId, u64, [f32; 2])>,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
@@ -538,8 +567,7 @@ impl UiTree {
     }
     fn prune_input_node(&mut self, id: NodeId) {
         if self.input.nodes.get(id).is_some_and(|node| {
-            node.context.is_none()
-                && node.cues.is_empty()
+            node.cues.is_empty()
                 && node.actions.is_empty()
                 && node.event_argument.is_none()
                 && node.bindings.is_empty()
@@ -587,26 +615,32 @@ impl UiTree {
             self.input.cue_capacity == 0
         };
         pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = self.input.cues.drain(..);
-        pub fn emit_action(&mut self, action: UiAction) -> () = {
+        /// Checks whether a queued action meets the source node's output constraints.
+        pub fn accepts_action(&self, action: &UiAction) -> bool = {
             // Check on admission so a queued write stays bounded after its source is removed.
-            if let UiAction::SetPath { source, mode, .. } = &action {
-                if self.is_text_input(*source) && self.text_presentation(*source).is_masked() { return; }
+            if let UiAction::SetPath { source, mode, .. } = action {
+                if self.is_text_input(*source) && self.text_presentation(*source).is_masked() { return false; }
                 match mode {
                     EditMode::Absolute(value) if self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
-                        .is_some_and(|max| !value.strings_fit(max)) => return,
-                    EditMode::RelativeDelta(delta) if !delta.is_finite() => return,
+                        .is_some_and(|max| !value.strings_fit(max)) => return false,
+                    EditMode::RelativeDelta(delta) if !delta.is_finite() => return false,
                     _ => {}
                 }
             }
-            if let UiAction::Trigger { source, payload: Some(value), .. } = &action
+            if let UiAction::Trigger { source, payload: Some(value), .. } = action
                 && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
-                    .is_some_and(|max| !value.strings_fit(max)) { return; }
-            self.input.actions.push(action);
+                    .is_some_and(|max| !value.strings_fit(max)) { return false; }
+            true
+        };
+        pub fn emit_action(&mut self, action: UiAction) -> () = {
+            if self.accepts_action(&action) { self.input.actions.push(action); }
         };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
-        pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () = self.input.actions.retain(keep);
+        pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () =
+            self.input.handlers.retain_actions(&mut self.input.actions, keep);
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
-        pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.cues.is_empty() || self.has_dismiss_attempts();
+        pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.handlers.pending.is_empty()
+            || !self.input.cues.is_empty() || self.has_dismiss_attempts();
         /// The enabled node activated by the most recent input dispatch.
         pub fn input_activation(&self) -> Option<NodeId> = self.input.activation;
         /// Controller that claimed the current key or directional navigation event.
@@ -639,10 +673,11 @@ impl UiTree {
             }
         };
         fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
-            if let Some(node) = self.input.nodes.get(source) {
-                self.input.actions.extend(node.bindings.iter().map(|(_, binding)| {
-                    binding.action(source, EditMode::Absolute(UiValue::Null), EditPhase::Cancel, source_kind)
-                }));
+            let paths = self.input.nodes.get(source).map(|node| {
+                node.bindings.iter().map(|(_, binding)| binding.path).collect::<SmallVec<[_; 2]>>()
+            }).unwrap_or_default();
+            for path in paths {
+                self.cancel_capture_path_edit(source, path, source_kind);
             }
         };
     }
@@ -685,7 +720,7 @@ impl UiTree {
             self.trigger_for_seat(source, event, source_kind, self.event_seat());
         #[must_use]
         pub fn trigger_for_seat(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource, seat: SeatId) -> bool =
-            self.event_action(source, event).is_some_and(|action| {
+            self.queue_authored_event(source, event, source_kind, seat, None, None) || self.event_action(source, event).is_some_and(|action| {
                 let payload = self.input.nodes.get(source).and_then(|node| node.event_argument.as_deref()).cloned();
                 self.emit_trigger(source, action, payload, source_kind, seat);
                 true
@@ -722,16 +757,26 @@ impl UiTree {
             surface,
             tx,
             point: None,
+            command_context: None,
         });
     }
 
-    fn trigger_origin(&mut self, source: NodeId) -> (NodeId, TransactionId) {
+    /// Pairs a presenting root with the identity of the tree that owns it.
+    pub fn surface_origin(&self, root: NodeId) -> SurfaceOrigin {
+        SurfaceOrigin {
+            tree: self.id(),
+            root,
+        }
+    }
+
+    fn trigger_origin(&mut self, source: NodeId) -> (SurfaceOrigin, TransactionId) {
         let new_tx = || TransactionId(crate::tree::next_identity());
-        if let Some((_, surface, tx)) = &mut self.input.action_origin {
+        let (root, tx) = if let Some((_, surface, tx)) = &mut self.input.action_origin {
             (*surface, *tx.get_or_insert_with(new_tx))
         } else {
             (self.interaction_root(source), new_tx())
-        }
+        };
+        (self.surface_origin(root), tx)
     }
 
     /// Shares the input origin with controllers that continue handling the event after dispatch.
@@ -776,19 +821,46 @@ impl UiTree {
         source_kind: ChangeSource,
         pointer_point: Option<[f32; 2]>,
     ) -> bool {
-        let Some(action) = self.event_action(source, &EventKind::ContextMenu) else {
+        self.trigger_context_menu_for_target(source, source, source_kind, pointer_point)
+    }
+
+    pub(crate) fn trigger_context_menu_for_target(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        source_kind: ChangeSource,
+        pointer_point: Option<[f32; 2]>,
+    ) -> bool {
+        if !self.has_node_event(source, &EventKind::ContextMenu) {
             return false;
-        };
+        }
         let (surface, tx) = self.trigger_origin(source);
         let Some(point) = pointer_point
-            .or_else(|| self.context_menu_anchor(surface, source))
+            .or_else(|| self.context_menu_anchor(surface.root, target))
             .filter(|point| point.iter().all(|value| value.is_finite()))
         else {
             return false;
         };
         self.input
             .context_points
-            .insert(source, (surface, self.semantics_id(source), point));
+            .insert(source, (surface.root, self.semantics_id(source), point));
+        let seat = self.event_seat();
+        let command_context = self
+            .capture_command_context(surface.root, seat, Some(target))
+            .map(Arc::new);
+        if self.queue_authored_event(
+            source,
+            &EventKind::ContextMenu,
+            source_kind,
+            seat,
+            Some(point),
+            command_context.clone(),
+        ) {
+            return true;
+        }
+        let Some(action) = self.event_action(source, &EventKind::ContextMenu) else {
+            return false;
+        };
         let payload = self
             .input
             .nodes
@@ -800,10 +872,11 @@ impl UiTree {
             action,
             payload,
             source_kind,
-            seat: self.event_seat(),
+            seat,
             surface,
             tx,
             point: Some(point),
+            command_context,
         });
         true
     }
@@ -821,7 +894,13 @@ impl UiTree {
         if edit.phase != EditPhase::Cancel && binding.commit != edit.trigger {
             return false;
         }
-        self.emit_action(binding.action(source, edit.mode, edit.phase, edit.source_kind));
+        self.emit_path_edit(
+            source,
+            binding.path,
+            edit.mode,
+            edit.phase,
+            edit.source_kind,
+        );
         true
     }
     accessors! {
@@ -845,8 +924,10 @@ impl UiTree {
             self.input.gestures.remove_node(id);
             self.remove_tooltip(id);
             self.input.context_points.remove(id);
+            self.retire_keymap_node(id);
             self.remove_wheel_scroll_target(id);
             self.input.nodes.remove(id);
+            self.retire_authored_input(id);
             self.input.drag_sources.remove(&id);
             self.input.drag_lifetimes.remove(&id);
             self.input.drop_targets.remove(&id);
@@ -879,8 +960,8 @@ impl UiTree {
             }
         };
         fn activation_owner(&self, path: &[NodeId]) -> Option<NodeId> = path.iter().copied()
-            .find(|&id| self.owns_activation(id) || self.event_action(id, &EventKind::Click).is_some()
-                || self.event_action(id, &EventKind::DoubleClick).is_some());
+            .find(|&id| self.owns_activation(id) || self.has_node_event(id, &EventKind::Click)
+                || self.has_node_event(id, &EventKind::DoubleClick));
     }
     fn activate(
         &mut self,
@@ -1056,7 +1137,9 @@ mod tests {
         assert!(tree.input.nodes.get(node).is_none());
 
         tree.set_key_context(node, Some(ContextTag("panel".into())));
+        assert!(tree.key_context(node).is_some());
         tree.set_key_context(node, None);
+        assert!(tree.key_context(node).is_none());
         assert!(tree.input.nodes.get(node).is_none());
     }
 }

@@ -22,6 +22,7 @@ pub use blueprint::{
 };
 pub use environment::{ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner};
+pub use patch::InstanceId;
 pub use reflect::{FieldKind, FieldMeta, UiReflect, UiSchema};
 pub use sandbox::{
     ActionPermission, BlueprintDraft, NodeAddress, PatchOp, SandboxLimit, SandboxLimits,

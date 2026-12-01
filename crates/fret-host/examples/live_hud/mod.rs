@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fret_data::asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint};
+use fret_data::asset::{
+    AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+};
 use fret_data::{BlueprintError, UiBlueprint};
 use fret_host::hot_reload::FsAssetProvider;
 
@@ -93,8 +95,12 @@ struct WatchAttempt<'a> {
 }
 
 impl AssetProvider for WatchAttempt<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        self.assets.package_roots()
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if let Ok(uri) = AssetUri::new(uri) {
+        if let Ok(uri) = self.package_roots().resolve(uri) {
             self.uris.insert(uri);
         }
         match self.assets.fetch(uri) {

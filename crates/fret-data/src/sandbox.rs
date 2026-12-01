@@ -18,12 +18,13 @@ use std::{fmt, ops::BitOr, sync::Arc};
 
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
-        Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch,
+        Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch, EventOps,
     }
     /// Bounds source nodes and entries, expanded visits, expression work, and individual strings.
     [Clone, Copy, PartialEq, Eq] pub struct SandboxLimits {
         pub max_nodes: usize, pub max_depth: usize, pub max_for_items: usize, pub max_bindings: usize,
         pub max_computed: usize, pub max_expr_ops: usize, pub max_string_bytes: usize, pub max_patch_ops_per_batch: usize,
+        pub max_event_ops: usize,
     }
     #[non_exhaustive]
     [Clone, Copy, PartialEq, Eq] pub enum ValidationKind {
@@ -89,7 +90,7 @@ impl Default for SandboxLimits {
     accessors! {
         fn default() -> Self = Self {
             max_nodes: 4096, max_depth: 64, max_for_items: 512, max_bindings: 4096,
-            max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128,
+            max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128, max_event_ops: 32,
         };
     }
 }
@@ -101,6 +102,7 @@ impl SandboxLimits {
                 SandboxLimit::ForItems => self.max_for_items, SandboxLimit::Bindings => self.max_bindings,
                 SandboxLimit::Computed => self.max_computed, SandboxLimit::ExprOps => self.max_expr_ops,
                 SandboxLimit::StringBytes => self.max_string_bytes, SandboxLimit::PatchOpsPerBatch => self.max_patch_ops_per_batch,
+                SandboxLimit::EventOps => self.max_event_ops,
             };
             (count <= limit).then_some(()).ok_or_else(|| kind.issue(limit, span))
         };
@@ -173,9 +175,35 @@ impl SandboxPolicy {
         self
     }
 
+    /// Grants an exact canonical URI for import loading and asset references.
     pub fn allow_asset(&mut self, uri: impl Into<SmolStr>) -> &mut Self {
         self.allowed_assets.insert(uri.into());
         self
+    }
+
+    pub(crate) fn check_asset(&self, uri: &str, span: Span) -> Checked<()> {
+        if self.trusted {
+            return Ok(());
+        }
+        self.limits
+            .check(SandboxLimit::StringBytes, uri.len(), span)?;
+        self.allowed_assets
+            .contains(uri)
+            .then_some(())
+            .ok_or_else(|| {
+                issue(
+                    ValidationKind::Asset,
+                    span,
+                    format!("asset `{uri}` is not allowed"),
+                )
+            })
+    }
+}
+
+impl MountedBlueprint {
+    /// Returns the policy that must authorize source reads when reloading a sandboxed mount.
+    pub fn sandbox_policy(&self) -> Option<&SandboxPolicy> {
+        Some(&self.sandbox()?.policy)
     }
 }
 
@@ -211,6 +239,7 @@ impl Sandbox {
         previous.max_bindings = previous.max_bindings.min(current.max_bindings);
         previous.max_computed = previous.max_computed.min(current.max_computed);
         previous.max_expr_ops = previous.max_expr_ops.min(current.max_expr_ops);
+        previous.max_event_ops = previous.max_event_ops.min(current.max_event_ops);
         previous.max_string_bytes = previous.max_string_bytes.min(current.max_string_bytes);
         previous.max_patch_ops_per_batch = previous
             .max_patch_ops_per_batch
@@ -276,6 +305,7 @@ impl Sandbox {
             let manifest = module.manifest(template)?;
             for (paths, write) in [(&manifest.read_paths, false), (&manifest.write_paths, true)] {
                 for entry in paths {
+                    if entry.instance_local { continue; } // The mount range is checked after instance resolution.
                     use PathOrigin::*;
                     let name = entry.name.as_str();
                     let origin = if is_asset_path(name) { Asset } else if token_path(name) { Token } else if locals.contains(name) { Local } else { Host };
@@ -285,10 +315,7 @@ impl Sandbox {
             }
             for entry in manifest.actions { self.action(&entry.name, entry.span)?; }
             for entry in manifest.assets {
-                self.policy.limits.check(SandboxLimit::StringBytes, entry.name.len(), entry.span)?;
-                if !self.policy.allowed_assets.contains(&entry.name) {
-                    return Err(issue(ValidationKind::Asset, entry.span, format!("asset `{}` is not allowed", entry.name)));
-                }
+                self.policy.check_asset(&entry.name, entry.span)?;
             }
             Ok(())
         };
@@ -303,9 +330,8 @@ impl Scan {
             let span = node.span;
             self.visit(1 + node.entries.len(), depth, span)?;
             self.string(&node.tag, span)?;
-            let element = elements
-                && !is_flow(&node.tag)
-                && !(node.tag == "param" && node.children.is_empty());
+            let metadata = matches!(node.tag.as_str(), "on" | "tokens" | "state" | "param");
+            let element = elements && !is_flow(&node.tag) && !metadata;
             let material = if element {
                 node.entries
                     .iter()
@@ -332,7 +358,7 @@ impl Scan {
             self.nodes(
                 &node.children,
                 depth + 1,
-                elements || node.tag == "template",
+                !metadata && (elements || node.tag == "template"),
             )?;
         }
         Ok(())
@@ -463,17 +489,19 @@ fn edit(source: &mut UiBlueprint, op: PatchOp, writes: &mut FxHashSet<SmolStr>) 
             let (&index, parents) = path.split_last().expect("node address");
             children(&mut source.declarations, parents).remove(index);
         }
-        PatchOp::UpsertStyle { style } => {
+        PatchOp::UpsertStyle { mut style } => {
             if style.tag != "style" {
                 return Err(invalid(style.span, "expected a style declaration").into());
             }
             let selector = style.name()?;
-            let namespace = source.namespace(style.span.file_id);
             let index = source.declarations.iter().rposition(|old| {
                 old.tag == "style"
                     && old.name().ok() == Some(selector)
-                    && source.namespace(old.span.file_id) == namespace
+                    && (source.dependencies.is_empty() || old.span.file_id == style.span.file_id)
             });
+            if let Some(index) = index {
+                style.span.file_id = source.declarations[index].span.file_id;
+            }
             put(&mut source.declarations, index, style);
         }
         PatchOp::SetLocalState { path, value } => {
@@ -555,7 +583,7 @@ accessors! {
         let entry = |value| BlueprintEntry { name: None, value, annotation: None, span };
         source.declarations.push(Node {
             tag: tag.into(), entries: Arc::from([entry(PropExpr::Literal(UiValue::Str(name.into()))), entry(value)]),
-            children: Vec::new(), span,
+            children: Vec::new(), span, exported: false,
         });
         Ok(())
     };

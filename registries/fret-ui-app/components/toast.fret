@@ -60,7 +60,7 @@ style ".app-toast-dismiss:hover" { bg $accent.subtle; }
 style ".app-toast-dismiss:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".app-toast-close-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
 
-template Toast {
+export template Toast {
     param open #false
     param presentation "embedded"
     param placement "above-end"

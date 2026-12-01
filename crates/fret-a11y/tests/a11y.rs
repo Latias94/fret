@@ -2018,15 +2018,11 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
 
     let _ = tree.dispatch(root, preedit(""), Default::default());
     assert_eq!(bridge.action(&mut tree, set_value()), ActionResult::Handled);
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: input,
-            path: binding.path,
-            mode: EditMode::Absolute(UiValue::Str("after 🦀".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Programmatic,
-        }]
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::SetPath { source, path, mode: EditMode::Absolute(value),
+        phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic, surface, channel: None, .. }]
+        if *source == input && *path == binding.path && *surface == tree.surface_origin(root) && value.as_str() == Some("after 🦀"))
     );
     assert_eq!(
         bridge.action(
@@ -2099,15 +2095,10 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
         request.action,
         UiValue::F64(request.numeric.unwrap())
     ));
-    assert_eq!(
-        tree.pending_actions(),
-        &[UiAction::SetPath {
-            source: number,
-            path: PathId(7),
-            mode: EditMode::Absolute(UiValue::F64(10.0)),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Programmatic,
-        }]
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::SetPath { source, path: PathId(7),
+        mode: EditMode::Absolute(UiValue::F64(10.0)), phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic,
+        surface, channel: None, .. }] if *source == number && *surface == tree.surface_origin(number))
     );
 }
 

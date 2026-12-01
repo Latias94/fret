@@ -47,6 +47,7 @@ pub(super) fn number_edits(
                 mode: EditMode::Absolute(UiValue::F64(value)),
                 phase,
                 source_kind,
+                ..
             } = action
             else {
                 panic!("expected a numeric edit, got {action:?}");
@@ -494,12 +495,12 @@ impl DragNumber {
         phase: EditPhase,
         source: ChangeSource,
     ) {
-        tree.emit_action(UiAction::SetPath {
-            source: field,
-            path: self.path,
-            mode: EditMode::Absolute(UiValue::F64(value)),
+        tree.emit_path_edit(
+            field,
+            self.path,
+            EditMode::Absolute(UiValue::F64(value)),
             phase,
-            source_kind: source,
-        });
+            source,
+        );
     }
 }

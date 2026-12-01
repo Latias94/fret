@@ -319,11 +319,11 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
         actions.as_slice(),
         [UiAction::Trigger {
             source: first, action: ActionId(11), seat: P2, surface: first_surface, tx: first_tx,
-            source_kind: ChangeSource::Gamepad, payload: None, point: None,
+            source_kind: ChangeSource::Gamepad, payload: None, point: None, command_context: None,
         }, UiAction::Trigger {
             source: second, action: ActionId(10), seat: P1, surface: second_surface, tx: second_tx,
-            source_kind: ChangeSource::Gamepad, payload: None, point: None,
-        }] if *first == d && *second == b && *first_surface == root && *second_surface == root
+            source_kind: ChangeSource::Gamepad, payload: None, point: None, command_context: None,
+        }] if *first == d && *second == b && *first_surface == tree.surface_origin(root) && first_surface == second_surface
             && first_tx != second_tx
     ));
     let cues = tree.drain_cues().collect::<Vec<_>>();
@@ -688,7 +688,7 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     assert!(matches!(
         actions.as_slice(),
         [UiAction::Trigger { source, action: ActionId(9), seat: P2, surface,
-            source_kind: ChangeSource::Gamepad, .. }] if *source == controller && *surface == root
+            source_kind: ChangeSource::Gamepad, .. }] if *source == controller && *surface == tree.surface_origin(root)
     ));
 }
 

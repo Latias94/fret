@@ -22,7 +22,8 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     let _ = tree.set_text_selection_utf16(root, [0, 2]);
     let command = Modifiers::PRIMARY;
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(KeyStroke {
+        args: None,
+        chord: KeyChord::single(KeyStroke {
             physical_key: None,
             key: KeyCode::Character("v".into()),
             modifiers: command,
@@ -128,12 +129,30 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
         })
         .consumed
     };
-    let edit = |phase, value| UiAction::SetPath {
-        source: id,
-        path,
-        mode: EditMode::Absolute(UiValue::I64(value)),
-        phase,
-        source_kind: ChangeSource::Keyboard,
+    let mut transaction = None;
+    let mut edits = |ui: &mut HostedSurface, expected: &[(EditPhase, i64)]| {
+        let actions: Vec<_> = ui.tree.drain_actions().collect();
+        assert_eq!(actions.len(), expected.len());
+        for (action, &(expected_phase, value)) in actions.into_iter().zip(expected) {
+            let UiAction::SetPath {
+                source,
+                path: target,
+                mode: EditMode::Absolute(UiValue::I64(actual)),
+                phase,
+                source_kind: ChangeSource::Keyboard,
+                tx,
+                channel: None,
+                ..
+            } = action
+            else {
+                panic!("{action:?}");
+            };
+            assert_eq!(
+                (source, target, phase, actual),
+                (id, path, expected_phase, value)
+            );
+            assert_eq!(tx, *transaction.get_or_insert(tx));
+        }
     };
     let assert_draft = |ui: &HostedSurface, text, value, error: Option<&str>| {
         assert_eq!(ui.tree.focused(), Some(id));
@@ -159,10 +178,7 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
     assert!(surface_input(&mut ui, &enter, |_| None).consumed);
     assert_draft(&ui, "10", 10.0, None);
     assert!(paste(&mut ui, "42"));
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [edit(EditPhase::Begin, 10), edit(EditPhase::Live, 42)]
-    );
+    edits(&mut ui, &[(EditPhase::Begin, 10), (EditPhase::Live, 42)]);
     assert_draft(&ui, "42", 42.0, None);
 
     assert!(ui.tree.set_text_selection_utf16(id, [0, 2]));
@@ -178,18 +194,12 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
         })
         .consumed
     );
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [edit(EditPhase::Live, 43)]
-    );
+    edits(&mut ui, &[(EditPhase::Live, 43)]);
     assert_draft(&ui, "43", 43.0, None);
 
     assert!(surface_input(&mut ui, &enter, |_| None).consumed);
     assert!(!ui.tree.is_text_editing(id));
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [edit(EditPhase::Commit, 43)]
-    );
+    edits(&mut ui, &[(EditPhase::Commit, 43)]);
 }
 
 #[test]
@@ -376,7 +386,8 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
             modifiers: Modifiers::PRIMARY,
         };
         ui.tree.keymap_mut().bind(KeyBinding {
-            chord: KeyChord::Single(stroke.clone()),
+            args: None,
+            chord: KeyChord::single(stroke.clone()),
             context: None,
             action,
             layer: 0,

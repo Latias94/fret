@@ -407,7 +407,7 @@ fn nested_menu_routes_gamepad_and_pointer_and_closes_the_group_on_commit() {
     assert_eq!(ui.tree.focused(), Some(ui.trigger));
     assert!(matches!(
         ui.tree.pending_actions(),
-        [UiAction::SetPath { source, path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse }]
+        [UiAction::SetPath { source, path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse, .. }]
         if *source == ui.trigger && *path == ui.path && value.as_str() == Some("Leaf B")
     ));
     assert_eq!(
@@ -451,7 +451,7 @@ fn clicking_a_hover_opened_submenu_keeps_it_open_for_selection() {
     assert!(!ui.tree.layers().contains(ui.popup));
     assert!(matches!(
         ui.tree.pending_actions(),
-        [UiAction::SetPath { source, path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse }]
+        [UiAction::SetPath { source, path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse, .. }]
         if *source == ui.trigger && *path == ui.path && value.as_str() == Some("Leaf")
     ));
 
@@ -792,6 +792,6 @@ fn menu_item_action_keeps_the_invoking_seat_and_the_presenting_surface() {
     assert!(ui.tree.pending_actions().iter().any(|event| matches!(event,
         UiAction::Trigger {
             source, action: fired, source_kind: ChangeSource::Gamepad, seat: origin, surface, ..
-        } if *source == row && *fired == action && *origin == seat && *surface == ui.root
+        } if *source == row && *fired == action && *origin == seat && *surface == ui.tree.surface_origin(ui.root)
     )));
 }

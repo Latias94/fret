@@ -57,7 +57,7 @@ style ".studio-console-message" {
     text-overflow ellipsis
 }
 
-template "LogConsole" {
+export template "LogConsole" {
     param label "Output"
     param count #null
     param rows #null

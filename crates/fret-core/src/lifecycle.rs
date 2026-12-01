@@ -135,6 +135,7 @@ impl UiTree {
     }
 
     pub(crate) fn retire_node_input(&mut self, root: NodeId) {
+        self.cancel_key_chord_in_route(root);
         self.remove_subtree_input(root);
         self.break_click_sequence_in(root);
         self.cancel_surface_scroll(root);
@@ -164,6 +165,7 @@ impl UiTree {
         old_parent: Option<NodeId>,
         new_parent: Option<NodeId>,
     ) {
+        self.cancel_key_chord_in_route(root);
         let previous = self.routed_root(root);
         let next = new_parent
             .filter(|_| !self.layers.is_layer_root(root))
@@ -241,9 +243,7 @@ impl UiTree {
                 self.blur_text(id, source);
             }
         }
-        if target.is_some() || self.focus_surface(SeatId::PRIMARY) == Some(root) {
-            self.reset_key_chord();
-        }
+        self.cancel_key_chord(root);
         self.change_window_focus(root, false);
         let consumed = editing.is_some()
             | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())

@@ -350,7 +350,7 @@ impl UiTree {
             true
         };
         fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, text: SmolStr) -> () =
-            self.emit_action(binding.action(id, EditMode::Absolute(UiValue::Str(text.into())), phase, source));
+            self.emit_path_edit(id, binding.path, EditMode::Absolute(UiValue::Str(text.into())), phase, source);
     }
     fn publish_text_change(&mut self, id: NodeId, source: ChangeSource) {
         use CommitPolicy::{Change, Session};

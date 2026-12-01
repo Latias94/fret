@@ -31,7 +31,7 @@ style ".app-tab-label" { color $text.primary; font-family $font.ui; font-size $f
 style ".app-tabs-panel" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-tabs-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
-template Tabs {
+export template Tabs {
     param items
     param selected
     param label "Tabs"

@@ -323,8 +323,8 @@ impl UiTree {
                 } else if self.interactive_viewport(target) {
                     Crosshair
                 } else if self.routed_ancestors(root, target).any(|id| {
-                    self.event_action(id, &EventKind::Click).is_some()
-                        || self.event_action(id, &EventKind::DoubleClick).is_some()
+                    self.has_node_event(id, &EventKind::Click)
+                        || self.has_node_event(id, &EventKind::DoubleClick)
                 }) {
                     Pointer
                 } else {

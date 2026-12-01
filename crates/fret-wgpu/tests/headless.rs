@@ -315,6 +315,7 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
             payload,
             zone: DropZone::Inside,
             source_kind: ChangeSource::Mouse,
+            surface: ui.tree.surface_origin(root),
         }]
     );
 }

@@ -904,10 +904,10 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
 #[test]
 fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     let source = r#"
-        style ".custom:hover" { amount 9; }
+        style ".custom:hover" { z-index 9; }
         template Main {
-            meter id=first class=custom amount="{amount}" probe="{amount * 0}"
-            if "{present}" { meter id=second amount=2; }
+            meter id=first class=custom z-index="{amount}" probe="{amount * 0}"
+            if "{present}" { meter id=second z-index=2; }
         }
     "#;
     let mut tree = UiTree::new();
@@ -925,7 +925,7 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     assert_eq!(mounted.tag(id), Some("meter"));
     assert_eq!(mounted.tag(mounted.root()), None);
     assert_eq!(
-        mounted.active_prop(&store, id, "amount"),
+        mounted.active_prop(&store, id, "z-index"),
         Some(UiValue::I64(1))
     );
     assert_eq!(
@@ -938,12 +938,12 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
 
     let _ = store.set_typed(amount, 4);
     assert_eq!(
-        mounted.active_prop(&store, id, "amount"),
+        mounted.active_prop(&store, id, "z-index"),
         Some(UiValue::I64(1))
     );
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 2);
     assert_eq!(
-        mounted.active_prop(&store, id, "amount"),
+        mounted.active_prop(&store, id, "z-index"),
         Some(UiValue::I64(4))
     );
     assert_eq!(
@@ -971,7 +971,7 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     assert_eq!(mounted.take_delta(&mut store).spawned, [second]);
     let updated = source
         .replace("meter id=first", "dial id=first")
-        .replace(" amount=2", "");
+        .replace(" z-index=2", "");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -981,12 +981,12 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     .unwrap();
     assert_eq!(tree.children(mounted.root()), &[id, second]);
     assert_eq!(mounted.tag(id), Some("dial"));
-    assert_eq!(mounted.active_prop(&store, second, "amount"), None);
+    assert_eq!(mounted.active_prop(&store, second, "z-index"), None);
     assert_eq!(mounted.take_delta(&mut store).props_changed, [id, second]);
     let _ = store.set_typed(present, false);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(mounted.tag(second), None);
-    assert_eq!(mounted.active_prop(&store, second, "amount"), None);
+    assert_eq!(mounted.active_prop(&store, second, "z-index"), None);
     assert_eq!(mounted.take_delta(&mut store).removed, [second]);
     assert_eq!(mounted.unmount(&mut tree, &mut store).removed, [id]);
 }
@@ -1147,6 +1147,11 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
                 name: "inset-offset",
                 kind: ValueKind::Length,
                 required: true,
+            },
+            CustomPropSpec {
+                name: "inset-area",
+                kind: ValueKind::Str,
+                required: false,
             },
             CustomPropSpec {
                 name: "margin-label",
@@ -1824,15 +1829,10 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
         let edit = |store: &mut DataStore, tree: &mut UiTree, expected| {
             let actions = store.drain_actions(tree);
             if expected {
-                assert_eq!(
-                    actions,
-                    [UiAction::SetPath {
-                        source: input,
-                        path,
-                        mode: EditMode::Absolute(UiValue::Str("初中".into())),
-                        phase: EditPhase::Commit,
-                        source_kind: ChangeSource::Keyboard
-                    }]
+                assert!(
+                    matches!(actions.as_slice(), [UiAction::SetPath { source, path: target,
+                    mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard,
+                    surface, channel: None, .. }] if *source == input && *target == path && *surface == tree.surface_origin(root) && value.as_str() == Some("初中"))
                 );
                 let _ = store.set(path, UiValue::Str("初中".into()));
             } else {
@@ -1933,15 +1933,10 @@ fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
     assert_eq!(tree.kind(field), Some(&NodeKind::Text("draft\n".into())));
     assert!(store.drain_actions(&mut tree).is_empty());
     enter(&mut tree, Modifiers::PRIMARY);
-    assert_eq!(
-        store.drain_actions(&mut tree),
-        [UiAction::SetPath {
-            source: field,
-            path: path.id(),
-            mode: EditMode::Absolute(UiValue::Str("draft\n".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    assert!(
+        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::SetPath { source, path: target,
+        mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard,
+        channel: None, .. }] if *source == field && *target == path.id() && value.as_str() == Some("draft\n"))
     );
 }
 
@@ -2700,15 +2695,10 @@ fn cancelling_a_live_text_session_never_targets_the_replacement_binding() {
     .unwrap();
     assert_eq!(tree.focused(), Some(fallback));
     assert_eq!(tree.kind(field), Some(&NodeKind::Text("other".into())));
-    assert_eq!(
-        store.drain_actions(&mut tree),
-        [UiAction::SetPath {
-            source: field,
-            path: width.id(),
-            phase: EditPhase::Cancel,
-            mode: EditMode::Absolute(UiValue::Str("before".into())),
-            source_kind: ChangeSource::Programmatic,
-        }]
+    assert!(
+        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::SetPath { source, path,
+        mode: EditMode::Absolute(value), phase: EditPhase::Cancel, source_kind: ChangeSource::Programmatic,
+        surface, channel: None, .. }] if *source == field && *path == width.id() && *surface == tree.surface_origin(root) && value.as_str() == Some("before"))
     );
 }
 
@@ -3142,6 +3132,10 @@ fn extern_contracts_are_global_and_live_until_the_last_mount_releases_them() {
     assert!(mount_blueprint(&mut tree, &mut store, writer, "Main", None).is_err());
     let action = UiAction::SetPath {
         source: a.root(),
+        surface: tree.surface_origin(a.root()),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path: score.id(),
         mode: EditMode::Absolute(UiValue::I64(32)),
         phase: EditPhase::Commit,
@@ -3194,8 +3188,14 @@ fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
     )
     .unwrap();
     let stale = tree.children(mount.root())[0];
-    let paths = ["count", "total", "$tone", "$theme::alternate::$tone"]
-        .map(|name| store.find_path(&namespace.qualify(name)).unwrap());
+    let [count, total, base] =
+        ["count", "total", "$tone"].map(|name| store.find_path(&namespace.qualify(name)).unwrap());
+    let prefix = namespace.qualify("$theme::");
+    let (scoped, _, _) = store
+        .inspect_paths(usize::MAX)
+        .find(|(_, name, _)| name.starts_with(prefix.as_str()) && name.ends_with("::$tone"))
+        .unwrap();
+    let paths = [count, total, base, scoped];
     assert_eq!(
         paths.map(|id| store.get(id).and_then(UiValue::as_i64)),
         [Some(2), Some(4), Some(1), Some(5)]
@@ -3211,6 +3211,10 @@ fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
     let live = tree.children(peer.root())[0];
     let action = fret_core::UiAction::SetPath {
         source: live,
+        surface: tree.surface_origin(peer.root()),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path: score.id(),
         mode: EditMode::Absolute(UiValue::I64(8)),
         phase: EditPhase::Commit,

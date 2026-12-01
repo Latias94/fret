@@ -4,7 +4,6 @@ style ".studio-asset-grid" { width "100%"; flex-direction column; bg $surface.ra
 style ".studio-asset-viewport" {
     width "100%"
     flex-wrap wrap
-    align-content start
     align-items start
     gap $space.sm
     padding $space.sm
@@ -47,7 +46,7 @@ style ".studio-asset-caption" {
     text-overflow ellipsis
 }
 
-template "AssetGrid" {
+export template "AssetGrid" {
     param label "Assets"
     param tile_width 96
     param tile_height 64
@@ -67,7 +66,7 @@ template "AssetGrid" {
     }
 }
 
-template "AssetTile" {
+export template "AssetTile" {
     param asset_key ""
     param label "Untitled"
     param kind_label "Asset"

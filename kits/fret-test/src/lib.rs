@@ -346,9 +346,14 @@ impl FretTester {
 
     fn collect_output(&mut self) {
         let tree = self.tree.id();
+        self.store
+            .resolve_authored_events(&mut self.tree, |_, _, _| false);
         for action in self.tree.drain_actions() {
-            self.store.route_action(tree, action.clone());
-            self.output.actions.push(action);
+            self.output.actions.push(
+                self.store
+                    .route_action(tree, action.clone())
+                    .unwrap_or(action),
+            );
         }
         self.output.cues.extend(self.tree.drain_cues());
     }

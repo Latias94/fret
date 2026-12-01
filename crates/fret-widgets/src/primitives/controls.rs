@@ -164,7 +164,7 @@ impl Widgets {
                 Control::Number(number)
             }
             Primitive::Toggle(toggle) => {
-                toggle.show(tree, id);
+                toggle.show(tree, id, false);
                 tree.node_mut(id)
                     .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
                     .unwrap_or_default();
@@ -382,8 +382,7 @@ impl Widgets {
                     UiValue::Null => toggle.checked = false,
                     _ => return false,
                 }
-                tree.set_pseudo_state(id, PseudoState::INDETERMINATE, value == UiValue::Null);
-                toggle.show(tree, id);
+                toggle.show(tree, id, value == UiValue::Null);
                 true
             }
             Some(Control::Menu(menu)) => {
@@ -623,14 +622,20 @@ impl Widgets {
                     ) {
                         return false;
                     }
-                    toggle.checked = !toggle.checked;
-                    tree.set_pseudo_state(id, PseudoState::INDETERMINATE, false);
-                    toggle.show(tree, id);
+                    let controlled = self.authored.controlled_toggles.contains(&id);
+                    if controlled && toggle.path.is_none() {
+                        return false;
+                    }
+                    let checked = !toggle.checked;
+                    if !controlled {
+                        toggle.checked = checked;
+                        toggle.show(tree, id, false);
+                    }
                     emit(
                         tree,
                         id,
                         toggle.path,
-                        EditMode::Absolute(UiValue::Bool(toggle.checked)),
+                        EditMode::Absolute(UiValue::Bool(checked)),
                         EditPhase::Commit,
                         source,
                     );
@@ -787,8 +792,8 @@ pub(super) fn is_cancel(event: &InputEvent) -> bool {
 }
 
 impl Toggle {
-    fn show(&self, tree: &mut UiTree, id: NodeId) {
-        tree.set_pseudo_state(id, PseudoState::CHECKED, self.checked);
+    fn show(&self, tree: &mut UiTree, id: NodeId, mixed: bool) {
+        tree.set_check_state(id, (!mixed).then_some(self.checked));
         if let Some(indicators) = &self.indicators {
             let _ = tree
                 .node_mut(id)

@@ -1,5 +1,9 @@
 import "index.fret"
 
+keymap {
+    bind "Primary+Shift+P" "showcase.palette.open"
+}
+
 state "project_name" "Atlas"
 state "samples" 8
 state "show_grid" #false
@@ -31,7 +35,7 @@ style ".app-gallery-tile" {
     radius $radius.md
 }
 
-template "Gallery" {
+export template "Gallery" {
     box id="app-gallery" class="app-gallery" {
         text id="gallery-kicker" class="app-gallery-kicker" value="ATLAS / PROJECTS"
         text id="gallery-title" class="app-gallery-title" value="Project workspace"
@@ -55,8 +59,8 @@ template "Gallery" {
             box id="navigation-column" class="app-gallery-column" {
                 use "CommandPalette" id="workspace-commands" open=#true presentation=embedded query="{command_query}" results_height=72 {
                     slot "results" {
-                        button id="export-png" class="app-command-result" label="Export PNG" on-click="fret-ui-app.command.execute"
-                        button id="export-jpeg" class="app-command-result" label="Export JPEG" on-click="fret-ui-app.command.execute"
+                        button id="export-png" class="app-command-result" label="Export PNG" on-click="fret-ui-app.command.execute" arg="fret-ui-app.command.export-png"
+                        button id="export-jpeg" class="app-command-result" label="Export JPEG" on-click="fret-ui-app.command.execute" arg="fret-ui-app.command.export-jpeg"
                     }
                 }
                 use "Menu" id="workspace-menu" title="Workspace actions" trigger_label="Actions" \
@@ -88,6 +92,27 @@ template "Gallery" {
                             text class="app-gallery-kicker" value="DETAIL"
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+export template "GalleryCommandPalette" {
+    state palette_query ""
+
+    use "CommandPalette" id=showcase-command-palette query="{palette_query}" open="{showcase.palette_open}" \
+        on_dismiss="showcase.palette.dismiss" position=absolute inset-left="50%" inset-top=72 width=0 height=0 {
+        slot trigger {
+            box width=0 height=0
+        }
+        slot results {
+            for id=showcase-palette-results item=command in="{showcase.palette_results}" key=id {
+                button id=showcase-palette-result class=app-command-result width="100%" align-items=center justify-content=space-between \
+                    disabled="{command.disabled}" aria-label="{command.label}" on-click="showcase.palette.pick" arg="{command.id}" {
+                    text id=showcase-palette-label value="{command.label}" color="{command.disabled ? $text.disabled : $text.primary}" pointer-filter=ignore-tree
+                    text id=showcase-palette-shortcut value="{command.shortcut}" color="{command.disabled ? $text.disabled : $text.secondary}" \
+                        font-family=$font.mono font-size=$font.size-sm pointer-filter=ignore-tree
                 }
             }
         }

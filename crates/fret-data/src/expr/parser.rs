@@ -1,6 +1,7 @@
 use super::{
-    CompiledExpr, ExprCode, ExprError, LocalizeArgs, NamedSlots, Ops, Parsed, Program, Syntax,
-    ops::{BINARY, ExprOp, PREFIX, component},
+    ArgNames, CompiledExpr, ExprCode, ExprError, LocalizeArgs, Ops, Parsed, Program, Syntax,
+    ops::{BINARY, ExprOp, PREFIX},
+    path::{PathAccess, PathAccessError, literal_index, name_part, path_tail},
 };
 use crate::value::{PathId, UiValue};
 use ExprOp::*;
@@ -28,22 +29,16 @@ const CONTROL: &[(&str, Control, usize)] = &[
 pub(super) enum Mode {
     Expression,
     Template,
-    BindingTarget,
 }
 
 pub(super) struct Parser<'a, R> {
     rest: &'a str,
     resolve: R,
-    mode: Mode,
 }
 
-impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
+impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'a, R> {
     pub(super) fn compile(rest: &'a str, resolve: R, mode: Mode) -> Parsed<CompiledExpr> {
-        let mut parser = Self {
-            rest,
-            resolve,
-            mode,
-        };
+        let mut parser = Self { rest, resolve };
         let result = if mode == Mode::Template {
             parser.template()
         } else {
@@ -239,13 +234,14 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
     }
 
     fn group_or_path(&mut self, ops: &mut Ops, depth: u8) -> Syntax<Option<ExprOp>> {
+        let start = self.rest;
         let name = self.name();
         if !self.eat("(") {
             return Ok(Some(match name.ok_or("expected an expression")? {
                 "true" => Literal(Bool(true)),
                 "false" => Literal(Bool(false)),
                 "null" => Literal(Null),
-                path => Path((self.resolve)(path)),
+                path => path_operand(ops, self.access(start, path)?),
             }));
         }
         if name == Some("t") {
@@ -257,7 +253,9 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
                 return Err("expected a nonempty slot name");
             }
             self.expect(")", "expected `)`")?;
-            return Ok(Some(Path((self.resolve)(&format_smolstr!("@slot:{slot}")))));
+            let access = (self.resolve)(&format_smolstr!("@slot:{slot}"))
+                .map_err(PathAccessError::message)?;
+            return Ok(Some(path_operand(ops, access)));
         }
         let op = name.map(ExprOp::named).transpose()?;
         self.expression(ops, 0, depth)?;
@@ -269,16 +267,29 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
         Ok(op)
     }
 
-    fn localize(&mut self, depth: u8) -> Syntax<CompiledExpr> {
-        let start = self.rest;
-        let key = self.quoted()?;
-        if key.trim().is_empty() {
-            self.rest = start;
-            return Err("expected a nonempty localization key");
+    fn access(&mut self, start: &'a str, name: &str) -> Syntax<PathAccess<PathId>> {
+        if let Some((_, rest)) = literal_index(self.rest) {
+            let source = &start[..start.len() - rest.len()];
+            match (self.resolve)(source) {
+                Ok(access) => {
+                    self.advance(rest);
+                    return Ok(access);
+                }
+                Err(PathAccessError::NotVector) => {}
+                Err(error) => return Err(error.message()),
+            }
         }
+        (self.resolve)(name).map_err(PathAccessError::message)
+    }
+
+    fn localize(&mut self, depth: u8) -> Syntax<CompiledExpr> {
+        let key = self.nonempty_quoted("expected a nonempty localization key")?;
         let mut attr = None;
+        let mut domain = None;
+        let mut context = None;
+        let mut plural = None;
         let mut fallback = None;
-        let mut names = NamedSlots::new();
+        let mut names = ArgNames::new();
         let mut ops = Ops::new();
         while self.eat(",") {
             let name = self
@@ -287,27 +298,59 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
             self.expect("=", "expected `=`")?;
             match name {
                 "attr" if attr.is_none() => attr = Some(self.quoted()?.into()),
+                "domain" if domain.is_none() => {
+                    domain = Some(
+                        self.nonempty_quoted("expected a nonempty localization domain")?
+                            .into(),
+                    );
+                }
+                "context" if context.is_none() => {
+                    context = Some(
+                        self.nonempty_quoted("expected a nonempty localization context")?
+                            .into(),
+                    );
+                }
+                "plural" if plural.is_none() => plural = Some(self.compiled(depth)?.into_operand()),
                 "fallback" if fallback.is_none() => {
                     fallback = Some(self.compiled(depth)?.into_operand())
                 }
-                "attr" | "fallback" => return Err("duplicate localization argument"),
-                _ if names.iter().any(|(existing, _)| existing == name) => {
+                "attr" | "domain" | "context" | "plural" | "fallback" => {
+                    return Err("duplicate localization argument");
+                }
+                _ if names.iter().any(|existing| existing == name) => {
                     return Err("duplicate localization argument");
                 }
                 _ => {
-                    names.push((name.into(), PathId(names.len() as u32)));
+                    names.push(name.into());
                     ops.push(self.compiled(depth)?.into_operand());
                 }
             }
         }
         self.expect(")", "expected `)`")?;
+        let has_plural = plural.is_some();
+        ops.extend(plural);
         ops.extend(fallback);
         Ok(CompiledExpr::Localize {
             key: key.into(),
             attr,
-            args: Box::new(LocalizeArgs(Program::pack(ops, names, true))),
+            args: Box::new(LocalizeArgs {
+                program: Program::pack(ops, names, true),
+                domain,
+                context,
+                has_plural,
+            }),
             fallback: None,
         })
+    }
+
+    fn nonempty_quoted(&mut self, error: &'static str) -> Syntax<String> {
+        let start = self.rest;
+        let text = self.quoted()?;
+        if text.trim().is_empty() {
+            self.rest = start;
+            return Err(error);
+        }
+        Ok(text)
     }
 
     fn quoted(&mut self) -> Syntax<String> {
@@ -339,38 +382,8 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
     }
 
     fn name(&mut self) -> Option<&'a str> {
-        let token = self.rest.starts_with('$');
-        let mut rest = name_part(&self.rest[usize::from(token)..], token)?;
-        let mut dotted = false;
-        loop {
-            if let Some(next) = rest
-                .strip_prefix("::")
-                .and_then(|tail| name_part(tail, token))
-            {
-                rest = next;
-                dotted = false;
-            } else if let Some(tail) = rest.strip_prefix('.') {
-                let Some(next) = name_part(tail, token) else {
-                    break;
-                };
-                if !token
-                    && self.mode != Mode::BindingTarget
-                    && component(&tail[..tail.len() - next.len()]).is_some()
-                {
-                    break;
-                }
-                rest = next;
-                dotted = true;
-            } else if token
-                && let Some(tail) = rest.strip_prefix('-')
-                && let Some(next) = name_part(tail, !dotted)
-            {
-                rest = next;
-            } else {
-                break;
-            }
-        }
-        Some(self.advance(rest))
+        let tail = path_tail(self.rest)?;
+        Some(self.advance(tail))
     }
 
     fn number(&mut self) -> Syntax<Option<UiValue>> {
@@ -402,12 +415,15 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
     }
 }
 
-fn name_part(text: &str, digit_start: bool) -> Option<&str> {
-    let start = |ch: char| ch == '_' || ch.is_alphabetic() || digit_start && ch.is_ascii_digit();
-    Some(
-        text.strip_prefix(start)?
-            .trim_start_matches(|ch: char| ch == '_' || ch.is_alphanumeric()),
-    )
+fn path_operand(ops: &mut Ops, access: PathAccess<PathId>) -> ExprOp {
+    let base = Path(access.base);
+    match access.channel {
+        Some(channel) => {
+            ops.push(base);
+            Channel(channel)
+        }
+        None => base,
+    }
 }
 
 fn format(ops: Ops) -> CompiledExpr {

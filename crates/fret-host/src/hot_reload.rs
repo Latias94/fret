@@ -10,7 +10,10 @@ use fret_core::{NodeId, TreeError, UiTree};
 pub use fret_data::atlas::{AtlasError, AtlasPage, AtlasSprite, ResourceMap};
 use fret_data::{
     BlueprintError, DataStore, Diagnostic, SourceStore, UiBlueprint,
-    asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint_with_sources},
+    asset::{
+        AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots,
+        load_blueprint_with_sources, load_blueprint_with_sources_and_policy,
+    },
     patch::{MountedBlueprint, patch_blueprint},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -100,14 +103,22 @@ impl LiveBlueprint {
             provider,
             uris: &mut self.candidate,
         };
-        let result = load_blueprint_with_sources(&mut attempt, &self.root, &mut self.sources)
-            .and_then(|outcome| match outcome {
-                LoadOutcome::Ready(blueprint) => {
-                    patch_blueprint(tree, store, mounted, blueprint)?;
-                    Ok(ReloadOutcome::Applied)
-                }
-                LoadOutcome::Pending { .. } => Ok(ReloadOutcome::Pending),
-            });
+        let loaded = match mounted.sandbox_policy() {
+            Some(policy) => load_blueprint_with_sources_and_policy(
+                &mut attempt,
+                &self.root,
+                &mut self.sources,
+                policy,
+            ),
+            None => load_blueprint_with_sources(&mut attempt, &self.root, &mut self.sources),
+        };
+        let result = loaded.and_then(|outcome| match outcome {
+            LoadOutcome::Ready(blueprint) => {
+                patch_blueprint(tree, store, mounted, blueprint)?;
+                Ok(ReloadOutcome::Applied)
+            }
+            LoadOutcome::Pending { .. } => Ok(ReloadOutcome::Pending),
+        });
         match result {
             Ok(ReloadOutcome::Applied) => {
                 self.mounted = std::mem::take(&mut self.candidate);
@@ -134,8 +145,12 @@ struct WatchAttempt<'a> {
 }
 
 impl AssetProvider for WatchAttempt<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        self.provider.package_roots()
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if let Ok(uri) = AssetUri::new(uri) {
+        if let Ok(uri) = self.package_roots().resolve(uri) {
             self.uris.insert(uri);
         }
         self.provider.fetch(uri)

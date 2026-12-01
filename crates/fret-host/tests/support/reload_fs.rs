@@ -6,7 +6,7 @@ use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
 use super::*;
 
 fn injected(root: &Path) -> (FsAssetProvider, Sender<notify::Result<Event>>) {
-    let mut assets = FsAssetProvider::new(root).unwrap();
+    let mut assets = FsAssetProvider::with_watcher::<notify::NullWatcher>(root, || {}).unwrap();
     let (send, receive) = mpsc::channel();
     assets.events = receive;
     (assets, send)
@@ -498,9 +498,10 @@ fn package_mounts_remap_cached_uris_and_watch_external_roots() {
     let rev = assets.revision(uri).unwrap();
     fs::write(external.join("fragment.fret"), b"first").unwrap();
     fs::write(other.join("fragment.fret"), b"second").unwrap();
-    assert!(assets.mount_package("@pkg/extra", &external).is_err());
+    assert!(assets.mount_package("@pkg/extra/deep", &external).is_err());
     assert!(assets.mount_package("pkg", &external).is_err());
     assets.mount_package("@pkg", &external).unwrap();
+    assert!(assets.mount_package("@pkg/extra", &external).is_err());
     wait_for_change(&mut assets, &wake, uri);
     assert_eq!(ready(&mut assets, uri, b"first"), rev + 1);
     assert!(matches!(
@@ -515,6 +516,134 @@ fn package_mounts_remap_cached_uris_and_watch_external_roots() {
     fs::write(other.join("fragment.fret"), b"changed").unwrap();
     wait_for_change(&mut assets, &wake, uri);
     assert_eq!(ready(&mut assets, uri, b"changed"), rev + 3);
+}
+
+#[test]
+fn scoped_mount_invalidates_a_cached_legacy_interpretation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("assets");
+    let legacy = root.join("@org/pkg");
+    let mounted = dir.path().join("mounted");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::create_dir(&mounted).unwrap();
+    fs::write(legacy.join("source.fret"), b"legacy").unwrap();
+    fs::write(mounted.join("source.fret"), b"mounted").unwrap();
+    let (mut assets, _) = injected(&root);
+    let name = "@org/pkg/source.fret";
+    let legacy_uri = assets.package_roots().resolve(name).unwrap();
+    let previous = ready(&mut assets, name, b"legacy");
+
+    assets.mount_package("@org/pkg", &mounted).unwrap();
+    assert!(matches!(
+        assets.mount_package("@org", &root),
+        Err(FsAssetError::Package(PackageRootError::Overlap { .. }))
+    ));
+    let uri = assets.package_roots().resolve(name).unwrap();
+    assert_eq!(uri.package_id(), Some("@org/pkg"));
+    assert_eq!(uri.rel_path(), "source.fret");
+    assert_eq!(assets.poll_changes().changed, [legacy_uri]);
+    assert!(ready(&mut assets, name, b"mounted") > previous);
+    assert!(assets.evict(&uri));
+    assert_eq!(assets.revision(name), None);
+}
+
+#[test]
+fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
+    use crate::hot_reload::{LiveBlueprint, ReloadOutcome};
+    use fret_core::{NodeKind, NodeStyle, UiTree};
+    use fret_data::{
+        BlueprintDraft, DataStore, MountId, SandboxPolicy,
+        asset::{
+            CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint_with_policy,
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = dir.path().canonicalize().unwrap().join("mounted");
+    let entry = "@org/pkg/parts/panel.fret";
+    let denied = "@org/pkg/secret.fret";
+    let path = mounted.join("parts/panel.fret");
+    let initial = br#"tokens { title "before"; }"#;
+    let replacement = br#"tokens { title "after"; }"#;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, initial).unwrap();
+    fs::write(mounted.join("secret.fret"), b"template Secret {}").unwrap();
+
+    let (mut overlay, send) = injected(dir.path());
+    overlay.mount_package("@org/pkg", &mounted).unwrap();
+    let mut memory = MemoryAssetProvider::new(overlay.package_roots().clone());
+    let root = AssetUri::new("main.fret").unwrap();
+    memory
+        .insert(
+            root.as_str(),
+            AssetBytes::Static(
+                br#"import "@org/pkg/parts/panel.fret"
+template Main { text id=label value="{$title}"; }"#,
+            ),
+        )
+        .unwrap();
+    memory
+        .insert(
+            entry,
+            AssetBytes::Static(br#"tokens { title "fallback"; }"#),
+        )
+        .unwrap();
+    let mut assets = CompositeAssetProvider::new(overlay, memory).unwrap();
+    let namespace = MountId("mod.overlay".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_asset(root.as_str()).allow_asset(entry);
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint_with_policy(&mut assets, &root, &policy).unwrap()
+    else {
+        panic!("expected the initial blueprint");
+    };
+    let mut live = LiveBlueprint::new(root, &blueprint);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = BlueprintDraft::new(blueprint)
+        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .unwrap();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(surface, mount.root()).unwrap();
+    let label = tree.children(mount.root())[0];
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("before".into())));
+
+    let report_save = || {
+        send.send(Ok(Event::new(EventKind::Any).add_path(path.clone())))
+            .unwrap();
+    };
+    fs::write(
+        &path,
+        br#"import "../secret.fret"
+tokens { title "denied"; }"#,
+    )
+    .unwrap();
+    report_save();
+    let changes = assets.primary_mut().poll_changes();
+    assert!(changes.errors.is_empty());
+    assert_eq!(
+        changes.changed,
+        [assets.package_roots().resolve(entry).unwrap()]
+    );
+    assert!(live.watches(&changes.changed[0]));
+    let error = live
+        .reload(&mut assets, &mut tree, surface, &mut store, &mut mount)
+        .unwrap_err();
+    assert!(error.to_string().contains(denied));
+    assert_eq!(assets.primary_mut().revision(denied), None);
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("before".into())));
+
+    fs::write(&path, replacement).unwrap();
+    report_save();
+    let changes = assets.primary_mut().poll_changes();
+    assert!(live.watches(&changes.changed[0]));
+    assert_eq!(
+        live.reload(&mut assets, &mut tree, surface, &mut store, &mut mount)
+            .unwrap(),
+        ReloadOutcome::Applied
+    );
+    assert_eq!(tree.children(mount.root()), [label]);
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("after".into())));
 }
 
 #[test]

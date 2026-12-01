@@ -30,6 +30,7 @@ accessors! {
 pub(crate) struct ValueSlots<'a> {
     values: &'a [UiValue],
     interner: Option<&'a PathInterner>,
+    staged: Option<&'a FxHashMap<PathId, UiValue>>,
 }
 
 impl<'a> ValueSlots<'a> {
@@ -37,6 +38,7 @@ impl<'a> ValueSlots<'a> {
         Self {
             values,
             interner: None,
+            staged: None,
         }
     }
 
@@ -44,15 +46,24 @@ impl<'a> ValueSlots<'a> {
         Self {
             values,
             interner: Some(interner),
+            staged: None,
         }
     }
 
     pub(crate) fn get(self, path: PathId) -> Option<&'a UiValue> {
+        if let Some(value) = self.staged.and_then(|staged| staged.get(&path)) {
+            return Some(value);
+        }
         let index = match self.interner {
             Some(interner) => interner.index(path)?,
             None => path.0 as usize,
         };
         self.values.get(index)
+    }
+
+    pub(crate) fn with_staged(mut self, staged: &'a FxHashMap<PathId, UiValue>) -> Self {
+        self.staged = Some(staged);
+        self
     }
 }
 
@@ -176,6 +187,14 @@ pub(crate) fn row_field<'a>(row: &'a UiValue, field: &str) -> Option<&'a UiValue
         };
         fields.get(field)
     })
+}
+
+pub(crate) fn unique_row_index(rows: &[UiValue], key_field: &str, key: &ValueKey) -> Option<usize> {
+    let mut matches = rows.iter().enumerate().filter_map(|(index, row)| {
+        (row_key(row, key_field).as_ref() == Some(key)).then_some(index)
+    });
+    let index = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 pub(crate) fn replace_row_field(row: &mut UiValue, field: &str, value: UiValue) -> bool {

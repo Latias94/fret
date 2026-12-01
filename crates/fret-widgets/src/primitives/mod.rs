@@ -29,7 +29,7 @@ use fret_core::layout::{Display, FlexDirection};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNode, SemanticsRole};
 use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
-    PointerFilter, RemovalCursor, TreeError, UiAction, UiTree, WriteBinding,
+    PointerFilter, RemovalCursor, TreeError, UiTree, WriteBinding,
 };
 use fret_render::{TextureId, UvRect};
 use smol_str::SmolStr;
@@ -199,13 +199,7 @@ fn emit(
     source_kind: ChangeSource,
 ) {
     if let Some(path) = path {
-        tree.emit_action(UiAction::SetPath {
-            source,
-            path,
-            mode,
-            phase,
-            source_kind,
-        });
+        tree.emit_path_edit(source, path, mode, phase, source_kind);
     }
 }
 

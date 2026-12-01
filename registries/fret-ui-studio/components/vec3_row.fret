@@ -4,7 +4,7 @@ import "scrub_number.fret"
 style ".studio-vec3-row" { width "100%"; }
 style ".studio-vec3-axes" { width "100%"; min-width 0; align-items center; gap $space.sm; }
 
-template "Vec3Row" {
+export template "Vec3Row" {
     param label "Position"
     param label_width "34%"
     param x

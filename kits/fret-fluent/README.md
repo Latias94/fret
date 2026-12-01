@@ -27,6 +27,15 @@ direction. `set_primary`, `set_fallbacks`, and successful
 `FluentLocalizer::add_resource_overriding` calls advance the revision. To switch
 an installed localizer, publish its replacement through `DataStore::set_localizer`.
 
+Register a named catalog chain with `localizer.set_domain("inventory", primary, fallbacks)`.
+`t('items', domain='inventory', context='toolbar', plural=selected_count)` selects
+the `inventory` chain and makes `$context` and `$count` available to the Fluent
+pattern. A context can select a wording variant through a Fluent select expression.
+`plural` evaluates to an integer or finite float and takes precedence over an
+explicit `count` argument in Fluent. A missing or invalid plural count uses the
+binding's fallback. An explicit domain searches its own catalog chain. A request
+without a domain uses the default chain.
+
 Lookups try the requested value or attribute in each catalog in order. An
 absent pattern or a reported resolver error advances to the next catalog. Each
 failed attempt rolls back the output to its original length. `try_format`

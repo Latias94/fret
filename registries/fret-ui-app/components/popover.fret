@@ -18,7 +18,7 @@ style ".app-popover-panel" {
 style ".app-popover-title" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
 style ".app-popover-description" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
 
-template Popover {
+export template Popover {
     param open
     param title "Details"
     param description ""

@@ -388,15 +388,8 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     ui.click(input);
     assert!(ui.tree.is_text_editing(input));
     ui.send(InputEvent::TextCommit("猫".into()));
-    assert_eq!(
-        ui.tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: input,
-            path,
-            mode: EditMode::Absolute(UiValue::Str("a猫".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    assert!(
+        matches!(ui.tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard, channel: None, .. }] if *source == input && *target == path && *value == UiValue::Str("a猫".into()))
     );
 
     let [x, y] = center(ui.tree.bounds(scroll).unwrap());

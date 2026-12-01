@@ -47,7 +47,11 @@ impl UiTree {
             .then(|| self.file_target(root, point, filter))
             .flatten();
         if let Some(target) = target {
-            self.emit_action(UiAction::ExternalFileDrop { target, paths });
+            self.emit_action(UiAction::ExternalFileDrop {
+                target,
+                paths,
+                surface: self.surface_origin(root),
+            });
             let _ = self.emit_cue(
                 target,
                 CueTrigger::Drop,

@@ -120,15 +120,8 @@ fn vertical_manual_navigation_moves_focus_until_activation_and_uses_one_tab_stop
     );
     assert!(tree.semantic_flags(four).contains(SemanticsFlags::SELECTED));
     assert!(!tree.semantic_flags(one).contains(SemanticsFlags::SELECTED));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: tabs,
-            path,
-            mode: EditMode::Absolute(UiValue::Str("Four".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard, channel: None, .. }] if *source == tabs && *target == path && *value == UiValue::Str("Four".into()))
     );
 }
 
@@ -173,15 +166,9 @@ fn automatic_gamepad_navigation_moves_the_originating_seat_and_selects() {
     assert_eq!(tree.focused_for_seat(seat), Some(two));
     assert_eq!(tree.focused(), Some(one));
     assert_eq!(widgets.selected_tab(tabs), Some("Two"));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: tabs,
-            path,
-            mode: EditMode::Absolute(UiValue::Str("Two".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Gamepad,
-        }]
+    let origin = tree.surface_origin(root);
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Gamepad, seat: originating_seat, surface, channel: None, .. }] if *source == tabs && *target == path && *value == UiValue::Str("Two".into()) && *originating_seat == seat && *surface == origin)
     );
 }
 
@@ -240,15 +227,8 @@ fn closing_selected_tab_hands_off_header_and_panel_focus_and_reindexes_semantics
     let panel = tree.semantic_node(new_panel).unwrap();
     assert_eq!(panel.role, SemanticsRole::TabPanel);
     assert_eq!(panel.labelled_by, Some(three));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: tabs,
-            path,
-            mode: EditMode::Absolute(UiValue::Str("3".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard, channel: None, .. }] if *source == tabs && *target == path && *value == UiValue::Str("3".into()))
     );
 
     assert!(widgets.close_tab(&mut tree, tabs, "1"));
@@ -302,15 +282,8 @@ fn closing_at_the_end_prefers_the_previous_tab_then_recovers_outside_the_list() 
     assert_eq!(widgets.selected_tab(tabs), None);
     assert_eq!(tree.focused(), Some(outside));
     assert_eq!(widgets.tab_header(tabs, "First"), None);
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: tabs,
-            path: PathId(10),
-            mode: EditMode::Absolute(UiValue::Null),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Programmatic,
-        }]
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic, channel: None, .. }] if *source == tabs && *target == PathId(10) && *value == UiValue::Null)
     );
 }
 
@@ -371,15 +344,8 @@ fn closing_the_only_enabled_tab_clears_selection_and_restores_each_seat_outside_
     assert_eq!(tree.focused_for_seat(secondary), Some(outside));
     assert_eq!(tree.focused(), Some(outside));
     assert_eq!(tree.focus_cause(), FocusCause::Restored);
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: tabs,
-            path,
-            mode: EditMode::Absolute(UiValue::Null),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard, channel: None, .. }] if *source == tabs && *target == path && *value == UiValue::Null)
     );
 }
 
@@ -460,15 +426,8 @@ fn keyed_updates_keep_parts_and_close_requests_wait_for_explicit_acceptance() {
     assert_eq!(tree.focused(), Some(first.header));
     assert_eq!(tree.focused_for_seat(SeatId(1)), Some(first.header));
     assert!(tree.kind(panel).is_none());
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: tabs,
-            path: PathId(9),
-            mode: EditMode::Absolute(UiValue::Str("first".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Programmatic,
-        }]
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic, channel: None, .. }] if *source == tabs && *target == PathId(9) && *value == UiValue::Str("first".into()))
     );
 }
 

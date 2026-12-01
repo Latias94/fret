@@ -65,7 +65,7 @@ style ".app-data-table-cell.app-data-table-column" {
     font-weight 500
 }
 
-template DataTable {
+export template DataTable {
     param label "Data table"
     param row_height 30
     param viewport_height 96

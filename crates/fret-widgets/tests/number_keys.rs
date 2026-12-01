@@ -112,6 +112,7 @@ impl NumberUi {
                     mode,
                     phase,
                     source_kind,
+                    ..
                 } = action
                 else {
                     panic!("expected a numeric edit, got {action:?}");

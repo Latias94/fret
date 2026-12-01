@@ -48,6 +48,10 @@ pub(super) fn drain_actions(
         let accept = app.accept_dismiss_attempt(surface, ui, attempt);
         let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
     }
+    ui.store
+        .resolve_authored_events(&mut ui.tree, |event, action, prompt| {
+            app.confirm_authored_action(surface, event, action, prompt)
+        });
     let commands = app.on_actions(surface, ui, event, response, clipboard);
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);

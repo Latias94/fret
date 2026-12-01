@@ -71,7 +71,7 @@ style ".app-data-grid-tile:focus-visible" { ring-color $border.focus; ring-width
 style ".app-data-grid-tile:selected" { bg $accent.subtle; border-color $border.focus; }
 style ".app-data-grid-tile:drag-over" { border-color $accent.primary; }
 
-template DataGrid {
+export template DataGrid {
     param label "Data grid"
     param viewport_height 116
     param tile_width 92

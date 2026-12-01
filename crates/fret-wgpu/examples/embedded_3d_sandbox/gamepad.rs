@@ -374,7 +374,7 @@ mod tests {
             UiAction::Trigger { seat: FIRST, action: ActionId(7), surface: first, .. },
             UiAction::Trigger { seat: SECOND, action: ActionId(8), surface: second, .. },
             UiAction::Trigger { seat: SECOND, action: ActionId(9), surface: cancel, .. },
-        ] if *first == root && *second == root && *cancel == root));
+        ] if *first == tree.surface_origin(root) && first == second && first == cancel));
 
         let cues = tree
             .drain_cues()

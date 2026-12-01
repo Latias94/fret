@@ -340,7 +340,8 @@ fn invalid_contracts_keep_source_spans() {
     let blueprint = parse_blueprint(r#"template Entry { toggle bind:value="{a + b}"; }"#).unwrap();
     assert!(
         matches!(generate(&blueprint, &Options::default()), Err(Error::Blueprint(error))
-        if error.message == "two-way binding requires a path")
+        if error.message == "expected a path or a literal vector channel"
+            && error.span == blueprint.declarations[0].children[0].prop("bind:value").unwrap().span)
     );
 }
 

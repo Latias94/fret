@@ -4,10 +4,10 @@ use fret_core::{
     layout::{FlexDirection, LayoutDirection, LayoutPass, Length, ViewportMetrics},
     semantics::{Orientation, SemanticsActions, SemanticsRole},
 };
-use fret_data::DataStore;
+use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_render::Color;
 use fret_widgets::virtual_list::{ScrollAnchor, SizeModel, VirtualAxis};
-use fret_widgets::{Primitive, ScrollBar, ScrollSource, Slider, SplitPane, Widgets};
+use fret_widgets::{Primitive, ScrollBar, ScrollSource, Slider, SplitPane, WIDGET_TAGS, Widgets};
 
 fn sized(width: f32, height: f32) -> NodeStyle {
     NodeStyle::default().with(|style| {
@@ -221,6 +221,7 @@ fn virtual_scrollbar_drives_a_hundred_thousand_row_axis() {
             mode: EditMode::Absolute(value),
             phase,
             source_kind,
+            ..
         },
     ] = actions.as_slice()
     else {
@@ -366,4 +367,128 @@ fn split_pane_parts_expose_the_styled_panes_and_divider() {
         tree.semantic_node(parts.divider).unwrap().controls,
         [parts.panes[0]]
     );
+}
+
+#[test]
+fn rejects_range_parts_with_invalid_direct_parents() {
+    for (source, message) in [
+        (
+            "slider { box part=track; box { box part=thumb; }; }",
+            "part `thumb` must be a direct child of `slider` or its `track` part",
+        ),
+        (
+            "slider { box { box part=track; }; box part=thumb; }",
+            "part `track` must be a direct child of `slider`",
+        ),
+        (
+            "slider { box part=track { box part=thumb; }; box { box part=fill; }; }",
+            "part `fill` must be a direct child of `slider` or its `track` part",
+        ),
+        (
+            "split_pane { box part=pane; box { box part=pane; }; box part=divider; }",
+            "part `pane` must be a direct child of `split_pane`",
+        ),
+        (
+            "scroll_bar { box part=track { box part=thumb; }; box { scroll_view part=viewport; }; }",
+            "part `viewport` must be a direct child of `scroll_bar`",
+        ),
+    ] {
+        let error = parse_blueprint(&format!("template Main {{ {source}; }}"))
+            .unwrap()
+            .compile(WIDGET_TAGS)
+            .unwrap_err();
+        assert!(error.message.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn dynamic_part_renames_validate_the_affected_slider_as_a_batch() {
+    let source = r#"
+        template Main {
+            slider id=outer {
+                box part=track { box id=grip part="{grip}"; }
+                box id=replacement part="{replacement}"
+                box { box id=decoration part="{decoration}"; }
+                slider { box part=track; box part=thumb; }
+            }
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let grip = store.path("grip");
+    let replacement = store.path("replacement");
+    let decoration = store.path("decoration");
+    assert!(store.set(grip, "thumb".into()));
+    assert!(store.set(replacement, "spare".into()));
+    assert!(store.set(decoration, "mark".into()));
+    let mut mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(WIDGET_TAGS)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let slider = tree.find_by_key(mounted.root(), "outer").unwrap();
+    let grip_node = tree.find_by_key(slider, "grip").unwrap();
+    let replacement_node = tree.find_by_key(slider, "replacement").unwrap();
+    let decoration_node = tree.find_by_key(slider, "decoration").unwrap();
+    let mut widgets = Widgets::default();
+    let delta = mounted.take_delta(&mut store);
+    widgets.sync_mount(&mut tree, &store, &mounted, &delta);
+    assert_eq!(widgets.slider_parts(slider).unwrap().thumb, grip_node);
+
+    assert!(store.set(decoration, "thumb".into()));
+    if let Err(error) = mounted.flush(&mut tree, &mut store) {
+        assert!(
+            error
+                .message
+                .contains("part `thumb` must be a direct child"),
+            "{error}"
+        );
+    }
+    assert_eq!(mounted.part(decoration_node), Some("mark"));
+    assert_eq!(
+        mounted.active_prop(&store, decoration_node, "part"),
+        Some("mark".into())
+    );
+    let delta = mounted.take_delta(&mut store);
+    assert!(!delta.props_changed.contains(&decoration_node));
+    widgets.sync_mount(&mut tree, &store, &mounted, &delta);
+    assert_eq!(widgets.slider_parts(slider).unwrap().thumb, grip_node);
+
+    assert!(store.set(decoration, "mark".into()));
+    assert!(store.set(grip, "spare".into()));
+    assert!(store.set(replacement, "thumb".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let delta = mounted.take_delta(&mut store);
+    widgets.sync_mount(&mut tree, &store, &mounted, &delta);
+    assert_eq!(mounted.part(grip_node), Some("spare"));
+    assert_eq!(
+        widgets.slider_parts(slider).unwrap().thumb,
+        replacement_node
+    );
+
+    assert!(store.set(replacement, "spare".into()));
+    if let Err(error) = mounted.flush(&mut tree, &mut store) {
+        assert!(error.message.contains("requires part `thumb`"), "{error}");
+    }
+    assert_eq!(mounted.part(replacement_node), Some("thumb"));
+    assert_eq!(
+        widgets.slider_parts(slider).unwrap().thumb,
+        replacement_node
+    );
+
+    assert!(store.set(grip, "thumb".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let delta = mounted.take_delta(&mut store);
+    widgets.sync_mount(&mut tree, &store, &mounted, &delta);
+    assert_eq!(mounted.part(replacement_node), Some("spare"));
+    assert_eq!(widgets.slider_parts(slider).unwrap().thumb, grip_node);
 }

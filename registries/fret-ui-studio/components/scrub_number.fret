@@ -55,7 +55,7 @@ style ".studio-scrub-input:indeterminate" { color $text.secondary; }
 style ".studio-scrub-input:disabled" { color $text.disabled; }
 style ".studio-scrub-feedback" { color $status.danger; font-family $font.ui; font-size $font.size-sm; }
 
-template "ScrubNumber" {
+export template "ScrubNumber" {
     param target
     param label "Drag"
     param axis ""

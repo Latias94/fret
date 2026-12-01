@@ -434,7 +434,8 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         (Some("editor"), 4),
     ] {
         tree.keymap_mut().bind(KeyBinding {
-            chord: KeyChord::Sequence(character("k"), character("s")),
+            args: None,
+            chord: KeyChord::new([character("k").into(), character("s").into()]).unwrap(),
             context: context.map(|s| ContextTag(s.into())),
             action: ActionId(action),
             layer: 0,
@@ -443,7 +444,8 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         });
     }
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(KeyStroke {
+        args: None,
+        chord: KeyChord::single(KeyStroke {
             physical_key: None,
             key: KeyCode::Character("x".into()),
             modifiers: Modifiers::default(),
@@ -548,7 +550,8 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     assert_eq!(tree.focused(), Some(b));
     assert!(tree.focus_visible());
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(character("k")),
+        args: None,
+        chord: KeyChord::single(character("k")),
         context: None,
         action: ActionId(6),
         layer: 0,
@@ -974,7 +977,8 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     );
     tree.set_key_context(input, Some(ContextTag("edit".into())));
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Sequence(character("k"), character("s")),
+        args: None,
+        chord: KeyChord::new([character("k").into(), character("s").into()]).unwrap(),
         context: Some(ContextTag("edit".into())),
         action: ActionId(3),
         layer: 0,
@@ -1599,7 +1603,8 @@ fn a_modified_dead_key_matches_its_unmodified_letter_regardless_of_case() {
         ..Default::default()
     };
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(KeyStroke::logical(KeyCode::Character("é".into()), mods)),
+        args: None,
+        chord: KeyChord::single(KeyStroke::logical(KeyCode::Character("é".into()), mods)),
         action: ActionId(43),
         context: None,
         allow_in_text_input: false,
@@ -1976,7 +1981,8 @@ fn unavailable_surface_does_not_switch_device_or_consume_another_surfaces_chord(
     let stroke =
         |letter: &str| KeyStroke::logical(KeyCode::Character(letter.into()), Modifiers::PRIMARY);
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Sequence(stroke("k"), stroke("s")),
+        args: None,
+        chord: KeyChord::new([stroke("k").into(), stroke("s").into()]).unwrap(),
         context: None,
         action: ActionId(15),
         layer: 0,

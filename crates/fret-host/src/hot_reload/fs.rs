@@ -1,5 +1,6 @@
 use crate::dock::records;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Debug;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri};
+use fret_data::asset::{
+    AssetBytes, AssetProvider, AssetStatus, AssetUri, PackageRootError, PackageRoots,
+};
 use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
 
@@ -25,8 +28,8 @@ records! {
     pub enum FsAssetError {
         #[error("asset directory `{path}`: {source}")]
         Root { path: PathBuf, source: io::Error },
-        #[error("invalid asset package `{0}`: expected `@package`")]
-        Package(String),
+        #[error(transparent)]
+        Package(#[from] PackageRootError),
         #[error("asset retry timer: {0}")]
         RetryTimer(io::Error),
         #[error(transparent)]
@@ -443,11 +446,6 @@ fn same_file_version(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
         && expected.modified().ok() == actual.modified().ok()
 }
 
-fn package_name(uri: &AssetUri) -> Option<&str> {
-    let (package, _) = uri.as_str().split_once('/')?;
-    package.starts_with('@').then_some(package)
-}
-
 fn directory(path: &Path) -> Result<PathBuf, FsAssetError> {
     let canonical = path.canonicalize().map_err(|source| FsAssetError::Root {
         path: path.to_owned(),
@@ -492,15 +490,16 @@ fn refresh_snapshot(
 
 /// Synchronously serves assets from recursively watched directories.
 ///
-/// Package URIs default to `@package` directories under the root. An explicit package mount
+/// Legacy package URIs default to `@kit` directories under the root. An explicit package mount
 /// has its own root. Polling publishes a revision only when a cached asset's bytes or status
 /// change. Retriable reads preserve the last good snapshot until they succeed or exhaust retries.
 /// Fetching an evicted URI starts a newer revision so pinned source snapshots remain distinct.
 /// Each file is limited to 64 MiB. Linux uses `/proc/self/fd` to verify the opened file path.
 #[derive(Debug)]
 pub struct FsAssetProvider {
-    watcher: RecommendedWatcher,
+    watcher: Box<dyn AssetWatcher>,
     root: PathBuf,
+    package_roots: PackageRoots,
     packages: HashMap<String, PathBuf>,
     events: Receiver<notify::Result<Event>>,
     wake: Arc<Wake>,
@@ -513,6 +512,9 @@ pub struct FsAssetProvider {
     watch_errors: Vec<notify::Error>,
 }
 
+trait AssetWatcher: Watcher + Send + Debug {}
+impl<W: Watcher + Send + Debug> AssetWatcher for W {}
+
 impl FsAssetProvider {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, FsAssetError> {
         Self::with_wakeup(root, || {})
@@ -524,14 +526,21 @@ impl FsAssetProvider {
         root: impl AsRef<Path>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
-        let root = directory(root.as_ref())?;
+        Self::with_watcher::<RecommendedWatcher>(root.as_ref(), wake)
+    }
+
+    fn with_watcher<W: AssetWatcher + 'static>(
+        root: &Path,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, FsAssetError> {
+        let root = directory(root)?;
         let wake = Arc::new(Wake::new(wake));
         let watcher_wake = Arc::clone(&wake);
         let (send, events) = mpsc::channel();
         let config = Config::default()
             .with_follow_symlinks(false)
             .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
-        let mut watcher = RecommendedWatcher::new(
+        let mut watcher = W::new(
             move |result: notify::Result<Event>| {
                 if send.send(result).is_ok() {
                     watcher_wake.request();
@@ -542,8 +551,9 @@ impl FsAssetProvider {
         watcher.watch(&root, RecursiveMode::Recursive)?;
         let timer = RetryTimer::new(Arc::clone(&wake)).map_err(FsAssetError::RetryTimer)?;
         Ok(Self {
-            watcher,
+            watcher: Box::new(watcher),
             root,
+            package_roots: PackageRoots::new(),
             packages: HashMap::new(),
             events,
             wake,
@@ -556,24 +566,25 @@ impl FsAssetProvider {
         })
     }
 
-    /// Maps `@package/...` to an existing directory and starts watching it if necessary.
+    /// Maps `@kit/...` or `@org/pkg/...` to an existing directory and watches it if necessary.
     /// Previously fetched URIs in the package are refreshed and reported on the next poll.
     pub fn mount_package(
         &mut self,
         package: &str,
         path: impl AsRef<Path>,
     ) -> Result<(), FsAssetError> {
-        if !AssetUri::new(&format!("{package}/asset"))
-            .is_ok_and(|uri| package_name(&uri) == Some(package))
-        {
-            return Err(FsAssetError::Package(package.to_owned()));
-        }
+        let mut package_roots = self.package_roots.clone();
+        package_roots.insert(package)?;
         let root = directory(path.as_ref())?;
         if self.packages.get(package) == Some(&root) {
             return Ok(());
         }
         if !root.starts_with(&self.root) && !self.packages.values().any(|path| *path == root) {
             self.watcher.watch(&root, RecursiveMode::Recursive)?;
+        }
+        if package_roots != self.package_roots {
+            self.invalidate_changed_boundaries(&package_roots);
+            self.package_roots = package_roots;
         }
         if let Some(old) = self.packages.insert(package.to_owned(), root.clone())
             && !old.starts_with(&self.root)
@@ -584,9 +595,9 @@ impl FsAssetProvider {
         }
         let now = Instant::now();
         for (uri, asset) in &mut self.assets {
-            if package_name(uri) == Some(package) {
+            if uri.package_id() == Some(package) {
                 asset.root.clone_from(&root);
-                asset.path = asset_path(&root, uri, true);
+                asset.path = root.join(uri.rel_path());
                 self.retries.remove(uri);
                 let result = asset.read();
                 let (changed, retry) = refresh_snapshot(asset, result, None, now, cfg!(windows));
@@ -604,6 +615,22 @@ impl FsAssetProvider {
             self.wake.request();
         }
         Ok(())
+    }
+
+    fn invalidate_changed_boundaries(&mut self, roots: &PackageRoots) {
+        // An explicit scope can replace a legacy interpretation of the same spelling.
+        // Notify consumers of the old URI so they reload against the new boundary.
+        self.assets.retain(|uri, _| {
+            if roots
+                .resolve(uri.as_str())
+                .is_ok_and(|resolved| resolved == *uri)
+            {
+                return true;
+            }
+            self.retries.remove(uri);
+            self.changed.insert(uri.clone());
+            false
+        });
     }
 
     /// Drops a cached snapshot and cancels any pending refresh for the URI.
@@ -693,26 +720,30 @@ impl FsAssetProvider {
     }
 }
 
-fn asset_path(root: &Path, uri: &AssetUri, mounted: bool) -> PathBuf {
-    let mut path = root.to_owned();
-    path.extend(uri.as_str().split('/').skip(usize::from(mounted)));
-    path
-}
-
 impl AssetProvider for FsAssetProvider {
+    fn package_roots(&self) -> &PackageRoots {
+        &self.package_roots
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
-        let uri = match AssetUri::new(uri) {
+        let uri = match self.package_roots.resolve(uri) {
             Ok(uri) => uri,
             Err(error) => return AssetStatus::Error(error.to_string().into()),
         };
         if let Some(asset) = self.assets.get(&uri) {
             return asset.status.clone();
         }
-        let mounted = package_name(&uri).and_then(|name| self.packages.get(name));
-        let root = mounted.unwrap_or(&self.root);
+        let root = match uri.package_id() {
+            Some(package) => self
+                .packages
+                .get(package)
+                .cloned()
+                .unwrap_or_else(|| self.root.join(package)),
+            None => self.root.clone(),
+        };
         let mut asset = Snapshot {
-            path: asset_path(root, &uri, mounted.is_some()),
-            root: root.clone(),
+            path: root.join(uri.rel_path()),
+            root,
             watch_paths: Vec::new(),
             rev: self.revision_watermark,
             status: AssetStatus::Pending,
@@ -731,7 +762,7 @@ impl AssetProvider for FsAssetProvider {
 
     fn revision(&self, uri: &str) -> Option<u64> {
         self.assets
-            .get(&AssetUri::new(uri).ok()?)
+            .get(&self.package_roots.resolve(uri).ok()?)
             .map(|asset| asset.rev)
     }
 

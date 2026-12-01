@@ -45,10 +45,25 @@ impl<'a> Argument<'a> {
         }
     }
 
+    pub(crate) fn request_args(req: &L10nRequest<'a>) -> impl Iterator<Item = (&'a str, Self)> {
+        let context = req.context.map(|text| ("context", Self::Text(text)));
+        let count = req
+            .plural
+            .and_then(Self::from_ui)
+            .map(|value| ("count", value));
+        let named = req.args().filter_map(move |(name, value)| {
+            if name == "count" && count.is_some() {
+                return None;
+            }
+            Self::from_ui(value).map(|value| (name, value))
+        });
+        context.into_iter().chain(count).chain(named)
+    }
+
     fn get<'name>(req: &L10nRequest<'a>, name: &'name str) -> Result<Self, FormatError<'name>> {
-        req.args()
+        Self::request_args(req)
             .find(|(key, _)| *key == name)
-            .and_then(|(_, value)| Self::from_ui(value))
+            .map(|(_, value)| value)
             .ok_or(FormatError::MissingArgument(name))
     }
 }

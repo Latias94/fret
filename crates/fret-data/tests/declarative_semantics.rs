@@ -113,11 +113,21 @@ fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
     };
     assert_eq!(
         (first.0, first.1, first.2, first.3),
-        (one, first_destination, "first.confirm", root)
+        (
+            one,
+            first_destination,
+            "first.confirm",
+            tree.surface_origin(root)
+        )
     );
     assert_eq!(
         (second.0, second.1, second.2, second.3),
-        (two, second_destination, "second.confirm", root)
+        (
+            two,
+            second_destination,
+            "second.confirm",
+            tree.surface_origin(root)
+        )
     );
     assert_ne!(first.4, second.4);
     assert!(navigate(&mut tree, one, NavDirection::Down));

@@ -44,7 +44,7 @@ style ".studio-dock-close:hover" { bg $surface.hover; }
 style ".studio-dock-close:active" { bg $surface.pressed; }
 style ".studio-dock-close:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
-template "DockTabBar" {
+export template "DockTabBar" {
     param label "Workspace"
     param tabs #null
     param active

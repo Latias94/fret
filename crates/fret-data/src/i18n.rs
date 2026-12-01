@@ -3,26 +3,27 @@
 use fret_core::layout::Direction;
 use smol_str::SmolStr;
 
-use crate::value::{PathId, UiValue, ValueSlots, value_at};
+use crate::value::UiValue;
 
-/// A message lookup with borrowed named arguments from the data store.
+/// A message lookup with borrowed metadata and evaluated arguments.
 #[derive(Debug, Clone, Copy)]
 pub struct L10nRequest<'a> {
     pub key: &'a str,
     pub attr: Option<&'a str>,
-    pub(crate) args: &'a [(SmolStr, PathId)],
+    /// The optional message catalog name.
+    pub domain: Option<&'a str>,
+    /// Optional wording context for the localizer.
+    pub context: Option<&'a str>,
+    /// The explicit plural count as an integer or a finite floating-point value.
+    pub plural: Option<&'a UiValue>,
+    pub(crate) names: &'a [SmolStr],
     pub(crate) values: &'a [UiValue],
 }
 
 impl<'a> L10nRequest<'a> {
-    /// Iterates over borrowed argument names and values, using `Null` for missing slots.
+    /// Iterates over named arguments. Missing paths evaluate to `Null`.
     pub fn args(&self) -> impl ExactSizeIterator<Item = (&'a str, &'a UiValue)> + '_ {
-        self.args.iter().map(|(name, path)| {
-            (
-                name.as_str(),
-                value_at(ValueSlots::dense(self.values), *path),
-            )
-        })
+        self.names.iter().map(SmolStr::as_str).zip(self.values)
     }
 }
 

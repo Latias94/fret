@@ -1,10 +1,18 @@
 //! Logical asset names and synchronous provider polling for `.fret` imports.
 
+mod package;
+mod provider;
+
+pub use package::{PackageRootError, PackageRoots};
+pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
+
+use crate::SandboxPolicy;
 use crate::blueprint::{
     BlueprintError, BlueprintNode, SourceSnapshot, SourceSpan, SourceStore, UiBlueprint, invalid,
     parse_blueprint_document, source_span,
 };
 use crate::macros::{accessors, data_records};
+use package::EMPTY_PACKAGE_ROOTS;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::{SmolStr, format_smolstr};
 use std::{collections::hash_map::Entry, fmt, rc::Rc, sync::Arc};
@@ -35,9 +43,13 @@ data_records! {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AssetRef(SmolStr);
 
-/// A normalized, relative logical path supplied to an asset provider.
+/// A normalized asset path and its resolved package boundary, when package-qualified.
+/// With the `atlas` feature, serde encodes it as `(package_id, rel_path)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AssetUri(SmolStr);
+pub struct AssetUri {
+    path: SmolStr,
+    package_end: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("expected a portable asset path or `@package/path` that stays within its root")]
@@ -56,58 +68,79 @@ impl AssetRef {
 
 impl From<AssetUri> for AssetRef {
     fn from(uri: AssetUri) -> Self {
-        Self(uri.0)
+        Self(uri.path)
     }
 }
 
 impl AssetUri {
     /// Normalizes a root-relative or package-qualified path with no `..` segments.
+    /// Use [`PackageRoots::resolve`] when resolving a path in a registered scope.
     pub fn new(uri: &str) -> Result<Self, InvalidAssetUri> {
-        normalize_path(uri, false).map(Self)
+        EMPTY_PACKAGE_ROOTS.resolve(uri)
     }
 
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.path.as_str()
+    }
+
+    pub fn package_id(&self) -> Option<&str> {
+        (self.package_end != 0).then(|| &self.path[..self.package_end])
+    }
+
+    pub fn rel_path(&self) -> &str {
+        self.package_id()
+            .map_or(self.as_str(), |package| &self.path[package.len() + 1..])
     }
 
     /// Resolves from this asset's directory without crossing the logical or package root.
-    /// A reference starting with `@package/` explicitly selects that package instead.
+    /// Use [`PackageRoots::resolve_ref`] for references that select a different scoped package.
     pub fn resolve(&self, reference: &AssetRef) -> Result<Self, InvalidAssetUri> {
-        if reference.as_str().starts_with('@') {
-            return Ok(Self(reference.0.clone()));
-        }
-        let directory = self.as_str().rsplit_once('/').map_or("", |(dir, _)| dir);
-        let root_len = usize::from(directory.starts_with('@'));
-        let mut segments: Vec<_> = directory
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect();
-        for part in reference.as_str().split('/') {
-            if part == ".." {
-                if segments.len() == root_len {
+        let target = reference.as_str();
+        if target.starts_with('@') {
+            if let Some(package) = self.package_id()
+                && let Some(suffix) = target.strip_prefix(package)
+            {
+                if suffix.starts_with('/') {
+                    return Ok(Self {
+                        path: reference.0.clone(),
+                        package_end: self.package_end,
+                    });
+                }
+                if suffix.is_empty() {
                     return Err(InvalidAssetUri);
                 }
-                segments.pop();
+            }
+            return Self::new(target);
+        }
+        let directory = self.rel_path().rsplit_once('/').map(|(dir, _)| dir);
+        let mut segments: Vec<_> = directory
+            .into_iter()
+            .flat_map(|dir| dir.split('/'))
+            .collect();
+        for part in target.split('/') {
+            if part == ".." {
+                segments.pop().ok_or(InvalidAssetUri)?;
             } else {
                 segments.push(part);
             }
         }
-        if segments.len() == root_len || (root_len == 0 && segments[0].starts_with('@')) {
+        if segments.is_empty() || (self.package_end == 0 && segments[0].starts_with('@')) {
             return Err(InvalidAssetUri);
         }
-        Ok(Self(segments.join("/").into()))
+        let relative = segments.join("/");
+        let path = self.package_id().map_or_else(
+            || SmolStr::new(&relative),
+            |package| format_smolstr!("{package}/{relative}"),
+        );
+        Ok(Self {
+            path,
+            package_end: self.package_end,
+        })
     }
 }
 
 fn normalize_path(path: &str, relative_parent: bool) -> Result<SmolStr, InvalidAssetUri> {
-    if path.starts_with('/')
-        || path.contains(|ch: char| {
-            matches!(
-                ch,
-                '\\' | ':' | '?' | '#' | '%' | '<' | '>' | '"' | '|' | '*'
-            ) || ch.is_control()
-        })
-    {
+    if path.starts_with('/') || path.contains(forbidden_path_char) {
         return Err(InvalidAssetUri);
     }
     let segments: Vec<_> = path
@@ -139,6 +172,13 @@ fn normalize_path(path: &str, relative_parent: bool) -> Result<SmolStr, InvalidA
     Ok(segments.join("/").into())
 }
 
+fn forbidden_path_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | ':' | '?' | '#' | '%' | '<' | '>' | '"' | '|' | '*'
+    ) || ch.is_control()
+}
+
 fn portable_segment(segment: &str) -> bool {
     if segment.ends_with(['.', ' ']) || segment.trim().is_empty() {
         return false;
@@ -161,15 +201,26 @@ fn portable_segment(segment: &str) -> bool {
 #[cfg(feature = "atlas")]
 impl serde::Serialize for AssetUri {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
+        (self.package_id(), self.rel_path()).serialize(serializer)
     }
 }
 
 #[cfg(feature = "atlas")]
 impl<'de> serde::Deserialize<'de> for AssetUri {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let path = String::deserialize(deserializer)?;
-        Self::new(&path).map_err(serde::de::Error::custom)
+        let (package, relative) = <(Option<String>, String)>::deserialize(deserializer)?;
+        let uri = if let Some(package) = &package {
+            let mut roots = PackageRoots::new();
+            roots.insert(package).map_err(serde::de::Error::custom)?;
+            roots.resolve(&format_smolstr!("{package}/{relative}"))
+        } else {
+            Self::new(&relative)
+        }
+        .map_err(serde::de::Error::custom)?;
+        if uri.package_id() != package.as_deref() || uri.rel_path() != relative {
+            return Err(serde::de::Error::custom(InvalidAssetUri));
+        }
+        Ok(uri)
     }
 }
 
@@ -184,6 +235,11 @@ impl AsRef<[u8]> for AssetBytes {
     }
 }
 pub trait AssetProvider {
+    /// Declares the package boundaries used by both the loader and this provider.
+    fn package_roots(&self) -> &PackageRoots {
+        &EMPTY_PACKAGE_ROOTS
+    }
+
     /// A canonical URI and ready revision identify immutable bytes for this provider's lifetime,
     /// including across [`Self::release`] and reuse of the URI.
     fn fetch(&mut self, uri: &str) -> AssetStatus;
@@ -208,12 +264,47 @@ pub fn load_blueprint_with_sources(
     uri: &AssetUri,
     sources: &mut SourceStore,
 ) -> Result<LoadOutcome, BlueprintError> {
+    load(provider, uri, sources, None)
+}
+
+/// Loads an untrusted blueprint, authorizing the entry URI and each import before fetching.
+pub fn load_blueprint_with_policy(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    policy: &SandboxPolicy,
+) -> Result<LoadOutcome, BlueprintError> {
+    load_blueprint_with_sources_and_policy(provider, uri, &mut SourceStore::default(), policy)
+}
+
+/// Loads an untrusted blueprint and reuses live snapshots of unchanged source revisions.
+pub fn load_blueprint_with_sources_and_policy(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    sources: &mut SourceStore,
+    policy: &SandboxPolicy,
+) -> Result<LoadOutcome, BlueprintError> {
+    load(provider, uri, sources, Some(policy))
+}
+
+fn load(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    sources: &mut SourceStore,
+    policy: Option<&SandboxPolicy>,
+) -> Result<LoadOutcome, BlueprintError> {
+    let uri = provider
+        .package_roots()
+        .canonicalize(uri)
+        .map_err(|error| invalid(SourceSpan::default(), format!("{uri}: {error}")))?;
     sources.prune();
-    let mut load = Load::default();
+    let mut load = Load {
+        policy,
+        ..Load::default()
+    };
     load.visit(
         provider,
         sources,
-        uri,
+        &uri,
         SmolStr::default(),
         None,
         SourceSpan::default(),
@@ -227,7 +318,7 @@ pub fn load_blueprint_with_sources(
         error
     })?;
     if load.pending.is_empty() {
-        Ok(LoadOutcome::Ready(load.finish()))
+        Ok(LoadOutcome::Ready(load.finish(provider.package_roots())))
     } else {
         Ok(LoadOutcome::Pending {
             uris: load.pending,
@@ -237,7 +328,8 @@ pub fn load_blueprint_with_sources(
 }
 
 #[derive(Default)]
-struct Load {
+struct Load<'policy> {
+    policy: Option<&'policy SandboxPolicy>,
     visiting: Vec<AssetUri>,
     snapshots: FxHashMap<AssetUri, Snapshot>,
     dependencies: Vec<AssetDependency>,
@@ -310,8 +402,9 @@ impl Document {
             })
             .map(|(import, theme)| {
                 let reference = import.import_uri()?;
-                let target = uri
-                    .resolve(reference)
+                let target = provider
+                    .package_roots()
+                    .resolve_ref(uri, reference)
                     .map_err(|error| format!("{uri}: import `{}`: {error}", reference.as_str()));
                 Ok(Import {
                     target,
@@ -332,7 +425,7 @@ impl Document {
     }
 }
 
-impl Load {
+impl Load<'_> {
     fn visit(
         &mut self,
         provider: &mut dyn AssetProvider,
@@ -377,6 +470,9 @@ impl Load {
                         span,
                         format!("import file limit of {MAX_IMPORT_FILES} exceeded"),
                     ));
+                }
+                if let Some(policy) = self.policy {
+                    policy.check_asset(uri.as_str(), span)?;
                 }
                 let document = Document::fetch(provider, sources, uri, file_id, span)?;
                 if document.is_none() {
@@ -438,7 +534,7 @@ impl Load {
         Ok(height)
     }
 
-    fn finish(mut self) -> UiBlueprint {
+    fn finish(mut self, package_roots: &PackageRoots) -> UiBlueprint {
         let mut declarations = Vec::new();
         let mut overlays = FxHashMap::<SourceSpan, Vec<BlueprintNode>>::default();
         for (file_id, theme) in self.postorder {
@@ -480,6 +576,7 @@ impl Load {
             declarations,
             dependencies: self.dependencies,
             source_snapshots: self.source_snapshots,
+            package_roots: package_roots.clone(),
         }
     }
 }

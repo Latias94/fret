@@ -7,8 +7,9 @@ use crate::{
 };
 use CompiledExpr::{Direct, Format, Localize, StackOps};
 use UiValue::{Bool, F64, I64, Null, Str};
-use ops::{ExprOp, ExprOp::*, truthy};
+use ops::{ExprOp, ExprOp::*, number, truthy};
 use parser::{Mode, Parser};
+use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
 use std::{
@@ -21,9 +22,20 @@ use thiserror::Error;
 
 mod ops;
 mod parser;
+mod path;
 
-type NamedSlots = SmallVec<[(SmolStr, PathId); 4]>;
+pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
+
+type ArgNames = SmallVec<[SmolStr; 4]>;
 type Ops = SmallVec<[ExprOp; 8]>;
+
+pub(crate) enum ActionResult<'a> {
+    Name(&'a str),
+    Path(PathId),
+}
+
+type ActionResults<'a> = SmallVec<[ActionResult<'a>; 2]>;
+
 data_records! {
     [Clone, PartialEq] pub enum CompiledExpr {
         Direct(PathId), Format(ExprCode), StackOps(ExprCode),
@@ -32,12 +44,18 @@ data_records! {
     /// Buffers retained across evaluations by the data store.
     [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, }
 }
-/// Named localization operands and their dense request slots.
+/// Localization metadata and the program that supplies its arguments and fallback.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct LocalizeArgs(Program<NamedSlots>);
+pub struct LocalizeArgs {
+    program: Program<ArgNames>,
+    domain: Option<SmolStr>,
+    context: Option<SmolStr>,
+    has_plural: bool,
+}
 impl LocalizeArgs {
     fn split(&self) -> (&[ExprOp], Option<&ExprOp>) {
-        let (args, fallback) = self.0.ops.split_at(self.0.names.len());
+        let count = self.program.names.len() + usize::from(self.has_plural);
+        let (args, fallback) = self.program.ops.split_at(count);
         (args, fallback.first())
     }
 }
@@ -96,7 +114,7 @@ impl CompiledExpr {
         fn paths(&self) -> &[PathId] = match self {
             Direct(path) => slice::from_ref(path),
             Format(code) | StackOps(code) => &code.0.deps,
-            Localize { args, .. } if !args.0.deps.is_empty() => &args.0.deps,
+            Localize { args, .. } if !args.program.deps.is_empty() => &args.program.deps,
             Localize { .. } => &[PathId::LOCALE_REV],
         };
         fn into_operand(self) -> ExprOp = match self {
@@ -116,18 +134,210 @@ impl CompiledExpr {
                 _ => StackOps(ExprCode(Program::pack(ops, (), false))),
             }
         };
-        /// Compiles a single bare or brace-wrapped expression, ignoring outer whitespace.
-        pub fn compile_expr(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> = Parser::compile(source, resolve, Mode::Expression);
-        /// Interpolates `{expr}` segments and decodes doubled braces as text.
-        pub fn compile_template(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> = Parser::compile(source, resolve, Mode::Template);
-        /// Preserves complete dotted paths for two-way writes, including vector-like suffixes.
-        pub(crate) fn compile_binding_target(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
-            Parser::compile(source, resolve, Mode::BindingTarget);
+        /// Compiles a bare or brace-wrapped expression with a whole-path resolver.
+        /// Use [`Self::compile_expr_with_access`] to resolve declared vector channels.
+        pub fn compile_expr(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
+            Self::compile_expr_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
+        /// Interpolates `{expr}` segments with a whole-path resolver and decodes doubled braces.
+        pub fn compile_template(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
+            Self::compile_template_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
         /// Lists each static path once, including the locale revision for translations.
         pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = self.paths().iter().copied();
         /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
         pub fn evaluate(&self, values: &[UiValue], localizer: Option<&dyn Localizer>, scratch: &mut EvalScratch,
             previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(ValueSlots::dense(values), localizer, scratch, previous, usize::MAX).unwrap_or(Null);
+    }
+
+    /// Compiles one expression using declaration-aware paths.
+    ///
+    /// The resolver receives whole dotted names and literal bracket accesses.
+    /// Use [`PathAccess::resolve`] to resolve names before interning their base.
+    /// An indexed non-vector (`PathAccessError::NotVector`) uses expression indexing.
+    pub fn compile_expr_with_access(
+        source: &str,
+        resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
+    ) -> Parsed<Self> {
+        Parser::compile(source, resolve, Mode::Expression)
+    }
+
+    /// Compiles an interpolation using the same resolver as [`Self::compile_expr_with_access`].
+    pub fn compile_template_with_access(
+        source: &str,
+        resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
+    ) -> Parsed<Self> {
+        Parser::compile(source, resolve, Mode::Template)
+    }
+
+    /// Creates an expression for an already-resolved path.
+    pub fn from_path_access(access: PathAccess<PathId>) -> Self {
+        match access.channel {
+            Some(channel) => Self::stack(smallvec![Path(access.base), Channel(channel)]),
+            None => Direct(access.base),
+        }
+    }
+
+    /// Returns the access encoded by a single path or resolved vector component.
+    pub fn path_access(&self) -> Option<PathAccess<PathId>> {
+        match self {
+            Direct(base) => Some(PathAccess::whole(*base)),
+            StackOps(code) => match code.0.ops.as_slice() {
+                [Path(base), Channel(channel)] => Some(PathAccess {
+                    base: *base,
+                    channel: Some(*channel),
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Lists static path reads, including accesses inside interpolations and
+    /// localization operands. Dynamic indexing reads the base path. An access
+    /// may appear more than once if the expression reads it repeatedly.
+    pub fn path_accesses(&self) -> impl Iterator<Item = PathAccess<PathId>> + use<> {
+        let mut accesses = SmallVec::<[_; 4]>::new();
+        self.collect_path_accesses(&mut accesses);
+        accesses.into_iter()
+    }
+
+    fn collect_path_accesses(&self, accesses: &mut SmallVec<[PathAccess<PathId>; 4]>) {
+        let ops = match self {
+            Direct(path) => {
+                accesses.push(PathAccess::whole(*path));
+                return;
+            }
+            Format(code) | StackOps(code) => &code.0.ops,
+            Localize { args, .. } => {
+                accesses.push(PathAccess::whole(PathId::LOCALE_REV));
+                &args.program.ops
+            }
+        };
+        for (index, op) in ops.iter().enumerate() {
+            match op {
+                Path(base) => accesses.push(PathAccess {
+                    base: *base,
+                    channel: match ops.get(index + 1) {
+                        Some(Channel(channel)) => Some(*channel),
+                        _ => None,
+                    },
+                }),
+                Nested(expr) => expr.collect_path_accesses(accesses),
+                _ => {}
+            }
+        }
+    }
+
+    /// Lists string literals and whole paths that can supply the expression result.
+    /// Branch conditions and operands consumed by other operations are discarded.
+    pub(crate) fn action_results(&self) -> ActionResults<'_> {
+        let ops = match self {
+            Direct(path) => return smallvec![ActionResult::Path(*path)],
+            StackOps(code) => &code.0.ops,
+            Format(_) | Localize { .. } => return SmallVec::new(),
+        };
+        let mut stack = SmallVec::<[ActionResults<'_>; 8]>::new();
+        let mut joins = FxHashMap::<usize, ActionResults<'_>>::default();
+        for (cursor, op) in ops.iter().enumerate() {
+            if let Some(results) = joins.remove(&cursor) {
+                stack.last_mut().expect("branch result").extend(results);
+            }
+            let result = match op {
+                Path(path) => smallvec![ActionResult::Path(*path)],
+                Literal(Str(name)) => smallvec![ActionResult::Name(name)],
+                Literal(_) => SmallVec::new(),
+                Nested(expr) => expr.action_results(),
+                JumpIfFalse(_) => {
+                    stack.pop();
+                    continue;
+                }
+                Jump(target) | JumpIfNotNull(target) => {
+                    // Both paths share the stack prefix. Save the result that jumps
+                    // ahead, then continue through the alternative at the same depth.
+                    let results = stack.pop().expect("branch result");
+                    if !results.is_empty() {
+                        joins.entry(*target).or_default().extend(results);
+                    }
+                    continue;
+                }
+                op => {
+                    stack.truncate(stack.len() - op.arity());
+                    SmallVec::new()
+                }
+            };
+            stack.push(result);
+        }
+        let mut results = stack.pop().unwrap_or_default();
+        results.extend(joins.remove(&ops.len()).into_iter().flatten());
+        results
+    }
+
+    /// Localizes a literal key with no attributes or arguments.
+    pub fn localize_literal(key: impl Into<SmolStr>) -> Self {
+        Localize {
+            key: key.into(),
+            attr: None,
+            args: Default::default(),
+            fallback: None,
+        }
+    }
+
+    /// Reports a statically known result kind, when available. An operation with
+    /// a known kind can still evaluate to `Null` for missing or invalid operands.
+    pub fn static_kind(
+        &self,
+        mut declared_kind: impl FnMut(PathId) -> Option<ValueKind>,
+    ) -> Option<ValueKind> {
+        self.infer_kind(&mut declared_kind)
+    }
+
+    fn infer_kind(
+        &self,
+        declared_kind: &mut impl FnMut(PathId) -> Option<ValueKind>,
+    ) -> Option<ValueKind> {
+        let ops = match self {
+            Direct(path) => return declared_kind(*path),
+            Format(_) | Localize { .. } => return Some(ValueKind::Str),
+            StackOps(code) => &code.0.ops,
+        };
+        let mut stack = SmallVec::<[Option<ValueKind>; 8]>::new();
+        let mut joins = FxHashMap::<usize, Option<ValueKind>>::default();
+        for (cursor, op) in ops.iter().enumerate() {
+            if let Some(other) = joins.remove(&cursor) {
+                let kind = stack.last_mut()?;
+                *kind = common_kind(*kind, other);
+            }
+            let kind = match op {
+                Path(path) => declared_kind(*path),
+                Literal(value) => Some(value.into()),
+                Nested(expr) => expr.infer_kind(declared_kind),
+                JumpIfFalse(_) => {
+                    stack.pop()?;
+                    continue;
+                }
+                Jump(target) | JumpIfNotNull(target) => {
+                    // Both branches have the same stack prefix and supply one result.
+                    let kind = stack.pop()?;
+                    if !matches!(op, JumpIfNotNull(_)) || kind != Some(ValueKind::Null) {
+                        joins
+                            .entry(*target)
+                            .and_modify(|other| *other = common_kind(*other, kind))
+                            .or_insert(kind);
+                    }
+                    continue;
+                }
+                op => {
+                    let start = stack.len().checked_sub(op.arity())?;
+                    let kind = op.result_kind(&stack[start..]);
+                    stack.truncate(start);
+                    kind
+                }
+            };
+            stack.push(kind);
+        }
+        let kind = stack.pop()?;
+        joins
+            .remove(&ops.len())
+            .map_or(kind, |other| common_kind(kind, other))
     }
 
     pub(crate) fn coalesce(primary: Self, fallback: Self) -> Self {
@@ -171,7 +381,7 @@ impl CompiledExpr {
                 ..
             } => {
                 *text = fallback.map(SmolStr::new);
-                &mut args.0.ops
+                &mut args.program.ops
             }
         };
         for op in ops {
@@ -186,7 +396,7 @@ impl CompiledExpr {
         let (ops, base) = match self {
             Direct(path) => return path_cost(*path),
             Format(code) | StackOps(code) => (&code.0.ops, 0usize),
-            Localize { args, .. } => (&args.0.ops, 1),
+            Localize { args, .. } => (&args.program.ops, 1),
         };
         ops.iter().fold(base, |sum, op| {
             sum.saturating_add(match op {
@@ -209,11 +419,16 @@ impl CompiledExpr {
             } => Localize {
                 key: key.clone(),
                 attr: attr.clone(),
-                args: Box::new(LocalizeArgs(Program::pack(
-                    args.0.operands(map),
-                    args.0.names.clone(),
-                    true,
-                ))),
+                args: Box::new(LocalizeArgs {
+                    program: Program::pack(
+                        args.program.operands(map),
+                        args.program.names.clone(),
+                        true,
+                    ),
+                    domain: args.domain.clone(),
+                    context: args.context.clone(),
+                    has_plural: args.has_plural,
+                }),
                 fallback: fallback.clone(),
             },
         }
@@ -248,6 +463,10 @@ impl CompiledExpr {
             Ok(value)
         };
     }
+}
+
+fn common_kind(left: Option<ValueKind>, right: Option<ValueKind>) -> Option<ValueKind> {
+    left.filter(|&left| Some(left) == right)
 }
 
 fn selects(ops: &[ExprOp], path: PathId) -> bool {
@@ -320,13 +539,18 @@ impl EvalScratch {
                         return Err(fmt::Error);
                     }
                     self.localized.clear();
+                    let (values, extra) = values.split_at(args.program.names.len());
                     let request = L10nRequest {
                         key,
                         attr: attr.as_deref(),
-                        args: &args.0.names,
+                        domain: args.domain.as_deref(),
+                        context: args.context.as_deref(),
+                        plural: extra.first(),
+                        names: &args.program.names,
                         values,
                     };
-                    let translated = host.format(&request, &mut self.localized);
+                    let translated = request.plural.is_none_or(|value| number(value).is_some())
+                        && host.format(&request, &mut self.localized);
                     self.stack.truncate(stack_base);
                     let result = translated.then(|| {
                         BoundedText {
@@ -534,15 +758,5 @@ mod tests {
             expr.evaluate(&[Null, I64(0), I64(4)], None, &mut scratch, None),
             I64(0)
         );
-    }
-
-    #[test]
-    fn preserves_dotted_write_target_as_one_lexical_path() {
-        let target = CompiledExpr::compile_binding_target("{transform.pos.x}", |path| {
-            assert_eq!(path, "transform.pos.x");
-            PathId(1)
-        })
-        .unwrap();
-        assert_eq!(target.direct_path(), Some(PathId(1)));
     }
 }

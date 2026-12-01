@@ -17,6 +17,68 @@ impl PathId {
     pub const LOCALE_REV: Self = Self(0);
 }
 
+/// A zero-based component of a `Vec2`, `Vec3`, or `Vec4` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VectorChannel {
+    X,
+    Y,
+    Z,
+    W,
+}
+
+impl VectorChannel {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::X),
+            1 => Some(Self::Y),
+            2 => Some(Self::Z),
+            3 => Some(Self::W),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            "z" => Some(Self::Z),
+            "w" => Some(Self::W),
+            _ => None,
+        }
+    }
+
+    /// Reads a finite component as `UiValue::F64`.
+    pub fn project(self, vector: &UiValue) -> Option<UiValue> {
+        let value = *vector.as_vector()?.get(self.index())?;
+        value.is_finite().then_some(UiValue::F64(f64::from(value)))
+    }
+
+    /// Replaces one component of the supplied vector with a finite numeric scalar.
+    pub fn merge(self, vector: &UiValue, scalar: &UiValue) -> Option<UiValue> {
+        let value = match scalar {
+            UiValue::I64(value) => *value as f32,
+            UiValue::F64(value) => *value as f32,
+            _ => return None,
+        };
+        if !value.is_finite() {
+            return None;
+        }
+        let mut updated = vector.clone();
+        let components: &mut [f32] = match &mut updated {
+            UiValue::Vec2(values) => values,
+            UiValue::Vec3(values) => values,
+            UiValue::Vec4(values) => values,
+            _ => return None,
+        };
+        *components.get_mut(self.index())? = value;
+        Some(updated)
+    }
+}
+
 /// Value shared by action payloads, bindings, and the reflection bridge.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum UiValue {
@@ -104,6 +166,16 @@ value_accessors! {
 }
 
 impl UiValue {
+    /// Borrows the components of a `Vec2`, `Vec3`, or `Vec4` value.
+    pub fn as_vector(&self) -> Option<&[f32]> {
+        match self {
+            Self::Vec2(values) => Some(values),
+            Self::Vec3(values) => Some(values),
+            Self::Vec4(values) => Some(values),
+            _ => None,
+        }
+    }
+
     pub fn as_list(&self) -> Option<&[Self]> {
         match self {
             Self::List(values) => Some(values),

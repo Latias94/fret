@@ -29,7 +29,7 @@ style ".app-select-option:hover" { bg $surface.elevated; }
 style ".app-select-option:selected" { bg $accent.subtle; }
 style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 2; }
 
-template Select {
+export template Select {
     param label "Option"
     param value
     param options

@@ -81,6 +81,84 @@ where
 }
 
 #[test]
+fn domains_group_catalogs_and_expose_context_and_plural_to_both_resolvers() {
+    let primary = r#"
+items = { $context ->
+    [toolbar] { $count ->
+        [9007199254740993] Exact count
+        [one] One item
+       *[other] { $count } items
+    }
+   *[other] All items
+}
+"#;
+    let fallback = r#"
+items =
+    .short = { detail }
+detail = { $context } / { $count }
+"#;
+    let mut localizer = FluentLocalizer::new(catalog(
+        "fr",
+        "items = Default domain\n    .short = Default attribute\ndefault-only = Default pattern",
+    ));
+    let mut primary = catalog("fr", primary);
+    primary.set_use_isolating(false);
+    let mut fallback = FluentCatalog::with_full_resolver("en", [fallback]).unwrap();
+    fallback.set_use_isolating(false);
+    assert_eq!(localizer.revision(), 0);
+    localizer.set_domain("inventory", primary, [fallback]);
+    assert_eq!(localizer.revision(), 1);
+    assert_eq!(localizer.locale(), "fr");
+
+    let probe = Observe(|request: &L10nRequest<'_>, out: &mut String| {
+        out.reserve(64);
+        let allocations = allocation_counter::measure(|| assert!(localizer.format(request, out)));
+        assert_eq!(allocations.count_total, 0);
+        true
+    });
+    for (number, expected) in [
+        (UiValue::I64(9_007_199_254_740_993), "Exact count"),
+        (UiValue::I64(1), "One item"),
+        (UiValue::F64(1.25), "One item"),
+        (UiValue::F64(2.25), "2.25 items"),
+    ] {
+        assert_eq!(
+            evaluate(
+                &probe,
+                "t('items', domain='inventory', context='toolbar', plural=amount, count=0)",
+                &[UiValue::Null, UiValue::Null, number],
+            ),
+            UiValue::from(expected)
+        );
+    }
+    for (source, expected) in [
+        ("t('items')", "Default domain"),
+        (
+            "t('items', domain='inventory', context='other', plural=2)",
+            "All items",
+        ),
+        (
+            "t('items', domain='inventory', attr='short', context='toolbar', plural=2)",
+            "toolbar / 2",
+        ),
+        (
+            "t('items', domain='unknown', fallback='Unknown domain')",
+            "Unknown domain",
+        ),
+        (
+            "t('default-only', domain='inventory', fallback='Missing pattern')",
+            "Missing pattern",
+        ),
+    ] {
+        assert_eq!(
+            evaluate(&localizer, source, &[]),
+            UiValue::from(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn compiled_patterns_match_fluent_bundle() {
     for locale in ["en-GB", "ar", "pl-PL", "pt-PT", "pt-BR"] {
         let localizer = FluentLocalizer::new(catalog(locale, COMMON));

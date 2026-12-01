@@ -90,10 +90,14 @@ pub(crate) fn marker_dependencies<'a>(
                     AuthoredMarkerEvent::Cue(cue) => MarkerDependency::Asset(ManifestEntry {
                         name: cue.cue.0,
                         span,
+                        channel: None,
+                        instance_local: false,
                     }),
                     AuthoredMarkerEvent::Emit(name) => MarkerDependency::Action(ManifestEntry {
                         name: name.as_ref().into(),
                         span,
+                        channel: None,
+                        instance_local: false,
                     }),
                 })
             })

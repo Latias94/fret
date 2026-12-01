@@ -30,7 +30,7 @@ style ".studio-status-metric" {
     wrap #false
 }
 
-template "StatusBar" {
+export template "StatusBar" {
     param label "Ready"
     param metric ""
     param tone "neutral"

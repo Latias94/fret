@@ -29,13 +29,13 @@ style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.pri
 style ".app-checkbox-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
 style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }
 
-template Checkbox {
+export template Checkbox {
     param checked
     param label "Show grid"
     toggle id=checkbox part=control class=app-checkbox role=checkbox labelled-by="#checkbox-label" bind:checked="{checked}" ...rest {
-        box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{checked != false}" {
-            if "{checked != false}" id=checkbox-mark-visible {
-                icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
+        box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{$self.checked != false}" {
+            if "{$self.checked != false}" id=checkbox-mark-visible {
+                icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{$self.checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
             }
         }
         text id=checkbox-label part=label class=app-checkbox-label value="{label}" pointer-filter=ignore-tree

@@ -308,6 +308,9 @@ impl UiTree {
         }
         self.layers_changed(id);
         let trapping = layer.kind.traps_focus();
+        if trapping || layer.block_shortcuts {
+            self.cancel_key_chord(surface);
+        }
         if trapping && self.is_available(id) {
             for seat in seats {
                 let focused = layer
@@ -399,6 +402,9 @@ impl UiTree {
         if old.occlude != layer.occlude || old.block_shortcuts != layer.block_shortcuts {
             self.invalidate_pointer_geometry();
         }
+        if old.block_shortcuts != layer.block_shortcuts {
+            self.cancel_key_chord(surface);
+        }
         Ok(true)
     }
     /// Registers an initially closed layer without presenting it or moving focus.
@@ -449,6 +455,9 @@ impl UiTree {
         let root = self.layers.open[index].layer.root;
         let surface = self.layers.open[index].surface;
         let blocking = self.layer_is_blocking(surface, root, false);
+        if blocking {
+            self.cancel_key_chord(surface);
+        }
         let affected: SmallVec<[_; 1]> = self
             .focus_seats()
             .filter(|&seat| {
@@ -571,7 +580,6 @@ impl UiTree {
         self.invalidate_affines();
         let dirty = DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y;
         self.invalidate(root, dirty, InvalidationCause::Interaction);
-        self.reset_key_chord();
     }
 
     fn layer_is_blocking(&self, surface: NodeId, root: NodeId, starting_exit: bool) -> bool {
@@ -620,7 +628,9 @@ impl UiTree {
                     });
                 }
             }
-            self.reset_key_chord();
+            if blocking {
+                self.cancel_key_chord(surface);
+            }
         }
         self.restore_layer_focus(recoveries, |tree, id| !inside(tree, id));
     }

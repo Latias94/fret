@@ -328,7 +328,9 @@ impl UiTree {
                 return false;
             }
             self.write_binding(id, "value").is_some_and(|binding| {
-                self.emit_action(binding.action(id, EditMode::Absolute(value), EditPhase::Commit, ChangeSource::Programmatic));
+                self.with_input_origin(root, SeatId::PRIMARY, |tree| {
+                    tree.emit_path_edit(id, binding.path, EditMode::Absolute(value), EditPhase::Commit, ChangeSource::Programmatic);
+                });
                 true
             })
         };
@@ -377,10 +379,8 @@ impl UiTree {
             A::SCROLL_DOWN => self.step_semantic_scroll(id, [0.0, 1.0], scroll),
             A::SCROLL_LEFT => self.step_semantic_scroll(id, [-1.0, 0.0], scroll),
             A::SCROLL_RIGHT => self.step_semantic_scroll(id, [1.0, 0.0], scroll),
-            A::SHOW_CONTEXT_MENU => self.context_menu_anchor(root, id).is_some_and(|point| {
-                self.with_input_origin(root, SeatId::PRIMARY, |tree| {
-                    tree.trigger_context_menu(target, ChangeSource::Programmatic, Some(point))
-                })
+            A::SHOW_CONTEXT_MENU => self.with_input_origin(root, SeatId::PRIMARY, |tree| {
+                tree.trigger_context_menu_for_target(target, id, ChangeSource::Programmatic, None)
             }),
             A::BLUR => {
                 self.clear_focus_for_seat(SeatId::PRIMARY);
@@ -474,7 +474,7 @@ impl UiTree {
 
     fn semantic_context_menu_owner(&self, id: NodeId, root: Option<NodeId>) -> Option<NodeId> {
         for node in self.ancestors(id) {
-            if self.event_action(node, &EventKind::ContextMenu).is_some() {
+            if self.has_node_event(node, &EventKind::ContextMenu) {
                 return Some(node);
             }
             if root == Some(node)
@@ -512,7 +512,7 @@ impl UiTree {
         let kind = self.kind(id)?;
         let mut node = self.authored_semantics(id).cloned().unwrap_or_default();
         node.flags = flags;
-        let click = self.event_action(id, &EventKind::Click).is_some();
+        let click = self.has_node_event(id, &EventKind::Click);
         let config = self.text_edit(id).and_then(TextEditState::config);
         let input = config.is_some();
         if config.is_some_and(|config| config.multiline)

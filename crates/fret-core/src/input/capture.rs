@@ -1,8 +1,8 @@
 use bitflags::bitflags;
 
 use super::{
-    ActionId, Capture, ChangeSource, InputResponse, PointerButton, PointerCapture, PointerId,
-    PointerInput, PointerPhase,
+    ActionId, Capture, CaptureMode, ChangeSource, InputResponse, PointerButton, PointerCapture,
+    PointerId, PointerInput, PointerPhase,
 };
 use crate::{NodeId, UiTree, behaviors::Interaction};
 
@@ -210,7 +210,7 @@ impl UiTree {
                         at,
                         velocity: [0.0; 2],
                     })),
-                    edit: false,
+                    mode: CaptureMode::Pointer,
                 }),
             );
             return Some(InputResponse::routed(Some(target), true));

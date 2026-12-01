@@ -35,7 +35,7 @@ style ".studio-property-action:hover" { bg $surface.hover; }
 style ".studio-property-action:active" { bg $surface.pressed; }
 style ".studio-property-action:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
-template "PropertyRow" {
+export template "PropertyRow" {
     param label "Property"
     param label_width "34%"
     param overridden #false
@@ -117,7 +117,7 @@ style ".studio-property-choice" {
 }
 style ".studio-property-choice:disabled" { color $text.disabled; }
 
-template "ColorField" {
+export template "ColorField" {
     param label "Color"
     param swatch $accent.primary
     param caption "Edit color"
@@ -134,7 +134,7 @@ template "ColorField" {
     }
 }
 
-template "AssetReferenceField" {
+export template "AssetReferenceField" {
     param label "Asset"
     param reference ""
     param placeholder "Choose asset..."

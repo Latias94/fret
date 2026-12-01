@@ -478,7 +478,18 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     use crate::dock::{Dockspace, HostWindowId, PresentationReceipt};
     use crate::session::window::SurfaceCoordinates;
     use accesskit::{Action, ActionRequest, NodeId as AccessId, Role};
-    use fret_core::{PointerButton, input::PointerCapture};
+    use fret_core::{
+        ActionId, ChangeSource, PointerButton, SeatId, UiAction, input::PointerCapture,
+    };
+
+    #[derive(Default)]
+    struct ActionLog(Vec<(SurfaceId, UiAction)>);
+
+    impl HostApp for ActionLog {
+        fn unhandled_action(&mut self, surface: SurfaceId, action: UiAction) {
+            self.0.push((surface, action));
+        }
+    }
 
     let (mut ui, mut app, input) = fixture();
     let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
@@ -505,6 +516,7 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     consumers[0].publish(&mut bridges[0], Some(&mut ui), coordinates);
     consumers[1].publish(&mut bridges[1], None, coordinates);
     let old_tree = ui.tree_id;
+    let origin = ui.surface_origin();
     let root_id = AccessId(ui.tree.semantics_id(ui.root));
     assert_eq!(
         consumers[0].tree().state().focus().unwrap().locate(),
@@ -512,16 +524,38 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     );
     assert_eq!(consumers[1].tree().state().root().child_ids().len(), 0);
 
+    ui.tree.emit_trigger(
+        ui.root,
+        ActionId(8),
+        None,
+        ChangeSource::Programmatic,
+        SeatId::PRIMARY,
+    );
     assert!(
         dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
             .is_some()
     );
     consumers[0].publish(&mut bridges[0], None, coordinates);
     ui.suspend_for_transfer();
+    assert_eq!(dock.window(SURFACE), Some(destination));
+    assert_eq!(ui.surface_origin(), origin);
+    let mut delivered = ActionLog::default();
+    let mut response = InputResponse::default();
+    drain_actions(
+        &mut delivered,
+        &mut ClipboardService::default(),
+        SURFACE,
+        &mut ui,
+        None,
+        &mut response,
+    );
+    assert!(
+        matches!(delivered.0.as_slice(), [(SURFACE, UiAction::Trigger { action: ActionId(8), surface, .. })] if *surface == origin)
+    );
     assert_eq!(ui.tree.focused(), Some(ui.root));
     assert!(!ui.tree.window_has_focus(ui.root));
     assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
-    assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
+    assert_eq!(response.pointer_lock, Some(false));
     let source_root = consumers[0].tree().state().root();
     assert_eq!(source_root.role(), Role::Window);
     assert_eq!(source_root.child_ids().len(), 0);
@@ -552,7 +586,9 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     );
     assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(old_tree)));
     assert!(ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(new_tree)));
-    assert_eq!(ui.tree.drain_actions().count(), 1);
+    assert!(
+        matches!(ui.tree.pending_actions(), [UiAction::Trigger { action: ActionId(7), surface, .. }] if *surface == origin)
+    );
 }
 
 #[derive(Default)]

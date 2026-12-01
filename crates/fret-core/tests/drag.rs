@@ -253,6 +253,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
             payload: payload(),
             zone: DropZone::After,
             source_kind: ChangeSource::Pen,
+            surface: tree.surface_origin(root),
         }]
     );
     let cues = tree.drain_cues().collect::<Vec<_>>();
@@ -355,6 +356,7 @@ fn transferred_drag_accepts_a_target_with_the_same_node_id() {
             payload: payload(),
             zone: DropZone::Inside,
             source_kind: ChangeSource::Pen,
+            surface: receiver.surface_origin(destination),
         }]
     );
     assert_eq!(motion(&mut origin, root, 75.0, 5.0).target, Some(hovered));

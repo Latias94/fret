@@ -32,13 +32,13 @@ style ".app-switch-track.checked" { bg $accent.primary; border-color $accent.pri
 style ".app-switch-track.mixed" { justify-content center; }
 style ".app-switch-thumb" { width 14; height 14; radius $radius.pill; }
 
-template Switch {
+export template Switch {
     param checked
     param label "Auto-save"
     toggle id=switch part=control class=app-switch role=switch labelled-by="#switch-label" bind:checked="{checked}" ...rest {
         text id=switch-label part=label class=app-switch-label value="{label}" pointer-filter=ignore-tree
-        box id=switch-track part=track class=app-switch-track class:checked="{checked == true}" class:mixed="{checked == null}" {
-            box id=switch-thumb part=thumb class=app-switch-thumb bg="{checked == true ? $text.on-accent : $text.muted}"
+        box id=switch-track part=track class=app-switch-track class:checked="{$self.checked == true}" class:mixed="{$self.checked == null}" {
+            box id=switch-thumb part=thumb class=app-switch-thumb bg="{$self.checked == true ? $text.on-accent : $text.muted}"
         }
     }
 }

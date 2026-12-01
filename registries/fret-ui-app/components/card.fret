@@ -16,7 +16,7 @@ style ".app-card-footer" { align-items center; justify-content end; flex-wrap wr
 style ".app-card-title" { color $text.primary; font-family $font.ui; font-size $font.size-lg; font-weight 500; }
 style ".app-card-description" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
-template Card {
+export template Card {
     param title "Workspace"
     param description ""
     box id=card part=root class=app-card ...rest {

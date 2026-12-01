@@ -3,7 +3,7 @@ style ".studio-inspector-section" {
     flex-direction "column"
     bg $surface.raised
 }
-style ".studio-panel-header" {
+export style ".studio-panel-header" {
     height $control.height
     flex-shrink 0
     align-items center
@@ -14,7 +14,7 @@ style ".studio-panel-header" {
     border-color $border.subtle
     bg $surface.elevated
 }
-style ".studio-panel-title" {
+export style ".studio-panel-title" {
     width 0
     flex-grow 1
     font-family $font.ui
@@ -37,7 +37,7 @@ style ".studio-inspector-toggle:hover" { bg $surface.hover; }
 style ".studio-inspector-toggle:active" { bg $surface.pressed; }
 style ".studio-inspector-toggle:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
-template "InspectorSection" {
+export template "InspectorSection" {
     param label "Inspector"
     param expanded
 

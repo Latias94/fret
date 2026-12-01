@@ -21,7 +21,7 @@ use crate::blueprint::{
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
-use crate::schema::{edge_targets, replacement_for};
+use crate::schema::{edge_targets, property_kind, replacement_for};
 use crate::store::{BindingExpr, DataStore, MountToken};
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
 use UiValue::{I64, Null};
@@ -235,13 +235,29 @@ fn state_priority(states: PseudoState) -> u8 {
 
 data_records! {
     [] pub(super) struct Rule {
-        pub(super) selector: Selector, pub(super) namespace: SmolStr, pub(super) properties: Vec<(Node, Option<Effect>)>,
+        pub(super) selector: Selector, pub(super) file: u32, pub(super) exported: bool,
+        pub(super) properties: Vec<(Node, Option<Effect>)>,
     }
     [Default] pub(super) struct Theme { pub(super) sheet: StyleSheet, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
     [Default] pub(super) struct StyleSheet {
         pub(super) rules: Vec<Rule>, ids: FxHashMap<SmolStr, Vec<usize>>, classes: FxHashMap<SmolStr, Vec<usize>>,
         tags: FxHashMap<SmolStr, Vec<usize>>, parts: FxHashMap<SmolStr, Vec<usize>>,
         attrs: FxHashMap<SmolStr, Vec<usize>>, universal: Vec<usize>,
+    }
+}
+
+impl Rule {
+    pub(super) fn visible_in(
+        &self,
+        program: &CompiledModule,
+        file: u32,
+        named_theme: bool,
+    ) -> bool {
+        self.file == file
+            || self.exported
+                && (program.visible_from(file, self.file)
+                    || named_theme
+                        && program.source.namespace(file) == program.source.namespace(self.file))
     }
 }
 
@@ -279,16 +295,14 @@ impl StyleSheet {
         &'a self,
         tag: &str,
         node: &super::NodeStyleState,
-        namespace: &str,
+        visible: impl Fn(&Rule) -> bool,
         out: &mut SmallVec<[(usize, &'a Rule); 8]>,
     ) {
         let begin = out.len();
         let mut visit = |ids: Option<&Vec<usize>>| {
             out.extend(ids.into_iter().flatten().filter_map(|&index| {
                 let rule = &self.rules[index];
-                ((rule.namespace == namespace || rule.selector.part.is_some())
-                    && rule.selector.matches(tag, node))
-                .then_some((index, rule))
+                (visible(rule) && rule.selector.matches(tag, node)).then_some((index, rule))
             }));
         };
         visit(node.selector_id.as_ref().and_then(|key| self.ids.get(key)));
@@ -320,8 +334,34 @@ impl StyleSheet {
         );
     }
 
+    pub(super) fn has_selector_attribute(
+        &self,
+        tag: &str,
+        name: &str,
+        visible: impl Fn(&Rule) -> bool,
+    ) -> bool {
+        self.rules.iter().any(|rule| {
+            visible(rule)
+                && (rule.selector.tag.is_empty() || rule.selector.tag == tag)
+                && rule.selector.attrs.iter().any(|(attr, _)| attr == name)
+        })
+    }
+
     pub(super) fn uses_rtl(&self) -> bool {
         self.rules.iter().any(|rule| rule.selector.rtl)
+    }
+}
+
+impl CompiledModule {
+    pub(super) fn has_visible_selector_attribute(&self, file: u32, tag: &str, name: &str) -> bool {
+        self.base
+            .sheet
+            .has_selector_attribute(tag, name, |rule| rule.visible_in(self, file, false))
+            || self.themes.values().any(|theme| {
+                theme
+                    .sheet
+                    .has_selector_attribute(tag, name, |rule| rule.visible_in(self, file, true))
+            })
     }
 }
 
@@ -331,6 +371,7 @@ impl Theme {
         source: &UiBlueprint,
         node: &Node,
         keyframes: &Keyframes,
+        custom_tags: &[CustomTagSpec],
     ) -> Result<()> {
         if node.tag != "style" {
             return self.add_token(source, node);
@@ -341,18 +382,27 @@ impl Theme {
         for (name, _) in &selector.attrs {
             validate_authored_name(name, node.span)?;
         }
-        let properties = node.children.iter().map(|node| {
-            validate_authored_name(&node.tag, node.span)?;
-            let effect = Effect::style(node, source, keyframes)?;
-            if effect.is_none() {
-                node.require_arg(0)?;
-            }
-            Ok((node.clone(), effect))
-        });
+        let properties = node
+            .children
+            .iter()
+            .map(|node| {
+                let name = canonical_property(&selector.tag, &node.tag);
+                validate_authored_name(name, node.span)?;
+                let effect = Effect::style(node, source, keyframes)?;
+                if effect.is_none() {
+                    if property_kind(&selector.tag, name, custom_tags).is_none() {
+                        return fail(node.span, format!("unknown style property `{}`", node.tag));
+                    }
+                    node.require_arg(0)?;
+                }
+                Ok((node.clone(), effect))
+            })
+            .collect::<Result<_>>()?;
         self.sheet.push(Rule {
             selector,
-            namespace: source.namespace(node.span.file_id).into(),
-            properties: properties.collect::<Result<_>>()?,
+            file: node.span.file_id,
+            exported: node.exported,
+            properties,
         });
         Ok(())
     }
@@ -443,19 +493,23 @@ pub(crate) fn coerce_kind(value: UiValue, kind: ValueKind) -> UiValue {
 }
 impl CustomTagSpec {
     accessors! {
-        pub(super) fn kind(self, name: &str) -> Option<ValueKind> = Some(self.props.iter().find(|prop| canonical_property(self.tag, prop.name) == name)?.kind);
+        pub(super) fn kind(self, name: &str) -> Option<ValueKind> = self.property(name)?.kind.value_kind();
     }
     pub(super) fn validate(&self, module: &CompiledModule, node: &Node) -> Result<()> {
         let tag = self.tag;
+        let authored = |name| {
+            let expected = canonical_property(tag, name);
+            node.entries
+                .iter()
+                .rfind(|entry| prop_name(tag, entry.field()).0 == expected)
+        };
         for &CustomPropSpec {
             name,
             kind,
             required,
         } in self.props
         {
-            let expected = canonical_property(tag, name);
-            let found = |entry: &&Entry| prop_name(tag, entry.field()).0 == expected;
-            if let Some(entry) = node.entries.iter().rfind(found) {
+            if let Some(entry) = authored(name) {
                 let bad_kind = |value| ValueKind::from(&coerce_kind(value, kind)) != kind;
                 if module
                     .expression(entry)
@@ -471,6 +525,11 @@ impl CustomTagSpec {
                 }
             } else if required {
                 return fail(node.span, format!("`{tag}` requires `{name}`"));
+            }
+        }
+        for prop in self.properties.iter().filter(|prop| prop.required) {
+            if authored(prop.name).is_none() {
+                return fail(node.span, format!("`{tag}` requires `{}`", prop.name));
             }
         }
         Ok(())
@@ -673,6 +732,7 @@ fn refresh_node_with_origin(
     effects.set_cues(tree, id, old_effects);
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut values = ActiveProps::new();
+    let mut proposed_part = None;
     let material = ordinary
         .iter()
         .position(|(name, _, _)| *name == "material")
@@ -698,6 +758,10 @@ fn refresh_node_with_origin(
         let _ = text.apply_property(name, &value);
         if let Some(expr) = expr {
             bindings.push((name.into(), expr, Some(value.clone())));
+        }
+        if name == "part" && value.as_str() != node.style.part.as_deref() {
+            let current = node.style.part.as_deref().map_or(Null, UiValue::from);
+            proposed_part = Some(std::mem::replace(&mut value, current));
         }
         values.push((name.into(), value));
     }
@@ -792,9 +856,11 @@ fn refresh_node_with_origin(
             tree.set_animation_for_seat(id, Some(animation), source_kind, seat);
         }
     }
-    store
-        .mount_changes_mut(mount)
-        .replace(id, values, effects_changed);
+    let changes = store.mount_changes_mut(mount);
+    changes.replace(id, values, effects_changed);
+    if let Some(value) = proposed_part {
+        changes.update_binding(id, "part", &value);
+    }
     store.replace_owned_bindings(tree, id, bindings, Some((mount, node.max_string_bytes)));
     if effects_changed {
         node.effects = (effects != empty).then(|| Box::new(effects));

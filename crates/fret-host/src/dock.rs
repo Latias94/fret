@@ -20,6 +20,7 @@ macro_rules! accessors {
 pub(crate) use {accessors, records};
 
 records! {
+    /// Logical surface identity retained across native window presentations.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     #[serde(transparent)]
     pub struct SurfaceId(pub u64);

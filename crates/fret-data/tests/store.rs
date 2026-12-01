@@ -5,8 +5,10 @@ use std::sync::{
 
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase,
-    InputEvent, NodeKind, NodeStyle, SeatId, UiAction, UiTree, ValueEdit, WriteBinding,
+    InputEvent, NodeKind, NodeStyle, PointerButton, PointerId, SeatId, UiAction, UiTree, ValueEdit,
+    WriteBinding,
     behaviors::{Layer, LayerKind},
+    input::PointerCapture,
     layout::{Direction, Display, Length, SafeEdge},
 };
 use fret_data::{
@@ -390,6 +392,10 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     assert_eq!(store.origin(token), Some(PathOrigin::Token));
     let edit = |path, value, phase| UiAction::SetPath {
         source: node,
+        surface: tree.surface_origin(node),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path,
         mode: EditMode::Absolute(value),
         phase,
@@ -403,9 +409,10 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
         payload: None,
         source_kind: ChangeSource::Keyboard,
         seat: fret_core::SeatId::PRIMARY,
-        surface: node,
+        surface: tree.surface_origin(node),
         tx: fret_core::TransactionId(17),
         point: None,
+        command_context: None,
     };
     for action in [
         edit(local, UiValue::Null, EditPhase::Cancel),
@@ -475,6 +482,96 @@ fn relative_local_edits_use_one_baseline_and_respect_an_external_write() {
     edit(&mut tree, &mut store, EditPhase::Live, -1.0, start + 3);
     assert!(store.set(path, 42_i64.into()));
     edit(&mut tree, &mut store, EditPhase::Cancel, 0.0, 42);
+}
+
+#[test]
+fn retiring_a_local_channel_cancels_only_its_saved_edit() {
+    let source = r#"
+        state position: vec3 = "{initial}"
+        template Main {
+            if "{visible}" {
+                text_input id=editor bind:value="{position.y}"
+            }
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let initial = store.path("initial");
+    let visible = store.path("visible");
+    assert!(store.set(initial, UiValue::Vec3([1.0, 2.0, 3.0])));
+    assert!(store.set(visible, true.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let editor = tree.find_by_key(mount.root(), "editor").unwrap();
+    let position = store
+        .find_path(&mount.namespace().qualify("position"))
+        .unwrap();
+    let path = mount.write_binding(editor, "value").unwrap().path;
+    let root = mount.root();
+    tree.with_input_origin(root, SeatId(3), |tree| {
+        tree.emit_path_edit(
+            editor,
+            path,
+            EditMode::Absolute(2.0.into()),
+            EditPhase::Begin,
+            ChangeSource::Gamepad,
+        );
+    });
+    assert!(store.drain_actions(&mut tree).is_empty());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.with_input_origin(other, SeatId(5), |tree| {
+        tree.emit_path_edit(
+            editor,
+            path,
+            EditMode::Absolute(100.0.into()),
+            EditPhase::Commit,
+            ChangeSource::Gamepad,
+        );
+    });
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(store.get(position), Some(&UiValue::Vec3([1.0, 2.0, 3.0])));
+    tree.with_input_origin(root, SeatId(3), |tree| {
+        tree.emit_path_edit(
+            editor,
+            path,
+            EditMode::Absolute(7.0.into()),
+            EditPhase::Live,
+            ChangeSource::Gamepad,
+        );
+    });
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(store.get(position), Some(&UiValue::Vec3([1.0, 7.0, 3.0])));
+
+    assert!(tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: editor,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    }));
+    assert!(store.set(position, UiValue::Vec3([42.0, 7.0, 3.0])));
+    assert!(store.set(visible, false.into()));
+    tree.with_input_origin(other, SeatId(5), |tree| mount.flush(tree, &mut store))
+        .unwrap();
+    assert!(tree.kind(editor).is_none());
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::SetPath {
+            phase: EditPhase::Cancel,
+            seat: SeatId(3),
+            ..
+        }]
+    ));
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(store.get(position), Some(&UiValue::Vec3([42.0, 2.0, 3.0])));
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(store.revision(path), None);
 }
 
 #[test]
@@ -587,6 +684,10 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
     let revision = store.revision(sibling);
     let action = UiAction::SetPath {
         source: name,
+        surface: tree.surface_origin(name),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path: projected,
         mode: EditMode::Absolute("edited".into()),
         phase: EditPhase::Commit,
@@ -860,6 +961,10 @@ fn non_finite_writes_are_rejected_at_every_numeric_leaf() {
     let node = UiTree::new();
     let action = UiAction::SetPath {
         source: Default::default(),
+        surface: node.surface_origin(Default::default()),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path,
         mode: EditMode::Absolute(f64::NAN.into()),
         phase: EditPhase::Commit,
@@ -940,6 +1045,10 @@ fn asset_paths_have_their_own_origin_and_never_route_ui_writes() {
     assert!(store.set(asset, "ready".into()));
     let action = UiAction::SetPath {
         source: Default::default(),
+        surface: tree.surface_origin(Default::default()),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path: asset,
         mode: EditMode::Absolute("wrong".into()),
         phase: EditPhase::Commit,

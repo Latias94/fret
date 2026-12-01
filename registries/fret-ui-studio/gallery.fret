@@ -1,5 +1,9 @@
 import "index.fret"
 
+key-context Outliner {
+    bind "F2" "fret-ui-studio.outliner.rename"
+}
+
 state "studio_x" 1.25
 state "studio_y" 0.0
 state "studio_z" -4.50
@@ -64,7 +68,7 @@ style ".studio-gallery-preview" {
     bg $surface.input
 }
 
-template "Gallery" {
+export template "Gallery" {
     box id=studio-gallery part=workspace class=studio-gallery {
         box id=masthead part=masthead class=studio-gallery-masthead {
             icon "M4 4h7v7H4z M13 4h7v7h-7z M4 13h7v7H4z M13 13h7v7h-7z" \
@@ -91,7 +95,7 @@ template "Gallery" {
         }
         box id=workspace-columns class=studio-gallery-workspace {
             box id=assets-column class=studio-gallery-sidebar {
-                use "TreeOutliner" id=scene-objects label="Scene objects" rows="{gallery.outliner}" \
+                use "TreeOutliner" id=scene-objects key-context=Outliner label="Scene objects" rows="{gallery.outliner}" \
                     selection="{gallery.outliner_selection}" expanded="{gallery.outliner_expanded}" view_height=96
                 use "AssetGrid" id=assets label="Asset library" tile_width=96 tile_height=60 view_height=132 {
                     slot default {
@@ -166,7 +170,7 @@ template "Gallery" {
                 }
             }
         }
-        use "LogConsole" id=scene-log label="Diagnostics" count="{gallery.log_count ?? '003'}" rows="{gallery.log}" view_height=72
+        use "LogConsole" id=scene-log key-context=LogConsole label="Diagnostics" count="{gallery.log_count ?? '003'}" rows="{gallery.log}" view_height=72
         use "StatusBar" id=scene-status label="Scene ready" metric="120 FPS  /  4.2 ms" tone="success"
     }
 }

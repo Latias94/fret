@@ -154,7 +154,8 @@ fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
     assert_eq!(tree.focused(), Some(row));
 
     tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(KeyStroke::logical(down.clone(), Modifiers::default())),
+        args: None,
+        chord: KeyChord::single(KeyStroke::logical(down.clone(), Modifiers::default())),
         context: None,
         action: ActionId(9),
         layer: 0,

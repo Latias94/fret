@@ -1,10 +1,11 @@
 use fret_core::{
-    EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    PathId, PointerButton, PointerId, UiAction, UiTree, UiValue,
+    ActiveInputDevice, EditMode, EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke,
+    Modifiers, NavDirection, NodeId, PathId, PointerButton, PointerId, SeatId, UiAction, UiTree,
+    UiValue,
 };
 use fret_core::{
     input::PointerPhase,
-    layout::ViewportMetrics,
+    layout::{LayoutPass, ViewportMetrics},
     paint::PaintCache,
     semantics::{
         SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsNode,
@@ -367,6 +368,106 @@ impl Form {
         }));
         self.flush();
     }
+}
+
+#[test]
+fn authored_toggles_follow_the_winning_checked_value_and_write_permission() {
+    let source = r#"
+        extern model.flag bool
+        extern model.mirror bool
+        style ".marker.filled" { opacity 0.25; }
+        template Control {
+            toggle bind:checked="{model.flag}" width=80 height=24 ...rest {
+                box class=marker class:filled="{$self.checked == true}" width=10 height=10
+            }
+        }
+        template Main {
+            box flex-direction=column {
+                box id=literal { use Control role=checkbox checked=#true; }
+                box id=one-way { use Control role=switch checked="{model.mirror}"; }
+                box id=two-way { use Control role=checkbox; }
+                toggle id=free width=80 height=24
+            }
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let [flag, mirror] = ["model.flag", "model.mirror"].map(|name| store.path(name));
+    assert!(store.set(flag, false.into()));
+    assert!(store.set(mirror, false.into()));
+    let mut mount = parse_blueprint(source)
+        .unwrap()
+        .compile(WIDGET_TAGS)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = mount.root();
+    let control = |name| tree.children(tree.find_by_key(root, name).unwrap())[0];
+    let [literal, one_way, two_way] = ["literal", "one-way", "two-way"].map(control);
+    let free = tree.find_by_key(root, "free").unwrap();
+    let mut widgets = Widgets::default();
+    let mut sync = |tree: &mut UiTree, store: &mut DataStore, widgets: &mut Widgets| {
+        mount.flush(tree, store).unwrap();
+        let delta = mount.take_delta(store);
+        widgets.sync_mount(tree, store, &mount, &delta);
+        widgets.sync_store(tree, store);
+    };
+    sync(&mut tree, &mut store, &mut widgets);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+
+    let checked = |tree: &UiTree, node| tree.semantic_flags(node).contains(F::CHECKED);
+    let indicator = |tree: &UiTree, node| tree.style(tree.children(node)[0]).unwrap().opacity;
+    let activate = |target| SemanticActionRequest {
+        target,
+        action: A::ACTIVATE,
+        numeric: None,
+    };
+    for (node, role, expected, opacity) in [
+        (literal, R::CheckBox, true, 0.25),
+        (one_way, R::Switch, false, 1.0),
+    ] {
+        let seat = SeatId(2);
+        assert_eq!(tree.semantic_node(node).unwrap().role, role);
+        assert!(tree.set_focus_for_seat(root, seat, node));
+        let _ = widgets.dispatch(
+            &mut tree,
+            root,
+            InputEvent::Confirm {
+                seat,
+                device: ActiveInputDevice::Gamepad,
+            },
+            Default::default(),
+        );
+        let _ = widgets.run_semantic_action(&mut tree, root, activate(node));
+        assert_eq!(checked(&tree, node), expected);
+        assert_eq!(indicator(&tree, node), opacity);
+        assert!(store.drain_actions(&mut tree).is_empty());
+    }
+    assert!(store.set(mirror, true.into()));
+    sync(&mut tree, &mut store, &mut widgets);
+    assert!(checked(&tree, one_way));
+    assert_eq!(indicator(&tree, one_way), 0.25);
+
+    assert!(widgets.run_semantic_action(&mut tree, root, activate(two_way)));
+    assert!(!checked(&tree, two_way));
+    let actions = store.drain_actions(&mut tree);
+    assert!(matches!(actions.as_slice(), [UiAction::SetPath {
+        path, mode: EditMode::Absolute(UiValue::Bool(true)), phase: EditPhase::Commit, ..
+    }] if *path == flag));
+    assert!(store.set(flag, true.into()));
+    sync(&mut tree, &mut store, &mut widgets);
+    assert!(checked(&tree, two_way));
+    assert!(widgets.run_semantic_action(&mut tree, root, activate(free)));
+    assert!(checked(&tree, free));
+    assert!(store.drain_actions(&mut tree).is_empty());
 }
 
 #[test]

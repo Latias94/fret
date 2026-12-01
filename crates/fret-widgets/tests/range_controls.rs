@@ -104,6 +104,7 @@ impl Ui {
                     mode: EditMode::Absolute(UiValue::F64(value)),
                     phase,
                     source_kind,
+                    ..
                 } => {
                     assert_eq!((source, actual_path), (id, path));
                     (phase, value, source_kind)
@@ -301,7 +302,8 @@ fn vertical_slider_keyboard_precedes_spatial_focus_and_respects_the_keymap() {
         assert_eq!(ui.tree.focused(), Some(id));
     }
     ui.tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(KeyStroke::logical(Home, Default::default())),
+        args: None,
+        chord: KeyChord::single(KeyStroke::logical(Home, Default::default())),
         context: None,
         action: ActionId(12),
         layer: 0,

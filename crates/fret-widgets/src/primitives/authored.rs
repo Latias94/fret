@@ -8,8 +8,9 @@ use fret_core::{
     TreeError, UiTree, UiValue, WriteBinding,
 };
 use fret_data::{
-    DataStore,
+    DataStore, ValueKind,
     patch::{CustomTagSpec, MountDelta, MountedBlueprint},
+    schema::{PartPlacement, PartSpec, PropSpec, PropType},
 };
 use smol_str::SmolStr;
 
@@ -21,10 +22,39 @@ use super::{
 };
 use super::{range::ScrollBarVisibility, store::ValueSlot};
 
+use PropType::{Bool, Enum, Scalar, Text, Value};
+
+const ORIENTATION: PropSpec = PropSpec::new("orientation", Enum(&["horizontal", "vertical"]));
+const NUMERIC_VALUE: PropSpec = PropSpec::new("value", Scalar);
+const NUMERIC_MIN: PropSpec = PropSpec::new("min", Scalar);
+const NUMERIC_MAX: PropSpec = PropSpec::new("max", Scalar);
+const NUMERIC_STEP: PropSpec = PropSpec::new("step", Scalar);
+
+const MENU_PROPS: &[PropSpec] = &[
+    PropSpec::new("value", Text),
+    PropSpec::new("menu-group", Text),
+];
+const MENU_PARTS: &[PartSpec] = &[
+    PartSpec::optional("trigger"),
+    PartSpec::required("popup"),
+    PartSpec::optional("label"),
+    PartSpec::optional("option"),
+    PartSpec::optional("check"),
+    PartSpec::optional("separator"),
+    PartSpec::optional("submenu"),
+];
+
 macro_rules! authored_tags {
-    ($($tag:literal => $kind:ident),+ $(,)?) => {
+    ($($tag:literal => $kind:ident, $props:expr, $parts:expr;)+) => {
         /// Opt-in tags for headless control attachment to authored `.fret` parts.
-        pub const WIDGET_TAGS: &[CustomTagSpec] = &[$(CustomTagSpec::new($tag, &[])),+, CustomTagSpec::new("modal", &[])];
+        pub const WIDGET_TAGS: &[CustomTagSpec] = &[
+            $(CustomTagSpec::new($tag, &[]).with_properties($props).with_parts($parts),)+
+            CustomTagSpec::new("modal", &[]).with_parts(&[
+                PartSpec::optional("trigger"),
+                PartSpec::required_with("popup", "trigger"),
+                PartSpec::optional("close"),
+            ]),
+        ];
 
         fn kind(tag: &str) -> Option<WidgetKind> {
             Some(match tag { $($tag => WidgetKind::$kind,)+ _ => return None })
@@ -32,8 +62,69 @@ macro_rules! authored_tags {
     };
 }
 
+authored_tags! {
+    "button" => Button, &[], &[];
+    "text_input" => TextInput, &[], &[];
+    "text_area" => TextInput, &[], &[];
+    "scroll_view" => ScrollView, &[], &[];
+    "drag_number" => DragNumber, &[
+        NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP,
+        PropSpec::new("integer", Bool),
+        PropSpec::new("drag-speed", Scalar),
+        PropSpec::new("precision", Value(ValueKind::I64)),
+        PropSpec::new("unit", Text),
+    ], &[
+        PartSpec::optional("input"), PartSpec::optional("handle"), PartSpec::optional("decrease"),
+        PartSpec::optional("increase"), PartSpec::optional("feedback"),
+    ];
+    "toggle" => Toggle, &[PropSpec::new("value", Bool)], &[];
+    "dropdown" => Dropdown, MENU_PROPS, MENU_PARTS;
+    "menu" => Dropdown, MENU_PROPS, MENU_PARTS;
+    "tabs" => Tabs, &[ORIENTATION, PropSpec::new("activation", Enum(&["automatic", "manual"]))], &[
+        PartSpec::optional("strip"), PartSpec::optional("tab"), PartSpec::optional("panel"),
+        PartSpec::optional("close"),
+    ];
+    "tree_view" => TreeView, &[
+        PropSpec::new("selection-mode", Enum(&["single", "multiple"])),
+        PropSpec::new("selection", Value(ValueKind::List)),
+        PropSpec::new("expanded", Value(ValueKind::List)),
+    ], &[
+        PartSpec::optional("row"), PartSpec::optional("row-group"), PartSpec::optional("children"),
+        PartSpec::optional("fold"), PartSpec::optional("label"),
+    ];
+    "viewport" => Viewport, &[], &[];
+    "slider" => Slider, &[NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP, ORIENTATION], &[
+        PartSpec::required("track").with_placement(PartPlacement::DirectChild),
+        PartSpec::required("thumb").with_placement(PartPlacement::DirectChildOrChildOf("track")),
+        PartSpec::optional("fill").with_placement(PartPlacement::DirectChildOrChildOf("track")),
+    ];
+    "split_pane" => SplitPane, &[
+        NUMERIC_VALUE, NUMERIC_STEP, ORIENTATION,
+        PropSpec::new("ratio", Scalar), PropSpec::new("reset-ratio", Scalar),
+        PropSpec::new("min-first", Scalar), PropSpec::new("min-second", Scalar),
+        PropSpec::new("max-first", Scalar), PropSpec::new("max-second", Scalar),
+    ], &[
+        PartSpec::at_least("pane", 2).with_placement(PartPlacement::DirectChild),
+        PartSpec::required("divider").with_placement(PartPlacement::DirectChild),
+    ];
+    "scroll_bar" => ScrollBar, &[
+        NUMERIC_VALUE, NUMERIC_STEP, ORIENTATION,
+        PropSpec::new("content-size", Scalar), PropSpec::new("viewport-size", Scalar),
+        PropSpec::new("min-thumb-length", Scalar),
+        PropSpec::new("visibility", Enum(&["scrolling", "hover", "always"])),
+    ], &[
+        PartSpec::required("track").with_placement(PartPlacement::DirectChild),
+        PartSpec::required("thumb").with_placement(PartPlacement::DirectChildOrChildOf("track")),
+        PartSpec::optional("viewport").with_placement(PartPlacement::DirectChild),
+    ];
+}
+
+fn is_widget_tag(tag: &str) -> bool {
+    kind(tag).is_some() || tag == "modal"
+}
+
 fn registered(mount: &MountedBlueprint, tag: &str) -> bool {
-    (kind(tag).is_some() || tag == "modal")
+    is_widget_tag(tag)
         && mount
             .module()
             .custom_tags()
@@ -41,21 +132,13 @@ fn registered(mount: &MountedBlueprint, tag: &str) -> bool {
             .any(|spec| spec.tag == tag)
 }
 
-authored_tags! {
-    "button" => Button,
-    "text_input" => TextInput,
-    "text_area" => TextInput,
-    "scroll_view" => ScrollView,
-    "drag_number" => DragNumber,
-    "toggle" => Toggle,
-    "dropdown" => Dropdown,
-    "menu" => Dropdown,
-    "tabs" => Tabs,
-    "tree_view" => TreeView,
-    "viewport" => Viewport,
-    "slider" => Slider,
-    "split_pane" => SplitPane,
-    "scroll_bar" => ScrollBar,
+fn part_boundary(mount: &MountedBlueprint, tag: &str) -> bool {
+    mount
+        .module()
+        .custom_tags()
+        .iter()
+        .find(|spec| spec.tag == tag)
+        .is_some_and(CustomTagSpec::is_part_boundary)
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +146,7 @@ pub(super) struct AuthoredWidgets {
     attached: HashMap<NodeId, Attachment>,
     owners: HashMap<NodeId, NodeId>,
     deferred_ranges: HashMap<NodeId, BTreeSet<NodeId>>,
+    pub(super) controlled_toggles: BTreeSet<NodeId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,7 +201,7 @@ impl Attachment {
             if let Some(part) = mount.part(node) {
                 parts.push((part.into(), node));
             }
-            if !registered(mount, tag) {
+            if !part_boundary(mount, tag) {
                 pending.extend(tree.children(node).iter().rev().copied());
             }
         }
@@ -143,6 +227,7 @@ impl Attachment {
 impl AuthoredWidgets {
     pub(super) fn forget(&mut self, node: NodeId) {
         self.deferred_ranges.remove(&node);
+        self.controlled_toggles.remove(&node);
         if let Some(attachment) = self.attached.remove(&node) {
             for (_, part) in attachment.parts {
                 if self.owners.get(&part) == Some(&node) {
@@ -155,6 +240,8 @@ impl AuthoredWidgets {
 
     pub(super) fn reconcile_removals(&mut self, tree: &UiTree) {
         self.attached.retain(|&root, _| tree.kind(root).is_some());
+        self.controlled_toggles
+            .retain(|&root| tree.kind(root).is_some());
         self.owners
             .retain(|&part, owner| tree.kind(part).is_some() && tree.kind(*owner).is_some());
         self.deferred_ranges.retain(|&mount, ranges| {
@@ -170,7 +257,7 @@ impl Widgets {
             .module()
             .custom_tags()
             .iter()
-            .any(|spec| kind(spec.tag).is_some() || spec.tag == "modal")
+            .any(|spec| is_widget_tag(spec.tag))
     }
 
     /// Attaches controllers to changed authored nodes. The mount must opt into change tracking.
@@ -241,6 +328,7 @@ impl Widgets {
         let Some(old) = self.authored.attached.remove(&root) else {
             return;
         };
+        self.authored.controlled_toggles.remove(&root);
         let controller = old.controller;
         self.cancel_number(tree, controller, ChangeSource::Programmatic);
         match self.controls.remove(&controller) {
@@ -249,7 +337,8 @@ impl Widgets {
             Some(Control::Range(mut range)) => {
                 let focus = range.focus_target(root);
                 tree.suspend_input(focus);
-                range.cancel_if_capture_lost(tree, root);
+                range.cancel_edit(tree, root);
+                tree.cancel_path_edits(root);
                 range.detach_parts(tree);
             }
             _ => {}
@@ -407,18 +496,27 @@ impl Widgets {
             }
             WidgetKind::Toggle => {
                 attach_focusable(tree, root, ControlKeys::empty());
-                let property = if mount.active_prop(store, root, "checked").is_some() {
+                let checked = mount.active_prop(store, root, "checked");
+                let path = binding(if checked.is_some() {
                     "checked"
                 } else {
                     "value"
+                });
+                let value = checked.or_else(|| mount.active_prop(store, root, "value"));
+                let value = if value.is_some() {
+                    self.authored.controlled_toggles.insert(root);
+                    value
+                } else {
+                    self.authored
+                        .controlled_toggles
+                        .remove(&root)
+                        .then_some(UiValue::Bool(false))
                 };
-                let value = prop(property);
-                let path = binding(property);
                 if let Some(Control::Toggle(toggle)) = self.controls.get_mut(&root) {
                     toggle.path = path;
                 } else {
                     let config = Toggle {
-                        checked: value == UiValue::Bool(true),
+                        checked: value == Some(UiValue::Bool(true)),
                         path,
                         indicators: None,
                     };
@@ -426,7 +524,9 @@ impl Widgets {
                 }
                 set_role(tree, root, SemanticsRole::CheckBox);
                 self.track_value(root, path);
-                if path.is_none() {
+                if let Some(value) = value
+                    && path.is_none()
+                {
                     let _ = self.set_value(tree, root, value);
                 }
             }

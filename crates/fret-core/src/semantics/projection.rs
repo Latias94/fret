@@ -93,7 +93,7 @@ impl SemanticsProjection<'_> {
 }
 
 fn context_menu(tree: &UiTree, id: NodeId, inherited: A) -> bool {
-    tree.event_action(id, &EventKind::ContextMenu).is_some()
+    tree.has_node_event(id, &EventKind::ContextMenu)
         || inherited.contains(A::SHOW_CONTEXT_MENU)
             && !tree
                 .styles

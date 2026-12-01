@@ -1,6 +1,9 @@
-//! Canonical property names and literal kinds shared by parsing and the cascade.
+//! Canonical descriptors shared by the compiler, authored widgets, and schema consumers.
+
+use fret_core::behaviors::MaterialParam;
 
 use crate::ValueKind;
+pub use crate::patch::TagSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropType {
@@ -12,6 +15,7 @@ pub enum PropType {
     Scalar,
     Asset,
     Enum(&'static [&'static str]),
+    Value(ValueKind),
 }
 
 impl PropType {
@@ -24,9 +28,249 @@ impl PropType {
             Self::Bool => Some(ValueKind::Bool),
             Self::Color => Some(ValueKind::Color),
             Self::Length => Some(ValueKind::Length),
+            Self::Value(kind) => Some(kind),
             _ => None,
         }
     }
+}
+
+/// An authored property and the kind of value consumed by its implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropSpec {
+    pub name: &'static str,
+    pub kind: PropType,
+    pub required: bool,
+}
+
+impl PropSpec {
+    pub const fn new(name: &'static str, kind: PropType) -> Self {
+        Self {
+            name,
+            kind,
+            required: false,
+        }
+    }
+}
+
+/// The allowed parent of a part within its owning controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PartPlacement {
+    Descendant,
+    DirectChild,
+    /// The controller itself or a direct child carrying the supplied part name.
+    DirectChildOrChildOf(&'static str),
+}
+
+/// A named part's cardinality and placement within its owning controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartSpec {
+    pub name: &'static str,
+    pub min_count: usize,
+    pub required_when: Option<&'static str>,
+    pub placement: PartPlacement,
+}
+
+impl PartSpec {
+    pub const fn optional(name: &'static str) -> Self {
+        Self::at_least(name, 0)
+    }
+
+    pub const fn required(name: &'static str) -> Self {
+        Self::at_least(name, 1)
+    }
+
+    pub const fn at_least(name: &'static str, min_count: usize) -> Self {
+        Self {
+            name,
+            min_count,
+            required_when: None,
+            placement: PartPlacement::Descendant,
+        }
+    }
+
+    /// Requires the part when the named companion part is present.
+    pub const fn required_with(name: &'static str, companion: &'static str) -> Self {
+        Self {
+            required_when: Some(companion),
+            ..Self::required(name)
+        }
+    }
+
+    pub const fn with_placement(mut self, placement: PartPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+}
+
+use PropType::*;
+
+macro_rules! general_properties {
+    ($($kind:expr => [$($name:literal),+ $(,)?]),+ $(,)?) => {
+        /// Properties that may be used with any authored tag.
+        pub const GENERAL_PROPS: &[PropSpec] = &[$($(PropSpec::new($name, $kind)),+),+];
+
+        fn general_kind(name: &str) -> Option<PropType> {
+            Some(match name {
+                $($($name)|+ => $kind,)+
+                _ => return None,
+            })
+        }
+    };
+}
+
+general_properties! {
+    Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio"],
+    Bool => [
+        "aria-expanded", "aria-invalid", "autofocus", "checked", "click-through-dismiss",
+        "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape",
+        "focusable", "hide-when-detached", "isolate-layer", "mirror-rtl", "open", "read-only",
+        "secret", "selected", "stop-propagation", "wrap", "when", "closable", "expanded",
+    ],
+    Text => [
+        "align-items", "anchor", "aria-label", "class", "cursor", "described-by", "fallback", "font-family",
+        "forward-focus", "grid-template-columns", "grid-template-rows", "id", "item-key", "key", "key-context",
+        "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up", "part",
+        "placement", "placement-size", "placeholder", "role", "test-id", "theme", "tooltip", "value",
+    ],
+    Color => [
+        "background", "border-color", "gradient-end", "gradient-start", "rim-color", "ring-color",
+        "scrim-color", "shadow-color", "text-color", "tint",
+    ],
+    Length => [
+        "column-gap", "font-size", "gap", "height", "hit-slop", "inset", "inset-bottom",
+        "inset-end", "inset-left", "inset-right", "inset-start", "inset-top", "letter-spacing",
+        "line-height", "margin", "margin-bottom", "margin-end", "margin-left", "margin-right",
+        "margin-start", "margin-top", "margin-x", "margin-y", "max-height", "max-width",
+        "min-height", "min-width", "padding", "padding-bottom", "padding-end", "padding-left",
+        "padding-right", "padding-start", "padding-top", "padding-x", "padding-y", "row-gap", "width",
+    ],
+    Scalar => [
+        "backdrop-blur", "border-bottom-width", "border-end-width", "border-left-width",
+        "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
+        "flex-shrink", "font-weight", "gradient-angle", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
+        "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left",
+        "radius-top-right", "ring-offset", "ring-width", "rotation", "scale-x", "scale-y", "shadow-blur",
+        "shadow-offset-x", "shadow-offset-y", "shadow-spread", "tab-index", "translate-x", "translate-y",
+        "z-index",
+    ],
+    Value(ValueKind::Vec2) => ["placement-point", "shadow-offset"],
+    Value(ValueKind::I64) => ["vertex-count"],
+    Asset => ["material"],
+    Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self"],
+    Enum(&["off", "polite", "assertive"]) => ["aria-live"],
+    Enum(&["src-over", "multiply", "screen", "additive"]) => ["blend-mode"],
+    Enum(&["solid", "dashed"]) => ["border-style"],
+    Enum(&["change", "blur", "enter"]) => ["commit"],
+    Enum(&["inherit", "ltr", "rtl"]) => ["direction"],
+    Enum(&["none", "flex", "grid"]) => ["display"],
+    Enum(&["row", "row-reverse", "column", "column-reverse"]) => ["flex-direction"],
+    Enum(&["wrap", "no-wrap", "wrap-reverse"]) => ["flex-wrap"],
+    Enum(&["normal", "italic"]) => ["font-style"],
+    Enum(&["normal", "tabular"]) => ["font-variant-numeric"],
+    Enum(&["start", "center", "end", "space-between", "space-around", "space-evenly"]) => ["justify-content"],
+    Enum(&["persistent", "popover", "menu", "modal", "tooltip"]) => ["layer"],
+    Enum(&["auto", "contain"]) => ["overscroll-behavior"],
+    Enum(&["pass", "stop", "ignore-self", "ignore-tree"]) => ["pointer-filter"],
+    Enum(&["relative", "absolute"]) => ["position"],
+    Enum(&["vertical", "horizontal", "both"]) => ["scroll-axis"],
+    Enum(&["start", "end", "left", "right", "center", "justify"]) => ["text-align"],
+    Enum(&["ltr", "rtl", "auto", "inherit"]) => ["text-direction"],
+    Enum(&["clip", "ellipsis"]) => ["text-overflow"],
+    Enum(&["top", "center", "bottom"]) => ["vertical-align"],
+}
+
+const TEXT_INPUT_PROPS: &[PropSpec] = &[
+    PropSpec::new("multiline", Bool),
+    PropSpec::new("primary-enter-submit", Bool),
+];
+const SPRITE_PROPS: &[PropSpec] = &[
+    PropSpec::new("texture", Asset),
+    PropSpec::new("uv", Value(ValueKind::Vec4)),
+    PropSpec::new("fit", Enum(&["fill", "contain", "cover"])),
+    PropSpec::new("nine-slice", Value(ValueKind::Vec4)),
+    PropSpec::new("inset-scale", Scalar),
+];
+
+/// Tags implemented by `fret-data` and `fret-core` without a widget registry.
+pub const BUILTIN_TAGS: &[TagSpec] = &[
+    TagSpec::new("box", &[]),
+    TagSpec::new("host_slot", &[]).with_properties(&[PropSpec {
+        name: "id",
+        kind: Text,
+        required: true,
+    }]),
+    TagSpec::new("button", &[]),
+    TagSpec::new("text", &[]).with_properties(&[PropSpec::new("selectable", Bool)]),
+    TagSpec::new("text_input", &[]).with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("text-input", &[]).with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("text_area", &[]).with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("text-area", &[]).with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("scroll_view", &[]),
+    TagSpec::new("scroll-view", &[]),
+    TagSpec::new("sprite", &[]).with_properties(SPRITE_PROPS),
+    TagSpec::new("nine_slice", &[]).with_properties(SPRITE_PROPS),
+    TagSpec::new("viewport", &[]).with_properties(&[
+        PropSpec::new("texture", Asset),
+        PropSpec::new("uv", Value(ValueKind::Vec4)),
+        PropSpec::new("interactive", Bool),
+    ]),
+    TagSpec::new("icon", &[]).with_properties(&[
+        PropSpec::new("icon-path", Text),
+        PropSpec::new("view-box", Text),
+        PropSpec::new("stroke-width", Scalar),
+        PropSpec::new("fill-rule", Enum(&["evenodd", "nonzero"])),
+        PropSpec::new("stroke-linecap", Enum(&["butt", "round", "square"])),
+        PropSpec::new("stroke-linejoin", Enum(&["miter", "round", "bevel"])),
+    ]),
+    TagSpec::new("custom", &[]),
+];
+
+/// Returns the kind of an authored property, including registered extension properties.
+/// An empty tag looks up properties shared by possible matches of a class or part selector.
+pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropType> {
+    let name = canonical_property(tag, name);
+    tag_property_kind(registered, tag, name)
+        .or_else(|| general_kind(name))
+        .or_else(|| tag_property_kind(BUILTIN_TAGS, tag, name))
+        .or_else(|| (tag.is_empty() && name == "text").then_some(Text))
+        .or_else(|| patterned_kind(name))
+}
+
+fn tag_property_kind(tags: &[TagSpec], tag: &str, name: &str) -> Option<PropType> {
+    tags.iter()
+        .filter(|spec| tag.is_empty() || spec.tag == tag)
+        .find_map(|spec| spec.property(name).map(|prop| prop.kind))
+}
+
+fn patterned_kind(name: &str) -> Option<PropType> {
+    if let Some(param) = name.strip_prefix("material-param.")
+        && MaterialParam::from_name(name).is_some()
+    {
+        return Some(if param.starts_with("float.") {
+            Scalar
+        } else {
+            Value(ValueKind::Vec4)
+        });
+    }
+    if name
+        .strip_prefix("class:")
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Some(Bool);
+    }
+    if name
+        .strip_prefix("on-")
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Some(Text);
+    }
+    if name
+        .strip_prefix("cue-")
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Some(Asset);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,48 +282,17 @@ pub struct PropSchema<'a> {
 
 impl<'a> PropSchema<'a> {
     pub fn lookup(tag: &str, name: &'a str) -> Self {
-        use PropType::*;
         let name = canonical_property(tag, name);
         let edge = edges(name);
         let kind = match name {
-            "mirror-rtl" | "isolate-layer" | "clip-children" | "secret" | "aria-expanded"
-            | "hide-when-detached" => Bool,
-            "background" | "text-color" | "tint" | "border-color" | "rim-color" | "ring-color"
-            | "shadow-color" | "gradient-start" | "gradient-end" | "scrim-color" => Color,
-            "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-            | "gap" | "row-gap" | "column-gap" | "hit-slop" | "font-size" | "line-height"
-            | "letter-spacing" => Length,
-            "ring-width" | "ring-offset" | "shadow-offset-x" | "shadow-offset-y"
-            | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
-            | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"
-            | "z-index" | "tab-index" | "translate-x" | "translate-y" | "scale-x" | "scale-y"
-            | "rotation" | "stroke-width" | "inset-scale" | "aspect-ratio" | "placement-inset" => {
-                Scalar
-            }
-            "material" | "texture" | "font" | "font-src" | "image" | "src" => Asset,
-            "display" => Enum(&["none", "flex", "grid"]),
-            "scroll-axis" => Enum(&["vertical", "horizontal", "both"]),
-            "pointer-filter" => Enum(&["pass", "stop", "ignore-self", "ignore-tree"]),
-            "font-variant-numeric" => Enum(&["normal", "tabular"]),
-            "vertical-align" => Enum(&["top", "center", "bottom"]),
-            "aria-live" => Enum(&["off", "polite", "assertive"]),
-            "direction" => Enum(&["inherit", "ltr", "rtl"]),
-            "fill-rule" => Enum(&["evenodd", "nonzero"]),
-            "stroke-linecap" => Enum(&["butt", "round", "square"]),
-            "stroke-linejoin" => Enum(&["miter", "round", "bevel"]),
-            "fit" => Enum(&["fill", "contain", "cover"]),
-            "flex-direction" => Enum(&["row", "row-reverse", "column", "column-reverse"]),
-            "align-self" => Enum(&["auto", "start", "center", "end", "stretch", "baseline"]),
-            "grid-template-columns" | "grid-template-rows" | "view-box" => Text,
-            "value" | "text" | "label" | "icon-path" | "font-family" | "locale" | "haptic"
-            | "class" | "id" | "item" | "key" | "commit" | "fallback" | "labelled-by"
-            | "described-by" | "aria-label" | "role" | "cursor" | "blend-mode" | "placeholder"
-            | "test-id" | "tooltip" => Text,
-            field if field.starts_with("on-") => Text,
+            "duration" | "delay" | "aspect-ratio" => Scalar,
+            // The asset manifest also collects URI-valued metadata on elements.
+            "font" | "font-src" | "image" | "src" => Asset,
+            "text" | "item" | "haptic" => Text,
             field if field.starts_with("cue-") => Asset,
-            _ if edge.is_some() => Length,
-            _ if scalar_edges(name).is_some() => Scalar,
-            _ => Any,
+            _ => property_kind(tag, name, &[])
+                .or_else(|| tag_property_kind(BUILTIN_TAGS, "", name))
+                .unwrap_or(Any),
         };
         Self { name, kind, edge }
     }

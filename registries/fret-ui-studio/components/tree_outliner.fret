@@ -34,7 +34,7 @@ style ".studio-outliner-label" {
     text-overflow ellipsis
 }
 
-template "TreeOutliner" {
+export template "TreeOutliner" {
     param label "Outliner"
     param rows #null
     param selection

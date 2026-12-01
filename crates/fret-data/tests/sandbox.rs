@@ -877,15 +877,12 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
         fret_core::semantics::SemanticsActions::SET_VALUE,
         value.clone()
     ));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: id,
-            path,
-            mode: EditMode::Absolute(value.clone()),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Programmatic,
-        }]
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::SetPath { source, path: target,
+        mode: EditMode::Absolute(actual), phase: EditPhase::Commit,
+        source_kind: ChangeSource::Programmatic, surface, channel: None, .. }]
+        if *source == id && *target == path && *surface == tree.surface_origin(mounted.root()) && *actual == value)
     );
     let edits = parse_blueprint(
         r##"template Main { text_input value=updated background="#ffffff" bg="#ff0000"; }"##,
@@ -1169,6 +1166,10 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
     for (size, allowed) in [(48, true), (49, false)] {
         let action = UiAction::SetPath {
             source,
+            surface: tree.surface_origin(mounted.root()),
+            seat: fret_core::SeatId::PRIMARY,
+            tx: fret_core::TransactionId(1),
+            channel: None,
             path,
             mode: EditMode::Absolute(UiValue::Str("x".repeat(size).into())),
             phase: EditPhase::Commit,
@@ -1179,7 +1180,7 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
 }
 
 #[test]
-fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
+fn a_literal_winner_revokes_the_sandbox_write_target() {
     use fret_core::semantics::SemanticsActions;
 
     for (name, declaration) in [("draft", "state draft original"), ("host.draft", "")] {
@@ -1197,50 +1198,18 @@ fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
         let path = store.path(if host { name } else { "mod.editor.draft" });
         let input = tree.children(mounted.root())[0];
         assert_eq!(tree.kind(input), Some(&NodeKind::Text("static".into())));
-        let queue = |tree: &mut UiTree, text: &str| {
-            let _ = tree.edit_semantic_value(
-                mounted.root(),
-                input,
-                SemanticsActions::SET_VALUE,
-                UiValue::Str(text.into()),
-            );
-        };
-        let large = "é".repeat(13);
-        assert!(
-            store
-                .route_action(
-                    tree.id(),
-                    UiAction::SetPath {
-                        source: input,
-                        path,
-                        mode: EditMode::Absolute(UiValue::Str(large.clone().into())),
-                        phase: EditPhase::Commit,
-                        source_kind: ChangeSource::Programmatic,
-                    }
-                )
-                .is_none()
-        );
-        queue(&mut tree, &large);
+        assert!(mounted.write_binding(input, "value").is_none());
+        assert!(!tree.edit_semantic_value(
+            mounted.root(),
+            input,
+            SemanticsActions::SET_VALUE,
+            "change".into()
+        ));
         assert!(store.drain_actions(&mut tree).is_empty());
-        if !host {
-            assert_eq!(store.get(path).and_then(UiValue::as_str), Some("original"));
-        }
-
-        queue(&mut tree, "allowed");
-        queue(&mut tree, &large);
-        assert!(tree.remove_subtree(input));
-        // Settling the store prunes its subscriptions before the action queue is drained.
-        store.flush(&mut tree);
-        let actions = store.drain_actions(&mut tree);
-        if host {
-            assert!(
-                matches!(actions.as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), .. }]
-                if *source == input && *target == path && value.as_str() == Some("allowed"))
-            );
-        } else {
-            assert!(actions.is_empty());
-            assert_eq!(store.get(path).and_then(UiValue::as_str), Some("allowed"));
-        }
+        assert_eq!(
+            store.get(path).and_then(UiValue::as_str),
+            (!host).then_some("original")
+        );
     }
 }
 
@@ -1373,6 +1342,10 @@ fn nested_strings_are_bounded_in_action_queue_and_direct_store_routing() {
         };
         let action = UiAction::SetPath {
             source,
+            surface: tree.surface_origin(mounted.root()),
+            seat: fret_core::SeatId::PRIMARY,
+            tx: fret_core::TransactionId(1),
+            channel: None,
             path,
             mode: EditMode::Absolute(UiValue::List(
                 [UiValue::Object(

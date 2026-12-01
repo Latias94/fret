@@ -286,11 +286,8 @@ impl FluentCatalog {
             None => message.value(),
         }
         .ok_or(FormatError::MissingPattern)?;
-        let args = req
-            .args()
-            .filter_map(|(name, value)| {
-                Argument::from_ui(value).map(|argument| (name, argument.into_fluent()))
-            })
+        let args = Argument::request_args(req)
+            .map(|(name, argument)| (name, argument.into_fluent()))
             .collect::<FluentArgs<'_>>();
         let mut errors = Vec::new();
         bundle.write_pattern(out, pattern, Some(&args), &mut errors)?;
@@ -355,10 +352,22 @@ fn plural_rules(
     PluralRules::create(matched.first().copied().unwrap_or(&default).clone(), kind)
 }
 
-/// A Fret localizer with one active catalog and ordered fallback catalogs.
-pub struct FluentLocalizer {
+#[derive(Debug)]
+struct CatalogChain {
     primary: FluentCatalog,
     fallbacks: Vec<FluentCatalog>,
+}
+
+impl CatalogChain {
+    fn iter(&self) -> impl Iterator<Item = &FluentCatalog> {
+        iter::once(&self.primary).chain(&self.fallbacks)
+    }
+}
+
+/// A Fret localizer with a default catalog chain and optional named domains.
+pub struct FluentLocalizer {
+    default: CatalogChain,
+    domains: HashMap<Box<str>, CatalogChain>,
     revision: u64,
     missing_key: Option<Box<MissingKeyHandler>>,
 }
@@ -367,8 +376,8 @@ impl fmt::Debug for FluentLocalizer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FluentLocalizer")
-            .field("primary", &self.primary)
-            .field("fallbacks", &self.fallbacks)
+            .field("default", &self.default)
+            .field("domains", &self.domains)
             .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
@@ -378,8 +387,11 @@ impl FluentLocalizer {
     /// Starts at revision zero with the given primary catalog.
     pub fn new(primary: FluentCatalog) -> Self {
         Self {
-            primary,
-            fallbacks: Vec::new(),
+            default: CatalogChain {
+                primary,
+                fallbacks: Vec::new(),
+            },
+            domains: HashMap::new(),
             revision: 0,
             missing_key: None,
         }
@@ -387,13 +399,30 @@ impl FluentLocalizer {
 
     /// Publishes a new primary catalog and advances the revision.
     pub fn set_primary(&mut self, primary: FluentCatalog) {
-        self.primary = primary;
+        self.default.primary = primary;
         self.revision = self.revision.wrapping_add(1);
     }
 
     /// Publishes fallback catalogs in lookup order and advances the revision.
     pub fn set_fallbacks(&mut self, fallbacks: impl IntoIterator<Item = FluentCatalog>) {
-        self.fallbacks = fallbacks.into_iter().collect();
+        self.default.fallbacks = fallbacks.into_iter().collect();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Replaces a domain's primary and fallback catalogs and advances the revision.
+    pub fn set_domain(
+        &mut self,
+        domain: impl Into<Box<str>>,
+        primary: FluentCatalog,
+        fallbacks: impl IntoIterator<Item = FluentCatalog>,
+    ) {
+        self.domains.insert(
+            domain.into(),
+            CatalogChain {
+                primary,
+                fallbacks: fallbacks.into_iter().collect(),
+            },
+        );
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -402,7 +431,7 @@ impl FluentLocalizer {
         &mut self,
         source: impl Into<String>,
     ) -> Result<(), CatalogError> {
-        self.primary.add_resource_overriding(source)?;
+        self.default.primary.add_resource_overriding(source)?;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -422,7 +451,11 @@ impl FluentLocalizer {
     ) -> Result<(), FormatError<'a>> {
         let start = out.len();
         let mut failure = FormatError::MissingPattern;
-        for catalog in iter::once(&self.primary).chain(&self.fallbacks) {
+        let chain = match req.domain {
+            Some(domain) => self.domains.get(domain),
+            None => Some(&self.default),
+        };
+        for catalog in chain.into_iter().flat_map(CatalogChain::iter) {
             match catalog.write(req, out) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
@@ -448,11 +481,11 @@ impl Localizer for FluentLocalizer {
     }
 
     fn locale(&self) -> &str {
-        &self.primary.locale
+        &self.default.primary.locale
     }
 
     fn direction(&self) -> Direction {
-        self.primary.direction
+        self.default.primary.direction
     }
 
     fn format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool {

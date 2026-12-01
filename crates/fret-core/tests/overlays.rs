@@ -349,7 +349,7 @@ fn context_points_follow_the_mouse_and_the_visible_keyboard_and_semantic_edge() 
         assert!(
             matches!(emitted.as_slice(), [UiAction::Trigger {
             source, surface, action: ActionId(11), source_kind: actual, point: Some(point), ..
-        }] if (*source, *surface, *actual, *point) == (opener, root, source_kind, expected)),
+        }] if (*source, *surface, *actual, *point) == (opener, tree.surface_origin(root), source_kind, expected)),
             "{emitted:?}"
         );
     };
@@ -384,7 +384,7 @@ fn context_points_follow_the_mouse_and_the_visible_keyboard_and_semantic_edge() 
     assert!(tree.run_semantic_navigation(other, opener, SemanticsActions::SHOW_CONTEXT_MENU, None));
     assert!(
         matches!(tree.pending_actions(), [UiAction::Trigger { surface, point: Some(point), .. }]
-        if (*surface, *point) == (other, keyboard_edge))
+        if (*surface, *point) == (tree.surface_origin(other), keyboard_edge))
     );
     assert_eq!(tree.context_menu_point(other, opener), Some(keyboard_edge));
     assert_eq!(tree.context_menu_point(root, opener), None);

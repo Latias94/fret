@@ -1,6 +1,8 @@
+use std::fmt::Write;
+
 use serde::{Deserialize, Serialize};
 
-use super::{KeyCode, KeyStroke, Modifiers};
+use super::{KeyCode, KeyStroke, Modifiers, NavDirection, ShortcutStroke};
 use crate::UiTree;
 
 /// The keyboard conventions supplied by the host for this UI tree.
@@ -45,14 +47,22 @@ impl Default for ShortcutPlatform {
 impl UiTree {
     /// Configures the primary modifier and text editing commands for the presenting host.
     pub fn set_shortcut_platform(&mut self, platform: ShortcutPlatform) {
-        if self.input.keyboard_platform != platform {
-            self.input.keyboard_platform = platform;
+        let changed = self.shortcut_platform() != platform;
+        self.input.keyboard_platform = Some(platform);
+        if changed {
             self.reset_key_chord();
         }
     }
 
+    /// Initializes keyboard conventions for a host that has no explicit override.
+    pub fn set_default_shortcut_platform(&mut self, platform: ShortcutPlatform) {
+        if self.input.keyboard_platform.is_none() {
+            self.set_shortcut_platform(platform);
+        }
+    }
+
     pub fn shortcut_platform(&self) -> ShortcutPlatform {
-        self.input.keyboard_platform
+        self.input.keyboard_platform.unwrap_or_default()
     }
 }
 
@@ -144,9 +154,10 @@ impl KeyStroke {
     }
 
     pub(super) fn matches(&self, event: &Self) -> bool {
-        if self.modifiers != event.modifiers {
-            return false;
-        }
+        self.modifiers == event.modifiers && self.matches_key(event)
+    }
+
+    fn matches_key(&self, event: &Self) -> bool {
         if let Some(physical) = self.physical_key {
             return event.physical_key == Some(physical);
         }
@@ -165,4 +176,91 @@ impl KeyStroke {
 
 fn folded(chars: impl IntoIterator<Item = char>) -> impl Iterator<Item = char> {
     chars.into_iter().flat_map(char::to_lowercase)
+}
+
+impl ShortcutStroke {
+    pub(super) fn resolved(&self, platform: ShortcutPlatform) -> KeyStroke {
+        KeyStroke {
+            modifiers: self.modifiers_for(platform),
+            ..self.stroke.clone()
+        }
+    }
+
+    pub(super) fn matches(&self, platform: ShortcutPlatform, event: &KeyStroke) -> bool {
+        self.modifiers_for(platform) == event.modifiers && self.stroke.matches_key(event)
+    }
+
+    pub(super) fn modifiers_for(&self, platform: ShortcutPlatform) -> Modifiers {
+        let mut modifiers = self.stroke.modifiers;
+        let primary = platform.primary_modifiers();
+        modifiers.ctrl |= self.primary && primary.ctrl;
+        modifiers.meta |= self.primary && primary.meta;
+        modifiers
+    }
+}
+
+pub(super) fn shortcut_label(
+    strokes: impl IntoIterator<Item = KeyStroke>,
+    platform: ShortcutPlatform,
+) -> String {
+    let mut text = String::new();
+    for stroke in strokes {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let m = stroke.modifiers;
+        for (active, mac, other) in [
+            (m.ctrl, "⌃", "Ctrl+"),
+            (m.alt, "⌥", "Alt+"),
+            (m.shift, "⇧", "Shift+"),
+            (m.meta, "⌘", "Meta+"),
+        ] {
+            if active {
+                text.push_str(if platform == ShortcutPlatform::MacOs {
+                    mac
+                } else {
+                    other
+                });
+            }
+        }
+        match &stroke.key {
+            KeyCode::Character(key) => text.extend(key.chars().flat_map(char::to_uppercase)),
+            KeyCode::Function(n) => {
+                let _ = write!(text, "F{n}");
+            }
+            KeyCode::Dead(Some(key)) => text.push(*key),
+            KeyCode::Unidentified if stroke.physical_key.is_some() => {
+                let PhysicalKey(usage) = stroke.physical_key.unwrap_or(PhysicalKey(0));
+                match usage {
+                    0x04..=0x1d => text.push(char::from(b'A' + (usage - 0x04) as u8)),
+                    0x1e..=0x26 => text.push(char::from(b'1' + (usage - 0x1e) as u8)),
+                    0x27 => text.push('0'),
+                    _ => {
+                        let _ = write!(text, "HID {usage:#04x}");
+                    }
+                }
+            }
+            key => text.push_str(match key {
+                KeyCode::Arrow(NavDirection::Up) => "↑",
+                KeyCode::Arrow(NavDirection::Down) => "↓",
+                KeyCode::Arrow(NavDirection::Left) => "←",
+                KeyCode::Arrow(NavDirection::Right) => "→",
+                KeyCode::Tab => "Tab",
+                KeyCode::Enter => "Enter",
+                KeyCode::Escape => "Esc",
+                KeyCode::Space => "Space",
+                KeyCode::Backspace => "Backspace",
+                KeyCode::Delete => "Delete",
+                KeyCode::Home => "Home",
+                KeyCode::End => "End",
+                KeyCode::PageUp => "PageUp",
+                KeyCode::PageDown => "PageDown",
+                KeyCode::ContextMenu => "Menu",
+                KeyCode::Modifier => "Modifier",
+                KeyCode::Dead(None) => "Dead key",
+                _ => "Unknown key",
+            }),
+        }
+    }
+    text
 }

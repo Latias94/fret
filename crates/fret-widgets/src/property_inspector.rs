@@ -33,7 +33,7 @@ const DEFAULT_LABEL_WIDTH: f64 = 112.0;
 const ROWS: &str = "FretInspectorRows";
 const PROPERTY_SKIN: &str = r#"
 template PropertyRow {
-    box part=property-row align-items=baseline gap=6 {
+    box part=property-row align-items=start gap=6 {
         slot label
         slot control
     }
@@ -1078,6 +1078,10 @@ impl BuiltInspector {
             ref mode,
             phase,
             source_kind,
+            seat,
+            surface,
+            tx,
+            channel,
         } = action
         else {
             return Some(InspectorAction::Forward(action));
@@ -1114,6 +1118,10 @@ impl BuiltInspector {
                 mode: EditMode::Absolute(value),
                 phase,
                 source_kind,
+                seat,
+                surface,
+                tx,
+                channel,
             },
             before,
         })

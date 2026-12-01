@@ -303,7 +303,8 @@ fn typeahead_uses_label_prefixes_and_respects_keymap_precedence() {
 
     let key = KeyCode::Arrow(NavDirection::Down);
     ui.tree.keymap_mut().bind(KeyBinding {
-        chord: KeyChord::Single(KeyStroke::logical(key.clone(), PLAIN)),
+        args: None,
+        chord: KeyChord::single(KeyStroke::logical(key.clone(), PLAIN)),
         context: None,
         action: ActionId(17),
         layer: 0,
@@ -491,15 +492,10 @@ fn interactive_selection_and_expansion_emit_keyed_actions() {
         else {
             panic!("expected a write and trigger, got {actions:?}");
         };
-        assert_eq!(
-            *write,
-            UiAction::SetPath {
-                source: outline,
-                path,
-                mode: EditMode::Absolute(value),
-                phase: EditPhase::Commit,
-                source_kind: ChangeSource::Keyboard,
-            }
+        assert!(
+            matches!(write, UiAction::SetPath { source, path: target, mode: EditMode::Absolute(actual),
+            phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard, channel: None, .. }
+            if *source == outline && *target == path && *actual == value)
         );
         assert_eq!((*source, *actual, result), (outline, action, &payload));
     };
@@ -618,15 +614,8 @@ fn authored_tree_reuses_rows_and_preserves_parts_through_store_and_source_update
     );
     assert_eq!(tree.style(children).unwrap().display, Display::Grid);
     assert_eq!(tree.style(children).unwrap().gap, Length::Px(6.0));
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: outline,
-            path: expanded,
-            mode: EditMode::Absolute(keys("branch")),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard, channel: None, .. }] if *source == outline && *target == expanded && *value == keys("branch"))
     );
     assert_eq!(mounted.check_ownership(&tree).count(), 0);
 }

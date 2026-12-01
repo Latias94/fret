@@ -15,7 +15,7 @@ style ".app-badge[tone='warning']" { bg $status.warning-tint; }
 style ".app-badge[tone='danger']" { bg $status.danger-tint; }
 style ".app-badge-label" { font-family $font.ui; font-size $font.size-sm; font-weight 500; }
 
-template Badge {
+export template Badge {
     param label "Ready"
     param tone "info"
     box id=badge part=root class=app-badge tone="{tone}" pointer-filter=ignore-tree ...rest {

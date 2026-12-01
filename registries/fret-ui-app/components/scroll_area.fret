@@ -11,7 +11,7 @@ style ".app-scroll-area-thumb" { bg $border.strong; radius $radius.pill; }
 style ".app-scroll-area-thumb:hover" { bg $text.muted; }
 style ".app-scroll-area-thumb:focus-visible" { ring-width 2; ring-color $border.focus; }
 
-template ScrollArea {
+export template ScrollArea {
     param label "Scroll area"
     param orientation "vertical"
     param visibility "scrolling"

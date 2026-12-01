@@ -201,9 +201,63 @@ impl<'a> Parser<'a> {
                 if !discard && !self.current.separated {
                     return self.unexpected("expected whitespace before the entry");
                 }
-                let entry = self.entry()?;
-                if keep && !discard {
-                    entries.push(entry);
+                if matches!(name.as_ref(), "param" | "state")
+                    && entries.is_empty()
+                    && let TokenKind::Value(RawValue {
+                        kind: RawKind::String(text),
+                        ..
+                    }) = &self.current.kind
+                    && let Some(decl) = text.strip_suffix(':')
+                    && !decl.is_empty()
+                {
+                    let declared = Cow::Owned(decl.to_owned());
+                    let span = self.advance().span;
+                    let kind = self.string("expected a declaration type")?;
+                    let type_span = span.end..self.end;
+                    let value = if self.consume(TokenKind::Punct('=')) {
+                        let value = self.entry()?;
+                        if value.name.is_some() {
+                            return self.unexpected("expected a declaration default value");
+                        }
+                        Some(value)
+                    } else if name == "param"
+                        && matches!(
+                            self.current.kind,
+                            TokenKind::LineEnd | TokenKind::Punct(';' | '}') | TokenKind::Eof
+                        )
+                    {
+                        None
+                    } else {
+                        return self.unexpected("expected `=` after the declaration type");
+                    };
+                    if keep && !discard {
+                        entries.extend([
+                            RawEntry {
+                                name: None,
+                                annotation: None,
+                                value: RawValue {
+                                    kind: RawKind::String(declared),
+                                    quoted: false,
+                                },
+                                span,
+                            },
+                            RawEntry {
+                                name: Some(Cow::Borrowed("type")),
+                                annotation: None,
+                                value: RawValue {
+                                    kind: RawKind::String(kind),
+                                    quoted: false,
+                                },
+                                span: type_span,
+                            },
+                        ]);
+                        entries.extend(value);
+                    }
+                } else {
+                    let entry = self.entry()?;
+                    if keep && !discard {
+                        entries.push(entry);
+                    }
                 }
             }
         }

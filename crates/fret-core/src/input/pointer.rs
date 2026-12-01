@@ -2,9 +2,9 @@ use crate::EventKind;
 use std::sync::Arc;
 
 use super::{
-    ButtonPress, ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, HoverTracking,
-    InputFilters, InputPath, InputResponse, PointerButton, PointerCapture, PointerId, PointerInput,
-    PointerPhase, ScrollPhase, capture::TouchScroll, take_by,
+    ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, CueTrigger, GestureSlop,
+    HoverTracking, InputFilters, InputPath, InputResponse, PointerButton, PointerCapture,
+    PointerId, PointerInput, PointerPhase, ScrollPhase, capture::TouchScroll, take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -34,16 +34,22 @@ impl UiTree {
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     #[must_use]
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, false)
+        self.capture_pointer_with_intent(spec, CaptureMode::Pointer)
     }
 
     /// Claims the pointer for an edit gesture that ends when the target becomes read-only.
     #[must_use]
     pub fn capture_edit_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, true)
+        self.capture_pointer_with_intent(spec, CaptureMode::BoundEdit)
     }
 
-    fn capture_pointer_with_intent(&mut self, spec: PointerCapture, edit: bool) -> bool {
+    /// Claims an edit gesture whose controller publishes its terminal action after capture ends.
+    #[must_use]
+    pub fn capture_controller_edit_pointer(&mut self, spec: PointerCapture) -> bool {
+        self.capture_pointer_with_intent(spec, CaptureMode::ControllerEdit)
+    }
+
+    fn capture_pointer_with_intent(&mut self, spec: PointerCapture, mode: CaptureMode) -> bool {
         let surface = self.interaction_root(spec.target);
         if self.pointer_drag(spec.id).is_some()
             || self.capture(spec.id).is_some_and(|capture| {
@@ -51,7 +57,8 @@ impl UiTree {
                     || capture.press.is_none() && capture.spec.target != spec.target
             })
             || !self.can_interact_in(surface, spec.target, Interaction::Pointer)
-            || edit && !self.can_interact_in(surface, spec.target, Interaction::Edit)
+            || mode != CaptureMode::Pointer
+                && !self.can_interact_in(surface, spec.target, Interaction::Edit)
         {
             return false;
         }
@@ -72,7 +79,7 @@ impl UiTree {
                 surface,
                 press: None,
                 touch_scroll: None,
-                edit,
+                mode,
             }),
         );
         true
@@ -143,7 +150,7 @@ impl UiTree {
     pub(crate) fn cancel_edit_captures_in(&mut self, root: NodeId) {
         self.cancel_captures(
             |tree, capture| {
-                capture.edit
+                capture.mode != CaptureMode::Pointer
                     && tree
                         .surface_ancestors(capture.spec.target)
                         .any(|ancestor| ancestor == root)
@@ -200,6 +207,7 @@ impl UiTree {
                 self.stop_scroll_motion(c.spec.target);
             } else if c.touch_scroll.is_none()
                 && c.press.is_none()
+                && c.mode != CaptureMode::ControllerEdit
                 && (!escape || c.spec.cancel_on_escape)
             {
                 self.cancel_bound_edits(c.spec.target, id.source());
@@ -282,7 +290,7 @@ impl UiTree {
         };
         fn capture_available(&self, capture: Capture) -> bool = {
             self.can_interact_in(capture.surface, capture.spec.target, Interaction::Pointer)
-                && (!capture.edit || self.can_interact_in(capture.surface, capture.spec.target, Interaction::Edit))
+                && (capture.mode == CaptureMode::Pointer || self.can_interact_in(capture.surface, capture.spec.target, Interaction::Edit))
         };
         pub(super) fn pointer_owned_elsewhere(&self, root: NodeId, id: PointerId) -> bool = {
             self.capture(id).is_some_and(|capture| capture.surface != root)
@@ -585,7 +593,7 @@ impl UiTree {
                             surface: root,
                             press: None,
                             touch_scroll: Some(TouchScroll::Pending { start: point }),
-                            edit: false,
+                            mode: CaptureMode::Pointer,
                         }),
                     );
                 }
@@ -680,7 +688,7 @@ impl UiTree {
                         surface: root,
                         press: Some(press),
                         touch_scroll: None,
-                        edit: false,
+                        mode: CaptureMode::Pointer,
                     }),
                 );
                 self.start_text_selection(
@@ -708,9 +716,9 @@ impl UiTree {
                 self.route_wheel(root, id, path, wheel.unwrap_or_default(), phase)
             }
             Down(PointerButton::Secondary)
-                if path
-                    .iter()
-                    .any(|&node| self.trigger_context_menu(node, source, Some(point))) =>
+                if path.iter().any(|&node| {
+                    self.trigger_context_menu_for_target(node, target, source, Some(point))
+                }) =>
             {
                 true
             }

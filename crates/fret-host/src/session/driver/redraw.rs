@@ -250,6 +250,7 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
     ) -> Result<(), HostError> {
+        self.advance_window_shortcut_clock(event_loop, id, Instant::now());
         let host = &mut self.session;
         if let Some(window) = live_window(&mut host.windows, id) {
             flush_window_semantics(id, window, &mut host.surfaces, &mut self.app);
@@ -656,20 +657,40 @@ impl<A: HostApp> Driver<A> {
             .chain(self.session.shutdown_deadline)
             .min();
         let host = &mut self.session;
-        for window in host.windows.values_mut().filter(|w| {
-            !w.retiring
-                && !w.occluded
-                && !w.coordinates.pixels.contains(&0)
-                && w.window.is_minimized() != Some(true)
-        }) {
+        let mut expired_shortcuts = Vec::new();
+        for (&id, window) in host
+            .windows
+            .iter_mut()
+            .filter(|(_, window)| !window.retiring)
+        {
             let Some((_, ui)) = window.active_surface(&mut host.surfaces) else {
                 continue;
             };
+            if ui.shortcut_deadline().is_some_and(|due| due <= now) {
+                expired_shortcuts.push(id);
+            } else {
+                if ui.advance_shortcut_clock(now) {
+                    window.window.request_redraw();
+                }
+                deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
+            }
+            if window.occluded
+                || window.coordinates.pixels.contains(&0)
+                || window.window.is_minimized() == Some(true)
+            {
+                continue;
+            }
             let (changed, caret_deadline) = window.caret_clock.tick_for_wait(ui, now);
             if changed {
                 window.window.request_redraw();
             }
             deadline = deadline.into_iter().chain(caret_deadline).min();
+        }
+        for id in expired_shortcuts {
+            self.advance_window_shortcut_clock(event_loop, id, now);
+            if let Some((_, _, ui)) = self.session.active_mut(id) {
+                deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
+            }
         }
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }

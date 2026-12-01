@@ -98,7 +98,8 @@ fn external_file_hover_moves_and_clears_and_drop_rechecks_the_live_target() {
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::ExternalFileDrop {
             target: final_zone,
-            paths: paths.to_vec()
+            paths: paths.to_vec(),
+            surface: tree.surface_origin(root),
         }]
     );
 }

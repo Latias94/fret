@@ -95,7 +95,8 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
         actions,
         [UiAction::ExternalFileDrop {
             target: zone,
-            paths: paths.to_vec()
+            paths: paths.to_vec(),
+            surface: ui.surface_origin(),
         }]
     );
     let json = serde_json::to_string(&actions).unwrap();
@@ -141,6 +142,7 @@ fn wayland_files_reach_the_drop_zone_after_cursor_left_clears_hover() {
         [UiAction::ExternalFileDrop {
             target: zone,
             paths: paths.to_vec(),
+            surface: ui.surface_origin(),
         }]
     );
     assert!(!files.pending());
@@ -198,6 +200,7 @@ fn file_action_round_trips_non_unicode_unix_paths() {
 
     let action = UiAction::ExternalFileDrop {
         target: Default::default(),
+        surface: UiTree::new().surface_origin(Default::default()),
         paths: vec![PathBuf::from(OsString::from_vec(
             b"invalid-\xff.txt".to_vec(),
         ))],
@@ -214,6 +217,7 @@ fn file_action_round_trips_unpaired_windows_surrogates() {
 
     let action = UiAction::ExternalFileDrop {
         target: Default::default(),
+        surface: UiTree::new().surface_origin(Default::default()),
         paths: vec![PathBuf::from(OsString::from_wide(&[
             0xd800,
             u16::from(b'x'),

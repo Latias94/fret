@@ -16,7 +16,7 @@ style ".app-dialog-panel" {
 style ".app-dialog-title" { color $text.primary; font-family $font.ui; font-size $font.size-lg; font-weight 600; }
 style ".app-dialog-description" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 style ".app-dialog-footer" { justify-content end; flex-wrap wrap; gap $space.sm; }
-style ".app-dialog-button" {
+export style ".app-dialog-button" {
     height $control.height
     padding $space.sm
     padding-start $space.md
@@ -30,12 +30,12 @@ style ".app-dialog-button" {
     font-size $font.size-md
     font-weight 500
 }
-style ".app-dialog-button:hover" { bg $accent.subtle; }
-style ".app-dialog-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-dialog-button.primary" { bg $accent.primary; color $text.on-accent; }
-style ".app-dialog-button.primary:hover" { bg $accent.hover; }
+export style ".app-dialog-button:hover" { bg $accent.subtle; }
+export style ".app-dialog-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+export style ".app-dialog-button.primary" { bg $accent.primary; color $text.on-accent; }
+export style ".app-dialog-button.primary:hover" { bg $accent.hover; }
 
-template Dialog {
+export template Dialog {
     param open
     param title "Project settings"
     param description ""

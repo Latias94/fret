@@ -98,6 +98,77 @@ impl HostApp for SemanticHost {
 }
 
 #[test]
+fn native_context_menu_routes_from_the_requested_row_to_its_outliner_handler() {
+    use fret_core::{ContextTag, SeatId, semantics::SemanticsRole};
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let outliner = spawn_box(&mut tree);
+    let row = spawn_box(&mut tree);
+    let focus = spawn_box(&mut tree);
+    tree.append_child(root, outliner).unwrap();
+    tree.append_child(outliner, row).unwrap();
+    tree.append_child(root, focus).unwrap();
+    for (id, bounds) in [
+        (root, Rect::new(0.0, 0.0, 200.0, 140.0)),
+        (outliner, Rect::new(4.0, 8.0, 180.0, 60.0)),
+        (row, Rect::new(12.0, 20.0, 120.0, 24.0)),
+        (focus, Rect::new(4.0, 80.0, 180.0, 40.0)),
+    ] {
+        tree.node_mut(id).unwrap().set_bounds(bounds).unwrap();
+    }
+    tree.node_mut(row)
+        .and_then(|mut node| node.set_semantics(Some(SemanticsNode::new(SemanticsRole::TreeItem))))
+        .unwrap();
+    tree.set_event_actions(outliner, &[(EventKind::ContextMenu, ActionId(17))]);
+    tree.set_key_context(outliner, Some(ContextTag("Outliner".into())));
+    tree.set_command_entity(outliner, Some(UiValue::I64(1)));
+    tree.set_command_entity(row, Some(UiValue::I64(73)));
+    tree.node_mut(focus)
+        .unwrap()
+        .edit_style(|style| style.focusable = true)
+        .unwrap();
+    assert!(tree.set_focus_in(root, focus));
+
+    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let snapshot = update(&mut bridge, &ui.tree, root, &mut ui.text);
+    assert!(node(&snapshot, access_id(row)).supports_action(Action::ShowContextMenu));
+    assert!(ui.accessibility_action(
+        SurfaceId::ROOT,
+        &mut SemanticHost::default(),
+        &bridge,
+        request(row, Action::ShowContextMenu, None),
+    ));
+
+    let [
+        UiAction::Trigger {
+            source,
+            action: ActionId(17),
+            seat: SeatId::PRIMARY,
+            point: Some(point),
+            surface,
+            command_context: Some(context),
+            ..
+        },
+    ] = ui.tree.pending_actions()
+    else {
+        panic!(
+            "expected a context menu request: {:?}",
+            ui.tree.pending_actions()
+        );
+    };
+    assert_eq!(*source, outliner);
+    assert_eq!(*point, [12.0, 44.0]);
+    assert_eq!(*surface, ui.surface_origin());
+    assert_eq!(context.target(), row);
+    assert_eq!(context.focus(), Some(focus));
+    assert_eq!(context.entity(), Some(&UiValue::I64(73)));
+    assert_eq!(context.tags(), &[ContextTag("Outliner".into())]);
+}
+
+#[test]
 fn the_host_remeasures_intrinsic_text_after_a_font_change() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Text("Hello world".into()), NodeStyle::default());
@@ -202,6 +273,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
                     numeric
                 })
             );
+            let origin = ui.surface_origin();
             let mut actions = ui.tree.drain_actions();
             if !claim {
                 if let Some(action) = trigger {
@@ -209,16 +281,10 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
                         source, action: actual, payload: None, source_kind: ChangeSource::Programmatic, ..
                     }) if (source, actual) == (root, action)));
                 } else {
-                    assert_eq!(
-                        actions.next(),
-                        Some(UiAction::SetPath {
-                            source: root,
-                            path: PathId(7),
-                            mode: EditMode::Absolute(UiValue::F64(numeric.unwrap())),
-                            phase: EditPhase::Commit,
-                            source_kind: ChangeSource::Programmatic,
-                        })
-                    );
+                    assert!(matches!(actions.next(), Some(UiAction::SetPath {
+                        source, path: PathId(7), mode: EditMode::Absolute(UiValue::F64(value)),
+                        phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic,
+                        surface, channel: None, .. }) if source == root && surface == origin && Some(value) == numeric));
                 }
             }
             assert!(actions.next().is_none());

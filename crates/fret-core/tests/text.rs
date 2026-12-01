@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use font_test_data::{AHEM, NOTOSERIFHEBREW_AUTOHINT_METRICS};
-use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::input::{KeyCode, KeyStroke, Modifiers, SeatId};
 use fret_core::layout::{
     AvailableSpace, Direction, LayoutDirection, LayoutPass, Length, Size, ViewportMetrics,
 };
@@ -721,16 +721,18 @@ fn clipboard_replaces_selection_through_the_binding_with_the_given_source() {
     assert!(tree.set_text_selection_utf16(id, [1, 2]));
     assert!(tree.paste_text(id, "界", Programmatic));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "A界");
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [("AB", Keyboard), ("A界", Programmatic)].map(|(text, source_kind)| UiAction::SetPath {
-            source: id,
-            path,
-            mode: fret_core::EditMode::Absolute(UiValue::Str(text.into())),
-            phase: EditPhase::Commit,
-            source_kind,
-        })
-    );
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert_eq!(actions.len(), 2);
+    for (action, (text, kind)) in actions
+        .iter()
+        .zip([("AB", Keyboard), ("A界", Programmatic)])
+    {
+        assert!(
+            matches!(action, UiAction::SetPath { source, path: target, mode: fret_core::EditMode::Absolute(value),
+            phase: EditPhase::Commit, source_kind, seat: SeatId::PRIMARY, surface, channel: None, .. }
+            if *source == id && *surface == tree.surface_origin(id) && *target == path && *source_kind == kind && value.as_str() == Some(text))
+        );
+    }
 }
 
 #[test]
@@ -868,15 +870,11 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         tree.selected_range_utf16(id),
         Some(fret_core::Utf16Range::new(3, 3))
     );
-    assert_eq!(
-        tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::SetPath {
-            source: id,
-            path: binding.path,
-            mode: fret_core::EditMode::Absolute(UiValue::Str("漢北京字".into())),
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        }]
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::SetPath { source, path,
+        mode: fret_core::EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard,
+        seat: SeatId::PRIMARY, surface, channel: None, .. }] if *source == id && *surface == tree.surface_origin(id) && *path == binding.path && value.as_str() == Some("漢北京字"))
     );
 }
 

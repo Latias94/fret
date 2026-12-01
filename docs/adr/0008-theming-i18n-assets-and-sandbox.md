@@ -11,10 +11,10 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
 ## Decision
 
 ### 1. Composable Runtime Theme Stack (`PathOrigin::Token`)
-- `.fret` declares base `tokens { ... }` and named `theme "<name>" { ... }` layers.
-- Active themes are an ordered stack `SmallVec<[SmolStr; 4]>` (e.g., `["dark", "high-contrast", "faction-aether"]`).
+- `.fret` declares base `tokens { ... }`, named `theme "<name>" { ... }` layers and inline token blocks in templates.
+- The mount's ordered stack begins with the presenting surface's palette and optional high-contrast layer. Explicit layers follow in caller-supplied order. Independent density layers supply metric tokens for a mount or a subtree.
 - All resolved tokens write into `DataStore` under `PathOrigin::Token` (excluded from host Undo drains). Switching themes merges active layers in order, suppressing no-ops via `PartialEq`, dirtying only subscribed nodes (`PAINT` for colors, `LAYOUT` for lengths), and triggering active `TransitionTrack` cross-fades automatically.
-- Subtree overrides (`theme="faction-crimson"`) bind descendants to a scoped theme token prefix without cloning the tree.
+- Subtree tokens belong to a mount on one presenting surface and a stable lexical instance within it. Inline expressions use the existing dependency graph. Lookup walks inline scopes outward, then named subtree layers, then the mount stack and package defaults. Projected slots keep the caller scope. An overlay with a literal `#id` anchor inherits the opener's logical scope within a prepared authored body, including across parent subtrees and declaration order. Opener paths are prepared during candidate expansion. [`.fret` language reference](../fret-language-spec.md#lexical-subtree-tokens)
 
 ### 2. Zero-Dependency Hostless `Localizer` (`fret-data::i18n`)
 - `fret-data` defines a ~40-LOC `Localizer` trait with zero external i18n crate dependencies:

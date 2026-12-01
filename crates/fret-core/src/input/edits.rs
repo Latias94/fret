@@ -1,0 +1,338 @@
+use std::sync::{Arc, Weak};
+
+use super::{
+    ChangeSource, CommandContext, EditMode, EditPhase, EventKind, SeatId, SurfaceOrigin,
+    TransactionId, UiAction,
+};
+use crate::{NodeId, PathId, UiTree};
+use slotmap::SparseSecondaryMap;
+use smallvec::SmallVec;
+
+/// A retained node event awaiting evaluation by the owner of its data bindings.
+#[derive(Debug, Clone)]
+pub struct AuthoredEvent {
+    pub source: NodeId,
+    pub handler: u64,
+    pub source_kind: ChangeSource,
+    pub seat: SeatId,
+    pub surface: SurfaceOrigin,
+    pub tx: TransactionId,
+    pub point: Option<[f32; 2]>,
+    pub command_context: Option<Arc<CommandContext>>,
+    pub entity: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EditOrigin {
+    path: PathId,
+    seat: SeatId,
+    surface: SurfaceOrigin,
+    tx: TransactionId,
+    source_kind: ChangeSource,
+}
+
+#[derive(Debug)]
+struct ActiveEdit {
+    origin: EditOrigin,
+    baseline: EditMode,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Edits(SparseSecondaryMap<NodeId, SmallVec<[ActiveEdit; 1]>>);
+
+type HandlerIds = SmallVec<[(EventKind, u64); 1]>;
+
+#[derive(Debug)]
+struct NodeHandlers {
+    ids: HandlerIds,
+    owner: Weak<()>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Handlers {
+    nodes: SparseSecondaryMap<NodeId, NodeHandlers>,
+    pub(super) pending: Vec<(usize, AuthoredEvent)>,
+}
+
+impl Handlers {
+    pub(super) fn retain_actions(
+        &mut self,
+        actions: &mut Vec<UiAction>,
+        mut keep: impl FnMut(&UiAction) -> bool,
+    ) {
+        let mut events = self.pending.iter_mut().peekable();
+        let mut original = 0;
+        let mut retained = 0;
+        actions.retain(|action| {
+            while let Some((offset, _)) = events.next_if(|(offset, _)| *offset <= original) {
+                *offset = retained;
+            }
+            original += 1;
+            let keep = keep(action);
+            retained += usize::from(keep);
+            keep
+        });
+        for (offset, _) in events {
+            *offset = retained;
+        }
+    }
+}
+
+impl UiTree {
+    /// Queues an edit with the current input origin. A continuous edit keeps its `Begin` origin.
+    pub fn emit_path_edit(
+        &mut self,
+        source: NodeId,
+        path: PathId,
+        mode: EditMode,
+        phase: EditPhase,
+        source_kind: ChangeSource,
+    ) {
+        let seat = self.event_seat();
+        let active = match phase {
+            EditPhase::Begin | EditPhase::Live => {
+                self.input.edits.0.get(source).and_then(|edits| {
+                    edits
+                        .iter()
+                        .find(|edit| edit.origin.path == path && edit.origin.seat == seat)
+                        .map(|edit| edit.origin)
+                })
+            }
+            EditPhase::Commit | EditPhase::Cancel => self
+                .finish_path_edit(source, path, seat, source_kind)
+                .map(|edit| edit.origin),
+        };
+        if phase == EditPhase::Begin && active.is_some() {
+            return;
+        }
+        if phase == EditPhase::Cancel && active.is_none() {
+            return;
+        }
+        let origin = active.unwrap_or_else(|| {
+            let (surface, tx) = self.trigger_origin(source);
+            EditOrigin {
+                path,
+                seat,
+                surface,
+                tx,
+                source_kind,
+            }
+        });
+        let baseline = (phase == EditPhase::Begin).then(|| match &mode {
+            EditMode::Absolute(_) => mode.clone(),
+            EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+        });
+        let previous = self.input.actions.len();
+        self.emit_edit_from(source, origin, mode, phase, source_kind);
+        if let Some(baseline) = baseline.filter(|_| self.input.actions.len() != previous)
+            && let Some(entry) = self.input.edits.0.entry(source)
+        {
+            entry.or_default().push(ActiveEdit { origin, baseline });
+        }
+    }
+
+    fn emit_edit_from(
+        &mut self,
+        source: NodeId,
+        origin: EditOrigin,
+        mode: EditMode,
+        phase: EditPhase,
+        source_kind: ChangeSource,
+    ) {
+        let EditOrigin {
+            path,
+            seat,
+            surface,
+            tx,
+            ..
+        } = origin;
+        self.emit_action(UiAction::SetPath {
+            source,
+            path,
+            mode,
+            phase,
+            source_kind,
+            seat,
+            surface,
+            tx,
+            channel: None,
+        });
+    }
+
+    /// Ends active edits before their node or write binding is retired.
+    pub fn cancel_path_edits(&mut self, source: NodeId) {
+        if let Some(edits) = self.input.edits.0.remove(source) {
+            for ActiveEdit { origin, baseline } in edits {
+                self.emit_edit_from(
+                    source,
+                    origin,
+                    baseline,
+                    EditPhase::Cancel,
+                    origin.source_kind,
+                );
+            }
+        }
+    }
+
+    pub(super) fn cancel_capture_path_edit(
+        &mut self,
+        source: NodeId,
+        path: PathId,
+        source_kind: ChangeSource,
+    ) {
+        let seat = self.event_seat();
+        let edit =
+            if let Some(edit) = self.finish_path_edit(source, path, seat, source_kind) {
+                edit
+            } else {
+                // A capture can be retired by input from another seat. Its active edit
+                // will be cancelled with that edit's saved origin when the node retires.
+                let other_seat_is_editing = self
+                    .input
+                    .edits
+                    .0
+                    .get(source)
+                    .is_some_and(|edits| edits.iter().any(|edit| edit.origin.path == path));
+                if other_seat_is_editing || self.input.actions.iter().any(|action| matches!(action,
+                UiAction::SetPath { source: node, path: target, phase: EditPhase::Cancel, .. }
+                    if (*node, *target) == (source, path)
+            )) {
+                return;
+            }
+                let (surface, tx) = self.trigger_origin(source);
+                ActiveEdit {
+                    origin: EditOrigin {
+                        path,
+                        seat,
+                        surface,
+                        tx,
+                        source_kind,
+                    },
+                    baseline: EditMode::Absolute(crate::UiValue::Null),
+                }
+            };
+        self.emit_edit_from(
+            source,
+            edit.origin,
+            edit.baseline,
+            EditPhase::Cancel,
+            source_kind,
+        );
+    }
+
+    fn finish_path_edit(
+        &mut self,
+        source: NodeId,
+        path: PathId,
+        seat: SeatId,
+        kind: ChangeSource,
+    ) -> Option<ActiveEdit> {
+        let edits = self.input.edits.0.get_mut(source)?;
+        let index = edits
+            .iter()
+            .position(|edit| edit.origin.path == path && edit.origin.seat == seat)
+            .or_else(|| {
+                (kind == ChangeSource::Programmatic)
+                    .then(|| edits.iter().position(|edit| edit.origin.path == path))
+                    .flatten()
+            })?;
+        let origin = edits.swap_remove(index);
+        if edits.is_empty() {
+            self.input.edits.0.remove(source);
+        }
+        Some(origin)
+    }
+
+    /// Replaces deferred event routes on this node. The data owner supplies the opaque IDs.
+    pub fn set_authored_event_handlers(
+        &mut self,
+        node: NodeId,
+        handlers: &[(EventKind, u64)],
+        owner: Weak<()>,
+    ) {
+        let before = [EventKind::Click, EventKind::ContextMenu]
+            .map(|event| self.has_node_event(node, &event));
+        if handlers.is_empty() {
+            self.input.handlers.nodes.remove(node);
+        } else if self.kind(node).is_some() {
+            self.input.handlers.nodes.insert(
+                node,
+                NodeHandlers {
+                    ids: handlers.iter().cloned().collect(),
+                    owner,
+                },
+            );
+        }
+        let after = [EventKind::Click, EventKind::ContextMenu]
+            .map(|event| self.has_node_event(node, &event));
+        if before != after {
+            self.mark_semantics(node);
+        }
+    }
+
+    pub(crate) fn has_node_event(&self, node: NodeId, event: &EventKind) -> bool {
+        self.event_action(node, event).is_some() || self.authored_handler(node, event).is_some()
+    }
+
+    fn authored_handler(&self, node: NodeId, event: &EventKind) -> Option<u64> {
+        let handlers = self.input.handlers.nodes.get(node)?;
+        if handlers.owner.strong_count() == 0 {
+            return None;
+        }
+        handlers
+            .ids
+            .iter()
+            .rfind(|(kind, _)| kind == event)
+            .map(|(_, id)| *id)
+    }
+
+    pub(super) fn queue_authored_event(
+        &mut self,
+        source: NodeId,
+        event: &EventKind,
+        source_kind: ChangeSource,
+        seat: SeatId,
+        point: Option<[f32; 2]>,
+        command_context: Option<Arc<CommandContext>>,
+    ) -> bool {
+        let Some(handler) = self.authored_handler(source, event) else {
+            return false;
+        };
+        let (surface, tx) = self.trigger_origin(source);
+        let entity = self.semantics_id(source);
+        self.input.handlers.pending.push((
+            self.input.actions.len(),
+            AuthoredEvent {
+                source,
+                handler,
+                source_kind,
+                seat,
+                surface,
+                tx,
+                point,
+                entity,
+                command_context,
+            },
+        ));
+        true
+    }
+
+    /// Drains deferred events with their positions in the ordinary action queue.
+    pub fn take_authored_events(&mut self) -> Vec<(usize, AuthoredEvent)> {
+        std::mem::take(&mut self.input.handlers.pending)
+    }
+
+    /// Replaces queued actions after their data owner has resolved the deferred event positions.
+    pub fn resolve_action_queue(
+        &mut self,
+        resolve: impl FnOnce(&Self, Vec<UiAction>) -> Vec<UiAction>,
+    ) {
+        let actions = std::mem::take(&mut self.input.actions);
+        self.input.actions = resolve(self, actions);
+    }
+
+    pub(super) fn retire_authored_input(&mut self, node: NodeId) {
+        self.input.handlers.nodes.remove(node);
+        self.cancel_path_edits(node);
+    }
+}

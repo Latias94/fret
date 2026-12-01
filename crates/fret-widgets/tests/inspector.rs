@@ -166,16 +166,9 @@ impl Fixture {
             let Some(InspectorAction::Applied { action, before }) = actions.next() else {
                 panic!("expected an applied {phase:?} edit");
             };
-            assert_eq!(
-                action,
-                UiAction::SetPath {
-                    source,
-                    path,
-                    mode: EditMode::Absolute(value),
-                    phase,
-                    source_kind
-                }
-            );
+            assert!(matches!(action, UiAction::SetPath { source: actual, path: target,
+                mode: EditMode::Absolute(result), phase: actual_phase, source_kind: kind, channel: None, .. }
+                if actual == source && target == path && result == value && actual_phase == phase && kind == source_kind));
             before
         })
     }
@@ -187,13 +180,15 @@ impl Fixture {
     }
 
     fn queue(&mut self, name: &str, axis: usize, phase: EditPhase, value: Value) {
-        self.tree.emit_action(UiAction::SetPath {
-            source: self.editor(name, axis),
-            path: self.path(name),
-            mode: EditMode::Absolute(value),
+        let source = self.editor(name, axis);
+        let path = self.path(name);
+        self.tree.emit_path_edit(
+            source,
+            path,
+            EditMode::Absolute(value),
             phase,
-            source_kind: ChangeSource::Mouse,
-        });
+            ChangeSource::Mouse,
+        );
     }
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
@@ -896,19 +891,10 @@ fn collapsing_a_category_cancels_its_number_transaction() {
         &mut response,
         |action| edits.push(action),
     );
-    assert_eq!(
-        edits,
-        [InspectorAction::Applied {
-            action: UiAction::SetPath {
-                source: node,
-                path,
-                mode: EditMode::Absolute(original.clone()),
-                phase: EditPhase::Cancel,
-                source_kind: ChangeSource::Programmatic,
-            },
-            before: original.clone(),
-        }]
-    );
+    assert!(matches!(edits.as_slice(), [InspectorAction::Applied {
+        action: UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), phase: EditPhase::Cancel,
+            source_kind: ChangeSource::Programmatic, channel: None, .. }, before,
+    }] if *source == node && *target == path && *value == original && *before == original));
     assert_eq!(response.pointer_lock, Some(false));
     fixture.assert_value("position", &original);
     assert_eq!(fixture.tree.style(content).unwrap().display, Display::None);
@@ -949,6 +935,10 @@ fn forwards_an_edit_from_outside_the_inspector_on_the_same_path() {
     let source = fixture.tree.spawn(NodeKind::Box, NodeStyle::default());
     let action = UiAction::SetPath {
         source,
+        surface: fixture.tree.surface_origin(source),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        channel: None,
         path: fixture.path("position"),
         mode: EditMode::Absolute(Value::Vec3([0.0; 3])),
         phase: EditPhase::Commit,

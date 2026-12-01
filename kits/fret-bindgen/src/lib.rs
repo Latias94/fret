@@ -103,11 +103,13 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
     let writes: BTreeSet<_> = manifest
         .write_paths
         .iter()
+        .filter(|entry| !entry.instance_local)
         .map(|entry| entry.name.as_str())
         .collect();
     let path_names: BTreeSet<_> = manifest
         .read_paths
         .iter()
+        .filter(|entry| !entry.instance_local)
         .map(|entry| entry.name.as_str())
         .chain(writes.iter().copied())
         .collect();

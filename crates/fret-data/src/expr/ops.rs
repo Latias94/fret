@@ -1,4 +1,4 @@
-use super::{CompiledExpr, Syntax};
+use super::{CompiledExpr, Syntax, VectorChannel, path::vector_width};
 use crate::{
     blueprint::literal_string,
     value::{PathId, UiValue, ValueKey, ValueKind},
@@ -30,7 +30,7 @@ macro_rules! instructions {
      $($special:tt)+) => {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
-            Path(PathId), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Index,
+            Path(PathId), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
             LengthOr(bool), Coerce(ValueKind), Precision(u8), Truthy,
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
             $($($binary,)+)+ $($call,)+ $($unary,)+
@@ -50,7 +50,7 @@ macro_rules! instructions {
                 match name { $($name => Ok(Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ Field(_) | Coerce(_) | Truthy => 1, _ => 2 }
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ Field(_) | Channel(_) | Coerce(_) | Truthy => 1, _ => 2 }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -84,7 +84,8 @@ instructions!(
     "abs" => Abs(1) = ([value] => value.checked_abs().map_or(Null, I64), finite(value.abs())),
     "floor" => Floor(1) = ([value] => I64(*value), finite(value.floor())),
     "ceil" => Ceil(1) = ([value] => I64(*value), finite(value.ceil())),
-    "len" => Len(1), "lerp" => Lerp(3), "alpha" => Alpha(2), "mix" => Mix(3);
+    "len" => Len(1), "lerp" => Lerp(3), "alpha" => Alpha(2), "mix" => Mix(3),
+    "pct" => Pct(1), "px" => Px(1), "contains" => Contains(2), "lower" => Lower(1), "trim" => Trim(1);
     "-" => Neg = ([value] => value.checked_neg().map_or(Null, I64), finite(-value)), "!" => Not;
     (op @ (Add | Sub | Mul | Div | Rem), [left @ UiValue::Length(_), right] | [left, right @ UiValue::Length(_)]) => {
         length_math(op, left, right).unwrap_or(Null)
@@ -96,6 +97,7 @@ instructions!(
         })
     },
     (Field(path), [object]) => project(object, path),
+    (Channel(channel), [value]) => channel.project(value).unwrap_or(Null),
     (Index, [object, key]) => index(object, key).unwrap_or(Null),
     (Coerce(kind), [value]) => coerce(*kind, value),
     (Not, [value]) => Bool(!truthy(value)),
@@ -113,9 +115,62 @@ instructions!(
     (Lerp, [from, to, amount]) => lerp(from, to, amount).unwrap_or(Null),
     (Alpha, [base, amount]) => alpha(base, amount).map_or(Null, UiValue::Color),
     (Mix, [from, to, amount]) => mix(from, to, amount).map_or(Null, UiValue::Color),
+    (Pct, [value]) => number(value).map_or(Null, |value| with_length(Length::Percent, value)),
+    (Px, [value]) => number(value).map_or(Null, |value| with_length(Length::Px, value)),
+    (Contains, [Str(text), Str(needle)]) => Bool(text.contains(needle.as_ref())),
+    (Lower, [Str(text)]) => Str(text.to_lowercase().into()),
+    (Trim, [Str(text)]) => {
+        let trimmed = text.trim();
+        Str(if trimmed.len() == text.len() { Arc::clone(text) } else { trimmed.into() })
+    },
 );
 
-fn number(value: &UiValue) -> Option<f64> {
+impl ExprOp {
+    pub(super) fn result_kind(&self, operands: &[Option<ValueKind>]) -> Option<ValueKind> {
+        use ValueKind::{Bool, Color, F64, I64, Length, Str};
+
+        match (self, operands) {
+            (Add | Sub | Mul | Div | Rem, [left, right]) => match (self, (*left)?, (*right)?) {
+                (Div, Length, Length) | (Div, I64 | F64, I64 | F64) => Some(F64),
+                (Mul, Length, Length) | (Div, I64 | F64, Length) => None,
+                (_, Length, Length | I64 | F64) | (_, I64 | F64, Length) => Some(Length),
+                _ => numeric_kind(operands),
+            },
+            (Neg | Abs | Floor | Ceil | Round, [Some(Length)])
+            | (Lerp, [Some(Length), Some(Length), Some(I64 | F64)])
+            | (Pct | Px, _) => Some(Length),
+            (Neg | Abs | Floor | Ceil | Round | Min | Max | Clamp, _) => numeric_kind(operands),
+            (Lerp, _) => numeric_kind(operands).map(|_| F64),
+            (Channel(_), _) => Some(F64),
+            (Index, [vector, _]) if vector_width(*vector).is_some() => Some(F64),
+            (Field(field), [vector])
+                if vector_width(*vector).is_some() && VectorChannel::from_name(field).is_some() =>
+            {
+                Some(F64)
+            }
+            (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | Contains, _) => Some(Bool),
+            (Lower | Trim, _) => Some(Str),
+            (Len, _) => Some(I64),
+            (Alpha | Mix, _) => Some(Color),
+            (Coerce(kind), _) => Some(*kind),
+            _ => None,
+        }
+    }
+}
+
+fn numeric_kind(operands: &[Option<ValueKind>]) -> Option<ValueKind> {
+    use ValueKind::{F64, I64};
+
+    operands
+        .iter()
+        .try_fold(I64, |kind, operand| match operand {
+            Some(I64) => Some(kind),
+            Some(F64) => Some(F64),
+            _ => None,
+        })
+}
+
+pub(super) fn number(value: &UiValue) -> Option<f64> {
     match value {
         I64(value) => Some(*value as f64),
         F64(value) if value.is_finite() => Some(*value),
@@ -140,34 +195,15 @@ pub(super) fn truthy(value: &UiValue) -> bool {
     }
 }
 
-fn vector(value: &UiValue) -> Option<&[f32]> {
-    match value {
-        UiValue::Vec2(values) => Some(values),
-        UiValue::Vec3(values) => Some(values),
-        UiValue::Vec4(values) => Some(values),
-        _ => None,
-    }
-}
-
-pub(super) fn component(field: &str) -> Option<usize> {
-    match field {
-        "x" => Some(0),
-        "y" => Some(1),
-        "z" => Some(2),
-        "w" => Some(3),
-        _ => None,
-    }
-}
-
 fn project(mut value: &UiValue, path: &str) -> UiValue {
     let mut parts = path.split('.').peekable();
     while let Some(part) = parts.next() {
         if let Some(fields) = value.as_object() {
             value = fields.get(part).unwrap_or(&Null);
-        } else if parts.peek().is_none()
-            && let Some(channel) = component(part).and_then(|index| vector(value)?.get(index))
-        {
-            return finite(f64::from(*channel));
+        } else if parts.peek().is_none() {
+            return VectorChannel::from_name(part)
+                .and_then(|channel| channel.project(value))
+                .unwrap_or(Null);
         } else {
             return Null;
         }
@@ -190,7 +226,7 @@ fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
     if let Some(list) = value.as_list() {
         return list.get(index).cloned();
     }
-    Some(finite(f64::from(*vector(value)?.get(index)?)))
+    VectorChannel::from_index(index)?.project(value)
 }
 
 fn len(value: &UiValue) -> Option<usize> {
@@ -198,7 +234,7 @@ fn len(value: &UiValue) -> Option<usize> {
         Str(text) => Some(text.chars().count()),
         UiValue::List(list) => Some(list.len()),
         UiValue::Object(fields) => Some(fields.len()),
-        _ => Some(vector(value)?.len()),
+        _ => Some(value.as_vector()?.len()),
     }
 }
 

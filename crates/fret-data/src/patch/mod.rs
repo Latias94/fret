@@ -5,15 +5,21 @@
 //! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
 
 mod configuration;
+pub(crate) mod events;
 mod expand;
+mod instances;
+mod keymap;
 mod manifest;
 mod reconcile;
 mod semantics;
 mod style;
+mod theme_scope;
+mod validation;
 
 pub use crate::schema::canonical_property;
 pub(crate) use crate::schema::is_text_tag;
 pub(crate) use expand::extract_manifest;
+pub use instances::InstanceId;
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use reconcile::{
     MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
@@ -36,6 +42,7 @@ use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
 use crate::sandbox::Sandbox;
+use crate::schema::{PartSpec, PropSpec, PropType};
 use crate::store::{BindingExpr, Extern};
 use crate::value::{PathInterner, UiValue, ValueKind};
 
@@ -46,10 +53,14 @@ data_records! {
     [Default] pub struct CompiledModule {
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
-        color_schemes: [Option<SmolStr>; 2],
-        local: FxHashSet<SmolStr>, definitions: Vec<(SmolStr, Entry, bool)>,
+        visible: Vec<FxHashSet<u32>>, named_templates: FxHashMap<(u32, SmolStr), SmolStr>,
+        sites: Option<instances::AuthoredSites>,
+        keymaps: Vec<keymap::AuthoredKeyBinding>,
+        color_schemes: [Option<SmolStr>; 2], high_contrast: Option<SmolStr>, anchors: bool, style_anchors: bool,
+        local: FxHashSet<SmolStr>, definitions: Vec<instances::Definition>,
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
-        expressions: FxHashMap<(ExprMode, SmolStr), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
+        expressions: FxHashMap<(ExprMode, SmolStr, Span), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
+        path_kinds: FxHashMap<SmolStr, ValueKind>,
         manifest: manifest::ManifestGraph,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
@@ -59,10 +70,11 @@ data_records! {
 data_records! {
     [] enum PropertyValue { Literal(UiValue), Bound(BindingExpr), Declaration(Arc<[Entry]>, Effect), }
     [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
-    /// Source-level contract for an opt-in third-party tag.
+    /// Source-level properties and widget parts for an authored tag.
     #[non_exhaustive]
-    [Clone, Copy] pub struct CustomTagSpec {
+    [Clone, Copy] pub struct TagSpec {
         pub tag: &'static str, pub props: &'static [CustomPropSpec],
+        properties: &'static [PropSpec], parts: Option<&'static [PartSpec]>,
         default_kind: Option<fn() -> NodeKind>, default_focusable: Option<bool>,
         default_semantics: Option<fn() -> SemanticsNode>,
     }
@@ -79,6 +91,7 @@ data_records! {
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
         link_scope: usize, explicit_id: bool, has_links: bool,
+        handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
     }
     [] struct MountedNode {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: Vec<Property>,
@@ -88,7 +101,7 @@ data_records! {
     }
     [Clone, Default, PartialEq] struct NodeStyleState {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
-        theme: Option<SmolStr>, selector_id: Option<SmolStr>, part: Option<SmolStr>,
+        theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {
@@ -112,14 +125,65 @@ pub enum EnvironmentScope {
     Shared(NodeId),
 }
 
-impl CustomTagSpec {
+/// A tag registered by a host or widget kit.
+pub type CustomTagSpec = TagSpec;
+
+impl TagSpec {
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
         Self {
             tag,
             props,
+            properties: &[],
+            parts: None,
             default_kind: None,
             default_focusable: None,
             default_semantics: None,
+        }
+    }
+
+    /// Describes properties consumed by the tag in addition to general properties.
+    pub const fn with_properties(mut self, properties: &'static [PropSpec]) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Describes the controller's parts and establishes an ownership boundary.
+    pub const fn with_parts(mut self, parts: &'static [PartSpec]) -> Self {
+        self.parts = Some(parts);
+        self
+    }
+
+    /// Includes the exact kinds and required flags of registered extension properties.
+    pub fn properties(&self) -> impl Iterator<Item = PropSpec> + '_ {
+        self.props
+            .iter()
+            .map(|prop| PropSpec {
+                name: prop.name,
+                kind: PropType::Value(prop.kind),
+                required: prop.required,
+            })
+            .chain(self.properties.iter().copied())
+            .map(|mut prop| {
+                prop.name = canonical_property(self.tag, prop.name);
+                prop
+            })
+    }
+
+    /// Finds a tag-specific property by its authored or canonical name.
+    pub fn property(&self, name: &str) -> Option<PropSpec> {
+        let name = canonical_property(self.tag, name);
+        self.properties().find(|prop| prop.name == name)
+    }
+
+    /// A widget owns the parts below it, up to a nested widget's root.
+    pub const fn is_part_boundary(&self) -> bool {
+        self.parts.is_some()
+    }
+
+    pub const fn parts(&self) -> &'static [PartSpec] {
+        match self.parts {
+            Some(parts) => parts,
+            None => &[],
         }
     }
 

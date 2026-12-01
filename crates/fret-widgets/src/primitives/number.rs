@@ -439,7 +439,7 @@ impl Widgets {
                         let locked = !self.number_drafts.contains_key(&id)
                             && distance > 0.0
                             && distance >= f64::from(tree.gesture_slop(pointer))
-                            && tree.capture_edit_pointer(PointerCapture {
+                            && tree.capture_controller_edit_pointer(PointerCapture {
                                 id: pointer,
                                 button: PointerButton::Primary,
                                 target: id,

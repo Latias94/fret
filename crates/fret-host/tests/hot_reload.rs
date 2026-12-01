@@ -176,7 +176,7 @@ template Main {
         assets.save(root_uri.as_str(), root_source);
         assets.save(
             original.as_str(),
-            r#"template Status { text "Before" id=status; }"#,
+            r#"export template Status { text "Before" id=status; }"#,
         );
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
             panic!("expected ready blueprint");
@@ -222,17 +222,17 @@ template Main {
                 None,
             ),
             (
-                "template Status { text \"第一\" id=status; }\n\
-                 template Status { text \"重复\" id=status; }",
+                "export template Status { text \"第一\" id=status; }\n\
+                 export template Status { text \"重复\" id=status; }",
                 2,
                 1,
                 Some("duplicate template"),
             ),
             (
                 "// 重复标识\n\
-                 template Status { text \"第一\" id=status; text \"重复\" id=status; }",
+                 export template Status { text \"第一\" id=status; text \"重复\" id=status; }",
                 2,
-                40,
+                47,
                 Some("duplicate sibling key"),
             ),
         ];
@@ -310,7 +310,10 @@ template Main {
             assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
         }
 
-        assets.save(imported, r#"template Status { text "After" id=status; }"#);
+        assets.save(
+            imported,
+            r#"export template Status { text "After" id=status; }"#,
+        );
         assert_eq!(
             live.reload(
                 &mut assets,

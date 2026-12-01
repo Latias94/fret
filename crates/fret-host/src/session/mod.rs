@@ -22,6 +22,7 @@ pub use window::{LockOwner, SurfaceCoordinates};
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use accesskit::TreeId;
 use accesskit_winit::Event as AccessEvent;
@@ -32,8 +33,8 @@ use fret_core::paint::{PaintCache, PaintOverlay};
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{
-    CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, PointerId, UiAction,
-    UiCue, UiTree,
+    CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, PointerId,
+    ShortcutPlatform, SurfaceOrigin, UiAction, UiCue, UiTree,
 };
 use fret_data::DataStore;
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
@@ -142,17 +143,22 @@ records! {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
         pub text: TextLayoutCache, pub frame_stats: FrameStats, paint_cache: PaintCache, list: DrawList,
         focused: Option<NodeId>, tree_id: TreeId, inspector: Option<HostInspector>,
+        shortcut_epoch: Instant,
     }
 }
 
 impl HostedSurface {
     accessors! {
-        pub fn new(tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = Self {
-            tree, store, widgets, root,
-            text: native_fonts(), frame_stats: FrameStats::default(),
-            paint_cache: PaintCache::new(),
-            list: DrawList::with_capacity(256, 1024),
-            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), inspector: None,
+        pub fn new(mut tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = {
+            tree.set_default_shortcut_platform(ShortcutPlatform::from_os(std::env::consts::OS));
+            Self {
+                tree, store, widgets, root,
+                text: native_fonts(), frame_stats: FrameStats::default(),
+                paint_cache: PaintCache::new(),
+                list: DrawList::with_capacity(256, 1024),
+                focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), inspector: None,
+                shortcut_epoch: Instant::now(),
+            }
         };
         /// Routes a native request through the published tree, host, and built-in controls.
         #[must_use]
@@ -164,6 +170,21 @@ impl HostedSurface {
                 || self.widgets.run_semantic_action(&mut self.tree, self.root, request),
             _ => false,
         };
+    }
+
+    /// Returns the origin stored in actions issued by this logical surface.
+    pub fn surface_origin(&self) -> SurfaceOrigin {
+        self.tree.surface_origin(self.root)
+    }
+
+    fn advance_shortcut_clock(&mut self, now: Instant) -> bool {
+        self.tree
+            .advance_keymap_clock(now.saturating_duration_since(self.shortcut_epoch))
+    }
+
+    fn shortcut_deadline(&self) -> Option<Instant> {
+        self.shortcut_epoch
+            .checked_add(self.tree.key_chord_deadline()?)
     }
 
     /// Resolves layout with native text measurement and the default intrinsic sizes.
@@ -443,7 +464,11 @@ pub trait HostApp {
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface,
             _event: Option<&InputEvent>, _response: &mut InputResponse, _clipboard: &mut ClipboardService,
         ) -> Vec<HostCommand> = Vec::new();
+        /// Receives queued actions with the logical dock ID and their original tree and root.
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
+        /// Approves a sandboxed event action before the complete handler is published.
+        fn confirm_authored_action(&mut self, _id: SurfaceId, _event: &fret_core::AuthoredEvent,
+            _action: fret_core::ActionId, _prompt: &str) -> bool = false;
         /// Decides a modal dismissal before it changes focus, drafts, or the layer stack.
         fn accept_dismiss_attempt(&mut self, _id: SurfaceId, _ui: &HostedSurface, _attempt: fret_core::behaviors::DismissAttempt) -> bool = true;
         fn on_cues(&mut self, _id: SurfaceId, _cues: &[UiCue]) -> () = ();

@@ -5,8 +5,8 @@ use fret_core::{
     layout::{Direction, Length},
 };
 use fret_data::{
-    DataStore, PathId, UiValue,
-    expr::{CompiledExpr, EvalScratch},
+    DataStore, PathId, UiValue, ValueKind,
+    expr::{CompiledExpr, EvalScratch, PathAccess, PathAccessError, VectorChannel},
     i18n::{L10nRequest, Localizer},
     parse_blueprint,
     patch::mount_blueprint,
@@ -186,6 +186,16 @@ fn evaluates_utility_functions_and_null_truthiness() {
         ("floor(-3.1) + ceil(1.1)", F64(-2.0)),
         ("lerp(1, 5, .25)", F64(2.0)),
         ("lerp(b, b * 2, .5)", Measure(Length::Percent(30.0))),
+        ("pct(5 * 10) + b", Measure(Length::Percent(70.0))),
+        ("px(-2.5) + 4", Measure(Length::Px(1.5))),
+        ("px(1e40)", Null),
+        ("pct(b)", Null),
+        ("lower(trim('  CAFÉ\u{2003}'))", text("café")),
+        ("contains(lower('CAFÉ'), 'fé')", Bool(true)),
+        ("contains('CAFÉ', 'fé')", Bool(false)),
+        ("contains('é', '')", Bool(true)),
+        ("contains(a, '1')", Null),
+        ("trim(null)", Null),
         (
             "alpha('#ff000080', .25)",
             UiValue::Color(Color::from_linear(1.0, 0.0, 0.0, 0.25)),
@@ -197,6 +207,55 @@ fn evaluates_utility_functions_and_null_truthiness() {
         ("alpha('invalid', .5)", Null),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+}
+
+#[test]
+fn infers_arithmetic_and_nested_branch_result_kinds() {
+    use ValueKind::{Bool, F64, I64, Length, Str};
+
+    let kind = |path| match path {
+        PathId(1) => Some(I64),
+        PathId(2) => Some(F64),
+        _ => None,
+    };
+    for (source, expected) in [
+        ("a * 2 + clamp(a, 0, 10)", Some(I64)),
+        ("a / 2", Some(F64)),
+        ("a + b", Some(F64)),
+        ("floor(b) + 1", Some(F64)),
+        ("lerp(a, a, b)", Some(F64)),
+        ("px(a) * b", Some(Length)),
+        ("px(a) / px(b)", Some(F64)),
+        ("a ? 2 : (b ? 3 : 4)", Some(I64)),
+        ("(a ? 2 : 0) * (b ? 1.0 : 2.0)", Some(F64)),
+        ("!a || b && a", Some(Bool)),
+        ("null ?? (a ? 'yes' : 'no')", Some(Str)),
+        ("(a ?? 0) * 2", Some(I64)),
+        ("a ? 2 : 3.0", None),
+        ("a ? 2 : items", None),
+    ] {
+        assert_eq!(expression(source).static_kind(kind), expected, "{source}");
+    }
+}
+
+#[test]
+fn static_param_validation_uses_arithmetic_and_branch_inference() {
+    for value in ["count / 2", "count > 0 ? count + 0.5 : count * 1.0"] {
+        let source = format!(
+            r#"
+            extern count int
+            template Meter {{ param value: int = 0; text "{{value}}"; }}
+            template Main {{ use Meter value="{{{value}}}"; }}
+            "#
+        );
+        let error = parse_blueprint(&source).unwrap().compile(&[]).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("argument `value` requires `int`, got `float`"),
+            "{error:?}"
+        );
     }
 }
 
@@ -224,16 +283,170 @@ fn indexes_and_projects_before_prefix_operators() {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
     }
     values[6] = Vec4([1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(
-        evaluate(
-            &expression("vector.x + vector.y + vector.z + vector.w"),
-            &values
-        ),
-        F64(10.0)
-    );
+    let vector = |source, kind| {
+        CompiledExpr::compile_expr_with_access(source, |name| {
+            PathAccess::resolve(name, |field| (field == "vector").then_some(kind))
+                .map(|access| access.map_base(path))
+        })
+        .unwrap()
+    };
+    let sum = vector("vector.x + vector.y + vector.z + vector.w", ValueKind::Vec4);
+    assert_eq!(evaluate(&sum, &values), F64(10.0));
     values[6] = Vec2([1.0, 2.0]);
     assert_eq!(evaluate(&expression("vector[1]"), &values), F64(2.0));
-    assert_eq!(evaluate(&expression("vector.z"), &values), Null);
+    assert_eq!(evaluate(&expression("(vector).z"), &values), Null);
+    let flat = |name: &str| {
+        assert_eq!(name, "vector.x");
+        PathId(1)
+    };
+    let flat = CompiledExpr::compile_expr("vector.x", flat).unwrap();
+    assert_eq!(flat.path_access(), Some(PathAccess::whole(PathId(1))));
+}
+
+#[test]
+fn declared_flat_key_wins_and_bracket_selects_the_vector_channel() {
+    use UiValue::{F64, I64, Null, Vec3};
+    use VectorChannel::{X, Y};
+
+    let kind = |name: &str| match name {
+        "transform.pos" => Some(ValueKind::Vec3),
+        "transform.pos.x" => Some(ValueKind::I64),
+        "items" => Some(ValueKind::List),
+        _ => None,
+    };
+    let resolve = |name: &str| {
+        PathAccess::resolve(name, kind).map(|access| {
+            access.map_base(|base| match base {
+                "transform.pos" => PathId(1),
+                "transform.pos.x" => PathId(2),
+                "items" => PathId(3),
+                _ => panic!("unexpected base path {base}"),
+            })
+        })
+    };
+    let values = [Null, Vec3([1.0, 2.0, 3.0]), I64(99), vec![I64(7)].into()];
+
+    for (source, base, channel, value, value_kind) in [
+        ("transform.pos.x", PathId(2), None, I64(99), ValueKind::I64),
+        (
+            "{transform.pos [ 0 ]}",
+            PathId(1),
+            Some(X),
+            F64(1.0),
+            ValueKind::F64,
+        ),
+        (
+            "transform.pos.y",
+            PathId(1),
+            Some(Y),
+            F64(2.0),
+            ValueKind::F64,
+        ),
+    ] {
+        let expr = CompiledExpr::compile_expr_with_access(source, resolve).unwrap();
+        let access = PathAccess { base, channel };
+        assert_eq!(expr.path_access(), Some(access), "{source}");
+        assert_eq!(expr, CompiledExpr::from_path_access(access));
+        assert!(expr.dependencies().eq([base]), "{source}");
+        assert_eq!(evaluate(&expr, &values), value, "{source}");
+        assert_eq!(
+            expr.static_kind(|path| (path == PathId(2)).then_some(ValueKind::I64)),
+            Some(value_kind),
+            "{source}"
+        );
+        assert_eq!(resolve(source).unwrap(), access);
+    }
+
+    let template = CompiledExpr::compile_template_with_access(
+        "{transform.pos[0] + transform.pos.y}:{transform.pos.x}:{items[0]}",
+        resolve,
+    )
+    .unwrap();
+    assert!(
+        template
+            .dependencies()
+            .eq([PathId(1), PathId(2), PathId(3)])
+    );
+    assert_eq!(evaluate(&template, &values), text("3:99:7"));
+    assert_eq!(template.path_access(), None);
+    let access_x = PathAccess {
+        base: PathId(1),
+        channel: Some(X),
+    };
+    let access_y = PathAccess {
+        base: PathId(1),
+        channel: Some(Y),
+    };
+    let flat = PathAccess::whole(PathId(2));
+    assert!(
+        template
+            .path_accesses()
+            .eq([access_x, access_y, flat, PathAccess::whole(PathId(3))])
+    );
+    let localized = CompiledExpr::compile_expr_with_access(
+        "t('outer', label=t('inner', value=transform.pos[0]), plural=transform.pos.y, fallback=transform.pos.x)",
+        resolve,
+    )
+    .unwrap();
+    assert!(
+        localized
+            .path_accesses()
+            .filter(|path| path.base != PathId::LOCALE_REV)
+            .eq([access_x, access_y, flat])
+    );
+    assert!(
+        localized
+            .dependencies()
+            .eq([PathId::LOCALE_REV, PathId(1), PathId(2)])
+    );
+    for source in ["transform.pos.w", "transform.pos[3]", "transform.pos[-1]"] {
+        assert_eq!(
+            PathAccess::resolve(source, kind),
+            Err(PathAccessError::ChannelOutOfRange)
+        );
+        assert!(CompiledExpr::compile_expr_with_access(source, resolve).is_err());
+    }
+    assert_eq!(
+        PathAccess::resolve("items[0]", kind),
+        Err(PathAccessError::NotVector)
+    );
+    assert_eq!(
+        PathAccess::resolve("transform.pos[1 + 1]", kind),
+        Err(PathAccessError::InvalidPath)
+    );
+    assert_eq!(
+        PathAccess::resolve("{null}", kind),
+        Err(PathAccessError::InvalidPath)
+    );
+    assert_eq!(
+        PathAccess::resolve("transform.pos.y", |name| {
+            if name == "transform.pos.y" {
+                Some(ValueKind::Null)
+            } else {
+                kind(name)
+            }
+        }),
+        Ok(PathAccess::whole("transform.pos.y"))
+    );
+}
+
+#[test]
+fn vector_channel_merge_keeps_the_other_components_from_the_current_value() {
+    use UiValue::{F64, I64, Vec2, Vec3, Vec4};
+    use VectorChannel::{W, Y};
+
+    let at_begin = Vec3([1.0, 2.0, 3.0]);
+    let original_y = Y.project(&at_begin).unwrap();
+    let latest = Vec3([99.0, 20.0, 3.0]);
+    assert_eq!(Y.merge(&latest, &original_y), Some(Vec3([99.0, 2.0, 3.0])));
+    assert_eq!(
+        W.merge(&Vec4([1.0, 2.0, 3.0, 4.0]), &I64(5)),
+        Some(Vec4([1.0, 2.0, 3.0, 5.0]))
+    );
+    assert_eq!(W.merge(&Vec2([1.0, 2.0]), &I64(3)), None);
+    assert_eq!(Y.merge(&latest, &F64(f64::MAX)), None);
+    assert_eq!(Y.merge(&latest, &text("3")), None);
+    assert_eq!(Y.project(&Vec2([1.0, f32::NAN])), None);
 }
 
 #[test]
@@ -327,6 +540,79 @@ fn localizes_template_segments_and_reuses_stable_formatting() {
     assert_eq!(evaluate(&expr, &values), text("It's 7, 2, inv.items"));
 }
 
+#[test]
+fn localization_metadata_and_plural_use_static_dependencies_and_lazy_fallback() {
+    struct Counts;
+
+    impl Localizer for Counts {
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn locale(&self) -> &str {
+            "en"
+        }
+        fn direction(&self) -> Direction {
+            Direction::Ltr
+        }
+
+        fn format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool {
+            assert_eq!((req.key, req.attr), ("items", Some("short")));
+            assert_eq!(
+                (req.domain, req.context),
+                (Some("inventory"), Some("toolbar"))
+            );
+            assert_eq!(req.plural, Some(&UiValue::I64(9_007_199_254_740_993)));
+            assert!(req.args().eq([("label", &text("Apples"))]));
+            out.push_str("localized");
+            true
+        }
+    }
+
+    let expr = expression(
+        "t('items', domain='inventory', context='toolbar', attr='short', label=b, plural=a+1, fallback=t('backup'))",
+    );
+    assert!(
+        expr.dependencies()
+            .eq([PathId::LOCALE_REV, PathId(2), PathId(1)])
+    );
+    assert_eq!(expr.static_kind(|_| None), Some(ValueKind::Str));
+    let values = [
+        UiValue::Null,
+        UiValue::I64(9_007_199_254_740_992),
+        text("Apples"),
+    ];
+    let mut scratch = EvalScratch::default();
+    assert_eq!(
+        expr.evaluate(&values, Some(&Counts), &mut scratch, None),
+        text("localized")
+    );
+    for source in [
+        "t('items', plural='invalid', fallback='offline')",
+        "t('items', plural=a, fallback='offline')",
+    ] {
+        assert_eq!(
+            expression(source).evaluate(&[], Some(&Counts), &mut scratch, None),
+            text("offline")
+        );
+    }
+    for source in [
+        "t('items', domain='')",
+        "t('items', context=b)",
+        "t('items', domain='x', domain='y')",
+        "t('items', context='x', context='y')",
+        "t('items', plural=a, plural=b)",
+    ] {
+        assert!(
+            CompiledExpr::compile_expr(source, path).is_err(),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        CompiledExpr::localize_literal("items"),
+        expression("t('items')")
+    );
+}
+
 struct BoundMessages;
 
 impl Localizer for BoundMessages {
@@ -353,6 +639,7 @@ impl Localizer for BoundMessages {
                 write!(out, "{count} items").unwrap();
             }
             "outer" => {
+                assert_eq!((req.domain, req.context), (Some("test"), Some("card")));
                 let arguments = args.by_ref().collect::<Vec<_>>();
                 let [
                     ("number", UiValue::I64(count)),
@@ -364,6 +651,7 @@ impl Localizer for BoundMessages {
                 else {
                     panic!("unexpected localization arguments: {arguments:?}");
                 };
+                assert_eq!(req.plural, Some(&UiValue::I64(count + 1)));
                 write!(out, "{name}: {count}, {title}, {message}").unwrap();
             }
             key => panic!("unexpected message key {key}"),
@@ -472,7 +760,7 @@ fn skips_unselected_operands_but_keeps_static_dependencies() {
 fn substitutes_compiled_arguments_in_formats_stack_ops_and_localizations() {
     let source = r#"
         template Card {
-            text value="[{t('outer', number=n, title=title, message=message, name=info.profile.name, missing=info.missing)}]";
+            text value="[{t('outer', number=n, title=title, message=message, name=info.profile.name, missing=info.missing, domain='test', context='card', plural=n+1)}]";
             text value="{title == 'item 3' ? message : info.profile.name}";
         }
         template Main {

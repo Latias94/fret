@@ -39,7 +39,9 @@ new_key_type! {
 }
 
 /// Process-unique identity for the tree that owns a set of node IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TreeId(u64);
 
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);

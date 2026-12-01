@@ -38,7 +38,7 @@ style ".app-button:disabled" {
     border-color $border.default
 }
 
-template "Button" {
+export template "Button" {
     param label "Apply"
     param variant "solid"
     param action #null

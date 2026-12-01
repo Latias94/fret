@@ -620,9 +620,10 @@ impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
-        /// Reports motion that still needs frame ticks under the current motion preference.
+        /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
         pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
             || self.has_submenu_hover_work()
+            || self.keymap_needs_frame()
             || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
             || self.motion.flips.running() || self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
@@ -905,7 +906,7 @@ impl UiTree {
             self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
         }
     }
-    /// Advances running motion and reports whether the frame changed or motion remains active.
+    /// Advances motion and shortcut timeouts, and reports ongoing work or frame changes.
     #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
         let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
@@ -980,7 +981,7 @@ impl UiTree {
             self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
         }
         self.reconcile_active_pointer_hover();
-        busy | self.tick_all_tooltips(dt)
+        busy | self.tick_all_tooltips(dt) | self.tick_keymap(dt)
     }
     fn apply_motion(
         &mut self,
@@ -1109,6 +1110,7 @@ mod tests {
             SeatId(1),
         );
         let actions = |tree: &mut UiTree| {
+            let surface = tree.surface_origin(surface);
             tree.drain_actions()
                 .map(|action| match action {
                     UiAction::Trigger {

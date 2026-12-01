@@ -88,19 +88,32 @@ impl UiTree {
         self.set_local_pseudo(id, flags, enabled);
     }
 
+    /// Sets a control's checked or mixed state in one update.
+    pub fn set_check_state(&mut self, id: NodeId, checked: Option<bool>) {
+        let state = match checked {
+            Some(true) => P::CHECKED,
+            Some(false) => P::empty(),
+            None => P::INDETERMINATE,
+        };
+        self.set_local_pseudo_mask(id, P::CHECKED | P::INDETERMINATE, state);
+    }
+
     pub(crate) fn set_local_pseudo(&mut self, id: NodeId, flags: P, enabled: bool) -> bool {
+        self.set_local_pseudo_mask(id, flags, if enabled { flags } else { P::empty() })
+    }
+
+    fn set_local_pseudo_mask(&mut self, id: NodeId, mask: P, enabled: P) -> bool {
         if self.kind(id).is_none() {
             return false;
         }
-        let sourced = flags & FROM_SOURCES;
-        let mut state = self.pseudo_state(id);
-        state.set(flags - FROM_SOURCES - P::FOCUS_WITHIN, enabled);
+        let sourced = mask & FROM_SOURCES;
+        let transient = mask - FROM_SOURCES - P::FOCUS_WITHIN;
+        let mut state = (self.pseudo_state(id) - transient) | (enabled & transient);
 
         let mut local_changed = false;
         if !sourced.is_empty() {
             let previous = self.local_pseudo.get(id).copied().unwrap_or_default();
-            let mut local = previous;
-            local.set(sourced, enabled);
+            let local = (previous - sourced) | (enabled & sourced);
             local_changed = local != previous;
             if local_changed {
                 if local.is_empty() {

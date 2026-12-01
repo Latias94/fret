@@ -2,7 +2,7 @@ style ".app-field" { width "100%"; flex-direction column; gap $space.xs; pointer
 style ".app-field-label" { color $text.primary; font-family $font.ui; font-size $font.size-sm; font-weight 500; }
 style ".app-field-hint" { color $text.muted; font-family $font.ui; font-size $font.size-sm; }
 style ".app-field-hint.invalid" { color $status.danger; }
-style ".app-input-group" {
+export style ".app-input-group" {
     width "100%"
     height $control.height
     align-items center
@@ -15,8 +15,8 @@ style ".app-input-group" {
     rim-color $rim.highlight
     radius $radius.md
 }
-style ".app-input-group:focus-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".app-input-group.invalid" { border-color $status.danger; }
+export style ".app-input-group:focus-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style ".app-input-group.invalid" { border-color $status.danger; }
 style ".app-field-control" {
     width 0
     height "100%"
@@ -41,7 +41,7 @@ style ".app-number-step:hover" { bg $surface.elevated; }
 style ".app-number-step:active" { bg $accent.subtle; }
 style ".app-number-step:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
-template Field {
+export template Field {
     param label "Text"
     param description ""
     param error ""
@@ -55,7 +55,7 @@ template Field {
     }
 }
 
-template InputGroup {
+export template InputGroup {
     param invalid #false
     box id=input-group part=frame class=app-input-group class:invalid="{invalid}" ...rest {
         slot prefix id=prefix
@@ -64,7 +64,7 @@ template InputGroup {
     }
 }
 
-template Input {
+export template Input {
     param label "Text"
     param description ""
     param error ""
@@ -78,7 +78,7 @@ template Input {
     }
 }
 
-template NumberField {
+export template NumberField {
     param label "Amount"
     param description ""
     param value

@@ -89,7 +89,7 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
             Some(
                 r##"
             tokens { density 36; }
-            template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
+            export template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
         "##,
             ),
         ),
@@ -98,7 +98,7 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
             Some(
                 r##"
             tokens { density 27; }
-            template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
+            export template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
         "##,
             ),
         ),
@@ -246,14 +246,22 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
 #[cfg(feature = "atlas")]
 #[test]
 fn serde_deserialization_validates_canonical_asset_uris() {
-    let uri = AssetUri::new("@ui/./cards//card.fret").unwrap();
-    let json = serde_json::to_string(&uri).unwrap();
-    assert_eq!(json, r#""@ui/cards/card.fret""#);
-    assert_eq!(serde_json::from_str::<AssetUri>(&json).unwrap(), uri);
+    for (path, json) in [
+        ("@ui/./cards//card.fret", r#"["@ui","cards/card.fret"]"#),
+        ("ui/card.fret", r#"[null,"ui/card.fret"]"#),
+    ] {
+        let uri = AssetUri::new(path).unwrap();
+        assert_eq!(serde_json::to_string(&uri).unwrap(), json);
+        assert_eq!(serde_json::from_str::<AssetUri>(json).unwrap(), uri);
+    }
     for invalid in [
-        r#""@ui/../outside.fret""#,
-        r#""ui/AUX.png""#,
-        r#""ui/%2e%2e/outside.fret""#,
+        r#"["@ui","../outside.fret"]"#,
+        r#"["@ui/theme","/outside.fret"]"#,
+        r#"["@ui/theme",""]"#,
+        r#"["@ui/theme/parts","outside.fret"]"#,
+        r#"[null,"@ui/inside.fret"]"#,
+        r#"[null,"ui/AUX.png"]"#,
+        r#"[null,"ui/%2e%2e/outside.fret"]"#,
     ] {
         assert!(serde_json::from_str::<AssetUri>(invalid).is_err());
     }
@@ -635,7 +643,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
                 r##"
                 tokens { tone "#00ff00"; }
                 style ".panel" { background $tone; }
-                template Panel { box class=panel; }
+                export template Panel { box class=panel; }
                 theme dark { import "themes/palette.fret"; }
                 "##,
             ),
@@ -645,7 +653,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
             Some(
                 r#"
                 import "./colors.fret"
-                style ".panel" { opacity $fade; }
+                export style ".panel" { opacity $fade; }
                 template Unused {}
                 theme unrelated { import "missing.fret"; }
                 "#,
@@ -778,8 +786,8 @@ extern "player.hp" int
 state counter 1
 computed total "{counter + player.hp}"
 tokens { color-500 "#ff0000"; }
-style label { font "type.otf"; }
-template Card {
+style text { cue-hover "sounds/hover.ogg"; }
+export template Card {
     text value=" {total} {$color-500} {$env.vw} {t('hud.title')} " font="fonts/ui.otf" image="icons/hp.png" src="@core/icons/gold.png" cue-click="sounds/click.ogg"
     text_input bind:value="{counter}"
     box bg=$color-500
@@ -839,7 +847,7 @@ template Card {
         assets,
         [
             "ui/panels/panel.fret",
-            "ui/panels/type.otf",
+            "ui/panels/sounds/hover.ogg",
             "ui/panels/fonts/ui.otf",
             "ui/panels/icons/hp.png",
             "@core/icons/gold.png",
@@ -864,6 +872,8 @@ template Card {
     );
     let cue = mount.style_declarations(title, "cue-click").next().unwrap();
     assert_eq!(cue[0].as_str(), Some("ui/panels/sounds/click.ogg"));
+    let hover = mount.style_declarations(title, "cue-hover").next().unwrap();
+    assert_eq!(hover[0].as_str(), Some("ui/panels/sounds/hover.ogg"));
 }
 
 #[test]
@@ -884,7 +894,7 @@ fn draft_updates_canonical_names_in_aliased_files() {
                 r#"state amount 1
             computed total "amount"
             style text { width 10; }
-            template Panel { text value="{total}"; }"#,
+            export template Panel { text value="{total}"; }"#,
             ),
         ),
     ]);

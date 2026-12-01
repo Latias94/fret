@@ -1003,7 +1003,7 @@ impl RangeControl {
                     ..
                 },
             ) => tree.capture_pointer(spec),
-            _ => tree.capture_edit_pointer(spec),
+            _ => tree.capture_controller_edit_pointer(spec),
         }
     }
 

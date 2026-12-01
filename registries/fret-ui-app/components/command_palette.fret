@@ -81,7 +81,7 @@ style ".app-command-results" {
     overscroll-behavior contain
 }
 
-style ".app-command-result" {
+export style ".app-command-result" {
     min-height 28
     flex-shrink 0
     padding $space.xs
@@ -95,12 +95,12 @@ style ".app-command-result" {
     text-align start
 }
 
-style ".app-command-result:hover" { bg $accent.subtle; }
-style ".app-command-result:active" { bg $surface.raised; }
-style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
+export style ".app-command-result:hover" { bg $accent.subtle; }
+export style ".app-command-result:active" { bg $surface.raised; }
+export style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
 style ".app-command-icon" { width 16; height 16; color $text.muted; pointer-filter ignore-tree; }
 
-template CommandPalette {
+export template CommandPalette {
     param query
     param open #false
     param presentation "modal"

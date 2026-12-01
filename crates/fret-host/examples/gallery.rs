@@ -4,22 +4,26 @@
 //! Run from the repository root:
 //! `cargo run --release -p fret-host --example gallery`
 //! Pass `--headless` to verify all three views offscreen without opening a window.
+//! Press the platform primary modifier + Shift + P to open the command palette.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use fret_core::{
-    InputEvent, InputResponse, UiAction, UiTree, UiValue,
+    ActionId, ChangeSource, CommandContext, CommandDescriptor, InputEvent, InputResponse, UiAction,
+    UiTree, UiValue,
     behaviors::KeepLifecycle,
     text::{Blob, GenericFamily},
 };
 use fret_data::{
     DataStore, UiBlueprint,
-    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint},
+    asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    },
     patch::{CustomPropSpec, CustomTagSpec, MountOptions, MountedBlueprint},
     value::ValueKind,
 };
@@ -40,6 +44,12 @@ const APP_SURFACE: SurfaceId = SurfaceId::ROOT;
 const STUDIO_SURFACE: SurfaceId = SurfaceId(2);
 const DUAL_SURFACE: SurfaceId = SurfaceId(3);
 const WINDOW_SIZE: [u32; 2] = [1220, 860];
+const PALETTE_OPEN: &str = "showcase.palette.open";
+const PALETTE_OPEN_PATH: &str = "showcase.palette_open";
+const PALETTE_RESULTS_PATH: &str = "showcase.palette_results";
+const EXPORT_PNG: &str = "fret-ui-app.command.export-png";
+const EXPORT_JPEG: &str = "fret-ui-app.command.export-jpeg";
+const RENAME_ROW: &str = "fret-ui-studio.outliner.rename";
 
 const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
     "data_table",
@@ -164,18 +174,22 @@ template Showcase {
         scroll_view id=showcase-scroll class=showcase-scroll {
             use "Gallery" id=gallery
         }
+        use "GalleryCommandPalette" id=palette
     }
 }
 "#;
 
 const STUDIO_SHELL_FRET: &str = r#"
 import "@fret-ui/studio/gallery.fret"
+import "@fret-ui/app/gallery.fret" as=app
 
 theme dark color-scheme=dark {
     import "@fret-ui/studio/themes/dark.fret"
+    import "@fret-ui/app/themes/dark.fret" as=app
 }
 theme light color-scheme=light {
     import "@fret-ui/studio/themes/light.fret"
+    import "@fret-ui/app/themes/light.fret" as=app
 }
 
 style ".showcase-root" {
@@ -255,12 +269,13 @@ template Showcase {
         box id=showcase-stage class=showcase-stage {
             use "Gallery" id=gallery
         }
+        use "app::GalleryCommandPalette" id=palette
     }
 }
 "#;
 
 const DUAL_SHELL_FRET: &str = r#"
-import "@fret-ui/app/index.fret" as=app
+import "@fret-ui/app/gallery.fret" as=app
 import "@fret-ui/studio/gallery.fret" as=studio
 
 theme dark color-scheme=dark {
@@ -403,21 +418,25 @@ template Showcase {
                 use "studio::Gallery" id=studio-content
             }
         }
+        use "app::GalleryCommandPalette" id=palette
     }
 }
 "#;
 
 struct RegistryAssets {
     files: BTreeMap<String, Arc<[u8]>>,
+    roots: PackageRoots,
 }
 
 impl RegistryAssets {
     fn load(registries_dir: &Path) -> Result<Self> {
         let mut files = BTreeMap::new();
+        let mut roots = PackageRoots::new();
         for (pkg, folder) in [
             ("@fret-ui/app", registries_dir.join("fret-ui-app")),
             ("@fret-ui/studio", registries_dir.join("fret-ui-studio")),
         ] {
+            roots.insert(pkg)?;
             collect_fret_files(&folder, &folder, pkg, &mut files)?;
         }
         files.insert(
@@ -432,7 +451,7 @@ impl RegistryAssets {
             "dual_showcase.fret".into(),
             Arc::from(DUAL_SHELL_FRET.as_bytes()),
         );
-        Ok(Self { files })
+        Ok(Self { files, roots })
     }
 
     fn blueprint(&mut self, uri: &str) -> Result<UiBlueprint> {
@@ -445,6 +464,10 @@ impl RegistryAssets {
 }
 
 impl AssetProvider for RegistryAssets {
+    fn package_roots(&self) -> &PackageRoots {
+        &self.roots
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         match self.files.get(uri) {
             Some(bytes) => AssetStatus::Ready {
@@ -527,6 +550,9 @@ fn initial_log_rows() -> Vec<UiValue> {
 
 fn seed_gallery_store() -> DataStore {
     let mut store = DataStore::new();
+    let open = store.path(PALETTE_OPEN_PATH);
+    let _ = store.set(open, UiValue::Bool(false));
+    set_list(&mut store, PALETTE_RESULTS_PATH, []);
     set_str(&mut store, "showcase.theme", "dark");
     set_str(
         &mut store,
@@ -679,12 +705,34 @@ fn custom_tags() -> Vec<CustomTagSpec> {
 }
 
 fn mount_showcase(
+    id: SurfaceId,
     blueprint: UiBlueprint,
     tags: &[CustomTagSpec],
     mono: Option<&Blob<u8>>,
 ) -> Result<(HostedSurface, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let mut store = seed_gallery_store();
+    let open = store.action_interner_mut().intern(PALETTE_OPEN);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(open, "Open command palette"));
+    if id != STUDIO_SURFACE {
+        for (name, label) in [(EXPORT_PNG, "Export PNG"), (EXPORT_JPEG, "Export JPEG")] {
+            let action = store.action_interner_mut().intern(name);
+            tree.commands_mut()
+                .register(CommandDescriptor::new(action, label));
+        }
+    }
+    if id != APP_SURFACE {
+        let rename = store.action_interner_mut().intern(RENAME_ROW);
+        tree.commands_mut().register(
+            CommandDescriptor::new(rename, "Rename")
+                .with_argument_resolver(|_, context| context.entity().cloned())
+                .with_enablement(|_, context, args| {
+                    context.tags().iter().any(|tag| tag.0 == "Outliner")
+                        && args.and_then(UiValue::as_str).is_some()
+                }),
+        );
+    }
     let compiled = blueprint.compile(tags)?;
     let mount = compiled.mount(
         &mut tree,
@@ -751,6 +799,7 @@ const SWATCHES: [(&str, [u8; 4]); 4] = [
 
 struct GalleryApp {
     mounts: BTreeMap<SurfaceId, MountedBlueprint>,
+    palette_contexts: BTreeMap<SurfaceId, Arc<CommandContext>>,
     theme: GalleryTheme,
     applied_app_hc: bool,
     rtl: bool,
@@ -763,6 +812,33 @@ impl GalleryApp {
     fn sync_shared_paths(&mut self, id: SurfaceId, ui: &mut HostedSurface) {
         set_str(&mut ui.store, "showcase.theme", self.theme.name());
         set_str(&mut ui.store, "showcase.status", &self.status);
+        if let Some(context) = self.palette_contexts.get(&id) {
+            let rows = ui
+                .tree
+                .commands()
+                .iter()
+                .filter_map(|command| {
+                    let name = ui.store.action_interner().resolve(command.action)?;
+                    if name == PALETTE_OPEN {
+                        return None;
+                    }
+                    let shortcut = ui
+                        .tree
+                        .effective_command_shortcut(command.action, context)
+                        .map(|chord| chord.label(ui.tree.shortcut_platform()));
+                    Some(record([
+                        ("id", UiValue::I64(i64::from(command.action.0))),
+                        ("label", text(&command.label)),
+                        ("shortcut", text(shortcut.as_deref().unwrap_or(""))),
+                        (
+                            "disabled",
+                            UiValue::Bool(!ui.tree.command_enabled(command.action, context, None)),
+                        ),
+                    ]))
+                })
+                .collect::<Vec<_>>();
+            set_list(&mut ui.store, PALETTE_RESULTS_PATH, rows);
+        }
         if id == APP_SURFACE {
             let want_hc = self.theme == GalleryTheme::HighContrast;
             if want_hc != self.applied_app_hc
@@ -776,6 +852,34 @@ impl GalleryApp {
                     self.applied_app_hc = want_hc;
                 }
             }
+        }
+    }
+
+    fn dismiss_palette(&mut self, id: SurfaceId, store: &mut DataStore) {
+        self.palette_contexts.remove(&id);
+        let open = store.path(PALETTE_OPEN_PATH);
+        let _ = store.set(open, UiValue::Bool(false));
+        set_list(store, PALETTE_RESULTS_PATH, []);
+    }
+
+    fn pick_palette_command(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        action: ActionId,
+        source: ChangeSource,
+    ) {
+        let panel = ui
+            .tree
+            .surface_layers(ui.root)
+            .rfind(|layer| ui.tree.key(layer.root) == Some("command-palette-panel"))
+            .map(|layer| layer.root);
+        if let (Some(panel), Some(context)) = (panel, self.palette_contexts.get(&id))
+            && ui
+                .tree
+                .execute_overlay_command(panel, action, context, None, source)
+        {
+            self.dismiss_palette(id, &mut ui.store);
         }
     }
 
@@ -833,6 +937,22 @@ impl HostApp for GalleryApp {
         Default::default()
     }
 
+    fn intercept_input(
+        &mut self,
+        _id: SurfaceId,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+    ) -> bool {
+        if matches!(event, InputEvent::KeyDown { .. })
+            && let Some(row) = ui.tree.focused_for_seat(event.seat())
+            && ui.widgets.tree_row_parts(row).is_some()
+        {
+            let entity = ui.tree.key(row).map(text);
+            ui.tree.set_command_entity(row, entity);
+        }
+        false
+    }
+
     fn on_actions(
         &mut self,
         id: SurfaceId,
@@ -842,10 +962,17 @@ impl HostApp for GalleryApp {
         clipboard: &mut ClipboardService,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
-        for action in ui.store.drain_actions(&mut ui.tree) {
+        let mut actions = ui.store.drain_actions(&mut ui.tree).into_iter();
+        while let Some(action) = actions.next().or_else(|| {
+            actions = ui.store.drain_actions(&mut ui.tree).into_iter();
+            actions.next()
+        }) {
             let UiAction::Trigger {
                 action: action_id,
                 payload,
+                source_kind,
+                seat,
+                command_context,
                 ..
             } = action
             else {
@@ -917,8 +1044,39 @@ impl HostApp for GalleryApp {
                 "gallery.apply" => {
                     self.status = "Applied workspace settings".into();
                 }
+                PALETTE_OPEN => {
+                    if let Some(context) = command_context
+                        && context.surface() == ui.root
+                        && let Entry::Vacant(entry) = self.palette_contexts.entry(id)
+                    {
+                        entry.insert(context);
+                        let open = ui.store.path(PALETTE_OPEN_PATH);
+                        let _ = ui.store.set(open, UiValue::Bool(true));
+                    }
+                }
+                "showcase.palette.dismiss" => {
+                    self.dismiss_palette(id, &mut ui.store);
+                }
+                "showcase.palette.pick" => {
+                    if let Some(action) = payload
+                        .as_ref()
+                        .and_then(UiValue::as_i64)
+                        .and_then(|id| u32::try_from(id).ok())
+                        .map(ActionId)
+                    {
+                        self.pick_palette_command(id, ui, action, source_kind);
+                    }
+                }
                 "fret-ui-app.command.execute" => {
-                    self.status = "Executed palette command".into();
+                    if let Some(context) = ui.tree.capture_command_context(ui.root, seat, None) {
+                        let action = ui.store.action_interner_mut().intern(arg);
+                        let _ = ui.tree.execute_command(action, &context, None, source_kind);
+                    }
+                }
+                EXPORT_PNG => self.status = "Export PNG requested".into(),
+                EXPORT_JPEG => self.status = "Export JPEG requested".into(),
+                RENAME_ROW => {
+                    self.status = format!("Rename requested for scene object {arg}");
                 }
                 "preview.settings.open" => {
                     self.set_local(id, &mut ui.store, "settings_open", UiValue::Bool(true));
@@ -1028,14 +1186,20 @@ fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
     let mut assets = RegistryAssets::load(&registries_dir())?;
     let tags = custom_tags();
     let mono = load_mono_font();
-    let (app_ui, app_mount) =
-        mount_showcase(assets.blueprint("app_showcase.fret")?, &tags, mono.as_ref())?;
+    let (app_ui, app_mount) = mount_showcase(
+        APP_SURFACE,
+        assets.blueprint("app_showcase.fret")?,
+        &tags,
+        mono.as_ref(),
+    )?;
     let (studio_ui, studio_mount) = mount_showcase(
+        STUDIO_SURFACE,
         assets.blueprint("studio_showcase.fret")?,
         &tags,
         mono.as_ref(),
     )?;
     let (dual_ui, dual_mount) = mount_showcase(
+        DUAL_SURFACE,
         assets.blueprint("dual_showcase.fret")?,
         &tags,
         mono.as_ref(),
@@ -1047,6 +1211,7 @@ fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
     mounts.insert(DUAL_SURFACE, dual_mount);
     let app = GalleryApp {
         mounts,
+        palette_contexts: BTreeMap::new(),
         theme: GalleryTheme::Dark,
         applied_app_hc: false,
         rtl: false,
@@ -1578,4 +1743,96 @@ fn main() -> Result<()> {
     }
     host.run(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::{KeyChord, KeyCode, KeyStroke, NodeKind, SeatId, semantics::SemanticsFlags};
+
+    #[test]
+    fn native_palette_updates_shortcuts_and_executes_with_the_original_row_focus() -> Result<()> {
+        let (mut app, [_, (id, mut ui), _]) = build_all()?;
+        let screen = UiSurface::Offscreen {
+            width: WINDOW_SIZE[0] as f32,
+            height: WINDOW_SIZE[1] as f32,
+            scale_factor: 1.0,
+        };
+        step_headless(&mut app, id, &mut ui, screen)?;
+        let root = ui.root;
+        let mut modifiers = ui.tree.shortcut_platform().primary_modifiers();
+        modifiers.shift = true;
+        let event = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Character("p".into()), modifiers),
+            repeat: false,
+        };
+        let open_palette = |app: &mut GalleryApp, ui: &mut HostedSurface, focus| -> Result<()> {
+            assert!(ui.tree.set_focus_in(root, focus));
+            assert!(!app.intercept_input(id, ui, &event));
+            let mut response =
+                ui.widgets
+                    .dispatch(&mut ui.tree, root, event.clone(), Default::default());
+            assert!(response.consumed);
+            let _ = app.on_actions(
+                id,
+                ui,
+                Some(&event),
+                &mut response,
+                &mut ClipboardService::default(),
+            );
+            step_headless(app, id, ui, screen)
+        };
+
+        let clear =
+            find_node_by_key(&ui.tree, root, "clear").ok_or("missing Clear Diagnostics button")?;
+        open_palette(&mut app, &mut ui, clear)?;
+        let disabled = find_node_by_key(&ui.tree, root, "showcase-palette-result")
+            .ok_or("missing disabled Rename result")?;
+        assert!(
+            ui.tree
+                .semantic_flags(disabled)
+                .contains(SemanticsFlags::DISABLED)
+        );
+        let close = find_node_by_key(&ui.tree, root, "command-palette-close")
+            .ok_or("missing palette close button")?;
+        click_node(&mut app, id, &mut ui, close)?;
+        step_headless(&mut app, id, &mut ui, screen)?;
+
+        let row = find_node_by_key(&ui.tree, root, "camera").ok_or("missing Camera Rig row")?;
+        open_palette(&mut app, &mut ui, row)?;
+        let context = &app.palette_contexts[&id];
+        assert_eq!(context.surface(), root);
+        assert_eq!(context.seat(), SeatId::PRIMARY);
+        assert_eq!(context.focus(), Some(row));
+        assert_eq!(context.entity(), Some(&text("camera")));
+        let search = find_node_by_key(&ui.tree, root, "command-palette-search")
+            .ok_or("missing palette search")?;
+        assert_eq!(ui.tree.focused(), Some(search));
+        let shortcut = find_node_by_key(&ui.tree, root, "showcase-palette-shortcut")
+            .ok_or("missing shortcut label")?;
+        assert!(
+            matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F2")
+        );
+
+        let rename = ui.store.action_interner_mut().intern(RENAME_ROW);
+        assert!(ui.tree.commands_mut().remap(
+            rename,
+            Some(KeyChord::single(KeyStroke::logical(
+                KeyCode::Function(4),
+                Default::default()
+            )))
+        ));
+        step_headless(&mut app, id, &mut ui, screen)?;
+        assert!(
+            matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F4")
+        );
+        let result = find_node_by_key(&ui.tree, root, "showcase-palette-result")
+            .ok_or("missing Rename result")?;
+        click_node(&mut app, id, &mut ui, result)?;
+        assert_eq!(app.status, "Rename requested for scene object camera");
+        assert_eq!(ui.tree.focused(), Some(row));
+        step_headless(&mut app, id, &mut ui, screen)?;
+        assert_eq!(ui.tree.surface_layers(root).count(), 0);
+        Ok(())
+    }
 }

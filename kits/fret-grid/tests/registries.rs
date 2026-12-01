@@ -18,7 +18,9 @@ use fret_core::{
 use fret_data::{
     BlueprintDraft, BlueprintNode, DataStore, MountId, PathOrigin, PropExpr, SandboxPolicy,
     UiBlueprint, UiValue,
-    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint},
+    asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    },
     parse_blueprint,
     patch::{CustomTagSpec, MountOptions},
 };
@@ -29,6 +31,9 @@ use fret_table::{DATA_TABLE_TAG, Tables};
 use fret_test::golden::{GoldenRenderer, GoldenTolerance, match_golden};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_widgets::WIDGET_TAGS;
+
+#[path = "registries/style_scope.rs"]
+mod style_scope;
 
 fn tags() -> Vec<CustomTagSpec> {
     WIDGET_TAGS
@@ -310,13 +315,17 @@ fn gallery_data() -> DataStore {
 struct Pack {
     assets: BTreeMap<String, (Arc<[u8]>, u64)>,
     kind: &'static str,
+    roots: PackageRoots,
 }
 
 impl Pack {
     fn read(kind: &'static str) -> Self {
+        let mut roots = PackageRoots::new();
+        roots.insert(&format!("@fret-ui/{kind}")).unwrap();
         let mut pack = Self {
             assets: BTreeMap::new(),
             kind,
+            roots,
         };
         let folder = root().join(format!("fret-ui-{kind}"));
         for file in [folder.join("index.fret"), folder.join("gallery.fret")]
@@ -371,6 +380,10 @@ impl Pack {
 }
 
 impl AssetProvider for Pack {
+    fn package_roots(&self) -> &PackageRoots {
+        &self.roots
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         let Some((bytes, rev)) = self.relative(uri).and_then(|uri| self.assets.get(uri)) else {
             return AssetStatus::NotFound;
@@ -389,9 +402,14 @@ impl AssetProvider for Pack {
 struct Registries {
     app: Pack,
     studio: Pack,
+    roots: PackageRoots,
 }
 
 impl AssetProvider for Registries {
+    fn package_roots(&self) -> &PackageRoots {
+        &self.roots
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         if uri.starts_with("@fret-ui/studio/") {
             self.studio.fetch(uri)
@@ -412,9 +430,13 @@ impl AssetProvider for Registries {
 const DUAL_SIZE: [u32; 2] = [888, 648];
 
 fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
+    let mut roots = PackageRoots::new();
+    roots.insert("@fret-ui/app").unwrap();
+    roots.insert("@fret-ui/studio").unwrap();
     let mut packs = Registries {
         app: Pack::read("app"),
         studio: Pack::read("studio"),
+        roots,
     };
     packs.app.replace(
         "coexistence.fret",
@@ -1130,6 +1152,288 @@ fn token(tester: &FretTester, name: &str) -> Color {
         panic!("missing color token {name}")
     };
     *color
+}
+
+#[test]
+fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
+    use fret_core::{EditMode, EditPhase, semantics::SemanticsFlags};
+
+    let mut pack = Pack::read("app");
+    pack.replace(
+        "winner.fret",
+        r#"
+        import "@fret-ui/app/index.fret"
+        import "@fret-ui/app/themes/light.fret"
+        template Fixture {
+            box width=240 height=200 flex-direction=column {
+                use Checkbox id=check checked="{default_value}" bind:checked="{winner}"
+                use Switch id=sw checked="{default_value}" bind:checked="{winner}"
+            }
+        }
+    "#
+        .into(),
+    );
+    let mut store = DataStore::new();
+    let a = store.path("default_value");
+    let b = store.path("winner");
+    assert!(store.set(a, UiValue::Bool(false)));
+    assert!(store.set(b, UiValue::Bool(true)));
+    let source = pack.load("winner.fret");
+    let mut tester = FretTester::mount_with_options(
+        source,
+        "Fixture",
+        (240., 200.),
+        &tags(),
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tester.pump(Duration::ZERO).unwrap();
+    let checkbox = keyed(&tester, "checkbox");
+    let switch = keyed(&tester, "switch");
+    let indicator = keyed(&tester, "checkbox-mark");
+    let thumb = keyed(&tester, "switch-thumb");
+    let checked_x = tester.tree.bounds(thumb).unwrap().x;
+    assert_eq!(
+        tester.tree.style(indicator).unwrap().background,
+        token(&tester, "$accent.primary")
+    );
+    assert_eq!(
+        tester.tree.style(thumb).unwrap().background,
+        token(&tester, "$text.on-accent")
+    );
+    assert!(tester.tree.kind(keyed(&tester, "checkbox-glyph")).is_some());
+    for control in [checkbox, switch] {
+        assert!(
+            tester
+                .tree
+                .semantic_flags(control)
+                .contains(SemanticsFlags::CHECKED)
+        );
+        assert_eq!(
+            tester
+                .mounted()
+                .unwrap()
+                .write_binding(control, "checked")
+                .unwrap()
+                .path,
+            b
+        );
+    }
+
+    tester.click(&Finder::Key("switch"), true).unwrap();
+    assert!(
+        matches!(tester.take_output().actions.as_slice(), [UiAction::SetPath {
+        source, path, mode: EditMode::Absolute(UiValue::Bool(false)), phase: EditPhase::Commit, ..
+    }] if (*source, *path) == (switch, b))
+    );
+    // The host owns the action's path and can publish its accepted result independently of A.
+    assert!(tester.store.set(b, UiValue::Bool(false)));
+    tester.pump(Duration::ZERO).unwrap();
+    assert!(
+        Finder::Key("checkbox-glyph")
+            .find(&tester.snapshot())
+            .is_empty()
+    );
+    assert!(tester.tree.bounds(thumb).unwrap().x < checked_x);
+    assert_ne!(
+        tester.tree.style(indicator).unwrap().background,
+        token(&tester, "$accent.primary")
+    );
+    assert_eq!(
+        tester.tree.style(thumb).unwrap().background,
+        token(&tester, "$text.muted")
+    );
+    assert_eq!(tester.store.get(a), Some(&UiValue::Bool(false)));
+    for control in [checkbox, switch] {
+        assert!(
+            !tester
+                .tree
+                .semantic_flags(control)
+                .contains(SemanticsFlags::CHECKED)
+        );
+    }
+}
+
+#[test]
+fn official_command_palette_executes_against_the_outliner_before_it_opened() {
+    use fret_core::{
+        ChangeSource, CommandContext, CommandDescriptor, KeyChord, NodeKind, SeatId,
+        semantics::SemanticsFlags,
+    };
+
+    let mut roots = PackageRoots::new();
+    roots.insert("@fret-ui/app").unwrap();
+    roots.insert("@fret-ui/studio").unwrap();
+    let mut packs = Registries {
+        app: Pack::read("app"),
+        studio: Pack::read("studio"),
+        roots,
+    };
+    packs.app.replace(
+        "palette.fret",
+        r#"
+            import "@fret-ui/app/gallery.fret" as=app
+            import "@fret-ui/studio/gallery.fret" as=studio
+            import "@fret-ui/app/themes/light.fret" as=app
+            import "@fret-ui/studio/themes/light.fret" as=studio
+            template Fixture {
+                box width="100%" height="100%" {
+                    use "studio::Gallery" id=workspace
+                    use "app::GalleryCommandPalette" id=palette
+                }
+            }
+        "#
+        .into(),
+    );
+    let LoadOutcome::Ready(source) =
+        load_blueprint(&mut packs, &AssetUri::new("palette.fret").unwrap()).unwrap()
+    else {
+        panic!("expected both registry galleries")
+    };
+    let mut store = gallery_data();
+    let open = store.path("showcase.palette_open");
+    assert!(store.set(open, UiValue::Bool(false)));
+    set_list(&mut store, "showcase.palette_results", []);
+    let open_palette = store.action_interner_mut().intern("showcase.palette.open");
+    let rename = store
+        .action_interner_mut()
+        .intern("fret-ui-studio.outliner.rename");
+    let mut ui = FretTester::mount_with_options(
+        source,
+        "Fixture",
+        (888., 648.),
+        &tags(),
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ui.tree
+        .commands_mut()
+        .register(CommandDescriptor::new(open_palette, "Open command palette"));
+    ui.tree.commands_mut().register(
+        CommandDescriptor::new(rename, "Rename")
+            .with_argument_resolver(|_, context| context.entity().cloned())
+            .with_enablement(|_, context, args| {
+                context.tags().iter().any(|tag| tag.0 == "Outliner")
+                    && args.and_then(UiValue::as_str) == Some("camera")
+            }),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let root = ui.root();
+    let row = keyed(&ui, "camera");
+    let clear = keyed(&ui, "clear");
+    ui.tree.set_command_entity(row, Some(text("camera")));
+
+    let open_from = |ui: &mut FretTester, seat, focus| {
+        assert!(ui.tree.set_focus_for_seat(root, seat, focus));
+        let original = ui.tree.capture_command_context(root, seat, None).unwrap();
+        assert!(
+            ui.tree
+                .execute_command(open_palette, &original, None, ChangeSource::Gamepad)
+        );
+        let actions = ui.take_output().actions;
+        let [
+            UiAction::Trigger {
+                action,
+                command_context: Some(captured),
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected the registered open action")
+        };
+        assert_eq!(*action, open_palette);
+        assert_eq!(**captured, original);
+        assert!(ui.store.set(open, UiValue::Bool(true)));
+        captured.clone()
+    };
+    let render_result = |ui: &mut FretTester, context: &CommandContext, expected_shortcut| {
+        let command = ui.tree.commands().get(rename).unwrap();
+        let shortcut = ui
+            .tree
+            .effective_command_shortcut(rename, context)
+            .map(|chord| chord.label(ui.tree.shortcut_platform()))
+            .unwrap_or_default();
+        let disabled = !ui.tree.command_enabled(rename, context, None);
+        let result = record([
+            ("id", UiValue::I64(i64::from(command.action.0))),
+            ("label", text(&command.label)),
+            ("shortcut", text(&shortcut)),
+            ("disabled", UiValue::Bool(disabled)),
+        ]);
+        set_list(&mut ui.store, "showcase.palette_results", [result]);
+        ui.pump(Duration::ZERO).unwrap();
+        let key = keyed(ui, "showcase-palette-shortcut");
+        assert!(
+            matches!(ui.tree.kind(key), Some(NodeKind::Text(label)) if label.as_str() == expected_shortcut)
+        );
+        keyed(ui, "showcase-palette-result")
+    };
+
+    let log = open_from(&mut ui, SeatId::PRIMARY, clear);
+    assert!(log.tags().iter().any(|tag| tag.0 == "LogConsole"));
+    let disabled = render_result(&mut ui, &log, "");
+    assert!(
+        ui.tree
+            .semantic_flags(disabled)
+            .contains(SemanticsFlags::DISABLED)
+    );
+    ui.click(&Finder::Key("showcase-palette-result"), false)
+        .unwrap();
+    assert!(ui.take_output().actions.is_empty());
+    assert!(ui.store.set(open, UiValue::Bool(false)));
+    ui.pump(Duration::ZERO).unwrap();
+
+    let seat = SeatId(7);
+    let captured = open_from(&mut ui, seat, row);
+    assert_eq!(captured.seat(), seat);
+    assert_eq!(captured.surface(), root);
+    assert_eq!(captured.focus(), Some(row));
+    assert_eq!(captured.entity(), Some(&text("camera")));
+    let pick = render_result(&mut ui, &captured, "F2");
+    assert!(
+        !ui.tree
+            .semantic_flags(pick)
+            .contains(SemanticsFlags::DISABLED)
+    );
+    let panel = keyed(&ui, "command-palette-panel");
+    let search = keyed(&ui, "command-palette-search");
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(search));
+    assert!(ui.tree.commands_mut().remap(
+        rename,
+        Some(KeyChord::single(KeyStroke::logical(
+            KeyCode::Function(4),
+            Default::default()
+        )))
+    ));
+    assert_eq!(render_result(&mut ui, &captured, "F4"), pick);
+    ui.click(&Finder::Key("showcase-palette-result"), true)
+        .unwrap();
+    let output = ui.take_output();
+    assert_trigger(&ui, &output.actions, pick, "showcase.palette.pick");
+    assert!(matches!(
+        output.actions.as_slice(),
+        [UiAction::Trigger { payload: Some(UiValue::I64(id)), .. }] if *id == i64::from(rename.0)
+    ));
+    assert!(
+        ui.tree
+            .execute_overlay_command(panel, rename, &captured, None, ChangeSource::Mouse)
+    );
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(row));
+    assert!(
+        matches!(ui.take_output().actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(entity), seat: origin, surface, command_context: Some(context), .. }]
+        if (*source, *action, *origin) == (row, rename, seat)
+            && *surface == ui.tree.surface_origin(root)
+            && entity.as_str() == Some("camera")
+            && *context == captured)
+    );
 }
 
 #[test]

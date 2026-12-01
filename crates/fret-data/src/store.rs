@@ -3,23 +3,23 @@
 use crate::{
     SourceSpan,
     environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
-    expr::{CompiledExpr as Expr, EvalScratch},
+    expr::{CompiledExpr as Expr, EvalScratch, PathAccess, VectorChannel},
     i18n::Localizer,
     macros::{accessors, data_records},
-    patch::MountChanges,
+    patch::{MountChanges, events::RegisteredEvents},
     sandbox::{Checked, SandboxLimit},
     value::{
         INPUT_DEVICE_PATH, MountId, PathId, PathInterner, PathKey, PathOrigin,
         PathOrigin::{Asset, Host, Local, Token},
         PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, ValueKind, ValueSlots,
         is_asset_path, is_system_token, replace_row_field, row_field, row_key, token_path,
-        value_at, value_is_finite, values_equal,
+        unique_row_index, value_at, value_is_finite, values_equal,
     },
 };
 use UiValue::{Bool, I64, Null, Str};
 use fret_core::{
-    ActionInterner, EditMode, EditPhase, NodeId, NodeKind, PseudoState, RemovalCursor, TreeId,
-    UiAction, UiTree, layout::Direction,
+    ActionInterner, EditMode, EditPhase, NodeId, NodeKind, PseudoState, RemovalCursor, SeatId,
+    TransactionId, TreeId, UiAction, UiTree, layout::Direction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -55,11 +55,23 @@ pub struct StoreId(u64);
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MountToken(pub(crate) u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalKind {
+    pub kind: ValueKind,
+    pub nullable: bool,
+}
+
+impl LocalKind {
+    pub(crate) fn accepts(self, kind: ValueKind) -> bool {
+        kind == self.kind || self.nullable && kind == ValueKind::Null
+    }
+}
+
 struct MountRuntime {
     tree: TreeId,
     namespace: MountId,
     sources: MountSources,
-    owned_paths: Vec<PathId>,
+    owned_paths: FxHashSet<PathId>,
     changes: MountChanges,
     watched: FxHashSet<PathId>,
     watched_rows: FxHashSet<PathId>,
@@ -119,7 +131,7 @@ data_records! {
     [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan, pub authored: bool }
     [Clone, Default] struct PathState {
         computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
-        initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>,
+        initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>,
     }
     [] struct Binding {
         node: NodeId, prop: SmolStr, expr: BindingExpr, selector: Option<(PathId, ValueKey)>,
@@ -155,6 +167,8 @@ struct StoreState {
     environment: Environment,
     projections: FxHashMap<PathId, RowProjection>,
     rows: FxHashMap<PathId, RowLists>,
+    channels: FxHashMap<PathId, (PathId, VectorChannel, MountToken)>,
+    channel_readers: FxHashMap<PathId, FxHashMap<(VectorChannel, MountToken), PathId>>,
 }
 
 type RowLists = FxHashMap<SmolStr, FxHashMap<ValueKey, RowFields>>;
@@ -172,6 +186,19 @@ struct RowProjection {
     key: ValueKey,
     field: SmolStr,
     owner: MountToken,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StagedWrites(FxHashMap<PathId, UiValue>);
+
+#[derive(Debug)]
+pub(crate) struct RejectedWrite;
+
+#[derive(Debug)]
+pub(crate) enum StagedEvalError {
+    HostReadAfterWrite,
+    StringLimit(usize),
+    NonFinite,
 }
 
 impl RowProjection {
@@ -268,7 +295,7 @@ struct InputObservation {
 }
 
 struct LocalEdit {
-    owner: (TreeId, NodeId),
+    owner: (TreeId, NodeId, SeatId, TransactionId),
     baseline: UiValue,
     revision: u64,
 }
@@ -443,6 +470,8 @@ pub struct DataStore {
     surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
     surface_removals: FxHashMap<TreeId, RemovalCursor>,
     local_edits: FxHashMap<PathId, LocalEdit>,
+    retiring_projections: FxHashMap<TreeId, FxHashSet<PathId>>,
+    pub(crate) events: FxHashMap<(TreeId, NodeId), RegisteredEvents>,
     scratch: EvalScratch,
     journal: Option<Journal>,
     mounts: FxHashMap<MountToken, MountRuntime>,
@@ -456,6 +485,7 @@ impl Default for DataStore {
             id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
+            retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             state: StoreState {
                 values: vec![I64(0)], environment: Environment { locale_revision: Some(None), ..Environment::default() },
                 paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
@@ -636,7 +666,7 @@ impl DataStore {
     #[must_use]
     pub fn set_privacy(&mut self, path: PathId, privacy: PathPrivacy) -> bool {
         self.reap_dropped_mounts();
-        if self.state.projections.contains_key(&path) {
+        if self.state.projections.contains_key(&path) || self.state.channels.contains_key(&path) {
             return false;
         }
         let Some(index) = self.state.interner.index(path) else {
@@ -694,12 +724,14 @@ impl DataStore {
         pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
+        fn writable_slot(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot|
+            matches!(slot.origin, Host | Local) && slot.computed.is_none() && slot.secret.is_none()
+                && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only));
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
-            self.slot(path).is_some_and(|slot| matches!(slot.origin, Host | Local) && slot.computed.is_none()
-                && slot.secret.is_none() && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only))
+            self.writable_slot(path)
                 && self.state.projections.get(&path).is_none_or(|row| {
                     !row.writes_key() && self.state.row_index(row).is_some() && self.is_writable(row.list)
-                });
+                }) && self.state.channels.get(&path).is_none_or(|(base, ..)| self.is_writable(*base));
         pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             self.state.eval(expr, &mut self.scratch, None, max_bytes);
         pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
@@ -727,6 +759,12 @@ impl DataStore {
             self.state.paths[index].initialized = false;
             self.write(path, Null);
         };
+        pub(crate) fn set_local_kind(&mut self, path: PathId, kind: Option<LocalKind>) -> () = {
+            let Some(index) = self.state.interner.index(path) else { return; };
+            if self.state.paths[index].local_kind != kind { self.touch(path); self.state.paths[index].local_kind = kind; }
+        };
+        pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
+            self.accepts(path, ValueKind::from(value)) && value_is_finite(value);
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
             let valid = self.get(path).is_none_or(|v| *v == Null || ValueKind::from(v) == contract.kind);
@@ -745,7 +783,7 @@ impl DataStore {
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
-            slot.extern_refs.is_none_or(|(contract, _)| contract.kind == kind));
+            slot.extern_refs.is_none_or(|(contract, _)| contract.kind == kind) && slot.local_kind.is_none_or(|local| local.accepts(kind)));
         /// Interns a fully qualified path and declares its origin.
         pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
             self.reap_dropped_mounts();
@@ -769,6 +807,153 @@ impl DataStore {
         }
         if let Some(journal) = &mut self.journal {
             journal.added.push(path);
+        }
+    }
+
+    /// Resolves the reads of an event operation, including queued and staged computed values.
+    pub(crate) fn evaluate_staged(
+        &mut self,
+        expr: &Expr,
+        staged: &StagedWrites,
+        host_writes: &FxHashSet<PathId>,
+        max_bytes: usize,
+    ) -> Result<UiValue, StagedEvalError> {
+        let mut overlay = staged.0.clone();
+        let mut seen = FxHashSet::default();
+        let mut work: SmallVec<[_; 8]> = expr.dependencies().map(|path| (path, false)).collect();
+        let state = &self.state;
+        while let Some((path, ready)) = work.pop() {
+            let parent = state.projection_parent(path);
+            let slot = state
+                .interner
+                .index(path)
+                .and_then(|index| state.paths.get(index));
+            let computed = slot.and_then(|slot| slot.computed.as_deref());
+            if !ready {
+                if !seen.insert(path) {
+                    continue;
+                }
+                if host_writes.contains(&path) {
+                    return Err(StagedEvalError::HostReadAfterWrite);
+                }
+                if let Some(parent) = parent {
+                    work.extend([(path, true), (parent, false)]);
+                } else if let Some(computed) = computed {
+                    work.push((path, true));
+                    work.extend(computed.expr.dependencies().map(|dep| (dep, false)));
+                }
+                continue;
+            }
+
+            let value = if let Some(parent) = parent {
+                let Some(source) = overlay.get(&parent) else {
+                    continue;
+                };
+                state.project_staged_value(path, source)
+            } else if let Some(computed) = computed.filter(|computed| {
+                slot.is_some_and(|slot| slot.queued)
+                    || computed
+                        .expr
+                        .dependencies()
+                        .any(|dep| overlay.contains_key(&dep))
+            }) {
+                let limit = max_bytes.min(computed.max_string_bytes);
+                let value =
+                    state.eval_overlay(&computed.expr, &overlay, &mut self.scratch, limit)?;
+                if !value_is_finite(&value) {
+                    return Err(StagedEvalError::NonFinite);
+                }
+                value
+            } else {
+                continue;
+            };
+            if !values_equal(value_at(state.value_slots(), path), &value) {
+                overlay.insert(path, value);
+            }
+        }
+        state.eval_overlay(expr, &overlay, &mut self.scratch, max_bytes)
+    }
+
+    /// Prepares an entire write through projections before any live value changes.
+    pub(crate) fn stage_event_write(
+        &self,
+        staged: &mut StagedWrites,
+        target: PathAccess<PathId>,
+        mut value: UiValue,
+    ) -> Result<(), RejectedWrite> {
+        let path = target.base;
+        if let Some(channel) = target.channel {
+            value = channel
+                .merge(
+                    &self.staged_value(staged, path).ok_or(RejectedWrite)?,
+                    &value,
+                )
+                .ok_or(RejectedWrite)?;
+        }
+        self.stage_value(staged, path, value)
+    }
+
+    fn staged_value(&self, staged: &StagedWrites, path: PathId) -> Option<UiValue> {
+        self.state
+            .staged_projection(path, &staged.0)
+            .or_else(|| self.public_value(path).cloned())
+    }
+
+    fn stage_value(
+        &self,
+        staged: &mut StagedWrites,
+        path: PathId,
+        value: UiValue,
+    ) -> Result<(), RejectedWrite> {
+        if !self.writable_slot(path) || !self.can_set_value(path, &value) {
+            return Err(RejectedWrite);
+        }
+        if let Some((base, channel)) = self.vector_projection(path) {
+            let current = self.staged_value(staged, base).ok_or(RejectedWrite)?;
+            return self.stage_value(
+                staged,
+                base,
+                channel.merge(&current, &value).ok_or(RejectedWrite)?,
+            );
+        }
+        if let Some(projection) = self.state.projections.get(&path) {
+            if projection.writes_key() {
+                return Err(RejectedWrite);
+            }
+            let list = projection.list;
+            let (index, mut rows) =
+                if let Some(value) = self.state.staged_projection(list, &staged.0) {
+                    let UiValue::List(rows) = value else {
+                        return Err(RejectedWrite);
+                    };
+                    let index = unique_row_index(&rows, &projection.key_field, &projection.key)
+                        .ok_or(RejectedWrite)?;
+                    (index, rows)
+                } else {
+                    let index = self.state.row_index(projection).ok_or(RejectedWrite)?;
+                    let Some(UiValue::List(rows)) = self.public_value(list) else {
+                        return Err(RejectedWrite);
+                    };
+                    (index, Arc::clone(rows))
+                };
+            if let Some(edited) = edit_row_field(&rows[index], &projection.field, value)? {
+                Arc::make_mut(&mut rows)[index] = edited;
+            }
+            self.stage_value(staged, list, UiValue::List(rows))
+        } else {
+            staged.0.insert(path, value);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn publish_staged_writes(&mut self, staged: StagedWrites) {
+        for (path, value) in staged.0 {
+            let index = self
+                .state
+                .interner
+                .index(path)
+                .expect("validated event path");
+            self.publish_source(path, index, value);
         }
     }
 
@@ -858,16 +1043,121 @@ impl DataStore {
         self.state.row_source_path(path)
     }
 
+    /// Returns the base value path and component backing a controller's scalar path.
+    pub fn vector_projection(&self, path: PathId) -> Option<(PathId, VectorChannel)> {
+        self.state
+            .channels
+            .get(&path)
+            .map(|&(base, channel, _)| (base, channel))
+    }
+
+    pub(crate) fn project_channel(
+        &mut self,
+        base: PathId,
+        channel: VectorChannel,
+    ) -> Option<PathId> {
+        let origin = self.origin(base)?;
+        let owner = self.journal.as_ref()?.mount;
+        let value = self
+            .public_value(base)
+            .and_then(|value| channel.project(value));
+        let readers = self.state.channel_readers.entry(base).or_default();
+        let path = if let Some(&path) = readers.get(&(channel, owner)) {
+            path
+        } else {
+            let (path, slot) = self.state.interner.insert_anonymous();
+            readers.insert((channel, owner), path);
+            self.state.channels.insert(path, (base, channel, owner));
+            self.init_path_slot(
+                path,
+                slot,
+                PathState {
+                    origin,
+                    initialized: true,
+                    ..Default::default()
+                },
+                value.unwrap_or(Null),
+            );
+            path
+        };
+        self.journal.as_mut()?.projected.insert(path);
+        Some(path)
+    }
+
     /// Releases projections that the mount's completed expansion no longer references.
-    pub(crate) fn finish_rows(&mut self, token: MountToken) {
+    pub(crate) fn finish_rows(&mut self, tree: &UiTree, token: MountToken) {
         let Some(mount) = self.mounts.get_mut(&token) else {
             return;
         };
         let next = mem::take(&mut mount.next_projections);
         let previous = mem::replace(&mut mount.projected, next);
         let retired: SmallVec<[_; 4]> = previous.difference(&mount.projected).copied().collect();
+        if retired.is_empty() {
+            return;
+        }
+        let pending = self.queued_projections(tree);
         for path in retired {
-            self.retire_projection(path);
+            if pending.contains(&path) {
+                self.hold_projection(tree.id(), path);
+            } else {
+                self.retire_projection(path);
+            }
+        }
+    }
+
+    /// Keeps only projections still needed to deliver edits queued by unmounting.
+    pub(crate) fn preserve_unmount_edits(&mut self, tree: &UiTree, token: MountToken) {
+        let pending = self.queued_projections(tree);
+        let Some(mount) = self.mounts.get_mut(&token) else {
+            return;
+        };
+        let held: SmallVec<[_; 4]> = pending
+            .into_iter()
+            .filter(|path| mount.projected.remove(path) | mount.next_projections.remove(path))
+            .collect();
+        for path in held {
+            self.hold_projection(tree.id(), path);
+        }
+    }
+
+    fn queued_projections(&self, tree: &UiTree) -> FxHashSet<PathId> {
+        let mut pending = FxHashSet::default();
+        for action in tree.pending_actions() {
+            if let UiAction::SetPath { path, .. } = action {
+                let mut path = *path;
+                while let Some(parent) = self.state.projection_parent(path) {
+                    if !pending.insert(path) {
+                        break;
+                    }
+                    path = parent;
+                }
+            }
+        }
+        pending
+    }
+
+    fn hold_projection(&mut self, tree: TreeId, path: PathId) {
+        self.state.detach_projection_owner(path);
+        self.retiring_projections
+            .entry(tree)
+            .or_default()
+            .insert(path);
+    }
+
+    pub(crate) fn release_delivered_projections(&mut self, tree: &UiTree) {
+        let Some(retiring) = self.retiring_projections.remove(&tree.id()) else {
+            return;
+        };
+        let pending = self.queued_projections(tree);
+        for path in retiring {
+            if pending.contains(&path) {
+                self.retiring_projections
+                    .entry(tree.id())
+                    .or_default()
+                    .insert(path);
+            } else {
+                self.retire_projection(path);
+            }
         }
     }
 
@@ -895,13 +1185,9 @@ impl DataStore {
         let Some(row) = rows.get(index) else {
             return false;
         };
-        if row_field(row, &projection.field).is_some_and(|old| values_equal(old, &value)) {
+        let Ok(Some(edited)) = edit_row_field(row, &projection.field, value) else {
             return false;
-        }
-        let mut edited = row.clone();
-        if !replace_row_field(&mut edited, &projection.field, value) {
-            return false;
-        }
+        };
         let rekeyed = self.state.rows[&projection.list]
             .keys()
             .any(|field| row_key(row, field) != row_key(&edited, field));
@@ -930,6 +1216,10 @@ impl DataStore {
     #[must_use]
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = {
         self.reap_dropped_mounts();
+        if let Some((base, channel)) = self.vector_projection(path) {
+            return self.is_writable(path) && self.get(base).and_then(|current| channel.merge(current, &value))
+                .is_some_and(|merged| self.set(base, merged));
+        }
         if self.state.projections.contains_key(&path) { return self.set_row_field(path, value); }
         let changed = self.set_source(path, value);
         if changed && !self.surface_env.is_empty() && self.state.interner.resolve(path).is_none()
@@ -944,12 +1234,16 @@ impl DataStore {
         let Some(index) = self.state.interner.index(path) else { return false; };
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
             || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
+        self.publish_source(path, index, value)
+    }; }
+
+    fn publish_source(&mut self, path: PathId, index: usize, value: UiValue) -> bool {
         if !self.state.paths[index].initialized {
             self.touch(path);
             self.state.paths[index].initialized = true;
         }
         self.write(path, value)
-    }; }
+    }
     accessors! {
         /// Validates the proposed graph before changing any values, edges, or queued work.
         /// The last replacement for a path wins. Removing an expression clears its value.
@@ -1061,6 +1355,7 @@ impl DataStore {
             self.reap_dropped_mounts();
             let state = &mut self.state;
             debug_assert!(self.journal.is_none());
+            let value_revision = self.value_revision;
             self.journal = Some(Journal {
                 mount, paths: state.paths.len(), temporary_cursor: state.interner.temporary_cursor(),
                 added: SmallVec::new(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
@@ -1071,11 +1366,12 @@ impl DataStore {
             let journal = self.journal.take().expect("active store transaction");
             if result.is_err() {
                 journal.rollback(&mut self.state);
+                self.value_revision = value_revision;
             } else {
                 if let Some(input) = journal.input { self.record_input(input); }
                 let mount = self.mounts.get_mut(&mount).expect("active mount");
                 mount.owned_paths.extend(journal.added.into_iter().filter(|&path|
-                    PathInterner::temporary_since(path, journal.temporary_cursor) && !self.state.projections.contains_key(&path)));
+                    PathInterner::temporary_since(path, journal.temporary_cursor) && !self.state.projections.contains_key(&path) && !self.state.channels.contains_key(&path)));
                 mount.next_projections.extend(journal.projected);
                 for (path, (_, old)) in journal.touched {
                     if !values_equal(value_at(self.state.value_slots(), path), &old) { self.notify(path, Some(&old), true); }
@@ -1141,34 +1437,44 @@ impl DataStore {
         /// Applies UI-local edits and returns host edits and triggers in their original order.
         pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> =
             {
+                self.resolve_authored_events(tree, |_, _, _| false);
                 let id = tree.id();
                 tree.drain_actions().filter_map(|action| self.route_action(id, action)).collect()
             };
         /// Routes one action after any host-owned action consumers have inspected it.
         pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
-            let UiAction::SetPath { source, path, mode, phase, source_kind } = action else { return Some(action); };
+            let UiAction::SetPath { source, path, mode, phase, source_kind, seat, surface, tx, channel } = action else { return Some(action); };
             self.reap_dropped_mounts();
-            if !self.is_writable(path) { return None; }
             let host = self.origin(path) == Some(Host);
+            let retiring_host_edit = host && phase == EditPhase::Cancel
+                && self.retiring_projections.get(&tree).is_some_and(|paths| paths.contains(&path));
+            if !retiring_host_edit && !self.is_writable(path) { return None; }
+            let projection = self.vector_projection(path);
+            let (base, selected) = projection.map_or((path, channel), |(base, channel)| (base, Some(channel)));
             if !host && phase == EditPhase::Cancel {
-                self.route_local_edit(path, (tree, source), phase, mode);
+                self.route_local_edit(path, (tree, source, seat, tx), phase, mode);
                 return None;
             }
             match &mode {
                 EditMode::RelativeDelta(delta) if !delta.is_finite() => return None,
                 EditMode::Absolute(value) if phase != EditPhase::Cancel || *value != Null => {
                     let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
-                    if limit.is_some_and(|max| !value.strings_fit(max)) || !self.accepts(path, ValueKind::from(value))
-                        || !value_is_finite(value) { return None; }
+                    let valid = if retiring_host_edit {
+                        value_is_finite(value)
+                    } else if let Some(channel) = selected {
+                        self.public_value(base).and_then(|vector| channel.merge(vector, value)).is_some_and(|value| self.can_set_value(base, &value))
+                    } else { self.can_set_value(path, value) };
+                    if limit.is_some_and(|max| !value.strings_fit(max)) || !valid { return None; }
                 }
                 _ => {}
             }
-            if host { return Some(UiAction::SetPath { source, path, mode, phase, source_kind }); }
-            self.route_local_edit(path, (tree, source), phase, mode);
+            if host { return Some(UiAction::SetPath { source, path: base, mode, phase, source_kind, seat, surface, tx, channel: selected }); }
+            self.route_local_edit(path, (tree, source, seat, tx), phase, mode);
             None
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
             self.reap_dropped_mounts();
+            self.release_delivered_projections(tree);
             self.prune_surface_environments(tree);
             self.sync_tree_tokens(tree);
             self.sync_localizer();
@@ -1457,7 +1763,7 @@ impl DataStore {
     fn route_local_edit(
         &mut self,
         path: PathId,
-        owner: (TreeId, NodeId),
+        owner: (TreeId, NodeId, SeatId, TransactionId),
         phase: EditPhase,
         mode: EditMode,
     ) {
@@ -1519,6 +1825,14 @@ impl DataStore {
         self.input_stamps.remove(&tree);
         self.surface_removals.remove(&tree);
         self.local_edits.retain(|_, edit| edit.owner.0 != tree);
+        for path in self
+            .retiring_projections
+            .remove(&tree)
+            .into_iter()
+            .flatten()
+        {
+            self.retire_projection(path);
+        }
         let mounts: Vec<_> = self
             .mounts
             .iter()
@@ -1557,7 +1871,7 @@ impl DataStore {
                 tree,
                 namespace: namespace.clone(),
                 sources: MountSources::default(),
-                owned_paths: Vec::new(),
+                owned_paths: FxHashSet::default(),
                 changes: MountChanges::default(),
                 watched: FxHashSet::default(),
                 watched_rows: FxHashSet::default(),
@@ -1568,10 +1882,26 @@ impl DataStore {
         Some(Arc::downgrade(&self.dropped_mounts))
     }
 
+    pub(crate) fn retire_instance_path(&mut self, token: MountToken, path: PathId) {
+        if self
+            .mounts
+            .get_mut(&token)
+            .is_some_and(|mount| mount.owned_paths.remove(&path))
+        {
+            self.local_edits.remove(&path);
+            self.reset_source(path);
+            self.state.topology.1.remove(&path);
+            let index = self.state.interner.remove(path, true);
+            self.state.paths[index] = PathState::default();
+            self.state.values[index] = Null;
+        }
+    }
+
     pub(crate) fn remove_mount(&mut self, token: MountToken) -> Option<MountChanges> {
         self.watch(token, FxHashSet::default());
         self.watch_rows(token, FxHashSet::default());
         let mount = self.mounts.remove(&token)?;
+        self.events.retain(|_, events| events.mount != token);
         if let Some(tree) = self.trees.get_mut(&mount.tree) {
             tree.subs.work.remove(&token);
         }
@@ -1614,7 +1944,7 @@ impl DataStore {
         Some(mount.changes)
     }
 
-    fn reap_dropped_mounts(&mut self) {
+    pub(crate) fn reap_dropped_mounts(&mut self) {
         if self.journal.is_some() {
             return;
         }
@@ -1684,6 +2014,16 @@ impl DataStore {
         }
         for (projected, value) in self.state.projected_values(path, row_index) {
             self.write(projected, value);
+        }
+        if let Some(readers) = self.state.channel_readers.get(&path) {
+            let value = value_at(self.state.value_slots(), path);
+            let updates = readers
+                .iter()
+                .map(|(&(channel, _), &id)| (id, channel.project(value).unwrap_or(Null)))
+                .collect::<SmallVec<[_; 4]>>();
+            for (id, value) in updates {
+                self.write(id, value);
+            }
         }
     }
 }
@@ -1848,10 +2188,88 @@ impl Journal {
 }
 impl StoreState {
     fn row_source_path(&self, mut path: PathId) -> PathId {
-        while let Some(projection) = self.projections.get(&path) {
-            path = projection.list;
+        while let Some(parent) = self.projection_parent(path) {
+            path = parent;
         }
         path
+    }
+
+    fn projection_parent(&self, path: PathId) -> Option<PathId> {
+        self.channels
+            .get(&path)
+            .map(|&(base, ..)| base)
+            .or_else(|| self.projections.get(&path).map(|row| row.list))
+    }
+
+    // Queued edits keep the old path until delivery, while a new mount expansion can create
+    // a fresh projection for the same row or vector axis.
+    fn detach_projection_owner(&mut self, path: PathId) {
+        let detached = MountToken(next_id());
+        if let Some((base, channel, owner)) = self.channels.get_mut(&path) {
+            let readers = self
+                .channel_readers
+                .get_mut(base)
+                .expect("live vector projection");
+            readers.remove(&(*channel, *owner));
+            readers.insert((*channel, detached), path);
+            *owner = detached;
+        } else if let Some(projection) = self.projections.get_mut(&path) {
+            let fields = self
+                .rows
+                .get_mut(&projection.list)
+                .and_then(|lists| lists.get_mut(&projection.key_field))
+                .and_then(|keys| keys.get_mut(&projection.key))
+                .expect("live row projection");
+            fields
+                .paths
+                .remove(&(projection.owner, projection.field.clone()));
+            fields
+                .paths
+                .insert((detached, projection.field.clone()), path);
+            projection.owner = detached;
+        }
+    }
+
+    fn staged_projection(
+        &self,
+        path: PathId,
+        values: &FxHashMap<PathId, UiValue>,
+    ) -> Option<UiValue> {
+        if let Some(value) = values.get(&path) {
+            return Some(value.clone());
+        }
+        let parent = self.projection_parent(path)?;
+        let value = self.staged_projection(parent, values)?;
+        Some(self.project_staged_value(path, &value))
+    }
+
+    fn project_staged_value(&self, path: PathId, value: &UiValue) -> UiValue {
+        if let Some(&(_, channel, _)) = self.channels.get(&path) {
+            return channel.project(value).unwrap_or(Null);
+        }
+        let projection = &self.projections[&path];
+        let field = value.as_list().and_then(|rows| {
+            let index = unique_row_index(rows, &projection.key_field, &projection.key)?;
+            row_field(&rows[index], &projection.field)
+        });
+        field.cloned().unwrap_or(Null)
+    }
+
+    fn eval_overlay(
+        &self,
+        expr: &Expr,
+        overlay: &FxHashMap<PathId, UiValue>,
+        scratch: &mut EvalScratch,
+        max_bytes: usize,
+    ) -> Result<UiValue, StagedEvalError> {
+        expr.evaluate_limited(
+            self.value_slots().with_staged(overlay),
+            self.localizer.as_deref(),
+            scratch,
+            None,
+            max_bytes,
+        )
+        .map_err(|_| StagedEvalError::StringLimit(max_bytes))
     }
 
     fn row_index(&self, projection: &RowProjection) -> Option<usize> {
@@ -1869,6 +2287,17 @@ impl StoreState {
     }
 
     fn forget_projection(&mut self, path: PathId) {
+        if let Some((base, channel, owner)) = self.channels.remove(&path) {
+            let readers = self
+                .channel_readers
+                .get_mut(&base)
+                .expect("live vector projection");
+            readers.remove(&(channel, owner));
+            if readers.is_empty() {
+                self.channel_readers.remove(&base);
+            }
+            return;
+        }
         let Some(projection) = self.projections.remove(&path) else {
             return;
         };
@@ -1938,6 +2367,20 @@ impl StoreState {
             BindingExpr::Expr(expr) => self.eval(expr, scratch, previous, max_bytes),
         };
     }
+}
+
+fn edit_row_field(
+    row: &UiValue,
+    field: &str,
+    value: UiValue,
+) -> Result<Option<UiValue>, RejectedWrite> {
+    if row_field(row, field).is_some_and(|old| values_equal(old, &value)) {
+        return Ok(None);
+    }
+    let mut edited = row.clone();
+    replace_row_field(&mut edited, field, value)
+        .then_some(Some(edited))
+        .ok_or(RejectedWrite)
 }
 
 fn refresh_row_indices(

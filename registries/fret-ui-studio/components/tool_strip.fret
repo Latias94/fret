@@ -35,7 +35,7 @@ style ".studio-tool-label" {
 }
 style ".studio-tool-label:disabled" { color $text.disabled; }
 
-template "ToolStrip" {
+export template "ToolStrip" {
     param label "Viewport tools"
     param tools #null
     param active_key #null

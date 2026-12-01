@@ -6,7 +6,7 @@ style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primar
 style ".app-slider-thumb" { width 16; height 16; radius $radius.pill; bg $surface.overlay; border-width 1; border-color $border.strong; }
 style ".app-slider-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
-template Slider {
+export template Slider {
     param label "Level"
     param value
     param min 0
