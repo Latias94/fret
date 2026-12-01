@@ -9,6 +9,7 @@ pub use dock::{HostWindowId, SurfaceId};
 pub use fret_a11y as a11y;
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{
-    DeviceErrorState, HostApp, HostConfig, HostError, HostSession, SharedGpuConfig,
+    ClipboardError, ClipboardImage, ClipboardService, CloseReason, DeviceErrorState, FrameRequests,
+    HostApp, HostConfig, HostEnvironment, HostError, HostSession, SharedGpuConfig,
     SharedGpuContext,
 };

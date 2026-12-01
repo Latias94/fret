@@ -149,6 +149,7 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
 #[test]
 fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
     use super::{HostApp, InputResponse, drain_actions, finish_presentation};
+    use crate::ClipboardService;
     use fret_core::input::PointerCapture;
 
     #[derive(Default)]
@@ -160,6 +161,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
             _: &mut HostedSurface,
             _: Option<&fret_core::InputEvent>,
             response: &mut InputResponse,
+            _: &mut ClipboardService,
         ) -> Vec<super::HostCommand> {
             assert_eq!(response.pointer_lock, Some(true));
             self.0.push(id);
@@ -170,6 +172,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
         active: Option<SurfaceId>,
         locked: bool,
         tabs: [HostedSurface; 2],
+        clipboard: ClipboardService,
         app: App,
     }
     let mut window = Window {
@@ -187,6 +190,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
             }));
             HostedSurface::new(tree, Default::default(), Default::default(), root)
         }),
+        clipboard: ClipboardService::default(),
         app: App::default(),
     };
     for surface in [SurfaceId(0), SurfaceId(1)] {
@@ -208,6 +212,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
                 let active = window.active.unwrap();
                 drain_actions(
                     &mut window.app,
+                    &mut window.clipboard,
                     active,
                     &mut window.tabs[active.0 as usize],
                     None,

@@ -1,12 +1,13 @@
 use fret_core::{
-    NodeId, PseudoState, UiTree,
-    semantics::{SemanticsFlags, SemanticsRole},
+    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PseudoState, UiTree,
+    semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole},
 };
 use fret_data::{
     DataStore, UiValue,
-    blueprint::parse_blueprint,
-    patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
+    blueprint::{parse_blueprint, parse_blueprint_with_file_id},
+    patch::{CustomTagSpec, MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint},
 };
+use fret_render::MaterialId;
 use smol_str::SmolStr;
 
 fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
@@ -15,6 +16,157 @@ fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBluep
 
 fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
     tree.children(parent).try_into().unwrap()
+}
+
+fn meter_kind() -> NodeKind {
+    NodeKind::Custom {
+        material: MaterialId(11),
+        vertex_count: 8,
+    }
+}
+
+fn meter_semantics() -> SemanticsNode {
+    SemanticsNode::new(SemanticsRole::Slider).with(|node| {
+        node.label = Some("Default meter".into());
+        node.flags = SemanticsFlags::INVALID;
+        node.actions = SemanticsActions::SET_VALUE;
+    })
+}
+
+const METER: CustomTagSpec = CustomTagSpec::new("meter", &[])
+    .with_default_kind(meter_kind)
+    .with_default_focusable(true)
+    .with_default_semantics(meter_semantics);
+
+#[test]
+fn custom_tag_defaults_compose_with_authored_properties_and_reactive_semantics() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = parse_blueprint_with_file_id(r#"
+        state label "Authored meter"
+        style "meter:hover" { vertex-count 14; }
+        template Main {
+            meter id=defaults
+            meter id=overrides role=status aria-label="{label}" aria-invalid=#false focusable=#false material=17 vertex-count=6
+        }
+    "#, 42).unwrap().compile(&[METER]).unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default()).unwrap();
+    let root = mounted.root();
+    let [defaults, overrides] = children(&tree, root);
+    let sem = tree.semantic_node(defaults).unwrap();
+    assert_eq!(tree.kind(defaults), Some(&meter_kind()));
+    assert_eq!(sem.role, SemanticsRole::Slider);
+    assert_eq!(sem.label.as_deref(), Some("Default meter"));
+    assert!(
+        sem.actions
+            .contains(SemanticsActions::SET_VALUE | SemanticsActions::FOCUS)
+    );
+    assert!(sem.flags.contains(SemanticsFlags::INVALID));
+    assert_eq!(sem.source_span, mounted.source_span(defaults));
+    assert_eq!(sem.source_span.unwrap().file_id, 42);
+
+    for _ in 0..2 {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke {
+                    key: KeyCode::Tab,
+                    physical_key: None,
+                    modifiers: Default::default(),
+                },
+                repeat: false,
+            },
+            Default::default(),
+        );
+        assert_eq!(tree.focused(), Some(defaults));
+    }
+    assert!(!tree.style(overrides).unwrap().focusable);
+    assert!(matches!(
+        tree.kind(overrides),
+        Some(NodeKind::Custom {
+            material: MaterialId(17),
+            vertex_count: 6
+        })
+    ));
+    let sem = tree.semantic_node(overrides).unwrap();
+    assert_eq!(sem.role, SemanticsRole::Status);
+    assert_eq!(sem.label.as_deref(), Some("Authored meter"));
+    assert!(!sem.flags.contains(SemanticsFlags::INVALID));
+    let label = store
+        .find_path(&mounted.namespace().qualify("label"))
+        .unwrap();
+    assert!(store.set(label, UiValue::Str("Updated meter".into())));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.semantic_node(overrides).unwrap().label.as_deref(),
+        Some("Updated meter")
+    );
+    assert!(store.set(label, UiValue::Null));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.semantic_node(overrides).unwrap().label.as_deref(),
+        Some("Default meter")
+    );
+
+    assert!(mounted.force_pseudo(&mut tree, &mut store, defaults, Some(PseudoState::HOVERED)));
+    assert!(matches!(
+        tree.kind(defaults),
+        Some(NodeKind::Custom {
+            material: MaterialId(11),
+            vertex_count: 14
+        })
+    ));
+    assert!(mounted.force_pseudo(&mut tree, &mut store, defaults, None));
+    assert_eq!(tree.kind(defaults), Some(&meter_kind()));
+}
+
+#[test]
+fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = parse_blueprint(r#"
+        template Main { meter id=gauge role=status aria-label="Authored" focusable=#false material=17; }
+    "#).unwrap().compile(&[METER]).unwrap();
+    let mut mounted = mount
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let root = mounted.root();
+    let [gauge] = children(&tree, root);
+    let mut controller = tree.authored_semantics(gauge).unwrap().clone();
+    controller.description = Some("Controller state".into());
+    tree.node_mut(gauge)
+        .unwrap()
+        .set_semantics(Some(controller))
+        .unwrap();
+
+    let mut patch = |tree: &mut UiTree, source: &str| {
+        patch_blueprint(
+            tree,
+            &mut store,
+            &mut mounted,
+            parse_blueprint(source).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tree.children(root), [gauge]);
+    };
+    patch(&mut tree, "template Main { meter id=gauge; }");
+    assert_eq!(tree.kind(gauge), Some(&meter_kind()));
+    assert!(tree.style(gauge).unwrap().focusable);
+    let sem = tree.semantic_node(gauge).unwrap();
+    assert_eq!(sem.role, SemanticsRole::Slider);
+    assert_eq!(sem.label.as_deref(), Some("Default meter"));
+    assert_eq!(sem.description.as_deref(), Some("Controller state"));
+
+    patch(
+        &mut tree,
+        r#"template Main { box id=gauge aria-label="Plain box"; }"#,
+    );
+    assert_eq!(tree.kind(gauge), Some(&NodeKind::Box));
+    assert!(!tree.style(gauge).unwrap().focusable);
+    let sem = tree.semantic_node(gauge).unwrap();
+    assert_eq!(sem.role, SemanticsRole::Box);
+    assert_eq!(sem.label.as_deref(), Some("Plain box"));
+    assert!(!sem.actions.contains(SemanticsActions::SET_VALUE));
 }
 
 #[test]

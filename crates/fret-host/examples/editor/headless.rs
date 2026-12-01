@@ -219,7 +219,7 @@ fn dispatch(
     let mut response =
         ui.widgets
             .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
-    let commands = editor.on_actions(id, ui, Some(&event), &mut response);
+    let commands = editor.on_actions(id, ui, Some(&event), &mut response, &mut Default::default());
     assert!(commands.is_empty(), "unexpected host command {commands:?}");
     assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
     response

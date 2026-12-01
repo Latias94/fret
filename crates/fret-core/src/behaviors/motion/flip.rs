@@ -2,7 +2,7 @@ use fret_render::{Affine2d, Rect};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{TransitionSpec, valid_duration};
+use super::{Curve, SpringState, TransitionSpec, valid_duration};
 use crate::{ChangeSource, DirtyFlags, EventKind, NodeId, UiTree};
 
 #[derive(Debug, Default)]
@@ -15,18 +15,75 @@ pub(crate) struct LayoutTransitions {
 struct Flip {
     translation: [f32; 2],
     scale: [f32; 2],
-    progress: f32,
-    elapsed: f32,
-    spec: TransitionSpec,
+    track: FlipTrack,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FlipTrack {
+    Timed {
+        spec: TransitionSpec,
+        elapsed: f32,
+        progress: f32,
+    },
+    Spring {
+        state: SpringState,
+        response: f32,
+        damping: f32,
+    },
+}
+
+impl FlipTrack {
+    fn new(spec: TransitionSpec) -> Self {
+        match spec.curve {
+            Curve::Spring { response, damping } => Self::Spring {
+                state: SpringState::new(0.0, 1.0),
+                response,
+                damping,
+            },
+            _ => Self::Timed {
+                spec,
+                elapsed: 0.0,
+                progress: 0.0,
+            },
+        }
+    }
+
+    fn progress(self) -> f32 {
+        match self {
+            Self::Timed { progress, .. } => progress,
+            Self::Spring { state, .. } => state.pos,
+        }
+    }
+
+    fn advance(&mut self, seconds: f32) -> bool {
+        match self {
+            Self::Timed {
+                spec,
+                elapsed,
+                progress,
+            } => {
+                *elapsed += seconds;
+                *progress = spec.curve.sample(*elapsed / spec.duration);
+                *elapsed < spec.duration
+            }
+            Self::Spring {
+                state,
+                response,
+                damping,
+            } => {
+                state.advance(seconds, *response, *damping);
+                !state.settled()
+            }
+        }
+    }
 }
 
 impl Flip {
     fn current(self) -> ([f32; 2], [f32; 2]) {
+        let progress = self.track.progress();
         (
-            self.translation
-                .map(|offset| offset * (1.0 - self.progress)),
-            self.scale
-                .map(|scale| scale + (1.0 - scale) * self.progress),
+            self.translation.map(|offset| offset * (1.0 - progress)),
+            self.scale.map(|scale| scale + (1.0 - scale) * progress),
         )
     }
 }
@@ -102,9 +159,7 @@ impl UiTree {
                 Flip {
                     translation,
                     scale,
-                    progress: 0.0,
-                    elapsed: 0.0,
-                    spec,
+                    track: FlipTrack::new(spec),
                 },
             );
             self.invalidate_flip(id);
@@ -116,18 +171,12 @@ impl UiTree {
         let mut changed = SmallVec::<[_; 8]>::new();
         let mut completed = SmallVec::<[_; 8]>::new();
         self.motion.flips.tracks.retain(|&id, flip| {
-            flip.elapsed += seconds;
-            if reduced || flip.elapsed >= flip.spec.duration {
+            let progress = flip.track.progress();
+            if reduced || !flip.track.advance(seconds) {
                 completed.push(id);
                 false
             } else {
-                let progress = flip
-                    .spec
-                    .curve
-                    .sample(flip.elapsed / flip.spec.duration)
-                    .clamp(0.0, 1.0);
-                if progress != flip.progress {
-                    flip.progress = progress;
+                if flip.track.progress() != progress {
                     changed.push(id);
                 }
                 true

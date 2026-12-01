@@ -1,6 +1,12 @@
-use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, take_by};
+use super::{
+    CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, hit::hit_local_point,
+    take_by,
+};
 use crate::EventKind;
 use crate::{NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction};
+
+/// Resolves a cursor in the same untransformed, top-left-relative coordinates as [`HitFilter`].
+pub type CursorResolver<'a> = dyn Fn(NodeId, [f32; 2]) -> Option<CursorIcon> + 'a;
 
 impl CursorIcon {
     pub(crate) fn from_css_name(name: &str) -> Option<Self> {
@@ -40,8 +46,19 @@ impl UiTree {
 
     /// Current cursor for a pointer after dispatch or synthetic hover reconciliation.
     pub fn cursor_icon(&self, id: PointerId) -> CursorIcon {
+        self.cursor_icon_with(id, None)
+    }
+
+    /// Resolves the current cursor without another hit test or a retained callback.
+    /// The resolver runs along the eligible hit route, target first, before each node's retained
+    /// cursor. Returning `None` keeps the normal fallback. Drag, lock and disabled rules still win.
+    pub fn cursor_icon_with(
+        &self,
+        id: PointerId,
+        resolver: Option<&CursorResolver<'_>>,
+    ) -> CursorIcon {
         let position = self.input.pointer_positions.iter().find(|p| p.id == id);
-        self.pointer_cursor(id, position)
+        self.pointer_cursor(id, position, resolver)
     }
 
     pub(crate) fn invalidate_pointer_geometry(&mut self) {
@@ -232,7 +249,12 @@ impl UiTree {
                 Some((p.id, id, p.point))
             })
     }
-    fn pointer_cursor(&self, id: PointerId, position: Option<&PointerPosition>) -> CursorIcon {
+    fn pointer_cursor(
+        &self,
+        id: PointerId,
+        position: Option<&PointerPosition>,
+        resolver: Option<&CursorResolver<'_>>,
+    ) -> CursorIcon {
         use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
         if self.pointer_drag(id).is_some() {
             return Grabbing;
@@ -243,7 +265,10 @@ impl UiTree {
         {
             return Grabbing;
         }
-        let Some(&PointerPosition { root, hit, .. }) = position else {
+        let Some(&PointerPosition {
+            root, hit, point, ..
+        }) = position
+        else {
             return Default;
         };
         let Some(target) = hit.filter(|&id| self.eligibility(id).is_cursor_visible()) else {
@@ -260,7 +285,14 @@ impl UiTree {
             };
         }
         self.routed_ancestors(root, target)
-            .find_map(|id| self.styles.cursor(id))
+            .find_map(|id| {
+                resolver
+                    .and_then(|resolve| {
+                        let local = hit_local_point(self.world_affine(id)?, point)?;
+                        resolve(id, local)
+                    })
+                    .or_else(|| self.styles.cursor(id))
+            })
             .unwrap_or_else(|| {
                 if self.is_text_editing(target) || self.is_text_selectable(target) {
                     Text

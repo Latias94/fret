@@ -1,6 +1,8 @@
+use std::cell::LazyCell;
+
 use fret_core::{
     NodeId, RemovalCursor, UiTree,
-    semantics::{SemanticsFlags, SemanticsRole},
+    semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
@@ -21,7 +23,7 @@ pub(super) enum SemanticProperty {
 
 impl SemanticProperty {
     pub(super) const RELATIONS: [Self; 2] = [Self::LabelledBy, Self::DescribedBy];
-    const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::Role,
         Self::Label,
         Self::Invalid,
@@ -143,11 +145,13 @@ pub(super) fn apply(
     fields: &[SemanticProperty],
     changes: &MountChanges,
     links: Option<&LinkIndex>,
+    defaults: Option<fn() -> SemanticsNode>,
 ) -> usize {
     if tree.kind(id).is_none() {
         return 0;
     }
     let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
+    let defaults = LazyCell::new(|| defaults.map_or_else(SemanticsNode::default, |make| make()));
     let mut patched = 0;
     for &field in fields {
         let value = changes.prop(id, field.name());
@@ -157,27 +161,43 @@ pub(super) fn apply(
                 value
                     .and_then(UiValue::as_str)
                     .and_then(SemanticsRole::from_name)
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| defaults.role),
             ),
             SemanticProperty::Label => update(
                 &mut node.label,
-                value.and_then(UiValue::as_str).map(SmolStr::new),
+                value
+                    .and_then(UiValue::as_str)
+                    .map(SmolStr::new)
+                    .or_else(|| defaults.label.clone()),
             ),
             SemanticProperty::Invalid => {
-                let enabled = value == Some(&UiValue::Bool(true));
                 let flag = SemanticsFlags::INVALID;
+                let enabled = match value {
+                    Some(UiValue::Bool(enabled)) => *enabled,
+                    _ => defaults.flags.contains(flag),
+                };
                 let changed = node.flags.contains(flag) != enabled;
                 node.flags.set(flag, enabled);
                 changed
             }
-            SemanticProperty::LabelledBy => update(
-                &mut node.labelled_by,
-                links.and_then(|links| links.resolve(tree, id, value)),
-            ),
-            SemanticProperty::DescribedBy => update(
-                &mut node.described_by,
-                links.and_then(|links| links.resolve(tree, id, value)),
-            ),
+            SemanticProperty::LabelledBy | SemanticProperty::DescribedBy => {
+                let labelled = field == SemanticProperty::LabelledBy;
+                let relation = if matches!(value, None | Some(UiValue::Null)) {
+                    if labelled {
+                        defaults.labelled_by
+                    } else {
+                        defaults.described_by
+                    }
+                } else {
+                    links.and_then(|links| links.resolve(tree, id, value))
+                };
+                let slot = if labelled {
+                    &mut node.labelled_by
+                } else {
+                    &mut node.described_by
+                };
+                update(slot, relation)
+            }
         };
         patched += usize::from(changed);
     }

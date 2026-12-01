@@ -13,7 +13,7 @@ use winit::window::{Window, WindowAttributes, WindowLevel};
 use super::driver::Driver;
 use super::window::NativeWindow;
 use super::{HostApp, HostError, HostedSurface, restore_surface};
-use crate::dock::{HostWindowId, SurfaceId};
+use crate::dock::{DockPlacement, HostWindowId, SurfaceId};
 
 /// Presents an application-supplied popup surface in a borderless native window.
 /// It closes when its owner minimizes or focus leaves the owner and its popups.
@@ -84,6 +84,7 @@ struct Target {
     monitor_bounds: Rect,
     area: Rect,
     scale: f32,
+    positioned: bool,
 }
 
 #[derive(Debug)]
@@ -130,8 +131,15 @@ impl<A: HostApp> Driver<A> {
             .get(&owner_surface)
             .ok_or(HostError::PopupUnavailable)?
             .0;
-        let target =
-            popup_target(owner, owner_ui, request, None).ok_or(HostError::PopupUnavailable)?;
+        let target = popup_target(
+            owner,
+            owner_ui,
+            request,
+            None,
+            #[cfg(target_os = "linux")]
+            host.x11.get().as_deref(),
+        )
+        .ok_or(HostError::PopupUnavailable)?;
         let zoom = owner.coordinates.zoom();
         #[cfg(target_os = "windows")]
         let owner_window = owner.window.clone();
@@ -157,10 +165,15 @@ impl<A: HostApp> Driver<A> {
                 event_loop,
                 request.surface,
                 id,
-                Some(popup_attributes(
-                    frame,
-                    #[cfg(target_os = "windows")]
-                    &owner_window,
+                DockPlacement::Tab,
+                Some((
+                    popup_attributes(
+                        frame,
+                        target.positioned,
+                        #[cfg(target_os = "windows")]
+                        &owner_window,
+                    ),
+                    zoom,
                 )),
             )?;
             Ok(frame)
@@ -265,7 +278,7 @@ impl<A: HostApp> Driver<A> {
             })
             .collect();
         for id in popups {
-            if self.sync_popup(id).is_none() {
+            if self.sync_popup(id, true).is_none() {
                 self.close_popup_at(event_loop, id);
             } else if let Some(window) = self.session.windows.get(&id)
                 && (window.extracted.is_none()
@@ -279,7 +292,7 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn sync_popup(&mut self, id: HostWindowId) -> Option<()> {
+    pub(super) fn sync_popup(&mut self, id: HostWindowId, placement_only: bool) -> Option<()> {
         let host = &mut self.session;
         let window = host.windows.get(&id)?;
         let Some(popup) = window.popup.as_ref() else {
@@ -290,15 +303,42 @@ impl<A: HostApp> Driver<A> {
             .get(&popup.request.owner)
             .filter(|owner| !owner.retiring && owner.active == Some(popup.owner_surface))?;
         let owner_ui = &host.surfaces.get(&popup.owner_surface)?.0;
-        let target = popup_target(owner, owner_ui, popup.request, Some(&popup.target))?;
+        let target = popup_target(
+            owner,
+            owner_ui,
+            popup.request,
+            Some(&popup.target),
+            #[cfg(target_os = "linux")]
+            host.x11.get().as_deref(),
+        )?;
         let zoom = owner.coordinates.zoom();
         let window = host.windows.get_mut(&id)?;
         let popup = window.popup.as_ref()?;
         let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
-        let frame = popup
-            .request
-            .measure(ui, &mut self.app, target.anchor, target.area, target.scale)
-            .ok()?;
+        let target_unchanged =
+            target.area == popup.target.area && target.scale == popup.target.scale;
+        let frame = if target_unchanged && (placement_only || !ui.tree.has_dirty_visuals()) {
+            if target.anchor == popup.target.anchor {
+                popup.frame
+            } else {
+                let bounds = ui.tree.bounds(ui.root)?;
+                popup_frame(
+                    target.anchor,
+                    [bounds.width, bounds.height],
+                    target.area,
+                    target.scale,
+                    popup.request.placement,
+                )?
+            }
+        } else if placement_only {
+            window.extracted = None;
+            return Some(());
+        } else {
+            popup
+                .request
+                .measure(ui, &mut self.app, target.anchor, target.area, target.scale)
+                .ok()?
+        };
         if window.coordinates.zoom() != zoom {
             window.coordinates.set_zoom(zoom);
             window.extracted = None;
@@ -306,7 +346,7 @@ impl<A: HostApp> Driver<A> {
         if target.scale != popup.target.scale || target.area != popup.target.area {
             window.extracted = None;
         }
-        if frame.position != popup.frame.position {
+        if target.positioned && frame.position != popup.frame.position {
             window.window.set_outer_position(frame.position);
         }
         let size_after_dpi = popup.dpi_resize_pending.then(|| window.window.inner_size());
@@ -370,10 +410,20 @@ fn popup_target(
     ui: &HostedSurface,
     request: NativePopup,
     previous: Option<&Target>,
+    #[cfg(target_os = "linux")] x11: Option<&super::files::X11Connection>,
 ) -> Option<Target> {
     let anchor = anchor_bounds(ui, request.anchor)?;
-    let origin = owner.window.inner_position().ok()?;
-    let anchor = physical_anchor(anchor, origin, owner.coordinates.scale() as f32);
+    let origin = owner.window.inner_position().ok();
+    let positioned = origin.is_some();
+    let monitor = owner
+        .window
+        .current_monitor()
+        .or_else(|| owner.window.available_monitors().next())?;
+    let anchor = physical_anchor(
+        anchor,
+        origin.unwrap_or_else(|| monitor.position()),
+        owner.coordinates.scale() as f32,
+    );
     let center = [
         anchor.x + anchor.width * 0.5,
         anchor.y + anchor.height * 0.5,
@@ -382,7 +432,7 @@ fn popup_target(
         .window
         .available_monitors()
         .find(|monitor| monitor_bounds(monitor).contains(center[0], center[1]))
-        .or_else(|| owner.window.current_monitor())?;
+        .unwrap_or(monitor);
     let monitor_bounds = monitor_bounds(&monitor);
     let area = if let Some(area) = request.working_area {
         area.intersection(monitor_bounds)?
@@ -391,9 +441,14 @@ fn popup_target(
     {
         previous.area
     } else {
-        working_area(&monitor, center)
-            .and_then(|area| area.intersection(monitor_bounds))
-            .unwrap_or(monitor_bounds)
+        working_area(
+            &monitor,
+            center,
+            #[cfg(target_os = "linux")]
+            x11.filter(|_| positioned),
+        )
+        .and_then(|area| area.intersection(monitor_bounds))
+        .unwrap_or(monitor_bounds)
     };
     Some(Target {
         anchor,
@@ -401,6 +456,7 @@ fn popup_target(
         scale: (monitor.scale_factor() * owner.coordinates.zoom()) as f32,
         monitor,
         monitor_bounds,
+        positioned,
     })
 }
 
@@ -444,16 +500,21 @@ fn monitor_bounds(monitor: &MonitorHandle) -> Rect {
 
 fn popup_attributes(
     frame: Frame,
+    positioned: bool,
     #[cfg(target_os = "windows")] owner: &Window,
 ) -> WindowAttributes {
     let attributes = Window::default_attributes()
         .with_visible(false)
-        .with_active(false)
+        .with_active(!positioned)
         .with_decorations(false)
         .with_resizable(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
-        .with_inner_size(frame.size)
-        .with_position(frame.position);
+        .with_inner_size(frame.size);
+    let attributes = if positioned {
+        attributes.with_position(frame.position)
+    } else {
+        attributes
+    };
     #[cfg(target_os = "windows")]
     {
         use winit::platform::windows::WindowAttributesExtWindows;
@@ -520,11 +581,15 @@ fn working_area(monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
 }
 
 #[cfg(target_os = "linux")]
-fn working_area(_monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
+fn working_area(
+    _monitor: &MonitorHandle,
+    _center: [f32; 2],
+    x11: Option<&super::files::X11Connection>,
+) -> Option<Rect> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
-    let (connection, index) = x11rb::connect(None).ok()?;
-    let root = connection.setup().roots.get(index)?.root;
+    let (connection, index) = x11?;
+    let root = connection.setup().roots.get(*index)?.root;
     let atom = |name| Some(connection.intern_atom(true, name).ok()?.reply().ok()?.atom);
     let desktop = connection
         .get_property(

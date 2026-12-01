@@ -390,7 +390,8 @@ impl VirtualAxis {
     }
 
     /// Replaces a half-open band range. Uniform edits are O(1); interior variable edits are O(n).
-    /// When the reading band is removed, reading resumes at the first replacement or successor.
+    /// When the reading band is removed, reading resumes at the first replacement or successor,
+    /// or the last remaining band when the edit removes the tail.
     pub fn splice(
         &mut self,
         range: Range<usize>,
@@ -405,7 +406,7 @@ impl VirtualAxis {
             if band >= range.end {
                 frame.band = Some(band - range.len() + insert.len());
             } else if band >= range.start {
-                frame.band = Some(range.start);
+                frame.band = Some(range.start.min(self.bands().saturating_sub(1)));
                 frame.within = 0.0;
             }
         }

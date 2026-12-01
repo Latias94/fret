@@ -1784,16 +1784,23 @@ fn apply_history(targets: &mut InspectTargets<'_>, commands: &[FieldCommand], re
         } else {
             Some(value.clone())
         };
-        if value.is_some_and(|value| value == current || object.set_field(&command.path, value)) {
+        if value
+            .is_some_and(|value| value == current || replay_field(*object, &command.path, value))
+        {
             applied.push((command, current));
         } else {
             for (command, value) in applied.into_iter().rev() {
-                targets.objects[command.target].set_field(&command.path, value);
+                replay_field(targets.objects[command.target], &command.path, value);
             }
             return false;
         }
     }
     true
+}
+
+fn replay_field(object: &mut dyn UiReflect, path: &str, value: Value) -> bool {
+    let unset = matches!(value, Value::Null);
+    object.set_field(path, value) || (unset && object.set_present(path, false))
 }
 
 fn field_label(meta: &FieldMeta) -> SmolStr {

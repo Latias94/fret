@@ -17,8 +17,8 @@ use crate::{
 };
 use UiValue::{Bool, I64, Null, Str};
 use fret_core::{
-    ActionInterner, EditMode, EditPhase, NodeId, NodeKind, RemovalCursor, TreeId, UiAction, UiTree,
-    layout::Direction,
+    ActionInterner, EditMode, EditPhase, NodeId, NodeKind, PseudoState, RemovalCursor, TreeId,
+    UiAction, UiTree, layout::Direction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -136,6 +136,7 @@ data_records! {
     }
     [Clone, Default] struct Environment {
         locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>, latest_input: [u64; 2],
+        system_locale: Option<(Direction, SmolStr)>,
     }
 }
 type Dependents = SmallVec<[PathId; 2]>;
@@ -428,6 +429,7 @@ impl Subscriptions {
 /// Dense, interned values and their reactive graph.
 pub struct DataStore {
     id: StoreId,
+    value_revision: u64,
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     input_stamps: FxHashMap<TreeId, TreeInput>,
@@ -442,7 +444,7 @@ pub struct DataStore {
 impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
-            id: StoreId(next_id()), trees: FxHashMap::default(), input_stamps: FxHashMap::default(), scratch: EvalScratch::default(),
+            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             state: StoreState {
@@ -463,6 +465,11 @@ impl fmt::Debug for DataStore {
 }
 impl DataStore {
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
+
+    /// A change detector for hosts that schedule binding flushes on demand.
+    pub fn value_revision(&self) -> u64 {
+        self.value_revision
+    }
 
     accessors! {
         /// Walks up to `limit` live paths in slot order. Secret values are represented by `None`.
@@ -1017,6 +1024,22 @@ impl DataStore {
         pub(crate) fn has_deferred_derived(&self) -> bool = !self.state.derived_work.is_empty();
     }
 
+    /// Sets the fallback locale used when there is no application localizer.
+    pub fn set_system_locale(&mut self, locale: Option<&str>, direction: Direction) {
+        let environment = &mut self.state.environment;
+        let previous = environment
+            .system_locale
+            .as_ref()
+            .map(|(dir, tag)| (*dir, tag.as_str()));
+        if previous != locale.map(|tag| (direction, tag)) {
+            environment.system_locale = locale.map(|tag| (direction, tag.into()));
+            if self.state.localizer.is_none() {
+                environment.locale_revision = None;
+                self.sync_localizer();
+            }
+        }
+    }
+
     pub(crate) fn replace_owned_bindings<E: Into<BindingExpr>>(
         &mut self,
         tree: &UiTree,
@@ -1142,7 +1165,7 @@ impl DataStore {
             {
                 let binding = &mut subs.bindings[id];
                 match (binding.prop.as_str(), binding.pending, &binding.previous) {
-                    ("value", None | Some(Unchanged), Some(value)) if binding_visible(tree, binding.node) => {
+                    ("value", None | Some(Unchanged), Some(value)) if binding_can_run(tree, binding) => {
                         let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property("value", value));
                         stats.bindings_patched += usize::from(patched);
                     }
@@ -1200,9 +1223,11 @@ impl DataStore {
             let localizer = state.localizer.as_deref();
             let revision = localizer.map(Localizer::revision);
             if state.environment.locale_revision.replace(revision) == Some(revision) { return; }
-            state.environment.language = Some(localizer.map_or((Direction::Ltr, None), |host| {
-                (host.direction(), Some(host.locale().into()))
-            }));
+            state.environment.language = Some(localizer.map_or_else(|| {
+                state.environment.system_locale.as_ref().map_or((Direction::Ltr, None), |(direction, tag)| {
+                    (*direction, Some(tag.clone()))
+                })
+            }, |host| (host.direction(), Some(host.locale().into()))));
             let stamp = state.paths[0].revision.wrapping_add(1);
             self.write(PathId::LOCALE_REV, I64(stamp as i64));
             for name in ["$locale.dir", "$locale.tag"] {
@@ -1456,6 +1481,7 @@ impl DataStore {
         slot.revision = slot.revision.wrapping_add(1);
         if let Some(secret) = &mut slot.secret {
             *secret = value;
+            self.value_revision = self.value_revision.wrapping_add(1);
             return true;
         }
         let old = mem::replace(&mut self.state.values[idx], value);
@@ -1464,6 +1490,7 @@ impl DataStore {
     }
 
     fn value_changed(&mut self, path: PathId, old: Option<&UiValue>, row_index: Option<usize>) {
+        self.value_revision = self.value_revision.wrapping_add(1);
         if self.journal.is_none() {
             self.notify(path, old, row_index.is_none());
         }
@@ -1541,26 +1568,39 @@ impl DataStore {
     }
 }
 
-fn binding_visible(tree: &UiTree, node: NodeId) -> bool {
-    successors(Some(node), |&node| {
-        tree.layer_surface(node).or_else(|| tree.parent(node))
-    })
-    .all(|node| tree.eligibility(node).is_painted())
-}
-
 fn binding_can_run(tree: &UiTree, binding: &Binding) -> bool {
     let prop = binding.prop.as_str();
-    if matches!(
+    let reveals_self = matches!(
         prop,
         "display" | "open" | "layer" | "class" | "@caller-class"
-    ) || prop.starts_with("class:")
-    {
-        tree.layer_surface(binding.node)
-            .or_else(|| tree.parent(binding.node))
-            .is_none_or(|parent| binding_visible(tree, parent))
-    } else {
-        binding_visible(tree, binding.node)
+    ) || prop.starts_with("class:");
+    let mut current = Some(binding.node);
+    while let Some(node) = current {
+        let at_target = node == binding.node;
+        let surface = tree.layer_surface(node);
+        if !(tree.eligibility(node).is_painted() || at_target && reveals_self)
+            || binding_exiting(tree, node) && !(at_target && prop == "open" && surface.is_some())
+        {
+            return false;
+        }
+        let parent = tree.parent(node);
+        current = if let Some(surface) = surface {
+            if successors(parent, |&id| tree.parent(id))
+                .take_while(|&id| id != surface)
+                .any(|id| binding_exiting(tree, id))
+            {
+                return false;
+            }
+            Some(surface)
+        } else {
+            parent
+        };
     }
+    true
+}
+
+fn binding_exiting(tree: &UiTree, node: NodeId) -> bool {
+    tree.pseudo_state(node).contains(PseudoState::EXITING)
 }
 
 fn replace_watches(

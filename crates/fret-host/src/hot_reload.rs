@@ -1,4 +1,4 @@
-//! Host-side asset watching.
+//! Host-side asset watching and filesystem package mounts.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod fs;

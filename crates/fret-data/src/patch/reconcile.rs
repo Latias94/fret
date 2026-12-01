@@ -1,6 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use fret_core::semantics::SemanticsFlags;
+use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::{
     ActionId, EventKind, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree,
 };
@@ -414,7 +414,15 @@ impl MountedBlueprint {
                     if node.rules != rules {
                         node.rules = rules;
                         let hidden = !tree.eligibility(id).is_painted();
-                        refresh_node(tree, store, id, node, self.token, false, &mut []);
+                        refresh_node(
+                            tree,
+                            store,
+                            id,
+                            node,
+                            (self.token, &self.program),
+                            false,
+                            &mut [],
+                        );
                         revealed |= hidden && tree.eligibility(id).is_painted();
                     }
                 }
@@ -528,7 +536,13 @@ impl MountedBlueprint {
         let mut pending = std::mem::take(&mut changes.semantics);
         let patched = pending
             .drain()
-            .map(|(id, fields)| semantics::apply(tree, id, &fields, changes, self.links.as_deref()))
+            .map(|(id, fields)| {
+                let defaults = self
+                    .nodes
+                    .get(id)
+                    .and_then(|node| self.program.tag_semantics(&node.tag));
+                semantics::apply(tree, id, &fields, changes, self.links.as_deref(), defaults)
+            })
             .sum();
         changes.semantics = pending;
         patched
@@ -541,7 +555,15 @@ impl MountedBlueprint {
         for id in changed {
             let node = &mut self.nodes[id];
             if node.sync_pseudo(tree.pseudo_state(id)) {
-                refresh_node(tree, store, id, node, self.token, false, &mut []);
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    node,
+                    (self.token, &self.program),
+                    false,
+                    &mut [],
+                );
             }
         }
         self.refresh_semantics(tree, store);
@@ -555,7 +577,7 @@ impl MountedBlueprint {
             let Some(node) = self.nodes.get_mut(id) else { return false };
             node.forced = forced;
             if node.sync_pseudo(tree.pseudo_state(id)) {
-                refresh_node(tree, store, id, node, self.token, false, &mut []);
+                refresh_node(tree, store, id, node, (self.token, &self.program), false, &mut []);
                 self.refresh_semantics(tree, store);
             }
             true
@@ -585,7 +607,7 @@ impl MountedBlueprint {
                 (Some(i), None) => { node.active.remove(i); }
                 _ => return false,
             }
-            refresh_node(tree, store, id, node, self.token, false, &mut []);
+            refresh_node(tree, store, id, node, (self.token, &self.program), false, &mut []);
             self.refresh_semantics(tree, store);
             true
         };
@@ -790,7 +812,15 @@ impl MountedBlueprint {
             node.style = state;
             node.rules = rules;
             if changed {
-                refresh_node(tree, store, id, node, self.token, false, &mut []);
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    node,
+                    (self.token, &self.program),
+                    false,
+                    &mut [],
+                );
             }
         }
         Ok(self.flush_changes(tree, store, derived))
@@ -891,6 +921,14 @@ impl MountedBlueprint {
             let writes_changed = old
                 .as_ref()
                 .map_or(!node.writes.is_empty(), |old| old.writes != node.writes);
+            seed_tag_semantics(
+                tree,
+                id,
+                &self.program,
+                node,
+                old.as_ref(),
+                store.mount_changes_mut(self.token),
+            )?;
             sync_event(tree, id, &node.event, old.as_ref().map(|old| &old.event));
             let changed = old.is_none_or(|old| {
                 node.effects = old.effects;
@@ -914,7 +952,15 @@ impl MountedBlueprint {
             });
             if changed {
                 let seeds = &mut item.seeds;
-                refresh_node(tree, store, id, node, self.token, spawned || reset, seeds);
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    node,
+                    (self.token, &self.program),
+                    spawned || reset,
+                    seeds,
+                );
             }
             if node.tag == "button"
                 && tree
@@ -1052,6 +1098,39 @@ accessors! {
     };
 }
 
+fn seed_tag_semantics(
+    tree: &mut UiTree,
+    id: NodeId,
+    program: &CompiledModule,
+    node: &MountedNode,
+    previous: Option<&MountedNode>,
+    changes: &mut MountChanges,
+) -> std::result::Result<(), fret_core::TreeError> {
+    if previous.is_some_and(|previous| previous.tag == node.tag) {
+        return Ok(());
+    }
+    let defaults = program.tag_semantics(&node.tag);
+    if defaults.is_none()
+        && previous
+            .and_then(|old| program.tag_semantics(&old.tag))
+            .is_none()
+    {
+        return Ok(());
+    }
+    let mut semantics = defaults.map_or_else(SemanticsNode::default, |make| make());
+    semantics.source_span = Some(node.span);
+    if node.event.confirmation {
+        semantics.flags.insert(SemanticsFlags::CONFIRM_REQUIRED);
+    }
+    tree.node_mut(id)?.set_semantics(Some(semantics))?;
+    for field in SemanticProperty::ALL {
+        if changes.prop(id, field.name()).is_some() {
+            changes.mark_semantics(id, field);
+        }
+    }
+    Ok(())
+}
+
 fn sync_event(tree: &mut UiTree, id: NodeId, event: &EventConfig, old: Option<&EventConfig>) {
     if old.is_some_and(|old| event.actions != old.actions)
         || old.is_none() && !event.actions.is_empty()
@@ -1085,6 +1164,10 @@ impl UiBlueprint {
 impl CompiledModule {
     pub fn custom_tags(&self) -> &[CustomTagSpec] {
         &self.custom_tags
+    }
+
+    fn tag_semantics(&self, tag: &str) -> Option<fn() -> SemanticsNode> {
+        self.custom_tag(tag)?.default_semantics
     }
 
     /// Describes the dependencies reachable from one compiled entry template.

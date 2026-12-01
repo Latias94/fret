@@ -381,6 +381,7 @@ impl HostSession {
         app: &mut impl HostApp,
         lost: &DeviceErrorState,
     ) -> Result<(), HostError> {
+        self.recovery_observer = None;
         // Release every swapchain and device-scoped resource before creating any replacement.
         for window in self.windows.values_mut() {
             window.gpu = None;
@@ -402,6 +403,10 @@ impl HostSession {
                 let config = app
                     .recover_shared_gpu(lost)
                     .ok_or_else(|| gpu_error("engine replacement GPU is unavailable"))?;
+                if let Some(wake) = self.proxy.clone() {
+                    config.errors.attach(wake);
+                }
+                self.recovery_observer = Some(Arc::clone(&config.errors));
                 config.requirements().validate(&config.device)?;
                 requirements.validate(&config.device)?;
                 if config.errors.is_lost() {
@@ -465,6 +470,7 @@ impl HostSession {
             self.vectors = Some(vectors);
         }
         self.install_gpu(gpu);
+        self.recovery_observer = None;
         Ok(())
     }
 }
@@ -475,6 +481,7 @@ records! {
     pub struct VectorFrame<'a, 'r> {
         prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
         encoder: &'a mut wgpu::CommandEncoder, pub screen: UiSurface,
+        validation: Option<(&'a wgpu::Device, &'a mut Option<wgpu::ErrorScopeGuard>)>,
     }
 }
 
@@ -489,7 +496,17 @@ impl<'a, 'r> VectorFrame<'a, 'r> {
             prepass,
             encoder,
             screen,
+            validation: None,
         }
+    }
+
+    pub(super) fn with_validation(
+        mut self,
+        device: &'a wgpu::Device,
+        scope: &'a mut Option<wgpu::ErrorScopeGuard>,
+    ) -> Self {
+        self.validation = Some((device, scope));
+        self
     }
 
     /// Draws a cached layer directly into this frame's encoder. Use the returned sampling
@@ -503,6 +520,14 @@ impl<'a, 'r> VectorFrame<'a, 'r> {
         options: fret_wgpu::vello_layer::VelloLayerOptions,
     ) -> Result<UvRect, fret_wgpu::VelloLayerError> {
         let layer = fret_wgpu::VelloLayerId(texture.0);
+        if self
+            .prepass
+            .needs_render(layer, revision, [scene.width(), scene.height()], options)
+            && let Some((device, validation)) = &mut self.validation
+        {
+            validation
+                .get_or_insert_with(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+        }
         self.prepass
             .render(self.encoder, layer, revision, scene, bindings, options)?;
         Ok(self

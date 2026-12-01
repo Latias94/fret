@@ -9,6 +9,10 @@ use smallvec::SmallVec;
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
 
+pub(super) fn hit_local_point(world: Affine2d, point: [f32; 2]) -> Option<[f32; 2]> {
+    Some(world.inverse(1e-6)?.point(point))
+}
+
 records! {
     #[derive(Clone, PartialEq, Copy)]
     /// 3D picking ray in world space.
@@ -222,10 +226,9 @@ impl UiTree {
             } {
                 continue;
             }
-            let Some(inverse) = world.inverse(1e-6) else {
+            let Some(local) = hit_local_point(world, point) else {
                 continue;
             };
-            let local = inverse.point(point);
             let box_rect = self.local_bounds(id).unwrap_or_default();
             let bounds = Rect::new(0.0, 0.0, box_rect.width, box_rect.height);
             if INSPECT || eligibility.is_pointer_hittable() {

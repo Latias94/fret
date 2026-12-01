@@ -566,20 +566,23 @@ impl HostApp for Editor {
         encoder: &mut wgpu::CommandEncoder,
         screen: UiSurface,
         _dt: f32,
-    ) -> RedrawPolicy {
+    ) -> fret_host::FrameRequests {
         if id == SCENE {
             let redraw = self.workspace.prepare(ui, screen);
             self.workspace
                 .draw_scene(&gpu.device, &gpu.queue, &mut gpu.renderer, encoder);
-            return if redraw {
-                RedrawPolicy::Continuous
-            } else {
-                RedrawPolicy::OnDemand
+            return fret_host::FrameRequests {
+                redraw: if redraw {
+                    RedrawPolicy::Continuous
+                } else {
+                    RedrawPolicy::OnDemand
+                },
+                ..Default::default()
             };
         } else if id == CONSOLE {
             self.prepare_console(ui);
         }
-        RedrawPolicy::OnDemand
+        fret_host::FrameRequests::default()
     }
 
     #[cfg(feature = "vello")]
@@ -625,6 +628,7 @@ impl HostApp for Editor {
         ui: &mut HostedSurface,
         event: Option<&InputEvent>,
         response: &mut InputResponse,
+        _clipboard: &mut fret_host::ClipboardService,
     ) -> Vec<HostCommand> {
         match id {
             SCENE => self.workspace.actions(ui, event, response),
@@ -685,8 +689,11 @@ impl HostApp for Editor {
             .collect()
     }
 
-    fn on_close(&mut self, plan: &ClosePlan) -> CloseDecision {
-        if plan.window() != PRIMARY && plan.surfaces() == [CONSOLE] {
+    fn on_close(&mut self, plan: &ClosePlan, reason: fret_host::CloseReason) -> CloseDecision {
+        if reason == fret_host::CloseReason::Window
+            && plan.window() != PRIMARY
+            && plan.surfaces() == [CONSOLE]
+        {
             if self.drag_smoke() {
                 return CloseDecision::Cancel;
             }
@@ -829,6 +836,7 @@ fn dock_back() -> HostCommand {
     HostCommand::Dock {
         surface: CONSOLE,
         window: PRIMARY,
+        placement: Default::default(),
     }
 }
 

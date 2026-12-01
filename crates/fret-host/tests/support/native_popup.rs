@@ -303,7 +303,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
         assert!(!paint.is_empty());
         let mut surfaces = [(id, (ui, lifecycle))].into_iter().collect();
 
-        let _ = suspend_surface(&mut App, &mut surfaces, id);
+        let _ = suspend_surface(&mut App, &mut Default::default(), &mut surfaces, id);
 
         let Some(retained_paint) = retained_paint else {
             assert!(!surfaces.contains_key(&id));
@@ -320,7 +320,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
         }
 
         // Closing a reopened popup before its first presentation keeps the remembered focus.
-        let _ = suspend_surface(&mut App, &mut surfaces, id);
+        let _ = suspend_surface(&mut App, &mut Default::default(), &mut surfaces, id);
         assert_eq!(surfaces[&id].0.focused, Some(root));
     }
 }

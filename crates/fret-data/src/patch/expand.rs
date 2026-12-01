@@ -367,7 +367,7 @@ impl CompiledModule {
         };
         fn theme(&self, name: &str, span: Span) -> Result<&Theme> = self.themes.get(name)
             .ok_or_else(|| invalid(span, format!("unknown theme `{name}`")));
-        fn custom_tag(&self, tag: &str) -> Option<CustomTagSpec> = self.custom_tags.iter()
+        pub(super) fn custom_tag(&self, tag: &str) -> Option<CustomTagSpec> = self.custom_tags.iter()
             .copied().find(|spec| spec.tag == tag);
         fn for_source<'a>(&'a self, node: &'a Node) -> Option<(&'a str, &'a str)> = {
             let (entry, _, key) = node.loop_inputs().ok()?;

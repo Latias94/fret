@@ -4,7 +4,7 @@ use fret_core::{
 };
 use fret_core::{
     input::PointerPhase,
-    layout::{Size, ViewportMetrics},
+    layout::ViewportMetrics,
     paint::PaintCache,
     semantics::{
         SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsNode,
@@ -222,7 +222,10 @@ impl Form {
             widgets: &mut self.widgets,
         };
         runtime.flush([&mut self.mount]).unwrap();
-        runtime.finish(input, |_, _, _, _, _| Size::ZERO);
+        runtime.finish(input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        });
     }
 
     fn node(&self, scope: &str, id: &str) -> NodeId {

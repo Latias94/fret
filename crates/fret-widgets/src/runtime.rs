@@ -1,7 +1,8 @@
 use fret_core::{
     NodeId, NodeKind, UiTree,
     layout::{AvailableSpace, Size},
-    text::ResolvedTextStyle,
+    paint::PaintOverlay,
+    text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError,
@@ -41,7 +42,10 @@ impl UiSurfaceRuntime<'_> {
         ) -> Size<f32>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.flush(mounts)?;
-        Ok(self.finish(input, measure))
+        Ok(self.finish(input, |input, tree, text| {
+            input.layout_with_measure(tree, text, measure);
+            None
+        }))
     }
 
     /// Synchronizes mounts and widget models before an input-frame layout or paint.
@@ -75,19 +79,19 @@ impl UiSurfaceRuntime<'_> {
     }
 
     /// Advances time and presents a frame after the caller has flushed its mounts.
-    pub fn finish(
+    pub fn finish<'overlay>(
         self,
         input: SurfaceFrameInput,
-        measure: impl FnMut(
-            NodeId,
-            &NodeKind,
-            ResolvedTextStyle<'_>,
-            Size<Option<f32>>,
-            Size<AvailableSpace>,
-        ) -> Size<f32>,
+        layout: impl FnOnce(
+            SurfaceFrameInput,
+            &mut UiTree,
+            &mut TextLayoutCache,
+        ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        self.frame.finish(input, measure, |tree: &mut UiTree| {
-            self.widgets.sync_layout(tree)
+        self.frame.finish(input, |input, tree, text| {
+            let overlay = layout(input, tree, text);
+            self.widgets.sync_layout(tree);
+            overlay
         })
     }
 }

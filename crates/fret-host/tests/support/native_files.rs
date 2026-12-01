@@ -181,11 +181,13 @@ fn x11_file_pointer_evicts_a_disconnected_socket() {
         maximum_request_length: u16::MAX,
         ..Default::default()
     };
-    let mut connection = Some(RustConnection::for_connected_stream(stream, setup).unwrap());
+    let connection = RustConnection::for_connected_stream(stream, setup).unwrap();
+    let x11 = super::X11::default();
+    *x11.0.lock().unwrap() = Some(std::sync::Arc::new((connection, 0)));
     drop(server);
 
-    assert_eq!(super::x11_pointer(&mut connection, 42), None);
-    assert!(connection.is_none());
+    assert!(x11.query_pointer(42).is_none());
+    assert!(x11.get().is_none());
 }
 
 #[cfg(unix)]

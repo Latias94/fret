@@ -21,11 +21,11 @@ pub mod value;
 pub use eligibility::NodeEligibility;
 pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, CaptureIntercept, CaptureRule, ChangeSource,
-    CommitPolicy, CueId, CueTrigger, CursorIcon, DispatchOptions, DragPreview, EditMode, EditPhase,
-    EventKind, GestureSlop, HapticKind, HitFilter, InputEvent, InputResponse, KeyBinding, KeyChord,
-    KeyCode, KeyStroke, Keymap, Modifiers, NavDirection, PhysicalKey, PointerButton, PointerId,
-    Ray3, SeatId, UiAction, UiCue, ValueEdit, WorldUiHit, WorldUiQuad, WriteBinding,
-    ray_plane_to_ui_point,
+    CommitPolicy, CueId, CueTrigger, CursorIcon, CursorResolver, DispatchOptions, DragPreview,
+    EditMode, EditPhase, EventKind, GestureSlop, HapticKind, HitFilter, InputEvent, InputResponse,
+    KeyBinding, KeyChord, KeyCode, KeyStroke, Keymap, Modifiers, NavDirection, PhysicalKey,
+    PointerButton, PointerId, Ray3, SeatId, UiAction, UiCue, ValueEdit, WorldUiHit, WorldUiQuad,
+    WriteBinding, ray_plane_to_ui_point,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};

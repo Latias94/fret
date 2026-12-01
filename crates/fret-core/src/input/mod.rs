@@ -15,6 +15,7 @@ pub use capture::{CaptureIntercept, CaptureRule};
 pub use control::ControlKeys;
 pub use drag::{DragPreview, DragSession};
 pub use hit::{HitFilter, Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
+pub use hover::CursorResolver;
 pub use keyboard::Keymap;
 pub use keys::PhysicalKey;
 

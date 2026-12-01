@@ -4,7 +4,7 @@ use fret_core::{
     NodeId, NodeKind, UiTree,
     behaviors::Placement,
     layout::{AvailableSpace, LayoutPass, Size, ViewportMetrics},
-    paint::{PaintCache, extract_draw_list},
+    paint::{PaintCache, PaintOverlay, extract_draw_list, extract_draw_list_with_overlay},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::DrawList;
@@ -101,30 +101,42 @@ impl SurfaceFrame<'_> {
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.flush(mounts)?;
         prune_controllers(self.tree);
-        Ok(self.finish(input, |_, _, _, _, _| Size::ZERO, |_| {}))
+        Ok(self.finish(input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        }))
     }
 
-    /// Advances time, lays out, and paints after bindings and controller state have been updated.
-    pub fn finish(
+    /// Advances time, runs caller layout, then extracts paint with an optional frame-local overlay.
+    /// Mark paint dirty when the overlay changes and the draw list would otherwise be reused.
+    pub fn finish<'overlay>(
         self,
         input: SurfaceFrameInput,
-        measure: impl FnMut(
-            NodeId,
-            &NodeKind,
-            ResolvedTextStyle<'_>,
-            Size<Option<f32>>,
-            Size<AvailableSpace>,
-        ) -> Size<f32>,
-        after_layout: impl FnOnce(&mut UiTree),
+        layout: impl FnOnce(
+            SurfaceFrameInput,
+            &mut UiTree,
+            &mut TextLayoutCache,
+        ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
         let motion_busy = self.tree.tick_animations(input.delta_seconds);
-        input.layout_with_measure(self.tree, self.text, measure);
-        after_layout(self.tree);
+        let overlay = layout(input, self.tree, self.text);
         self.tree.reconcile_active_pointer_hover();
         let repainted = input.force_extract
             || self.tree.has_dirty_visuals()
             || self.draw_list.font_scope() != self.text.font_scope();
-        if repainted {
+        if !repainted {
+            self.tree.observe_frame(self.draw_list);
+        } else if let Some(overlay) = overlay {
+            extract_draw_list_with_overlay(
+                self.tree,
+                input.root,
+                self.text,
+                self.paint_cache,
+                input.scale,
+                self.draw_list,
+                overlay,
+            );
+        } else {
             extract_draw_list(
                 self.tree,
                 input.root,
@@ -133,8 +145,6 @@ impl SurfaceFrame<'_> {
                 input.scale,
                 self.draw_list,
             );
-        } else {
-            self.tree.observe_frame(self.draw_list);
         }
         self.tree.clear_dirty();
         SurfaceFrameResult {

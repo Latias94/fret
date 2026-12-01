@@ -182,6 +182,20 @@ pub struct VelloPrepass<'a> {
 }
 
 impl<'a> VelloPrepass<'a> {
+    /// Reports whether rendering this layer would encode new vector work.
+    pub fn needs_render(
+        &self,
+        id: VelloLayerId,
+        revision: u64,
+        size: [u16; 2],
+        options: VelloLayerOptions,
+    ) -> bool {
+        !self.aborted
+            && self.layer(id).is_none_or(|layer| {
+                layer.revision != revision || layer.size != size || layer.options != options
+            })
+    }
+
     /// Records a dirty scene in the batch's encoder on the renderer's device.
     ///
     /// A matching revision, scene size, and options skips rendering. Change `revision` when
@@ -218,12 +232,10 @@ impl<'a> VelloPrepass<'a> {
             });
         }
 
-        let previous = self.layer(id);
-        if previous.is_some_and(|layer| {
-            layer.revision == revision && layer.size == size && layer.options == options
-        }) {
+        if !self.needs_render(id, revision, size, options) {
             return Ok(false);
         }
+        let previous = self.layer(id);
         let old_backing = previous.map(|layer| layer.target.texture.view.texture().size());
         let backing = target::backing_size(size, old_backing, limit);
         // Two extents of the same layer encoded together need separate uniform storage.

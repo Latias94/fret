@@ -288,7 +288,14 @@ fn action_drain_releases_pointer_lock_without_a_native_input_event() {
     tree.reset_interactive_state(root);
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let mut response = Default::default();
-    drain_actions(&mut App, SurfaceId(1), &mut ui, None, &mut response);
+    drain_actions(
+        &mut App,
+        &mut Default::default(),
+        SurfaceId(1),
+        &mut ui,
+        None,
+        &mut response,
+    );
     assert_eq!(response.pointer_lock, Some(false));
     assert!(ui.tree.take_pointer_lock_request().is_none());
 }

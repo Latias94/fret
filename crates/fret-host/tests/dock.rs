@@ -1,6 +1,8 @@
 use fret_host::dock::{
-    BindingChange, CloseDecision, CloseOutcome, Dockspace, HostWindowId, PointerClearance,
-    PointerPassthrough, PointerPassthroughAck, PresentationOutcome, PresentationReceipt, SurfaceId,
+    BindingChange, CloseDecision, CloseOutcome, DockEdge, DockPlacement, Dockspace,
+    FloatingWindowLayout, HostWindowId, PointerClearance, PointerPassthrough,
+    PointerPassthroughAck, PresentationOutcome, PresentationReceipt, SplitAxis, SurfaceId,
+    WorkspaceLayout,
 };
 
 const ROOT: HostWindowId = HostWindowId(1);
@@ -72,6 +74,25 @@ fn first_live_moves_the_surface_only_after_its_exact_presentation() {
         dock.acknowledge(ticket, PresentationReceipt::Dropped(CHILD)),
         None
     );
+    assert_eq!(dock.active_surface(ROOT), None);
+    assert!(dock.begin_retirement(ROOT).is_none());
+    let target = dock
+        .destination_window(ROOT, PointerClearance::Unobstructed)
+        .unwrap();
+    assert_eq!(target, HostWindowId::PRIMARY);
+    assert_eq!(
+        dock.destination_window(ROOT, PointerClearance::Blocked),
+        None
+    );
+    let passthrough = dock.set_pointer_passthrough(CHILD, true).unwrap();
+    assert!(dock.acknowledge_pointer_passthrough(passthrough, PointerPassthroughAck::Applied));
+    assert_eq!(
+        dock.destination_window_through(CHILD, ROOT, PointerClearance::Unobstructed),
+        Some(ROOT)
+    );
+    open_tabs(&mut dock, target, &[MAIN]);
+    assert_eq!(dock.active_surface(ROOT), Some(MAIN));
+    assert_eq!(dock.window(MAIN), Some(ROOT));
 }
 
 #[test]
@@ -146,7 +167,7 @@ fn dock_back_commits_a_group_and_preserves_tabs_in_both_windows() {
     );
     assert_eq!(
         dock.surfaces(ROOT).collect::<Vec<_>>(),
-        [MAIN, TAB_A, TAB_B]
+        [MAIN, TAB_B, TAB_A]
     );
     assert_eq!(dock.surfaces(CHILD).collect::<Vec<_>>(), [TAB_C]);
     assert_eq!(dock.window(TAB_A), Some(ROOT));
@@ -160,7 +181,7 @@ fn close_defers_the_whole_roster_and_rejection_leaves_each_tab_live() {
     open_tabs(&mut dock, CHILD, &[TAB_B, TAB_A]);
     let rejected = dock.request_close(CHILD).unwrap();
     assert_eq!(rejected.window(), CHILD);
-    assert_eq!(rejected.surfaces(), [TAB_A, TAB_B]);
+    assert_eq!(rejected.surfaces(), [TAB_B, TAB_A]);
     assert!(dock.request_close(CHILD).is_none());
     assert_eq!(
         dock.destination(TAB_A, PointerClearance::Unobstructed),
@@ -171,14 +192,14 @@ fn close_defers_the_whole_roster_and_rejection_leaves_each_tab_live() {
         Some(CloseOutcome::Rejected)
     );
     assert!(dock.is_admitted(CHILD));
-    assert_eq!(dock.surfaces(CHILD).collect::<Vec<_>>(), [TAB_A, TAB_B]);
+    assert_eq!(dock.surfaces(CHILD).collect::<Vec<_>>(), [TAB_B, TAB_A]);
 
     let approved = dock.request_close(CHILD).unwrap();
     assert_ne!(rejected, approved);
     assert_eq!(dock.resolve_close(&rejected, CloseDecision::Allow), None);
     assert_eq!(
         dock.resolve_close(&approved, CloseDecision::Allow),
-        Some(CloseOutcome::Approved(vec![TAB_A, TAB_B]))
+        Some(CloseOutcome::Approved(vec![TAB_B, TAB_A]))
     );
     assert!(!dock.is_admitted(CHILD));
     assert_eq!(dock.window(TAB_A), None);
@@ -429,4 +450,257 @@ fn floating_drag_can_restore_hit_testing_after_close_or_dock() {
             );
         }
     }
+}
+
+#[test]
+fn tab_order_is_independent_of_mru_and_mru_recovers_after_transfer_or_detach() {
+    let mut dock = dockspace();
+    open_tabs(&mut dock, ROOT, &[TAB_C, TAB_A, TAB_B]);
+    assert_eq!(dock.active_surface(ROOT), Some(TAB_C));
+    assert!(!dock.activate(CHILD, MAIN));
+    assert!(dock.activate(ROOT, TAB_B));
+    assert!(dock.activate(ROOT, TAB_A));
+    assert!(dock.activate(ROOT, TAB_C));
+    assert_eq!(
+        dock.surfaces(ROOT).collect::<Vec<_>>(),
+        [MAIN, TAB_C, TAB_A, TAB_B]
+    );
+    assert_eq!(
+        dock.surfaces_by_recency(ROOT).collect::<Vec<_>>(),
+        [TAB_C, TAB_A, TAB_B, MAIN]
+    );
+
+    let moved = dock.begin_presentation(TAB_C, CHILD).unwrap();
+    assert_eq!(dock.detach_surface(TAB_C), None);
+    assert_eq!(dock.active_surface(ROOT), Some(TAB_C));
+    assert!(
+        dock.acknowledge(moved, PresentationReceipt::Presented(CHILD))
+            .is_some()
+    );
+    assert_eq!(dock.active_surface(ROOT), Some(TAB_A));
+    assert_eq!(
+        dock.surfaces(ROOT).collect::<Vec<_>>(),
+        [MAIN, TAB_A, TAB_B]
+    );
+
+    let close = dock.request_close(ROOT).unwrap();
+    assert_eq!(dock.detach_surface(TAB_A), Some(ROOT));
+    assert_eq!(dock.active_surface(ROOT), Some(TAB_B));
+    assert_eq!(dock.window(TAB_A), None);
+    assert_eq!(dock.resolve_close(&close, CloseDecision::Allow), None);
+    assert_eq!(dock.detach_surface(TAB_A), None);
+}
+
+#[test]
+fn any_participant_can_cancel_an_entire_reservation_without_touching_other_tickets() {
+    const TARGET: HostWindowId = HostWindowId(4);
+    const INDEPENDENT: HostWindowId = HostWindowId(5);
+    const NEW: SurfaceId = SurfaceId(5);
+    for participant in [ROOT, CHILD, TARGET] {
+        let mut dock = dockspace();
+        open_tabs(&mut dock, CHILD, &[TAB_A]);
+        open_tabs(&mut dock, OTHER, &[TAB_B]);
+        let cancelled = dock
+            .begin_presentations(&[MAIN, TAB_C, TAB_A], TARGET)
+            .unwrap();
+        let independent = dock.begin_presentation(TAB_B, INDEPENDENT).unwrap();
+        assert_eq!(dock.cancel_presentation(participant), Some(cancelled));
+        assert_eq!(cancelled.target(), TARGET);
+        assert_eq!(dock.cancel_presentation(participant), None);
+        assert_eq!(dock.window(MAIN), Some(ROOT));
+        assert_eq!(dock.window(TAB_A), Some(CHILD));
+        assert_eq!(dock.window(TAB_C), None);
+        assert!(!dock.is_admitted(TARGET));
+        assert_eq!(dock.request_close(ROOT).unwrap().surfaces(), [MAIN]);
+        assert_eq!(dock.request_close(CHILD).unwrap().surfaces(), [TAB_A]);
+        assert!(dock.request_close(OTHER).is_none());
+
+        let retry = dock.begin_presentation(TAB_C, TARGET).unwrap();
+        assert_eq!(
+            dock.acknowledge(cancelled, PresentationReceipt::Presented(TARGET)),
+            None
+        );
+        assert_eq!(
+            dock.acknowledge(cancelled, PresentationReceipt::Dropped(TARGET)),
+            None
+        );
+        assert!(dock.begin_presentation(NEW, TARGET).is_none());
+        assert!(
+            dock.acknowledge(independent, PresentationReceipt::Presented(INDEPENDENT))
+                .is_some()
+        );
+        assert!(
+            dock.acknowledge(retry, PresentationReceipt::Presented(TARGET))
+                .is_some()
+        );
+        assert_eq!(dock.window(TAB_B), Some(INDEPENDENT));
+        assert_eq!(dock.window(TAB_C), Some(TARGET));
+    }
+}
+
+fn tabs(surfaces: &[SurfaceId], active: SurfaceId) -> WorkspaceLayout {
+    WorkspaceLayout::Tabs {
+        surfaces: surfaces.to_vec(),
+        active: Some(active),
+    }
+}
+
+#[test]
+fn placement_changes_only_commit_on_presentation_and_prune_empty_panes() {
+    let mut dock = dockspace();
+    open_tabs(&mut dock, CHILD, &[TAB_B, TAB_A]);
+    let split = DockPlacement::Split {
+        anchor: MAIN,
+        edge: DockEdge::Right,
+        ratio: 0.25,
+    };
+    let dropped = dock
+        .begin_presentations_at(&[TAB_B, TAB_A], ROOT, split)
+        .unwrap();
+    assert_eq!(dock.layout(ROOT), Some(&tabs(&[MAIN], MAIN)));
+    assert_eq!(dock.window(TAB_B), Some(CHILD));
+    assert_eq!(
+        dock.acknowledge(dropped, PresentationReceipt::Dropped(ROOT)),
+        Some(PresentationOutcome::Dropped)
+    );
+    assert_eq!(dock.layout(ROOT), Some(&tabs(&[MAIN], MAIN)));
+
+    let frame = dock
+        .begin_presentations_at(&[TAB_B, TAB_A], ROOT, split)
+        .unwrap();
+    assert!(
+        dock.acknowledge(frame, PresentationReceipt::Presented(ROOT))
+            .is_some()
+    );
+    assert_eq!(
+        dock.layout(ROOT),
+        Some(&WorkspaceLayout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.75,
+            first: Box::new(tabs(&[MAIN], MAIN)),
+            second: Box::new(tabs(&[TAB_B, TAB_A], TAB_B)),
+        })
+    );
+
+    let reorder = dock
+        .begin_presentation_at(TAB_A, ROOT, DockPlacement::Before(TAB_B))
+        .unwrap();
+    assert_eq!(
+        dock.acknowledge(reorder, PresentationReceipt::Presented(ROOT)),
+        Some(PresentationOutcome::Presented {
+            first_live: false,
+            bindings: vec![],
+        })
+    );
+    assert_eq!(
+        dock.surfaces(ROOT).collect::<Vec<_>>(),
+        [MAIN, TAB_A, TAB_B]
+    );
+    assert_eq!(dock.active_surface(ROOT), Some(TAB_A));
+    open_tabs(&mut dock, ROOT, &[TAB_C]);
+    let nested = dock
+        .begin_presentation_at(
+            TAB_C,
+            ROOT,
+            DockPlacement::Split {
+                anchor: TAB_A,
+                edge: DockEdge::Top,
+                ratio: 0.25,
+            },
+        )
+        .unwrap();
+    assert!(
+        dock.acknowledge(nested, PresentationReceipt::Presented(ROOT))
+            .is_some()
+    );
+
+    let expected = WorkspaceLayout::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 0.75,
+        first: Box::new(tabs(&[MAIN], MAIN)),
+        second: Box::new(WorkspaceLayout::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.25,
+            first: Box::new(tabs(&[TAB_C], TAB_C)),
+            second: Box::new(tabs(&[TAB_A, TAB_B], TAB_A)),
+        }),
+    };
+    assert_eq!(dock.layout(ROOT), Some(&expected));
+    let floating = FloatingWindowLayout {
+        layout: expected,
+        position: Some([-230, 90]),
+        size: [960, 540],
+        zoom: 1.25,
+    };
+    let json = serde_json::to_value(&floating).unwrap();
+    assert_eq!(json["layout"]["kind"], "split");
+    assert_eq!(
+        json["layout"]["second"]["first"]["surfaces"],
+        serde_json::json!([4])
+    );
+    assert_eq!(
+        serde_json::from_value::<FloatingWindowLayout>(json).unwrap(),
+        floating
+    );
+
+    assert_eq!(dock.detach_surface(TAB_A), Some(ROOT));
+    assert_eq!(dock.detach_surface(TAB_C), Some(ROOT));
+    assert_eq!(dock.active_surface(ROOT), Some(TAB_B));
+    assert_eq!(
+        dock.layout(ROOT),
+        Some(&WorkspaceLayout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.75,
+            first: Box::new(tabs(&[MAIN], MAIN)),
+            second: Box::new(tabs(&[TAB_B], TAB_B)),
+        })
+    );
+    assert_eq!(dock.detach_surface(MAIN), Some(ROOT));
+    assert_eq!(dock.layout(ROOT), Some(&tabs(&[TAB_B], TAB_B)));
+}
+
+#[test]
+fn placement_rejects_invalid_anchors_and_unrepresentable_ratios_without_reserving() {
+    let mut dock = dockspace();
+    open_tabs(&mut dock, CHILD, &[TAB_A]);
+    let close = dock.request_close(ROOT).unwrap();
+    assert!(
+        dock.begin_presentation_at(TAB_B, ROOT, DockPlacement::After(TAB_A))
+            .is_none()
+    );
+    assert!(
+        dock.begin_presentation_at(MAIN, ROOT, DockPlacement::Before(MAIN))
+            .is_none()
+    );
+    assert!(
+        dock.begin_presentation_at(TAB_B, OTHER, DockPlacement::Before(MAIN))
+            .is_none()
+    );
+    for ratio in [0.0, 1.0, f32::INFINITY, f32::NAN, f32::MIN_POSITIVE] {
+        assert!(
+            dock.begin_presentation_at(
+                TAB_B,
+                ROOT,
+                DockPlacement::Split {
+                    anchor: MAIN,
+                    edge: DockEdge::Bottom,
+                    ratio,
+                },
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(
+        dock.resolve_close(&close, CloseDecision::Cancel),
+        Some(CloseOutcome::Rejected)
+    );
+
+    let frame = dock
+        .begin_presentation_at(TAB_B, ROOT, DockPlacement::After(MAIN))
+        .unwrap();
+    assert!(
+        dock.acknowledge(frame, PresentationReceipt::Presented(ROOT))
+            .is_some()
+    );
+    assert_eq!(dock.layout(ROOT), Some(&tabs(&[MAIN, TAB_B], TAB_B)));
 }

@@ -1040,7 +1040,6 @@ impl UiReflect for SelectionObject {
     fn set_field(&mut self, path: &str, value: Value) -> bool {
         match (path, value) {
             ("transform.position", Value::Vec3(value)) => self.position = value,
-            ("settings.bias", Value::Null) => self.bias = None,
             ("settings.bias", Value::F64(value)) => self.bias = Some(value),
             ("weights", Value::List(values)) => {
                 let Some(weights) = values.iter().map(Value::as_i64).collect::<Option<Vec<_>>>()
@@ -1372,8 +1371,17 @@ fn recursive_collections_preserve_unrelated_editors_and_undo_structural_changes(
     assert_eq!(fixture.objects[0].bias, None);
     assert_eq!(fixture.objects[0].weights, [1, 2]);
     assert_eq!(fixture.objects[1].weights, [3, 4]);
+    assert_eq!(fixture.objects[1].bias, Some(0.5));
     assert!(fixture.inspector.field_path("settings.bias").is_none());
     assert_eq!(fixture.axis(), position);
+    assert!(
+        fixture.with_targets(|inspector, tree, store, widgets, targets| inspector
+            .redo_targets(tree, store, widgets, targets)
+            .unwrap())
+    );
+    assert_eq!(fixture.objects[0].bias, Some(0.0));
+    assert_eq!(fixture.objects[1].bias, Some(0.5));
+    assert!(fixture.inspector.field_path("settings.bias").is_some());
 }
 
 #[test]

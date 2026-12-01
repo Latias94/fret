@@ -20,8 +20,8 @@ use super::input::{TouchPositions, cursor_icon};
 use super::key::input_modifiers;
 use super::popup::PopupWindow;
 use super::{
-    HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext, Surfaces,
-    frame_input,
+    HostConfig, HostEnvironment, HostError, HostEvent, HostSession, HostedSurface,
+    SharedGpuContext, Surfaces, frame_input,
 };
 use crate::a11y::Accessibility;
 use crate::dock::{
@@ -243,7 +243,10 @@ records! {
     pub(super) struct NativeWindow {
         pub(super) window: Arc<Window>, pub(super) gpu: Option<WindowGpu>, inner_size: PhysicalSize<u32>,
         pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
-        pub(super) a11y: Accessibility, pub(super) clipboard: Option<arboard::Clipboard>, pub(super) modifiers: NativeModifiers,
+        pub(super) environment: HostEnvironment,
+        pub(super) safe_area: fret_core::layout::Edges<f32>,
+        pub(super) revealed: bool, pub(super) occluded: bool,
+        pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         pub(super) caret_clock: CaretClock,
         ime: ImeCache,
@@ -266,9 +269,12 @@ impl NativeWindow {
             let inner_size = window.inner_size();
             let coordinates = SurfaceCoordinates::new([inner_size.width, inner_size.height], window.scale_factor(), 1.0);
             Self {
+                environment: HostEnvironment::native(&window),
+                safe_area: Default::default(),
+                revealed: false, occluded: false,
                 window, gpu: None, inner_size, coordinates, accesskit,
                 a11y: Accessibility::default(),
-                clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
+                modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 ui_cursor: CursorIcon::Default,
                 touches: TouchPositions::default(),
@@ -384,11 +390,13 @@ impl NativeWindow {
             .then(|| self.coordinates.logical([cursor.x, cursor.y]))
     }
 
-    pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) {
-        if self.ui_cursor != icon {
-            self.window.set_cursor(cursor_icon(icon));
-            self.ui_cursor = icon;
+    pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) -> bool {
+        if self.ui_cursor == icon {
+            return false;
         }
+        self.window.set_cursor(cursor_icon(icon));
+        self.ui_cursor = icon;
+        true
     }
 
     pub(super) fn pointer_lock(&mut self, request: bool) -> bool {
@@ -491,10 +499,25 @@ records! {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     pub(super) fn native_drop_target(host: &HostSession, source: HostWindowId) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
+        #[cfg(target_os = "linux")]
+        if let Some(((connection, screen), _)) = host.x11.get().as_deref().zip(host.windows.get(&source)
+            .and_then(|window| super::files::xid(&window.window))) {
+            use x11rb::connection::Connection;
+            let mut native = connection.setup().roots.get(*screen)?.root;
+            for _ in 0..32 {
+                let pointer = host.x11.query_pointer(native)?;
+                if let Some((&id, _)) = host.windows.iter().find(|(_, window)|
+                    !window.retiring && super::files::xid(&window.window) == Some(native)) {
+                    return pointer.same_screen.then(|| (id, PhysicalPosition::new(pointer.win_x.into(), pointer.win_y.into())));
+                }
+                if pointer.child == 0 || !pointer.same_screen { return None; }
+                native = pointer.child;
+            }
+            return None;
+        }
         let observed = host.cursor_window?;
         let window = host.windows.get(&observed).filter(|w| !w.retiring && w.window.is_minimized() != Some(true))?;
         let cursor = window.cursor?;
-        // X11 focus changes also generate CursorMoved. Prefer a client the pointer entered.
         if observed != source && window.cursor_entered && in_client(cursor, window.coordinates.pixels) {
             return Some((observed, cursor));
         }
@@ -520,10 +543,14 @@ records! {
 }
 
 pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
-    Window::default_attributes()
+    let attributes = Window::default_attributes()
         .with_title(&config.title)
         .with_visible(false)
-        .with_inner_size(LogicalSize::new(config.width, config.height))
+        .with_inner_size(LogicalSize::new(config.width, config.height));
+    if let Some([x, y]) = config.position {
+        return attributes.with_position(PhysicalPosition::new(x, y));
+    }
+    attributes
 }
 
 impl HostSession {
@@ -569,10 +596,12 @@ impl HostSession {
         pub(super) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
             self.clear_drag(event_loop, None);
             self.exiting = true;
+            self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
             for (&id, window) in &mut self.windows {
                 if let Some((_, Some(ticket))) = window.pending.take() {
                     self.dock.acknowledge(ticket, PresentationReceipt::Dropped(id));
                 }
+                window.show(None, &mut self.surfaces, Instant::now());
             }
             for id in self.windows.keys().copied().collect::<Vec<_>>() {
                 self.dock.quiesce(id);

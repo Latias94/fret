@@ -27,26 +27,31 @@ fret-data = { workspace = true, features = ["atlas"] }
 fret-render = { workspace = true }
 fret-wgpu = { workspace = true }
 fret-widgets = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 winit = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# kqueue delivers edits without the macOS FSEvents coalescing delay.
-notify = { version = "9", default-features = false, features = ["macos_kqueue"] }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 accesskit_winit = "0.34.2"
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 pollster = { workspace = true }
+sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }
 wgpu = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSDictionary", "NSString", "NSValue"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSEvent", "NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSValue"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wl-clipboard-rs = "0.9"
 x11rb = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+clipboard-win = "5.4"
+windows-registry = "0.5"
 winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
 
 [dev-dependencies]

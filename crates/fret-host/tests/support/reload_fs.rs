@@ -1,91 +1,532 @@
-use std::os::unix::fs::symlink;
+use std::io::Write;
+
+use notify::EventKind;
+use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
 
 use super::*;
 
-#[cfg(target_os = "macos")]
+fn injected(root: &Path) -> (FsAssetProvider, Sender<notify::Result<Event>>) {
+    let mut assets = FsAssetProvider::new(root).unwrap();
+    let (send, receive) = mpsc::channel();
+    assets.events = receive;
+    (assets, send)
+}
+
+fn ready(assets: &mut FsAssetProvider, uri: &str, expected: &[u8]) -> u64 {
+    let status = assets.fetch(uri);
+    let AssetStatus::Ready { bytes, rev } = status else {
+        panic!("{uri}: {status:?}");
+    };
+    assert_eq!(bytes.as_ref(), expected, "{uri}");
+    rev
+}
+
 #[test]
-fn a_child_create_event_also_refreshes_ready_siblings() {
-    use notify::event::CreateKind;
+fn atomic_replacement_refreshes_only_the_reported_asset() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let changed = root.join("atlas.json");
+    let sibling = root.join("atlas.png");
+    fs::write(&changed, b"old descriptor").unwrap();
+    fs::write(&sibling, b"old image").unwrap();
+    let (mut assets, send) = injected(&root);
+    let revision = ready(&mut assets, "atlas.json", b"old descriptor");
+    ready(&mut assets, "atlas.png", b"old image");
+    assert!(matches!(
+        assets.fetch("unrelated.fret"),
+        AssetStatus::NotFound
+    ));
+
+    fs::write(&sibling, b"not reported by the watcher").unwrap();
+    let mut staged = tempfile::NamedTempFile::new_in(&root).unwrap();
+    staged.write_all(b"new descriptor").unwrap();
+    let old_name = staged.path().to_owned();
+    staged.persist(&changed).unwrap();
+    send.send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+        RenameMode::Both,
+    )))
+    .add_path(old_name)
+    .add_path(changed.clone())))
+        .unwrap();
+    send.send(Ok(
+        Event::new(EventKind::Create(CreateKind::File)).add_path(changed.clone())
+    ))
+    .unwrap();
+    let mut reads = Vec::new();
+    let changes = assets.poll_with(
+        Instant::now,
+        |asset| {
+            reads.push(asset.path.clone());
+            asset.read()
+        },
+        false,
+    );
+    assert!(changes.errors.is_empty());
+    assert_eq!(reads, [changed]);
+    assert_eq!(changes.changed, [AssetUri::new("atlas.json").unwrap()]);
+    assert_eq!(
+        ready(&mut assets, "atlas.json", b"new descriptor"),
+        revision + 1
+    );
+    ready(&mut assets, "atlas.png", b"old image");
+}
+
+#[test]
+fn native_watch_reloads_atomic_saves_with_more_than_300_cached_files() {
+    #[cfg(target_os = "macos")]
+    assert_eq!(RecommendedWatcher::kind(), notify::WatcherKind::Fsevent);
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let descriptor = root.join("atlas.json");
-    fs::write(&descriptor, b"old descriptor").unwrap();
-    let mut assets = FsAssetProvider::new(&root).unwrap();
-    assert!(matches!(
-        assets.fetch("atlas.json"),
-        AssetStatus::Ready { .. }
-    ));
-    assert!(matches!(assets.fetch("atlas.png"), AssetStatus::NotFound));
-    let (send, events) = mpsc::channel();
-    assets.events = events;
-
-    fs::write(&descriptor, b"new descriptor").unwrap();
-    let image = root.join("atlas.png");
-    fs::write(&image, b"new image").unwrap();
-    send.send(Ok(
-        Event::new(EventKind::Create(CreateKind::File)).add_path(image)
-    ))
+    for index in 0..321 {
+        fs::write(root.join(format!("asset-{index}.fret")), b"old").unwrap();
+    }
+    let (send, wake) = mpsc::channel();
+    let mut assets = FsAssetProvider::with_wakeup(&root, move || {
+        let _ = send.send(());
+    })
     .unwrap();
-    let mut changes = assets.poll_changes();
-    assert!(changes.errors.is_empty());
-    changes.changed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    assert_eq!(
-        changes
+    for index in 0..321 {
+        ready(&mut assets, &format!("asset-{index}.fret"), b"old");
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(assets.watcher.watched_paths().unwrap().len(), 1);
+
+    for (bytes, revision) in [(b"new".as_slice(), 2), (b"last".as_slice(), 3)] {
+        let mut staged = tempfile::NamedTempFile::new_in(&root).unwrap();
+        staged.write_all(bytes).unwrap();
+        staged.persist(root.join("asset-320.fret")).unwrap();
+        wait_for_change(&mut assets, &wake, "asset-320.fret");
+        assert_eq!(ready(&mut assets, "asset-320.fret", bytes), revision);
+    }
+    assert_eq!(ready(&mut assets, "asset-0.fret", b"old"), 1);
+}
+
+fn wait_for_change(assets: &mut FsAssetProvider, wake: &Receiver<()>, uri: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let changes = assets.poll_changes();
+        assert!(changes.errors.is_empty(), "{:?}", changes.errors);
+        if changes
             .changed
             .iter()
-            .map(AssetUri::as_str)
-            .collect::<Vec<_>>(),
-        ["atlas.json", "atlas.png"]
+            .any(|changed| changed.as_str() == uri)
+        {
+            return;
+        }
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+    }
+}
+
+#[test]
+fn wake_requests_coalesce_and_rearm_on_poll() {
+    let (send, receive) = mpsc::channel();
+    let wake = Wake::new(move || send.send(()).unwrap());
+    for _ in 0..321 {
+        wake.request();
+    }
+    assert_eq!(receive.try_iter().count(), 1);
+    wake.begin_poll();
+    wake.request();
+    wake.request();
+    assert_eq!(receive.try_iter().count(), 1);
+}
+
+#[test]
+fn events_arriving_during_a_refresh_schedule_another_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let first = root.join("first.fret");
+    let second = root.join("second.fret");
+    fs::write(&first, b"before").unwrap();
+    fs::write(&second, b"before").unwrap();
+    let (mut assets, send) = injected(&root);
+    let (wake_tx, wake_rx) = mpsc::channel();
+    assets.wake = Arc::new(Wake::new(move || wake_tx.send(()).unwrap()));
+    let wake = Arc::clone(&assets.wake);
+    ready(&mut assets, "first.fret", b"before");
+    ready(&mut assets, "second.fret", b"before");
+    fs::write(&first, b"after").unwrap();
+    fs::write(&second, b"after").unwrap();
+
+    let enqueue = |path: &Path| {
+        send.send(Ok(Event::new(EventKind::Any).add_path(path.to_owned())))
+            .unwrap();
+        wake.request();
+    };
+    enqueue(&first);
+    wake_rx.try_recv().unwrap();
+    let changes = assets.poll_with(
+        Instant::now,
+        |asset| {
+            enqueue(&second);
+            asset.read()
+        },
+        false,
+    );
+    assert_eq!(changes.changed, [AssetUri::new("first.fret").unwrap()]);
+    assert_eq!(wake_rx.try_iter().count(), 1);
+    assert_eq!(
+        assets.poll_changes().changed,
+        [AssetUri::new("second.fret").unwrap()]
     );
 }
 
 #[test]
-fn failed_snapshot_refresh_discards_the_resolved_path() {
+fn sharing_violation_uses_bounded_backoff_without_publishing_an_intermediate_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("asset.fret");
+    let uri = AssetUri::new("asset.fret").unwrap();
+    fs::write(&path, b"old").unwrap();
+    let (mut assets, send) = injected(&root);
+    let rev = ready(&mut assets, uri.as_str(), b"old");
+    let attempted = Instant::now();
+    let fail = |_: &mut Snapshot| Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION));
+    let notify = || {
+        send.send(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(path.clone())))
+            .unwrap()
+    };
+
+    notify();
+    assert!(
+        assets
+            .poll_with(|| attempted, fail, true)
+            .changed
+            .is_empty()
+    );
+    let first = assets.retries[&uri].deadline;
+    assert_eq!(first - attempted, Duration::from_millis(RETRY_DELAYS_MS[0]));
+    notify();
+    assert!(
+        assets
+            .poll_with(
+                || first - Duration::from_nanos(1),
+                |_| panic!("early retry"),
+                true
+            )
+            .changed
+            .is_empty()
+    );
+    assert_eq!(ready(&mut assets, uri.as_str(), b"old"), rev);
+
+    fs::write(&path, b"new").unwrap();
+    assert_eq!(
+        assets.poll_with(|| first, Snapshot::read, true).changed,
+        std::slice::from_ref(&uri)
+    );
+    assert_eq!(ready(&mut assets, uri.as_str(), b"new"), rev + 1);
+    assert!(assets.retries.is_empty());
+
+    notify();
+    assert!(assets.poll_with(|| first, fail, true).changed.is_empty());
+    let mut previous = first;
+    for (index, delay) in RETRY_DELAYS_MS.into_iter().enumerate() {
+        let deadline = assets.retries[&uri].deadline;
+        assert_eq!(deadline - previous, Duration::from_millis(delay));
+        let changes = assets.poll_with(|| deadline, fail, true);
+        if index + 1 == RETRY_DELAYS_MS.len() {
+            assert_eq!(changes.changed, std::slice::from_ref(&uri));
+        } else {
+            assert!(changes.changed.is_empty());
+            assert_eq!(ready(&mut assets, uri.as_str(), b"new"), rev + 1);
+        }
+        previous = deadline;
+    }
+    assert!(matches!(assets.fetch(uri.as_str()), AssetStatus::Error(_)));
+    assert_eq!(assets.revision(uri.as_str()), Some(rev + 2));
+    assert!(assets.retries.is_empty());
+    assert!(
+        assets
+            .poll_with(
+                || previous + Duration::from_secs(1),
+                |_| panic!("exhausted retry"),
+                true
+            )
+            .changed
+            .is_empty()
+    );
+}
+
+#[test]
+fn retry_deadline_wakes_the_provider_without_another_fs_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("asset.fret");
+    fs::write(&path, b"old").unwrap();
+    let (wake_tx, wake) = mpsc::channel();
+    let mut assets = FsAssetProvider::with_wakeup(&root, move || {
+        let _ = wake_tx.send(());
+    })
+    .unwrap();
+    let (events_tx, events) = mpsc::channel();
+    assets.events = events;
+    ready(&mut assets, "asset.fret", b"old");
+    fs::write(&path, b"new").unwrap();
+    events_tx
+        .send(Ok(Event::new(EventKind::Any).add_path(path)))
+        .unwrap();
+    assert!(
+        assets
+            .poll_with(
+                Instant::now,
+                |_| Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)),
+                true
+            )
+            .changed
+            .is_empty()
+    );
+    wake.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        assets.poll_changes().changed,
+        [AssetUri::new("asset.fret").unwrap()]
+    );
+    assert_eq!(ready(&mut assets, "asset.fret", b"new"), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_exclusive_windows_writer_leaves_the_first_fetch_pending() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("locked.fret");
+    fs::write(&path, b"old").unwrap();
+    let (mut assets, _send) = injected(&root);
+    let writer = File::options()
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap();
+    assert!(matches!(assets.fetch("locked.fret"), AssetStatus::Pending));
+    assert_eq!(assets.revision("locked.fret"), Some(0));
+    let uri = AssetUri::new("locked.fret").unwrap();
+    let due = assets.retries[&uri].deadline;
+    drop(writer);
+    assert_eq!(
+        assets.poll_with(|| due, Snapshot::read, true).changed,
+        [uri]
+    );
+    assert_eq!(ready(&mut assets, "locked.fret", b"old"), 1);
+}
+
+#[test]
+fn reads_reject_size_overflow_and_growth_after_metadata() {
+    assert_eq!(bounded_bytes(&b"abcd"[..], 4, 4).unwrap(), b"abcd");
+    assert_eq!(
+        bounded_bytes(&b"abcde"[..], 4, 4).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        bounded_bytes(&b"abcde"[..], 5, 4).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        bounded_bytes(&b"abcd"[..], 3, 4).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(
+        bounded_bytes(&b"ab"[..], 3, 4).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let huge = dir.path().join("huge.bin");
+    File::create(huge)
+        .unwrap()
+        .set_len(MAX_ASSET_BYTES + 1)
+        .unwrap();
+    let (mut assets, _) = injected(dir.path());
+    let AssetStatus::Error(error) = assets.fetch("huge.bin") else {
+        panic!("oversized input must not return bytes");
+    };
+    assert!(error.contains("limit"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_handle_cannot_publish_bytes_after_its_path_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("asset.fret");
+    let other = root.join("replacement.fret");
+    fs::write(&path, b"old").unwrap();
+    fs::write(&other, b"new").unwrap();
+    let expected = fs::symlink_metadata(&path).unwrap();
+    let opened = File::open(&path).unwrap();
+    fs::rename(&other, &path).unwrap();
+    assert_eq!(
+        read_opened(&path, &path, &expected, &opened)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    let replacement = File::open(&path).unwrap();
+    assert_eq!(
+        read_opened(&path, &path, &expected, &replacement)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(read_checked(&path, &path).unwrap().as_ref(), b"new");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_opened_windows_asset_pins_its_directory_and_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let folder = root.join("folder");
+    let path = folder.join("asset.fret");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&path, b"inside").unwrap();
+    let opened = OpenedAsset::open_pinned_path(&path).unwrap();
+    assert!(fs::rename(&path, folder.join("other.fret")).is_err());
+    assert!(fs::rename(&folder, root.join("moved")).is_err());
+    drop(opened);
+    fs::rename(folder, root.join("moved")).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replacing_a_resolved_ancestor_with_a_link_cannot_redirect_the_read() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let inside = root.join("inside");
+    let outside = root.join("outside");
+    fs::create_dir(&inside).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let logical = inside.join("asset.fret");
+    fs::write(&logical, b"inside").unwrap();
+    fs::write(outside.join("asset.fret"), b"outside").unwrap();
+    let resolved = logical.canonicalize().unwrap();
+    fs::rename(&inside, root.join("original")).unwrap();
+    symlink(outside, inside).unwrap();
+    assert!(read_checked(&logical, &resolved).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_tracks_its_target_and_cannot_escape_its_root() {
+    use std::os::unix::fs::symlink;
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("assets");
-    fs::create_dir(&root).unwrap();
-    let target = root.join("asset.fret");
+    fs::create_dir_all(root.join("links")).unwrap();
+    fs::create_dir(root.join("targets")).unwrap();
+    let target = root.join("targets/asset.fret");
+    symlink("../targets/asset.fret", root.join("links/alias.fret")).unwrap();
+    let (mut assets, send) = injected(&root);
+    let uri = AssetUri::new("links/alias.fret").unwrap();
+    assert!(matches!(assets.fetch(uri.as_str()), AssetStatus::NotFound));
+
+    fs::write(&target, b"inside").unwrap();
+    let notify = || {
+        send.send(Ok(Event::new(EventKind::Any).add_path(target.clone())))
+            .unwrap()
+    };
+    notify();
+    assert_eq!(assets.poll_changes().changed, std::slice::from_ref(&uri));
+    ready(&mut assets, uri.as_str(), b"inside");
+
     let outside = dir.path().join("outside.fret");
     fs::write(&outside, b"outside").unwrap();
-    let mut snapshot = Snapshot {
-        path: target.clone(),
-        resolved: None,
-        rev: 0,
-        status: AssetStatus::Pending,
-    };
-    let refresh = |snapshot: &mut Snapshot| {
-        snapshot.refresh(
-            &root,
-            #[cfg(target_os = "macos")]
-            |_, _, _| true,
-        );
-    };
-
-    fs::write(&target, b"inside").unwrap();
-    refresh(&mut snapshot);
-    assert!(snapshot.resolved.is_some());
     fs::remove_file(&target).unwrap();
-    refresh(&mut snapshot);
-    assert!(matches!(snapshot.status, AssetStatus::NotFound));
-    assert!(snapshot.resolved.is_none());
-
-    fs::write(&target, b"inside").unwrap();
-    refresh(&mut snapshot);
-    assert!(snapshot.resolved.is_some());
+    symlink(outside, &target).unwrap();
+    notify();
+    assert_eq!(assets.poll_changes().changed, std::slice::from_ref(&uri));
+    assert!(matches!(assets.fetch(uri.as_str()), AssetStatus::Error(_)));
     fs::remove_file(&target).unwrap();
-    fs::create_dir(&target).unwrap();
-    refresh(&mut snapshot);
-    assert!(matches!(snapshot.status, AssetStatus::Error(_)));
-    assert!(snapshot.resolved.is_none());
+    fs::write(&target, b"back inside").unwrap();
+    notify();
+    assert_eq!(assets.poll_changes().changed, std::slice::from_ref(&uri));
+    ready(&mut assets, uri.as_str(), b"back inside");
+}
 
-    fs::remove_dir(&target).unwrap();
-    fs::write(&target, b"inside").unwrap();
-    refresh(&mut snapshot);
-    assert!(snapshot.resolved.is_some());
-    fs::remove_file(&target).unwrap();
-    symlink(&outside, &target).unwrap();
-    refresh(&mut snapshot);
-    assert!(matches!(snapshot.status, AssetStatus::Error(_)));
-    assert!(snapshot.resolved.is_none());
+#[test]
+fn package_mounts_remap_cached_uris_and_watch_external_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("assets");
+    let external = dir.path().join("external");
+    let other = dir.path().join("other");
+    for path in [&root, &external, &other] {
+        fs::create_dir(path).unwrap();
+    }
+    let (send, wake) = mpsc::channel();
+    let mut assets = FsAssetProvider::with_wakeup(&root, move || {
+        let _ = send.send(());
+    })
+    .unwrap();
+    let uri = "@pkg/fragment.fret";
+    assert!(matches!(assets.fetch(uri), AssetStatus::NotFound));
+    let rev = assets.revision(uri).unwrap();
+    fs::write(external.join("fragment.fret"), b"first").unwrap();
+    fs::write(other.join("fragment.fret"), b"second").unwrap();
+    assert!(assets.mount_package("@pkg/extra", &external).is_err());
+    assert!(assets.mount_package("pkg", &external).is_err());
+    assets.mount_package("@pkg", &external).unwrap();
+    wait_for_change(&mut assets, &wake, uri);
+    assert_eq!(ready(&mut assets, uri, b"first"), rev + 1);
+    assert!(matches!(
+        assets.fetch("fragment.fret"),
+        AssetStatus::NotFound
+    ));
+
+    assets.mount_package("@pkg", &other).unwrap();
+    wait_for_change(&mut assets, &wake, uri);
+    assert_eq!(ready(&mut assets, uri, b"second"), rev + 2);
+    assert!(assets.mount_package("@pkg", other.join("missing")).is_err());
+    fs::write(other.join("fragment.fret"), b"changed").unwrap();
+    wait_for_change(&mut assets, &wake, uri);
+    assert_eq!(ready(&mut assets, uri, b"changed"), rev + 3);
+}
+
+#[test]
+fn eviction_and_retention_cancel_queued_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (mut assets, send) = injected(&root);
+    let stale = AssetUri::new("stale.fret").unwrap();
+    let evicted = AssetUri::new("evicted.fret").unwrap();
+    let active = AssetUri::new("active.fret").unwrap();
+    for uri in [&stale, &evicted, &active] {
+        fs::write(root.join(uri.as_str()), b"old").unwrap();
+        ready(&mut assets, uri.as_str(), b"old");
+    }
+    send.send(Ok(Event::new(EventKind::Any)
+        .add_path(root.join(stale.as_str()))
+        .add_path(root.join(evicted.as_str()))))
+        .unwrap();
+    let now = Instant::now();
+    assets.poll_with(
+        || now,
+        |_| Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)),
+        true,
+    );
+    assert_eq!(assets.retries.len(), 2);
+    assert!(assets.evict(&evicted));
+    assert!(!assets.evict(&evicted));
+    assets.retain_active([&active]);
+    assert_eq!(assets.revision(evicted.as_str()), None);
+    assert_eq!(assets.revision(stale.as_str()), None);
+    assert!(assets.retries.is_empty());
+    assert!(
+        assets
+            .poll_with(
+                || now + Duration::from_secs(1),
+                |_| panic!("evicted retry"),
+                true
+            )
+            .changed
+            .is_empty()
+    );
+    assert_eq!(ready(&mut assets, active.as_str(), b"old"), 1);
+    assert_eq!(ready(&mut assets, stale.as_str(), b"old"), 1);
 }

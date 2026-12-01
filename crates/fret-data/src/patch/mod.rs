@@ -23,8 +23,9 @@ pub(crate) use style::coerce_kind;
 use std::sync::Arc;
 
 use fret_core::layout::ViewportMetrics;
+use fret_core::semantics::SemanticsNode;
 use fret_core::text::TextEditConfig;
-use fret_core::{ActionId, EventKind, NodeId, PseudoState, WriteBinding};
+use fret_core::{ActionId, EventKind, NodeId, NodeKind, PseudoState, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -60,7 +61,11 @@ data_records! {
     [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
     /// Source-level contract for an opt-in third-party tag.
     #[non_exhaustive]
-    [Clone, Copy] pub struct CustomTagSpec { pub tag: &'static str, pub props: &'static [CustomPropSpec], }
+    [Clone, Copy] pub struct CustomTagSpec {
+        pub tag: &'static str, pub props: &'static [CustomPropSpec],
+        default_kind: Option<fn() -> NodeKind>, default_focusable: Option<bool>,
+        default_semantics: Option<fn() -> SemanticsNode>,
+    }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
     /// Coalesced changes since the last delta drain, in node ID order.
@@ -97,7 +102,33 @@ data_records! {
 
 impl CustomTagSpec {
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
-        Self { tag, props }
+        Self {
+            tag,
+            props,
+            default_kind: None,
+            default_focusable: None,
+            default_semantics: None,
+        }
+    }
+
+    /// Sets the starting kind before applying authored properties. Use a pure factory: it can
+    /// be called again when authoring properties or pseudo-state styles change.
+    pub const fn with_default_kind(mut self, make: fn() -> NodeKind) -> Self {
+        self.default_kind = Some(make);
+        self
+    }
+
+    /// Supplies the focusability when no `focusable` declaration applies.
+    pub const fn with_default_focusable(mut self, focusable: bool) -> Self {
+        self.default_focusable = Some(focusable);
+        self
+    }
+
+    /// Seeds semantics at mount or retag. Authored semantic fields override these defaults and
+    /// use the pure factory again when their declarations no longer supply a value.
+    pub const fn with_default_semantics(mut self, make: fn() -> SemanticsNode) -> Self {
+        self.default_semantics = Some(make);
+        self
     }
 }
 #[derive(Debug)]

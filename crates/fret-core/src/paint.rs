@@ -54,6 +54,7 @@ struct PaintScope {
     end: usize,
     pops: [bool; 4],
     parent: PaintContext,
+    overlay: Option<PaintOverlayContext>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,6 +155,31 @@ impl PaintOrder {
     }
 }
 
+/// Per-extraction custom paint, called after the node's inline children and before its siblings.
+/// The overlay inherits ancestor clips, the node transform and group compositing, but not the
+/// node's child clip or scroll offset. It has no effect on layout, hit testing or semantics.
+pub trait PaintOverlay {
+    /// Returns a conservative footprint in the same draw-coordinate space as `bounds`, or `None`
+    /// for nodes with no overlay. This query can be repeated and must stay consistent throughout
+    /// extraction so group-opacity analysis uses the same geometry as the painter.
+    fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect>;
+
+    /// Appends commands within the declared footprint, with any clip/layer/transform pushes
+    /// balanced before returning. Apply `context.opacity` to the appended content once.
+    fn paint(&mut self, tree: &UiTree, context: PaintOverlayContext, out: &mut DrawList);
+}
+
+/// Paint state for one overlay in the existing surface draw stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct PaintOverlayContext {
+    pub node: NodeId,
+    /// Node rectangle before the transforms already on the command stack.
+    pub bounds: Rect,
+    /// Folded paint opacity; `1.0` inside an isolated layer which applies the fade.
+    pub opacity: f32,
+}
+
 /// Rebuilds the visible command stream using the layout already computed for `root`.
 /// Sibling subtrees paint in ascending `z_index`, with insertion order breaking ties.
 /// Reuse `paint_cache` across frames. Paint order is cached, while bounds, colors, and
@@ -179,6 +205,41 @@ pub fn extract_draw_list_unobserved(
     paint_cache: &mut PaintCache,
     scale_factor: f32,
     out: &mut DrawList,
+) {
+    extract(tree, root, text_cache, paint_cache, scale_factor, out, None);
+}
+
+/// Extracts and observes one frame, borrowing a post-children overlay for this extraction only.
+/// Invalidate paint when caller-owned overlay state changes and the draw list is reused.
+pub fn extract_draw_list_with_overlay(
+    tree: &UiTree,
+    root: NodeId,
+    text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
+    scale_factor: f32,
+    out: &mut DrawList,
+    overlay: &mut dyn PaintOverlay,
+) {
+    extract(
+        tree,
+        root,
+        text_cache,
+        paint_cache,
+        scale_factor,
+        out,
+        Some(overlay),
+    );
+    tree.observe_frame(out);
+}
+
+fn extract(
+    tree: &UiTree,
+    root: NodeId,
+    text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
+    scale_factor: f32,
+    out: &mut DrawList,
+    mut overlay: Option<&mut dyn PaintOverlay>,
 ) {
     out.clear();
     text_cache.bind_tree(tree, scale_factor);
@@ -210,10 +271,20 @@ pub fn extract_draw_list_unobserved(
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
-            let commands = [PopTransform, PopClip, PopLayer, PopTransform]
+            let mut pops = [PopTransform, PopClip, PopLayer, PopTransform]
                 .into_iter()
                 .zip(scope.pops);
-            out.extend_commands(commands.filter_map(|(cmd, pop)| pop.then_some(cmd)));
+            if let Some(context) = scope.overlay
+                && let Some(overlay) = overlay.as_deref_mut()
+            {
+                out.extend_commands(
+                    pops.by_ref()
+                        .take(2)
+                        .filter_map(|(cmd, pop)| pop.then_some(cmd)),
+                );
+                overlay.paint(tree, context, out);
+            }
+            out.extend_commands(pops.filter_map(|(cmd, pop)| pop.then_some(cmd)));
         }
         let Some(&node) = order.get(index) else {
             break;
@@ -260,17 +331,21 @@ pub fn extract_draw_list_unobserved(
         let offset = translation.unwrap_or_default();
         let [x, y] = scroll.unwrap_or_default();
         let child_offset = [offset[0] - x, offset[1] - y];
+        let paints_overlay = overlay_bounds(overlay.as_deref(), id, bounds).is_some_and(|rect| {
+            active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
+        });
         let isolated = flags.isolation == Isolation::Isolate
             || flags.blend_mode != BlendMode::SrcOver
             || opacity < 1.0
-                && footprints.overlap(
-                    tree,
-                    order,
-                    (id, bounds),
-                    index..end,
-                    has_transforms,
-                    [(active_clip, offset), (descendant_clip, child_offset)],
-                );
+                && (paints_overlay
+                    || footprints.overlap(
+                        tree,
+                        order,
+                        (id, bounds),
+                        index..end,
+                        (has_transforms, overlay.as_deref()),
+                        [(active_clip, offset), (descendant_clip, child_offset)],
+                    ));
 
         if let Some(local) = local {
             out.push_transform(local.matrix());
@@ -324,13 +399,19 @@ pub fn extract_draw_list_unobserved(
             local.is_some(),
         ];
         let layout_origin = Some([bounds.x, bounds.y]);
-        if pops != [false; 4]
+        if paints_overlay
+            || pops != [false; 4]
             || (branch && (layout_origin != ctx.layout_origin || opacity != ctx.opacity))
         {
             scopes.push(PaintScope {
                 end,
                 pops,
                 parent: ctx,
+                overlay: paints_overlay.then_some(PaintOverlayContext {
+                    node: id,
+                    bounds,
+                    opacity,
+                }),
             });
             ctx = PaintContext {
                 opacity,
@@ -340,6 +421,12 @@ pub fn extract_draw_list_unobserved(
             };
         }
     }
+}
+
+fn overlay_bounds(overlay: Option<&dyn PaintOverlay>, node: NodeId, bounds: Rect) -> Option<Rect> {
+    overlay?
+        .bounds(node, bounds)
+        .filter(|&rect| isolation::has_area(rect))
 }
 
 fn paint_opacity(opacity: f32) -> f32 {

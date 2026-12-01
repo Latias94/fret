@@ -93,6 +93,17 @@ fn splice_preserves_anchors_and_is_atomic_on_bad_ranges_or_sizes() {
 }
 
 #[test]
+fn deleting_the_reading_band_at_the_tail_anchors_to_the_last_survivor() {
+    let mut axis = VirtualAxis::new(7, 2, SizeModel::Uniform(20.0)).unwrap();
+    let mut frame = axis.begin_frame(65.0, 6.0, ScrollAnchor::Start);
+    axis.remove_bands(3..4, &mut frame).unwrap();
+    assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, 40.0);
+
+    axis.append(BandInsert::Uniform(1)).unwrap();
+    assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, 40.0);
+}
+
+#[test]
 fn sticky_headers_use_one_valid_item_per_band_even_at_the_partial_tail() {
     let axis = VirtualAxis::new(8, 3, SizeModel::Uniform(10.0)).unwrap();
     let headers = [0, 1, 1, 4, 5, 6, 8, usize::MAX];

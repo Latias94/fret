@@ -558,6 +558,64 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
 }
 
 #[test]
+fn an_exiting_keyed_row_keeps_its_last_label_until_it_is_removed() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let row_value = |label: &str| {
+        UiValue::List(
+            vec![UiValue::Object(
+                std::collections::BTreeMap::from([
+                    ("id".into(), UiValue::I64(1)),
+                    ("label".into(), UiValue::Str(label.into())),
+                ])
+                .into(),
+            )]
+            .into(),
+        )
+    };
+    let empty = UiValue::List(Vec::new().into());
+    assert!(store.set(rows, row_value("Keep me")));
+    let mut mounted = mount(
+        r#"
+        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+        style ".row" { exit leave "1s"; }
+        template Main {
+            for item=row in="{rows}" key=id {
+                box class=row { text "{row.label}"; }
+            }
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let row = tree.children(mounted.root())[0];
+    let label = tree.children(row)[0];
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("Keep me".into())));
+
+    assert!(store.set(rows, empty.clone()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let _ = tree.tick_animations(0.5);
+    store.flush(&mut tree);
+    assert!(tree.pseudo_state(row).contains(PseudoState::EXITING));
+    assert_eq!(tree.style(row).unwrap().opacity, 0.5);
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("Keep me".into())));
+
+    assert!(store.set(rows, row_value("Updated")));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mounted.root()), &[row]);
+    assert!(!tree.pseudo_state(row).contains(PseudoState::EXITING));
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("Updated".into())));
+
+    assert!(store.set(rows, empty));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let _ = tree.tick_animations(1.0);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.children(mounted.root()).is_empty());
+    assert!(tree.kind(label).is_none());
+}
+
+#[test]
 fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_paint() {
     use fret_core::layout::{LayoutPass, ViewportMetrics};
 
@@ -650,4 +708,74 @@ fn layout_transition_moves_visual_geometry_without_running_layout_again() {
         matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { source, action, .. }]
         if *source == item && store.action_interner().resolve(*action) == Some("settled"))
     );
+}
+
+fn start_layout_flip(
+    curve: fret_core::behaviors::Curve,
+    duration: f32,
+) -> (UiTree, fret_core::NodeId) {
+    use fret_core::{
+        NodeStyle,
+        behaviors::TransitionSpec,
+        layout::{FlexDirection, LayoutPass, Length, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let horizontal = NodeStyle::default().with(|style| style.flex_direction = FlexDirection::Row);
+    let root = tree.spawn(NodeKind::Box, horizontal);
+    let tile = NodeStyle::default().with(|style| {
+        style.width = Length::Px(20.0);
+        style.height = Length::Px(20.0);
+    });
+    let spacer = tree.spawn_child(root, NodeKind::Box, tile.clone()).unwrap();
+    let moving = tree.spawn_child(root, NodeKind::Box, tile).unwrap();
+    tree.set_layout_transition(moving, Some(TransitionSpec { curve, duration }));
+    let viewport = ViewportMetrics::new([200.0, 100.0]);
+    tree.layout(LayoutPass::new(viewport));
+    tree.node_mut(spacer)
+        .unwrap()
+        .edit_style(|style| style.width = Length::Px(60.0))
+        .unwrap();
+    tree.layout(LayoutPass::new(viewport));
+    assert_eq!(tree.bounds(moving).unwrap().x, 60.0);
+    assert_eq!(tree.visual_bounds(moving).unwrap().x, 20.0);
+    (tree, moving)
+}
+
+#[test]
+fn layout_transition_preserves_bezier_overshoot() {
+    let (mut tree, moving) = start_layout_flip(
+        fret_core::behaviors::Curve::CubicBezier(0.25, 2.0, 0.75, 2.0),
+        1.0,
+    );
+    assert!(tree.tick_animations(0.5));
+    assert!((tree.visual_bounds(moving).unwrap().x - 85.0).abs() < 0.01);
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.visual_bounds(moving).unwrap().x, 60.0);
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn layout_transition_spring_advances_in_seconds_and_rebounds_to_rest() {
+    let spring = fret_core::behaviors::Curve::Spring {
+        response: 0.4,
+        damping: 0.2,
+    };
+    let (mut tree, moving) = start_layout_flip(spring, 0.1);
+    let (mut second_tree, second_moving) = start_layout_flip(spring, 0.9);
+
+    assert!(tree.tick_animations(0.05));
+    assert!(second_tree.tick_animations(0.02));
+    assert!(second_tree.tick_animations(0.03));
+    let early = tree.visual_bounds(moving).unwrap().x;
+    assert!((28.0..32.0).contains(&early));
+    assert!((second_tree.visual_bounds(second_moving).unwrap().x - early).abs() < 0.001);
+
+    assert!(tree.tick_animations(0.15));
+    assert!(tree.visual_bounds(moving).unwrap().x > 70.0);
+    assert!(tree.tick_animations(0.20));
+    assert!(tree.visual_bounds(moving).unwrap().x < 55.0);
+    let _ = tree.tick_animations(5.0);
+    assert_eq!(tree.visual_bounds(moving).unwrap().x, 60.0);
+    assert!(!tree.has_active_animations());
 }

@@ -1,16 +1,22 @@
 use crate::dock::records;
-use std::collections::HashMap;
-use std::fs;
-use std::io;
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri};
-use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
+
+const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LINK_HOPS: usize = 40;
+const RETRY_DELAYS_MS: [u64; 5] = [16, 32, 64, 128, 256];
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 records! {
     /// Failure to open or watch an asset directory.
@@ -19,92 +25,158 @@ records! {
     pub enum FsAssetError {
         #[error("asset directory `{path}`: {source}")]
         Root { path: PathBuf, source: io::Error },
+        #[error("invalid asset package `{0}`: expected `@package`")]
+        Package(String),
+        #[error("asset retry timer: {0}")]
+        RetryTimer(io::Error),
         #[error(transparent)]
         Watch(#[from] notify::Error),
     }
+
     /// Changes to fetched assets and any filesystem watcher errors seen during this poll.
     #[derive(Debug, Default)]
     pub struct AssetChanges {
-        pub changed: Vec<AssetUri>, pub errors: Vec<notify::Error>,
-    }
-    #[derive(Debug)]
-    struct Snapshot {
-        path: PathBuf, resolved: Option<ResolvedAsset>, rev: u64, status: AssetStatus,
-    }
-    #[derive(Debug)]
-    struct ResolvedAsset {
-        path: PathBuf,
-        #[cfg(target_os = "macos")]
-        watched_inode: Option<(u64, u64)>,
+        pub changed: Vec<AssetUri>,
+        pub errors: Vec<notify::Error>,
     }
 }
 
-impl Snapshot {
-    records! {
-        fn refresh(
-            &mut self, root: &Path,
-            #[cfg(target_os = "macos")] ensure_watch: impl FnOnce(&Path, (u64, u64), bool) -> bool,
-        ) -> bool {
-            let status = match self.read(
-                root,
-                #[cfg(target_os = "macos")]
-                ensure_watch,
-            ) {
-                Ok((resolved, bytes)) => {
-                    self.resolved = Some(resolved);
-                    AssetStatus::Ready { bytes, rev: self.rev + 1, }
-                }
-                Err(status) => {
-                    self.resolved = None;
-                    status
-                }
-            };
-            self.update(status)
+struct Wake {
+    queued: AtomicBool,
+    call: Mutex<Box<dyn Fn() + Send>>,
+}
+
+impl Wake {
+    fn new(call: impl Fn() + Send + 'static) -> Self {
+        Self {
+            queued: AtomicBool::new(false),
+            call: Mutex::new(Box::new(call)),
         }
     }
 
-    fn read(
-        &self,
-        root: &Path,
-        #[cfg(target_os = "macos")] ensure_watch: impl FnOnce(&Path, (u64, u64), bool) -> bool,
-    ) -> Result<(ResolvedAsset, AssetBytes), AssetStatus> {
-        let path = self.path.canonicalize().map_err(read_error)?;
-        if !path.starts_with(root) {
-            return Err(AssetStatus::Error(
-                "asset resolves outside the watched directory".into(),
-            ));
+    fn request(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            self.call.lock().unwrap_or_else(|error| error.into_inner())();
         }
-        let meta = fs::metadata(&path).map_err(read_error)?;
-        if !meta.is_file() {
-            return Err(AssetStatus::Error("expected a regular file".into()));
-        }
+    }
 
-        #[cfg(target_os = "macos")]
-        let watched_inode = {
-            let inode = (meta.dev(), meta.ino());
-            let stale = self.resolved.as_ref().is_none_or(|previous| {
-                previous.path != path || previous.watched_inode != Some(inode)
-            });
-            ensure_watch(&path, inode, stale).then_some(inode)
-        };
-        let bytes = fs::read(&path).map_err(read_error)?;
-        Ok((
-            ResolvedAsset {
-                path,
-                #[cfg(target_os = "macos")]
-                watched_inode,
-            },
-            AssetBytes::Shared(bytes.into()),
-        ))
+    fn begin_poll(&self) {
+        self.queued.store(false, Ordering::Release);
+    }
+}
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Wake").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    deadline: Instant,
+    attempts: usize,
+}
+
+impl Retry {
+    fn next(previous: Option<Self>, now: Instant) -> Option<Self> {
+        let attempts = previous.map_or(0, |retry| retry.attempts + 1);
+        let delay = *RETRY_DELAYS_MS.get(attempts)?;
+        Some(Self {
+            deadline: now + Duration::from_millis(delay),
+            attempts,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RetryTimer {
+    schedule: Sender<Option<Instant>>,
+    armed: Option<Instant>,
+}
+
+impl RetryTimer {
+    fn new(wake: Arc<Wake>) -> io::Result<Self> {
+        let (schedule, updates) = mpsc::channel::<Option<Instant>>();
+        thread::Builder::new()
+            .name("fret-asset-retry".into())
+            .spawn(move || {
+                let mut deadline: Option<Instant> = None;
+                loop {
+                    deadline = match deadline {
+                        Some(at) => match updates
+                            .recv_timeout(at.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(next) => next,
+                            Err(RecvTimeoutError::Timeout) => {
+                                wake.request();
+                                None
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match updates.recv() {
+                            Ok(next) => next,
+                            Err(_) => break,
+                        },
+                    };
+                }
+            })?;
+        Ok(Self {
+            schedule,
+            armed: None,
+        })
+    }
+
+    fn arm(&mut self, deadline: Option<Instant>) {
+        if self.armed != deadline {
+            self.armed = deadline;
+            let _ = self.schedule.send(deadline);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    path: PathBuf,
+    root: PathBuf,
+    watch_paths: Vec<PathBuf>,
+    rev: u64,
+    status: AssetStatus,
+}
+
+impl Snapshot {
+    fn read(&mut self) -> io::Result<AssetBytes> {
+        let resolved = self.path.canonicalize().and_then(|path| {
+            if !path.starts_with(&self.root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "asset resolves outside its asset directory",
+                ));
+            }
+            Ok(path)
+        });
+        self.watch_paths.clear();
+        self.watch_paths.push(watch_key(&self.path));
+        match &resolved {
+            Ok(path) if path != &self.path => {
+                self.watch_paths.push(watch_key(path));
+                track_links(&self.root, &self.path, &mut self.watch_paths);
+            }
+            Err(_) => {
+                track_links(&self.root, &self.path, &mut self.watch_paths);
+            }
+            _ => {}
+        }
+        read_checked(&self.path, &resolved?)
     }
 
     fn update(&mut self, next: AssetStatus) -> bool {
         let unchanged = match (&self.status, &next) {
-            (AssetStatus::Ready { bytes: a, .. }, AssetStatus::Ready { bytes: b, .. }) => {
-                a.as_ref() == b.as_ref()
+            (AssetStatus::Ready { bytes: old, .. }, AssetStatus::Ready { bytes: new, .. }) => {
+                old.as_ref() == new.as_ref()
             }
-            (AssetStatus::Error(a), AssetStatus::Error(b)) => a == b,
-            (AssetStatus::NotFound, AssetStatus::NotFound) => true,
+            (AssetStatus::Error(old), AssetStatus::Error(new)) => old == new,
+            (AssetStatus::Pending, AssetStatus::Pending)
+            | (AssetStatus::NotFound, AssetStatus::NotFound) => true,
             _ => false,
         };
         if unchanged {
@@ -116,43 +188,322 @@ impl Snapshot {
     }
 }
 
-fn read_error(error: io::Error) -> AssetStatus {
-    if error.kind() == io::ErrorKind::NotFound {
-        AssetStatus::NotFound
-    } else {
-        AssetStatus::Error(error.to_string().into())
+fn track_links(root: &Path, path: &Path, watch_paths: &mut Vec<PathBuf>) {
+    let mut path = path.to_owned();
+    for _ in 0..MAX_LINK_HOPS {
+        let Some((link, destination)) = path
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .find_map(|prefix| prefix.read_link().ok().map(|dest| (prefix, dest)))
+        else {
+            break;
+        };
+        let Some(parent) = link.parent() else { break };
+        let mut target = parent.join(destination);
+        if let Ok(suffix) = path.strip_prefix(link)
+            && !suffix.as_os_str().is_empty()
+        {
+            target.push(suffix);
+        }
+        let mut normalized = PathBuf::new();
+        for component in target.components() {
+            if component == Component::ParentDir {
+                normalized.pop();
+            } else {
+                normalized.push(component);
+            }
+        }
+        if !normalized.starts_with(root) || normalized == path {
+            break;
+        }
+        let key = watch_key(&normalized);
+        if !watch_paths.contains(&key) {
+            watch_paths.push(key);
+        }
+        path = normalized;
     }
 }
 
-#[cfg(target_os = "macos")]
-fn watch_file(
-    watcher: &mut RecommendedWatcher,
+fn watch_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        path.to_str().map_or_else(
+            || path.as_os_str().to_ascii_lowercase().into(),
+            |path| path.to_lowercase().into(),
+        )
+    }
+    #[cfg(not(windows))]
+    path.to_owned()
+}
+
+fn changed_during_read() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "asset changed during read")
+}
+
+fn not_regular() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "expected a regular asset file")
+}
+
+fn bounded_bytes(mut reader: impl Read, len: u64, limit: u64) -> io::Result<Vec<u8>> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("asset exceeds the {limit}-byte limit"),
+        )
+    };
+    if len > limit {
+        return Err(too_large());
+    }
+    let mut bytes = vec![0; usize::try_from(len).map_err(|_| too_large())?];
+    reader.read_exact(&mut bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            changed_during_read()
+        } else {
+            error
+        }
+    })?;
+    if reader.read(&mut [0])? != 0 {
+        return Err(if len == limit {
+            too_large()
+        } else {
+            changed_during_read()
+        });
+    }
+    Ok(bytes)
+}
+
+struct OpenedAsset {
+    file: File,
+    #[cfg(windows)]
+    _parents: Vec<File>,
+}
+
+impl OpenedAsset {
+    #[cfg(windows)]
+    fn open_pinned_path(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        const FILE_ATTRIBUTE_DEVICE: u32 = 0x40;
+
+        let ancestors = path.ancestors().skip(1).collect::<Vec<_>>();
+        let mut parents = Vec::with_capacity(ancestors.len());
+        for parent in ancestors
+            .into_iter()
+            .rev()
+            .filter(|parent| parent.has_root())
+        {
+            let directory = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(parent)?;
+            let metadata = directory.metadata()?;
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(changed_during_read());
+            }
+            parents.push(directory);
+        }
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let attributes = file.metadata()?.file_attributes();
+        if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0 {
+            return Err(not_regular());
+        }
+        Ok(Self {
+            file,
+            _parents: parents,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
+            const O_NONBLOCK: i32 = 0x4;
+            options.custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NONBLOCK: i32 = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+                0x80
+            } else if cfg!(target_arch = "sparc64") {
+                0x4000
+            } else {
+                0x800
+            };
+            options.custom_flags(O_NONBLOCK);
+        }
+        Ok(Self {
+            file: options.open(path)?,
+        })
+    }
+}
+
+fn read_checked(logical: &Path, path: &Path) -> io::Result<AssetBytes> {
+    #[cfg(windows)]
+    let opened = OpenedAsset::open_pinned_path(path)?;
+    let expected = fs::symlink_metadata(path)?;
+    if !expected.is_file() {
+        return Err(not_regular());
+    }
+    #[cfg(not(windows))]
+    let opened = OpenedAsset::open(path)?;
+    read_opened(logical, path, &expected, &opened.file)
+}
+
+fn read_opened(
+    logical: &Path,
     path: &Path,
-    errors: &mut Vec<notify::Error>,
-) -> bool {
-    // kqueue reopens a registered filename and replaces its old descriptor.
-    match watcher.watch(path, RecursiveMode::NonRecursive) {
-        Ok(()) => true,
-        Err(error) => {
-            errors.push(error.add_path(path.to_owned()));
-            false
+    expected: &fs::Metadata,
+    file: &File,
+) -> io::Result<AssetBytes> {
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(not_regular());
+    }
+    verify_opened_path(logical, path, file, &before)?;
+    if !same_file_version(expected, &before) {
+        return Err(changed_during_read());
+    }
+    let bytes = bounded_bytes(file, before.len(), MAX_ASSET_BYTES)?;
+    let after = file.metadata()?;
+    verify_opened_path(logical, path, file, &after)?;
+    if !same_file_version(&before, &after) {
+        return Err(changed_during_read());
+    }
+    Ok(AssetBytes::Shared(bytes.into()))
+}
+
+fn verify_opened_path(
+    logical: &Path,
+    path: &Path,
+    _file: &File,
+    metadata: &fs::Metadata,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let descriptor = Path::new("/proc/self/fd").join(_file.as_raw_fd().to_string());
+        if descriptor.read_link()? != path {
+            return Err(changed_during_read());
         }
     }
+    if logical.canonicalize()? != path || !same_file_version(metadata, &fs::symlink_metadata(path)?)
+    {
+        return Err(changed_during_read());
+    }
+    Ok(())
 }
 
-records! {
-    /// Synchronously serves assets from a recursively watched directory.
-    ///
-    /// Package URIs map to directories named `@package` under `root`. `fetch` caches the
-    /// first snapshot, including failures, so a missing import can become ready on a later
-    /// poll. Call [`Self::poll_changes`] to advance snapshots and revisions.
-    #[derive(Debug)]
-    pub struct FsAssetProvider {
-        _watcher: RecommendedWatcher, root: PathBuf, events: Receiver<notify::Result<Event>>,
-        assets: HashMap<AssetUri, Snapshot>,
-        #[cfg(target_os = "macos")]
-        watch_errors: Vec<notify::Error>,
+fn same_file_version(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |metadata: &fs::Metadata| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        };
+        if identity(expected) != identity(actual) {
+            return false;
+        }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if expected.creation_time() != actual.creation_time() {
+            return false;
+        }
+    }
+    actual.is_file()
+        && expected.len() == actual.len()
+        && expected.modified().ok() == actual.modified().ok()
+}
+
+fn package_name(uri: &AssetUri) -> Option<&str> {
+    let (package, _) = uri.as_str().split_once('/')?;
+    package.starts_with('@').then_some(package)
+}
+
+fn directory(path: &Path) -> Result<PathBuf, FsAssetError> {
+    let canonical = path.canonicalize().map_err(|source| FsAssetError::Root {
+        path: path.to_owned(),
+        source,
+    })?;
+    if !canonical.is_dir() {
+        return Err(FsAssetError::Root {
+            path: canonical,
+            source: io::ErrorKind::NotADirectory.into(),
+        });
+    }
+    Ok(canonical)
+}
+
+fn refresh_snapshot(
+    asset: &mut Snapshot,
+    result: io::Result<AssetBytes>,
+    previous_retry: Option<Retry>,
+    now: Instant,
+    windows: bool,
+) -> (bool, Option<Retry>) {
+    let status = match result {
+        Ok(bytes) => AssetStatus::Ready {
+            bytes,
+            rev: asset.rev + 1,
+        },
+        Err(error) => {
+            let retryable = error.kind() == io::ErrorKind::Interrupted
+                || (windows && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION));
+            if retryable && let Some(retry) = Retry::next(previous_retry, now) {
+                return (false, Some(retry));
+            }
+            if error.kind() == io::ErrorKind::NotFound {
+                AssetStatus::NotFound
+            } else {
+                AssetStatus::Error(error.to_string().into())
+            }
+        }
+    };
+    (asset.update(status), None)
+}
+
+/// Synchronously serves assets from recursively watched directories.
+///
+/// Package URIs default to `@package` directories under the root. An explicit package mount
+/// has its own root. Polling publishes a revision only when a cached asset's bytes or status
+/// change. Retriable reads preserve the last good snapshot until they succeed or exhaust retries.
+/// Each file is limited to 64 MiB. Linux uses `/proc/self/fd` to verify the opened file path.
+#[derive(Debug)]
+pub struct FsAssetProvider {
+    watcher: RecommendedWatcher,
+    root: PathBuf,
+    packages: HashMap<String, PathBuf>,
+    events: Receiver<notify::Result<Event>>,
+    wake: Arc<Wake>,
+    timer: RetryTimer,
+    retries: HashMap<AssetUri, Retry>,
+    assets: HashMap<AssetUri, Snapshot>,
+    changed: BTreeSet<AssetUri>,
+    watch_errors: Vec<notify::Error>,
 }
 
 impl FsAssetProvider {
@@ -160,164 +511,224 @@ impl FsAssetProvider {
         Self::with_wakeup(root, || {})
     }
 
-    records! {
-        /// Invokes `wake` on the watcher thread when new events are ready for the host to poll.
-        pub fn with_wakeup(
-            root: impl AsRef<Path>, wake: impl Fn() + Send + 'static,
-        ) -> Result<Self, FsAssetError> {
-            let root = root.as_ref();
-            let root = root.canonicalize().map_err(|source| FsAssetError::Root {
-                path: root.to_owned(), source,
-            })?;
-            if !root.is_dir() {
-                return Err(FsAssetError::Root {
-                    path: root, source: io::ErrorKind::NotADirectory.into(),
-                });
-            }
-            let (send, events) = mpsc::channel();
-            let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-                let ignored = result.as_ref().is_ok_and(|event| {
-                    !event.need_rescan()
-                        && matches!(event.kind, EventKind::Access(kind)
-                            if kind != AccessKind::Close(AccessMode::Write))
-                });
-                if !ignored && send.send(result).is_ok() {
-                    wake();
+    /// Invokes `wake` when a poll is needed. The callback may run on a background thread.
+    /// Call [`Self::poll_changes`] to consume the wake and rearm notifications.
+    pub fn with_wakeup(
+        root: impl AsRef<Path>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, FsAssetError> {
+        let root = directory(root.as_ref())?;
+        let wake = Arc::new(Wake::new(wake));
+        let watcher_wake = Arc::clone(&wake);
+        let (send, events) = mpsc::channel();
+        let config = Config::default()
+            .with_follow_symlinks(false)
+            .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+        let mut watcher = RecommendedWatcher::new(
+            move |result: notify::Result<Event>| {
+                if send.send(result).is_ok() {
+                    watcher_wake.request();
                 }
-            })?;
-            watcher.watch(&root, RecursiveMode::Recursive)?;
-            Ok(Self {
-                _watcher: watcher, root, events, assets: HashMap::new(),
-                #[cfg(target_os = "macos")]
-                watch_errors: Vec::new(),
-            })
-        }
+            },
+            config,
+        )?;
+        watcher.watch(&root, RecursiveMode::Recursive)?;
+        let timer = RetryTimer::new(Arc::clone(&wake)).map_err(FsAssetError::RetryTimer)?;
+        Ok(Self {
+            watcher,
+            root,
+            packages: HashMap::new(),
+            events,
+            wake,
+            timer,
+            retries: HashMap::new(),
+            assets: HashMap::new(),
+            changed: BTreeSet::new(),
+            watch_errors: Vec::new(),
+        })
     }
 
-    /// Coalesces pending events, publishing a revision only for changed contents or status.
+    /// Maps `@package/...` to an existing directory and starts watching it if necessary.
+    /// Previously fetched URIs in the package are refreshed and reported on the next poll.
+    pub fn mount_package(
+        &mut self,
+        package: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<(), FsAssetError> {
+        if !AssetUri::new(&format!("{package}/asset"))
+            .is_ok_and(|uri| package_name(&uri) == Some(package))
+        {
+            return Err(FsAssetError::Package(package.to_owned()));
+        }
+        let root = directory(path.as_ref())?;
+        if self.packages.get(package) == Some(&root) {
+            return Ok(());
+        }
+        if !root.starts_with(&self.root) && !self.packages.values().any(|path| *path == root) {
+            self.watcher.watch(&root, RecursiveMode::Recursive)?;
+        }
+        if let Some(old) = self.packages.insert(package.to_owned(), root.clone())
+            && !old.starts_with(&self.root)
+            && !self.packages.values().any(|path| *path == old)
+            && let Err(error) = self.watcher.unwatch(&old)
+        {
+            self.watch_errors.push(error);
+        }
+        let now = Instant::now();
+        for (uri, asset) in &mut self.assets {
+            if package_name(uri) == Some(package) {
+                asset.root.clone_from(&root);
+                asset.path = asset_path(&root, uri, true);
+                self.retries.remove(uri);
+                let result = asset.read();
+                let (changed, retry) = refresh_snapshot(asset, result, None, now, cfg!(windows));
+                if let Some(retry) = retry {
+                    self.retries.insert(uri.clone(), retry);
+                }
+                if changed || (retry.is_some() && asset.update(AssetStatus::Pending)) {
+                    self.changed.insert(uri.clone());
+                }
+            }
+        }
+        self.arm_timer();
+        if !self.changed.is_empty() || !self.watch_errors.is_empty() {
+            self.wake.request();
+        }
+        Ok(())
+    }
+
+    /// Drops a cached snapshot and cancels any pending refresh for the URI.
+    pub fn evict(&mut self, uri: &AssetUri) -> bool {
+        self.changed.remove(uri);
+        if self.retries.remove(uri).is_some() {
+            self.arm_timer();
+        }
+        self.assets.remove(uri).is_some()
+    }
+
+    /// Keeps only cached snapshots referenced by the given active URIs.
+    pub fn retain_active<'uri>(&mut self, active: impl IntoIterator<Item = &'uri AssetUri>) {
+        let active: HashSet<&AssetUri> = active.into_iter().collect();
+        self.assets.retain(|uri, _| active.contains(uri));
+        self.changed.retain(|uri| active.contains(uri));
+        self.retries.retain(|uri, _| active.contains(uri));
+        self.arm_timer();
+    }
+
+    fn arm_timer(&mut self) {
+        self.timer
+            .arm(self.retries.values().map(|retry| retry.deadline).min());
+    }
+
+    /// Coalesces pending events, refreshing only affected snapshots and retries that are due.
     pub fn poll_changes(&mut self) -> AssetChanges {
-        let mut changes = AssetChanges::default();
-        #[cfg(target_os = "macos")]
-        changes.errors.append(&mut self.watch_errors);
-        let mut paths = Vec::new();
+        self.poll_with(Instant::now, Snapshot::read, cfg!(windows))
+    }
+
+    fn poll_with(
+        &mut self,
+        now: impl FnOnce() -> Instant,
+        mut read: impl FnMut(&mut Snapshot) -> io::Result<AssetBytes>,
+        windows: bool,
+    ) -> AssetChanges {
+        self.wake.begin_poll();
+        let mut errors = std::mem::take(&mut self.watch_errors);
+        let mut paths = HashSet::new();
         let mut rescan = false;
-        let mut retry_unresolved = false;
-        #[cfg(target_os = "macos")]
-        let mut invalidated = Vec::new();
         for event in self.events.try_iter() {
             match event {
                 Ok(event) => {
-                    rescan |= event.need_rescan() || event.paths.is_empty();
-                    let removed_or_renamed = matches!(
-                        event.kind,
-                        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-                    );
-                    let structural =
-                        removed_or_renamed || matches!(event.kind, EventKind::Create(_));
-                    // A dangling symlink may become valid when another directory changes.
-                    retry_unresolved |= structural
-                        || matches!(
-                            event.kind,
-                            EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
-                        );
-                    #[cfg(target_os = "macos")]
-                    for path in &event.paths {
-                        // notify may report only one child from a coalesced directory write.
-                        if structural && let Some(parent) = path.parent() {
-                            paths.push(parent.to_owned());
-                        }
-                        if removed_or_renamed || event.kind == EventKind::Modify(ModifyKind::Any) {
-                            invalidated.push(path.clone());
-                        }
-                        if !retry_unresolved
-                            && matches!(event.kind, EventKind::Modify(ModifyKind::Data(_)))
-                        {
-                            retry_unresolved = path.is_dir();
-                        }
-                    }
-                    paths.extend(event.paths);
+                    rescan |= event.paths.is_empty();
+                    paths.extend(event.paths.iter().map(|path| watch_key(path)));
                 }
                 Err(error) => {
                     rescan = true;
-                    changes.errors.push(error);
+                    errors.push(error);
                 }
             }
         }
-        if !rescan && paths.is_empty() {
-            return changes;
-        }
-        #[cfg(target_os = "macos")]
-        let mut rewatched = HashMap::new();
-        for (uri, asset) in &mut self.assets {
-            let affected = rescan
-                || (retry_unresolved && asset.resolved.is_none())
-                || paths.iter().any(|path| {
-                    asset.path.starts_with(path)
-                        || asset
-                            .resolved
-                            .as_ref()
-                            .is_some_and(|resolved| resolved.path.starts_with(path))
-                });
-            if !affected {
-                continue;
-            }
-            if asset.refresh(
-                &self.root,
-                #[cfg(target_os = "macos")]
-                |path, inode, stale| {
-                    let refresh_watch =
-                        stale || rescan || invalidated.iter().any(|p| path.starts_with(p));
-                    if refresh_watch && rewatched.get(path) != Some(&inode) {
-                        if !watch_file(&mut self._watcher, path, &mut changes.errors) {
-                            return false;
-                        }
-                        rewatched.insert(path.to_owned(), inode);
-                    }
-                    true
-                },
-            ) {
-                changes.changed.push(uri.clone());
+        let now = now();
+        if rescan || !paths.is_empty() || self.retries.values().any(|retry| retry.deadline <= now) {
+            for (uri, asset) in &mut self.assets {
+                let retry = self.retries.get(uri).copied();
+                let affected = retry.map_or_else(
+                    || {
+                        rescan
+                            || asset.watch_paths.iter().any(|path| {
+                                path.ancestors().any(|ancestor| paths.contains(ancestor))
+                            })
+                    },
+                    |retry| retry.deadline <= now,
+                );
+                if !affected {
+                    continue;
+                }
+                let result = read(asset);
+                let (changed, next) = refresh_snapshot(asset, result, retry, now, windows);
+                if let Some(next) = next {
+                    self.retries.insert(uri.clone(), next);
+                } else if retry.is_some() {
+                    self.retries.remove(uri);
+                }
+                if changed {
+                    self.changed.insert(uri.clone());
+                }
             }
         }
-        changes
+        self.arm_timer();
+        AssetChanges {
+            changed: std::mem::take(&mut self.changed).into_iter().collect(),
+            errors,
+        }
     }
+}
+
+fn asset_path(root: &Path, uri: &AssetUri, mounted: bool) -> PathBuf {
+    let mut path = root.to_owned();
+    path.extend(uri.as_str().split('/').skip(usize::from(mounted)));
+    path
 }
 
 impl AssetProvider for FsAssetProvider {
-    records! {
-        fn fetch(&mut self, uri: &str) -> AssetStatus {
-            let uri = match AssetUri::new(uri) {
-                Ok(uri) => uri,
-                Err(error) => return AssetStatus::Error(error.to_string().into()),
-            };
-            self.assets
-                .entry(uri).or_insert_with_key(|uri| {
-                    // A Windows verbatim root needs native separators in every component.
-                    let mut path = self.root.clone();
-                    path.extend(uri.as_str().split('/'));
-                    let mut asset = Snapshot {
-                        path, resolved: None, rev: 0, status: AssetStatus::Pending,
-                    };
-                    asset.refresh(
-                        &self.root,
-                        #[cfg(target_os = "macos")]
-                        |path, _, _| watch_file(&mut self._watcher, path, &mut self.watch_errors),
-                    );
-                    asset
-                })
-                .status.clone()
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        let uri = match AssetUri::new(uri) {
+            Ok(uri) => uri,
+            Err(error) => return AssetStatus::Error(error.to_string().into()),
+        };
+        if let Some(asset) = self.assets.get(&uri) {
+            return asset.status.clone();
         }
+        let mounted = package_name(&uri).and_then(|name| self.packages.get(name));
+        let root = mounted.unwrap_or(&self.root);
+        let mut asset = Snapshot {
+            path: asset_path(root, &uri, mounted.is_some()),
+            root: root.clone(),
+            watch_paths: Vec::new(),
+            rev: 0,
+            status: AssetStatus::Pending,
+        };
+        let result = asset.read();
+        let (_, retry) = refresh_snapshot(&mut asset, result, None, Instant::now(), cfg!(windows));
+        if let Some(retry) = retry {
+            self.retries.insert(uri.clone(), retry);
+            self.arm_timer();
+        }
+        let status = asset.status.clone();
+        self.assets.insert(uri, asset);
+        status
     }
 
     fn revision(&self, uri: &str) -> Option<u64> {
-        self.assets.get(&AssetUri::new(uri).ok()?).map(|a| a.rev)
+        self.assets
+            .get(&AssetUri::new(uri).ok()?)
+            .map(|asset| asset.rev)
     }
 
     fn release(&mut self, uri: &AssetUri) {
-        self.assets.remove(uri);
+        self.evict(uri);
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "../../tests/support/reload_fs.rs"]
 mod tests;

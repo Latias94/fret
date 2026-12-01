@@ -7,12 +7,14 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
-    PaintBounds, PaintNode, paint_opacity, paints_backdrop, paints_quad, quad_outset, quad_shadow,
+    PaintBounds, PaintNode, PaintOverlay, overlay_bounds, paint_opacity, paints_backdrop,
+    paints_quad, quad_outset, quad_shadow,
 };
 use crate::{NodeId, NodeKind, UiTree};
 
 const INLINE_SIBLINGS: usize = 8;
 type ClipSpace = (Option<Rect>, [f32; 2]);
+type SpatialPaint<'a> = (bool, Option<&'a dyn PaintOverlay>);
 
 #[derive(Debug)]
 struct PendingFootprint {
@@ -43,7 +45,7 @@ impl Footprints {
         order: &[PaintNode],
         (node, bounds): (NodeId, Rect),
         children: Range<usize>,
-        has_transforms: bool,
+        spatial: SpatialPaint<'_>,
         [node_space, child_space]: [ClipSpace; 2],
     ) -> bool {
         self.siblings.clear();
@@ -64,7 +66,7 @@ impl Footprints {
         }
         let mut index = children.start;
         while index < children.end {
-            let footprint = self.subtree(tree, order, index, [bounds.x, bounds.y], has_transforms);
+            let footprint = self.subtree(tree, order, index, [bounds.x, bounds.y], spatial);
             index = order[index].end;
             if let Some(rect) = visible_in(footprint, child_space)
                 && self.insert(rect)
@@ -94,7 +96,7 @@ impl Footprints {
         order: &[PaintNode],
         mut index: usize,
         origin: [f32; 2],
-        has_transforms: bool,
+        spatial: SpatialPaint<'_>,
     ) -> Option<Rect> {
         loop {
             let node = order[index];
@@ -107,7 +109,7 @@ impl Footprints {
                 && let Some(bounds) = node.bounds(tree, Some(parent_origin))
             {
                 if index + 1 == node.end {
-                    node_footprint(tree, node.id, bounds, None, has_transforms)
+                    node_footprint(tree, node.id, bounds, None, spatial)
                 } else {
                     self.pending.push(PendingFootprint {
                         index,
@@ -131,13 +133,7 @@ impl Footprints {
                 if node.end != index {
                     break;
                 }
-                footprint = node_footprint(
-                    tree,
-                    node.id,
-                    parent.bounds,
-                    parent.children,
-                    has_transforms,
-                );
+                footprint = node_footprint(tree, node.id, parent.bounds, parent.children, spatial);
                 self.subtrees.insert(parent.index, footprint);
                 self.pending.pop();
             }
@@ -153,7 +149,7 @@ fn node_footprint(
         child_clip,
     }: PaintBounds,
     mut children: Option<Rect>,
-    has_transforms: bool,
+    (has_transforms, overlay): SpatialPaint<'_>,
 ) -> Option<Rect> {
     if has_transforms {
         children = children.map(|rect| rect.translated(tree.visual_scroll_offset(id).map(|v| -v)));
@@ -163,6 +159,7 @@ fn node_footprint(
     }
     let mut footprint = self_paint(tree, id, bounds)
         .into_iter()
+        .chain([overlay_bounds(overlay, id, bounds)])
         .fold(children, union);
     if has_transforms && let Some(local) = tree.affine_for_bounds(id, bounds) {
         footprint = footprint.map(|rect| local.bounds(rect));
@@ -204,7 +201,7 @@ fn visible_in(rect: Option<Rect>, (clip, offset): ClipSpace) -> Option<Rect> {
         .filter(|&rect| has_area(rect))
 }
 
-fn has_area(rect: Rect) -> bool {
+pub(super) fn has_area(rect: Rect) -> bool {
     rect.width > 0.0
         && rect.height > 0.0
         && (rect.x + rect.width).is_finite()

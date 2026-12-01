@@ -1,0 +1,1015 @@
+//! Clipboard access shared by all native windows in a host session.
+
+use std::{borrow::Cow, fmt};
+
+use thiserror::Error;
+
+const MIME_LABEL_MAX: usize = 127;
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ClipboardError {
+    #[error("{0} is unavailable on the current clipboard backend")]
+    Unsupported(&'static str),
+    #[error("the clipboard has no content in the requested format")]
+    ContentUnavailable,
+    #[error("clipboard image must contain exactly width × height × 4 RGBA bytes")]
+    InvalidImage,
+    #[error("clipboard MIME type must be a bare type/subtype")]
+    InvalidMime,
+    #[error("clipboard payload exceeds the native transfer limit")]
+    PayloadTooLarge,
+    #[error("native clipboard operation failed: {0}")]
+    Native(String),
+}
+
+/// A tightly packed, top-left-origin image with straight-alpha RGBA8 pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl ClipboardImage {
+    /// Requires nonzero dimensions and a byte count that fits the native bitmap formats.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, ClipboardError> {
+        let byte_len = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if width == 0 || height == 0 || byte_len.map(|len| len as usize) != Some(rgba.len()) {
+            return Err(ClipboardError::InvalidImage);
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba
+    }
+
+    fn from_native(value: arboard::ImageData<'_>) -> Result<Self, ClipboardError> {
+        let width = u32::try_from(value.width).map_err(|_| ClipboardError::InvalidImage)?;
+        let height = u32::try_from(value.height).map_err(|_| ClipboardError::InvalidImage)?;
+        Self::new(width, height, value.bytes.into_owned())
+    }
+
+    fn as_native(&self) -> arboard::ImageData<'_> {
+        arboard::ImageData {
+            width: self.width as usize,
+            height: self.height as usize,
+            bytes: Cow::Borrowed(&self.rgba),
+        }
+    }
+}
+
+/// Lazily opens the operating system clipboard on first use. Keep the service alive for the
+/// session so X11 selections remain available when individual windows close.
+#[derive(Default)]
+pub struct ClipboardService {
+    standard: Option<arboard::Clipboard>,
+    #[cfg(target_os = "linux")]
+    mime: linux::MimeClipboard,
+}
+
+impl fmt::Debug for ClipboardService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClipboardService")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClipboardService {
+    pub fn get_text(&mut self) -> Result<String, ClipboardError> {
+        self.standard()?.get_text().map_err(standard_error)
+    }
+
+    pub fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.standard()?.set_text(text).map_err(standard_error)
+    }
+
+    pub fn get_html(&mut self) -> Result<String, ClipboardError> {
+        self.standard()?.get().html().map_err(standard_error)
+    }
+
+    /// Offers HTML with an optional plain-text alternative in the same clipboard item.
+    pub fn set_html(&mut self, html: &str, plain_text: Option<&str>) -> Result<(), ClipboardError> {
+        self.standard()?
+            .set_html(html, plain_text)
+            .map_err(standard_error)
+    }
+
+    pub fn get_image(&mut self) -> Result<ClipboardImage, ClipboardError> {
+        let image = self.standard()?.get_image().map_err(standard_error)?;
+        ClipboardImage::from_native(image)
+    }
+
+    pub fn set_image(&mut self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+        self.standard()?
+            .set_image(image.as_native())
+            .map_err(standard_error)
+    }
+
+    /// Reads a binary format using its lowercase, parameter-free MIME type as the native name.
+    pub fn get_mime(&mut self, mime: &str) -> Result<Vec<u8>, ClipboardError> {
+        let mime = mime_name(mime)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.mime.get(&mime)
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            native_mime::get(&mime)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = mime;
+            Err(ClipboardError::Unsupported("custom MIME"))
+        }
+    }
+
+    /// Replaces the standard clipboard with the bytes of one named binary format.
+    pub fn set_mime(&mut self, mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
+        let mime = mime_name(mime)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.mime.set(&mime, bytes)
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            native_mime::set(&mime, bytes)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (mime, bytes);
+            Err(ClipboardError::Unsupported("custom MIME"))
+        }
+    }
+
+    /// Reads text from the Linux primary selection.
+    pub fn get_primary_text(&mut self) -> Result<String, ClipboardError> {
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::{GetExtLinux, LinuxClipboardKind};
+            self.standard()?
+                .get()
+                .clipboard(LinuxClipboardKind::Primary)
+                .text()
+                .map_err(standard_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(ClipboardError::Unsupported("primary selection"))
+    }
+
+    /// Offers text on the Linux primary selection independently of the standard clipboard.
+    pub fn set_primary_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::{LinuxClipboardKind, SetExtLinux};
+            self.standard()?
+                .set()
+                .clipboard(LinuxClipboardKind::Primary)
+                .text(text)
+                .map_err(standard_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = text;
+            Err(ClipboardError::Unsupported("primary selection"))
+        }
+    }
+
+    fn standard(&mut self) -> Result<&mut arboard::Clipboard, ClipboardError> {
+        match &mut self.standard {
+            Some(clipboard) => Ok(clipboard),
+            empty => {
+                #[cfg(target_os = "linux")]
+                if !linux::has_display() {
+                    return Err(ClipboardError::Unsupported("native clipboard"));
+                }
+                Ok(empty.insert(arboard::Clipboard::new().map_err(standard_error)?))
+            }
+        }
+    }
+}
+
+fn standard_error(error: arboard::Error) -> ClipboardError {
+    match error {
+        arboard::Error::ContentNotAvailable => ClipboardError::ContentUnavailable,
+        arboard::Error::ClipboardNotSupported => ClipboardError::Unsupported("clipboard selection"),
+        error => native_error(error),
+    }
+}
+
+fn native_error(error: impl fmt::Display) -> ClipboardError {
+    ClipboardError::Native(error.to_string())
+}
+
+fn mime_name(value: &str) -> Result<Cow<'_, str>, ClipboardError> {
+    fn label(value: &str) -> bool {
+        value.len() <= MIME_LABEL_MAX
+            && value
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&byte))
+    }
+
+    match value.split_once('/') {
+        Some((kind, subtype)) if label(kind) && label(subtype) => {
+            Ok(if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                Cow::Owned(value.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(value)
+            })
+        }
+        _ => Err(ClipboardError::InvalidMime),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod native_mime {
+    use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
+    use objc2_foundation::{NSArray, NSData, NSString};
+
+    use super::{ClipboardError, native_error};
+
+    pub(super) fn get(mime: &str) -> Result<Vec<u8>, ClipboardError> {
+        autoreleasepool(|_| {
+            NSPasteboard::generalPasteboard()
+                .dataForType(&NSString::from_str(mime))
+                .map(|data| data.to_vec())
+                .ok_or(ClipboardError::ContentUnavailable)
+        })
+    }
+
+    pub(super) fn set(mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
+        autoreleasepool(|_| {
+            let item = NSPasteboardItem::new();
+            if !item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(mime)) {
+                return Err(native_error("NSPasteboardItem rejected the representation"));
+            }
+            let items = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            if board.writeObjects(&items) {
+                Ok(())
+            } else {
+                Err(native_error("NSPasteboard rejected the item"))
+            }
+        })
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+mod windows_mime {
+    pub(super) fn registration_name(name: &str) -> std::borrow::Cow<'_, str> {
+        if name.len() == 52 {
+            std::borrow::Cow::Owned(format!("{name}\0"))
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        }
+    }
+
+    pub(super) fn length_record(mime: &str, len: usize) -> Vec<u8> {
+        let mut record = (len as u64).to_le_bytes().to_vec();
+        record.extend_from_slice(mime.as_bytes());
+        record
+    }
+
+    pub(super) fn trim_padding(mime: &str, record: &[u8], bytes: &mut Vec<u8>) {
+        let Some((len, name)) = record.split_first_chunk::<8>() else {
+            return;
+        };
+        let Some(padding) = name.strip_prefix(mime.as_bytes()) else {
+            return;
+        };
+        let Ok(len) = usize::try_from(u64::from_le_bytes(*len)) else {
+            return;
+        };
+        if padding.iter().all(|&byte| byte == 0)
+            && bytes
+                .get(len..)
+                .is_some_and(|tail| tail.iter().all(|&byte| byte == 0))
+        {
+            bytes.truncate(len);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod native_mime {
+    use clipboard_win::{Clipboard, is_format_avail, raw, register_format};
+    use winsafe::HWND;
+
+    use super::{ClipboardError, MIME_LABEL_MAX, native_error, windows_mime};
+
+    const LENGTH_FORMAT: &str = "Fret Clipboard MIME Length v1";
+
+    fn format_id(name: &str) -> Result<u32, ClipboardError> {
+        register_format(&windows_mime::registration_name(name))
+            .map(std::num::NonZeroU32::get)
+            .ok_or_else(|| native_error("RegisterClipboardFormat failed"))
+    }
+
+    pub(super) fn get(mime: &str) -> Result<Vec<u8>, ClipboardError> {
+        let _opened = Clipboard::new_attempts(10).map_err(native_error)?;
+        let format = clipboard_win::EnumFormats::new()
+            .filter_map(|id| raw::format_name_big(id).map(|name| (id, name)))
+            .find_map(|(id, name)| name.eq_ignore_ascii_case(mime).then_some(id))
+            .ok_or(ClipboardError::ContentUnavailable)?;
+        let mut bytes = Vec::new();
+        raw::get_vec(format, &mut bytes).map_err(native_error)?;
+        if let Some(length) = register_format(LENGTH_FORMAT).filter(|id| is_format_avail(id.get()))
+        {
+            let mut record = [0; 8 + 2 * MIME_LABEL_MAX + 1];
+            let count = raw::get(length.get(), &mut record).map_err(native_error)?;
+            windows_mime::trim_padding(mime, &record[..count], &mut bytes);
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn set(mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
+        let owner = HWND::GetActiveWindow().map_or_else(std::ptr::null_mut, |owner| owner.ptr());
+        let format = format_id(mime)?;
+        let length = format_id(LENGTH_FORMAT)?;
+        let record = windows_mime::length_record(mime, bytes.len());
+        let payload = if bytes.is_empty() { &[0] } else { bytes };
+        let _opened = Clipboard::new_attempts_for(owner, 10).map_err(native_error)?;
+        raw::empty().map_err(native_error)?;
+        raw::set_without_clear(format, payload).map_err(native_error)?;
+        raw::set_without_clear(length, &record).map_err(native_error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::{
+        collections::{HashMap, hash_map::Entry},
+        env,
+        io::Read,
+        sync::{Arc, Mutex},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use wl_clipboard_rs::{copy, paste, utils};
+    use x11rb::{
+        COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE,
+        connection::{Connection, RequestConnection},
+        protocol::{
+            Event,
+            xproto::{
+                Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux,
+                EventMask, PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+                SelectionRequestEvent, Window, WindowClass,
+            },
+        },
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+    };
+
+    use super::{ClipboardError, native_error};
+
+    pub(super) fn has_display() -> bool {
+        env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("DISPLAY").is_some()
+    }
+
+    #[derive(Default)]
+    pub(super) struct MimeClipboard(Option<Backend>);
+
+    enum Backend {
+        Wayland,
+        X11(Box<X11Clipboard>),
+    }
+
+    impl MimeClipboard {
+        fn backend(&mut self) -> Result<&mut Backend, ClipboardError> {
+            match &mut self.0 {
+                Some(backend) => Ok(backend),
+                empty => Ok(empty.insert(Backend::open()?)),
+            }
+        }
+
+        pub(super) fn get(&mut self, mime: &str) -> Result<Vec<u8>, ClipboardError> {
+            match self.backend()? {
+                Backend::X11(clipboard) => read_x11(&clipboard.reader, mime),
+                Backend::Wayland => {
+                    let (mut pipe, _) = paste::get_contents(
+                        paste::ClipboardType::Regular,
+                        paste::Seat::Unspecified,
+                        paste::MimeType::Specific(mime),
+                    )
+                    .map_err(|error| match error {
+                        paste::Error::ClipboardEmpty | paste::Error::NoMimeType => {
+                            ClipboardError::ContentUnavailable
+                        }
+                        paste::Error::MissingProtocol { .. } => {
+                            ClipboardError::Unsupported("Wayland data control")
+                        }
+                        error => native_error(error),
+                    })?;
+                    let mut bytes = Vec::new();
+                    pipe.read_to_end(&mut bytes).map_err(native_error)?;
+                    Ok(bytes)
+                }
+            }
+        }
+
+        pub(super) fn set(&mut self, mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
+            match self.backend()? {
+                Backend::X11(clipboard) => clipboard.write(mime, bytes),
+                Backend::Wayland => copy::Options::new()
+                    .copy(
+                        copy::Source::Bytes(bytes.into()),
+                        copy::MimeType::Specific(mime.to_owned()),
+                    )
+                    .map_err(|error| match error {
+                        copy::Error::MissingProtocol { .. } => {
+                            ClipboardError::Unsupported("Wayland data control")
+                        }
+                        error => native_error(error),
+                    }),
+            }
+        }
+    }
+
+    impl Backend {
+        fn open() -> Result<Self, ClipboardError> {
+            if env::var_os("WAYLAND_DISPLAY").is_some() {
+                match utils::is_primary_selection_supported() {
+                    Ok(_) => return Ok(Self::Wayland),
+                    Err(_) if env::var_os("DISPLAY").is_some() => {}
+                    Err(utils::PrimarySelectionCheckError::MissingProtocol) => {
+                        return Err(ClipboardError::Unsupported("Wayland data control"));
+                    }
+                    Err(error) => return Err(native_error(error)),
+                }
+            }
+            if env::var_os("DISPLAY").is_some() {
+                Ok(Self::X11(Box::new(X11Clipboard {
+                    reader: X11Window::open()?,
+                    writer: None,
+                })))
+            } else {
+                Err(ClipboardError::Unsupported("custom MIME"))
+            }
+        }
+    }
+
+    struct X11Window {
+        connection: RustConnection,
+        window: Window,
+        clipboard: Atom,
+    }
+
+    impl X11Window {
+        fn open() -> Result<Self, ClipboardError> {
+            let (connection, screen) = x11rb::connect(None).map_err(native_error)?;
+            let root = connection
+                .setup()
+                .roots
+                .get(screen)
+                .ok_or_else(|| native_error("missing X11 screen"))?
+                .root;
+            let window = connection.generate_id().map_err(native_error)?;
+            connection
+                .create_window(
+                    COPY_DEPTH_FROM_PARENT,
+                    window,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_ONLY,
+                    0,
+                    &CreateWindowAux::new()
+                        .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
+                )
+                .map_err(native_error)?
+                .check()
+                .map_err(native_error)?;
+            let clipboard = atom(&connection, false, "CLIPBOARD")?;
+            Ok(Self {
+                connection,
+                window,
+                clipboard,
+            })
+        }
+    }
+
+    struct X11Clipboard {
+        reader: X11Window,
+        writer: Option<X11Writer>,
+    }
+
+    impl X11Clipboard {
+        fn write(&mut self, mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
+            match &mut self.writer {
+                Some(writer) => writer,
+                empty => empty.insert(X11Writer::open()?),
+            }
+            .write(mime, bytes)
+        }
+    }
+
+    struct Offer {
+        target: Atom,
+        bytes: Vec<u8>,
+    }
+
+    type SharedOffer = Mutex<Option<Arc<Offer>>>;
+
+    struct X11Writer {
+        owner: Arc<X11Window>,
+        offer: Arc<SharedOffer>,
+    }
+
+    impl X11Writer {
+        fn open() -> Result<Self, ClipboardError> {
+            let owner = Arc::new(X11Window::open()?);
+            let targets = atom(&owner.connection, false, "TARGETS")?;
+            let incr = atom(&owner.connection, false, "INCR")?;
+            let offer = Arc::new(Mutex::new(None));
+            let (worker, served) = (Arc::clone(&owner), Arc::clone(&offer));
+            thread::Builder::new()
+                .name("fret-clipboard-x11".into())
+                .spawn(move || serve_x11(&worker, &served, targets, incr))
+                .map_err(native_error)?;
+            Ok(Self { owner, offer })
+        }
+
+        fn write(&self, mime: &str, bytes: &[u8]) -> Result<(), ClipboardError> {
+            let owner = &self.owner;
+            let connection = &owner.connection;
+            u32::try_from(bytes.len()).map_err(|_| ClipboardError::PayloadTooLarge)?;
+            let target = atom(connection, false, mime)?;
+            let next = Arc::new(Offer {
+                target,
+                bytes: bytes.to_vec(),
+            });
+            let mut offer = self.offer.lock().map_err(native_error)?;
+            connection
+                .set_selection_owner(owner.window, owner.clipboard, CURRENT_TIME)
+                .map_err(native_error)?
+                .check()
+                .map_err(native_error)?;
+            if selection_owner(owner)? != owner.window {
+                return Err(native_error("X11 clipboard owner changed while writing"));
+            }
+            *offer = Some(next);
+            Ok(())
+        }
+    }
+
+    impl Drop for X11Writer {
+        fn drop(&mut self) {
+            let _ = self.owner.connection.destroy_window(self.owner.window);
+            let _ = self.owner.connection.flush();
+        }
+    }
+
+    fn atom(
+        connection: &RustConnection,
+        existing: bool,
+        name: &str,
+    ) -> Result<Atom, ClipboardError> {
+        Ok(connection
+            .intern_atom(existing, name.as_bytes())
+            .map_err(native_error)?
+            .reply()
+            .map_err(native_error)?
+            .atom)
+    }
+
+    fn selection_owner(context: &X11Window) -> Result<Window, ClipboardError> {
+        Ok(context
+            .connection
+            .get_selection_owner(context.clipboard)
+            .map_err(native_error)?
+            .reply()
+            .map_err(native_error)?
+            .owner)
+    }
+
+    fn serve_x11(owner: &X11Window, published: &SharedOffer, targets: Atom, incr: Atom) {
+        let connection = &owner.connection;
+        let max_chunk = connection.maximum_request_bytes().saturating_sub(32);
+        let mut transfers = Transfers::new();
+        while let Ok(event) = connection.wait_for_event() {
+            match event {
+                Event::SelectionRequest(event)
+                    if event.owner == owner.window
+                        && event.selection == owner.clipboard
+                        && event.requestor != owner.window =>
+                {
+                    let property = if event.property == NONE {
+                        event.target
+                    } else {
+                        event.property
+                    };
+                    let offer = published.lock().ok().and_then(|offer| offer.clone());
+                    let accepted = offer.is_some_and(|offer| {
+                        let key = (event.requestor, property);
+                        if transfers.contains_key(&key) {
+                            return false;
+                        }
+                        if event.target == targets {
+                            return connection
+                                .change_property32(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    property,
+                                    AtomEnum::ATOM,
+                                    &[targets, offer.target],
+                                )
+                                .is_ok_and(|request| request.check().is_ok());
+                        }
+                        if event.target != offer.target {
+                            return false;
+                        }
+                        if offer.bytes.len() <= max_chunk {
+                            return send_chunk(connection, key, offer.target, &offer.bytes);
+                        }
+                        start_transfer(connection, &mut transfers, key, incr, offer)
+                    });
+                    notify_x11(connection, event, if accepted { property } else { NONE });
+                }
+                Event::PropertyNotify(event) if event.state == Property::DELETE => {
+                    let key = (event.window, event.atom);
+                    if let Entry::Occupied(mut entry) = transfers.entry(key) {
+                        let transfer = entry.get_mut();
+                        let target = transfer.offer.target;
+                        let chunk = transfer.next_chunk(max_chunk);
+                        if !send_chunk(connection, key, target, chunk) || chunk.is_empty() {
+                            entry.remove();
+                            stop_watching_transfer(connection, &transfers, event.window);
+                        }
+                    }
+                }
+                Event::SelectionClear(event) if event.selection == owner.clipboard => {
+                    if let Ok(mut offer) = published.lock()
+                        && selection_owner(owner).is_ok_and(|current| current != owner.window)
+                    {
+                        *offer = None;
+                    }
+                }
+                Event::DestroyNotify(event) if event.window == owner.window => break,
+                Event::DestroyNotify(event) => {
+                    transfers.retain(|&(window, _), _| window != event.window)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct Transfer {
+        offer: Arc<Offer>,
+        sent: usize,
+    }
+
+    impl Transfer {
+        fn next_chunk(&mut self, size: usize) -> &[u8] {
+            let start = self.sent;
+            self.sent = start.saturating_add(size).min(self.offer.bytes.len());
+            &self.offer.bytes[start..self.sent]
+        }
+    }
+
+    type Transfers = HashMap<(Window, Atom), Transfer>;
+
+    fn start_transfer(
+        connection: &RustConnection,
+        transfers: &mut Transfers,
+        key: (Window, Atom),
+        incr: Atom,
+        offer: Arc<Offer>,
+    ) -> bool {
+        let (window, property) = key;
+        if !watch_transfer(
+            connection,
+            window,
+            EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY,
+        ) {
+            return false;
+        }
+        if !connection
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                incr,
+                &[offer.bytes.len() as u32],
+            )
+            .is_ok_and(|request| request.check().is_ok())
+        {
+            stop_watching_transfer(connection, transfers, window);
+            return false;
+        }
+        transfers.insert(key, Transfer { offer, sent: 0 });
+        true
+    }
+
+    fn stop_watching_transfer(connection: &RustConnection, transfers: &Transfers, window: Window) {
+        if !transfers.keys().any(|&(requestor, _)| requestor == window) {
+            watch_transfer(connection, window, EventMask::NO_EVENT);
+        }
+    }
+
+    fn watch_transfer(connection: &RustConnection, window: Window, events: EventMask) -> bool {
+        connection
+            .change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(events))
+            .is_ok_and(|request| request.check().is_ok())
+    }
+
+    fn send_chunk(
+        connection: &RustConnection,
+        (window, property): (Window, Atom),
+        target: Atom,
+        bytes: &[u8],
+    ) -> bool {
+        connection
+            .change_property8(PropMode::REPLACE, window, property, target, bytes)
+            .is_ok_and(|request| request.check().is_ok())
+    }
+
+    fn notify_x11(connection: &RustConnection, request: SelectionRequestEvent, property: Atom) {
+        let notify = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property,
+        };
+        let _ = connection.send_event(false, request.requestor, EventMask::NO_EVENT, notify);
+        let _ = connection.flush();
+    }
+
+    fn read_x11(context: &X11Window, mime: &str) -> Result<Vec<u8>, ClipboardError> {
+        let connection = &context.connection;
+        let target = atom(connection, true, mime)?;
+        if target == NONE || selection_owner(context)? == NONE {
+            return Err(ClipboardError::ContentUnavailable);
+        }
+        let incr = atom(connection, false, "INCR")?;
+        let property = atom(connection, false, "FRET_CLIPBOARD_MIME")?;
+        connection
+            .delete_property(context.window, property)
+            .map_err(native_error)?
+            .check()
+            .map_err(native_error)?;
+        let request = connection
+            .convert_selection(
+                context.window,
+                context.clipboard,
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .map_err(native_error)?;
+        let sequence = request.sequence_number();
+        request.check().map_err(native_error)?;
+        const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+        let mut deadline = Instant::now() + REPLY_TIMEOUT;
+        let mut incremental = false;
+        let mut bytes = Vec::new();
+        while Instant::now() < deadline {
+            let Some((event, event_sequence)) = connection
+                .poll_for_event_with_sequence()
+                .map_err(native_error)?
+            else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            if event_sequence < sequence {
+                continue;
+            }
+            match event {
+                Event::SelectionNotify(event)
+                    if !incremental
+                        && event.requestor == context.window
+                        && event.selection == context.clipboard
+                        && event.target == target =>
+                {
+                    if event.property != property {
+                        return Err(ClipboardError::ContentUnavailable);
+                    }
+                }
+                Event::PropertyNotify(event)
+                    if incremental
+                        && event.window == context.window
+                        && event.atom == property
+                        && event.state == Property::NEW_VALUE => {}
+                _ => continue,
+            }
+            let data = connection
+                .get_property(
+                    true,
+                    context.window,
+                    property,
+                    AtomEnum::ANY,
+                    0,
+                    u32::MAX / 4,
+                )
+                .map_err(native_error)?
+                .reply()
+                .map_err(native_error)?;
+            if data.bytes_after != 0 {
+                return Err(ClipboardError::PayloadTooLarge);
+            }
+            if !incremental && data.type_ == incr && data.format == 32 {
+                incremental = true;
+            } else if data.type_ != target || data.format != 8 {
+                return Err(ClipboardError::ContentUnavailable);
+            } else if !incremental {
+                return Ok(data.value);
+            } else if data.value.is_empty() {
+                return Ok(bytes);
+            } else {
+                bytes.try_reserve(data.value.len()).map_err(native_error)?;
+                bytes.extend(data.value);
+            }
+            deadline = Instant::now() + REPLY_TIMEOUT;
+        }
+        Err(native_error("X11 clipboard transfer timed out"))
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display"]
+    fn x11_custom_mime_and_primary_selection_round_trip() {
+        use crate::ClipboardService;
+
+        assert!(env::var_os("WAYLAND_DISPLAY").is_none());
+        let mut writer = ClipboardService::default();
+        let mut reader = ClipboardService::default();
+        let large = X11Window::open()
+            .unwrap()
+            .connection
+            .maximum_request_bytes()
+            + 7;
+        let mime = "application/vnd.fret-data";
+        writer.set_primary_text("primary selection").unwrap();
+        for payload in [Vec::new(), vec![3, 0, 7, 0], vec![0x8f; large]] {
+            writer.set_mime(mime, &payload).unwrap();
+            assert_eq!(reader.get_mime(mime).unwrap(), payload);
+            assert_eq!(reader.get_primary_text().unwrap(), "primary selection");
+        }
+        writer.set_text("ordinary clipboard").unwrap();
+        assert_eq!(reader.get_text().unwrap(), "ordinary clipboard");
+        assert!(matches!(
+            reader.get_mime(mime),
+            Err(ClipboardError::ContentUnavailable)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_adapter_preserves_pixel_order_and_alpha() {
+        let pixels = vec![250, 0, 0, 7, 0, 250, 0, 19];
+        let image = ClipboardImage::new(2, 1, pixels.clone()).unwrap();
+        let native = image.as_native();
+        assert_eq!((native.width, native.height), (2, 1));
+        assert_eq!(native.bytes, Cow::Borrowed(pixels.as_slice()));
+        assert_eq!(ClipboardImage::from_native(native).unwrap(), image);
+    }
+
+    #[test]
+    fn rgba_adapter_rejects_empty_overflowing_and_wrong_sized_images() {
+        for (width, height, bytes) in [(0, 1, 0), (1, 1, 3), (1, 1, 5), (u32::MAX, 2, 0)] {
+            assert!(matches!(
+                ClipboardImage::new(width, height, vec![0; bytes]),
+                Err(ClipboardError::InvalidImage)
+            ));
+        }
+        let malformed = arboard::ImageData {
+            width: 2,
+            height: 2,
+            bytes: Cow::Borrowed(&[0; 4]),
+        };
+        assert!(matches!(
+            ClipboardImage::from_native(malformed),
+            Err(ClipboardError::InvalidImage)
+        ));
+    }
+
+    #[test]
+    fn mime_adapter_normalizes_names_and_rejects_parameters_and_invalid_labels() {
+        assert_eq!(
+            mime_name("Application/Vnd.Fret+JSON").unwrap(),
+            "application/vnd.fret+json"
+        );
+        assert!(matches!(
+            mime_name("application/octet-stream"),
+            Ok(Cow::Borrowed(_))
+        ));
+        for invalid in [
+            "text",
+            "/plain",
+            "text/",
+            "text/*",
+            "text//plain",
+            "text/plain; charset=utf-8",
+            " application/json",
+            "application/\0",
+            "text/日本語",
+        ] {
+            assert!(matches!(
+                mime_name(invalid),
+                Err(ClipboardError::InvalidMime)
+            ));
+        }
+        assert!(mime_name(&format!("application/{}", "a".repeat(127))).is_ok());
+        assert!(matches!(
+            mime_name(&format!("application/{}", "a".repeat(128))),
+            Err(ClipboardError::InvalidMime)
+        ));
+    }
+
+    #[test]
+    fn windows_length_preserves_binary_zeroes_and_ignores_unrelated_records() {
+        let name = "application/vnd.fret";
+        let mut record = windows_mime::length_record(name, 2);
+        record.extend([0; 3]);
+        let mut padded = vec![42, 0, 0, 0];
+        windows_mime::trim_padding("application/vnd.fret.other", &record, &mut padded);
+        assert_eq!(padded, [42, 0, 0, 0]);
+        windows_mime::trim_padding(name, &windows_mime::length_record(name, 10), &mut padded);
+        assert_eq!(padded, [42, 0, 0, 0]);
+        windows_mime::trim_padding(name, &windows_mime::length_record(name, 0), &mut padded);
+        assert_eq!(padded, [42, 0, 0, 0]);
+        windows_mime::trim_padding(name, &record, &mut padded);
+        assert_eq!(padded, [42, 0]);
+        let mut empty = vec![0];
+        windows_mime::trim_padding(name, &windows_mime::length_record(name, 0), &mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn windows_registration_preserves_the_native_name_at_the_small_buffer_boundary() {
+        let name = format!("application/{}", "x".repeat(40));
+        let registered = windows_mime::registration_name(&name);
+        assert_eq!(registered.strip_suffix('\0'), Some(name.as_str()));
+        assert!(matches!(
+            windows_mime::registration_name("application/octet-stream"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn native_errors_distinguish_missing_content_from_unsupported_selection() {
+        assert!(matches!(
+            standard_error(arboard::Error::ContentNotAvailable),
+            ClipboardError::ContentUnavailable
+        ));
+        assert!(matches!(
+            standard_error(arboard::Error::ClipboardNotSupported),
+            ClipboardError::Unsupported(_)
+        ));
+        assert!(matches!(
+            standard_error(arboard::Error::ClipboardOccupied),
+            ClipboardError::Native(_)
+        ));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_primary_selection_does_not_open_the_default_clipboard() {
+        let mut service = ClipboardService::default();
+        assert!(matches!(
+            service.get_primary_text(),
+            Err(ClipboardError::Unsupported("primary selection"))
+        ));
+        assert!(matches!(
+            service.set_primary_text("selected"),
+            Err(ClipboardError::Unsupported("primary selection"))
+        ));
+        assert!(service.standard.is_none());
+    }
+}

@@ -1,0 +1,91 @@
+use super::*;
+use fret_core::UiTree;
+use fret_core::layout::ViewportMetrics;
+use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
+use fret_render::Color;
+
+struct App(MountedBlueprint);
+
+impl HostApp for App {
+    fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+        std::iter::once(&mut self.0)
+    }
+}
+
+#[test]
+fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_event() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let module = parse_blueprint(
+        r##"
+        template Main {
+            box bg="{$env.color-scheme == 'dark' ? '#141418' : '#ffffff'}";
+        }
+    "##,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mount = module
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    let root = mount.root();
+    let content = tree.children(root)[0];
+    let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut app = App(mount);
+    let mut input = SurfaceFrameInput::new(root, ViewportMetrics::new([840.0, 400.0]), 2.0, 0.0);
+    let mut environment = HostEnvironment::default();
+    let observed = HostEnvironment {
+        high_contrast: true,
+        reduced_motion: true,
+        locale: Some("AR-eg".into()),
+        safe_area: Edges {
+            top: 12.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    assert!(environment.refresh(observed.clone(), Some(Theme::Dark)));
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, 1.5);
+    ui.step_with_app(SurfaceId::ROOT, input, &mut app).unwrap();
+    assert_eq!(
+        ui.tree.style(content).unwrap().background,
+        Color::from_srgb8(20, 20, 24, 255)
+    );
+    assert_eq!(ui.tree.root_direction(), Direction::Rtl);
+    assert!(ui.tree.reduced_motion());
+    assert_eq!(input.viewport.safe_area.top, 8.0);
+    let token = |ui: &HostedSurface, name| ui.store.get(ui.store.find_path(name).unwrap()).cloned();
+    assert_eq!(token(&ui, "$env.bp"), Some("md".into()));
+    assert_eq!(token(&ui, "$env.vw"), Some(UiValue::F64(840.0)));
+    assert_eq!(token(&ui, "$env.scale"), Some(UiValue::F64(2.0)));
+    assert_eq!(token(&ui, "$env.high-contrast"), Some(UiValue::Bool(true)));
+
+    assert!(!environment.refresh(observed.clone(), None));
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, 1.5);
+    assert!(
+        !ui.step_with_app(SurfaceId::ROOT, input, &mut app)
+            .unwrap()
+            .repainted
+    );
+    assert_eq!(token(&ui, "$env.color-scheme"), Some("dark".into()));
+
+    assert!(environment.refresh(
+        HostEnvironment {
+            locale: Some("ar-latn".into()),
+            ..observed
+        },
+        Some(Theme::Light)
+    ));
+    input.viewport.size[0] = 610.0;
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, 1.5);
+    assert!(
+        ui.step_with_app(SurfaceId::ROOT, input, &mut app)
+            .unwrap()
+            .repainted
+    );
+    assert_eq!(ui.tree.style(content).unwrap().background, Color::WHITE);
+    assert_eq!(ui.tree.root_direction(), Direction::Ltr);
+    assert_eq!(token(&ui, "$env.bp"), Some("sm".into()));
+}

@@ -504,15 +504,21 @@ pub(super) fn refresh_node(
     store: &mut DataStore,
     id: NodeId,
     node: &mut MountedNode,
-    mount: MountToken,
+    (mount, program): (MountToken, &CompiledModule),
     initialize: bool,
     seeds: &mut [Option<UiValue>],
 ) {
     let tag = node.tag.as_str();
-    let mut kind = kind(tag, node.button_container);
-    let is_text = matches!(kind, NodeKind::Text(_));
-    let focusable =
-        matches!(tag, "button" | "toggle" | "dropdown" | "drag_number") || tag != "text" && is_text;
+    let spec = program.custom_tag(tag);
+    let mut kind = spec
+        .and_then(|spec| spec.default_kind)
+        .map_or_else(|| kind(tag, node.button_container), |make| make());
+    let focusable = spec
+        .and_then(|spec| spec.default_focusable)
+        .unwrap_or_else(|| {
+            matches!(tag, "button" | "toggle" | "dropdown" | "drag_number")
+                || tag != "text" && is_text_tag(tag)
+        });
     let mut style = NodeStyle::default().with(|style| {
         style.focusable = focusable;
         if matches!(tag, "scroll_view" | "scroll-view") {
@@ -632,6 +638,7 @@ pub(super) fn refresh_node(
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let is_text = matches!(kind, NodeKind::Text(_));
+    let has_text = kind.text_content().is_some();
     if editing && !is_text {
         let _ = tree.cancel_text_editing(id);
     }
@@ -643,10 +650,12 @@ pub(super) fn refresh_node(
     tree.node_mut(id)
         .and_then(|mut node| node.set_style(style))
         .expect("mounted node");
-    if is_text {
+    if has_text {
         tree.node_mut(id)
             .and_then(|mut node| node.set_text_style(Some(text)))
             .expect("mounted node");
+    }
+    if is_text {
         tree.set_text_input(id, node.text_edit);
         tree.set_text_selectable(id, node.text_selectable);
     }

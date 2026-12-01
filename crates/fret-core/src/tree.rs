@@ -341,7 +341,7 @@ tree_columns! {
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
-    sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, }
+    sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, anim_frame_requests, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
@@ -380,6 +380,36 @@ pub(crate) fn update_sparse<T: PartialEq>(
 }
 
 impl UiTree {
+    /// Schedules a paint-only redraw for a live node on the next frame.
+    /// Requests coalesce across nodes and survive layout, motion ticks, and `clear_dirty`.
+    /// This does not dirty the current frame; use `mark_dirty(id, DirtyFlags::PAINT)` for that.
+    pub fn request_anim_frame(&mut self, id: NodeId) {
+        if self.links.contains_key(id) {
+            self.anim_frame_requests.insert(id);
+        }
+    }
+
+    /// Reports pending external frame work separately from retained animations.
+    pub fn has_anim_frame_request(&self) -> bool {
+        !self.anim_frame_requests.is_empty()
+    }
+
+    /// Consumes pending requests and dirties their nodes for the next extraction.
+    /// Call after presenting the current frame, and schedule one redraw if this returns `true`.
+    /// Continuous external animation must request again each frame.
+    #[must_use]
+    pub fn take_anim_frame_request(&mut self) -> bool {
+        if !self.has_anim_frame_request() {
+            return false;
+        }
+        let mut requests = std::mem::take(&mut self.anim_frame_requests);
+        for id in requests.drain() {
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
+        self.anim_frame_requests = requests;
+        true
+    }
+
     accessors! {
         pub fn new() -> Self = Self::default();
         pub fn id(&self) -> TreeId = self.id;

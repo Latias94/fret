@@ -1,9 +1,11 @@
 //! Multi-viewport docking protocol. The host owns native windows, rendering and drag sessions.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+use serde::{Deserialize, Serialize};
 
 macro_rules! records {
     ($($item:item)*) => { $($item)* };
@@ -18,7 +20,8 @@ macro_rules! accessors {
 pub(crate) use {accessors, records};
 
 records! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
     pub struct SurfaceId(pub u64);
 
     /// Physical window lifetime identity. Assign a fresh ID when creating a native window.
@@ -41,6 +44,190 @@ impl SurfaceId {
 
 impl HostWindowId {
     pub const PRIMARY: Self = Self(1);
+}
+
+/// The axis along which a pane is divided: left/right or top/bottom, respectively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum DockPlacement {
+    /// Append to the active pane, or to an empty destination.
+    #[default]
+    Tab,
+    Before(SurfaceId),
+    After(SurfaceId),
+    /// Split the anchor's pane. `ratio` is the new pane's fraction along the split axis.
+    Split {
+        anchor: SurfaceId,
+        edge: DockEdge,
+        ratio: f32,
+    },
+}
+
+/// A window's committed pane tree, without native window IDs or pending presentations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceLayout {
+    Split {
+        axis: SplitAxis,
+        /// The first pane's fraction along `axis`, strictly between zero and one.
+        ratio: f32,
+        first: Box<WorkspaceLayout>,
+        second: Box<WorkspaceLayout>,
+    },
+    Tabs {
+        surfaces: Vec<SurfaceId>,
+        active: Option<SurfaceId>,
+    },
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Self::Tabs {
+            surfaces: Vec::new(),
+            active: None,
+        }
+    }
+}
+
+impl WorkspaceLayout {
+    /// Visits surfaces in pane order (first before second) and then in tab order.
+    pub fn surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        let mut next = Some(self);
+        let mut rest = Vec::new();
+        let mut tabs = [].iter().copied();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(surface) = tabs.next() {
+                    return Some(surface);
+                }
+                match next.take().or_else(|| rest.pop())? {
+                    Self::Tabs { surfaces, .. } => tabs = surfaces.iter().copied(),
+                    Self::Split { first, second, .. } => {
+                        next = Some(first.as_ref());
+                        rest.push(second.as_ref());
+                    }
+                }
+            }
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Tabs { surfaces, .. } if surfaces.is_empty())
+    }
+
+    fn pane_mut(&mut self, anchor: SurfaceId) -> Option<&mut Self> {
+        match self {
+            Self::Tabs { surfaces, .. } => surfaces.contains(&anchor).then_some(self),
+            Self::Split { first, second, .. } => {
+                first.pane_mut(anchor).or_else(|| second.pane_mut(anchor))
+            }
+        }
+    }
+
+    fn remove(&mut self, surface: SurfaceId, recency: &[SurfaceId]) -> bool {
+        match self {
+            Self::Tabs { surfaces, active } => {
+                let Some(index) = surfaces.iter().position(|&tab| tab == surface) else {
+                    return false;
+                };
+                surfaces.remove(index);
+                if *active == Some(surface) {
+                    *active = recency
+                        .iter()
+                        .rev()
+                        .find(|tab| surfaces.contains(tab))
+                        .copied();
+                }
+            }
+            Self::Split { first, second, .. } => {
+                if !first.remove(surface, recency) && !second.remove(surface, recency) {
+                    return false;
+                }
+                if first.is_empty() {
+                    *self = std::mem::take(second.as_mut());
+                } else if second.is_empty() {
+                    *self = std::mem::take(first.as_mut());
+                }
+            }
+        }
+        true
+    }
+
+    fn place(
+        &mut self,
+        placement: DockPlacement,
+        anchor: Option<SurfaceId>,
+        bindings: &[BindingChange],
+        selected: SurfaceId,
+    ) {
+        let pane = match anchor {
+            Some(anchor) => self.pane_mut(anchor).expect("reserved anchor pane"),
+            None => self,
+        };
+        let incoming = bindings.iter().map(|binding| binding.surface);
+        if let DockPlacement::Split { edge, ratio, .. } = placement {
+            let retained = Box::new(std::mem::take(pane));
+            let inserted = Box::new(Self::Tabs {
+                surfaces: incoming.collect(),
+                active: Some(selected),
+            });
+            let (axis, before) = match edge {
+                DockEdge::Left => (SplitAxis::Horizontal, true),
+                DockEdge::Right => (SplitAxis::Horizontal, false),
+                DockEdge::Top => (SplitAxis::Vertical, true),
+                DockEdge::Bottom => (SplitAxis::Vertical, false),
+            };
+            let (first, second, ratio) = if before {
+                (inserted, retained, ratio)
+            } else {
+                (retained, inserted, 1.0 - ratio)
+            };
+            *pane = Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            };
+        } else if let Self::Tabs { surfaces, active } = pane {
+            let index = match placement {
+                DockPlacement::Before(anchor) | DockPlacement::After(anchor) => {
+                    surfaces
+                        .iter()
+                        .position(|&tab| tab == anchor)
+                        .expect("reserved tab anchor")
+                        + usize::from(matches!(placement, DockPlacement::After(_)))
+                }
+                _ => surfaces.len(),
+            };
+            drop(surfaces.splice(index..index, incoming));
+            *active = Some(selected);
+        }
+    }
+}
+
+/// Persistent layout and geometry for a floating window. The host allocates its native ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloatingWindowLayout {
+    pub layout: WorkspaceLayout,
+    /// Desktop position in physical pixels, when the platform can provide it.
+    pub position: Option<[i32; 2]>,
+    /// Client size in logical pixels.
+    pub size: [u32; 2],
+    pub zoom: f64,
 }
 
 records! {
@@ -127,7 +314,8 @@ records! {
     }
     #[derive(Debug, Default)]
     struct WindowState {
-        phase: WindowPhase, surfaces: BTreeSet<SurfaceId>, presenting: bool, close: Option<u64>,
+        phase: WindowPhase, layout: WorkspaceLayout, recency: Vec<SurfaceId>,
+        presentation: Option<PresentationTicket>, close: Option<u64>,
         passthrough: PointerPassthrough,
     }
 }
@@ -135,23 +323,63 @@ records! {
 impl WindowState {
     accessors! {
         fn interactive(&self) -> bool = matches!(self.phase, WindowPhase::Staged | WindowPhase::Live);
-        fn accepts_presentation(&self) -> bool = self.interactive() && !self.presenting;
+        fn accepts_presentation(&self) -> bool = self.interactive() && self.presentation.is_none();
     }
 
-    fn reserve_presentation(&mut self) {
-        self.presenting = true;
+    fn reserve_presentation(&mut self, ticket: PresentationTicket) {
+        self.presentation = Some(ticket);
         self.close = None;
+    }
+
+    fn mark_recent(&mut self, surface: SurfaceId) {
+        if self.recency.last() != Some(&surface) {
+            self.recency.retain(|&tab| tab != surface);
+            self.recency.push(surface);
+        }
+    }
+
+    fn remove(&mut self, surface: SurfaceId) {
+        self.recency.retain(|&tab| tab != surface);
+        self.layout.remove(surface, &self.recency);
+    }
+
+    fn commit_placement(&mut self, target: HostWindowId, presentation: &Presentation) {
+        let Presentation {
+            bindings,
+            placement,
+            anchor,
+        } = presentation;
+        let selected = bindings[0].surface;
+        for binding in bindings
+            .iter()
+            .filter(|binding| binding.source == Some(target))
+        {
+            self.layout.remove(binding.surface, &self.recency);
+        }
+        self.layout.place(*placement, *anchor, bindings, selected);
+        let new_tabs = bindings
+            .iter()
+            .rev()
+            .filter(|binding| binding.source != Some(target))
+            .map(|binding| binding.surface);
+        drop(self.recency.splice(..0, new_tabs));
+        self.mark_recent(selected);
     }
 }
 
 records! {
+    #[derive(Debug)]
+    struct Presentation {
+        bindings: Vec<BindingChange>, placement: DockPlacement, anchor: Option<SurfaceId>,
+    }
+
     /// Bindings stay live while each participating window is reserved for a presentation.
     #[derive(Debug, Default)]
     pub struct Dockspace {
         started: bool, windows: HashMap<HostWindowId, WindowState>,
         // A None value reserves a new logical surface until its first binding settles.
         bindings: HashMap<SurfaceId, Option<HostWindowId>>,
-        presentations: HashMap<PresentationTicket, Vec<BindingChange>>,
+        presentations: HashMap<PresentationTicket, Presentation>,
     }
 }
 
@@ -167,7 +395,11 @@ impl Dockspace {
             window,
             WindowState {
                 phase: WindowPhase::Live,
-                surfaces: BTreeSet::from([surface]),
+                layout: WorkspaceLayout::Tabs {
+                    surfaces: vec![surface],
+                    active: Some(surface),
+                },
+                recency: vec![surface],
                 ..WindowState::default()
             },
         );
@@ -177,21 +409,69 @@ impl Dockspace {
 
     accessors! {
         pub fn window(&self, surface: SurfaceId) -> Option<HostWindowId> = self.bindings.get(&surface).copied().flatten();
+        /// Returns the committed pane tree, including the empty tab group of an empty window.
+        pub fn layout(&self, window: HostWindowId) -> Option<&WorkspaceLayout> =
+            self.windows.get(&window).map(|state| &state.layout);
         pub fn surfaces(&self, window: HostWindowId) -> impl Iterator<Item = SurfaceId> + '_ =
-            self.windows.get(&window).into_iter().flat_map(|state| state.surfaces.iter().copied());
+            self.layout(window).into_iter().flat_map(WorkspaceLayout::surfaces);
+        /// Visits the active surface first and remaining surfaces in fallback order.
+        pub fn surfaces_by_recency(&self, window: HostWindowId) -> impl Iterator<Item = SurfaceId> + '_ =
+            self.windows.get(&window).into_iter().flat_map(|state| state.recency.iter().rev().copied());
+        pub fn active_surface(&self, window: HostWindowId) -> Option<SurfaceId> =
+            self.surfaces_by_recency(window).next();
         pub fn is_admitted(&self, window: HostWindowId) -> bool =
             self.windows.get(&window).is_some_and(|state| state.phase == WindowPhase::Live);
+        pub(crate) fn live_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ =
+            self.windows.keys().copied().filter(|&window| self.is_admitted(window));
         #[must_use]
         pub fn begin_presentation(&mut self, surface: SurfaceId, target: HostWindowId)
             -> Option<PresentationTicket> = self.begin_presentations(&[surface], target);
+        #[must_use]
+        pub fn begin_presentations(&mut self, surfaces: &[SurfaceId], target: HostWindowId)
+            -> Option<PresentationTicket> = self.begin_presentations_at(surfaces, target, DockPlacement::Tab);
+        #[must_use]
+        pub fn begin_presentation_at(&mut self, surface: SurfaceId, target: HostWindowId,
+            placement: DockPlacement,
+        ) -> Option<PresentationTicket> = self.begin_presentations_at(&[surface], target, placement);
+    }
+
+    /// Records a successful in-window presentation without changing tab order or reservations.
+    pub fn activate(&mut self, window: HostWindowId, surface: SurfaceId) -> bool {
+        if self.window(surface) != Some(window) {
+            return false;
+        }
+        let Some(state) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        let Some(WorkspaceLayout::Tabs { active, .. }) = state.layout.pane_mut(surface) else {
+            return false;
+        };
+        *active = Some(surface);
+        state.mark_recent(surface);
+        true
+    }
+
+    /// Permanently removes a committed surface. Cancel any participant reservation first.
+    pub fn detach_surface(&mut self, surface: SurfaceId) -> Option<HostWindowId> {
+        let window = self.window(surface)?;
+        let state = self.windows.get_mut(&window)?;
+        if !state.accepts_presentation() {
+            return None;
+        }
+        state.remove(surface);
+        state.close = None;
+        self.bindings.remove(&surface);
+        Some(window)
     }
 
     records! {
         /// Reserves the roster together and invalidates participant close plans. A new window
         /// enters the live roster only after its first accepted `Presented` receipt.
+        /// The first requested surface becomes active on success. Explicit placements allow
+        /// in-window moves; their anchor must stay in the destination's committed roster.
         #[must_use]
-        pub fn begin_presentations(
-            &mut self, surfaces: &[SurfaceId], target: HostWindowId,
+        pub fn begin_presentations_at(
+            &mut self, surfaces: &[SurfaceId], target: HostWindowId, placement: DockPlacement,
         ) -> Option<PresentationTicket> {
             if surfaces.is_empty()
                 || self.windows
@@ -200,7 +480,18 @@ impl Dockspace {
                 return None;
             }
 
-            let mut seen = BTreeSet::new();
+            let anchor = match placement {
+                DockPlacement::Tab => self.active_surface(target),
+                DockPlacement::Before(anchor) | DockPlacement::After(anchor) => Some(anchor),
+                DockPlacement::Split { anchor, ratio, .. }
+                    if ratio > 0.0 && ratio < 1.0 && 1.0 - ratio < 1.0 => Some(anchor),
+                DockPlacement::Split { .. } => return None,
+            };
+            if anchor.is_some_and(|anchor| self.window(anchor) != Some(target) || surfaces.contains(&anchor)) {
+                return None;
+            }
+
+            let mut seen = HashSet::with_capacity(surfaces.len());
             let mut bindings = Vec::with_capacity(surfaces.len());
             for &surface in surfaces {
                 if !seen.insert(surface) {
@@ -210,7 +501,8 @@ impl Dockspace {
                     None => None,
                     Some(None) => return None,
                     Some(&Some(source)) => {
-                        if source == target || !self.windows.get(&source)?.accepts_presentation() {
+                        if (source == target && placement == DockPlacement::Tab)
+                            || !self.windows.get(&source)?.accepts_presentation() {
                             return None;
                         }
                         Some(source)
@@ -222,23 +514,23 @@ impl Dockspace {
             let ticket = PresentationTicket { target, generation: next_generation()?, };
             self.started = true;
             self.windows
-                .entry(target).or_default().reserve_presentation();
+                .entry(target).or_default().reserve_presentation(ticket);
             for binding in &bindings {
                 if let Some(source) = binding.source {
                     if let Some(window) = self.windows.get_mut(&source) {
-                        window.reserve_presentation();
+                        window.reserve_presentation(ticket);
                     }
                 } else {
                     self.bindings.insert(binding.surface, None);
                 }
             }
-            self.presentations.insert(ticket, bindings);
+            self.presentations.insert(ticket, Presentation { bindings, placement, anchor });
             Some(ticket)
         }
     }
 
     records! {
-        /// Settles a frame once, using the exact ticket and destination window.
+        /// Settles a frame once, committing bindings, tab order and layout together.
         pub fn acknowledge(
             &mut self, ticket: PresentationTicket, receipt: PresentationReceipt,
         ) -> Option<PresentationOutcome> {
@@ -247,24 +539,25 @@ impl Dockspace {
                 PresentationReceipt::Dropped(window) if window == ticket.target => false,
                 _ => return None,
             };
+            let mut presentation = self.presentations.remove(&ticket)?;
             let target = self.windows.get_mut(&ticket.target)?;
-            let bindings = self.presentations.remove(&ticket)?;
-            target.presenting = false;
+            target.presentation = None;
             let first_live = presented && target.phase == WindowPhase::Staged;
             if presented {
                 target.phase = WindowPhase::Live;
-                for binding in &bindings {
-                    target.surfaces.insert(binding.surface);
+                target.commit_placement(ticket.target, &presentation);
+                for binding in &presentation.bindings {
                     self.bindings.insert(binding.surface, Some(ticket.target));
                 }
             }
 
-            for binding in &bindings {
+            presentation.bindings.retain(|binding| binding.source != Some(ticket.target));
+            for binding in &presentation.bindings {
                 if let Some(source) = binding.source {
                     if let Some(window) = self.windows.get_mut(&source) {
-                        window.presenting = false;
+                        window.presentation = None;
                         if presented {
-                            window.surfaces.remove(&binding.surface);
+                            window.remove(binding.surface);
                         }
                     }
                 } else if !presented {
@@ -273,26 +566,41 @@ impl Dockspace {
             }
 
             Some(if presented {
-                PresentationOutcome::Presented { first_live, bindings, }
+                PresentationOutcome::Presented { first_live, bindings: presentation.bindings }
             } else {
                 PresentationOutcome::Dropped
             })
         }
     }
 
+    /// Drops the reservation involving `participant`, whether it is a source or the target.
+    /// The returned ticket identifies the native window whose pending frame must be cleared.
+    #[must_use]
+    pub fn cancel_presentation(&mut self, participant: HostWindowId) -> Option<PresentationTicket> {
+        let ticket = self.windows.get(&participant)?.presentation?;
+        self.acknowledge(ticket, PresentationReceipt::Dropped(ticket.target))?;
+        Some(ticket)
+    }
+
     accessors! {
         /// Resolves a visible destination after the host proves clearance for the current event.
-        pub fn destination(&self, surface: SurfaceId, clearance: PointerClearance) -> Option<HostWindowId> = {
-            let window = self.window(surface)?;
+        pub fn destination(&self, surface: SurfaceId, clearance: PointerClearance) -> Option<HostWindowId> =
+            self.destination_window(self.window(surface)?, clearance);
+        /// Resolves the native hit directly, even if an admitted window has no tabs.
+        pub fn destination_window(&self, window: HostWindowId, clearance: PointerClearance) -> Option<HostWindowId> = {
             (clearance == PointerClearance::Unobstructed && self.is_admitted(window)
                 && self.pointer_passthrough(window) == Some(PointerPassthrough::Disabled)).then_some(window)
         };
         /// Allows routing through a dragged window after native passthrough is confirmed.
         pub fn destination_through(&self, dragged_window: HostWindowId, surface: SurfaceId,
+            clearance: PointerClearance) -> Option<HostWindowId> =
+            self.destination_window_through(dragged_window, self.window(surface)?, clearance);
+        /// Like [`Self::destination_through`], without a required tab at the destination.
+        pub fn destination_window_through(&self, dragged_window: HostWindowId, window: HostWindowId,
             clearance: PointerClearance) -> Option<HostWindowId> = {
             let dragged = self.windows.get(&dragged_window)?;
             (dragged.interactive() && dragged.passthrough == PointerPassthrough::Enabled)
-                .then(|| self.destination(surface, clearance))?
+                .then(|| self.destination_window(window, clearance))?
         };
     }
 
@@ -301,12 +609,12 @@ impl Dockspace {
         #[must_use]
         pub fn request_close(&mut self, window: HostWindowId) -> Option<ClosePlan> {
             let state = self.windows.get_mut(&window)?;
-            if state.phase != WindowPhase::Live || state.presenting || state.close.is_some() {
+            if state.phase != WindowPhase::Live || state.presentation.is_some() || state.close.is_some() {
                 return None;
             }
             let generation = next_generation()?;
             state.close = Some(generation);
-            Some(ClosePlan { window, generation, surfaces: state.surfaces.iter().copied().collect(), })
+            Some(ClosePlan { window, generation, surfaces: state.layout.surfaces().collect(), })
         }
     }
 
@@ -336,12 +644,13 @@ impl Dockspace {
         /// Call [`Self::begin_retirement`] once any pending pointer effect has settled.
         pub fn quiesce(&mut self, window: HostWindowId) -> Option<Vec<SurfaceId>> = {
             let state = self.windows.get_mut(&window)?;
-            if state.presenting || matches!(state.phase, WindowPhase::Retiring(_)) { return None; }
+            if state.presentation.is_some() || matches!(state.phase, WindowPhase::Retiring(_)) { return None; }
             state.phase = WindowPhase::Closing;
             state.close = None;
-            let surfaces = std::mem::take(&mut state.surfaces);
+            let surfaces: Vec<_> = std::mem::take(&mut state.layout).surfaces().collect();
+            state.recency.clear();
             for surface in &surfaces { self.bindings.remove(surface); }
-            Some(surfaces.into_iter().collect())
+            Some(surfaces)
         };
     }
 
@@ -390,8 +699,9 @@ impl Dockspace {
     #[must_use]
     pub fn begin_retirement(&mut self, window: HostWindowId) -> Option<RetirementTicket> {
         let state = self.windows.get_mut(&window)?;
-        if !state.surfaces.is_empty()
-            || state.presenting
+        if !state.layout.is_empty()
+            || window == HostWindowId::PRIMARY && state.phase == WindowPhase::Live
+            || state.presentation.is_some()
             || state.close.is_some()
             || matches!(state.phase, WindowPhase::Retiring(_))
             || matches!(state.passthrough, PointerPassthrough::Pending(_))

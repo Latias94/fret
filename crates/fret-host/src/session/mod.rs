@@ -1,6 +1,8 @@
 //! Native windows, a shared GPU, and per-window input and presentation state.
 
+mod clipboard;
 mod driver;
+mod environment;
 mod files;
 mod gpu;
 mod input;
@@ -8,6 +10,8 @@ mod key;
 mod popup;
 mod window;
 
+pub use clipboard::{ClipboardError, ClipboardImage, ClipboardService};
+pub use environment::HostEnvironment;
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
@@ -23,10 +27,13 @@ use accesskit_winit::Event as AccessEvent;
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{DragKindId, DragPayload};
 use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
-use fret_core::paint::PaintCache;
+use fret_core::paint::{PaintCache, PaintOverlay};
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
-use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, UiAction, UiCue, UiTree};
+use fret_core::{
+    CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, PointerId, UiAction,
+    UiCue, UiTree,
+};
 use fret_data::DataStore;
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
 use fret_data::patch::MountedBlueprint;
@@ -42,8 +49,8 @@ use self::gpu::GpuOwnership;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
-    CloseDecision, ClosePlan, Dockspace, HostWindowId, PointerClearance, RetirementTicket,
-    SurfaceId, accessors, records,
+    CloseDecision, ClosePlan, DockPlacement, Dockspace, HostWindowId, PointerClearance,
+    RetirementTicket, SurfaceId, WorkspaceLayout, accessors, records,
 };
 
 records! {
@@ -51,6 +58,7 @@ records! {
     #[non_exhaustive]
     pub struct HostConfig {
         pub title: String, pub width: u32, pub height: u32,
+        pub position: Option<[i32; 2]>,
     }
 }
 
@@ -60,13 +68,14 @@ impl HostConfig {
             title: title.into(),
             width: width.max(1),
             height: height.max(1),
+            position: None,
         }
     }
 }
 
 records! {
     impl Default for HostConfig {
-        fn default() -> Self { Self { title: "Fret".into(), width: 1280, height: 720 } }
+        fn default() -> Self { Self::new("Fret", 1280, 720) }
     }
 }
 
@@ -167,7 +176,15 @@ impl HostedSurface {
         input.root = self.root;
         let mounts = app.frame_mounts(surface);
         self.flush_mounts(mounts)?;
-        Ok(self.widget_frame().finish(input, app_measure(app, surface)))
+        Ok(self.widget_frame().finish(input, |input, tree, text| {
+            input.layout_with_measure(tree, text, app_measure(app, surface));
+            app.paint_overlay(surface)
+        }))
+    }
+
+    fn cursor_with_app(&self, surface: SurfaceId, app: &impl HostApp) -> CursorIcon {
+        self.tree
+            .cursor_icon_with(PointerId::Mouse, app.cursor_resolver(surface))
     }
 
     fn flush_mounts<'mount>(
@@ -195,6 +212,11 @@ impl HostedSurface {
         self.focused = self.tree.focused().or(self.focused);
         self.widgets.suspend(&mut self.tree, self.root);
         self.tree.set_focus(None);
+    }
+
+    fn suspend_for_transfer(&mut self) {
+        self.suspend();
+        self.tree_id = TreeId(uuid::Uuid::new_v4());
     }
 
     accessors! {
@@ -233,7 +255,8 @@ records! {
     #[non_exhaustive]
     pub enum HostCommand {
         TearOut { surface: SurfaceId, config: HostConfig },
-        Dock { surface: SurfaceId, window: HostWindowId },
+        Dock { surface: SurfaceId, window: HostWindowId, placement: DockPlacement },
+        CloseTab(SurfaceId),
         Show(SurfaceId),
         OpenPopup(NativePopup),
         ClosePopup(SurfaceId),
@@ -261,6 +284,20 @@ pub enum RedrawPolicy {
     Continuous,
 }
 
+/// Schedules this surface and any other surfaces affected by the same application update.
+#[derive(Debug, Default)]
+pub struct FrameRequests {
+    pub redraw: RedrawPolicy,
+    pub siblings: Vec<SurfaceId>,
+}
+
+/// Distinguishes closing one native window from leaving the entire session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Window,
+    SessionExit,
+}
+
 impl From<AccessEvent> for HostEvent {
     accessors! { fn from(event: AccessEvent) -> Self = Self::Accessibility(event); }
 }
@@ -269,6 +306,17 @@ pub trait HostApp {
     /// Mounts whose bindings the host resolves before input and during a surface frame.
     fn frame_mounts(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         std::iter::empty()
+    }
+
+    /// Borrows a painter for overlays drawn after a widget's children in this surface.
+    /// Invalidate paint or request an animation frame when application-owned overlay state changes.
+    fn paint_overlay(&mut self, _id: SurfaceId) -> Option<&mut dyn PaintOverlay> {
+        None
+    }
+
+    /// Borrows a resolver for coordinate-dependent widget cursors on this surface.
+    fn cursor_resolver(&self, _id: SurfaceId) -> Option<&CursorResolver<'_>> {
+        None
     }
 
     /// Returns the intrinsic content size of a non-text leaf in logical pixels.
@@ -304,15 +352,18 @@ pub trait HostApp {
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
             _encoder: &mut wgpu::CommandEncoder, _screen: UiSurface, _dt: f32,
-        ) -> RedrawPolicy = RedrawPolicy::OnDemand;
+        ) -> FrameRequests = FrameRequests::default();
+        /// Supplies platform preferences that are managed by the embedding application.
+        fn environment(&mut self, _id: SurfaceId, _preferences: &mut HostEnvironment) -> () = ();
         #[cfg(feature = "vello")]
         /// Encode vector layers into the same submission as the UI pass.
         fn vector_frame(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _frame: VectorFrame<'_, '_>)
             -> Result<(), HostError> = Ok(());
-        /// Runs after input routing. Controllers can inspect the event and claim its target or capture.
+        /// Runs after input routing with access to the clipboard shared by the session's windows.
+        /// Controllers can inspect the event and claim its target or capture.
         fn on_actions(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface,
-            _event: Option<&InputEvent>, _response: &mut InputResponse,
+            _event: Option<&InputEvent>, _response: &mut InputResponse, _clipboard: &mut ClipboardService,
         ) -> Vec<HostCommand> = Vec::new();
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
         fn on_cues(&mut self, _id: SurfaceId, _cues: &[UiCue]) -> () = ();
@@ -321,7 +372,9 @@ pub trait HostApp {
         fn batch_trace(&mut self, _id: SurfaceId, _trace: &mut dyn Iterator<Item = fret_wgpu::BatchBreak>) -> () = ();
         fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
             -> Vec<HostCommand> = Vec::new();
-        fn on_close(&mut self, _plan: &ClosePlan) -> CloseDecision = CloseDecision::Allow;
+        fn on_close(&mut self, _plan: &ClosePlan, _reason: CloseReason) -> CloseDecision = CloseDecision::Allow;
+        /// Receives the committed ordered layout, including splits, after a docking change.
+        fn dock_layout(&mut self, _window: HostWindowId, _layout: &WorkspaceLayout) -> () = ();
         fn restore_tab(&mut self, _id: SurfaceId) -> Option<HostedSurface> = None;
         fn pointer_clearance(&mut self, _id: SurfaceId, _ui: &HostedSurface, _point: [f32; 2])
             -> PointerClearance = PointerClearance::Unobstructed;
@@ -333,15 +386,18 @@ records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         dock: Dockspace, drag: MouseDrag,
+        clipboard: ClipboardService,
         #[cfg(target_os = "linux")]
-        file_pointer_connection: Option<x11rb::rust_connection::RustConnection>,
+        x11: files::X11,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         cursor_window: Option<HostWindowId>,
         instance: Option<wgpu::Instance>, gpu: Option<SharedGpuContext>, gpu_ownership: GpuOwnership,
+        recovery_observer: Option<Arc<DeviceErrorState>>,
         #[cfg(feature = "vello")]
         vectors: Option<fret_wgpu::VelloLayerRenderer>,
         proxy: Option<EventLoopProxy<HostEvent>>, next_window: u64, fatal: Option<HostError>,
-        exiting: bool,
+        shutdown_deadline: Option<std::time::Instant>, exiting: bool,
+        deferred_close: HashMap<HostWindowId, ClosePlan>, exit_pending: Option<HashMap<HostWindowId, (ClosePlan, CloseDecision)>>,
     }
 }
 
@@ -367,6 +423,11 @@ accessors! {
 }
 
 impl HostSession {
+    /// Accesses the shared clipboard before handing the session to the native event loop.
+    pub fn clipboard(&mut self) -> &mut ClipboardService {
+        &mut self.clipboard
+    }
+
     accessors! {
         pub fn new(config: HostConfig, primary: HostedSurface) -> Self =
             Self::with_ownership(config, primary, GpuOwnership::Owned(Default::default()));
@@ -379,14 +440,17 @@ impl HostSession {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
             drag: MouseDrag::default(),
+            clipboard: ClipboardService::default(),
             #[cfg(target_os = "linux")]
-            file_pointer_connection: None,
+            x11: files::X11::default(),
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
             instance: Some(gpu_ownership.initial_instance()), gpu_ownership, gpu: None, proxy: None,
+            recovery_observer: None,
             #[cfg(feature = "vello")]
             vectors: None,
-            next_window: 2, fatal: None, exiting: false,
+            next_window: 2, fatal: None, shutdown_deadline: None, exiting: false,
+            deferred_close: HashMap::new(), exit_pending: None,
         };
         fn active_mut(&mut self, id: HostWindowId) -> Option<(&mut NativeWindow, SurfaceId, &mut HostedSurface)> = {
             let window = live_window(&mut self.windows, id)?;
@@ -406,6 +470,8 @@ impl HostSession {
         let events = EventLoop::<HostEvent>::with_user_event().build()?;
         let proxy = events.create_proxy();
         self.proxy = Some(proxy.clone());
+        #[cfg(target_os = "linux")]
+        self.x11.connect();
         app.ready(proxy);
         let mut handler = Driver {
             session: self,
