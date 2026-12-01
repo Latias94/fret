@@ -141,6 +141,7 @@ The isolated benchmark workspace compares seven workloads across Fret, egui, Sli
 
 | Showcase | Run from the repository root |
 | --- | --- |
+| Official App (18) + Studio (10) component gallery (Dark/Light/HC/RTL) | `cargo run --release -p fret-host --example gallery` |
 | Game HUD, custom glow and particles, and a depth-tested 3D panel | `cargo run -p fret-wgpu --example embedded_3d_sandbox` |
 | Live `.fret` editing and F12 Visual UI Inspector | `cargo run --release -p fret-host --example live_hud` |
 | Zero-copy 3D viewport, reflected editing, and tear-out console | `cargo run --release -p fret-host --example editor` |

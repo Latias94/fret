@@ -90,3 +90,16 @@ Both smoke modes exercise real native surfaces. `--smoke` docks programmatically
 presented roster and retained console state. `--smoke-drag` waits for the pointer gesture when
 prompted, then verifies the returned console state. The headless modes verify input, Undo,
 virtualization and rendering offscreen. The Vello variant also verifies the composed curves.
+
+## Official component gallery (App + Studio + Dual Coexistence)
+
+```bash
+cargo run --release -p fret-host --example gallery
+cargo run -p fret-host --example gallery -- --headless
+```
+
+Switch live between the **App (18)** registry, the **Studio (10)** registry, and **Dual Coexistence**
+(App 36 px `Dialog` inside a Studio 28 px workspace), toggle Dark / Light / High-Contrast palettes
+and LTR / RTL layout direction, and interact with every authored control, overlay, scrubber,
+resizable `PropertyRow` divider, and OS clipboard action. Set `FRET_REGISTRIES_DIR` to point to a
+different copy of `registries/`.
