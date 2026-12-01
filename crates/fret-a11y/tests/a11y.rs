@@ -2087,6 +2087,68 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
 }
 
 #[test]
+fn mapped_native_and_grafted_envelopes_use_content_scale_and_origin() {
+    use fret_core::{UiScalePolicy, UiScaleSnap, layout::LayoutPass};
+
+    for (policy, top) in [
+        (
+            UiScalePolicy::ContainAspect {
+                reference: [320.0, 180.0],
+            },
+            75.0,
+        ),
+        (
+            UiScalePolicy::MatchReference {
+                reference: [320.0, 180.0],
+                match_height: 0.0,
+            },
+            0.0,
+        ),
+    ] {
+        let dpi = 1.5;
+        let mapping = policy.resolve(
+            [800.0, 600.0],
+            dpi,
+            1.0,
+            UiScaleSnap::Continuous,
+            Default::default(),
+        );
+        let mut tree = UiTree::new();
+        let root = spawn_box(&mut tree);
+        tree.layout(
+            LayoutPass::new(mapping.viewport())
+                .with_mapping(mapping)
+                .for_root(root, Default::default()),
+        );
+        let mut text = TextLayoutCache::new();
+        for tree_id in [TreeId::ROOT, TreeId(Uuid::from_u128(1))] {
+            let mut bridge = Accessibility::default();
+            bridge.set_active(true);
+            let target = GraftTarget {
+                tree_id,
+                scale: f64::from(dpi),
+            };
+            let updates = bridge.update(&tree, root, &mut text, target);
+            let native = &updates[0];
+            assert_eq!(native.tree_id, TreeId::ROOT);
+            assert_eq!(
+                node(native, window_id(native)).transform(),
+                Some(&Affine::new([2.5, 0.0, 0.0, 2.5, 0.0, top]))
+            );
+            let only_dpi_changed = GraftTarget {
+                scale: 3.0,
+                ..target
+            };
+            assert!(
+                bridge
+                    .update(&tree, root, &mut text, only_dpi_changed)
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
 fn native_root_grafts_a_logical_surface_before_focusing_it() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);

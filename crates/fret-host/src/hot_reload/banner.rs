@@ -5,7 +5,7 @@ use fret_core::{
     semantics::{SemanticsFlags, SemanticsNode},
     text::{TextDirection, TextStyle},
 };
-use fret_data::Diagnostic;
+use fret_data::{BlueprintError, Diagnostic};
 use fret_render::Color;
 
 #[derive(Debug, Default)]
@@ -17,25 +17,33 @@ pub(super) struct ErrorBanner {
 struct VisibleBanner {
     tree: TreeId,
     node: NodeId,
-    diagnostic: Diagnostic,
+    diagnostic: Option<Diagnostic>,
 }
 
 impl ErrorBanner {
     pub(super) fn diagnostic(&self) -> Option<&Diagnostic> {
-        self.visible.as_ref().map(|banner| &banner.diagnostic)
+        self.visible
+            .as_ref()
+            .and_then(|banner| banner.diagnostic.as_ref())
     }
 
     pub(super) fn publish(
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
-        diagnostic: &Diagnostic,
+        error: &BlueprintError,
     ) -> Result<(), TreeError> {
-        let text = format!(
-            "Hot reload failed\n{}: {}\n{}",
-            diagnostic.location(),
-            diagnostic.message,
-            diagnostic.snippet,
+        let diagnostic = error.diagnostics.first();
+        let text = diagnostic.map_or_else(
+            || format!("Hot reload failed\n{error}"),
+            |diagnostic| {
+                format!(
+                    "Hot reload failed\n{}: {}\n{}",
+                    diagnostic.location(),
+                    diagnostic.message,
+                    diagnostic.snippet
+                )
+            },
         );
         if let Some(banner) = &mut self.visible {
             if banner.tree != tree.id() {
@@ -43,7 +51,7 @@ impl ErrorBanner {
             }
             if tree.layer_surface(banner.node) == Some(surface) {
                 tree.node_mut(banner.node)?.set_text(text)?;
-                banner.diagnostic = diagnostic.clone();
+                banner.diagnostic = diagnostic.cloned();
                 return Ok(());
             }
             self.clear(tree);
@@ -75,7 +83,7 @@ impl ErrorBanner {
             self.visible = Some(VisibleBanner {
                 tree: tree.id(),
                 node,
-                diagnostic: diagnostic.clone(),
+                diagnostic: diagnostic.cloned(),
             });
         }
         result

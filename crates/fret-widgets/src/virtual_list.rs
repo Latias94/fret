@@ -6,8 +6,11 @@ use std::{
     ops::Range,
 };
 
-use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeId, NodeKind, NodeStyle, TreeError, TreeId, UiTree};
+use fret_core::{
+    NodeId, NodeKind, NodeStyle, TreeError, TreeId, UiTree,
+    layout::{FlexDirection, RootSizing},
+    semantics::SemanticsRole,
+};
 use fret_data::{BlueprintError, DataStore};
 use fret_data::{patch::MountedBlueprint, store::StoreId};
 
@@ -577,6 +580,7 @@ pub struct NodePool<K> {
     tree: Option<TreeId>,
     mount_store: Option<StoreId>,
     mounts: HashMap<NodeId, MountedBlueprint>,
+    axis: FlexDirection,
 }
 
 impl<K> Default for NodePool<K> {
@@ -589,11 +593,20 @@ impl<K> Default for NodePool<K> {
             tree: None,
             mount_store: None,
             mounts: HashMap::new(),
+            axis: FlexDirection::Column,
         }
     }
 }
 
 impl<K: Eq + Hash> NodePool<K> {
+    /// Creates a pool whose mounted templates fill the cross axis of this list direction.
+    pub fn with_axis(axis: FlexDirection) -> Self {
+        Self {
+            axis,
+            ..Self::default()
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.live.len()
     }
@@ -699,6 +712,7 @@ impl<K: Eq + Hash> NodePool<K> {
         self.mount_store = Some(store.id());
         let mut mounts = std::mem::take(&mut self.mounts);
         let mut failure = None;
+        let axis = self.axis;
         self.reconcile_slots(tree, keys, |tree, event| {
             let node = event.node();
             if let Some(mut mount) = mounts.remove(&node) {
@@ -716,10 +730,7 @@ impl<K: Eq + Hash> NodePool<K> {
                         return Err(row_tree_error(TreeError::ForeignTree));
                     }
                     let attached = tree
-                        .set_root_sizing(
-                            mount.root(),
-                            fret_core::layout::RootSizing::IntrinsicCrossFill,
-                        )
+                        .set_root_sizing(mount.root(), RootSizing::IntrinsicCrossFill { axis })
                         .and_then(|()| tree.append_child(node, mount.root()));
                     if let Err(error) = attached {
                         mount.unmount(tree, store);

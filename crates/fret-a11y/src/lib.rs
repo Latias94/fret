@@ -315,7 +315,12 @@ impl Accessibility {
         target: GraftTarget,
         mut deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
     ) {
-        if !self.needs_update(tree, root, target) {
+        if !self.needs_update(
+            tree,
+            root,
+            target.tree_id,
+            surface_projection(tree, root, target.scale),
+        ) {
             return;
         }
         let mut updates = Vec::new().into_iter();
@@ -346,12 +351,18 @@ impl Accessibility {
         }
     }
 
-    fn needs_update(&self, tree: &UiTree, root: NodeId, target: GraftTarget) -> bool {
+    fn needs_update(
+        &self,
+        tree: &UiTree,
+        root: NodeId,
+        tree_id: TreeId,
+        (scale, origin): (f64, [f64; 2]),
+    ) -> bool {
         self.active
             && (self.source_tree != Some(tree.id())
-                || self.scope != Some((root, target.tree_id))
-                || self.scale != native_scale(target.scale)
-                || self.origin != surface_origin(tree, root)
+                || self.scope != Some((root, tree_id))
+                || self.scale != scale
+                || self.origin != origin
                 || self.focus != Some(self.focus(tree, root))
                 || self.window_active != tree.window_has_focus(root)
                 || self
@@ -370,12 +381,12 @@ impl Accessibility {
         text: &mut TextLayoutCache,
         target: GraftTarget,
     ) -> Vec<TreeUpdate> {
-        if !self.needs_update(tree, root, target) {
+        let projection = surface_projection(tree, root, target.scale);
+        if !self.needs_update(tree, root, target.tree_id, projection) {
             return Vec::new();
         }
-        let GraftTarget { tree_id, scale } = target;
-        let scale = native_scale(scale);
-        let origin = surface_origin(tree, root);
+        let tree_id = target.tree_id;
+        let (scale, origin) = projection;
         let initial = self.source_tree != Some(tree.id()) || self.scope != Some((root, tree_id));
         if initial {
             self.reset();
@@ -991,10 +1002,16 @@ fn project_links(
     }
 }
 
-fn surface_origin(tree: &UiTree, root: NodeId) -> [f64; 2] {
-    tree.surface_mapping(root).map_or([0.0; 2], |mapping| {
-        mapping.physical_point([0.0; 2]).map(f64::from)
-    })
+fn surface_projection(tree: &UiTree, root: NodeId, scale: f64) -> (f64, [f64; 2]) {
+    tree.surface_mapping(root).map_or_else(
+        || (native_scale(scale), [0.0; 2]),
+        |mapping| {
+            (
+                f64::from(mapping.scale()),
+                mapping.physical_point([0.0; 2]).map(f64::from),
+            )
+        },
+    )
 }
 
 fn envelope(role: Role, children: Vec<AccessId>, scale: f64, [x, y]: [f64; 2]) -> Node {

@@ -167,6 +167,7 @@ multiple windows share a model.
 Use `TextLayoutCache::with_bundled_fonts()` with the `bundled-fonts` feature for a deterministic
 Noto Sans base. Register the regional faces your game or WASM host ships with
 `register_font_bytes`. `set_fallback_families` orders those families for each `CjkLocale`.
+Use `set_default_fallback_families` to order general fallbacks before the platform sans-serif families.
 Set the paragraph `locale` to `zh-Hans`, `zh-Hant`, `ja`, or `ko` to select the matching Han forms.
 The native `fret-host` defaults to system font discovery and uses the bundled cache when its
 `bundled-fonts` feature is enabled. Set `HostConfig::visual_inspector = true` to enable F12.

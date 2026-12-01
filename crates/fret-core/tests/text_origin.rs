@@ -22,6 +22,58 @@ fn paint(tree: &UiTree, root: NodeId, cache: &mut TextLayoutCache, scale: f32) -
 }
 
 #[test]
+fn mapped_paint_uses_layout_raster_scale_when_given_raw_dpi() {
+    use fret_core::{UiScalePolicy, UiScaleSnap, layout::Direction, text::TextStyle};
+
+    for policy in [
+        UiScalePolicy::ContainAspect {
+            reference: [320.0, 180.0],
+        },
+        UiScalePolicy::MatchReference {
+            reference: [320.0, 180.0],
+            match_height: 0.0,
+        },
+    ] {
+        let dpi = 1.5;
+        let mapping = policy.resolve(
+            [800.0, 600.0],
+            dpi,
+            1.0,
+            UiScaleSnap::Continuous,
+            Default::default(),
+        );
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Text("mapped".into()), NodeStyle::default());
+        let mut cache = TextLayoutCache::new();
+        cache.register_font_bytes(font_test_data::AHEM);
+        tree.layout(
+            LayoutPass::new(mapping.viewport())
+                .with_mapping(mapping)
+                .with_text(&mut cache, dpi),
+        );
+
+        let draw = paint(&tree, root, &mut cache, dpi);
+        let style = TextStyle::default();
+        let style = style.resolve(Direction::Ltr, None, 16.0);
+        let width = tree.content_bounds(root).unwrap().width;
+        let cached = cache.glyphs(
+            (tree.id(), root),
+            "mapped",
+            style,
+            Some(width),
+            mapping.scale(),
+        );
+        assert!(!draw.glyphs().is_empty());
+        assert!(
+            cached.is_some(),
+            "paint must retain the layout's raster scale"
+        );
+        let mapped = paint(&tree, root, &mut cache, mapping.scale());
+        assert_eq!(draw.glyphs(), mapped.glyphs());
+    }
+}
+
+#[test]
 fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
     // The final case separates presentation density from glyph raster density.
     for (density, raster) in [(1.0, 1.0), (1.5, 1.5), (2.0, 2.0), (1.5, 2.0)] {
@@ -128,6 +180,8 @@ fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
 
 #[test]
 fn mixed_font_row_aligns_the_first_painted_baseline_including_padding_and_centering() {
+    use fret_core::behaviors::{Layer, LayerKind, Placement};
+
     let mut tree = UiTree::new();
     let row = tree.spawn(
         NodeKind::Box,
@@ -149,14 +203,28 @@ fn mixed_font_row_aligns_the_first_painted_baseline_including_padding_and_center
         )
         .unwrap()
     };
-    let label = child(&mut tree, "A\nA", 60.0, 4.0);
-    let field = child(&mut tree, "1", 48.0, 2.0);
-    let button = child(&mut tree, "B", 76.0, 7.0);
+    let label = child(&mut tree, "A\nA", 60.0, 4.3);
+    let field = child(&mut tree, "1", 48.0, 2.7);
+    let button = child(&mut tree, "B", 76.0, 7.4);
     tree.set_text_input(field, Some(Default::default()));
     tree.node_mut(button)
         .unwrap()
         .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
         .unwrap();
+    let popover = tree
+        .spawn_child(button, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    assert_eq!(tree.text_vertical_align(button), TextVerticalAlign::Top);
+    tree.park_layer(popover).unwrap();
+    assert_eq!(tree.text_vertical_align(button), TextVerticalAlign::Center);
+    tree.open_layer(
+        row,
+        Layer::new(popover, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(button);
+            layer.placement = Some(Placement::default());
+        }),
+    )
+    .unwrap();
     for (id, font, size) in [
         (label, "Noto Sans", 25),
         (field, "Ahem", 16),
@@ -186,6 +254,44 @@ fn mixed_font_row_aligns_the_first_painted_baseline_including_padding_and_center
         assert!(label.glyphs().last().unwrap().y > label.glyphs()[0].y);
         near(numeric.glyphs()[0].y, label.glyphs()[0].y);
         near(action.glyphs()[0].y, label.glyphs()[0].y);
+    }
+}
+
+#[test]
+fn multiline_placeholder_positions_its_own_block() {
+    use fret_core::text::TextEditConfig;
+
+    let mut tree = UiTree::new();
+    let field = tree.spawn(
+        NodeKind::Text("".into()),
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(100.0);
+            s.height = Length::Px(80.0);
+        }),
+    );
+    tree.set_text_input(
+        field,
+        Some(TextEditConfig::default().with(|config| config.multiline = true)),
+    );
+    assert!(tree.set_text_placeholder(field, Some("A\nB".into())));
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    let frame = |tree: &mut UiTree, cache: &mut TextLayoutCache| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 100.0])).with_text(cache, 1.0));
+        let draw = paint(tree, field, cache, 1.0);
+        let [a, b] = draw.glyphs() else {
+            panic!("expected a two-line hint");
+        };
+        near(b.y - a.y, 16.0);
+        a.y
+    };
+    let top = frame(&mut tree, &mut cache);
+    for (align, offset) in [
+        (TextVerticalAlign::Center, 24.0),
+        (TextVerticalAlign::Bottom, 48.0),
+    ] {
+        assert!(tree.set_text_vertical_align(field, Some(align)));
+        near(frame(&mut tree, &mut cache), top + offset);
     }
 }
 

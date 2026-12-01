@@ -152,7 +152,8 @@ pub enum WorldPointerTarget<S> {
 
 impl UiTree {
     /// Offers a physical overlay event to the HUD. Letterbox bars pass fresh gestures through;
-    /// an owned move or release retains its logical coordinates even outside the content.
+    /// owned moves, releases and secondary gesture cancellations retain logical coordinates
+    /// even outside the content.
     #[must_use]
     pub fn dispatch_mapped_surface_pointer(
         &mut self,
@@ -164,12 +165,19 @@ impl UiTree {
         let Some(pointer) = event.pointer() else {
             return self.dispatch_surface_pointer(root, event, options);
         };
-        let owned = matches!(pointer.phase, PointerPhase::Move(_) | PointerPhase::Up(_))
-            && self
+        let owned = match pointer.phase {
+            PointerPhase::Move(_) | PointerPhase::Up(_) => self
                 .input
                 .buttons
                 .iter()
-                .any(|press| press.key.0 == pointer.id && press.surface == Some(root));
+                .any(|press| press.key.0 == pointer.id && press.surface == Some(root)),
+            PointerPhase::Down(PointerButton::Secondary) => {
+                self.capture(pointer.id)
+                    .is_some_and(|capture| capture.surface == root)
+                    || self.pointer_drag(pointer.id).is_some() && self.drag_surface() == Some(root)
+            }
+            _ => false,
+        };
         let point = if owned {
             mapping.logical_point(pointer.point)
         } else if let Some(point) = mapping.hit_point(pointer.point) {

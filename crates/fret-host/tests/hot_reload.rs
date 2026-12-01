@@ -130,25 +130,54 @@ mod native {
 
     #[test]
     fn imported_chinese_errors_repaint_and_clear_the_banner_without_resetting_the_mount() {
-        let dir = tempfile::tempdir().unwrap();
-        let root_path = dir.path();
+        use fret_data::asset::AssetBytes;
+        use std::{collections::HashMap, sync::Arc};
+
+        #[derive(Default)]
+        struct SavedAssets(HashMap<String, (u64, Arc<[u8]>)>);
+
+        impl SavedAssets {
+            fn save(&mut self, uri: &str, source: &str) {
+                self.0.insert(
+                    uri.to_owned(),
+                    (
+                        self.revision(uri).unwrap_or(0) + 1,
+                        Arc::from(source.as_bytes()),
+                    ),
+                );
+            }
+        }
+
+        impl AssetProvider for SavedAssets {
+            fn fetch(&mut self, uri: &str) -> AssetStatus {
+                self.0
+                    .get(uri)
+                    .map_or(AssetStatus::NotFound, |(rev, bytes)| AssetStatus::Ready {
+                        bytes: AssetBytes::Shared(Arc::clone(bytes)),
+                        rev: *rev,
+                    })
+            }
+
+            fn revision(&self, uri: &str) -> Option<u64> {
+                self.0.get(uri).map(|(rev, _)| *rev)
+            }
+        }
+
         let root_uri = AssetUri::new("app.fret").unwrap();
         let original = AssetUri::new("panels/original.fret").unwrap();
         let imported = "panels/labels.fret";
         let uri = AssetUri::new(imported).unwrap();
-        fs::create_dir(root_path.join("panels")).unwrap();
         let root_source = r#"import "panels/./original.fret" as=labels
 template Main {
     text_input id=entry value="original" width=120 height=30
     use "labels::Status"
 }"#;
-        fs::write(root_path.join(root_uri.as_str()), root_source).unwrap();
-        fs::write(
-            root_path.join(original.as_str()),
+        let mut assets = SavedAssets::default();
+        assets.save(root_uri.as_str(), root_source);
+        assets.save(
+            original.as_str(),
             r#"template Status { text "Before" id=status; }"#,
-        )
-        .unwrap();
-        let (mut assets, wake) = watched(root_path);
+        );
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
             panic!("expected ready blueprint");
         };
@@ -185,29 +214,42 @@ template Main {
         assert_eq!(initial_hit, Some(editor));
 
         let saves = [
-            ("// 首次\r\nstate \"第一版\" 180ms", 2, 13),
+            ("// 首次\r\nstate \"第一版\" 180ms", 2, 13, None),
             (
                 "// 另一次\u{2028}// 插入一行\nstate \"第二次修订\" 90ms",
                 3,
                 15,
+                None,
+            ),
+            (
+                "template Status { text \"第一\" id=status; }\n\
+                 template Status { text \"重复\" id=status; }",
+                2,
+                1,
+                Some("duplicate template"),
+            ),
+            (
+                "// 重复标识\n\
+                 template Status { text \"第一\" id=status; text \"重复\" id=status; }",
+                2,
+                40,
+                Some("duplicate sibling key"),
             ),
         ];
         assert!(!live.watches(&uri));
         let mut diagnostics = Vec::new();
         let mut banner = None;
-        for (index, (source, line, column)) in saves.into_iter().enumerate() {
-            fs::write(root_path.join(imported), source).unwrap();
+        for (index, (source, line, column, message)) in saves.into_iter().enumerate() {
+            assets.save(imported, source);
             let changed = if index == 0 {
-                fs::write(
-                    root_path.join(root_uri.as_str()),
-                    root_source.replace("original.fret", "labels.fret"),
-                )
-                .unwrap();
+                assets.save(
+                    root_uri.as_str(),
+                    &root_source.replace("original.fret", "labels.fret"),
+                );
                 &root_uri
             } else {
                 &uri
             };
-            wait_for(&mut assets, &wake, &[changed.as_str()]);
             assert!(live.watches(changed));
             let ReloadError::Blueprint(error) = live
                 .reload(
@@ -221,7 +263,13 @@ template Main {
             else {
                 panic!("expected an imported-source error");
             };
-            let diagnostic = &error.diagnostics[0];
+            let diagnostic = error
+                .diagnostics
+                .first()
+                .expect("expected a source diagnostic");
+            if let Some(message) = message {
+                assert_eq!(diagnostic.message, message);
+            }
             let snippet = source.lines().last().unwrap();
             assert_eq!(
                 diagnostic.location().to_string(),
@@ -246,6 +294,7 @@ template Main {
                 panic!("expected a visible text banner");
             };
             assert!(text.contains(&format!("{imported}:{line}:{column}:")));
+            assert!(text.contains(&diagnostic.message));
             assert!(text.contains(snippet));
             let fill = ui.tree.style(layer.root).unwrap().background;
             assert!(ui.draw_list().commands().iter().any(|cmd| {
@@ -261,12 +310,7 @@ template Main {
             assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
         }
 
-        fs::write(
-            root_path.join(imported),
-            r#"template Status { text "After" id=status; }"#,
-        )
-        .unwrap();
-        wait_for(&mut assets, &wake, &[imported]);
+        assets.save(imported, r#"template Status { text "After" id=status; }"#);
         assert_eq!(
             live.reload(
                 &mut assets,
@@ -295,7 +339,7 @@ template Main {
             diagnostics[0].source().revision(),
             diagnostics[1].source().revision()
         );
-        for (diagnostic, (source, line, column)) in diagnostics.iter().zip(saves) {
+        for (diagnostic, (source, line, column, _)) in diagnostics.iter().zip(saves) {
             assert_eq!(diagnostic.source().bytes(), source.as_bytes());
             let summary = diagnostic.to_string();
             assert!(summary.contains(&format!("{imported}:{line}:{column}:")));

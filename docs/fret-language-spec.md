@@ -50,7 +50,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 ## 3. Built-In Tags, Flow Directives & Custom Tags
 
 ### Core Visual & Interactive Tags
-- **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
+- **Containers** include `box`, `scroll_view` (or `scroll-view`), and `host_slot id="..."`. `scroll_view` defaults to `scroll-axis="vertical"` and accepts `horizontal` or `both`.
 - **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container.
   - `icon` takes SVG `d` data through one or more positional strings or a `path=` value. `view-box="0 0 24 24"` sets the coordinate rectangle and is the default. A positive `stroke-width` draws a stroke in view-box units. Choose `stroke-linecap` (`round`, `butt`, `square`) and `stroke-linejoin` (`round`, `bevel`, `miter`) to control the stroke. With no stroke width, `fill-rule` selects `nonzero` or `evenodd` fill.
   - `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.

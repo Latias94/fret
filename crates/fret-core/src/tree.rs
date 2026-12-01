@@ -39,7 +39,7 @@ new_key_type! {
 }
 
 /// Process-unique identity for the tree that owns a set of node IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TreeId(u64);
 
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
@@ -463,9 +463,8 @@ impl UiTree {
             return DirtyFlags::empty();
         }
         let edit = self.text_edit(id);
-        let align =
-            |semantics| TextVerticalAlign::resolve(self.text_alignments.get(id), edit, semantics);
-        let changed = self.children(id).is_empty() && align(old) != align(new)
+        let align = |semantics| self.text_alignment(id, edit, semantics);
+        let changed = align(old) != align(new)
             || crate::text::TextPresentation::placeholder(edit, old)
                 != crate::text::TextPresentation::placeholder(edit, new);
         if changed {

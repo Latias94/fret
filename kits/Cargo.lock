@@ -425,7 +425,6 @@ dependencies = [
  "fret-widgets",
  "png",
  "pollster",
- "serde_json",
  "thiserror",
  "ttf-noto-sans",
  "wgpu",

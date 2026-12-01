@@ -187,3 +187,62 @@ fn templated_slots_preserve_survivors_and_prune_the_recycled_subtree() {
         .unwrap();
     assert_eq!(pool.len(), 2);
 }
+
+#[test]
+fn template_slots_fill_the_list_axis_and_keep_authored_main_sizes() {
+    use fret_core::layout::{FlexDirection, LayoutPass, Length, ViewportMetrics};
+
+    let module = parse_blueprint("template Row { box width=20 height=16; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    for (axis, expected) in [
+        (FlexDirection::Column, [[100.0, 16.0], [100.0, 44.0]]),
+        (FlexDirection::RowReverse, [[20.0, 80.0], [44.0, 80.0]]),
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut pool = NodePool::with_axis(axis);
+        pool.reconcile_templates(
+            &mut tree,
+            &mut store,
+            [false, true],
+            |tree, store, authored, slot| {
+                tree.node_mut(slot)
+                    .unwrap()
+                    .edit_style(|s| {
+                        s.width = Length::Px(100.0);
+                        s.height = Length::Px(80.0);
+                        s.flex_direction = axis;
+                    })
+                    .unwrap();
+                let mounted = module.mount(tree, store, "Row", MountOptions::default())?;
+                if *authored {
+                    tree.node_mut(mounted.root())
+                        .unwrap()
+                        .edit_style(|s| {
+                            if axis == FlexDirection::Column {
+                                s.height = Length::Px(44.0);
+                            } else {
+                                s.width = Length::Px(44.0);
+                            }
+                        })
+                        .unwrap();
+                }
+                Ok(mounted)
+            },
+        )
+        .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+        for (authored, expected) in [false, true].into_iter().zip(expected) {
+            let bounds = tree
+                .bounds(pool.row_mount(&authored).unwrap().root())
+                .unwrap();
+            assert_eq!(
+                [bounds.width, bounds.height],
+                expected,
+                "{axis:?}, authored={authored}"
+            );
+        }
+    }
+}

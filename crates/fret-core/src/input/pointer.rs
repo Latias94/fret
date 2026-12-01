@@ -158,9 +158,9 @@ impl UiTree {
             .filter(|_| self.drag_surface() == Some(root))
             .map(|drag| drag.pointer())
             .or_else(|| {
-                self.pointer_capture(id)
-                    .filter(|capture| capture.cancel_on_escape)
-                    .map(|capture| capture.id)
+                self.capture(id)
+                    .filter(|capture| capture.surface == root && capture.spec.cancel_on_escape)
+                    .map(|capture| capture.spec.id)
             });
         if let Some(pointer) = pointer {
             self.cancel_pointer(pointer, false);

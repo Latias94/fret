@@ -92,6 +92,78 @@ fn aspect_contained_hud_maps_points_and_routes_letterbox_to_the_scene() {
     ));
 }
 
+#[test]
+fn secondary_press_in_the_letterbox_cancels_the_captured_hud_gesture() {
+    use fret_core::{UiScalePolicy, UiScaleSnap, input::PointerCapture};
+
+    let mapping = UiScalePolicy::ContainAspect {
+        reference: [320.0, 180.0],
+    }
+    .resolve(
+        [800.0, 600.0],
+        1.0,
+        1.0,
+        UiScaleSnap::Continuous,
+        Default::default(),
+    );
+    let mut hud = Surface::new(PointerEvents::Auto);
+    let pointer = PointerId::Mouse;
+    let mut router = WorldPointerRouter::<usize>::new(pointer, 0);
+    let inside = mapping.physical_point([50.0, 10.0]);
+    let bar = [inside[0], 35.0];
+    let mut scene = Vec::new();
+    let mut points = Vec::new();
+    let mut route = |hud: &mut Surface, phase, point| {
+        router.route(
+            phase,
+            point,
+            ray(0.0),
+            None,
+            &[],
+            |target, event| match target {
+                Target::Hud => {
+                    let moved = matches!(event, InputEvent::PointerMove { .. });
+                    let response = hud.tree.dispatch_mapped_surface_pointer(
+                        hud.root,
+                        mapping,
+                        event,
+                        Default::default(),
+                    );
+                    if moved {
+                        points.push(response.target);
+                    }
+                    response.consumed
+                }
+                Target::Scene => {
+                    scene.push(event);
+                    true
+                }
+                Target::Panel(_) => unreachable!(),
+            },
+        )
+    };
+    assert_eq!(route(&mut hud, DOWN, inside), Some(Target::Hud));
+    assert!(hud.tree.capture_pointer(PointerCapture {
+        id: pointer,
+        button: PointerButton::Primary,
+        target: hud.root,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    }));
+    assert_eq!(route(&mut hud, MOVE, bar), Some(Target::Hud));
+    for phase in [
+        PointerPhase::Down(PointerButton::Secondary),
+        PointerPhase::Up(PointerButton::Secondary),
+        UP,
+    ] {
+        assert_eq!(route(&mut hud, phase, bar), Some(Target::Hud));
+        assert_eq!(hud.tree.pointer_capture(pointer), None);
+    }
+    assert_eq!(points, [Some(hud.root)]);
+    assert!(scene.is_empty());
+    assert!(hud.actions().is_empty());
+}
+
 fn surface(z: f32) -> UiSurface {
     UiSurface::WorldSpace3D {
         width: 100.0,

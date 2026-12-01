@@ -108,21 +108,39 @@ fn rotated_inner_scroller_claims_a_mapped_touch_before_its_horizontal_parent() {
 }
 
 #[test]
-fn column_reverse_uses_taffys_negative_scroll_origin() {
+fn column_reverse_uses_negative_offsets_for_wheel_drag_inertia_and_reveal() {
     let mut tree = UiTree::new();
     let root = viewport(&mut tree, 60.0, 80.0);
     tree.node_mut(root)
         .unwrap()
         .edit_style(|s| s.flex_direction = fret_core::layout::FlexDirection::ColumnReverse)
         .unwrap();
-    let child = tree
-        .spawn_child(root, NodeKind::Box, box_size(60.0, 160.0))
+    tree.spawn_child(root, NodeKind::Box, box_size(60.0, 80.0))
+        .unwrap();
+    let end = tree
+        .spawn_child(root, NodeKind::Box, box_size(60.0, 80.0))
         .unwrap();
     layout(&mut tree);
     assert_eq!(tree.scroll_limit(root), [0.0, -80.0]);
+    assert_eq!(tree.visual_bounds(end).unwrap().y, -80.0);
+    let wheel =
+        PointerPhase::Wheel([0.0, -25.0], Modifiers::default()).at(PointerId::Mouse, [8.0, 20.0]);
+    assert!(tree.dispatch(root, wheel, Default::default()).consumed);
+    assert_eq!(tree.scroll_offset(root), [0.0, -25.0]);
+
+    assert!(tree.set_scroll_offset(root, [0.0; 2]));
+    swipe(&mut tree, root, &[20.0, 35.0, 55.0]);
+    assert_eq!(tree.scroll_offset(root), [0.0, -35.0]);
+    assert!(tree.tick_animations(0.03));
+    assert!((-80.0..-35.0).contains(&tree.scroll_offset(root)[1]));
+
+    assert!(tree.set_scroll_offset(root, [0.0; 2]));
+    assert!(tree.scroll_into_view(root, end));
+    assert_eq!(tree.scroll_offset(root), [0.0, -80.0]);
+    assert_eq!(tree.visual_bounds(end).unwrap().y, 0.0);
+    assert!(tree.set_scroll_offset(root, [0.0; 2]));
     assert!(tree.set_scroll_offset(root, [0.0, -120.0]));
     assert_eq!(tree.scroll_offset(root), [0.0, -80.0]);
-    assert_eq!(tree.visual_bounds(child).unwrap().y, 0.0);
 }
 
 #[test]

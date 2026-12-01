@@ -153,6 +153,15 @@ impl UiBlueprint {
             if is_local(&local) { (local, PathOrigin::Local) } else { (Cow::Borrowed(name), PathOrigin::Host) }
         };
     }
+
+    pub(crate) fn attach_error_source(&self, error: BlueprintError) -> BlueprintError {
+        if error.diagnostics.is_empty()
+            && let Some(source) = self.source_snapshots.get(error.span.file_id as usize)
+        {
+            return error.with_source(Arc::clone(source));
+        }
+        error
+    }
 }
 pub(crate) type Parsed<T> = Result<T, BlueprintError>;
 accessors! {

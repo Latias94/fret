@@ -1,7 +1,7 @@
 //! The node-local part of layout, presentation, and interaction eligibility.
 
 use crate::{
-    NodeId, NodeKind, PointerEvents, PseudoState, UiTree,
+    NodeId, PointerEvents, PseudoState, UiTree,
     behaviors::{Interaction, LayerKind},
     layout::Display,
     semantics::SemanticsFlags as Flags,
@@ -126,11 +126,5 @@ impl UiTree {
         self.focused() == Some(id)
             && self.selection_edit(id).is_some()
             && self.can_interact_in(root, id, Interaction::Read)
-    }
-
-    pub(crate) fn text_is_painted(&self, id: NodeId) -> bool {
-        self.kind(id)
-            .is_some_and(|kind| matches!(kind, NodeKind::Text(_) | NodeKind::RichText(_)))
-            && self.eligibility(id).is_painted()
     }
 }

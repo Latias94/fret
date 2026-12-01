@@ -12,7 +12,7 @@ workspace = true
 [features]
 default = []
 allocations = ["dep:allocation-counter"]
-golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:serde_json", "dep:wgpu"]
+golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:wgpu"]
 widgets = ["dep:fret-widgets"]
 
 [dependencies]
@@ -24,7 +24,6 @@ fret-wgpu = { workspace = true, optional = true }
 fret-widgets = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
-serde_json = { version = "1", optional = true }
 thiserror.workspace = true
 ttf-noto-sans.workspace = true
 wgpu = { workspace = true, optional = true }

@@ -93,62 +93,92 @@ struct FamilyChain {
     resolved_revision: Option<u64>,
 }
 
-#[derive(Default)]
-pub(super) struct RegionalFallbacks([FamilyChain; 4]);
+impl FamilyChain {
+    fn set_preferred(&mut self, families: &[&str]) -> bool {
+        if self
+            .preferred
+            .iter()
+            .map(SmolStr::as_str)
+            .eq(families.iter().copied())
+        {
+            return false;
+        }
+        self.preferred.clear();
+        self.preferred
+            .extend(families.iter().copied().map(SmolStr::new));
+        true
+    }
 
-impl RegionalFallbacks {
     fn available(
         &mut self,
-        locale: CjkLocale,
+        defaults: &[&str],
         fonts: &mut Collection,
         revision: u64,
     ) -> &[SmolStr] {
-        let chain = &mut self.0[locale as usize];
-        if chain.resolved_revision != Some(revision) {
-            chain.available.clear();
-            let names = chain.preferred.iter().map(SmolStr::as_str);
-            for name in names.chain(locale.defaults().iter().copied()) {
+        if self.resolved_revision != Some(revision) {
+            self.available.clear();
+            let names = self.preferred.iter().map(SmolStr::as_str);
+            for name in names.chain(defaults.iter().copied()) {
                 let Some(family) = fonts.family_by_name(name) else {
                     continue;
                 };
                 let name = SmolStr::new(family.name());
-                if !family.fonts().is_empty() && !chain.available.contains(&name) {
-                    chain.available.push(name);
+                if !family.fonts().is_empty() && !self.available.contains(&name) {
+                    self.available.push(name);
                 }
             }
-            chain.resolved_revision = Some(revision);
+            self.resolved_revision = Some(revision);
         }
-        &chain.available
+        &self.available
     }
+}
+
+#[derive(Default)]
+pub(super) struct FontFallbacks {
+    regional: [FamilyChain; 4],
+    general: FamilyChain,
 }
 
 impl TextLayoutCache {
     /// Sets the ordered family names to try before the built-in choices for this region.
     /// Names can be supplied before registration. An empty slice restores the built-in order.
     ///
-    /// For CJK graphemes the shaper inserts these families at the first `sans-serif` in
-    /// the authored stack, or after the authored stack if it has no `sans-serif`.
-    /// Other graphemes use the original stack in the same paragraph.
+    /// For CJK graphemes these names take precedence over the general fallback stack.
     pub fn set_fallback_families(&mut self, locale: CjkLocale, families: &[&str]) {
-        let preferred = &mut self.shaper.fallbacks.0[locale as usize].preferred;
-        if preferred
-            .iter()
-            .map(SmolStr::as_str)
-            .eq(families.iter().copied())
-        {
-            return;
+        if self.shaper.fallbacks.regional[locale as usize].set_preferred(families) {
+            self.shaper.bump_font_revision();
         }
-        preferred.clear();
-        preferred.extend(families.iter().copied().map(SmolStr::new));
-        self.shaper.bump_font_revision();
     }
 
     /// Lists the available regional families in shaping order. Aliases resolve to one family.
     pub fn fallback_families(&mut self, locale: CjkLocale) -> impl ExactSizeIterator<Item = &str> {
         let shaper = &mut self.shaper;
+        shaper.fallbacks.regional[locale as usize]
+            .available(
+                locale.defaults(),
+                &mut shaper.fonts.collection,
+                shaper.font_db_rev,
+            )
+            .iter()
+            .map(SmolStr::as_str)
+    }
+
+    /// Sets the ordered fallback names before the first `sans-serif`, `system-ui`, or
+    /// `ui-sans-serif` in the authored font stack, or appends them if none is present.
+    /// Names can be set before registration. An empty slice clears the general fallbacks.
+    pub fn set_default_fallback_families(&mut self, families: &[&str]) {
+        if self.shaper.fallbacks.general.set_preferred(families) {
+            self.shaper.bump_font_revision();
+        }
+    }
+
+    /// Lists the available general fallback names in shaping order.
+    pub fn default_fallback_families(&mut self) -> impl ExactSizeIterator<Item = &str> {
+        let shaper = &mut self.shaper;
         shaper
             .fallbacks
-            .available(locale, &mut shaper.fonts.collection, shaper.font_db_rev)
+            .general
+            .available(&[], &mut shaper.fonts.collection, shaper.font_db_rev)
             .iter()
             .map(SmolStr::as_str)
     }
@@ -163,11 +193,16 @@ impl TextShaper {
         quantize: bool,
     ) -> RangedBuilder<'a, Brush> {
         let language = style.locale.and_then(|tag| tag.parse::<Language>().ok());
-        let available = match language.and_then(CjkLocale::from_language) {
-            Some(locale) if !text.is_ascii() => {
-                self.fallbacks
-                    .available(locale, &mut self.fonts.collection, self.font_db_rev)
-            }
+        let general =
+            self.fallbacks
+                .general
+                .available(&[], &mut self.fonts.collection, self.font_db_rev);
+        let regional = match language.and_then(CjkLocale::from_language) {
+            Some(locale) if !text.is_ascii() => self.fallbacks.regional[locale as usize].available(
+                locale.defaults(),
+                &mut self.fonts.collection,
+                self.font_db_rev,
+            ),
             _ => &[],
         };
         let mut builder = self
@@ -175,9 +210,35 @@ impl TextShaper {
             .ranged_builder(&mut self.fonts, text, scale, quantize);
         let authored = style.font_family.as_str();
         builder.push_default(StyleProperty::Locale(language));
-        builder.push_default(StyleProperty::FontFamily(authored.into()));
-        if !available.is_empty() {
-            apply_regional_families(&mut builder, text, authored, available);
+        if general.is_empty() && regional.is_empty() {
+            builder.push_default(StyleProperty::FontFamily(authored.into()));
+            return builder;
+        }
+        let mut families: SmallVec<[_; 8]> = FontFamilyName::parse_css_list(authored)
+            .map_while(Result::ok)
+            .collect();
+        // Fontique tries every family in a generic before consulting script fallbacks.
+        let slot = families
+            .iter()
+            .position(|name| {
+                matches!(
+                    name,
+                    FontFamilyName::Generic(
+                        GenericFamily::SansSerif
+                            | GenericFamily::SystemUi
+                            | GenericFamily::UiSansSerif
+                    )
+                )
+            })
+            .unwrap_or(families.len());
+        families.insert_many(slot, general.iter().map(|name| FontFamilyName::named(name)));
+        builder.push_default(StyleProperty::FontFamily(families.as_slice().into()));
+        if !regional.is_empty() {
+            families.insert_many(
+                slot,
+                regional.iter().map(|name| FontFamilyName::named(name)),
+            );
+            apply_regional_families(&mut builder, text, &families);
         }
         builder
     }
@@ -186,51 +247,34 @@ impl TextShaper {
 fn apply_regional_families(
     builder: &mut RangedBuilder<'_, Brush>,
     text: &str,
-    authored: &str,
-    available: &[SmolStr],
+    families: &[FontFamilyName<'_>],
 ) {
-    // Fontique tries every family in a generic before consulting its script fallback map.
-    // Amortize family resolution across contiguous CJK graphemes, including their selectors.
-    let mut families: SmallVec<[_; 8]> = FontFamilyName::parse_css_list(authored)
-        .map_while(Result::ok)
-        .collect();
-    let slot = families
-        .iter()
-        .position(|name| *name == FontFamilyName::Generic(GenericFamily::SansSerif))
-        .unwrap_or(families.len());
-    families.insert_many(
-        slot,
-        available.iter().map(|name| FontFamilyName::named(name)),
-    );
-
     let mut graphemes = text.grapheme_indices(true);
     while let Some((start, _)) = graphemes.find(|(_, g)| is_cjk_grapheme(g)) {
         let end = graphemes
             .find(|(_, g)| !is_cjk_grapheme(g))
             .map_or(text.len(), |(i, _)| i);
-        builder.push(
-            StyleProperty::FontFamily(families.as_slice().into()),
-            start..end,
-        );
+        builder.push(StyleProperty::FontFamily(families.into()), start..end);
     }
 }
 
 /// Keep selectors and combining marks with the base that requested the regional font.
 fn is_cjk_grapheme(grapheme: &str) -> bool {
     grapheme.chars().next().is_some_and(|ch| {
-        !ch.is_ascii()
-            && ScriptWithExtensions::new()
-                .get_script_extensions_val(ch)
-                .iter()
-                .any(|script| {
-                    matches!(
-                        script,
-                        Script::Han
-                            | Script::Hiragana
-                            | Script::Katakana
-                            | Script::Hangul
-                            | Script::Bopomofo
-                    )
-                })
+        matches!(ch, '\u{3000}'..='\u{303f}' | '\u{ff01}'..='\u{ff60}' | '\u{fe30}'..='\u{fe4f}')
+            || !ch.is_ascii()
+                && ScriptWithExtensions::new()
+                    .get_script_extensions_val(ch)
+                    .iter()
+                    .any(|script| {
+                        matches!(
+                            script,
+                            Script::Han
+                                | Script::Hiragana
+                                | Script::Katakana
+                                | Script::Hangul
+                                | Script::Bopomofo
+                        )
+                    })
     })
 }

@@ -1081,12 +1081,18 @@ accessors! {
     /// For delta tracking, compile with `custom_tags` and enable [`MountOptions::track_changes`]
     /// on [`CompiledModule::mount`].
     pub fn mount_blueprint_with_tags(tree: &mut UiTree, store: &mut DataStore, blueprint: UiBlueprint,
-        template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec]) -> Result<MountedBlueprint> =
-        mount_internal(tree, store, Arc::new(blueprint), template, MountOptions { namespace, ..Default::default() }, custom_tags, None).map_err(Into::into);
+        template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec]) -> Result<MountedBlueprint> = {
+        let source = Arc::new(blueprint);
+        mount_internal(tree, store, Arc::clone(&source), template, MountOptions { namespace, ..Default::default() }, custom_tags, None)
+            .map_err(|error| source.attach_error_source(error.into()))
+    };
     /// Applies a validated source change in place, preserving surviving node identities.
     pub fn patch_blueprint(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
-        blueprint: UiBlueprint) -> Result<()> =
-        patch_draft(tree, store, mounted, Arc::new(blueprint), None, &FxHashSet::default()).map_err(Into::into);
+        blueprint: UiBlueprint) -> Result<()> = {
+        let source = Arc::new(blueprint);
+        patch_draft(tree, store, mounted, Arc::clone(&source), None, &FxHashSet::default())
+            .map_err(|error| source.attach_error_source(error.into()))
+    };
 }
 
 accessors! {
@@ -1202,9 +1208,10 @@ fn sync_event(tree: &mut UiTree, id: NodeId, event: &EventConfig, old: Option<&E
 
 impl UiBlueprint {
     pub fn compile(self, custom_tags: &[CustomTagSpec]) -> Result<Arc<CompiledModule>> {
-        CompiledModule::lower(Arc::new(self), custom_tags, None)
+        let source = Arc::new(self);
+        CompiledModule::lower(Arc::clone(&source), custom_tags, None)
             .map(Arc::new)
-            .map_err(Into::into)
+            .map_err(|error| source.attach_error_source(error.into()))
     }
 }
 
@@ -1234,7 +1241,8 @@ impl CompiledModule {
         template: &str,
         options: MountOptions,
     ) -> Result<MountedBlueprint> {
-        mount_compiled(tree, store, self.clone(), template, options).map_err(Into::into)
+        mount_compiled(tree, store, self.clone(), template, options)
+            .map_err(|error| self.source.attach_error_source(error.into()))
     }
 }
 

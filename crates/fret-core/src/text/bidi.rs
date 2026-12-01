@@ -279,6 +279,20 @@ fn is_number(token: &str) -> bool {
     fn digits(s: &str) -> bool {
         !s.is_empty() && s.chars().all(decimal_digit)
     }
+    fn integer(s: &str, decimal: Option<char>) -> bool {
+        let Some(separator) = s.chars().find(|ch| matches!(ch, '.' | ',' | '\u{66c}')) else {
+            return digits(s);
+        };
+        if Some(separator) == decimal {
+            return false;
+        }
+        let (first, groups) = s.split_once(separator).expect("known separator");
+        digits(first)
+            && first.chars().count() <= 3
+            && groups
+                .split(separator)
+                .all(|group| digits(group) && group.chars().count() == 3)
+    }
     let mut mantissa = unsigned(token.strip_suffix(['%', '\u{66a}']).unwrap_or(token));
     if let Some((base, exponent)) = mantissa.split_once(['e', 'E']) {
         if !digits(unsigned(exponent)) {
@@ -286,20 +300,18 @@ fn is_number(token: &str) -> bool {
         }
         mantissa = base;
     }
-    let integer = if let Some((integer, fraction)) = mantissa.rsplit_once(['.', ',', '\u{66b}']) {
-        if !digits(fraction) {
-            return false;
-        }
-        if integer.is_empty() {
-            return true;
-        }
-        integer
-    } else {
-        mantissa
+    if integer(mantissa, None) {
+        return true;
+    }
+    let Some((index, decimal)) = mantissa
+        .char_indices()
+        .rfind(|&(_, ch)| matches!(ch, '.' | ',' | '\u{66b}'))
+    else {
+        return false;
     };
-    let mut groups = integer.split(['.', ',', '\u{66c}']);
-    groups.next().is_some_and(digits)
-        && groups.all(|group| digits(group) && group.chars().count() == 3)
+    let whole = &mantissa[..index];
+    digits(&mantissa[index + decimal.len_utf8()..])
+        && (whole.is_empty() || integer(whole, Some(decimal)))
 }
 
 #[cfg(test)]
@@ -382,6 +394,23 @@ mod tests {
             map.text(),
             format!("מספר{LRI}-12.5{PDI} ואז:{LRI}/tmp/x{PDI}. مرحبا{LRI}+٣٫٥{PDI}")
         );
+    }
+
+    #[test]
+    fn number_delimiters_must_form_consistent_groups() {
+        for token in ["1.234.567", "1,234,567", "1.234,5", "1,234.5", "١٬٢٣٤٫٥"] {
+            assert!(is_number(token), "{token}");
+        }
+        for token in [
+            "1.234.5",
+            "1,234,5",
+            "1.234,567٫8",
+            "1٬234.567,8",
+            "1٫234٫5",
+        ] {
+            assert!(!is_number(token), "{token}");
+        }
+        assert!(BidiMap::for_text("בד 1.234.5 גד", Rtl, &[]).is_none());
     }
 
     #[test]

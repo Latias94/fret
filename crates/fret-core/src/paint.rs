@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, ClipShape, DrawCmd, DrawList, Icon, Isolation,
+    Affine2d, BlendMode, BorderWidths, ClipShape, DrawCmd, DrawList, Icon, Isolation, PixelSnap,
     QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
@@ -13,7 +13,7 @@ use crate::behaviors::LayerKind;
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
-use crate::{NodeId, NodeKind, UiTree};
+use crate::{NodeId, NodeKind, SurfaceMapping, UiTree};
 
 mod isolation;
 use isolation::Footprints;
@@ -229,6 +229,8 @@ fn extract(
     mut overlay: Option<&mut dyn PaintOverlay>,
 ) {
     out.clear();
+    let mapping = tree.surface_mapping(root);
+    let scale_factor = mapping.map_or(scale_factor, SurfaceMapping::scale);
     text_cache.bind_tree(tree, scale_factor);
     out.set_font_scope(text_cache.font_scope());
     let PaintCache {
@@ -247,20 +249,17 @@ fn extract(
     let order = &order.nodes;
     scopes.clear();
     footprints.clear();
+    let root_font_size = tree.layout_font_size(root);
     let plain_snap = tree.clip_snap(root, Affine2d::IDENTITY);
-    let mapped_clip = tree
-        .surface_mapping(root)
-        .filter(|map| map.has_letterbox())
-        .map(|map| {
-            let physical = map.physical_content_rect();
-            out.push_transform(
-                Affine2d::translation([physical.x / map.scale(), physical.y / map.scale()])
-                    .matrix(),
-            );
-            let shape = ClipShape::rect(map.letterbox_clip());
-            out.push(PushClip(shape));
-            shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY)
-        });
+    let mapped_clip = mapping.filter(|map| map.has_letterbox()).map(|map| {
+        let physical = map.physical_content_rect();
+        out.push_transform(
+            Affine2d::translation([physical.x / map.scale(), physical.y / map.scale()]).matrix(),
+        );
+        let shape = ClipShape::rect(map.letterbox_clip());
+        out.push(PushClip(shape));
+        shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY)
+    });
     let has_transforms = tree.has_visual_transforms();
     let plain_geometry = !has_transforms && overlay.is_none();
     let styles = &tree.styles;
@@ -359,7 +358,7 @@ fn extract(
                             tree,
                             root,
                             (id, bounds),
-                            (content, scale_factor, plain_snap),
+                            (content, scale_factor, root_font_size, plain_snap),
                             opacity,
                             out,
                         );
@@ -371,7 +370,8 @@ fn extract(
                         root,
                         id,
                         (&style, bounds, opacity, true),
-                        (&mut *text_cache, scale_factor),
+                        (&mut *text_cache, scale_factor, root_font_size),
+                        || plain_snap,
                         out,
                     );
                 }
@@ -478,19 +478,28 @@ fn extract(
         } else {
             false
         };
+        let text_snap = || tree.clip_snap(root, world);
         if visible
             || visible_stroke
             || hidden_text
-                && active_clip
-                    .is_none_or(|clip| text_cache.may_paint(tree, id, offset, clip, scale_factor))
+                && active_clip.is_none_or(|clip| {
+                    text_cache.may_paint(
+                        tree,
+                        (id, bounds),
+                        offset,
+                        clip,
+                        (scale_factor, root_font_size, text_snap()),
+                    )
+                })
         {
-            let text = (&mut *text_cache, scale_factor);
+            let text = (&mut *text_cache, scale_factor, root_font_size);
             paint_node(
                 tree,
                 root,
                 id,
                 (&style, bounds, opacity, visible),
                 text,
+                text_snap,
                 out,
             );
         }
@@ -637,7 +646,8 @@ fn paint_node(
     root: NodeId,
     id: NodeId,
     (style, bounds, opacity, visible): (&PaintStyle<'_>, Rect, f32, bool),
-    (text_cache, scale): (&mut TextLayoutCache, f32),
+    (text_cache, scale, root_font_size): (&mut TextLayoutCache, f32, f32),
+    text_snap: impl FnOnce() -> Option<PixelSnap>,
     out: &mut DrawList,
 ) {
     if visible && paints_backdrop(tree, id, style.backdrop_blur) {
@@ -671,7 +681,7 @@ fn paint_node(
             tree,
             root,
             (id, bounds),
-            (content, scale, tree.text_snap(id)),
+            (content, scale, root_font_size, text_snap()),
             opacity,
             out,
         );

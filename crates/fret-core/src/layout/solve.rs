@@ -229,20 +229,29 @@ impl ResolvedStyles {
             .or_insert_with(|| (Size::NONE, base.clone()));
         if *previous != caps {
             *previous = caps;
-            style.max_size = base.max_size.zip_map(caps, constrain);
-            style.min_size = base.min_size.zip_map(caps, |min, cap| {
-                if min.is_auto() {
-                    min
-                } else {
-                    constrain(min, cap)
-                }
-            });
+            (style.min_size, style.max_size) = cap_sizes(base, caps);
         }
     }
 
     pub(super) fn popup_style(&self, node: NodeId) -> Option<&Style> {
         self.popups.get(node).map(|(_, style)| style)
     }
+}
+
+pub(super) fn cap_sizes(
+    base: &Style,
+    caps: Size<Option<f32>>,
+) -> (Size<LengthPercentageAuto>, Size<LengthPercentageAuto>) {
+    (
+        base.min_size.zip_map(caps, |min, cap| {
+            if min.is_auto() {
+                min
+            } else {
+                constrain(min, cap)
+            }
+        }),
+        base.max_size.zip_map(caps, constrain),
+    )
 }
 
 fn constrain(authored: LengthPercentageAuto, cap: Option<f32>) -> LengthPercentageAuto {

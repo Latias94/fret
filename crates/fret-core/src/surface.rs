@@ -218,6 +218,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_size_and_non_finite_inputs_keep_the_mapping_invertible() {
+        for policy in [
+            UiScalePolicy::NativeDpi,
+            UiScalePolicy::MatchReference {
+                reference: [0.0, f32::NAN],
+                match_height: f32::NAN,
+            },
+            UiScalePolicy::ContainAspect {
+                reference: [f32::NAN, 0.0],
+            },
+        ] {
+            for attachment in [[0.0; 2], [f32::NAN, 0.0], [0.0, 120.0], [200.0, 120.0]] {
+                let mapping = policy.resolve(
+                    attachment,
+                    f32::NAN,
+                    f32::NAN,
+                    UiScaleSnap::Integer,
+                    Edges {
+                        top: f32::NAN,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(mapping.dpi(), 1.0);
+                assert!(mapping.scale().is_finite() && mapping.scale() > 0.0);
+                let rect = mapping.physical_content_rect();
+                assert!(mapping.viewport().size.into_iter().all(f32::is_finite));
+                assert_eq!(mapping.viewport().safe_area.top, 0.0);
+                let origin = [rect.x, rect.y];
+                assert_eq!(mapping.logical_point(origin), [0.0; 2]);
+                assert_eq!(mapping.physical_point([0.0; 2]), origin);
+                assert_eq!(mapping.hit_point([f32::NAN, rect.y]), None);
+                if rect.width == 0.0 || rect.height == 0.0 {
+                    assert_eq!(mapping.hit_point(origin), None);
+                } else {
+                    assert_eq!(mapping.hit_point(origin), Some([0.0; 2]));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn integer_containment_fits_without_changing_dpi_or_safe_inset_units() {
         let mapping = UiScalePolicy::ContainAspect {
             reference: [320.0, 180.0],

@@ -75,7 +75,4 @@ For grids registered in one `GridMounts`, call `GridMounts::apply_drop` with the
 origin and destination root nodes.
 
 Registry image comparisons are opt-in with the `registry-goldens` feature.
-A `.pixels.json` file next to a golden PNG lists changed pixels as pairs of
-zero-based row-major indices and RGBA bytes. The comparator applies those
-overrides to the fixture before comparing the entire image. Running with
-`FRET_UPDATE_GOLDENS=1` refreshes an existing override file against its base PNG.
+Set `FRET_UPDATE_GOLDENS=1` when running the registry tests to refresh the golden PNGs.

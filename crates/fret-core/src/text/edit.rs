@@ -197,10 +197,6 @@ impl UiTree {
         true
     }
 
-    pub(super) fn visible_placeholder(&self, id: NodeId) -> Option<&str> {
-        super::TextPresentation::placeholder(self.text_edit(id), self.authored_semantics(id))
-    }
-
     accessors! {
         /// Enables editing on focus for a plain-text node.
         pub fn set_text_input(&mut self, id: NodeId, config: Option<TextEditConfig>) -> () = {

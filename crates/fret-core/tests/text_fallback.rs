@@ -218,3 +218,98 @@ fn names_follow_font_registration_collection_clear_and_reregistration() {
     assert_eq!(fonts.family_id("Fret Atlas CJK"), Some(family));
     assert_eq!(cache.fallback_families(CjkLocale::Ko).len(), 0);
 }
+
+#[test]
+fn regional_font_run_includes_cjk_and_fullwidth_punctuation() {
+    use fret_core::{
+        layout::{LayoutPass, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::RichText,
+    };
+    use fret_render::{DrawCmd, DrawList};
+
+    let phrase = "错误：无法保存，请重试！。︱";
+    let mut cache = TextLayoutCache::new();
+    // Use two distinguishable faces with deterministic coverage in all three punctuation blocks.
+    let (generic_id, _) = register(&mut cache, "Generic CJK", font_test_data::LAST_RESORT_HE);
+    let (_, regional) = register(&mut cache, "Regional CJK", font_test_data::LAST_RESORT_HE);
+    cache.set_fallback_families(CjkLocale::ZhHans, &["Regional CJK"]);
+
+    let mut tree = UiTree::new();
+    tree.set_root_language(Direction::Ltr, Some("zh-Hans".into()));
+    let root = tree.spawn(
+        NodeKind::RichText(Arc::new(RichText {
+            text: phrase.into(),
+            ..Default::default()
+        })),
+        NodeStyle::default(),
+    );
+    let mut list = DrawList::new();
+    let mut paint = PaintCache::new();
+    for (generic, name) in [
+        (GenericFamily::SansSerif, "sans-serif"),
+        (GenericFamily::SystemUi, "system-ui"),
+        (GenericFamily::UiSansSerif, "ui-sans-serif"),
+    ] {
+        cache
+            .font_collection_mut()
+            .set_generic_families(generic, [generic_id].into_iter());
+        tree.node_mut(root)
+            .unwrap()
+            .set_text_style(Some(
+                TextStyle::default().with(|style| style.font_family = name.into()),
+            ))
+            .unwrap();
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([1_000.0, 80.0])).with_text(&mut cache, 1.0),
+        );
+        extract_draw_list(&tree, root, &mut cache, &mut paint, 1.0, &mut list);
+        assert_eq!(
+            list.commands()
+                .iter()
+                .filter(|cmd| matches!(cmd, DrawCmd::GlyphRun { .. }))
+                .count(),
+            1,
+            "{name}"
+        );
+        assert_eq!(list.glyphs().len(), phrase.chars().count());
+        assert!(list.glyphs().iter().all(|glyph| glyph.key.glyph_id != 0
+            && cache.font(glyph.key.font_id).unwrap().face.data.id() == regional));
+    }
+}
+
+#[test]
+fn general_fallback_order_respects_authored_faces_and_the_cjk_region() {
+    let mut cache = TextLayoutCache::new();
+    let node = text_node();
+    cache.set_default_fallback_families(&["Preferred", "Alternate"]);
+    assert_eq!(cache.default_fallback_families().len(), 0);
+    let (base, _) = register(&mut cache, "Base", AHEM);
+    let (_, alternate) = register(&mut cache, "Alternate", AHEM);
+    let (_, preferred) = register(&mut cache, "Preferred", AHEM);
+    let (_, brand) = register(&mut cache, "Brand", AHEM);
+    let (_, regional) = register(&mut cache, "Noto Sans CJK JP", CJK);
+    cache
+        .font_collection_mut()
+        .set_generic_families(GenericFamily::SystemUi, [base].into_iter());
+
+    assert!(
+        cache
+            .default_fallback_families()
+            .eq(["Preferred", "Alternate"])
+    );
+    assert_eq!(faces(&mut cache, node, "A", "system-ui", None), [preferred]);
+    assert_eq!(
+        faces(&mut cache, node, "A", "Brand, system-ui", None),
+        [brand]
+    );
+    assert_eq!(
+        faces(&mut cache, node, "A一", "system-ui", Some("ja")),
+        [preferred, regional]
+    );
+
+    cache.set_default_fallback_families(&["Alternate", "Preferred"]);
+    assert_eq!(faces(&mut cache, node, "A", "system-ui", None), [alternate]);
+    cache.set_default_fallback_families(&[]);
+    assert_eq!(cache.default_fallback_families().len(), 0);
+}

@@ -444,3 +444,53 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
     pool.reconcile(&mut tree, [rows[0].clone()], |_, _| {});
     assert_eq!(tree.node_for_semantics_id(returned_id), None);
 }
+
+#[test]
+fn rebinding_a_recycled_slot_revokes_actionable_descendant_ids_before_binding() {
+    use fret_core::{ActionId, UiAction, semantics::SemanticsActions};
+
+    let mut tree = UiTree::new();
+    let mut pool = NodePool::default();
+    pool.reconcile(&mut tree, ['A'], |_, _| {});
+    let slot = pool.get(&'A').unwrap();
+    let cell = tree
+        .spawn_child(slot, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let button = tree
+        .spawn_child(cell, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.node_mut(button)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
+        .unwrap();
+    tree.set_click_action(button, Some(ActionId(1)));
+    let before = tree.semantics_id(button);
+    assert_eq!(tree.node_for_semantics_id(before), Some(button));
+
+    pool.reconcile(&mut tree, ['B'], |tree, change| {
+        assert!(matches!(
+            change,
+            PoolChange::Bind {
+                previous: Some('A'),
+                ..
+            }
+        ));
+        assert_eq!(tree.node_for_semantics_id(before), None);
+        tree.set_click_action(button, Some(ActionId(2)));
+    });
+    assert_eq!(pool.get(&'B'), Some(slot));
+    assert_eq!(tree.children(cell), [button]);
+    assert_eq!(tree.node_for_semantics_id(before), None);
+    let after = tree.semantics_id(button);
+    assert_ne!(before, after);
+    let target = tree.node_for_semantics_id(after).unwrap();
+    assert!(tree.semantic_action_allowed(slot, target, SemanticsActions::ACTIVATE));
+    assert!(tree.activate_semantic(slot, target));
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::Trigger {
+            action: ActionId(2),
+            ..
+        }]
+    ));
+}

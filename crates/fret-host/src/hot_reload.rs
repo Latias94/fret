@@ -83,7 +83,7 @@ impl LiveBlueprint {
 
     /// Reloads the existing mount in place. `surface` is the root passed to frame extraction.
     /// Source errors publish a passive banner and leave the mount and its editing state intact.
-    /// An applied save clears the banner. Pending assets and patch errors keep it visible.
+    /// An applied save clears the banner. Pending assets keep the current banner visible.
     pub fn reload(
         &mut self,
         provider: &mut dyn AssetProvider,
@@ -100,21 +100,26 @@ impl LiveBlueprint {
             provider,
             uris: &mut self.candidate,
         };
-        let blueprint =
-            match load_blueprint_with_sources(&mut attempt, &self.root, &mut self.sources) {
-                Ok(LoadOutcome::Ready(blueprint)) => blueprint,
-                Ok(LoadOutcome::Pending { .. }) => return Ok(ReloadOutcome::Pending),
-                Err(error) => {
-                    if let Some(diagnostic) = error.diagnostics.first() {
-                        self.banner.publish(tree, surface, diagnostic)?;
-                    }
-                    return Err(error.into());
+        let result = load_blueprint_with_sources(&mut attempt, &self.root, &mut self.sources)
+            .and_then(|outcome| match outcome {
+                LoadOutcome::Ready(blueprint) => {
+                    patch_blueprint(tree, store, mounted, blueprint)?;
+                    Ok(ReloadOutcome::Applied)
                 }
-            };
-        patch_blueprint(tree, store, mounted, blueprint)?;
-        self.mounted = std::mem::take(&mut self.candidate);
-        self.clear_banner(tree);
-        Ok(ReloadOutcome::Applied)
+                LoadOutcome::Pending { .. } => Ok(ReloadOutcome::Pending),
+            });
+        match result {
+            Ok(ReloadOutcome::Applied) => {
+                self.mounted = std::mem::take(&mut self.candidate);
+                self.clear_banner(tree);
+                Ok(ReloadOutcome::Applied)
+            }
+            Ok(ReloadOutcome::Pending) => Ok(ReloadOutcome::Pending),
+            Err(error) => {
+                self.banner.publish(tree, surface, &error)?;
+                Err(error.into())
+            }
+        }
     }
 
     /// Removes the banner when the caller stops live reloading or retires the mount.

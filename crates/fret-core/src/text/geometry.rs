@@ -26,15 +26,17 @@ impl TextPresentation {
         id: NodeId,
         links: &SlotMap<NodeId, NodeLinks>,
         semantics: &SparseSecondaryMap<NodeId, SemanticsNode>,
-        edits: &SparseSecondaryMap<NodeId, TextEditState>,
+        own: Option<&SemanticsNode>,
+        edit: Option<&TextEditState>,
     ) -> Self {
-        let config = edits.get(id).and_then(|edit| edit.config);
-        let secret = !semantics.is_empty()
-            && successors(Some(id), |&node| links.get(node)?.parent).any(|node| {
-                semantics
-                    .get(node)
-                    .is_some_and(|sem| sem.flags.contains(SemanticsFlags::SECRET))
-            });
+        let config = edit.and_then(|edit| edit.config);
+        let is_secret = |node: &SemanticsNode| node.flags.contains(SemanticsFlags::SECRET);
+        let secret = own.is_some_and(is_secret)
+            || !semantics.is_empty()
+                && successors(links.get(id).and_then(|link| link.parent), |&node| {
+                    links.get(node)?.parent
+                })
+                .any(|node| semantics.get(node).is_some_and(is_secret));
         let mask = secret.then(|| config.unwrap_or_default().mask);
         Self {
             mask: mask.map(|ch| {
@@ -63,7 +65,13 @@ impl TextPresentation {
 
 impl UiTree {
     pub(crate) fn text_presentation(&self, id: NodeId) -> TextPresentation {
-        TextPresentation::resolve(id, &self.links, &self.semantics, &self.text_edits)
+        TextPresentation::resolve(
+            id,
+            &self.links,
+            &self.semantics,
+            self.authored_semantics(id),
+            self.text_edit(id),
+        )
     }
 
     /// Overrides placement inside the content box. Clearing the override restores the control default.
@@ -88,10 +96,19 @@ impl UiTree {
     }
 
     pub fn text_vertical_align(&self, id: NodeId) -> TextVerticalAlign {
-        let button = self
-            .authored_semantics(id)
-            .filter(|_| self.children(id).is_empty());
-        TextVerticalAlign::resolve(self.text_alignments.get(id), self.text_edit(id), button)
+        self.text_alignment(id, self.text_edit(id), self.authored_semantics(id))
+    }
+
+    pub(crate) fn text_alignment(
+        &self,
+        id: NodeId,
+        edit: Option<&TextEditState>,
+        semantic: Option<&SemanticsNode>,
+    ) -> TextVerticalAlign {
+        TextVerticalAlign::resolve(self.text_alignments.get(id), edit, || {
+            semantic.is_some_and(|s| s.role == crate::semantics::SemanticsRole::Button)
+                && !self.has_layout_children(id)
+        })
     }
 
     pub(crate) fn text_snap(&self, id: NodeId) -> Option<PixelSnap> {
@@ -108,14 +125,13 @@ impl TextVerticalAlign {
     pub(crate) fn resolve(
         authored: Option<&Self>,
         edit: Option<&TextEditState>,
-        semantics: Option<&SemanticsNode>,
+        is_leaf_button: impl FnOnce() -> bool,
     ) -> Self {
         authored.copied().unwrap_or_else(|| {
             if edit
                 .and_then(TextEditState::config)
                 .is_some_and(|config| !config.multiline)
-                || semantics
-                    .is_some_and(|node| node.role == crate::semantics::SemanticsRole::Button)
+                || is_leaf_button()
             {
                 Self::Center
             } else {

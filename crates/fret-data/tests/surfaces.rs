@@ -1,4 +1,4 @@
-use fret_core::layout::{LayoutPass, RootSizing, ViewportMetrics};
+use fret_core::layout::{FlexDirection, LayoutPass, RootSizing, ViewportMetrics};
 use fret_core::text::TextLayoutCache;
 use fret_core::{UiScalePolicy, UiScaleSnap, UiTree};
 use fret_data::frame::SurfaceFrameInput;
@@ -240,6 +240,72 @@ fn world_glyph_density_leaves_the_environment_unchanged() {
 }
 
 #[test]
+fn steady_surface_frames_and_environment_publication_do_not_allocate() {
+    use fret_core::{NodeKind, NodeStyle, paint::PaintCache};
+    use fret_data::frame::SurfaceFrame;
+    use fret_render::DrawList;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut store = DataStore::new();
+    let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
+    let mut draw_list = DrawList::new();
+    let viewport = ViewportMetrics::new([480.0, 240.0]);
+    let input = SurfaceFrameInput::new(root, viewport, 1.5, 0.0);
+    let mut environment = SurfaceEnvironment::new(viewport, 1.5, 1.5);
+    environment.color_scheme = Some(ColorScheme::Dark);
+    environment.high_contrast = true;
+    let mut step = |store: &mut DataStore| {
+        SurfaceFrame {
+            tree: &mut tree,
+            store,
+            text: &mut text,
+            paint_cache: &mut paint_cache,
+            draw_list: &mut draw_list,
+        }
+        .step(input, [], |_| {})
+        .unwrap()
+        .repainted
+    };
+    assert!(step(&mut store));
+    assert!(!step(&mut store));
+    assert_eq!(
+        allocation_counter::measure(|| {
+            for _ in 0..32 {
+                assert!(!step(&mut store));
+            }
+        })
+        .count_total,
+        0
+    );
+
+    // Metrics-only publication must leave the initial full preferences available to publish.
+    store.set_surface_environment(&tree, root, environment);
+    let revision = store.value_revision();
+    assert_eq!(
+        allocation_counter::measure(|| {
+            for _ in 0..32 {
+                store.set_surface_environment(&tree, root, environment);
+                input.publish_metrics(&tree, &mut store);
+            }
+        })
+        .count_total,
+        0
+    );
+    assert_eq!(store.value_revision(), revision);
+
+    let scheme = store
+        .surface_environment_path(tree.id(), root, "$env.color-scheme")
+        .unwrap();
+    assert!(store.set(scheme, "light".into()));
+    input.publish_metrics(&tree, &mut store);
+    assert_eq!(store.get(scheme), Some(&"light".into()));
+    store.set_surface_environment(&tree, root, environment);
+    assert_eq!(store.get(scheme), Some(&"dark".into()));
+}
+
+#[test]
 fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
     let program = parse_blueprint(
         r#"
@@ -255,7 +321,18 @@ fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
     for (sizing, expected) in [
         (RootSizing::Surface, [200.0, 100.0]),
         (RootSizing::Pane, [1.0, 100.0]),
-        (RootSizing::IntrinsicCrossFill, [200.0, 28.0]),
+        (
+            RootSizing::IntrinsicCrossFill {
+                axis: FlexDirection::Column,
+            },
+            [200.0, 28.0],
+        ),
+        (
+            RootSizing::IntrinsicCrossFill {
+                axis: FlexDirection::Row,
+            },
+            [44.0, 100.0],
+        ),
         (RootSizing::Intrinsic { max: None }, [44.0, 28.0]),
         (
             RootSizing::Intrinsic {
@@ -296,6 +373,73 @@ fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
         let bounds = tree.bounds(root).unwrap();
         assert_eq!([bounds.width, bounds.height], expected, "{sizing:?}");
     }
+}
+
+#[test]
+fn embedded_root_switches_between_pane_surface_and_intrinsic_constraints() {
+    use fret_core::{
+        NodeKind, NodeStyle,
+        layout::{EdgeInsets, Length},
+    };
+    use fret_render::Rect;
+
+    let program = parse_blueprint("template Content { box width=44 height=28; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let parent = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(172.0);
+            s.height = Length::Px(92.0);
+            s.padding = EdgeInsets::all(Length::Px(6.0));
+        }),
+    );
+    let child = program
+        .mount(&mut tree, &mut store, "Content", Default::default())
+        .unwrap()
+        .root();
+    tree.append_child(parent, child).unwrap();
+    tree.node_mut(child)
+        .unwrap()
+        .edit_style(|s| {
+            s.width = Length::Percent(100.0);
+            s.height = Length::Percent(100.0);
+        })
+        .unwrap();
+    let view = ViewportMetrics::new([200.0, 100.0]);
+    for (sizing, size) in [
+        (RootSizing::Pane, [160.0, 80.0]),
+        (RootSizing::Surface, [200.0, 100.0]),
+        (RootSizing::Intrinsic { max: None }, [44.0, 28.0]),
+        (
+            RootSizing::Intrinsic {
+                max: Some([38.0, 26.0]),
+            },
+            [38.0, 26.0],
+        ),
+        (RootSizing::Pane, [160.0, 80.0]),
+    ] {
+        tree.layout(LayoutPass::new(view).for_root(child, sizing));
+        assert_eq!(
+            tree.bounds(child),
+            Some(Rect::new(6.0, 6.0, size[0], size[1])),
+            "{sizing:?}"
+        );
+    }
+
+    tree.node_mut(child)
+        .unwrap()
+        .edit_style(|s| s.width = Length::Px(1.0))
+        .unwrap();
+    tree.node_mut(parent)
+        .unwrap()
+        .edit_style(|s| s.height = Length::Px(62.0))
+        .unwrap();
+    tree.layout(LayoutPass::new(view).for_root(child, RootSizing::Pane));
+    assert_eq!(tree.bounds(child), Some(Rect::new(6.0, 6.0, 1.0, 50.0)));
 }
 
 #[test]

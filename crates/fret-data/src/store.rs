@@ -2,7 +2,7 @@
 
 use crate::{
     SourceSpan,
-    environment::{METRIC_COUNT, NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
+    environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
     expr::{CompiledExpr as Expr, EvalScratch},
     i18n::Localizer,
     macros::{accessors, data_records},
@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
+    collections::{BTreeMap, BinaryHeap},
     fmt,
     iter::successors,
     mem,
@@ -427,6 +427,12 @@ impl Subscriptions {
     }
 }
 
+struct PublishedSurfaceEnvironment {
+    paths: [PathId; SURFACE_ENV_NAMES.len()],
+    last: Option<SurfaceEnvironment>,
+    preferences_published: bool,
+}
+
 /// Dense, interned values and their reactive graph.
 pub struct DataStore {
     id: StoreId,
@@ -434,7 +440,7 @@ pub struct DataStore {
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     input_stamps: FxHashMap<TreeId, TreeInput>,
-    surface_env: FxHashMap<(TreeId, NodeId), [PathId; SURFACE_ENV_NAMES.len()]>,
+    surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
     surface_removals: FxHashMap<TreeId, RemovalCursor>,
     local_edits: FxHashMap<PathId, LocalEdit>,
     scratch: EvalScratch,
@@ -447,7 +453,7 @@ pub struct DataStore {
 impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
-            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), surface_env: FxHashMap::default(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
+            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             state: StoreState {
@@ -476,15 +482,7 @@ impl DataStore {
         surface: NodeId,
         environment: SurfaceEnvironment,
     ) {
-        let paths = self.register_surface_environment(tree, surface);
-        self.set_environment_paths(
-            paths.into_iter().zip(
-                environment
-                    .metrics()
-                    .into_iter()
-                    .chain(environment.preferences()),
-            ),
-        );
+        self.publish_surface_environment(tree, surface, environment, true);
     }
 
     /// Publishes geometry while preserving the surface's existing preferences.
@@ -494,21 +492,49 @@ impl DataStore {
         surface: NodeId,
         environment: SurfaceEnvironment,
     ) {
-        let paths = self.register_surface_environment(tree, surface);
-        self.set_environment_paths(
-            paths[..METRIC_COUNT]
-                .iter()
-                .copied()
-                .zip(environment.metrics()),
-        );
+        self.publish_surface_environment(tree, surface, environment, false);
     }
 
-    fn set_environment_paths(&mut self, values: impl IntoIterator<Item = (PathId, UiValue)>) {
-        for (path, value) in values {
+    fn publish_surface_environment(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        mut environment: SurfaceEnvironment,
+        preferences: bool,
+    ) {
+        let key = (tree.id(), surface);
+        let paths = if let Some(published) = self.surface_env.get(&key) {
+            if !preferences && let Some(last) = published.last {
+                environment.color_scheme = last.color_scheme;
+                environment.high_contrast = last.high_contrast;
+            }
+            if published.last == Some(environment)
+                && (!preferences || published.preferences_published)
+            {
+                return;
+            }
+            published.paths
+        } else {
+            self.register_surface_environment(tree, surface)
+        };
+        self.reap_dropped_mounts();
+        let values = environment.metrics().into_iter().chain(
+            preferences
+                .then(|| environment.preferences())
+                .into_iter()
+                .flatten(),
+        );
+        for (path, value) in paths.into_iter().zip(values) {
             if self.public_value(path) != Some(&value) {
-                let _ = self.set(path, value);
+                self.set_source(path, value);
             }
         }
+        let published = self
+            .surface_env
+            .get_mut(&key)
+            .expect("registered surface environment");
+        published.last = Some(environment);
+        published.preferences_published |= preferences;
     }
 
     pub fn surface_environment_path(
@@ -517,9 +543,9 @@ impl DataStore {
         surface: NodeId,
         name: &str,
     ) -> Option<PathId> {
-        let paths = self.surface_env.get(&(tree, surface))?;
+        let published = self.surface_env.get(&(tree, surface))?;
         let index = SURFACE_ENV_NAMES.iter().position(|&field| field == name)?;
-        Some(paths[index])
+        Some(published.paths[index])
     }
 
     pub(crate) fn register_surface_environment(
@@ -528,8 +554,8 @@ impl DataStore {
         surface: NodeId,
     ) -> [PathId; SURFACE_ENV_NAMES.len()] {
         let owner = tree.id();
-        if let Some(&paths) = self.surface_env.get(&(owner, surface)) {
-            return paths;
+        if let Some(published) = self.surface_env.get(&(owner, surface)) {
+            return published.paths;
         }
         self.surface_removals
             .entry(owner)
@@ -549,13 +575,20 @@ impl DataStore {
             );
             id
         });
-        self.surface_env.insert((owner, surface), paths);
+        self.surface_env.insert(
+            (owner, surface),
+            PublishedSurfaceEnvironment {
+                paths,
+                last: None,
+                preferences_published: false,
+            },
+        );
         paths
     }
 
     pub(crate) fn remove_surface_environment(&mut self, tree: TreeId, surface: NodeId) {
-        if let Some(paths) = self.surface_env.remove(&(tree, surface)) {
-            for path in paths {
+        if let Some(published) = self.surface_env.remove(&(tree, surface)) {
+            for path in published.paths {
                 self.reset_source(path);
                 self.state.topology.1.remove(&path);
                 let index = self.state.interner.remove(path, true);
@@ -898,6 +931,16 @@ impl DataStore {
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = {
         self.reap_dropped_mounts();
         if self.state.projections.contains_key(&path) { return self.set_row_field(path, value); }
+        let changed = self.set_source(path, value);
+        if changed && !self.surface_env.is_empty() && self.state.interner.resolve(path).is_none()
+            && let Some(published) = self.surface_env.values_mut().find(|entry| entry.paths.contains(&path))
+        {
+            published.last = None;
+            published.preferences_published = false;
+        }
+        changed
+    };
+    fn set_source(&mut self, path: PathId, value: UiValue) -> bool = {
         let Some(index) = self.state.interner.index(path) else { return false; };
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
             || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
