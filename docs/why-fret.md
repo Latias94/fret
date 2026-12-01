@@ -23,7 +23,7 @@ Most UI frameworks fall into one of three architectures:
 Editing a `.fret` file parses a KDL v2 asset, compiles its expressions, and reconciles live `UiTree` nodes in place. Compatible keyed nodes can keep focus, scroll, and drafts. Invalid edits leave the live UI intact.
 
 Because it invokes **no `rustc`, no linker, no `dlopen`, and no executable memory patching**:
-- On Apple M4, B7 parsed and reconciled a one-line change across 500 keyed nodes in **0.562 ms median / 0.609 ms p95** without rendering. This measures a runtime source edit, not a Rust incremental build or time to presentation.
+- On Apple M4, B7 parsed and reconciled a one-line change across 500 keyed nodes in **0.569 ms median / 0.814 ms p95** without rendering. This measures a runtime source edit, not a Rust incremental build or time to presentation.
 - `.fret` reload does not replace Rust code and does not depend on Rust struct layout or the binary ABI. Changes to native application logic still require a rebuild.
 - Native and WASM builds use the same parser and reconciler. The host supplies the source bytes and decides when to reload them.
 
@@ -63,8 +63,8 @@ See the [full B1–B7 results](../benches/fret-bench/RESULTS.md) for phase bound
 | **Core Model** | Data-driven Retained SoA + Static DAG | Immediate Mode (ImGui) | View-Retained + Element-Immediate | Declarative AOT + Interpreter | Elm / Reactive Retained | ECS Retained |
 | **Hostless `wgpu` Embedding** | **First-class (`&mut RenderPass`)** | First-class | Owns app/window | App-host primary | App-host primary | Coupled to Bevy ECS |
 | **3D / MSAA / HDR / Offscreen RT** | **Screen / Offscreen / 3D World first-class** | 2D overlay primary | Desktop 2D | 2D / Embedded MCU | Desktop 2D | In-engine 2D/3D |
-| **10k-Node Local Update** | **B1 0.651 ms through staging / B3 0.213 ms through extraction** | CPU layout and tessellation | CPU layout and scene construction | Interpreter and software raster | Subtree diff / signals | ECS system scans |
-| **Hot-Reload & Sandbox** | **Compiler-free `.fret` (B7 0.609 ms p95, parse and reconcile)** | Rust recompile | Rust recompile / binary hot patch | Separate interpreter path | Rust recompile | External asset tooling |
+| **10k-Node Local Update** | **B1 0.639 ms through staging / B3 0.210 ms through extraction** | CPU layout and tessellation | CPU layout and scene construction | Interpreter and software raster | Subtree diff / signals | ECS system scans |
+| **Hot-Reload & Sandbox** | **Compiler-free `.fret` (B7 0.814 ms p95, parse and reconcile)** | Rust recompile | Rust recompile / binary hot patch | Separate interpreter path | Rust recompile | External asset tooling |
 | **Layout & Text** | `taffy 0.16` (Flex+Grid+RTL) + `parley 0.13` | Single-pass custom | `taffy` + platform/cosmic text | Custom constraint solver | Custom / `taffy` + `cosmic-text` | `taffy` + `cosmic-text` |
 | **Core Footprint & Safety** | **Seven core crates / 0 `unsafe` / 0 direct core proc-macros** | Small–medium | Large (Zed stack) | Large (compiler + runtime) | Medium–large | Full Bevy ECS |
 

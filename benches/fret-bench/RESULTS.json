@@ -16,8 +16,8 @@
   "frameworks": {
     "fret": {
       "build": {
-        "cold_seconds": 114.5283203329891,
-        "edit_seconds": 1.3717174157500267,
+        "cold_seconds": 57.55910020880401,
+        "edit_seconds": 0.8816270837560296,
         "stripped_bytes": 10590240
       },
       "workloads": [
@@ -29,10 +29,10 @@
           "id": "B1",
           "max_allocations": 0,
           "median_allocations": 0,
-          "median_ms": 0.886417,
-          "p95_ms": 1.530166,
-          "p99_ms": 1.923666,
-          "rss_bytes": 68747264,
+          "median_ms": 0.639166,
+          "p95_ms": 0.731334,
+          "p99_ms": 0.763333,
+          "rss_bytes": 68730880,
           "samples": 128,
           "scope": "Local fill binding, layout, extraction and wgpu prepare/staging. Render-pass recording, submission and GPU wait outside the sample"
         },
@@ -44,10 +44,10 @@
           "id": "B2",
           "max_allocations": 4,
           "median_allocations": 4,
-          "median_ms": 5.9200420000000005,
-          "p95_ms": 7.1093329999999995,
-          "p99_ms": 7.97725,
-          "rss_bytes": 69025792,
+          "median_ms": 5.5125,
+          "p95_ms": 6.686458,
+          "p99_ms": 8.040792,
+          "rss_bytes": 68567040,
           "samples": 128,
           "scope": "Contained A/AA binding, layout, extraction and wgpu prepare/staging. Render-pass recording, submission and GPU wait outside the sample"
         },
@@ -56,10 +56,10 @@
           "id": "B3",
           "max_allocations": 0,
           "median_allocations": 0,
-          "median_ms": 0.251542,
-          "p95_ms": 0.362167,
-          "p99_ms": 0.472625,
-          "rss_bytes": 35356672,
+          "median_ms": 0.210208,
+          "p95_ms": 0.245917,
+          "p99_ms": 0.298834,
+          "rss_bytes": 35340288,
           "samples": 128,
           "scope": "Two visible fill updates in a 960 \u00d7 768 clipped ScrollView with 10,000 fixed-height rows; selector flush, layout and visible draw extraction"
         },
@@ -71,10 +71,10 @@
           "id": "B4",
           "max_allocations": 140,
           "median_allocations": 133,
-          "median_ms": 1.4243750000000002,
-          "p95_ms": 2.493042,
-          "p99_ms": 3.019333,
-          "rss_bytes": 28033024,
+          "median_ms": 1.064916,
+          "p95_ms": 1.3649580000000001,
+          "p99_ms": 1.537833,
+          "rss_bytes": 27738112,
           "samples": 128,
           "scope": "Window planning, NodePool, layout, extraction, and completed wgpu offscreen frame for a 100,000-row list and a dual-axis grid"
         },
@@ -83,9 +83,9 @@
           "id": "B5",
           "max_allocations": 1934,
           "median_allocations": 1934,
-          "median_ms": 0.485667,
-          "p95_ms": 1.0417919999999998,
-          "p99_ms": 1.302,
+          "median_ms": 0.439875,
+          "p95_ms": 0.5163340000000001,
+          "p99_ms": 0.5754999999999999,
           "resize_probes": [
             {
               "glyph_cache_hits": 0,
@@ -100,7 +100,7 @@
               "phase": "retained width"
             }
           ],
-          "rss_bytes": 12615680,
+          "rss_bytes": 12763136,
           "samples": 128,
           "scope": "Taffy layout and draw extraction with Parley text wraps across 500 nested Flex/Grid nodes"
         },
@@ -109,9 +109,9 @@
           "id": "B6",
           "max_allocations": 0,
           "median_allocations": 0,
-          "median_ms": 0.063375,
-          "p95_ms": 0.071416,
-          "p99_ms": 0.100167,
+          "median_ms": 0.05125,
+          "p95_ms": 0.054166000000000006,
+          "p99_ms": 0.055,
           "rss_bytes": 9895936,
           "samples": 128,
           "scope": "Seed write and eager flush through the 1,000-path DAG with 999 derived evaluations per sample. First-fork equality cutoff checked before warmup"
@@ -121,10 +121,10 @@
           "id": "B7",
           "max_allocations": 2566,
           "median_allocations": 2566,
-          "median_ms": 0.626916,
-          "p95_ms": 1.402875,
-          "p99_ms": 1.565959,
-          "rss_bytes": 19447808,
+          "median_ms": 0.568875,
+          "p95_ms": 0.814125,
+          "p99_ms": 0.902458,
+          "rss_bytes": 19152896,
           "samples": 128,
           "scope": "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes"
         }

@@ -26,10 +26,10 @@ One core runtime powers both:
 
 - **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 retained layout caches (`taffy 0.16`) + 2-tier `parley 0.13` text cache + `O(1)` selector-bucket lookup (`O(k)` target fanout). Zero closures on the UI tree and zero cross-frame replay machinery.
 - **Measured Performance** *(Apple M4 / Metal, 128 samples; [full results and measured phases](benches/fret-bench/RESULTS.md))*:
-  - **B1 — 10k boxes + 2k labels, local fill update through GPU staging:** 0.651 ms median / 0.754 ms p95, 2 draws, 736,144 bytes uploaded, and 0 Rust allocations. Submission and GPU wait are outside the timed phase.
-  - **B3 — selection move in 10k clipped rows, through draw extraction:** 0.213 ms median / 0.230 ms p95, 0 Rust allocations.
-  - **B4 — 100k-row list and dual-axis grid, including the completed offscreen GPU frame:** 1.036 ms median / 1.429 ms p95, 2 draws.
-  - **B7 — parse and apply a one-line `.fret` edit to 500 keyed nodes:** 0.562 ms median / 0.609 ms p95. Invalid source edits leave the live UI intact.
+  - **B1 — 10k boxes + 2k labels, local fill update through GPU staging:** 0.639 ms median / 0.731 ms p95, 2 draws, 736,144 bytes uploaded, and 0 Rust allocations. Submission and GPU wait are outside the timed phase.
+  - **B3 — selection move in 10k clipped rows, through draw extraction:** 0.210 ms median / 0.246 ms p95, 0 Rust allocations.
+  - **B4 — 100k-row list and dual-axis grid, including the completed offscreen GPU frame:** 1.065 ms median / 1.365 ms p95, 2 draws.
+  - **B7 — parse and apply a one-line `.fret` edit to 500 keyed nodes:** 0.569 ms median / 0.814 ms p95. Invalid source edits leave the live UI intact.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (standard-Z `LessEqual` and Reverse-Z `GreaterEqual` depth occlusion, XR multi-eye stereo) — supporting 4× MSAA, HDR `Rgba16Float`, and zero-upload steady frames out of the box.
 - **Mechanically Enforced Core Discipline**: seven core crates with advisory LOC targets, ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
 
@@ -173,7 +173,8 @@ cargo test --manifest-path kits/Cargo.toml --no-default-features --features gold
 cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
 cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens
 cargo run --manifest-path benches/fret-bench/Cargo.toml --release --features fret --bin fret
-cargo publish --workspace --dry-run
+cargo package --workspace --locked --no-verify --target-dir "$package_target_dir"
+python3 tools/check_package.py "$package_target_dir/package"
 ```
 
 ## Documentation
