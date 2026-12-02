@@ -1,36 +1,33 @@
-# ADR-0001: Hostless Seven-Crate Topology & Boundary Checks
+# ADR-0001: Hostless Layering, Structural Invariants & Portable Core
 
-- **Status**: Partially Superseded by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) (Clauses 1 & 4 superseded; hostless core, zero engine coupling, `unsafe_code = "forbid"`, single model, and `<= 5` WGSL cap remain active)
+- **Status**: Accepted
 - **Date**: 2026-11-28
 
 ## Context
 
-Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI framework** (Unity UI
-Toolkit / NoesisGUI / RmlUi paradigm). One core runtime must seamlessly power both:
-- **In-engine / in-game UI**: HUDs, menus, 9-slice sprite atlases, custom WGSL UI materials, 3D
-  world-space diegetic UI, gamepad spatial navigation, and WASM/WebGPU.
-- **Zero-copy `wgpu` editors & tools**: reflection-driven inspectors, virtualized trees/consoles,
-  zero-copy 3D/2D `wgpu::TextureView` viewports, and optional multi-viewport docking (`dockspace`).
-
-To keep compile times fast and prevent framework bloat, crate boundaries and code budgets must be
-enforced mechanically from day one.
+Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI framework** (Unity UI Toolkit / NoesisGUI / RmlUi paradigm). One core runtime must serve:
+- **In-engine / in-game UI**: HUDs, menus, 9-slice sprite atlases, custom WGSL UI materials, 3D world-space diegetic UI, gamepad spatial navigation, and WebAssembly / WebGPU.
+- **Zero-copy `wgpu` editors & desktop tools**: reflection-driven inspectors, virtualized trees and consoles, zero-copy 3D/2D `wgpu::TextureView` viewports, and multi-viewport docking.
 
 ## Decision
 
-1. **Fixed seven-crate core workspace** (with advisory LOC targets).
-   - `fret-render` (~2,000 LOC) defines backend-neutral `DrawList`, `UiSurface`, and resource IDs.
-   - `fret-core` (~6,000 LOC) owns SoA `UiTree`, dirty flags, incremental `taffy` layout, `parley` text and IME, input, 3D hit testing, headless behaviors, and host-neutral semantics. Its internal dependency is `fret-render`.
-   - `fret-data` (~5,000 LOC) owns the KDL v2 parser, `DataStore`, `CompiledExpr`, `UiSchema` and `UiReflect`, and in-place patching. It depends on `fret-core` and `fret-render`.
-   - `fret-wgpu` (~6,000 LOC) prepares and renders the draw list into a caller-owned `wgpu` pass. It depends on `fret-render`, `wgpu`, and atlas and buffer helpers. The hard cap is five built-in WGSL files.
-   - `fret-widgets` (~5,000 LOC) provides up to 12 orthogonal primitives, pooled virtual lists, and the reflection Inspector. It depends on `fret-core`, `fret-data`, and `fret-render`.
-   - `fret-a11y` (~2,000 LOC) projects incremental AccessKit updates and routes semantic actions. Its runtime dependencies are `fret-core`, `fret-render`, and `accesskit`. Embedded applications can use it with their own window loop and adapter.
-   - `fret-host` (~3,500 LOC) runs the optional native `winit` shell, docking protocol, native accessibility adapter, and file watcher. It uses `fret-a11y` for projection and logical surface grafts.
-2. **Zero engine coupling**: No crate in this workspace may depend on `nara`, `bevy_*`, or any specific game engine. Engine interop happens solely via `UiReflect`, `DataStore`, `UiAction`, and `wgpu::RenderPass`.
-3. **Zero `unsafe` in core**: `[workspace.lints.rust] unsafe_code = "forbid"` workspace-wide.
-4. **Automated enforcement**. `tools/check_boundaries.py` enforces the seven-crate topology, allowed dependency edges, forbidden external and proc-macro dependencies, and the five-file WGSL cap. It reports per-crate LOC and ADR counts as advisory complexity indicators.
-5. **Single coherent model**: No `Compat` dual renderers, no parallel legacy authoring APIs, no separate telemetry/diagnostics mega-crate (keep frame diagnostics to a flat `FrameStats` struct + lightweight snapshot hook), and no Rust binary hot-patching (`Subsecond`).
+1. **Unidirectional hostless layering**:
+   - Every workspace crate declares its responsibility and allowed internal dependency edges in `tools/check_boundaries.py`.
+   - Hostless crates (render ABI, retained UI core, data/templates, headless behaviors/controllers, and specialized hostless subsystems) never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine.
+   - The `wgpu` renderer (`fret-wgpu`) depends only on `fret-render`, `wgpu`, small atlas/buffer helpers, and optional vector-layer features; it never creates windows or owns an event loop. Built-in WGSL shaders in `crates/fret-wgpu` stay hard-capped at `<= 5` `.wgsl` files.
+   - Accessibility projection (`fret-a11y`) depends only on `fret-core`, `fret-render`, and `accesskit`, keeping native OS adapters strictly in the host application or optional desktop shell (`fret-host`).
+2. **Zero engine coupling**: No workspace crate depends on any specific game engine (`nara`, `bevy_*`, etc.). Engine interop happens solely through `UiReflect`, `DataStore`, `UiAction`, `DrawList`, and caller-owned `wgpu::RenderPass`es.
+3. **Memory safety & authoring model**:
+   - Workspace-wide `unsafe_code = "forbid"` is enforced in root `Cargo.toml`.
+   - Core authoring stays declarative (`.fret` KDL v2 + typed Rust handles) with zero UI/RSX proc-macros or direct `syn`/`quote`/`proc-macro2` dependencies in runtime workspace crates (standard library/derive macros remain permitted in opt-in external crates).
+4. **Deterministic clocks & cross-target portability**:
+   - Hostless runtime and GPU renderer crates avoid ambient OS clocks (`Instant::now()`, `SystemTime::now()`), ambient filesystem I/O, and OS windowing calls.
+   - Every clock has an explicit caller-supplied owner: tree-level animation ticks accept non-negative step durations `dt` (clamping zero/non-finite inputs and advancing once per tree even when multiple surfaces present that tree), while shortcut deadlines accept caller-supplied monotonic epochs. Identical input and time sequences produce identical logical state and emitted actions.
+   - Native integrations such as OS system-font discovery are explicit opt-in contracts; hostless and GPU crates compile cleanly for native desktop, embedded 3D engines, and WebAssembly (`wasm32-unknown-unknown` + WebGPU).
+5. **Single coherent model**: Maintain one retained scene graph and one render pipeline — no `Compat` dual renderers, no parallel legacy authoring models, no diagnostics mega-crate, and no binary hot-patching.
+6. **Automated enforcement**: `tools/check_boundaries.py` mechanically verifies registered crate boundaries, forbidden external/UI-proc-macro dependencies, hostless isolation, and the `<= 5` WGSL cap.
 
 ## Consequences
 
-- Embedded consumers (in-game HUDs, 3D tools, WASM builds) compile quickly and ship zero windowing/OS bloat.
-- Whenever a crate grows past its advisory LOC target, maintainers review whether abstractions can be simplified or pushed to `kits/`, without ever cramming or obfuscating core invariants.
+- Embedded consumers (games, 3D engines, WASM targets) compile only the layers they need without pulling in native windowing, reflection inspectors, or devtools.
+- Hosts take responsibility for injecting clocks, external assets, platform adapters, and GPU passes cleanly across the hostless boundary.

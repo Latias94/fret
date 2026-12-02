@@ -1,47 +1,35 @@
-# ADR-0013: Unbound Modular Layering, Skin-Agnostic Contracts & Portable Core
+# ADR-0013: Skin-Agnostic Controller Contracts & Responsibility Layering
 
 - **Status**: Accepted
 - **Date**: 2026-12-02
-- **Supersedes**:
-  - [ADR-0001](./0001-hostless-topology-and-budgets.md) Clauses 1 & 4 (fixed crate count, per-crate LOC targets, and advisory ADR count)
-  - [ADR-0006](./0006-headless-behaviors-widgets-and-reflection.md) monolithic widget crate and fixed primitive-count ceiling
-  - [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md) fixed crate-count and LOC-cap clauses
-  - [ADR-0012](./0012-foundation-contracts-overlays-and-local-actions.md) fixed crate-count and primitive-count cap clauses
+- **Builds On**: [ADR-0001](./0001-hostless-topology-and-budgets.md), [ADR-0003](./0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0006](./0006-headless-behaviors-widgets-and-reflection.md), [ADR-0010](./0010-performance-registries-and-non-goals.md)
 
 ## Context
 
-Fixed crate counts, advisory per-crate line ceilings, fixed headless primitive limits, and hardcoded package-count assertions were originally useful to prevent premature framework sprawl. Over time, however, artificial numeric ceilings create architectural inversions: unrelated subsystems get forced into one crate, hostless features get trapped alongside native windowing code, and build-time libraries pull in runtime dependencies.
-
-At the same time, Fret must retain strict structural guardrails so it never drifts into an opinionated web-framework mega-bundle or leaks platform/engine dependencies into its core.
+Headless primitives, reflection inspectors, docking engines, 2D vector canvases, and runtime devtools must work identically across `@fret-ui/app`, `@fret-ui/studio`, stylized game HUDs, and custom user design systems. Whenever Rust controller code embeds template names, CSS class prefixes, registry-specific action strings, or palette hex values, swapping or customizing a skin forces Rust changes and couples unrelated layers.
 
 ## Decision
 
-### 1. Structural Invariants Over Artificial Numeric Caps
-- **No fixed crate-count, LOC, primitive-count, or ADR-count caps**: Crate granularity is governed by compile-time hygiene and dependency isolation rather than arbitrary numeric ceilings.
-- **Preserved non-negotiable structural invariants**:
-  1. **Hostless core & headless SDK**: Core runtime, data, headless control, reflection, docking, 2D canvas, and devtools crates NEVER depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine.
-  2. **Pure renderer boundary**: The `wgpu` renderer crate depends only on the backend-neutral render ABI and `wgpu` (plus small atlas/buffer helpers and optional vector-layer features), and keeps built-in WGSL shaders strictly capped at `<= 5` `.wgsl` files.
-  3. **Memory safety & zero core UI proc-macros**: `unsafe_code = "forbid"` applies workspace-wide; runtime crates do not introduce custom UI/RSX proc-macros.
-- **Lean boundary checks**: Automated boundary verification enforces only these permanent invariants (unidirectional layering, hostless isolation, built-in shader cap, and safety lints) without hardcoding workspace package counts.
+### 1. Skin-Agnostic Controller Contracts
+Controllers declare the semantic parts, actions, and data bindings required for interaction. They never hardcode design-system registry names, template names, CSS class prefixes, skin-namespaced action IDs, or palette hex colors.
+- **Static part & port descriptors**: Every authored controller declares its required and optional semantic `part` names, cardinality (`0..=1`, `1`, `0..N`), value/action ports, and state projections in a shared descriptor table consumed by the `.fret` compiler, static validator, handle generator, and runtime attachment.
+- **Validation & remount lifetime**: Missing required parts or illegal duplicate parts produce explicit structured diagnostics and reject invalid candidate mounts while keeping the previous valid attachment intact. Remounting or changing binding targets retires stale controller sessions cleanly before attaching new parts.
+- **Caller-supplied mapping**: Default skins supply templates, classes, token mappings, and action bindings through external `.fret` assets or explicit caller configuration structs (such as theme-path/action-ID injection), never through Rust string assumptions about a particular registry.
+- **Independent-skin verification bar**: Swapping colors alone does not prove skin independence. Controller contracts are verified by running the same interaction, focus, `UiAction`, and AccessKit suite against a minimal test skin with independent template names, node IDs, classes, and layout structure.
 
-### 2. Skin-Agnostic Runtime & Tooling Contracts
-- Rust runtime controllers — including headless primitives, reflection inspectors, docking engines, 2D canvas controllers, and runtime devtools — MUST NEVER hardcode design-system registry names, template names, CSS class prefixes, skin-namespaced action IDs, or palette hex values.
-- All binding between Rust logic and `.fret` presentation flows exclusively through custom tag specs, semantic `part` names, `DataStore` paths, and caller-configured contracts. Any controller must be verifiable against a minimal, independently named test skin.
+### 2. Responsibility-Based Placement Rules
+Capabilities are placed strictly by responsibility rather than by component count or visual theme:
 
-### 3. Five-Gate Admission Rubric & Core vs. External Ecosystem
-Every proposed capability passes five ordered architectural gates:
-1. **Kernel Invariant** — requires direct inspection by layout, text, hit-testing, paint, or accessibility -> hostless core / render / a11y crates.
-2. **Pure Declarative Visuals** — expressible in `.fret` over existing primitives -> official or user `.fret` registries (zero Rust code).
-3. **Universal Unstyled Behavior** — reusable stateful interaction, accessibility, or virtualization logic shared across multiple verticals, with zero visual or reflection assumptions -> unstyled headless layer.
-4. **Specialized Hostless Subsystem or External Ecosystem** — domain-specific editor/canvas/docking engines, heavy data visualizations, calendar/date engines, node graphs, scripting bridges, or IDE tooling -> dedicated modular crates or separate official ecosystem repositories outside the core workspace.
-5. **Application / Engine Domain (Permanent Non-Goal)** — code editors, rich word/PDF document engines, web marketing/chat suites, media decoders, 3D gizmos, or game-specific mechanics -> remains in user applications and engines behind Fret's hostless seams.
-
-### 4. Deterministic-Clock & Cross-Target Portability
-- Hostless runtime and GPU renderer crates MUST avoid ambient OS clocks (`Instant::now()`, `SystemTime::now()`), ambient filesystem I/O, and OS windowing/threading assumptions; all time progression flows through caller-supplied durations.
-- All hostless and GPU renderer crates remain portable across native desktop hosts, embedded 3D engines, and WebAssembly (`wasm32-unknown-unknown` with WebGPU as the primary browser GPU target).
+| Responsibility | Placement | Examples |
+| --- | --- | --- |
+| **Tree, layout, text, hit, paint, clip, layer, motion, input & semantics invariants** | Hostless kernel (`fret-render`, `fret-core`, `fret-data`) | `UiTree`, `DataStore`, `CompiledExpr`, `TextEditState`, `LayerStack`, `SpatialNav`, `CommandContext` |
+| **Pure declarative visuals & layout composition** | `.fret` registries (`@fret-ui/app`, `@fret-ui/studio`, user skins) | Colors, density ladders, typography, shadows, cards, frames, alerts, badges, visual icons |
+| **Universal unstyled interaction & collection state machines** | Shared headless SDK crate(s) | Toggle/choice groups, `DragNumber`, multi-thumb `Slider`, `Form`/`Field`, `Select`/`Combobox`, `Tabs`, `Accordion`, `Menu`/`MenuBar`/`Toolbar`, `ToastViewport`, virtual `TreeView`, `SplitPane` |
+| **Specialized hostless engines (single-vertical or domain-specific)** | Focused workspace crates or external official ecosystem repositories | Workspace crates for core platform workflows (docking graph, reflection inspector, 2D vector canvas/panner, runtime devtools, data table/grid); external ecosystem repositories when pulling heavy domain dependencies or independent lifecycles (calendars/timezones, plotting/charts, node graphs, sequencers, LSP/MCP, scripting bridges) |
+| **GPU rendering, accessibility bridge & OS windowing** | Dedicated backend/shell crates (`fret-wgpu`, `fret-a11y`, `fret-host`) | `wgpu` pipelines (`<= 5` WGSL), AccessKit projection, native `winit` shell & OS adapters |
+| **Application & engine domain logic** | Host application / game engine | ECS/scene documents, undo policy, file/asset I/O, thumbnails, eyedropper pixel readback, 3D gizmos, gameplay rules, rich document/code editors |
 
 ## Consequences
 
-- Workspace crates can evolve freely as subsystems grow or consolidate without requiring ADR churn or fighting artificial count limits.
-- Embedded engines and WebAssembly targets compile only the layers they need without pulling in native windowing, reflection inspectors, or devtools.
-- Official and third-party `.fret` design systems remain fully swappable without modifying Rust controllers.
+- Any `.fret` design system — official or user-authored — can restyle, rearrange, or replace templates for headless controls, inspectors, docking chrome, and devtools without editing Rust controllers.
+- Workspace and external ecosystem crates stay cleanly scoped by responsibility, keeping compile graphs minimal for embedded engines and WebAssembly hosts.

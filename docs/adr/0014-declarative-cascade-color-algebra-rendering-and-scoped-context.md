@@ -1,51 +1,43 @@
-# ADR-0014: Layered Single-Node Cascade, Perceptual Color Algebra, Single-Tree 2.5D/3D Rendering & Scoped Command Context
+# ADR-0014: Scoped Command Context & Routing
 
 - **Status**: Accepted
 - **Date**: 2026-12-02
-- **Extends & Partially Supersedes**:
-  - [ADR-0002](./0002-three-tier-state-and-reactive-bindings.md) (style cascade precedence & color algebra)
-  - [ADR-0003](./0003-fret-kdl-grammar-and-hot-reload.md) (template composition & pooled virtualization)
-  - [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md) (surface depth, 2.5D/3D interleaving & side-table streams)
-  - [ADR-0005](./0005-incremental-layout-text-ime-and-a11y.md) (optical typography & 2.5D accessibility projection)
-  - [ADR-0007](./0007-unified-input-focus-keymaps-and-dnd.md) (passive scroll passthrough, hostless input & scoped command context)
-  - [ADR-0008](./0008-theming-i18n-assets-and-sandbox.md) (pluggable resource URIs)
-  - [ADR-0011](./0011-design-system-ui-state-and-composability.md) (`PseudoState` bit width, sparse state attributes & composition)
+- **Builds On**: [ADR-0002](./0002-three-tier-state-and-reactive-bindings.md), [ADR-0007](./0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0012](./0012-foundation-contracts-overlays-and-local-actions.md)
+- **References**: `crates/fret-core/src/input/{commands.rs,keymap.rs,keyboard.rs,hover.rs}`, `https://docs.blender.org/api/current/bpy.types.Context.html`
 
 ## Context
 
-Serving modern desktop applications, pro 3D/DCC editors, and stylized game HUDs on one retained SoA engine requires a set of enduring semantic laws that remain fast (`O(1)` matching, zero steady-frame allocations) while eliminating design-system friction, rendering edge cases, and multi-window command ambiguity.
+Multi-pane and multi-window editors (such as a pinned Inspector torn out into a floating window alongside a 3D viewport and a detached Material Editor) cannot determine command ownership from layout-tree geometry or a single untyped entity handle alone. A property row, a pinned inspector pane, an active document, and a detached utility window each provide distinct context keys, while property and viewport shortcuts often target the hovered region without moving keyboard focus.
 
 ## Decision
 
-### 1. Layered Single-Node Cascade & O(1) Selector Firewall
-- Style resolution uses standard `(layer, id, classes + attrs + pseudos, tag | part)` specificity with explicit `@layer` ordering and deterministic caller-class precedence, retiring the inverted state-priority MSB tie-breaker.
-- Selectors support single-node `:not(...)`, widened `PseudoState` flags, and sparse runtime state attributes (`data-*`) while strictly upholding the **anti-combinator firewall** (zero ancestor, descendant, child, or sibling traversal during selector matching).
+A command invocation captures one eligible target route for one seat and surface. Each context key resolves from the nearest eligible provider along that route, while document and workspace ownership semantics remain strictly in the host application.
 
-### 2. Perceptual Linear-Safe Color Algebra
-- `alpha(color, factor)` is strictly multiplicative (`color.a * factor`); absolute alpha assignment uses explicit `with_alpha(color, abs)`.
-- Color interpolation (`mix`) operates in premultiplied OKLab, accompanied by OKLCH lightness transforms (`lighten` / `darken`), keeping theme math predictable under linear-light GPU compositing.
+### 1. One Route Per Invocation & Hover-First Arbitration
+- By default, a shortcut or command resolves along the seat's active **focus route**.
+- A key binding may explicitly opt into **hover-first routing** (`HoverThenFocus`), which first evaluates the active surface's eligible pointer-hit route (using the re-validated last pointer position even if keyboard input cleared visual `:hover`) and falls back to the focus route **only when no binding matches on the hover route**.
+- If a command matches on the hover route and evaluates as disabled, dispatch preserves that disabled result rather than silently falling through to mutate a different document on the focus route. Hover-first routing never moves keyboard focus.
 
-### 3. Composable Templates & Persistent Pooled Virtualization
-- Wrapper templates accumulate `class` declarations cleanly, support zero-wrapper `slot ... merge-props`, and share compile-time O(1) `provide`/`consume` context without ancestor DOM queries.
-- Virtualized lists, trees, and grids bind through a persistent rebindable row pool that updates local `PathId` bindings in place instead of cloning/unmounting subtrees or copying hidden style prototypes.
+### 2. Per-Key Resolution, Cross-Key Consistency & Explicit Masking
+- Nodes sparsely attach interned keyed context slots (such as `"document"`, `"target"`, `"pane"`, `"field"`) carrying lightweight stable handles rather than copying documents or drafts.
+- Within a route, each key resolves independently to its nearest eligible provider, explicitly distinguishing **missing**, **explicitly masked**, and **type-mismatched** slots.
+- Overlays and popups resolve against their captured opening opener/context rather than conflating layer-root event truncation with authored-parent lookup.
+- Cross-key consistency is mandatory: a command never stitches keys from incompatible domains (for example, when a pinned inspector points to an object in closed document A, commands disable cleanly rather than combining A's `"target"` with active document B's `"document"`). Explicit masking lets a pane prevent foreign fallback inheritance.
 
-### 4. Single-Tree 2.5D/3D Interleaving, Optical Typography & Zero-Alloc Streams
-- Optical cap-height alignment (`text-box-trim`), calibrated monochrome glyph transfer, text shadow/stroke, post-shaping reveal (`visible_chars`), and data-driven text effects operate inside the single retained `GlyphRun` path.
-- Surface depth (`BoxShadow[]`, `BackgroundClip`, multi-stop gradients, unrestricted offscreen/overlay `backdrop-blur`), 2.5D perspective transforms (keeping an affine 2D fast path and surface-projected accessibility bounds), analytical convex polygon clipping, subtree alpha masking (`DstIn`), 4×5 `ColorMatrix` filters, and single-tree 3D `RenderSlot` interleaving all remain within the `<= 5` built-in WGSL shader cap.
-- Variable-length shadow and gradient stop data live in reusable `DrawList` side-tables so steady-frame extraction stays allocation-free.
+### 3. Authorized, Ordered, Lifetime-Bounded Fallback
+- Local route slots always take precedence; only unmasked missing keys fall back through host-declared workspace fallback layers in explicit priority order (supporting detached utility windows such as floating color pickers or command palettes without embedding a document manager in `fret-core`).
+- Cross-tree context handles carry stable host identities and origins; core node targets identify by `(TreeId, NodeId)` and semantic identity. Closing a window, unmounting a blueprint, recycling a virtual row, or deleting a host target invalidates affected command snapshots immediately.
 
-### 5. Passive Scroll Passthrough, Hostless Input & Scoped Command Context
-- **Passive scroll passthrough**: A passive hit-stop (`PointerFilter::Stop`) stops pointer activation without truncating wheel or trackpad scroll bubbling to enclosing scroll containers unless the node itself scrolls, handles wheel input, sets `overscroll-behavior: contain`, or explicitly stops scroll.
-- **Hostless input ownership**: Text editing, clipboard edit intents, pointer-lock ownership, multi-modal touchpad/gamepad/spatial navigation, and 4-way `FocusMode` live in the hostless input layer rather than windowing shells.
-- **Keyed scoped command context & dual focus/hover routing**:
-  - Replace single untyped command-entity shadowing with **sparse keyed context slots** on nodes (for example `"document"`, `"target"`, `"pane"`, `"field"` — nearest ancestor wins per key) plus optional host-supplied fallback context layers for detached floating/utility windows.
-  - Command availability returns a structured status capable of carrying a human-readable disabled reason for menus, tooltips, and command palettes.
-  - Keymap bindings may opt into hover-then-focus routing (inactive during active text editing) for property/viewport shortcuts, while document/workspace ownership semantics remain strictly in the host application (never baking a document manager into core).
+### 4. Editing/Modal Precedence & Multi-Stroke Chord Locking
+- IME preedit, active text editing, modal `block_shortcuts` layers, unfocused windows, and captured pointer/edit sessions gate command eligibility before route selection.
+- Gamepad and assistive-technology commands without a seat pointer always use their focus route.
+- The first stroke of a multi-stroke chord captures the `CommandContext` snapshot; subsequent strokes, repeats, and timeouts reuse that snapshot and cancel cleanly if the captured scope becomes invalid.
 
-### 6. Pluggable `protocol://` Resource URIs
-- Resource references support caller-registered URI schemes (`asset://`, `rt://`, etc.) with async loading/error/fallback states alongside sandboxed `@org/pkg` package paths, using tag-aware schema parsing.
+### 5. Shared Availability & Zero-Side-Effect Pre-Execution Re-Validation
+- Command evaluation returns structured availability — **`Enabled`**, **`Disabled { reason }` (localizable)**, or **`Hidden`** — shared identically across menus, toolbars, command palettes, tooltips, and keyboard shortcuts.
+- Display and execution evaluate against the same captured snapshot and resolved arguments. Before producing any side effect (including closing a menu/palette, restoring focus via `Interaction::Restore`, or emitting `UiAction`), execution re-validates snapshot liveness, permissions, and target eligibility so failed or rejected executions have zero side effects and valid executions publish exactly once.
 
 ## Consequences
 
-- Theme authors gain predictable CSS-like cascade ordering, perceptual color math, and zero-wrapper composition without sacrificing O(1) single-node selector performance.
-- Games and 3D editors get 2.5D/3D interleaving, optical typography, and multi-window scoped command routing (including pinned inspectors and detached floating windows) while keeping hostless core small and engine-neutral.
+- Pinned inspectors, detached floating windows, hover-targeted property/viewport shortcuts, and multi-document workspaces resolve deterministically with zero document-manager bloat in `fret-core`.
+- Menus, palettes, tooltips, and shortcuts stay 100% consistent in both enablement and human-readable disabled reasons.

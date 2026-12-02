@@ -1,0 +1,42 @@
+# Fret Implementation Plans
+
+This directory holds self-contained, executable engineering specifications ordered by **priority and dependency** (version-agnostic). Each document is designed to be handed directly to an engineer or coding agent alongside the owning ADRs in [`docs/adr/`](../adr/README.md).
+
+## Dependency DAG & Parallelism Map
+
+```mermaid
+flowchart TD
+  P01["01 Render, Text & URIs<br/>(Serial)"] --> P02["02 Layout, Scroll, Input & Scoped Commands<br/>(Serial)"]
+  P02 --> P03["03 .fret Cascade, Color, Composition & Row Pool<br/>(Serial)"]
+  P03 --> P04["04 Headless Base Protocol & Controls<br/>(Gate 04a -> Parallel 04b)"]
+  P03 --> P08["08 Stylized 3D HUD Showcase<br/>(Parallel after 03)"]
+  P04 --> P05["05 Studio Subsystems:<br/>Dock / Canvas / Inspector / DevTools<br/>(Parallel Tracks)"]
+  P04 --> P06["06 Host, A11y, CLI, i18n & WASM Hardening<br/>(Parallel Track)"]
+  P05 --> P07["07 App & Studio Design Systems<br/>(2 Parallel Tracks: App | Studio)"]
+  P06 --> P07
+```
+
+## Plan Index (By Priority)
+
+| # | Plan Document | Priority | Execution Mode | Status | Owning ADRs |
+| --- | --- | --- | --- | --- | --- |
+| **01** | [01-render-text-and-uri-foundation.md](./01-render-text-and-uri-foundation.md) | P0 | Serial | In Progress | ADR-0004, ADR-0005, ADR-0008 |
+| **02** | [02-layout-scroll-input-and-scoped-commands.md](./02-layout-scroll-input-and-scoped-commands.md) | P0 | Serial | Ready | ADR-0005, ADR-0007, ADR-0014 |
+| **03** | [03-fret-cascade-color-composition-and-row-pool.md](./03-fret-cascade-color-composition-and-row-pool.md) | P0 | Serial | Ready | ADR-0002, ADR-0003, ADR-0006, ADR-0008, ADR-0011, ADR-0012 |
+| **04** | [04-headless-base-protocol-and-controls.md](./04-headless-base-protocol-and-controls.md) | P0 | Serial gate (`04a`), then Parallel (`04b`) | Ready | ADR-0006, ADR-0011, ADR-0013 |
+| **05** | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./05-studio-subsystems-dock-canvas-inspector-devtools.md) | P1 | Parallel (3 independent crates after `04a`) | Ready | ADR-0001, ADR-0006, ADR-0013, ADR-0014 |
+| **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | Ready | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
+| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Ready | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
+| **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Ready | ADR-0004, ADR-0007, ADR-0009 |
+
+## Shared Non-Negotiable Invariants (Every Plan)
+
+1. **Hostless layering**: Hostless crates never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine; every new workspace crate registers its allowed/forbidden dependency edges in `tools/check_boundaries.py`.
+2. **Shader & safety discipline**: Strictly `<= 5` built-in `.wgsl` files in `crates/fret-wgpu`, `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
+3. **Binary, memory & steady-frame budgets**: `size_of::<DrawCmd>() <= 64`, `size_of::<NodeKind>() <= 48`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `authored_tree_heap <= 8.35 MB` pre-layout / `<= 8.60 MB` post-layout, warmed `B1` (`0` allocs, `<= 2` draws), warmed `B3` (`0` allocs).
+4. **Deterministic clocks & WASM readiness**: Zero `Instant::now()`, `SystemTime::now()`, or `std::fs` in hostless or GPU crates; all hostless + `fret-wgpu` crates compile for `wasm32-unknown-unknown`.
+5. **Mandatory verification before committing locally on `main`**:
+   - `cargo fmt --all -- --check`
+   - `cargo test --workspace` (plus host GPU `pixel_tests`, `headless`, `kits`, and `registry-goldens` where touched)
+   - `cargo clippy --workspace --all-targets -- -D warnings`
+   - `python3 tools/check_boundaries.py`
