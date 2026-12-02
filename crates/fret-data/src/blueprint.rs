@@ -23,17 +23,28 @@ use fret_core::{
     layout::{Length, SafeEdge},
 };
 use fret_render::Color;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{borrow::Cow, sync::Arc};
 use syntax::{RawEntry, RawKind, RawNode};
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SourceSpan")]
+pub(crate) struct SourceSpanWire {
+    file_id: u32,
+    start: usize,
+    len: usize,
+}
+
 data_records! {
-    [Clone, PartialEq] pub struct BlueprintEntry {
-        pub name: Option<SmolStr>, pub value: PropExpr, pub annotation: Option<SmolStr>, pub span: SourceSpan,
+    [Clone, PartialEq, Serialize, Deserialize] pub struct BlueprintEntry {
+        pub name: Option<SmolStr>, pub value: PropExpr, pub annotation: Option<SmolStr>,
+        #[serde(with = "SourceSpanWire")] pub span: SourceSpan,
     }
-    [Clone, PartialEq] pub struct BlueprintNode {
-        pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>, pub span: SourceSpan,
+    [Clone, PartialEq, Serialize, Deserialize] pub struct BlueprintNode {
+        pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>,
+        #[serde(with = "SourceSpanWire")] pub span: SourceSpan,
         pub exported: bool, pub has_block: bool,
     }
     [Clone, PartialEq, Default] pub struct UiBlueprint {
@@ -56,7 +67,7 @@ data_records! {
         pub read_paths: Vec<ManifestEntry>, pub write_paths: Vec<ManifestEntry>, pub actions: Vec<ManifestEntry>,
         pub templates: Vec<ManifestEntry>, pub assets: Vec<ManifestEntry>,
     }
-    [Clone, PartialEq] pub enum PropExpr {
+    [Clone, PartialEq, Serialize, Deserialize] pub enum PropExpr {
         Literal(UiValue), Expression(SmolStr), Binding(SmolStr), Token(SmolStr), Localize(SmolStr), Asset(AssetRef),
     }
 }

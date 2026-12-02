@@ -125,12 +125,15 @@ data_records! { [Default] pub(crate) struct MountChanges {
     semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,
     proposed_parts: FxHashMap<NodeId, UiValue>,
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
-    selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
+    selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
 } }
 impl MountChanges {
     accessors! {
         pub(super) fn props(&self, id: NodeId) -> &[(SmolStr, UiValue)] = self.values.get(&id).map_or(&[], |props| props.as_slice());
         pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&UiValue> = find_prop(self.props(id), name);
+        pub(crate) fn keeps_bindings(&self, id: NodeId) -> bool =
+            !self.live_binding_parts.is_empty() && self.prop(id, "part").and_then(UiValue::as_str)
+                .is_some_and(|name| self.live_binding_parts.contains(&name));
         fn changed(&mut self, id: NodeId) -> () = { self.record(id, Change::Properties); };
         fn record(&mut self, id: NodeId, change: Change) -> () = {
             if self.track_changes { self.pending.entry(id).or_insert(change); }
@@ -448,6 +451,17 @@ impl MountChanges {
 }
 
 impl MountedBlueprint {
+    pub(super) fn pool_defaults(&self, store: &mut DataStore) -> Option<Box<[(PathId, UiValue)]>> {
+        store.pool_defaults(self.token)
+    }
+
+    pub(super) fn record_pool_reset(&self, store: &mut DataStore) {
+        let changes = store.mount_changes_mut(self.token);
+        if changes.track_changes {
+            changes.sessions_reset.extend(self.nodes.keys());
+        }
+    }
+
     pub(crate) fn ensure_mounted(&self, store: &DataStore) -> Checked<()> {
         self.check_store(store)?;
         if store.mount_changes(self.token).is_none() {
@@ -1639,7 +1653,7 @@ accessors! {
 accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
         template: &str, options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
-        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source)?; }
+        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags)?; }
         let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox)?);
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
         mount_compiled(tree, store, program, template, options)
@@ -1658,7 +1672,10 @@ accessors! {
         let namespace = options.namespace.unwrap_or_else(|| MountId(format_smolstr!("fret.mount.{owner}")));
         let dropped_mounts = store.register_mount(tree.id(), token, &namespace)
             .ok_or_else(|| invalid(Span::default(), "mount namespace is already in use"))?;
-        store.mount_changes_mut(token).track_changes = options.track_changes;
+        let changes = store.mount_changes_mut(token);
+        changes.track_changes = options.track_changes;
+        changes.live_binding_parts = program.custom_tags.iter().flat_map(|tag| tag.parts())
+            .filter_map(|part| part.live_bindings.then_some(part.name)).collect();
         let root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
             style.pointer_filter = fret_core::PointerFilter::IgnoreSelf;
         }));
@@ -1693,7 +1710,7 @@ accessors! {
         mounted.check_owner(tree, store)?;
         mounted.ensure_mounted(store)?;
         let sandbox = sandbox.or_else(|| mounted.sandbox().cloned());
-        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source)?; }
+        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, &mounted.program.custom_tags)?; }
         let program = Arc::new(CompiledModule::lower(source, &mounted.program.custom_tags, sandbox)?);
         program.check_entry_context(&mounted.template)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, &mounted.template)?; }

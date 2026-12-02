@@ -269,6 +269,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
                 destination: DropDestination {
                     surface,
                     target,
+                    target_identity: tree.semantics_id(target),
                     zone: DropZone::After
                 },
                 source_kind: ChangeSource::Pen,
@@ -392,6 +393,7 @@ fn transferred_drag_accepts_a_target_with_the_same_node_id() {
             destination: DropDestination {
                 surface: receiver.surface_origin(destination),
                 target,
+                target_identity: receiver.semantics_id(target),
                 zone: DropZone::Inside
             },
             source_kind: ChangeSource::Pen,
@@ -1012,6 +1014,60 @@ fn dropping_an_unattached_session_delivers_one_cancellation_to_its_source() {
     assert!(origin.has_pending_drag_events());
     assert_cancel(&mut origin, root, source);
     assert!(!origin.has_pending_drag_events());
+    assert!(origin.drain_actions().next().is_none());
+}
+
+#[test]
+fn a_queued_cross_tree_completion_cannot_finish_a_recycled_source() {
+    let (mut origin, root, source, _) = fixture();
+    let (mut receiver, destination, _, target) = fixture();
+    down(&mut origin, root);
+    motion(&mut origin, root, 75.0, 5.0);
+    let session = origin.take_drag_session().unwrap();
+    session.complete(
+        receiver
+            .capture_drop_destination(destination, target, DropZone::Inside)
+            .unwrap(),
+    );
+    assert!(origin.has_pending_drag_events());
+    origin.reset_interactive_subtrees([source]);
+    origin.rotate_semantic_ids(source);
+    assert_cancel(&mut origin, root, source);
+}
+
+#[test]
+fn a_queued_cross_tree_completion_cancels_if_its_target_recycles() {
+    let (mut origin, root, source, _) = fixture();
+    let (mut receiver, receiver_root, _, target) = fixture();
+    down(&mut origin, root);
+    motion(&mut origin, root, 75.0, 5.0);
+    receiver
+        .resume_drag_session(
+            receiver_root,
+            origin.take_drag_session().unwrap(),
+            [75.0, 5.0],
+        )
+        .unwrap();
+    assert_eq!(
+        up(
+            &mut receiver,
+            receiver_root,
+            75.0,
+            5.0,
+            PointerButton::Primary
+        )
+        .target,
+        Some(target)
+    );
+    assert!(origin.has_pending_drag_events());
+
+    let identity = receiver.semantics_id(target);
+    receiver.reset_interactive_subtrees([target]);
+    receiver.rotate_semantic_ids(target);
+    assert!(receiver.kind(target).is_some());
+    assert_ne!(receiver.semantics_id(target), identity);
+    assert!(receiver.drain_actions().next().is_none());
+    assert_cancel(&mut origin, root, source);
     assert!(origin.drain_actions().next().is_none());
 }
 

@@ -5,7 +5,7 @@ mod text_effect;
 use std::{ops::Range, sync::Arc};
 
 use fret_core::behaviors::MaterialParam;
-use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
+use fret_core::layout::{InlineEdgePrecedence, Length};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
@@ -364,12 +364,16 @@ impl Theme {
         for (name, _) in selector.attributes() {
             validate_authored_name(name, node.span)?;
         }
+        let custom_tag = custom_tags
+            .iter()
+            .copied()
+            .find(|tag| tag.tag == selector.tag());
         let properties = node
             .children
             .iter()
             .map(|node| {
                 let name = canonical_property(selector.tag(), &node.tag);
-                validate_authored_name(name, node.span)?;
+                validate_authored_property(name, node.span, custom_tag)?;
                 let effect = Effect::style(node, source, keyframes)?;
                 if effect.is_none() {
                     if property_kind(selector.tag(), name, custom_tags).is_none() {
@@ -636,10 +640,7 @@ fn empty_icon() -> fret_render::Icon {
     EMPTY.get_or_init(|| fret_render::Icon::new([])).clone()
 }
 
-pub(super) fn validate_authored_name(
-    name: &str,
-    span: fret_core::semantics::SourceSpan,
-) -> Result<()> {
+fn validate_authored_name(name: &str, span: fret_core::semantics::SourceSpan) -> Result<()> {
     if name.starts_with("material-param.") && MaterialParam::from_name(name).is_none() {
         return fail(
             span,
@@ -655,6 +656,26 @@ pub(super) fn validate_authored_name(
         return fail(span, format!("`{name}` was removed. Use {replacement}"));
     }
     Ok(())
+}
+
+pub(super) fn validate_authored_property(
+    name: &str,
+    span: SourceSpan,
+    custom_tag: Option<CustomTagSpec>,
+) -> Result<()> {
+    validate_authored_name(name, span)?;
+    let guidance = match name {
+        "src" => "Use `texture` on sprites and viewports.",
+        "font-src" => "Register the font in the host and select it with `font-family`.",
+        _ => return Ok(()),
+    };
+    if custom_tag.is_some_and(|tag| tag.property(name).is_some()) {
+        return Ok(());
+    }
+    fail(
+        span,
+        format!("`{name}` requires a registered tag property. {guidance}"),
+    )
 }
 
 pub(super) fn validate_render_slot_id(value: &UiValue, span: SourceSpan) -> Result<()> {
@@ -993,10 +1014,8 @@ fn refresh_node_with_origin(
         .map_or_else(|| kind(tag, node.button_container), |make| make());
     let focusable = spec
         .and_then(|spec| spec.default_focusable)
-        .unwrap_or_else(|| {
-            matches!(tag, "button" | "toggle" | "dropdown" | "drag_number")
-                || tag != "text" && is_text_tag(tag)
-        });
+        .unwrap_or_else(|| tag != "text" && is_text_tag(tag));
+    let overflow = spec.and_then(|spec| spec.default_overflow);
     let mut style = NodeStyle::default().with(|style| {
         style.focus_mode = if focusable {
             fret_core::FocusMode::All
@@ -1005,8 +1024,9 @@ fn refresh_node_with_origin(
         } else {
             fret_core::FocusMode::None
         };
-        if matches!(tag, "scroll_view" | "scroll-view") {
-            style.overflow_y = Overflow::Scroll;
+        if let Some([horizontal, vertical]) = overflow {
+            style.overflow_x = horizontal;
+            style.overflow_y = vertical;
         }
     });
     let mut text = TextStyle::default().with(|style| {

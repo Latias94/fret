@@ -22,16 +22,18 @@ pub use blueprint::{
     BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSnapshot,
     SourceSpan, SourceStore, UiBlueprint, parse_blueprint,
 };
-pub use environment::{ColorScheme, SurfaceEnvironment};
+pub use environment::{Breakpoints, ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner};
 pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
-pub use patch::InstanceId;
+pub use patch::{
+    GuardedRowAction, InstanceId, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+};
 pub use reflect::{FieldKind, FieldMeta, UiReflect, UiSchema};
 pub use sandbox::{
     ActionPermission, BlueprintDraft, NodeAddress, PatchOp, SandboxLimit, SandboxLimits,
     SandboxPolicy, SandboxTags, ValidationIssue, ValidationKind,
 };
-pub use store::DataStore;
+pub use store::{DataSnapshot, DataStore};
 pub use value::{
     MountId, PathId, PathInterner, PathKey, PathOrigin, PathPrivacy, UiValue, UiValueCodec,
     ValueKey, ValueKeyError, ValueKind,

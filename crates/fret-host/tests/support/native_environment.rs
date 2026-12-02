@@ -4,11 +4,18 @@ use fret_core::layout::ViewportMetrics;
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 use fret_render::Color;
 
-struct App(MountedBlueprint);
+struct App {
+    mount: MountedBlueprint,
+    breakpoints: Breakpoints,
+}
 
 impl HostApp for App {
     fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
-        std::iter::once(&mut self.0)
+        std::iter::once(&mut self.mount)
+    }
+
+    fn environment(&mut self, _: SurfaceId, preferences: &mut HostEnvironment) {
+        preferences.breakpoints = self.breakpoints;
     }
 }
 
@@ -50,7 +57,10 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     let root = mount.root();
     let content = tree.children(root)[0];
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
-    let mut app = App(mount);
+    let mut app = App {
+        mount,
+        breakpoints: Breakpoints::default(),
+    };
     let mut input = SurfaceFrameInput::new(root, ViewportMetrics::new([840.0, 400.0]), 2.0, 0.0);
     let coordinates = SurfaceCoordinates::new([1680, 800], 2.0 / 1.5, 1.5);
     let mut environment = HostEnvironment::default();
@@ -116,4 +126,14 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     assert_eq!(ui.tree.style(content).unwrap().background, Color::WHITE);
     assert_eq!(ui.tree.root_direction(), Direction::Ltr);
     assert_eq!(token(&ui, "$env.bp"), Some("sm".into()));
+
+    app.breakpoints = Breakpoints {
+        sm: 0.0,
+        md: 320.0,
+        lg: 480.0,
+        xl: 600.0,
+    };
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
+    ui.step_with_app(SurfaceId::ROOT, input, &mut app).unwrap();
+    assert_eq!(token(&ui, "$env.bp"), Some("xl".into()));
 }

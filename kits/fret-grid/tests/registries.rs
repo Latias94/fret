@@ -1197,7 +1197,17 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
     let _ = store.set(mode, text("B"));
     set_list(&mut store, "modes", ["A", "B"].map(text));
     BlueprintDraft::new(pack.load("controls.fret"))
-        .mount(&mut tree, &mut store, "Main", Some(id), &policy)
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                namespace: Some(id),
+                ..Default::default()
+            },
+            &policy,
+            &tags(),
+        )
         .unwrap();
 }
 

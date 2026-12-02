@@ -117,7 +117,7 @@ struct Scope<'a> {
     forwarded: &'a [CallProperty<'a, ()>],
     caller_classes: &'a [(&'a Entry, ())],
     merged: &'a [CallProperty<'a, ()>],
-    toggle: bool,
+    checked_scope: bool,
 }
 
 impl<'a> Scope<'a> {
@@ -125,7 +125,7 @@ impl<'a> Scope<'a> {
         Self {
             lexical,
             caller: self.caller,
-            toggle: self.toggle,
+            checked_scope: self.checked_scope,
             ..Self::default()
         }
     }
@@ -276,7 +276,7 @@ impl<'a> ProjectAnalysis<'a> {
             .iter()
             .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
         {
-            self.check_entries(state, &scope.lexical, scope.toggle);
+            self.check_entries(state, &scope.lexical, scope.checked_scope);
         }
         self.body(nodes, &scope, false);
     }
@@ -303,24 +303,24 @@ impl<'a> ProjectAnalysis<'a> {
         openers: &Openers<'_>,
     ) {
         for provider in nodes.iter().filter(|node| node.tag == "provide") {
-            self.check_entries(provider, &scope.lexical, scope.toggle);
+            self.check_entries(provider, &scope.lexical, scope.checked_scope);
         }
         let mut remaining = Activity::Always;
         for node in nodes.iter().filter(|node| !skip(node, skip_named_slots)) {
             let tag = node.tag.as_str();
             if let Some(guard) = node.prop("when") {
-                self.check_entry(guard, &scope.lexical, scope.toggle);
+                self.check_entry(guard, &scope.lexical, scope.checked_scope);
             }
             if matches!(tag, "if" | "else-if")
                 && let Some(condition) = node.arg(0)
             {
-                self.check_entry(condition, &scope.lexical, scope.toggle);
+                self.check_entry(condition, &scope.lexical, scope.checked_scope);
             }
             if self.activity(node, scope, &mut remaining) == Activity::Never {
                 continue;
             }
             if is_flow(tag) {
-                self.check_entries(node, &scope.lexical, scope.toggle);
+                self.check_entries(node, &scope.lexical, scope.checked_scope);
             }
             match tag {
                 "use" => self.call(node, scope),
@@ -370,7 +370,7 @@ impl<'a> ProjectAnalysis<'a> {
             forwarded: &forwarded,
             caller_classes: &caller_classes,
             merged: caller.merged,
-            toggle: false,
+            checked_scope: false,
         };
         self.template(index, &scope);
     }
@@ -413,7 +413,7 @@ impl<'a> ProjectAnalysis<'a> {
             .find(|(name, ..)| *name == "anchor")
             .map(|(_, _, entry, _)| *entry);
         if let Some(entry) = anchor {
-            self.check_entry(entry, &parent.lexical, parent.toggle);
+            self.check_entry(entry, &parent.lexical, parent.checked_scope);
         }
         let id = anchor
             .and_then(Entry::as_str)
@@ -434,14 +434,16 @@ impl<'a> ProjectAnalysis<'a> {
                 .iter()
                 .filter(|entry| !matches!(entry.name.as_deref(), Some("anchor" | "when")))
             {
-                self.check_entry(entry, &scope.lexical, scope.toggle);
+                self.check_entry(entry, &scope.lexical, scope.checked_scope);
             }
             self.styles(node, &properties, &scope.lexical);
             for handler in node.children.iter().filter(|node| node.tag == "on") {
-                self.check_tree(handler, &scope.lexical, scope.toggle);
+                self.check_tree(handler, &scope.lexical, scope.checked_scope);
             }
-            if node.tag == "toggle" && properties.iter().any(|(name, ..)| *name == "checked") {
-                scope.toggle = true;
+            if self.module.has_checked_scope(&node.tag)
+                && properties.iter().any(|(name, ..)| *name == "checked")
+            {
+                scope.checked_scope = true;
                 self.body(&node.children, &scope, false);
             } else {
                 self.walk(&node.children, &scope, false, openers);
@@ -473,7 +475,7 @@ impl<'a> ProjectAnalysis<'a> {
                     .or_default()
                     .add(&lexical, activity, preparable);
             }
-            if node.tag != "toggle" {
+            if !self.module.has_checked_scope(&node.tag) {
                 self.index_openers(
                     &node.children,
                     &scope.children(lexical),
@@ -540,7 +542,7 @@ impl<'a> ProjectAnalysis<'a> {
 
     fn token_blocks(&mut self, nodes: &[Node], scope: &Scope<'_>) {
         for token in inline_tokens(nodes) {
-            self.check_entries(token, &scope.lexical, scope.toggle);
+            self.check_entries(token, &scope.lexical, scope.checked_scope);
         }
     }
 
@@ -605,26 +607,26 @@ impl<'a> ProjectAnalysis<'a> {
         }
     }
 
-    fn check_tree(&mut self, node: &Node, scope: &LexicalScope, toggle: bool) {
-        self.check_entries(node, scope, toggle);
+    fn check_tree(&mut self, node: &Node, scope: &LexicalScope, checked_scope: bool) {
+        self.check_entries(node, scope, checked_scope);
         for child in &node.children {
-            self.check_tree(child, scope, toggle);
+            self.check_tree(child, scope, checked_scope);
         }
     }
 
-    fn check_entries(&mut self, node: &Node, scope: &LexicalScope, toggle: bool) {
+    fn check_entries(&mut self, node: &Node, scope: &LexicalScope, checked_scope: bool) {
         for entry in &*node.entries {
-            self.check_entry(entry, scope, toggle);
+            self.check_entry(entry, scope, checked_scope);
         }
     }
 
-    fn check_entry(&mut self, entry: &Entry, scope: &LexicalScope, toggle: bool) {
+    fn check_entry(&mut self, entry: &Entry, scope: &LexicalScope, checked_scope: bool) {
         let module = self.module;
         let mut check = |name: &str| {
             if !name.starts_with('$')
                 || is_system_token(name)
                 || is_asset_path(name)
-                || (toggle && name == "$self.checked")
+                || (checked_scope && name == "$self.checked")
             {
                 return;
             }

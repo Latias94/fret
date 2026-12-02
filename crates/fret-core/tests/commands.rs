@@ -402,6 +402,34 @@ fn context(tree: &UiTree, surface: NodeId, target: NodeId) -> CommandContext {
         .unwrap()
 }
 
+#[test]
+fn recycled_focus_invalidates_a_snapshot_with_an_unaffected_target() {
+    let (mut tree, surface, focus, target) = setup();
+    let action = ActionId(2);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Continue"));
+    let captured = context(&tree, surface, target);
+    assert_eq!(captured.focus(), Some(focus));
+    assert!(captured.is_valid_in(&tree));
+
+    tree.reset_interactive_subtrees([focus]);
+    tree.rotate_semantic_ids(focus);
+    assert!(tree.set_focus_in(surface, focus));
+    assert_eq!(tree.focused(), captured.focus());
+    assert!(!captured.is_valid_in(&tree));
+    assert_eq!(
+        tree.evaluate_command(action, &captured, None),
+        CommandAvailability::Disabled { reason: None }
+    );
+    assert!(!tree.execute_command(action, &captured, None, ChangeSource::Keyboard));
+    assert!(tree.drain_actions().next().is_none());
+    assert_eq!(tree.focused(), Some(focus));
+
+    let current = context(&tree, surface, target);
+    assert!(tree.execute_command(action, &current, None, ChangeSource::Keyboard));
+    assert_eq!(emitted_command(&mut tree, action).target(), target);
+}
+
 fn disabled(reason: &str) -> CommandAvailability {
     CommandAvailability::Disabled {
         reason: Some(reason.into()),

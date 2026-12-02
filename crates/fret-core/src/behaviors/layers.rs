@@ -1115,8 +1115,17 @@ impl UiTree {
         for &id in &reset {
             let _ = self.cancel_text_editing(id);
             if recycle {
+                self.cancel_path_edits(id);
+                self.retire_active_descendant(id);
                 self.reset_scroll(id);
             }
+        }
+        if recycle
+            && self
+                .drag_over()
+                .is_some_and(|(target, _)| reset.contains(&target))
+        {
+            self.cancel_drag();
         }
         let recoveries =
             self.close_layers_where(None, LayerClose::Cancel, |_, id| reset.contains(&id));
@@ -1133,6 +1142,9 @@ impl UiTree {
                 self.invalidate_command_scope(root);
             }
             self.retire_node_input(root);
+        }
+        if recycle {
+            self.retire_recycled_output(&reset);
         }
         self.restore_layer_focus(recoveries, |_, id| !reset.contains(&id));
         for (seat, id, surface) in focused {

@@ -17,7 +17,7 @@ use crate::layout::{
 
 use super::{
     CursorIcon, Dirty, FocusMode, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerFilter,
-    STYLE_LAYOUT, UiValue, update, update_sparse,
+    STYLE_LAYOUT, UiTree, UiValue, update, update_sparse,
 };
 
 mod decoration;
@@ -623,6 +623,24 @@ impl NodeFlags {
 
 fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
     overflow.map(|axis| clip || axis != Overflow::Visible)
+}
+
+impl UiTree {
+    /// Horizontal and vertical child clipping, including reveals and reserved gutters.
+    pub fn clip_axes(&self, id: NodeId) -> [bool; 2] {
+        self.styles
+            .flags
+            .get(id)
+            .map_or([false; 2], |_| self.styles.clip_axes(id))
+    }
+
+    /// Horizontal and vertical scroll eligibility, regardless of the current content size.
+    pub fn scroll_axes(&self, id: NodeId) -> [bool; 2] {
+        self.styles
+            .flags
+            .get(id)
+            .map_or([false; 2], |flags| flags.scroll_axes())
+    }
 }
 
 #[derive(PartialEq)]

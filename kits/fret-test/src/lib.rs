@@ -31,8 +31,10 @@ use thiserror::Error;
 
 #[cfg(feature = "golden")]
 pub mod golden;
+mod layout_anomalies;
 mod semantics;
 
+pub use layout_anomalies::{LayoutAnomaly, LayoutAnomalyKind};
 pub use semantics::{Finder, check_a11y_invariants};
 
 type MountReceiver<'a> = dyn FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta) + 'a;
@@ -108,6 +110,7 @@ pub struct FretTester {
     elapsed: Duration,
     input_time_origin: f64,
     text: TextLayoutCache,
+    anomaly_text: layout_anomalies::AnomalyText,
     reshape_sample: Option<ReshapeSample>,
     paint_cache: PaintCache,
     list: DrawList,
@@ -140,8 +143,8 @@ impl FretTester {
         let observed = Arc::new(Mutex::new(CoreFrameStats::default()));
         tree.set_observer(Some(Arc::new(Observer(Arc::clone(&observed)))));
         tree.set_cue_capacity(256);
-        let mut text = TextLayoutCache::new();
-        text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
+        let text = bundled_text_cache();
+        let anomaly_text = layout_anomalies::AnomalyText::new(text.font_scope());
         let input_time_origin = tree.input_time();
         let framed_store_revision = store.value_revision();
         Self {
@@ -156,6 +159,7 @@ impl FretTester {
             elapsed: Duration::ZERO,
             input_time_origin,
             text,
+            anomaly_text,
             reshape_sample: None,
             paint_cache: PaintCache::new(),
             list: DrawList::new(),
@@ -256,6 +260,7 @@ impl FretTester {
 
     /// Resolves geometry without advancing time or reporting a frame.
     pub fn layout(&mut self) {
+        self.anomaly_text.sync_fonts(&mut self.text);
         self.tree.layout(
             LayoutPass::new(self.viewport)
                 .for_surface(self.surface())
@@ -559,6 +564,7 @@ impl FretTester {
         dt: Duration,
         receive: Option<&mut MountReceiver<'_>>,
     ) -> Result<Frame, TestError> {
+        self.anomaly_text.sync_fonts(&mut self.text);
         self.collect_output();
         self.elapsed = self.elapsed.saturating_add(dt);
         self.sync_input_clock();
@@ -661,6 +667,12 @@ impl FretTester {
             .then_some(())
             .ok_or(TestError::StalePaint)
     }
+}
+
+fn bundled_text_cache() -> TextLayoutCache {
+    let mut text = TextLayoutCache::new();
+    text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
+    text
 }
 
 /// Checks a measured phase, including CPU-only work and independently captured GPU counters.

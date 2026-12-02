@@ -17,6 +17,7 @@ use crate::blueprint::{
 use crate::macros::{accessors, data_records};
 use package::EMPTY_PACKAGE_ROOTS;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use std::{collections::hash_map::Entry, fmt, rc::Rc, sync::Arc};
 use thiserror::Error;
@@ -54,7 +55,8 @@ impl AssetStatus {
 }
 
 /// A document's logical asset reference, not yet resolved against its directory.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct AssetRef(SmolStr);
 
 /// A normalized local, package-qualified, or scheme-qualified asset name.
@@ -83,6 +85,13 @@ impl AssetRef {
 
     fn is_rooted(&self) -> bool {
         self.0.starts_with('@') || self.0.contains("://")
+    }
+}
+
+impl<'de> Deserialize<'de> for AssetRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reference = SmolStr::deserialize(deserializer)?;
+        Self::new(&reference).map_err(serde::de::Error::custom)
     }
 }
 

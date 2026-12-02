@@ -261,7 +261,7 @@ pub struct CommandContext {
     tree: TreeId,
     pub(in crate::input) surface: NodeId,
     pub(in crate::input) seat: SeatId,
-    pub(super) focus: Option<(NodeId, u64)>,
+    focus: Option<(NodeId, u64)>,
     pub(in crate::input) target: NodeId,
     route: CommandRoute,
     scope: Scope,
@@ -382,6 +382,9 @@ impl CommandContext {
             && self.fallback_revision == tree.commands().fallback_revision
             && tree.is_available(self.surface)
             && tree.is_available(self.target)
+            && self.focus.is_none_or(|(node, identity)| {
+                tree.kind(node).is_some() && tree.semantics_id(node) == identity
+            })
             && (self.route != CommandRoute::Hover
                 || (tree.eligibility(self.target).is_pointer_hittable()
                     && tree

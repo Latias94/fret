@@ -30,6 +30,7 @@ pub(crate) struct A11yChanges {
     history: VecDeque<Change>,
     position: u64,
     pub(super) rebound_ids: ReboundIds,
+    pub(super) active_descendants: FxHashMap<NodeId, smallvec::SmallVec<[NodeId; 1]>>,
 }
 
 impl A11yChanges {

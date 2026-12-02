@@ -9,7 +9,7 @@ use fret_core::{
     TreeError, UiTree, UiValue, WriteBinding,
 };
 use fret_data::{
-    DataStore, ValueKind,
+    DataStore, SandboxTags, ValueKind,
     patch::{CustomTagSpec, MountDelta, MountedBlueprint},
     schema::{PartPlacement, PartSpec, PropSpec, PropType},
 };
@@ -49,11 +49,15 @@ const MENU_PARTS: &[PartSpec] = &[
 ];
 
 macro_rules! authored_tags {
-    ($($tag:literal => $kind:ident, $props:expr, $parts:expr;)+) => {
+    ($($tag:literal => $kind:ident $(.$option:ident($($arg:expr),*))*, $capability:ident, $props:expr, $parts:expr;)+) => {
         /// Opt-in tags for headless control attachment to authored `.fret` parts.
         pub const WIDGET_TAGS: &[CustomTagSpec] = &[
-            $(CustomTagSpec::new($tag, &[]).with_properties($props).with_parts($parts),)+
-            CustomTagSpec::new("modal", &[]).with_parts(&[
+            $(CustomTagSpec::new($tag, &[])
+                .with_sandbox_tag(SandboxTags::$capability)
+                .with_properties($props)
+                .with_parts($parts)
+                $(.$option($($arg),*))*,)+
+            CustomTagSpec::new("modal", &[]).with_sandbox_tag(SandboxTags::BOX).with_parts(&[
                 PartSpec::optional("trigger"),
                 PartSpec::required_with("popup", "trigger"),
                 PartSpec::optional("close"),
@@ -67,11 +71,12 @@ macro_rules! authored_tags {
 }
 
 authored_tags! {
-    "button" => Button, &[], &[];
-    "text_input" => TextInput, &[], &[];
-    "text_area" => TextInput, &[], &[];
-    "scroll_view" => ScrollView, &[], &[];
-    "drag_number" => DragNumber, &[
+    "button" => Button, TEXT, &[], &[];
+    "text_input" => TextInput, TEXT, &[], &[];
+    "text_area" => TextInput, TEXT, &[], &[];
+    "scroll_view" => ScrollView.with_default_overflow(Overflow::Visible, Overflow::Scroll), BOX, &[], &[];
+    "scroll-view" => ScrollView.with_default_overflow(Overflow::Visible, Overflow::Scroll), BOX, &[], &[];
+    "drag_number" => DragNumber.with_default_focusable(true), BOX, &[
         NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP,
         PropSpec::new("integer", Bool),
         PropSpec::new("hide-scrub-cursor", Bool),
@@ -82,14 +87,14 @@ authored_tags! {
         PartSpec::optional("input"), PartSpec::optional("handle"), PartSpec::optional("decrease"),
         PartSpec::optional("increase"), PartSpec::optional("feedback"), PartSpec::optional("fill"),
     ];
-    "toggle" => Toggle, &[PropSpec::new("value", Bool)], &[];
-    "dropdown" => Dropdown, MENU_PROPS, MENU_PARTS;
-    "menu" => Dropdown, MENU_PROPS, MENU_PARTS;
-    "tabs" => Tabs, &[ORIENTATION, PropSpec::new("activation", Enum(&["automatic", "manual"]))], &[
+    "toggle" => Toggle.with_default_focusable(true).with_checked_scope(), BOX, &[PropSpec::new("value", Bool)], &[];
+    "dropdown" => Dropdown.with_default_focusable(true), BOX, MENU_PROPS, MENU_PARTS;
+    "menu" => Dropdown, BOX, MENU_PROPS, MENU_PARTS;
+    "tabs" => Tabs, BOX, &[ORIENTATION, PropSpec::new("activation", Enum(&["automatic", "manual"]))], &[
         PartSpec::optional("strip"), PartSpec::optional("tab"), PartSpec::optional("panel"),
         PartSpec::optional("close"),
     ];
-    "tree_view" => TreeView, &[
+    "tree_view" => TreeView, BOX, &[
         PropSpec::new("selection-mode", Enum(&["single", "multiple"])),
         PropSpec::new("selection", Value(ValueKind::List)),
         PropSpec::new("expanded", Value(ValueKind::List)),
@@ -104,15 +109,15 @@ authored_tags! {
         PartSpec::optional("fold"), PartSpec::optional("label"),
         PartSpec::optional("glyph"), PartSpec::optional("selected-row"), PartSpec::optional("focus-ring"),
         PartSpec::optional("hover-row"), PartSpec::optional("selected-hover-row"),
-        PartSpec::optional("style-prototype"),
+        PartSpec::optional("style-prototype").with_live_bindings(),
     ];
-    "viewport" => Viewport, &[], &[];
-    "slider" => Slider, &[NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP, ORIENTATION], &[
+    "viewport" => Viewport, VIEWPORT, &[], &[];
+    "slider" => Slider, BOX, &[NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP, ORIENTATION], &[
         PartSpec::required("track").with_placement(PartPlacement::DirectChild),
         PartSpec::required("thumb").with_placement(PartPlacement::DirectChildOrChildOf("track")),
         PartSpec::optional("fill").with_placement(PartPlacement::DirectChildOrChildOf("track")),
     ];
-    "split_pane" => SplitPane, &[
+    "split_pane" => SplitPane, BOX, &[
         NUMERIC_VALUE, NUMERIC_STEP, ORIENTATION,
         PropSpec::new("ratio", Scalar), PropSpec::new("reset-ratio", Scalar),
         PropSpec::new("min-first", Scalar), PropSpec::new("min-second", Scalar),
@@ -121,7 +126,7 @@ authored_tags! {
         PartSpec::at_least("pane", 2).with_placement(PartPlacement::DirectChild),
         PartSpec::required("divider").with_placement(PartPlacement::DirectChild),
     ];
-    "scroll_bar" => ScrollBar, &[
+    "scroll_bar" => ScrollBar, BOX, &[
         NUMERIC_VALUE, NUMERIC_STEP, ORIENTATION,
         PropSpec::new("content-size", Scalar), PropSpec::new("viewport-size", Scalar),
         PropSpec::new("min-thumb-length", Scalar),

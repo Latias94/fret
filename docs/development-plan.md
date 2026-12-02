@@ -14,8 +14,8 @@ Start here before implementing any stage:
 | --- | --- | --- | --- |
 | P0 | [01-render-text-and-uri-foundation.md](./plans/01-render-text-and-uri-foundation.md) | Serial | Done |
 | P0 | [02-layout-scroll-input-and-scoped-commands.md](./plans/02-layout-scroll-input-and-scoped-commands.md) | Serial | Done |
-| P0 | [03-fret-cascade-color-composition-and-row-pool.md](./plans/03-fret-cascade-color-composition-and-row-pool.md) | Serial | In Progress |
-| P0 | [04-headless-base-protocol-and-controls.md](./plans/04-headless-base-protocol-and-controls.md) | Serial gate (`04a`), then Parallel (`04b`) | Ready |
+| P0 | [03-fret-cascade-color-composition-and-row-pool.md](./plans/03-fret-cascade-color-composition-and-row-pool.md) | Serial | Done |
+| P0 | [04-headless-base-protocol-and-controls.md](./plans/04-headless-base-protocol-and-controls.md) | Serial gate (`04a`), then Parallel (`04b`) | In Progress |
 | P1 | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./plans/05-studio-subsystems-dock-canvas-inspector-devtools.md) | Parallel (3 tracks after `04a`) | Ready |
 | P1 | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./plans/06-host-a11y-cli-i18n-and-wasm-hardening.md) | Parallel (after `04a`) | Ready |
 | P1 | [07-app-and-studio-design-systems.md](./plans/07-app-and-studio-design-systems.md) | Parallel (2 tracks: App + Studio) | Ready |

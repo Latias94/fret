@@ -6,7 +6,9 @@ export template Panel {
     param label: string = "Open"
     button "{label}" class=panel variant=outline on-click="panel.open" cue-click="panel-open.ogg"
     sprite texture="{$asset::mark}"
-    box font="ui.ttf" font-src="body.otf" image="mark.png" src="panel.png"
+    box font="ui.ttf" image="mark.png"
+    box font="body.otf"
+    sprite texture="panel.png"
     text "{$locale.tag}"
     slot body
 }

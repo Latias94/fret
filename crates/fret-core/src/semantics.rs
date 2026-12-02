@@ -276,6 +276,35 @@ impl NodeId {
 }
 
 impl UiTree {
+    fn forget_active_descendant(&mut self, owner: NodeId, target: NodeId) {
+        let links = &mut self.a11y_changes.active_descendants;
+        if let Some(owners) = links.get_mut(&target) {
+            owners.retain(|node| *node != owner);
+            if owners.is_empty() {
+                links.remove(&target);
+            }
+        }
+    }
+
+    pub(crate) fn retire_active_descendant(&mut self, id: NodeId) {
+        if let Some(target) = self
+            .semantics
+            .get_mut(id)
+            .and_then(|node| node.active_descendant.take())
+        {
+            self.forget_active_descendant(id, target);
+            self.mark_semantics(id);
+        }
+        if let Some(owners) = self.a11y_changes.active_descendants.remove(&id) {
+            for owner in owners {
+                if let Some(node) = self.semantics.get_mut(owner) {
+                    node.active_descendant = None;
+                    self.mark_semantics(owner);
+                }
+            }
+        }
+    }
+
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
         pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
@@ -297,6 +326,12 @@ impl UiTree {
             let next = flags(semantics.as_ref());
             let changed = flags(current) ^ next;
             let mut dirty = DirtyFlags::A11Y | self.text_semantics_dirty(id, current, semantics.as_ref());
+            let previous_descendant = current.and_then(|node| node.active_descendant);
+            let next_descendant = semantics.as_ref().and_then(|node| node.active_descendant);
+            if previous_descendant != next_descendant {
+                if let Some(previous) = previous_descendant { self.forget_active_descendant(id, previous); }
+                if let Some(next) = next_descendant { self.a11y_changes.active_descendants.entry(next).or_default().push(id); }
+            }
             match semantics {
                 Some(node) => self.semantics.insert(id, node),
                 None => self.semantics.remove(id),

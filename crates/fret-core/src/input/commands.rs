@@ -405,9 +405,8 @@ impl UiTree {
             || !self.can_restore_command_target(context.surface, context.target, closing_roots)
             || restoring
                 && (overlay.is_some() || self.focused_for_seat(context.seat) != context.focus())
-                && context.focus.is_some_and(|(node, identity)| {
-                    self.semantics_id(node) != identity
-                        || !self.can_restore_command_focus(context.surface, node, closing_roots)
+                && context.focus().is_some_and(|node| {
+                    !self.can_restore_command_focus(context.surface, node, closing_roots)
                 })
         {
             return (CommandAvailability::Disabled { reason: None }, None);

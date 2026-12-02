@@ -12,6 +12,7 @@ mod instances;
 mod keymap;
 mod manifest;
 mod reconcile;
+mod row_pool;
 mod semantics;
 mod style;
 mod text_config;
@@ -28,6 +29,7 @@ pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use reconcile::{
     MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
+pub use row_pool::{GuardedRowAction, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError};
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 
 pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
@@ -36,9 +38,9 @@ pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<St
 
 use std::sync::Arc;
 
-use fret_core::semantics::SemanticsNode;
 use fret_core::text::TextEditConfig;
 use fret_core::{ActionId, EventKind, NodeId, NodeKind, PseudoState, WriteBinding};
+use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -52,7 +54,7 @@ use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint}
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Sandbox, SandboxTags};
 use crate::schema::{PartSpec, PropSpec, PropType};
 use crate::store::{BindingExpr, Extern};
 use crate::value::{PathInterner, UiValue, ValueKind};
@@ -85,9 +87,11 @@ data_records! {
     #[non_exhaustive]
     [Clone, Copy] pub struct TagSpec {
         pub tag: &'static str, pub props: &'static [CustomPropSpec],
+        pub sandbox_tag: SandboxTags,
         properties: &'static [PropSpec], parts: Option<&'static [PartSpec]>,
         default_kind: Option<fn() -> NodeKind>, default_focusable: Option<bool>,
-        default_semantics: Option<fn() -> SemanticsNode>,
+        default_semantics: Option<fn() -> SemanticsNode>, default_overflow: Option<[Overflow; 2]>,
+        checked_scope: bool,
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
@@ -144,11 +148,14 @@ impl TagSpec {
         Self {
             tag,
             props,
+            sandbox_tag: SandboxTags::BOX,
             properties: &[],
             parts: None,
             default_kind: None,
             default_focusable: None,
             default_semantics: None,
+            default_overflow: None,
+            checked_scope: false,
         }
     }
 
@@ -208,6 +215,24 @@ impl TagSpec {
     /// Supplies the focusability when no `focusable` declaration applies.
     pub const fn with_default_focusable(mut self, focusable: bool) -> Self {
         self.default_focusable = Some(focusable);
+        self
+    }
+
+    /// Supplies default overflow modes before applying authored scrolling properties.
+    pub const fn with_default_overflow(mut self, horizontal: Overflow, vertical: Overflow) -> Self {
+        self.default_overflow = Some([horizontal, vertical]);
+        self
+    }
+
+    /// Exposes the effective `checked` declaration to descendants as `$self.checked`.
+    pub const fn with_checked_scope(mut self) -> Self {
+        self.checked_scope = true;
+        self
+    }
+
+    /// Requires all of these sandbox capabilities to instantiate this tag.
+    pub const fn with_sandbox_tag(mut self, sandbox_tag: SandboxTags) -> Self {
+        self.sandbox_tag = sandbox_tag;
         self
     }
 

@@ -62,6 +62,30 @@ struct CompletedDrag {
     action: UiAction,
     registration: u64,
     entity: u64,
+    target_lifetime: Option<Weak<()>>,
+}
+
+/// A captured destination for a drop handled by the host.
+#[derive(Debug)]
+pub struct DropReceipt {
+    destination: DropDestination,
+    lifetime: Weak<()>,
+}
+
+impl DropReceipt {
+    /// Whether the receiving tree still owns the captured target identity.
+    pub fn is_live(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+}
+
+impl DropDestination {
+    /// Checks the target identity in the receiving tree before applying a deferred drop.
+    pub fn is_valid_in(&self, tree: &UiTree) -> bool {
+        self.surface.tree == tree.id()
+            && tree.kind(self.target).is_some()
+            && tree.semantics_id(self.target) == self.target_identity
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,7 +166,11 @@ impl DragSession {
         self.payload.effect = self.effect_override.unwrap_or(modified);
     }
 
-    fn completion(&self, destination: Option<DropDestination>) -> CompletedDrag {
+    fn completion(
+        &self,
+        destination: Option<DropDestination>,
+        target_lifetime: Option<Weak<()>>,
+    ) -> CompletedDrag {
         let surface = self.origin;
         let source = self.source;
         let source_kind = self.pointer.source();
@@ -166,22 +194,26 @@ impl DragSession {
             action,
             registration: self.lifetime.registration,
             entity: self.lifetime.entity,
+            target_lifetime,
         }
     }
 
     /// Completes a detached drag whose drop was handled by the host.
-    pub fn complete(mut self, destination: DropDestination) {
+    pub fn complete(mut self, destination: DropReceipt) {
         self.notify_origin(Some(destination));
     }
 
-    fn notify_origin(&mut self, destination: Option<DropDestination>) {
+    fn notify_origin(&mut self, destination: Option<DropReceipt>) {
         if let Some(inbox) = self.completions.take().and_then(|inbox| inbox.upgrade()) {
-            let destination = destination.filter(|_| self.is_live());
+            let (destination, target_lifetime) = destination
+                .filter(|_| self.is_live())
+                .map(|receipt| (receipt.destination, receipt.lifetime))
+                .unzip();
             inbox
                 .0
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .push(self.completion(destination));
+                .push(self.completion(destination, target_lifetime));
         }
     }
 
@@ -522,12 +554,48 @@ impl UiTree {
     fn finish_drag(&mut self, mut drag: DragSession, destination: Option<DropDestination>) {
         if drag.origin.tree == self.id() {
             drag.completions = None;
-            let completed = drag.completion(destination.filter(|_| drag.is_live()));
+            let completed = drag.completion(destination.filter(|_| drag.is_live()), None);
             drop(drag);
             self.publish_drag_completion(completed);
         } else {
-            drag.notify_origin(destination);
+            drag.notify_origin(destination.map(|destination| self.track_drop(destination)));
         }
+    }
+
+    /// Captures a live destination for [`DragSession::complete`].
+    pub fn capture_drop_destination(
+        &mut self,
+        root: NodeId,
+        target: NodeId,
+        zone: DropZone,
+    ) -> Option<DropReceipt> {
+        self.kind(root)?;
+        self.kind(target)?;
+        let destination = self.drop_destination(root, target, zone);
+        Some(self.track_drop(destination))
+    }
+
+    fn drop_destination(&self, root: NodeId, target: NodeId, zone: DropZone) -> DropDestination {
+        DropDestination {
+            surface: self.surface_origin(root),
+            target,
+            target_identity: self.semantics_id(target),
+            zone,
+        }
+    }
+
+    fn track_drop(&mut self, destination: DropDestination) -> DropReceipt {
+        let targets = &mut self.input.pending_drop_targets;
+        targets.retain(|_, lifetime| Arc::weak_count(lifetime) != 0);
+        let lifetime = targets.entry(destination.target).or_default();
+        DropReceipt {
+            destination,
+            lifetime: Arc::downgrade(lifetime),
+        }
+    }
+
+    pub(crate) fn invalidate_drop_destination(&mut self, node: NodeId) {
+        self.input.pending_drop_targets.remove(&node);
     }
 
     /// Whether another tree completed a transferred drag since the last drain.
@@ -557,7 +625,30 @@ impl UiTree {
     }
 
     fn publish_drag_completion(&mut self, completed: CompletedDrag) {
-        let (source, source_kind, surface, route) = match &completed.action {
+        let target_revoked = completed
+            .target_lifetime
+            .is_some_and(|lifetime| lifetime.strong_count() == 0);
+        let action = match completed.action {
+            UiAction::DragEnd {
+                source,
+                payload,
+                destination,
+                source_kind,
+                surface,
+            } if target_revoked
+                || destination.surface.tree == self.id() && !destination.is_valid_in(self)
+                || self.kind(source).is_some() && self.semantics_id(source) != completed.entity =>
+            {
+                UiAction::DragCancel {
+                    source,
+                    payload,
+                    source_kind,
+                    surface,
+                }
+            }
+            action => action,
+        };
+        let (source, source_kind, surface, route) = match &action {
             UiAction::DragEnd {
                 source,
                 source_kind,
@@ -580,7 +671,7 @@ impl UiTree {
                 source.lifetime.take_if(|life| Arc::weak_count(life) == 0);
                 source.registration == completed.registration && route_is_live(&source.owner)
             });
-        self.emit_action(completed.action);
+        self.emit_action(action);
         if registered && self.semantics_id(source) == completed.entity {
             self.with_input_origin(surface.root, SeatId::PRIMARY, |tree| {
                 let _ = tree.trigger(source, &route, source_kind);
@@ -858,11 +949,8 @@ impl UiTree {
                 if matches!(phase, Up(_)) {
                     let drag = self.detach_drag(false)?;
                     let surface = self.surface_origin(root);
-                    let destination = hit.map(|(target, zone)| DropDestination {
-                        surface,
-                        target,
-                        zone,
-                    });
+                    let destination =
+                        hit.map(|(target, zone)| self.drop_destination(root, target, zone));
                     if let Some(DropDestination { target, zone, .. }) = destination {
                         self.emit_action(UiAction::DragDrop {
                             source,

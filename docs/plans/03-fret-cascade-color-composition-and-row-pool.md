@@ -1,7 +1,7 @@
 # Plan 03: `.fret` Layered Cascade, Perceptual Color Algebra, Composition, Motion & Anti-ABA `VirtualRowPool`
 
 - **Priority**: P0 (Foundation Spine 3/4 — Serial, after Plan 02)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md), [ADR-0012](../adr/0012-foundation-contracts-overlays-and-local-actions.md)
 - **Crates**: `fret-core` (`state.rs`, `behaviors/{placement,motion}.rs`), `fret-data`, `kits/fret-test`
 

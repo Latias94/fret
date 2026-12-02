@@ -13,7 +13,7 @@ use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
     Rule, RuntimeAttrs, StyleRules, Theme, coerce_kind, layer_order, parse_literal, prop_name,
-    selector_state, valid_authored_value, validate_authored_name, validate_render_slot_id,
+    selector_state, valid_authored_value, validate_authored_property, validate_render_slot_id,
 };
 use super::text_config;
 use super::theme_scope::{ThemeLinks, ThemeScope, ThemeTokens, inline_token};
@@ -722,6 +722,8 @@ impl CompiledModule {
             .ok_or_else(|| invalid(span, format!("unknown theme `{name}`")));
         pub(super) fn custom_tag(&self, tag: &str) -> Option<CustomTagSpec> = self.custom_tags.iter()
             .copied().find(|spec| spec.tag == tag);
+        pub(super) fn has_checked_scope(&self, tag: &str) -> bool =
+            self.custom_tag(tag).is_some_and(|spec| spec.checked_scope);
         pub(super) fn for_source<'a>(&'a self, node: &'a Node) -> Option<(&'a str, &'a str)> = {
             let (entry, _, key) = node.loop_inputs().ok()?;
             Some((self.symbols.resolve(self.expression(entry)?.direct_path()?)?, key))
@@ -764,7 +766,8 @@ impl CompiledModule {
         node.validate_host_slot()?;
         node.text_selectable()?;
         node.text_edit_config()?;
-        if let Some(spec) = self.custom_tag(&node.tag) {
+        let custom_tag = self.custom_tag(&node.tag);
+        if let Some(spec) = custom_tag {
             spec.validate(self, node)?;
         }
         for entry in node.entries.iter() {
@@ -772,7 +775,7 @@ impl CompiledModule {
             if !is_flow(&node.tag)
                 && let Some(name) = &entry.name
             {
-                validate_authored_name(canonical_property(&node.tag, name), span)?;
+                validate_authored_property(canonical_property(&node.tag, name), span, custom_tag)?;
             }
             match entry.field() {
                 "theme" => {
@@ -2081,6 +2084,11 @@ impl Expansion<'_> {
         let passes_parameters = !component.bound_parameters.is_empty() && forwards_rest(node);
         let mut child_values = SmallVec::<[_; 1]>::new();
         for (prop, binding, entry, declaring_scope) in effective {
+            if prop == "material"
+                && let Some(sandbox) = sandbox
+            {
+                sandbox.policy.allowed_tags.require_material(entry.span)?;
+            }
             if matches!(prop, "commit" | "theme" | "fallback" | "when")
                 || (prop == "key" || prop == "id" && node.tag != "render-slot")
                     && !self.program.selector_attrs.contains(prop)
@@ -2126,7 +2134,10 @@ impl Expansion<'_> {
                 };
                 writes.push((prop.into(), WriteBinding { path, commit }));
             }
-            if prop == "checked" && !node.children.is_empty() && node.tag == "toggle" {
+            if prop == "checked"
+                && !node.children.is_empty()
+                && spec.is_some_and(|spec| spec.checked_scope)
+            {
                 let value = match &value {
                     PropertyValue::Bound(BindingExpr::Direct(path)) => Expr::Direct(*path),
                     PropertyValue::Bound(BindingExpr::Expr(expr)) => (**expr).clone(),
@@ -2374,7 +2385,7 @@ impl Expansion<'_> {
             Ok(())
         };
         fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, (tag, spec): (&str, TagSpec), fallback: Option<&str>, binding: bool) -> Checked<PropertyValue> = {
-            validate_authored_name(name, entry.span)?;
+            validate_authored_property(name, entry.span, spec)?;
             if let Asset(reference) = &entry.value {
                 let uri = self.program.source.asset_uri(entry.span, reference)?;
                 if matches!(name, "texture" | "fallback-texture" | "material") {

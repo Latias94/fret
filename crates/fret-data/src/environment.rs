@@ -10,6 +10,36 @@ pub enum ColorScheme {
     Dark,
 }
 
+/// Minimum logical widths for the four `$env.bp` buckets, in ascending order.
+/// Widths below `sm` fall in the smallest bucket.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Breakpoints {
+    pub sm: f32,
+    pub md: f32,
+    pub lg: f32,
+    pub xl: f32,
+}
+
+impl Default for Breakpoints {
+    fn default() -> Self {
+        Self {
+            sm: 0.0,
+            md: 640.0,
+            lg: 1024.0,
+            xl: 1280.0,
+        }
+    }
+}
+
+impl Breakpoints {
+    fn index(self, width: f32) -> usize {
+        [self.sm, self.md, self.lg, self.xl]
+            .into_iter()
+            .rposition(|minimum| width >= minimum)
+            .unwrap_or(0)
+    }
+}
+
 /// Window or engine values published to the tokens for one presenting root.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceEnvironment {
@@ -18,6 +48,7 @@ pub struct SurfaceEnvironment {
     pub scale: f32,
     pub color_scheme: Option<ColorScheme>,
     pub high_contrast: bool,
+    pub breakpoints: Breakpoints,
 }
 
 pub(crate) const NAMES: [&str; 12] = [
@@ -36,7 +67,8 @@ pub(crate) const NAMES: [&str; 12] = [
 ];
 pub(crate) const METRIC_COUNT: usize = 10;
 
-static BREAKPOINTS: LazyLock<[Arc<str>; 3]> = LazyLock::new(|| ["sm", "md", "lg"].map(Arc::from));
+static BREAKPOINTS: LazyLock<[Arc<str>; 4]> =
+    LazyLock::new(|| ["sm", "md", "lg", "xl"].map(Arc::from));
 static COLOR_SCHEMES: LazyLock<[Arc<str>; 2]> = LazyLock::new(|| ["light", "dark"].map(Arc::from));
 
 impl SurfaceEnvironment {
@@ -52,6 +84,7 @@ impl SurfaceEnvironment {
             scale,
             color_scheme: None,
             high_contrast: false,
+            breakpoints: Breakpoints::default(),
         }
     }
 
@@ -59,13 +92,16 @@ impl SurfaceEnvironment {
         Self::new(mapping.into(), mapping.dpi(), mapping.scale())
     }
 
+    /// Configures the logical width thresholds for this presenting root.
+    #[must_use]
+    pub fn with_breakpoints(mut self, breakpoints: Breakpoints) -> Self {
+        self.breakpoints = breakpoints;
+        self
+    }
+
     pub(crate) fn metrics(self) -> [UiValue; METRIC_COUNT] {
         let [width, height] = self.viewport.size;
-        let breakpoint = match width {
-            w if w < 640.0 => 0,
-            w if w < 1024.0 => 1,
-            _ => 2,
-        };
+        let breakpoint = self.breakpoints.index(width);
         let edges = self.viewport.safe_area;
         let safe = [edges.top, edges.right, edges.bottom, edges.left];
         let number = |n| UiValue::F64(f64::from(n));

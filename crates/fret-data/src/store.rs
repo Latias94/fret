@@ -1,5 +1,9 @@
 //! Fine-grained reactive [`DataStore`] (`ADR-0002`).
 
+mod snapshot;
+
+pub use snapshot::DataSnapshot;
+
 use crate::{
     SourceSpan,
     environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
@@ -72,6 +76,7 @@ impl LocalKind {
 struct MountRuntime {
     tree: TreeId,
     namespace: MountId,
+    pooled: bool,
     sources: MountSources,
     owned_paths: FxHashSet<PathId>,
     changes: MountChanges,
@@ -575,6 +580,7 @@ impl Subscriptions {
 struct PublishedSurfaceEnvironment {
     paths: [PathId; SURFACE_ENV_NAMES.len()],
     last: Option<SurfaceEnvironment>,
+    metrics_published: bool,
     preferences_published: bool,
 }
 
@@ -660,7 +666,7 @@ impl DataStore {
         self.publish_surface_environment(tree, surface, environment, true);
     }
 
-    /// Publishes geometry while preserving the surface's existing preferences.
+    /// Publishes geometry while preserving existing preferences and breakpoint thresholds.
     pub fn set_surface_metrics(
         &mut self,
         tree: &UiTree,
@@ -682,8 +688,10 @@ impl DataStore {
             if !preferences && let Some(last) = published.last {
                 environment.color_scheme = last.color_scheme;
                 environment.high_contrast = last.high_contrast;
+                environment.breakpoints = last.breakpoints;
             }
-            if published.last == Some(environment)
+            if published.metrics_published
+                && published.last == Some(environment)
                 && (!preferences || published.preferences_published)
             {
                 return;
@@ -709,6 +717,7 @@ impl DataStore {
             .get_mut(&key)
             .expect("registered surface environment");
         published.last = Some(environment);
+        published.metrics_published = true;
         published.preferences_published |= preferences;
     }
 
@@ -755,6 +764,7 @@ impl DataStore {
             PublishedSurfaceEnvironment {
                 paths,
                 last: None,
+                metrics_published: false,
                 preferences_published: false,
             },
         );
@@ -1391,7 +1401,7 @@ impl DataStore {
         if changed && !self.surface_env.is_empty() && self.state.interner.resolve(path).is_none()
             && let Some(published) = self.surface_env.values_mut().find(|entry| entry.paths.contains(&path))
         {
-            published.last = None;
+            published.metrics_published = false;
             published.preferences_published = false;
         }
         changed
@@ -1954,6 +1964,41 @@ impl DataStore {
         }
     }
 
+    pub(crate) fn pool_defaults(&mut self, token: MountToken) -> Option<Box<[(PathId, UiValue)]>> {
+        if self.has_structural_reads(token) {
+            return None;
+        }
+        let mount = self.mounts.get(&token)?;
+        let mut defaults: Vec<_> = mount
+            .sources
+            .definitions
+            .state
+            .union(&mount.owned_paths)
+            .filter(|&&path| self.origin(path) == Some(Local) && self.is_writable(path))
+            .filter_map(|&path| Some((path, self.public_value(path)?.clone())))
+            .collect();
+        defaults.sort_unstable_by_key(|(path, _)| path.0);
+        self.mounts.get_mut(&token)?.pooled = true;
+        Some(defaults.into_boxed_slice())
+    }
+
+    pub(crate) fn retire_pooled_edits(
+        &mut self,
+        tree: &mut UiTree,
+        paths: impl IntoIterator<Item = PathId>,
+    ) {
+        let retired: FxHashSet<_> = paths.into_iter().collect();
+        if retired.is_empty() {
+            return;
+        }
+        let state = &self.state;
+        let belongs = |path| retired.contains(&state.row_source_path(path));
+        self.local_edits.retain(|&path, _| !belongs(path));
+        tree.retain_actions(
+            |action| !matches!(action, UiAction::SetPath { path, .. } if belongs(*path)),
+        );
+    }
+
     fn route_local_edit(
         &mut self,
         path: PathId,
@@ -2064,6 +2109,7 @@ impl DataStore {
             MountRuntime {
                 tree,
                 namespace: namespace.clone(),
+                pooled: false,
                 sources: MountSources::default(),
                 owned_paths: FxHashSet::default(),
                 changes: MountChanges::default(),
@@ -2300,9 +2346,9 @@ fn binding_can_run(
         let surface = tree.layer_surface(node);
         if !(tree.eligibility(node).is_painted()
             || at_target && reveals_self
-            // Widget style prototypes provide live input to visible pooled nodes.
-            || mounts.get(&binding.owner).and_then(|mount| mount.changes.prop(node, "part")).and_then(UiValue::as_str)
-                == Some("style-prototype"))
+            || mounts
+                .get(&binding.owner)
+                .is_some_and(|mount| mount.changes.keeps_bindings(node)))
             || binding_exiting(tree, node) && !(at_target && prop == "open" && surface.is_some())
         {
             return false;

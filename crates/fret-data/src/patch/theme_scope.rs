@@ -117,7 +117,13 @@ struct OpenerStep {
 }
 
 impl OpenerIndex {
-    fn visit(&mut self, nodes: &[Node], parent: Option<usize>, skip_named_slots: bool) {
+    fn visit(
+        &mut self,
+        program: &CompiledModule,
+        nodes: &[Node],
+        parent: Option<usize>,
+        skip_named_slots: bool,
+    ) {
         let mut branch = None;
         for (child, node) in nodes.iter().enumerate() {
             let tag = node.tag.as_str();
@@ -145,9 +151,8 @@ impl OpenerIndex {
             {
                 self.targets.entry(id.into()).or_default().push(index);
             }
-            // Toggle children may receive `$self.checked` from the effective property binding.
-            if tag != "toggle" {
-                self.visit(&node.children, Some(index), false);
+            if !program.has_checked_scope(tag) {
+                self.visit(program, &node.children, Some(index), false);
             }
         }
     }
@@ -470,7 +475,7 @@ impl Expansion<'_> {
         }
         let index = links.index.get_or_init(|| {
             let mut index = OpenerIndex::default();
-            index.visit(links.nodes, None, links.skip_named_slots);
+            index.visit(self.program, links.nodes, None, links.skip_named_slots);
             index
         });
         let Some((name, candidates)) = index.targets.get_key_value(anchor) else {

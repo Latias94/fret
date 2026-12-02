@@ -1,8 +1,7 @@
-use fret_core::{NodeKind, NodeStyle, UiTree};
-use fret_data::{BlueprintError, DataStore, UiValue, parse_blueprint, patch::MountOptions};
+use fret_core::{ChangeSource, EditMode, EditPhase, NodeKind, NodeStyle, UiTree};
+use fret_data::{DataStore, UiValue, VirtualRowPool, VirtualRowPoolError, parse_blueprint};
 use fret_widgets::virtual_list::{
-    BandInsert, NodePool, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
-    VirtualAxisError,
+    BandInsert, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis, VirtualAxisError,
 };
 
 #[test]
@@ -119,11 +118,14 @@ fn sticky_headers_use_one_valid_item_per_band_even_at_the_partial_tail() {
 }
 
 #[test]
-fn templated_slots_preserve_survivors_and_prune_the_recycled_subtree() {
+fn templated_slots_reject_invalid_rebinds_and_keep_fixed_state_paths() {
     let module = parse_blueprint(
         r#"
-        state title "empty"
-        template Row { box { text "{title}"; text_input bind:value="{title}"; } }
+        template Row {
+            state title: string = "empty"
+            state checked #false
+            box { text "{title}"; text_input bind:value="{title}"; }
+        }
     "#,
     )
     .unwrap()
@@ -132,67 +134,99 @@ fn templated_slots_preserve_survivors_and_prune_the_recycled_subtree() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let parent = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let mut pool = NodePool::default();
-    let mount_row = |tree: &mut UiTree, store: &mut DataStore, key: &usize, slot| {
-        tree.append_child(parent, slot).unwrap();
-        let mounted = module.mount(tree, store, "Row", MountOptions::default())?;
-        let path = store
-            .find_path(&mounted.namespace().qualify("title"))
-            .unwrap();
-        assert!(store.set(path, UiValue::Str(format!("Row {key}").into())));
-        store.flush(tree);
-        Ok(mounted)
-    };
-    pool.reconcile_templates(&mut tree, &mut store, [1, 2], mount_row)
+    let mut pool = VirtualRowPool::new(module, "Row", 2, ["title"]);
+    let first = [UiValue::from("Row 1")];
+    let second = [UiValue::from("Row 2")];
+    let third = [UiValue::from("Row 3")];
+    pool.reconcile(
+        &mut tree,
+        &mut store,
+        parent,
+        [(1, &first[..]), (2, &second[..])],
+    )
+    .unwrap();
+    let first_mount = pool.row_mount(&1).unwrap();
+    let old_root = first_mount.root();
+    let old_path = pool.row_path(&1, "title").unwrap();
+    let checked = first_mount
+        .local_path(first_mount.root_instance(), "checked")
         .unwrap();
-    let old_slot = pool.get(&1).unwrap();
-    let removed_mount = pool.row_mount(&1).unwrap();
-    let old_root = removed_mount.root();
-    let old_path = store
-        .find_path(&removed_mount.namespace().qualify("title"))
-        .unwrap();
-    let old_field = tree.children(tree.children(old_root)[0])[1];
-    let extra_child = tree
-        .spawn_child(old_slot, NodeKind::Box, NodeStyle::default())
-        .unwrap();
+    let old_token = pool.slot_token(&1).unwrap();
+    let second_path = pool.row_path(&2, "title").unwrap();
+    assert!(!pool.set_guarded(&mut store, old_token, second_path, "wrong slot".into()));
+    assert!(pool.set_guarded(&mut store, old_token, checked, UiValue::Bool(true)));
+    tree.emit_path_edit(
+        parent,
+        old_path,
+        EditMode::Absolute("late write".into()),
+        EditPhase::Commit,
+        ChangeSource::Programmatic,
+    );
+    let action = tree.drain_actions().next().unwrap();
+    let deferred = pool.guard_action(&tree, &store, action).unwrap();
     let surviving_root = pool.row_mount(&2).unwrap().root();
-    pool.reconcile_templates(&mut tree, &mut store, [2, 3], mount_row)
-        .unwrap();
-    assert_eq!(pool.get(&3), Some(old_slot));
+    assert!(matches!(
+        pool.reconcile(
+            &mut tree,
+            &mut store,
+            parent,
+            [(2, &second[..]), (3, &[UiValue::I64(3)][..])]
+        ),
+        Err(VirtualRowPoolError::InvalidValue(_))
+    ));
+    assert!(pool.accepts_slot_token(old_token));
+    assert_eq!(store.get(old_path), Some(&first[0]));
+
+    pool.reconcile(
+        &mut tree,
+        &mut store,
+        parent,
+        [(2, &second[..]), (3, &third[..])],
+    )
+    .unwrap();
     assert_eq!(pool.row_mount(&2).unwrap().root(), surviving_root);
-    assert_eq!(tree.kind(old_root), None);
-    assert_eq!(tree.kind(old_field), None);
-    assert_eq!(tree.kind(extra_child), None);
-    assert_eq!(store.get(old_path), None);
-    let [new_root] = tree.children(old_slot) else {
-        panic!("expected one mounted row")
-    };
-    assert_eq!(pool.row_mount(&3).unwrap().root(), *new_root);
-    let label = tree.children(tree.children(*new_root)[0])[0];
+    assert_eq!(pool.row_mount(&3).unwrap().root(), old_root);
+    assert_eq!(pool.row_path(&3, "title"), Some(old_path));
+    assert!(pool.validate_action(&tree, deferred).is_none());
+    assert_eq!(store.get(checked), Some(&UiValue::Bool(false)));
+    let label = tree.children(tree.children(old_root)[0])[0];
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("Row 3".into())));
 
-    let fail = |_: &mut UiTree, _: &mut DataStore, _: &usize, _| {
-        Err(BlueprintError::new(
-            Default::default(),
-            "row factory failed",
-        ))
-    };
-    assert!(
-        pool.reconcile_templates(&mut tree, &mut store, [2, 4], fail)
-            .is_err()
-    );
-    assert_eq!(pool.len(), 1);
-    assert_eq!(pool.row_mount(&2).unwrap().root(), surviving_root);
-    pool.reconcile_templates(&mut tree, &mut store, [2, 4], mount_row)
+    let parked_token = pool.slot_token(&3).unwrap();
+    pool.reconcile(&mut tree, &mut store, parent, [(2, &second[..])])
         .unwrap();
-    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.resident_slots(), 2);
+    assert!(!pool.accepts_slot_token(parked_token));
+    assert_eq!(
+        tree.style(old_root).unwrap().display,
+        fret_core::layout::Display::None
+    );
+    pool.reconcile(
+        &mut tree,
+        &mut store,
+        parent,
+        [(2, &second[..]), (1, &first[..])],
+    )
+    .unwrap();
+    assert_eq!(pool.row_mount(&1).unwrap().root(), old_root);
+    assert!(!pool.accepts_slot_token(old_token));
+    assert!(pool.accepts_slot_token(pool.slot_token(&1).unwrap()));
+    pool.unmount(&mut tree, &mut store).unwrap();
+    assert!(tree.children(parent).is_empty());
+    pool.reconcile(&mut tree, &mut store, parent, [(1, &first[..])])
+        .unwrap();
+    assert_eq!(
+        pool.slot_token(&1).unwrap().generation,
+        old_token.generation
+    );
+    assert!(!pool.accepts_slot_token(old_token));
 }
 
 #[test]
 fn template_slots_fill_the_list_axis_and_keep_authored_main_sizes() {
     use fret_core::layout::{FlexDirection, LayoutPass, Length, ViewportMetrics};
 
-    let module = parse_blueprint("template Row { box width=20 height=16; }")
+    let module = parse_blueprint("template Row { state width 20; state height 16; box width=\"{width}\" height=\"{height}\"; }")
         .unwrap()
         .compile(&[])
         .unwrap();
@@ -202,35 +236,26 @@ fn template_slots_fill_the_list_axis_and_keep_authored_main_sizes() {
     ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let mut pool = NodePool::with_axis(axis);
-        pool.reconcile_templates(
+        let parent = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(80.0);
+                style.flex_direction = axis;
+            }),
+        );
+        let mut pool =
+            VirtualRowPool::new(module.clone(), "Row", 2, ["width", "height"]).with_axis(axis);
+        let basic = [UiValue::I64(20), UiValue::I64(16)];
+        let large = match axis {
+            FlexDirection::Column => [UiValue::I64(20), UiValue::I64(44)],
+            _ => [UiValue::I64(44), UiValue::I64(16)],
+        };
+        pool.reconcile(
             &mut tree,
             &mut store,
-            [false, true],
-            |tree, store, authored, slot| {
-                tree.node_mut(slot)
-                    .unwrap()
-                    .edit_style(|s| {
-                        s.width = Length::Px(100.0);
-                        s.height = Length::Px(80.0);
-                        s.flex_direction = axis;
-                    })
-                    .unwrap();
-                let mounted = module.mount(tree, store, "Row", MountOptions::default())?;
-                if *authored {
-                    tree.node_mut(mounted.root())
-                        .unwrap()
-                        .edit_style(|s| {
-                            if axis == FlexDirection::Column {
-                                s.height = Length::Px(44.0);
-                            } else {
-                                s.width = Length::Px(44.0);
-                            }
-                        })
-                        .unwrap();
-                }
-                Ok(mounted)
-            },
+            parent,
+            [(false, &basic[..]), (true, &large[..])],
         )
         .unwrap();
         tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));

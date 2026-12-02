@@ -79,6 +79,46 @@ impl Handlers {
 }
 
 impl UiTree {
+    pub(crate) fn retire_recycled_output(&mut self, nodes: &rustc_hash::FxHashSet<NodeId>) {
+        self.input
+            .handlers
+            .pending
+            .retain(|(_, event)| !nodes.contains(&event.source));
+        let tree = self.id();
+        self.retain_actions(|action| match action {
+            UiAction::Trigger {
+                source,
+                command_context,
+                ..
+            } => {
+                !nodes.contains(source)
+                    && command_context.as_ref().is_none_or(|context| {
+                        std::iter::successors(Some(context.as_ref()), |context| context.opener())
+                            .all(|context| {
+                                !nodes.contains(&context.target())
+                                    && context.focus().is_none_or(|focus| !nodes.contains(&focus))
+                            })
+                    })
+            }
+            UiAction::SetPath { source, phase, .. } => {
+                *phase == EditPhase::Cancel || !nodes.contains(source)
+            }
+            UiAction::DragDrop { source, target, .. } => {
+                !nodes.contains(target) && source.is_none_or(|source| !nodes.contains(&source))
+            }
+            UiAction::DragEnd {
+                source,
+                destination,
+                ..
+            } => {
+                !nodes.contains(source)
+                    && (destination.surface.tree != tree || !nodes.contains(&destination.target))
+            }
+            UiAction::ExternalFileDrop { target, .. } => !nodes.contains(target),
+            UiAction::DragCancel { .. } => true,
+        });
+    }
+
     /// Queues an edit with the current input origin. A continuous edit keeps its `Begin` origin.
     pub fn emit_path_edit(
         &mut self,

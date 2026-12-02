@@ -4,6 +4,7 @@ use fret_core::behaviors::MaterialParam;
 
 use crate::ValueKind;
 pub use crate::patch::TagSpec;
+use crate::sandbox::SandboxTags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropType {
@@ -68,6 +69,7 @@ pub struct PartSpec {
     pub min_count: usize,
     pub required_when: Option<&'static str>,
     pub placement: PartPlacement,
+    pub live_bindings: bool,
 }
 
 impl PartSpec {
@@ -85,6 +87,7 @@ impl PartSpec {
             min_count,
             required_when: None,
             placement: PartPlacement::Descendant,
+            live_bindings: false,
         }
     }
 
@@ -98,6 +101,12 @@ impl PartSpec {
 
     pub const fn with_placement(mut self, placement: PartPlacement) -> Self {
         self.placement = placement;
+        self
+    }
+
+    /// Maintains bindings for a hidden part whose values are read by its controller.
+    pub const fn with_live_bindings(mut self) -> Self {
+        self.live_bindings = true;
         self
     }
 }
@@ -245,48 +254,71 @@ const SPRITE_PROPS: &[PropSpec] = &[
 /// Tags implemented by `fret-data` and `fret-core` without a widget registry.
 pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("box", &[]),
-    TagSpec::new("host_slot", &[]).with_properties(&[PropSpec {
-        name: "id",
-        kind: Text,
-        required: true,
-    }]),
-    TagSpec::new("button", &[]),
-    TagSpec::new("text", &[]).with_properties(&[PropSpec::new("selectable", Bool)]),
-    TagSpec::new("text_input", &[]).with_properties(TEXT_INPUT_PROPS),
-    TagSpec::new("text-input", &[]).with_properties(TEXT_INPUT_PROPS),
-    TagSpec::new("text_area", &[]).with_properties(TEXT_INPUT_PROPS),
-    TagSpec::new("text-area", &[]).with_properties(TEXT_INPUT_PROPS),
-    TagSpec::new("scroll_view", &[]),
-    TagSpec::new("scroll-view", &[]),
-    TagSpec::new("sprite", &[]).with_properties(SPRITE_PROPS),
-    TagSpec::new("nine_slice", &[]).with_properties(SPRITE_PROPS),
-    TagSpec::new("viewport", &[]).with_properties(&[
-        PropSpec::new("texture", Asset),
-        PropSpec::new("uv", Value(ValueKind::Vec4)),
-        PropSpec::new("interactive", Bool),
-        PropSpec::new("stretch-shrink", Scalar),
-        TEXTURE_FIT,
-        FALLBACK_TEXTURE,
-        FALLBACK_COLOR,
-    ]),
-    TagSpec::new("render-slot", &[]).with_properties(&[RENDER_SLOT_ID]),
-    TagSpec::new("icon", &[]).with_properties(&[
-        PropSpec::new("icon-path", Text),
-        PropSpec::new("view-box", Text),
-        PropSpec::new("stroke-width", Scalar),
-        PropSpec::new("fill-rule", Enum(&["evenodd", "nonzero"])),
-        PropSpec::new("stroke-linecap", Enum(&["butt", "round", "square"])),
-        PropSpec::new("stroke-linejoin", Enum(&["miter", "round", "bevel"])),
-    ]),
-    TagSpec::new("custom", &[]),
+    TagSpec::new("host_slot", &[])
+        .with_sandbox_tag(SandboxTags::NONE)
+        .with_properties(&[PropSpec {
+            name: "id",
+            kind: Text,
+            required: true,
+        }]),
+    TagSpec::new("button", &[]).with_sandbox_tag(SandboxTags::TEXT),
+    TagSpec::new("text", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(&[PropSpec::new("selectable", Bool)]),
+    TagSpec::new("text_input", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("text-input", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("text_area", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("text-area", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(TEXT_INPUT_PROPS),
+    TagSpec::new("sprite", &[])
+        .with_sandbox_tag(SandboxTags::SPRITE)
+        .with_properties(SPRITE_PROPS),
+    TagSpec::new("nine_slice", &[])
+        .with_sandbox_tag(SandboxTags::SPRITE)
+        .with_properties(SPRITE_PROPS),
+    TagSpec::new("viewport", &[])
+        .with_sandbox_tag(SandboxTags::VIEWPORT)
+        .with_properties(&[
+            PropSpec::new("texture", Asset),
+            PropSpec::new("uv", Value(ValueKind::Vec4)),
+            PropSpec::new("interactive", Bool),
+            PropSpec::new("stretch-shrink", Scalar),
+            TEXTURE_FIT,
+            FALLBACK_TEXTURE,
+            FALLBACK_COLOR,
+        ]),
+    TagSpec::new("render-slot", &[])
+        .with_sandbox_tag(SandboxTags::NONE)
+        .with_properties(&[RENDER_SLOT_ID]),
+    TagSpec::new("icon", &[])
+        .with_sandbox_tag(SandboxTags::SPRITE)
+        .with_properties(&[
+            PropSpec::new("icon-path", Text),
+            PropSpec::new("view-box", Text),
+            PropSpec::new("stroke-width", Scalar),
+            PropSpec::new("fill-rule", Enum(&["evenodd", "nonzero"])),
+            PropSpec::new("stroke-linecap", Enum(&["butt", "round", "square"])),
+            PropSpec::new("stroke-linejoin", Enum(&["miter", "round", "bevel"])),
+        ]),
+    TagSpec::new("custom", &[]).with_sandbox_tag(SandboxTags::CUSTOM),
 ];
+
+pub(crate) fn builtin_tag(tag: &str) -> Option<&'static TagSpec> {
+    BUILTIN_TAGS.iter().find(|spec| spec.tag == tag)
+}
 
 /// Authored spellings supported alongside the primary built-in tag names.
 pub fn tag_aliases(tag: &str) -> &'static [&'static str] {
     match tag {
         "text_input" => &["text-input"],
         "text_area" => &["text-area"],
-        "scroll_view" => &["scroll-view"],
         _ => &[],
     }
 }

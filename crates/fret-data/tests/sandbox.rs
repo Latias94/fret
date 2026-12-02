@@ -5,13 +5,17 @@ use fret_core::{
     UiTree, layout::Direction, semantics::SemanticsFlags,
 };
 use fret_data::{
-    ActionPermission, BlueprintDraft, BlueprintEntry, DataStore, MountId, NodeAddress, PatchOp,
-    PathOrigin, PathPrivacy, PropExpr, SandboxLimit, SandboxLimits, SandboxPolicy, SandboxTags,
-    SourceSpan, UiValue, ValidationKind,
+    ActionPermission, BlueprintDraft, BlueprintEntry, BlueprintNode, DataStore, MountId,
+    NodeAddress, PatchOp, PathOrigin, PathPrivacy, PropExpr, SandboxLimit, SandboxLimits,
+    SandboxPolicy, SandboxTags, SourceSpan, UiValue, ValidationKind,
+    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint_with_policy},
     blueprint::parse_blueprint_with_file_id,
     i18n::{L10nRequest, Localizer},
     parse_blueprint,
-    patch::{MountDelta, MountOptions, MountedBlueprint, canonical_property, patch_blueprint},
+    patch::{
+        CustomTagSpec, MountDelta, MountOptions, MountedBlueprint, canonical_property,
+        patch_blueprint,
+    },
 };
 use fret_render::TextureId;
 
@@ -75,6 +79,372 @@ fn computed(path: &str, expression: &str) -> PatchOp {
 
 fn rows(count: i64) -> UiValue {
     UiValue::List((0..count).map(UiValue::I64).collect())
+}
+
+fn element(source: &str) -> BlueprintNode {
+    parse_blueprint(&format!("template Main {{ {source}; }}"))
+        .unwrap()
+        .declarations
+        .remove(0)
+        .children
+        .remove(0)
+}
+
+#[test]
+fn dotted_prefixes_keep_path_segments_privacy_and_action_namespaces_separate() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy
+        .allow_read_prefix("host.page.")
+        .allow_write_prefix("host.page.edit")
+        .allow_read_prefix("mod")
+        .allow_action_prefix("mod.other", ActionPermission::default())
+        .allow_action_prefix("mod.editor.commands", ActionPermission::default());
+    let secret = store.path("host.page.edit.secret");
+    assert!(store.set_privacy(secret, PathPrivacy::Secret));
+    for (source, kind) in [
+        (
+            r#"text value="{host.pages.title}""#,
+            ValidationKind::ReadPath,
+        ),
+        (
+            r#"text value="{mod.other.title}""#,
+            ValidationKind::ReadPath,
+        ),
+        (
+            r#"text_input bind:value="{host.page.edit.secret}""#,
+            ValidationKind::ReadPath,
+        ),
+        (
+            r#"text_input bind:value="{host.page.editor.title}""#,
+            ValidationKind::WritePath,
+        ),
+        (
+            r#"button on-click=mod.other.commands.save"#,
+            ValidationKind::Action,
+        ),
+        (
+            r#"button on-click=mod.editor.commands_more.save"#,
+            ValidationKind::Action,
+        ),
+    ] {
+        let error = BlueprintDraft::new(
+            parse_blueprint(&format!("template Main {{ {source}; }}")).unwrap(),
+        )
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+        assert_eq!(error[0].kind, kind, "{source}");
+    }
+    let path = store.path("host.page.edit.title");
+    assert!(store.set(path, UiValue::Str("Editable".into())));
+    let mounted = mount(
+        r#"template Main { text_input bind:value="{host.page.edit.title}"; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let input = tree.children(mounted.root())[0];
+    assert_eq!(tree.kind(input), Some(&NodeKind::Text("Editable".into())));
+}
+
+#[test]
+fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
+    let root = AssetUri::new("@kit/panel/main.fret").unwrap();
+    let mut assets = MemoryAssetProvider::default();
+    assets
+        .insert(
+            root.as_str(),
+            AssetBytes::Static(
+                br#"
+        import "./parts/label.fret"
+        template Main { sprite texture="./images/icon.png"; }
+    "#,
+            ),
+        )
+        .unwrap();
+    assets
+        .insert(
+            "@kit/panel/parts/label.fret",
+            AssetBytes::Static(b"style text { width 10; }"),
+        )
+        .unwrap();
+    let mut policy = policy();
+    policy
+        .allow_asset_prefix("@kit/panel/")
+        .allow_asset_prefix("@kit/./extra")
+        .allow_asset_prefix("rt://preview");
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint_with_policy(&mut assets, &root, &policy).unwrap()
+    else {
+        panic!("expected the imported document");
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut draft = BlueprintDraft::new(blueprint);
+    let mut mounted = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap();
+    let sprite = tree.children(mounted.root())[0];
+    assert_eq!(
+        mounted.asset_uri(&store, sprite, "texture"),
+        Some("@kit/panel/images/icon.png")
+    );
+    for uri in [
+        "@kit/panels/icon.png",
+        "@kit/extra/icon.png",
+        "rt://preview/icon",
+    ] {
+        let errors = draft
+            .apply(
+                &mut tree,
+                &mut store,
+                &mut mounted,
+                &policy,
+                [PatchOp::UpsertNode {
+                    parent: NodeAddress::Template("Main".into()),
+                    node: element(&format!(r#"sprite texture="{uri}""#)),
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(errors[0].kind, ValidationKind::Asset, "{uri}");
+        assert_eq!(tree.children(mounted.root()), [sprite]);
+    }
+}
+
+#[test]
+fn tightening_intersects_exact_and_prefix_grants_and_retains_prompts() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut original = policy();
+    original
+        .allow_read_prefix("host.panel")
+        .allow_read_prefix("host.rows")
+        .allow_write("host.panel.title")
+        .allow_asset_prefix("art")
+        .allow_action_prefix(
+            "mod.editor.commands",
+            ActionPermission {
+                confirmation: Some("Save changes?".into()),
+            },
+        );
+    let mut mounted = mount("template Main { box; }", &mut tree, &mut store, &original);
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    let mut tighter = policy();
+    tighter
+        .allow_read("host.panel.title")
+        .allow_read_prefix("host.rows.visible")
+        .allow_write_prefix("host.panel")
+        .allow_asset("art/icon.png")
+        .allow_action("mod.editor.commands.save", ActionPermission::default());
+    let parent = NodeAddress::Template("Main".into());
+    let upsert = |source: &str| PatchOp::UpsertNode {
+        parent: parent.clone(),
+        node: element(source),
+    };
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &tighter,
+            [
+                upsert(r#"text_input bind:value="{host.panel.title}""#),
+                upsert(r#"text value="{host.rows.visible.label}""#),
+                upsert(r#"sprite texture="art/icon.png""#),
+                upsert("button on-click=mod.editor.commands.save"),
+            ],
+        )
+        .unwrap();
+    let button = *tree.children(mounted.root()).last().unwrap();
+    assert!(
+        tree.semantic_flags(button)
+            .contains(SemanticsFlags::CONFIRM_REQUIRED)
+    );
+    assert!(tree.trigger(
+        button,
+        &fret_core::EventKind::Click,
+        ChangeSource::Programmatic
+    ));
+    let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
+        panic!("expected one action");
+    };
+    assert_eq!(
+        mounted.action_confirmation(&store, action),
+        Some("Save changes?")
+    );
+    for (source, kind) in [
+        (
+            r#"text value="{host.panel.subtitle}""#,
+            ValidationKind::ReadPath,
+        ),
+        (
+            r#"text value="{host.rows.hidden.label}""#,
+            ValidationKind::ReadPath,
+        ),
+        (r#"sprite texture="art/banner.png""#, ValidationKind::Asset),
+        (
+            "button on-click=mod.editor.commands.send",
+            ValidationKind::Action,
+        ),
+    ] {
+        let error = draft
+            .apply(
+                &mut tree,
+                &mut store,
+                &mut mounted,
+                &original,
+                [upsert(source)],
+            )
+            .unwrap_err();
+        assert_eq!(error[0].kind, kind, "{source}");
+    }
+    tighter.allow_action(
+        "mod.editor.commands.save",
+        ActionPermission {
+            confirmation: Some("Confirm save".into()),
+        },
+    );
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &tighter,
+            [state("marker", UiValue::Bool(true))],
+        )
+        .unwrap();
+    assert_eq!(
+        mounted.action_confirmation(&store, action),
+        Some("Confirm save")
+    );
+}
+
+#[test]
+fn registered_tags_supply_sandbox_capabilities_and_keep_them_on_patch() {
+    use fret_core::layout::Overflow;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    let options = || MountOptions {
+        namespace: Some(namespace()),
+        ..Default::default()
+    };
+    let mut draft =
+        BlueprintDraft::new(parse_blueprint("template Main { panel id=panel; }").unwrap());
+    let panel = CustomTagSpec::new("panel", &[])
+        .with_sandbox_tag(SandboxTags::BOX | SandboxTags::CUSTOM)
+        .with_default_overflow(Overflow::Visible, Overflow::Scroll);
+    let replacement = CustomTagSpec::new("viewport", &[]);
+    let tags = [panel, replacement];
+    for granted in [SandboxTags::BOX, SandboxTags::CUSTOM] {
+        policy.allowed_tags = granted;
+        let error = draft
+            .mount_with_tags(&mut tree, &mut store, "Main", options(), &policy, &tags)
+            .unwrap_err();
+        assert_eq!(error[0].kind, ValidationKind::Tag);
+    }
+    policy.allowed_tags = SandboxTags::BOX | SandboxTags::CUSTOM;
+    let mut mounted = draft
+        .mount_with_tags(&mut tree, &mut store, "Main", options(), &policy, &tags)
+        .unwrap();
+    let root = tree.children(mounted.root())[0];
+    let style = tree.style(root).unwrap();
+    assert_eq!(style.overflow_x, Overflow::Visible);
+    assert_eq!(style.overflow_y, Overflow::Scroll);
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [PatchOp::UpsertNode {
+                parent: NodeAddress::Template("Main".into()),
+                node: element("panel id=panel width=30 scroll-axis=horizontal"),
+            }],
+        )
+        .unwrap();
+    assert_eq!(tree.children(mounted.root()), [root]);
+    let style = tree.style(root).unwrap();
+    assert_eq!(style.overflow_x, Overflow::Scroll);
+    assert_eq!(style.overflow_y, Overflow::Visible);
+    let error = draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [PatchOp::UpsertNode {
+                parent: NodeAddress::Template("Main".into()),
+                node: element("viewport id=panel"),
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(error[0].kind, ValidationKind::Tag);
+    assert_eq!(tree.children(mounted.root()), [root]);
+}
+
+#[test]
+fn style_and_keyframe_limits_cover_the_whole_draft_and_survive_tightening() {
+    let source = r#"
+        style box { width 10; }
+        layer base { style text { height 10; }; }
+        theme Optional {
+            tokens { style 1; }
+            layer overrides { style box { width 14; }; }
+        }
+        keyframes first { at 0 { opacity 0; }; at 1 { opacity 1; }; }
+        keyframes second { at 0 { opacity 1; }; }
+        template Main { box; }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.limits.max_style_rules = 3;
+    policy.limits.max_keyframes = 3;
+    let mut mounted = mount(source, &mut tree, &mut store, &policy);
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    for (limit, change_limit) in [
+        (
+            SandboxLimit::StyleRules,
+            (|limits: &mut SandboxLimits| limits.max_style_rules = 2) as fn(&mut SandboxLimits),
+        ),
+        (SandboxLimit::Keyframes, |limits: &mut SandboxLimits| {
+            limits.max_keyframes = 2
+        }),
+    ] {
+        let mut tightened = policy.clone();
+        change_limit(&mut tightened.limits);
+        let error = draft
+            .apply(
+                &mut tree,
+                &mut store,
+                &mut mounted,
+                &tightened,
+                [state("marker", UiValue::Bool(true))],
+            )
+            .unwrap_err();
+        assert_eq!(error[0].kind, ValidationKind::Limit(limit));
+        assert!(store.find_path("mod.editor.marker").is_none());
+    }
+    let style = parse_blueprint("style sprite { width 13; }")
+        .unwrap()
+        .declarations
+        .remove(0);
+    let error = draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &SandboxPolicy::trusted(),
+            [PatchOp::UpsertStyle { style }],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error[0].kind,
+        ValidationKind::Limit(SandboxLimit::StyleRules)
+    );
 }
 
 #[test]
@@ -304,6 +674,49 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
             .semantic_flags(ids[1])
             .contains(SemanticsFlags::CONFIRM_REQUIRED)
     );
+}
+
+#[test]
+fn material_requires_custom_capability_after_composition() {
+    let restricted = policy();
+    let mut allowed = restricted.clone();
+    allowed.allowed_tags = allowed.allowed_tags | SandboxTags::CUSTOM;
+    for source in [
+        "template Main { box material=7; }",
+        "template Wrapper { box \"...rest\"; }\ntemplate Main { use Wrapper material=7; }",
+        "template Wrapper { slot merge-props=#true material=7; }\n\
+         template Main { use Wrapper { box; }; }",
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+        let errors = draft
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                Some(namespace()),
+                &restricted,
+            )
+            .expect_err(source);
+        assert_eq!(errors[0].kind, ValidationKind::Tag, "{source}");
+        assert!(
+            errors[0].message.contains("material capability"),
+            "{source}"
+        );
+        assert!(tree.is_empty(), "{source}");
+
+        let mounted = draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &allowed)
+            .unwrap();
+        let [node] = tree.children(mounted.root()) else {
+            panic!("expected one element: {source}");
+        };
+        assert!(
+            matches!(tree.kind(*node), Some(NodeKind::Custom { .. })),
+            "{source}"
+        );
+    }
 }
 
 #[test]

@@ -7,9 +7,7 @@ use crate::session::driver::suspend_surface;
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiAction, UiTree,
     behaviors::{KeepLifecycle, Layer, LayerKind},
-    input::{
-        DragEffect, DragKindId, DragPayload, DragSession, DropDestination, DropTarget, DropZone,
-    },
+    input::{DragEffect, DragKindId, DragPayload, DragSession, DropTarget, DropZone},
     semantics::{SemanticsFlags, SemanticsNode},
 };
 use fret_render::Rect;
@@ -259,9 +257,9 @@ fn expired_floating_drag_is_rejected_before_staging_a_presentation() {
 fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
     use fret_core::semantics::SemanticsFlags;
 
-    for expired in [false, true] {
+    for (source_expires, target_expires) in [(false, false), (true, false), (false, true)] {
         let (mut origin, session) = floating_session();
-        let receiver = surface();
+        let mut receiver = surface();
         let mut dock = Dockspace::default();
         let primary = HostWindowId::PRIMARY;
         assert!(dock.register(RECEIVER, primary));
@@ -271,14 +269,13 @@ fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
                 .is_some()
         );
         let ticket = dock.begin_presentation(ORIGIN, primary).unwrap();
-        let destination = DropDestination {
-            surface: receiver.surface_origin(),
-            target: receiver.root,
-            zone: DropZone::Inside,
-        };
+        let destination = receiver
+            .tree
+            .capture_drop_destination(receiver.root, receiver.root, DropZone::Inside)
+            .unwrap();
         let mut mouse = MouseDrag::default();
         mouse.docking.insert(ticket, (session, destination));
-        if expired {
+        if source_expires {
             origin
                 .tree
                 .node_mut(origin.root)
@@ -288,6 +285,10 @@ fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
                 ))
                 .unwrap();
         }
+        if target_expires {
+            receiver.tree.rotate_semantic_ids(receiver.root);
+        }
+        let expired = source_expires || target_expires;
         assert_eq!(mouse.expired_dock(ticket), expired);
         let presented = mouse.settle_dock(&mut dock, ticket, true).unwrap();
         assert!(mouse.docking.is_empty());

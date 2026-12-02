@@ -847,7 +847,7 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
         style ".btn:hover" { width 24; padding 8; }
         style ".btn:focus" { height 16; }
         style ".btn" { padding-top 2; padding-left 3; }
-        template Main { scroll_view class=btn focusable=#true margin-start="safe-start" inset-end="safe-end"; }
+        template Main { box scroll-axis=vertical class=btn focusable=#true margin-start="safe-start" inset-end="safe-end"; }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -3237,7 +3237,7 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
         theme dark { style "text_input" { background "#000000"; }; }
         template Main {
             text_input value="original";
-            scroll_view width=100 height=20 { box width=10 height=120 flex-shrink=0; }
+            box scroll-axis=vertical width=100 height=20 { box width=10 height=120 flex-shrink=0; }
             if "{show}" { box; }
         }
     "##,

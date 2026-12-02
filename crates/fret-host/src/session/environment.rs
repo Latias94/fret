@@ -1,5 +1,5 @@
 use fret_core::layout::{Direction, Edges};
-use fret_data::{ColorScheme, SurfaceEnvironment, frame::SurfaceFrameInput};
+use fret_data::{Breakpoints, ColorScheme, SurfaceEnvironment, frame::SurfaceFrameInput};
 use winit::window::{Theme, Window};
 
 use super::{HostApp, HostedSurface, SurfaceCoordinates};
@@ -13,6 +13,7 @@ pub struct HostEnvironment {
     pub reduced_motion: bool,
     pub locale: Option<String>,
     pub safe_area: Edges<f32>,
+    pub breakpoints: Breakpoints,
 }
 
 impl HostEnvironment {
@@ -47,7 +48,8 @@ impl HostEnvironment {
         app.environment(surface, &mut preferences);
         let mapping = coordinates.mapping_with_safe_area(preferences.safe_area);
         *input = input.with_mapping(mapping);
-        let mut environment = SurfaceEnvironment::for_mapping(mapping);
+        let mut environment =
+            SurfaceEnvironment::for_mapping(mapping).with_breakpoints(preferences.breakpoints);
         environment.color_scheme = Some(match preferences.theme {
             Some(Theme::Dark) => ColorScheme::Dark,
             _ => ColorScheme::Light,

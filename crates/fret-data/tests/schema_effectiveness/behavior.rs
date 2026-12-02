@@ -1,0 +1,411 @@
+use fret_core::{
+    ActiveInputDevice, ContextLookup, InputEvent, KeyCode, KeyStroke, NodeKind, PseudoState,
+    SeatId, UiAction,
+    input::{CueTrigger, HapticKind},
+    layout::Length,
+    semantics::{LiveRegion, Orientation, SemanticsActions, SemanticsFlags, SemanticsRole},
+};
+use fret_data::{
+    DataStore, UiValue, parse_blueprint,
+    patch::{MountDelta, MountOptions, TagSpec},
+};
+use fret_render::Color;
+
+use super::super::{Coverage, Fixture};
+
+pub(crate) fn check(coverage: &mut Coverage) {
+    structure_and_cascade(coverage);
+    semantics(coverage);
+    input_state(coverage);
+    commands_and_cues(coverage);
+    asset_properties(coverage);
+    controller_ports(coverage);
+    motion(coverage);
+}
+
+fn structure_and_cascade(coverage: &mut Coverage) {
+    coverage.general(&["id", "key", "class", "part", "when", "theme"]);
+    coverage.pattern("class:*", "box", "class:wide");
+    let mut scene = Fixture::new(
+        r##"
+        tokens { ink "#000000"; }
+        theme accent { ink "#ff0000"; }
+        style ".static" { width 19; }
+        style "::part(face)" { height 23; }
+        style ".wide" { width 31; }
+        template Main {
+            box id=identified class=static part=face theme=accent background=$ink;
+            box key=keyed class:wide="{show}";
+            box id=conditional when="{show}";
+        }
+    "##,
+    );
+    let [identified, keyed] = scene.tree.children(scene.root()) else {
+        panic!("expected two nodes before when=true")
+    };
+    assert_eq!(scene.find("identified"), *identified, "id");
+    assert_eq!(scene.find("keyed"), *keyed, "key");
+    let style = scene.tree.style(*identified).unwrap();
+    assert_eq!(style.width, Length::Px(19.0), "class");
+    assert_eq!(style.height, Length::Px(23.0), "part");
+    assert_eq!(style.background, Color::from_srgb8(255, 0, 0, 255), "theme");
+    let keyed = *keyed;
+    assert_eq!(scene.tree.style(keyed).unwrap().width, Length::Auto);
+    scene.set("show", true);
+    assert_eq!(
+        scene.tree.style(keyed).unwrap().width,
+        Length::Px(31.0),
+        "class:wide"
+    );
+    assert_eq!(scene.tree.children(scene.root()).len(), 3, "when");
+    let conditional = scene.find("conditional");
+    scene.set("show", false);
+    assert!(scene.tree.kind(conditional).is_none(), "when");
+
+    coverage.general(&["label", "value", "fallback"]);
+    let mut scene = Fixture::new(
+        r#"
+        template Main {
+            button label=Caption;
+            text value=Content;
+            text value=(t)"untranslated" fallback=Offline;
+            text text=Alias;
+            for item=entry in="{rows}" key=self { text "{entry}"; }
+        }
+    "#,
+    );
+    scene.set("rows", UiValue::List([UiValue::I64(7)].into()));
+    let nodes = scene.tree.children(scene.root());
+    assert_eq!(nodes.len(), 5);
+    for (&node, expected) in nodes
+        .iter()
+        .zip(["Caption", "Content", "Offline", "Alias", "7"])
+    {
+        assert_eq!(
+            scene.tree.kind(node),
+            Some(&NodeKind::Text(expected.into()))
+        );
+    }
+}
+
+fn semantics(coverage: &mut Coverage) {
+    let styled = |name, value| {
+        coverage.general(&[name]);
+        Fixture::styled("text_input", "", name, value)
+    };
+    observe_fields!(styled, |scene: &Fixture| scene.tree.semantic_node(scene.node()).unwrap();
+        "role": "status" => role = SemanticsRole::Status;
+        "aria-label": "Name" => label = Some("Name".into());
+        "aria-live": "assertive" => live = Some(LiveRegion::Assertive);
+        "aria-orientation": "vertical" => orientation = Some(Orientation::Vertical);
+        "test-id": "entry" => test_id = Some("entry".into());
+        "placeholder": "Hint" => placeholder = Some("Hint".into());
+    );
+    coverage.general(&[
+        "aria-valuenow",
+        "aria-invalid",
+        "aria-expanded",
+        "secret",
+        "labelled-by",
+        "described-by",
+    ]);
+    let scene = Fixture::new(
+        r##"
+        style text_input {
+            aria-valuenow 47;
+            aria-invalid #true;
+            aria-expanded #true;
+            labelled-by "#caption";
+            described-by "#hint";
+        }
+        style ".private" { secret #true; }
+        template Main {
+            text_input id=field;
+            text "Caption" id=caption;
+            text "Hint" id=hint;
+            text_input id=private class=private value=hidden;
+        }
+    "##,
+    );
+    let semantics = scene.tree.semantic_node(scene.find("field")).unwrap();
+    assert_eq!(semantics.numeric.unwrap().value, 47.0, "aria-valuenow");
+    assert!(
+        semantics.flags.contains(SemanticsFlags::INVALID),
+        "aria-invalid"
+    );
+    assert!(
+        semantics.flags.contains(SemanticsFlags::EXPANDED),
+        "aria-expanded"
+    );
+    assert_eq!(
+        semantics.labelled_by,
+        Some(scene.find("caption")),
+        "labelled-by"
+    );
+    assert_eq!(
+        semantics.described_by,
+        Some(scene.find("hint")),
+        "described-by"
+    );
+    let private = scene.tree.semantic_node(scene.find("private")).unwrap();
+    assert!(private.flags.contains(SemanticsFlags::SECRET), "secret");
+    assert_eq!(private.value, None);
+}
+
+fn input_state(coverage: &mut Coverage) {
+    for (name, state) in [
+        ("disabled", PseudoState::DISABLED),
+        ("checked", PseudoState::CHECKED),
+        ("selected", PseudoState::SELECTED),
+        ("read-only", PseudoState::READ_ONLY),
+    ] {
+        coverage.general(&[name]);
+        let scene = Fixture::styled("text_input", "", name, "#true");
+        assert!(
+            scene.tree.pseudo_state(scene.node()).contains(state),
+            "{name}"
+        );
+    }
+
+    coverage.general(&["commit"]);
+    let mut scene =
+        Fixture::new(r#"template Main { text_input bind:value="{draft}" commit=enter; }"#);
+    scene.set("draft", "First");
+    assert!(scene.tree.set_focus_in(scene.root(), scene.node()));
+    let _ = scene.dispatch(InputEvent::TextCommit("!".into()));
+    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    let _ = scene.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+        repeat: false,
+    });
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    let path = scene.store.find_path("draft").unwrap();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::SetPath { path: target, .. }] if *target == path),
+        "commit"
+    );
+
+    coverage.general(&["tooltip"]);
+    let mut scene = Fixture::new(
+        r#"template Main { button "Info" tooltip="More details" width=40 height=20; }"#,
+    );
+    scene.layout();
+    assert!(scene.tree.run_semantic_navigation(
+        scene.root(),
+        scene.node(),
+        SemanticsActions::SHOW_TOOLTIP,
+        None
+    ));
+    let tooltip = scene.tree.surface_layers(scene.root()).next().unwrap();
+    assert_eq!(
+        scene.tree.kind(tooltip.root),
+        Some(&NodeKind::Text("More details".into()))
+    );
+}
+
+fn commands_and_cues(coverage: &mut Coverage) {
+    coverage.general(&["key-context", "arg"]);
+    coverage.pattern("context-slot:*", "button", "context-slot:document");
+    coverage.pattern("on-*", "button", "on-click");
+    coverage.pattern("cue-*", "button", "cue-click");
+    let mut scene = Fixture::new(
+        r#"
+        style button { cue-click "sound/confirm.ogg" haptic=light param=0.5; }
+        template Main {
+            button "Save" key-context=Editor context-slot:document=42 on-click=save arg=ready;
+        }
+    "#,
+    );
+    let button = scene.node();
+    scene.tree.set_cue_capacity(8);
+    assert!(scene.tree.set_focus_in(scene.root(), button));
+    let context = scene
+        .tree
+        .capture_command_context(scene.root(), SeatId::PRIMARY, None)
+        .unwrap();
+    assert_eq!(
+        context
+            .tags()
+            .iter()
+            .map(|tag| tag.0.as_str())
+            .collect::<Vec<_>>(),
+        ["Editor"],
+        "key-context"
+    );
+    assert_eq!(
+        context.slot("document"),
+        ContextLookup::Found(&UiValue::I64(42)),
+        "context-slot:document"
+    );
+    assert!(
+        scene
+            .dispatch(InputEvent::Confirm {
+                seat: SeatId::PRIMARY,
+                device: ActiveInputDevice::Gamepad
+            })
+            .consumed
+    );
+    assert_trigger(&mut scene, "save", Some("ready"));
+    let cues: Vec<_> = scene.tree.drain_cues().collect();
+    let [cue] = cues.as_slice() else {
+        panic!("expected one cue, got {cues:?}")
+    };
+    assert_eq!(
+        (
+            cue.source,
+            cue.trigger,
+            cue.cue.0.as_str(),
+            cue.haptic,
+            cue.param
+        ),
+        (
+            button,
+            CueTrigger::Click,
+            "sound/confirm.ogg",
+            HapticKind::Light,
+            Some(0.5)
+        )
+    );
+}
+
+fn assert_trigger(scene: &mut Fixture, name: &str, argument: Option<&str>) {
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { action, payload, .. }]
+        if scene.store.action_interner().resolve(*action) == Some(name)
+            && payload.as_ref().and_then(UiValue::as_str) == argument),
+        "expected {name} with {argument:?}, got {actions:?}"
+    );
+}
+
+fn asset_properties(coverage: &mut Coverage) {
+    for name in ["font", "image"] {
+        coverage.general(&[name]);
+        let source = format!(r#"template Main {{ box {name}="assets/probe.bin"; }}"#);
+        let manifest = parse_blueprint(&source)
+            .unwrap()
+            .extract_manifest()
+            .unwrap();
+        let [entry] = manifest.assets.as_slice() else {
+            panic!("{name} should produce one asset dependency")
+        };
+        assert_eq!(entry.name, "assets/probe.bin", "{name}");
+    }
+    for (name, consumer, replacement) in [
+        ("src", "sprite", "`texture`"),
+        ("font-src", "text", "`font-family`"),
+    ] {
+        coverage.general(&[name]);
+        for tag in ["box", consumer] {
+            let source = format!(r#"template Main {{ {tag} {name}="assets/probe.bin"; }}"#);
+            let error = parse_blueprint(&source)
+                .unwrap()
+                .compile(&[])
+                .expect_err(&source);
+            assert!(error.message.contains(&format!("`{name}`")), "{error}");
+            assert!(error.message.contains(replacement), "{error}");
+        }
+    }
+}
+
+fn controller_ports(coverage: &mut Coverage) {
+    for (name, first, second) in [
+        ("item-key", UiValue::from("alpha"), UiValue::from("beta")),
+        ("closable", false.into(), true.into()),
+        ("expanded", false.into(), true.into()),
+    ] {
+        coverage.general(&[name]);
+        let mut store = DataStore::new();
+        let input = store.path("input");
+        assert!(store.set(input, first.clone()));
+        let mut scene = Fixture::mount(
+            &format!(r#"template Main {{ probe {name}="{{input}}"; }}"#),
+            store,
+            &[TagSpec::new("probe", &[])],
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        );
+        let node = scene.node();
+        assert_eq!(scene.mount.tag(node), Some("probe"));
+        assert_eq!(
+            scene.mount.active_prop(&scene.store, node, name),
+            Some(first),
+            "{name}"
+        );
+        assert_eq!(
+            scene.mount.take_delta(&mut scene.store).spawned,
+            [node],
+            "{name}"
+        );
+        scene.set("input", second.clone());
+        assert_eq!(
+            scene.mount.take_delta(&mut scene.store),
+            MountDelta {
+                props_changed: vec![node],
+                ..Default::default()
+            },
+            "{name}"
+        );
+        assert_eq!(
+            scene.mount.active_prop(&scene.store, node, name),
+            Some(second),
+            "{name}"
+        );
+    }
+}
+
+fn motion(coverage: &mut Coverage) {
+    coverage.general(&["animation-delay", "layout-transition"]);
+    let mut scene = Fixture::new(
+        r#"
+        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
+        style ".immediate" { animation fade duration="1s" fill=both; }
+        style ".delayed" { animation fade duration="1s" delay="500ms" fill=both; }
+        style ".staggered" { animation fade duration="1s" fill=both; animation-delay "250ms"; }
+        template Main {
+            box class=immediate;
+            box class=delayed;
+            box class=staggered;
+        }
+    "#,
+    );
+    assert!(scene.tree.tick_animations(0.5));
+    let opacity: Vec<_> = scene
+        .tree
+        .children(scene.root())
+        .iter()
+        .map(|&id| scene.tree.style(id).unwrap().opacity)
+        .collect();
+    assert_eq!(
+        opacity,
+        [0.5, 0.0, 0.25],
+        "duration, delay and animation-delay"
+    );
+
+    let mut scene = Fixture::new(
+        r#"
+        style ".moving" { layout-transition "1s" linear; }
+        template Main {
+            box width=200 height=20 {
+                box width="{offset}" height=20;
+                box id=child class=moving width=20 height=20;
+            }
+        }
+    "#,
+    );
+    let child = scene.find("child");
+    scene.set("offset", 20_i64);
+    scene.layout();
+    assert_eq!(scene.tree.visual_bounds(child).unwrap().x, 20.0);
+    scene.set("offset", 60_i64);
+    scene.layout();
+    assert_eq!(scene.tree.bounds(child).unwrap().x, 60.0);
+    assert!(scene.tree.tick_animations(0.5));
+    assert_eq!(
+        scene.tree.visual_bounds(child).unwrap().x,
+        40.0,
+        "layout-transition"
+    );
+}

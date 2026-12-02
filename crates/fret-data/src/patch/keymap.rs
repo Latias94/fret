@@ -331,12 +331,12 @@ mod tests {
                 key-context Outliner layer=7 {
                     bind "Shift+F2" "inspect" repeat=#true route="hover-then-focus"
                 }
-                bind "Ctrl+Plus" "toggle" args=#null layer=-1
+                bind "Ctrl+Plus" "reset" args=#null layer=-1
             }
         "#;
         let blueprint = parse_blueprint_with_file_id(source, 4).unwrap();
         let node = blueprint.declarations("keymap").next().unwrap();
-        let [rename, inspect, toggle] = parse_keymap(node).unwrap().try_into().unwrap();
+        let [rename, inspect, reset] = parse_keymap(node).unwrap().try_into().unwrap();
         assert_eq!(rename.command, "rename");
         let span = rename.command_span;
         assert_eq!(span.file_id, 4);
@@ -363,10 +363,10 @@ mod tests {
         assert!(inspect.repeat);
         assert_eq!(inspect.args, None);
 
-        let toggle = toggle.into_binding(ActionId(21));
-        assert_eq!(toggle.layer, -1);
-        assert_eq!(toggle.args, Some(UiValue::Null));
-        assert_eq!(toggle.chord.label(ShortcutPlatform::Control), "Ctrl++");
+        let reset = reset.into_binding(ActionId(21));
+        assert_eq!(reset.layer, -1);
+        assert_eq!(reset.args, Some(UiValue::Null));
+        assert_eq!(reset.chord.label(ShortcutPlatform::Control), "Ctrl++");
     }
 
     #[test]

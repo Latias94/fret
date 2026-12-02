@@ -855,6 +855,7 @@ impl UiTree {
     fn remove_detached_subtrees(&mut self, mut stack: SmallVec<[NodeId; 16]>) {
         let record_removals = self.removals.begin();
         while let Some(curr) = stack.pop() {
+            self.retire_active_descendant(curr);
             self.a11y_changes.remove_node(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);

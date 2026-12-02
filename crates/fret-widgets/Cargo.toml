@@ -25,3 +25,7 @@ fret-data = { workspace = true }
 fret-render = { workspace = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+allocation-counter = "0.8"
+ttf-noto-sans = { workspace = true }

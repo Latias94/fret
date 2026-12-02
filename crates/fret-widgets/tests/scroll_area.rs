@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use fret_core::input::{DragKindId, DragPayload, DropTarget, DropZone, PointerPhase};
-use fret_core::layout::{Length, Position, ViewportMetrics};
+use fret_core::layout::{Length, Overflow, Position, ViewportMetrics};
 use fret_core::paint::PaintCache;
 use fret_core::semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole};
 use fret_core::text::TextLayoutCache;
@@ -25,6 +25,37 @@ const SELECT: &str = include_str!("../../../registries/fret-ui-app/components/se
 const SLIDER: &str = include_str!("../../../registries/fret-ui-app/components/slider.fret");
 const SCROLL_AREA: &str =
     include_str!("../../../registries/fret-ui-app/components/scroll_area.fret");
+
+#[test]
+fn registered_scroll_view_spellings_share_the_vertical_default() {
+    let compiled = parse_blueprint(
+        "template Main { scroll_view; scroll-view; scroll_view scroll-axis=horizontal; }",
+    )
+    .unwrap()
+    .compile(WIDGET_TAGS)
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = compiled
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let axes: Vec<_> = tree
+        .children(mount.root())
+        .iter()
+        .map(|&node| {
+            let style = tree.style(node).unwrap();
+            [style.overflow_x, style.overflow_y]
+        })
+        .collect();
+    assert_eq!(
+        axes,
+        [
+            [Overflow::Visible, Overflow::Scroll],
+            [Overflow::Visible, Overflow::Scroll],
+            [Overflow::Scroll, Overflow::Visible],
+        ]
+    );
+}
 
 struct Fixture {
     tree: UiTree,

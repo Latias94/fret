@@ -20,9 +20,9 @@ fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
         style ".panel" { scroll-axis "{axes}"; clip-children "{clips}"; }
         style ".panel:hover" { scroll-axis horizontal; }
         template Main {
-            scroll_view
-            scroll_view class=panel
-            scroll_view class=panel scroll-axis=both
+            box scroll-axis=vertical
+            box class=panel
+            box class=panel scroll-axis=both
         }
         "#,
     )
@@ -34,9 +34,9 @@ fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
     assert!(store.set_typed(axes, "horizontal".into()));
     assert!(store.set_typed(clips, false));
     let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
-    let [default, themed, inline]: [NodeId; 3] = tree.children(mounted.root()).try_into().unwrap();
+    let [vertical, themed, inline]: [NodeId; 3] = tree.children(mounted.root()).try_into().unwrap();
     use Overflow::{Scroll, Visible};
-    assert_eq!(overflow(&tree, default), [Visible, Scroll]);
+    assert_eq!(overflow(&tree, vertical), [Visible, Scroll]);
     assert_eq!(overflow(&tree, themed), [Scroll, Visible]);
     assert_eq!(overflow(&tree, inline), [Scroll, Scroll]);
     assert!(!tree.style(themed).unwrap().clip_children);
@@ -72,7 +72,7 @@ fn authored_horizontal_scroll_keeps_vertical_overflow_open_until_clipped() {
     let source = parse_blueprint(
         r#"
         template Main {
-            scroll_view scroll-axis=horizontal clip-children="{clip}" width=100 height=35 pointer-filter=ignore-self {
+            box scroll-axis=horizontal clip-children="{clip}" width=100 height=35 pointer-filter=ignore-self {
                 box width=200 height=90 flex-shrink=0
             }
         }

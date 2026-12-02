@@ -26,7 +26,7 @@ pub use commands::{
     FallbackLayerId, UndoPolicy,
 };
 pub use control::ControlKeys;
-pub use drag::{DragPreview, DragPreviewContent, DragSession};
+pub use drag::{DragPreview, DragPreviewContent, DragSession, DropReceipt};
 pub use gamepad::GamepadAxis;
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
@@ -145,7 +145,9 @@ records! {
         pub allow_ui_descendant: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct DropDestination { pub surface: SurfaceOrigin, pub target: NodeId, pub zone: DropZone }
+    pub struct DropDestination {
+        pub surface: SurfaceOrigin, pub target: NodeId, pub target_identity: u64, pub zone: DropZone,
+    }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
@@ -625,6 +627,7 @@ records! {
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
+        pending_drop_targets: FxHashMap<NodeId, Arc<()>>,
         drag: Option<DragSession>, drag_completions: Option<Arc<drag::DragCompletions>>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>, drag_pointer: Option<drag::DragPointer>,
         file_hover: Option<files::FileHover>,
@@ -1063,6 +1066,7 @@ impl UiTree {
             self.retire_authored_input(id);
             self.input.drag_sources.remove(&id);
             self.input.drop_targets.remove(&id);
+            self.invalidate_drop_destination(id);
         };
     }
     fn switch_device(&mut self, seat: SeatId, device: ActiveInputDevice) {

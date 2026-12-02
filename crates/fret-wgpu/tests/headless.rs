@@ -324,6 +324,7 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
                 destination: fret_core::DropDestination {
                     surface,
                     target,
+                    target_identity: ui.tree.semantics_id(target),
                     zone: DropZone::Inside
                 },
             }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use fret_core::input::{DragKindId, DragSession, DropDestination, DropZone, PointerPhase as Mouse};
+use fret_core::input::{DragKindId, DragSession, DropReceipt, DropZone, PointerPhase as Mouse};
 use fret_core::{InputEvent, InputResponse, PointerButton, PointerId};
 use winit::dpi::PhysicalPosition;
 use winit::event::Modifiers as NativeModifiers;
@@ -32,7 +32,7 @@ records! {
     #[derive(Default)]
     pub(in crate::session) struct MouseDrag {
         pub(super) active: Option<ActiveDrag>, pub(super) released: bool,
-        docking: HashMap<PresentationTicket, (DragSession, DropDestination)>,
+        docking: HashMap<PresentationTicket, (DragSession, DropReceipt)>,
     }
 }
 
@@ -191,7 +191,7 @@ impl MouseDrag {
     pub(super) fn expired_dock(&self, ticket: PresentationTicket) -> bool {
         self.docking
             .get(&ticket)
-            .is_some_and(|(session, _)| !session.is_live())
+            .is_some_and(|(session, destination)| !session.is_live() || !destination.is_live())
     }
 
     pub(in crate::session) fn settle_dock(
@@ -398,16 +398,10 @@ impl<A: HostApp> Driver<A> {
             .get(&id)
             .and_then(|window| window.active)
             .unwrap_or(surface);
-        let Some(destination) = self
-            .session
-            .surfaces
-            .get(&target)
-            .map(|(ui, _)| DropDestination {
-                surface: ui.tree.surface_origin(ui.root),
-                target: ui.root,
-                zone: DropZone::Inside,
-            })
-        else {
+        let Some(destination) = self.session.surfaces.get_mut(&target).and_then(|(ui, _)| {
+            ui.tree
+                .capture_drop_destination(ui.root, ui.root, DropZone::Inside)
+        }) else {
             return;
         };
         match self.present_at(event_loop, surface, id, DockPlacement::Tab, None) {

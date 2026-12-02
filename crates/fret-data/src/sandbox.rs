@@ -3,29 +3,36 @@
 use crate::{
     BlueprintEntry, BlueprintError, BlueprintNode as Node, DataStore, MountId, PathOrigin,
     PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
-    asset::{AssetUri, binding_uri, valid_scheme},
-    blueprint::{invalid, namespace_segment},
+    asset::{AssetUri, PackageRoots, binding_uri, valid_scheme},
+    blueprint::{SourceSpanWire, invalid, namespace_segment},
     macros::{accessors, data_records},
     patch::{
-        CompiledModule, MountOptions, MountedBlueprint, canonical_property, is_flow, is_text_tag,
+        CompiledModule, CustomTagSpec, MountOptions, MountedBlueprint, canonical_property, is_flow,
         mount_internal, patch_draft,
     },
+    schema::builtin_tag,
     value::{is_asset_path, is_system_token, token_path},
 };
 use fret_core::UiTree;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::{fmt, ops::BitOr, sync::Arc};
 
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
         Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch, EventOps,
+        StyleRules, Keyframes,
     }
     /// Bounds source nodes and entries, expanded visits, expression work, and individual strings.
     [Clone, Copy, PartialEq, Eq] pub struct SandboxLimits {
         pub max_nodes: usize, pub max_depth: usize, pub max_for_items: usize, pub max_bindings: usize,
         pub max_computed: usize, pub max_expr_ops: usize, pub max_string_bytes: usize, pub max_patch_ops_per_batch: usize,
         pub max_event_ops: usize,
+        /// Total authored style rules across the base sheet, themes, and cascade layers.
+        pub max_style_rules: usize,
+        /// Total authored `at` stops across all keyframe timelines.
+        pub max_keyframes: usize,
     }
     #[non_exhaustive]
     [Clone, Copy, PartialEq, Eq] pub enum ValidationKind {
@@ -39,14 +46,16 @@ data_records! {
     /// Capabilities apply to a single mount.
     [Clone, Default] pub struct SandboxPolicy {
         pub limits: SandboxLimits, pub allowed_tags: SandboxTags, allowed_namespaces: FxHashSet<MountId>,
-        readable_host_paths: FxHashSet<SmolStr>, writable_host_paths: FxHashSet<SmolStr>,
-        allowed_actions: FxHashMap<SmolStr, ActionPermission>,
+        readable_host_paths: Grants, writable_host_paths: Grants,
+        allowed_actions: Grants, action_prompts: Grants<SmolStr>,
         /// Canonical local and package-qualified assets granted to this mount.
-        allowed_assets: FxHashSet<SmolStr>, allowed_schemes: FxHashSet<SmolStr>, trusted: bool,
+        allowed_assets: Grants, allowed_schemes: FxHashSet<SmolStr>, trusted: bool,
     }
-    [Clone, PartialEq, Eq] pub enum NodeAddress { Template(SmolStr), Key(SmolStr), SourceSpan(Span), }
+    [Clone, PartialEq, Eq, Serialize, Deserialize] pub enum NodeAddress {
+        Template(SmolStr), Key(SmolStr), SourceSpan(#[serde(with = "SourceSpanWire")] Span),
+    }
     #[non_exhaustive]
-    [Clone, PartialEq] pub enum PatchOp {
+    [Clone, PartialEq, Serialize, Deserialize] pub enum PatchOp {
         UpsertNode { parent: NodeAddress, node: Node },
         UpdateProps { target: NodeAddress, props: Vec<BlueprintEntry> },
         RemoveNode { target: NodeAddress },
@@ -92,6 +101,7 @@ impl Default for SandboxLimits {
         fn default() -> Self = Self {
             max_nodes: 4096, max_depth: 64, max_for_items: 512, max_bindings: 4096,
             max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128, max_event_ops: 32,
+            max_style_rules: 256, max_keyframes: 256,
         };
     }
 }
@@ -104,6 +114,7 @@ impl SandboxLimits {
                 SandboxLimit::Computed => self.max_computed, SandboxLimit::ExprOps => self.max_expr_ops,
                 SandboxLimit::StringBytes => self.max_string_bytes, SandboxLimit::PatchOpsPerBatch => self.max_patch_ops_per_batch,
                 SandboxLimit::EventOps => self.max_event_ops,
+                SandboxLimit::StyleRules => self.max_style_rules, SandboxLimit::Keyframes => self.max_keyframes,
             };
             (count <= limit).then_some(()).ok_or_else(|| kind.issue(limit, span))
         };
@@ -122,16 +133,17 @@ impl SandboxTags {
     pub const CUSTOM: Self = Self(16);
 
     accessors! {
-        fn contains(self, tag: Self) -> bool = self.0 & tag.0 != 0;
-        fn allows(self, tag: &str) -> bool = self.contains(match tag {
-            "box" | "scroll_view" | "scroll-view" | "scroll_bar" | "toggle" | "drag_number" | "dropdown"
-                | "tree_view" | "tabs" | "slider" => Self::BOX,
-            tag if is_text_tag(tag) => Self::TEXT,
-            "sprite" | "nine_slice" | "icon" => Self::SPRITE,
-            "viewport" => Self::VIEWPORT,
-            "custom" => Self::CUSTOM,
-            _ => return false,
-        });
+        fn contains(self, tag: Self) -> bool = tag != Self::NONE && self.0 & tag.0 == tag.0;
+    }
+
+    pub(crate) fn require_material(self, span: Span) -> Checked<()> {
+        self.contains(Self::CUSTOM).then_some(()).ok_or_else(|| {
+            issue(
+                ValidationKind::Tag,
+                span,
+                "material capability is not allowed",
+            )
+        })
     }
 }
 impl Default for SandboxTags {
@@ -141,6 +153,78 @@ impl BitOr for SandboxTags {
     type Output = Self;
     accessors! { fn bitor(self, rhs: Self) -> Self = Self(self.0 | rhs.0); }
 }
+
+#[derive(Debug, Clone, Default)]
+struct Grants<T = ()> {
+    exact: FxHashMap<SmolStr, T>,
+    prefixes: FxHashMap<SmolStr, T>,
+}
+
+impl<T> Grants<T> {
+    fn matching_prefix(&self, name: &str, separator: char) -> Option<&T> {
+        std::iter::once(name)
+            .chain(name.rmatch_indices(separator).map(|(end, _)| &name[..end]))
+            .find_map(|prefix| self.prefixes.get(prefix))
+    }
+
+    fn matching(&self, name: &str, separator: char) -> Option<&T> {
+        self.exact
+            .get(name)
+            .or_else(|| self.matching_prefix(name, separator))
+    }
+}
+
+impl Grants {
+    fn intersect(&self, other: &Self, separator: char) -> Self {
+        Self {
+            exact: [(self, other), (other, self)]
+                .into_iter()
+                .flat_map(|(grants, filter)| {
+                    grants
+                        .exact
+                        .keys()
+                        .filter(move |name| filter.matching(name, separator).is_some())
+                })
+                .map(|name| (name.clone(), ()))
+                .collect(),
+            prefixes: [(self, other), (other, self)]
+                .into_iter()
+                .flat_map(|(grants, filter)| {
+                    grants
+                        .prefixes
+                        .keys()
+                        .filter(move |prefix| filter.matching_prefix(prefix, separator).is_some())
+                })
+                .map(|prefix| (prefix.clone(), ()))
+                .collect(),
+        }
+    }
+}
+
+fn dotted_prefix(prefix: SmolStr) -> Option<SmolStr> {
+    let path = prefix.strip_suffix('.').unwrap_or(&prefix);
+    if !path.split('.').all(namespace_segment) {
+        return None;
+    }
+    Some(if path.len() == prefix.len() {
+        prefix
+    } else {
+        path.into()
+    })
+}
+
+fn update_prompt(
+    prompts: &mut FxHashMap<SmolStr, SmolStr>,
+    name: SmolStr,
+    permission: ActionPermission,
+) {
+    if let Some(prompt) = permission.confirmation {
+        prompts.insert(name, prompt);
+    } else {
+        prompts.remove(&name);
+    }
+}
+
 impl SandboxPolicy {
     accessors! {
         /// Grants the given namespace. Host paths, actions, and assets require their own grants.
@@ -158,12 +242,28 @@ impl SandboxPolicy {
     }
 
     pub fn allow_read(&mut self, path: impl Into<SmolStr>) -> &mut Self {
-        self.readable_host_paths.insert(path.into());
+        self.readable_host_paths.exact.insert(path.into(), ());
         self
     }
 
     pub fn allow_write(&mut self, path: impl Into<SmolStr>) -> &mut Self {
-        self.writable_host_paths.insert(path.into());
+        self.writable_host_paths.exact.insert(path.into(), ());
+        self
+    }
+
+    /// Grants reads on the supplied host path and its dot-separated descendants.
+    pub fn allow_read_prefix(&mut self, prefix: impl Into<SmolStr>) -> &mut Self {
+        if let Some(prefix) = dotted_prefix(prefix.into()) {
+            self.readable_host_paths.prefixes.insert(prefix, ());
+        }
+        self
+    }
+
+    /// Grants writes on the supplied host path and its descendants. Reads still need a grant.
+    pub fn allow_write_prefix(&mut self, prefix: impl Into<SmolStr>) -> &mut Self {
+        if let Some(prefix) = dotted_prefix(prefix.into()) {
+            self.writable_host_paths.prefixes.insert(prefix, ());
+        }
         self
     }
 
@@ -172,7 +272,23 @@ impl SandboxPolicy {
         name: impl Into<SmolStr>,
         permission: ActionPermission,
     ) -> &mut Self {
-        self.allowed_actions.insert(name.into(), permission);
+        let name = name.into();
+        self.allowed_actions.exact.insert(name.clone(), ());
+        update_prompt(&mut self.action_prompts.exact, name, permission);
+        self
+    }
+
+    /// Grants an action name and its dot-separated descendants within the mount namespace.
+    /// Confirmation can come from any matching grant, with exact prompts taking precedence.
+    pub fn allow_action_prefix(
+        &mut self,
+        prefix: impl Into<SmolStr>,
+        permission: ActionPermission,
+    ) -> &mut Self {
+        if let Some(prefix) = dotted_prefix(prefix.into()) {
+            self.allowed_actions.prefixes.insert(prefix.clone(), ());
+            update_prompt(&mut self.action_prompts.prefixes, prefix, permission);
+        }
         self
     }
 
@@ -182,7 +298,22 @@ impl SandboxPolicy {
         if AssetUri::new(&uri).is_ok_and(|canonical| {
             canonical.scheme().is_none() && canonical.as_str() == uri.as_str()
         }) {
-            self.allowed_assets.insert(uri);
+            self.allowed_assets.exact.insert(uri, ());
+        }
+        self
+    }
+
+    /// Grants a canonical local or package-qualified path and its slash-separated descendants.
+    /// Scheme-qualified assets require a separate scheme grant.
+    pub fn allow_asset_prefix(&mut self, prefix: impl Into<SmolStr>) -> &mut Self {
+        let prefix = prefix.into();
+        let path = prefix.strip_suffix('/').unwrap_or(&prefix);
+        if AssetUri::new(path).is_ok_and(|uri| uri.scheme().is_none() && uri.as_str() == path)
+            || path.starts_with('@')
+                && !path.contains('/')
+                && PackageRoots::new().insert(path).is_ok()
+        {
+            self.allowed_assets.prefixes.insert(path.into(), ());
         }
         self
     }
@@ -202,10 +333,17 @@ impl SandboxPolicy {
         }
         self.limits
             .check(SandboxLimit::StringBytes, uri.len(), span)?;
-        if let Ok(canonical) = AssetUri::new(uri)
-            && canonical.as_str() == uri
-            && let Some(scheme) = canonical.scheme()
-        {
+        let canonical = AssetUri::new(uri)
+            .ok()
+            .filter(|canonical| canonical.as_str() == uri)
+            .ok_or_else(|| {
+                issue(
+                    ValidationKind::Asset,
+                    span,
+                    format!("invalid asset `{uri}`"),
+                )
+            })?;
+        if let Some(scheme) = canonical.scheme() {
             return self
                 .allowed_schemes
                 .contains(scheme)
@@ -219,7 +357,8 @@ impl SandboxPolicy {
                 });
         }
         self.allowed_assets
-            .contains(uri)
+            .matching(uri, '/')
+            .is_some()
             .then_some(())
             .ok_or_else(|| {
                 issue(
@@ -247,23 +386,22 @@ impl Sandbox {
         next.allowed_namespaces
             .retain(|namespace| policy.allowed_namespaces.contains(namespace));
         next.allowed_tags = SandboxTags(next.allowed_tags.0 & policy.allowed_tags.0);
-        next.readable_host_paths
-            .retain(|path| policy.readable_host_paths.contains(path));
-        next.writable_host_paths
-            .retain(|path| policy.writable_host_paths.contains(path));
-        next.allowed_assets
-            .retain(|path| policy.allowed_assets.contains(path));
+        next.readable_host_paths = next
+            .readable_host_paths
+            .intersect(&policy.readable_host_paths, '.');
+        next.writable_host_paths = next
+            .writable_host_paths
+            .intersect(&policy.writable_host_paths, '.');
+        next.allowed_assets = next.allowed_assets.intersect(&policy.allowed_assets, '/');
         next.allowed_schemes
             .retain(|scheme| policy.allowed_schemes.contains(scheme));
-        next.allowed_actions.retain(|action, current| {
-            let Some(grant) = policy.allowed_actions.get(action) else {
-                return false;
-            };
-            if let Some(confirmation) = &grant.confirmation {
-                current.confirmation = Some(confirmation.clone());
-            }
-            true
-        });
+        next.allowed_actions = next.allowed_actions.intersect(&policy.allowed_actions, '.');
+        next.action_prompts
+            .exact
+            .extend(policy.action_prompts.exact.clone());
+        next.action_prompts
+            .prefixes
+            .extend(policy.action_prompts.prefixes.clone());
         let previous = &mut next.limits;
         let current = policy.limits;
         previous.max_nodes = previous.max_nodes.min(current.max_nodes);
@@ -273,6 +411,8 @@ impl Sandbox {
         previous.max_computed = previous.max_computed.min(current.max_computed);
         previous.max_expr_ops = previous.max_expr_ops.min(current.max_expr_ops);
         previous.max_event_ops = previous.max_event_ops.min(current.max_event_ops);
+        previous.max_style_rules = previous.max_style_rules.min(current.max_style_rules);
+        previous.max_keyframes = previous.max_keyframes.min(current.max_keyframes);
         previous.max_string_bytes = previous.max_string_bytes.min(current.max_string_bytes);
         previous.max_patch_ops_per_batch = previous
             .max_patch_ops_per_batch
@@ -304,8 +444,8 @@ impl Sandbox {
             });
             let allowed = match origin {
                 Host => !name.starts_with("mod.") && !name.starts_with("ai.")
-                    && self.policy.readable_host_paths.contains(name)
-                    && (!write || self.policy.writable_host_paths.contains(name)),
+                    && self.policy.readable_host_paths.matching(name, '.').is_some()
+                    && (!write || self.policy.writable_host_paths.matching(name, '.').is_some()),
                 Local => self.namespace.contains(name),
                 Token => !write && (self.namespace.contains(name) || is_system_token(name)),
                 Asset => !write && binding_uri(name).is_some_and(|uri| self.policy.check_asset(uri, span).is_ok()),
@@ -316,17 +456,22 @@ impl Sandbox {
         pub(crate) fn action(&self, name: &str, span: Span) -> Checked<SmolStr> = {
             let name = if namespace_segment(name) { self.namespace.qualify(name) } else { name.into() };
             let allowed = self.namespace.contains(&name) && name.split('.').all(namespace_segment)
-                && self.policy.allowed_actions.contains_key(&name);
+                && self.policy.allowed_actions.matching(&name, '.').is_some();
             allowed.then_some(name).ok_or_else(|| issue(ValidationKind::Action, span, "action is not allowed"))
         };
-        pub(crate) fn confirmation(&self, name: &str) -> Option<&str> =
-            self.policy.allowed_actions.get(name)?.confirmation.as_deref();
-        pub(crate) fn validate_source(&self, source: &UiBlueprint) -> Checked<()> = {
+        pub(crate) fn confirmation(&self, name: &str) -> Option<&str> = {
+            self.policy.allowed_actions.matching(name, '.')?;
+            self.namespace.contains(name).then_some(())?;
+            self.policy.action_prompts.matching(name, '.').map(SmolStr::as_str)
+        };
+        pub(crate) fn validate_source(&self, source: &UiBlueprint, custom_tags: &[CustomTagSpec]) -> Checked<()> = {
             let policy = &self.policy;
             let computed = source.declarations("computed").count();
             policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
-            Scan { limits: policy.limits, tags: policy.allowed_tags, nodes: 0, bindings: 0 }
-                .nodes(&source.declarations, 1, false)
+            Scan {
+                limits: policy.limits, tags: policy.allowed_tags, custom_tags,
+                nodes: 0, bindings: 0, styles: 0, keyframes: 0,
+            }.nodes(&source.declarations, 1, ScanScope::File)
         };
         pub(crate) fn validate_module(&self, module: &CompiledModule, store: &DataStore, template: &str) -> Checked<()> = {
             let source = module.documents();
@@ -354,48 +499,106 @@ impl Sandbox {
         };
     }
 }
-data_records! {
-    [] struct Scan { limits: SandboxLimits, tags: SandboxTags, nodes: usize, bindings: usize }
+#[derive(Clone, Copy)]
+enum ScanScope {
+    File,
+    Theme,
+    Layer,
+    Timeline,
+    Template,
+    Other,
 }
-impl Scan {
-    fn nodes(&mut self, nodes: &[Node], depth: usize, elements: bool) -> Checked<()> {
+
+struct Scan<'a> {
+    limits: SandboxLimits,
+    tags: SandboxTags,
+    custom_tags: &'a [CustomTagSpec],
+    nodes: usize,
+    bindings: usize,
+    styles: usize,
+    keyframes: usize,
+}
+
+impl Scan<'_> {
+    fn nodes(&mut self, nodes: &[Node], depth: usize, scope: ScanScope) -> Checked<()> {
         for node in nodes {
             let span = node.span;
             self.visit(1 + node.entries.len(), depth, span)?;
             self.string(&node.tag, span)?;
-            let metadata = matches!(node.tag.as_str(), "on" | "tokens" | "state" | "param");
-            let element = elements && !is_flow(&node.tag) && !metadata;
-            let material = if element {
-                node.entries
-                    .iter()
-                    .any(|entry| canonical_property(&node.tag, entry.field()) == "material")
-            } else {
-                node.tag == "style"
-                    && node
-                        .children
-                        .iter()
-                        .any(|property| canonical_property("", &property.tag) == "material")
-            };
-            if element && !self.tags.allows(&node.tag)
-                || material && !self.tags.contains(SandboxTags::CUSTOM)
-            {
-                return Err(issue(
-                    ValidationKind::Tag,
-                    span,
-                    "tag or material capability is not allowed",
-                ));
-            }
+            let children = self.declaration(node, scope)?;
             for entry in node.entries.iter() {
                 self.entry(entry, depth)?;
             }
-            self.nodes(
-                &node.children,
-                depth + 1,
-                !metadata && (elements || node.tag == "template"),
-            )?;
+            self.nodes(&node.children, depth + 1, children)?;
         }
         Ok(())
     }
+
+    fn declaration(&mut self, node: &Node, scope: ScanScope) -> Checked<ScanScope> {
+        use ScanScope::*;
+        let tag = node.tag.as_str();
+        let span = node.span;
+        Ok(match (scope, tag) {
+            (File, "theme") => Theme,
+            (File | Theme, "layer") => Layer,
+            (File, "keyframes") => Timeline,
+            (File, "template") => Template,
+            (File | Theme | Layer, "style") => {
+                self.styles += 1;
+                self.limits
+                    .check(SandboxLimit::StyleRules, self.styles, span)?;
+                if node
+                    .children
+                    .iter()
+                    .any(|prop| canonical_property("", &prop.tag) == "material")
+                {
+                    self.tags.require_material(span)?;
+                }
+                Other
+            }
+            (Timeline, "at") => {
+                self.keyframes += 1;
+                self.limits
+                    .check(SandboxLimit::Keyframes, self.keyframes, span)?;
+                Other
+            }
+            (Template, "on" | "tokens" | "state" | "param") => Other,
+            (Template, tag) => {
+                if !is_flow(tag) {
+                    self.require_tag(tag, span)?;
+                    if node
+                        .entries
+                        .iter()
+                        .any(|entry| canonical_property(tag, entry.field()) == "material")
+                    {
+                        self.tags.require_material(span)?;
+                    }
+                }
+                Template
+            }
+            _ => Other,
+        })
+    }
+
+    fn require_tag(&self, tag: &str, span: Span) -> Checked<()> {
+        let builtin = builtin_tag(tag);
+        let custom = self.custom_tags.iter().find(|spec| spec.tag == tag);
+        if (builtin.is_some() || custom.is_some())
+            && builtin
+                .into_iter()
+                .chain(custom)
+                .all(|spec| self.tags.contains(spec.sandbox_tag))
+        {
+            Ok(())
+        } else {
+            Err(issue(
+                ValidationKind::Tag,
+                span,
+                format!("tag `{tag}` is not allowed"),
+            ))
+        }
+    }
+
     accessors! {
         fn visit(&mut self, count: usize, depth: usize, span: Span) -> Checked<()> = {
             self.nodes = self.nodes.saturating_add(count);
@@ -446,8 +649,12 @@ impl BlueprintDraft {
             self.mount_with_options(tree, store, template, MountOptions { namespace, ..Default::default() }, policy);
         /// Validates and mounts this draft with the requested namespace and optional delta tracking.
         pub fn mount_with_options(&self, tree: &mut UiTree, store: &mut DataStore, template: &str, options: MountOptions, policy: &SandboxPolicy) -> Result<MountedBlueprint, Vec<ValidationIssue>> =
+            self.mount_with_tags(tree, store, template, options, policy, &[]);
+        /// Validates and mounts this draft with the host's registered extension tags.
+        pub fn mount_with_tags(&self, tree: &mut UiTree, store: &mut DataStore, template: &str, options: MountOptions,
+            policy: &SandboxPolicy, custom_tags: &[CustomTagSpec]) -> Result<MountedBlueprint, Vec<ValidationIssue>> =
             Sandbox::new(policy, options.namespace.as_ref()).and_then(|sandbox| {
-                mount_internal(tree, store, self.source.clone(), template, options, &[], sandbox)
+                mount_internal(tree, store, self.source.clone(), template, options, custom_tags, sandbox)
             }).map_err(|issue| vec![issue]);
         pub fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
             policy: &SandboxPolicy, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {

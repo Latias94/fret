@@ -155,7 +155,7 @@ fn min_content_max_content_and_viewport_settings_are_authored() {
     let (mut tree, _store, mounted) = mount(
         r#"
         template Main {
-            scroll_view id=scroller width=200 height=80 scroll-mode=reserve overflow-anchor=none {
+            box id=scroller width=200 height=80 scroll-axis=vertical scroll-mode=reserve overflow-anchor=none {
                 box id=min width="min-content" height=12
                 box id=max width="max-content" height=12
                 viewport id=view width=100 height=50 stretch-shrink=2

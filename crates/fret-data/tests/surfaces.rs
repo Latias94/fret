@@ -1,12 +1,117 @@
 use fret_core::layout::{FlexDirection, LayoutPass, RootSizing, ViewportMetrics};
 use fret_core::text::TextLayoutCache;
-use fret_core::{UiScalePolicy, UiScaleSnap, UiTree};
+use fret_core::{NodeKind, UiScalePolicy, UiScaleSnap, UiTree};
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::{
-    ColorScheme, DataStore, SurfaceEnvironment, UiValue, parse_blueprint,
+    Breakpoints, ColorScheme, DataStore, SurfaceEnvironment, UiValue, parse_blueprint,
     patch::{EnvironmentScope, MountOptions},
 };
 use fret_render::Color;
+
+#[test]
+fn default_breakpoint_boundaries_update_the_authored_binding() {
+    let program = parse_blueprint(r#"template Main { text "{$env.bp}"; }"#)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    let root = mount.root();
+    let label = tree.children(root)[0];
+
+    for (width, expected) in [
+        (639.0, "sm"),
+        (640.0, "md"),
+        (1023.0, "md"),
+        (1024.0, "lg"),
+        (1279.0, "lg"),
+        (1280.0, "xl"),
+    ] {
+        let viewport = ViewportMetrics::new([width, 200.0]);
+        SurfaceFrameInput::new(root, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            tree.kind(label),
+            Some(&NodeKind::Text(expected.into())),
+            "{width}"
+        );
+    }
+}
+
+#[test]
+fn frame_metrics_preserve_custom_breakpoints_on_each_surface() {
+    let program = parse_blueprint(r#"template Main { text "{$env.bp}"; }"#)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let viewport = ViewportMetrics::new([600.0, 240.0]);
+    let environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
+    let breakpoints = Breakpoints {
+        sm: 160.0,
+        md: 320.0,
+        lg: 480.0,
+        xl: 600.0,
+    };
+    let [mut standard, mut custom] =
+        [environment, environment.with_breakpoints(breakpoints)].map(|environment| {
+            program
+                .mount(
+                    &mut tree,
+                    &mut store,
+                    "Main",
+                    MountOptions {
+                        environment: EnvironmentScope::Initial(environment),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
+    let custom_root = custom.root();
+    let custom_label = tree.children(custom_root)[0];
+    let standard_label = tree.children(standard.root())[0];
+    assert_eq!(tree.kind(custom_label), Some(&NodeKind::Text("xl".into())));
+
+    for (width, expected) in [
+        (159.0, "sm"),
+        (319.0, "sm"),
+        (320.0, "md"),
+        (479.0, "md"),
+        (480.0, "lg"),
+        (600.0, "xl"),
+    ] {
+        let viewport = ViewportMetrics::new([width, 240.0]);
+        for root in [custom_root, standard.root()] {
+            SurfaceFrameInput::new(root, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
+        }
+        custom.flush(&mut tree, &mut store).unwrap();
+        standard.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            tree.kind(custom_label),
+            Some(&NodeKind::Text(expected.into()))
+        );
+        assert_eq!(
+            tree.kind(standard_label),
+            Some(&NodeKind::Text("sm".into()))
+        );
+    }
+
+    let breakpoint_path = store
+        .surface_environment_path(tree.id(), custom_root, "$env.bp")
+        .unwrap();
+    assert!(store.set(breakpoint_path, "sm".into()));
+    SurfaceFrameInput::new(custom_root, viewport, 1.0, 0.0).publish_metrics(&tree, &mut store);
+    custom.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(custom_label), Some(&NodeKind::Text("xl".into())));
+
+    store.set_surface_environment(&tree, custom_root, environment);
+    custom.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(custom_label), Some(&NodeKind::Text("sm".into())));
+}
 
 #[test]
 fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {

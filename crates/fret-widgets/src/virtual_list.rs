@@ -7,12 +7,9 @@ use std::{
 };
 
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, TreeError, TreeId, UiTree,
-    layout::{FlexDirection, RootSizing},
+    NodeId, NodeKind, NodeStyle, TreeId, UiTree,
     semantics::{Orientation, SemanticsRole},
 };
-use fret_data::{BlueprintError, DataStore};
-use fret_data::{patch::MountedBlueprint, store::StoreId};
 
 /// Positive band sizes and their prefix sums, stored bottom-up by segment length.
 #[derive(Debug, Clone)]
@@ -609,14 +606,6 @@ pub enum PoolChange<'a, K> {
     },
 }
 
-impl<K> PoolChange<'_, K> {
-    fn node(&self) -> NodeId {
-        match self {
-            Self::Bind { node, .. } | Self::Remove { node, .. } => *node,
-        }
-    }
-}
-
 /// Owns the row slots for one tree. The caller attaches and lays out slots under its container.
 #[derive(Debug)]
 pub struct NodePool<K> {
@@ -625,9 +614,6 @@ pub struct NodePool<K> {
     ordered: Vec<Option<K>>,
     spare: Vec<(K, NodeId)>,
     tree: Option<TreeId>,
-    mount_store: Option<StoreId>,
-    mounts: HashMap<NodeId, MountedBlueprint>,
-    axis: FlexDirection,
 }
 
 impl<K> Default for NodePool<K> {
@@ -638,22 +624,11 @@ impl<K> Default for NodePool<K> {
             ordered: Vec::new(),
             spare: Vec::new(),
             tree: None,
-            mount_store: None,
-            mounts: HashMap::new(),
-            axis: FlexDirection::Column,
         }
     }
 }
 
 impl<K: Eq + Hash> NodePool<K> {
-    /// Creates a pool whose mounted templates fill the cross axis of this list direction.
-    pub fn with_axis(axis: FlexDirection) -> Self {
-        Self {
-            axis,
-            ..Self::default()
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.live.len()
     }
@@ -668,14 +643,6 @@ impl<K: Eq + Hash> NodePool<K> {
 
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.live.values().copied()
-    }
-
-    pub fn row_mount(&self, key: &K) -> Option<&MountedBlueprint> {
-        self.mounts.get(&self.get(key)?)
-    }
-
-    pub fn row_mount_mut(&mut self, key: &K) -> Option<&mut MountedBlueprint> {
-        self.mounts.get_mut(&self.get(key)?)
     }
 
     /// Publishes the role and set position of a resident item and returns its node.
@@ -717,90 +684,12 @@ impl<K: Eq + Hash> NodePool<K> {
         &mut self,
         tree: &mut UiTree,
         keys: impl IntoIterator<Item = K>,
-        mut change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
+        change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
     ) {
         if !self.use_tree(tree) {
             return;
         }
-        let mut mounts = std::mem::take(&mut self.mounts);
-        self.reconcile_slots(tree, keys, |tree, event| {
-            let node = event.node();
-            if mounts.remove(&node).is_some() && matches!(event, PoolChange::Bind { .. }) {
-                let _ = tree.remove_children(node);
-            }
-            change(tree, event);
-        });
-        self.mounts = mounts;
-    }
-
-    /// Mounts one `.fret` subtree per resident key. The factory attaches and sizes the row slot,
-    /// then returns a row mount created in the supplied tree and store. This attaches its root
-    /// under the slot. Surviving keys keep their content, including any existing mounts.
-    /// A failed row is discarded and can retry. To replace the content of a surviving key,
-    /// first reconcile without that key.
-    pub fn reconcile_templates(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        keys: impl IntoIterator<Item = K>,
-        mut mount_row: impl FnMut(
-            &mut UiTree,
-            &mut DataStore,
-            &K,
-            NodeId,
-        ) -> Result<MountedBlueprint, BlueprintError>,
-    ) -> Result<(), BlueprintError> {
-        if !self.use_tree(tree) || !self.mounts.is_empty() && self.mount_store != Some(store.id()) {
-            return Err(BlueprintError::new(
-                Default::default(),
-                "row pool belongs to a different tree or store",
-            ));
-        }
-        self.mount_store = Some(store.id());
-        let mut mounts = std::mem::take(&mut self.mounts);
-        let mut failure = None;
-        let axis = self.axis;
-        self.reconcile_slots(tree, keys, |tree, event| {
-            let node = event.node();
-            if let Some(mut mount) = mounts.remove(&node) {
-                mount.unmount(tree, store);
-            }
-            let PoolChange::Bind { key, .. } = event else {
-                return;
-            };
-            let result = tree
-                .remove_children(node)
-                .map_err(row_tree_error)
-                .and_then(|_| mount_row(tree, store, key, node))
-                .and_then(|mut mount| {
-                    if mount.tree_id() != tree.id() {
-                        return Err(row_tree_error(TreeError::ForeignTree));
-                    }
-                    let attached = tree
-                        .set_root_sizing(mount.root(), RootSizing::IntrinsicCrossFill { axis })
-                        .and_then(|()| tree.append_child(node, mount.root()));
-                    if let Err(error) = attached {
-                        mount.unmount(tree, store);
-                        return Err(row_tree_error(error));
-                    }
-                    Ok(mount)
-                });
-            match result {
-                Ok(mount) => {
-                    mounts.insert(node, mount);
-                }
-                Err(error) => {
-                    let _ = tree.remove_subtree(node);
-                    failure.get_or_insert(error);
-                }
-            }
-        });
-        self.mounts = mounts;
-        if let Some(error) = failure {
-            self.live.retain(|_, node| tree.kind(*node).is_some());
-            return Err(error);
-        }
-        Ok(())
+        self.reconcile_slots(tree, keys, change);
     }
 
     fn use_tree(&mut self, tree: &UiTree) -> bool {
@@ -858,8 +747,4 @@ impl<K: Eq + Hash> NodePool<K> {
             let _ = tree.remove_subtree(node);
         }
     }
-}
-
-fn row_tree_error(error: TreeError) -> BlueprintError {
-    BlueprintError::new(Default::default(), error.to_string())
 }
