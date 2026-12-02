@@ -1,6 +1,6 @@
 # ADR-0010: Retained SoA Cache Discipline, Official `.fret` Registries & Non-Goals
 
-- **Status**: Accepted
+- **Status**: Accepted (Updated for [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md): fixed crate/primitive numeric caps retired; single-model retained SoA, official `.fret` registries & permanent non-goals remain active)
 - **Date**: 2026-11-29
 - **References**: [ADR-0001](./0001-hostless-topology-and-budgets.md), [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0006](./0006-headless-behaviors-widgets-and-reflection.md), [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md), `repo-ref/zed/crates/gpui/src/{window.rs,taffy.rs}`
 

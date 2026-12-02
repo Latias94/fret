@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the seven core archives and optionally the embedded UI asset kit."""
+"""Verify the workspace crate archives and optionally the embedded UI asset kit."""
 
 from __future__ import annotations
 
@@ -79,8 +79,8 @@ def release_files(package: dict) -> dict[str, bytes]:
 
 def check_workspace(archive_dir: Path) -> None:
     packages = workspace_members("Cargo.toml")
-    if len(packages) != 7:
-        raise ValueError(f"expected 7 workspace packages, found {len(packages)}")
+    if not packages:
+        raise ValueError("expected at least one workspace package")
 
     for package in sorted(packages, key=lambda package: package["name"]):
         path = archive_dir / f"{package['name']}-{package['version']}.crate"

@@ -1,6 +1,6 @@
 # ADR-0006: Headless Behavior Engines, ≤ 12 Widgets & `UiReflect`
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) (monolithic widget crate & fixed primitive-count ceiling superseded; hostless headless behaviors & `UiReflect` remain active)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/vercel-ui/packages/core/src/foundation/`, `repo-ref/nsh/crates/nsh-core/src/core/list.rs`
 

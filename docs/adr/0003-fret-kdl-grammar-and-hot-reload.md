@@ -1,6 +1,6 @@
 # ADR-0003: `.fret` KDL v2 Grammar & Compiler-Free In-Place Hot-Reload
 
-- **Status**: Accepted
+- **Status**: Extended by [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) (layered single-node cascade, template composition & pooled virtualization)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/RmlUi/`, `repo-ref/bevy_cobweb_ui/`, `repo-ref/json-render/packages/core/src/`, `repo-ref/nsh/crates/nsh-core/src/element/flow.rs`
 
@@ -17,15 +17,16 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while runtime bi
   - Hex colors MUST be quoted (`"#18181b"`, `"#fbbf24cc"`).
   - Bare numbers (`16`, `1.5`) denote logical `px` or unitless scalars.
   - Units and durations MUST use **quoted unit strings** (`"50%"`, `"100vw"`, `"1.5rem"`, `"180ms"`, `"safe-top+12"`) or **KDL v2 type annotations** (`(pct)50`, `(vw)100`, `(rem)1.5`, `(ms)180`, `(t)"hud.title"`). Bare `180ms` is illegal in KDL v2 and is never used.
-- **Reserved Top-Level Declarations (8 keywords + optional contract declarations)**:
+- **Reserved Top-Level Declarations (core keywords + optional contract declarations)**:
   - `import "<uri>" [as="<alias>"]` resolves multi-file composition through the hostless `AssetProvider`. `UiBlueprint::dependencies` tracks transitive sources for hot-reload. [ADR-0008](./0008-theming-i18n-assets-and-sandbox.md)
   - `tokens { <name> <val> ... }` — base design tokens lowered into `PathOrigin::Token`.
   - `theme "<name>" { ... }` — composable runtime theme overlay (tokens + style overrides).
-  - `style "<selector>" { <prop> <val> ... }` — classes, pseudo-states (`:hover`, `:active`, `:focus`, `:focus-visible`, `:disabled`, `:drag-over`), `transition "bg" "180ms" ease-out`, `animation "<keyframes>" ...`, `cue-hover`/`cue-focus`/`cue-click`/`cue-disabled` (with optional `haptic="..."`), `pointer-events`, and custom `material "<uri>"`.
+  - `[export] style "<selector>" { <prop> <val> ... }` — file-private by default (`export style` for cross-file sharing); single-node classes, attributes, pseudo-states, `transition`, `animation`, `cue-*` (with optional `haptic="..."`), `pointer-filter`, and custom `material "<uri>"` (extended with `@layer` and O(1) `:not(...)` in [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md)).
   - `state "<path>" <initial_value>` — declares `PathOrigin::Local` defaults.
   - `computed "<path>" "<expr>"` — declares static-DAG derived `PathId`.
   - `keyframes "<name>" { at 0.0 { ... } ... }` — timeline animation definitions.
-  - `template "<Name>" { ... }` — reusable subtree with optional `slot "<name>"` insertion points.
+  - `keymap "<name>" { ... }` — mount-scoped shortcut declarations.
+  - `[export] template "<Name>" { ... }` — reusable subtree with optional `slot "<name>"` insertion points.
   - Optional `extern "<path>" <kind> [read-only=#true]` & `action "<name>"` declarations for manifest/schema validation.
 - **Structural Flow & Binding Directives Inside Templates**:
   - `if "{cond}" { ... }` — conditional subtree mounting/unmounting.

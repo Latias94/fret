@@ -1,6 +1,6 @@
 # ADR-0011: Orthogonal UI State Model, Dual-Registry Token Coexistence, `.fret` Composability & Zero-Overhead Visual Primitives
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) (widened `PseudoState`, sparse state attributes & composable `slot merge-props`/`provide`/`consume`; 5D orthogonal state model & dual-registry coexistence remain active)
 - **Date**: 2026-11-30
 - **Builds On**: [ADR-0002](./0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](./0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](./0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](./0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0010](./0010-performance-registries-and-non-goals.md)
 
@@ -22,7 +22,7 @@ Extend Fret's 3-tier state model ([ADR-0002](./0002-three-tier-state-and-reactiv
 | **Selection** | `SELECTED`, `CHECKED`, `INDETERMINATE` (Mixed) | Persistent data state; independent of keyboard focus (e.g., unfocused tree retains selection) |
 | **Focus** | `FOCUSED`, `FOCUS_VISIBLE`, `FOCUS_WITHIN` | Rendered as an independent outer focus ring (`ring_width` + `ring_offset`) never clipped by parent containers |
 | **Validity & Editability** | `INVALID`, `READ_ONLY`, `DISABLED` | `INVALID` shows error border + inline message while preserving focus ring and user draft; `READ_ONLY` remains focusable & copyable |
-| **Presence & Activity** | `OPEN`, `EXITING` | `EXITING` keeps nodes inert (`pointer-events: none`) until exit transition finishes; runtime activity indicators never conflate with `SELECTED` |
+| **Presence & Activity** | `OPEN`, `EXITING` | `EXITING` keeps nodes inert (`pointer-filter: ignore-tree`) until exit transition finishes; runtime activity indicators never conflate with `SELECTED` |
 
 - Widen `PseudoState` from `u8` to **`u16`** (`ZERO` heap overhead in SoA arenas) to carry all orthogonal state bits natively for O(1) `.fret` selector matching (`:focus-within`, `:invalid`, `:read-only`, `:indeterminate`, `:open`, `:exiting`).
 - **Draft vs Committed Model & Controlled vs Uncontrolled**:

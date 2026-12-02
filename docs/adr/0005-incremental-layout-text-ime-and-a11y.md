@@ -1,6 +1,6 @@
 # ADR-0005: Incremental `taffy` Layout, Native `parley`, Responsive RTL, IME & A11y
 
-- **Status**: Accepted
+- **Status**: Extended by [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) (optical typography & 2.5D accessibility projection)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/parley/`, `repo-ref/xilem/`, `repo-ref/accesskit/`, `repo-ref/godot/scene/gui/`
 

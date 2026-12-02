@@ -1,6 +1,6 @@
 # ADR-0001: Hostless Seven-Crate Topology & Boundary Checks
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) (Clauses 1 & 4 superseded; hostless core, zero engine coupling, `unsafe_code = "forbid"`, single model, and `<= 5` WGSL cap remain active)
 - **Date**: 2026-11-28
 
 ## Context

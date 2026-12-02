@@ -1,6 +1,6 @@
 # ADR-0009: Extension Boundaries, Observability Spine, Macros & Ecosystem Governance
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) (fixed crate-count & LOC caps superseded; extension seams, observability spine, zero-dep macros & 36-token contract remain active)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/fret-v0/`, `repo-ref/flutter/packages/flutter_test/`, `repo-ref/zed/crates/gpui/src/test.rs`, `repo-ref/RmlUi/`, `repo-ref/godot/scene/`, `repo-ref/bevy/crates/{bevy_ui,bevy_picking}`, `repo-ref/virtual/`, `repo-ref/nara/`, `repo-ref/dioxus/`, `repo-ref/slint/`, `repo-ref/egui/`, `repo-ref/gpui-component/`, `repo-ref/tailwindcss/`
 
@@ -49,7 +49,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
 - **Core Hooks Only (Zero Telemetry Mega-Crate, Zero Release Overhead)**:
   - `fret-core::observe` (~220 LOC): `InvalidationCause`, flat `Copy` `CoreFrameStats` (structural counters + `semantics_fingerprint` & `draw_list_fingerprint` stale-paint detector; zero `Instant::now()`), per-tree opt-in `UiObserver`, and `UiTree::snapshot(SnapshotMode)`.
   - The tree snapshots its counters before invoking `UiObserver`. Observers implement `Send + Sync` and may reenter frame reporting.
-  - `fret-wgpu` (~50 LOC): `FrameStats::batch_breaks: [u32; 6]` (`PipelineKind | TextureOrAtlasPage | OverlapOrder | TransformChange | Barrier | HardwareScissor`), atlas/upload byte counters, optional `prepare_with_trace`, and `external_texture_count()`.
+  - `fret-wgpu`: `FrameStats::batch_breaks: BatchBreakCounts` (`PipelineKind | TextureOrAtlasPage | OverlapOrder | TransformChange | Barrier | HardwareScissor`), atlas/upload byte counters, optional `prepare_with_trace`, and `external_texture_count()`.
 - **External `[dev-dependencies]` `fret-test` Crate**:
   - Deterministic virtual clock (`pump(dt)`, `pump_until_settled()`), composable semantic/key `Finder`, Flutter-style `warn_if_missed` hit-test verified clicks/drags, multi-device drivers (IME, gamepad, 3D ray, hot-reload), optional `ddmin` repro shrinker, and a **4-level assertion pyramid**: (L1) semantics/a11y/stale-paint invariants, (L2) actions/Undo/cue isolation, (L3) deterministic CI counter/allocation/batch-break budgets, (L4) headless `wgpu` offscreen golden PNG diffing.
   - L1–L3 run without a renderer by default. Enable `golden` for L4 and run it with a native offscreen adapter.

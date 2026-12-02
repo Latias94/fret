@@ -1,6 +1,6 @@
 # ADR-0012: Pre-`v0.2.0` Foundation Contracts, Native Overlays, Atomic Local Actions & Large-Scale `.fret` Governance
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) (fixed crate-count & primitive-count caps superseded; press-time ownership, `UiScalePolicy`, HUD glass, single-winner bindings, atomic local actions, file-scoped styles & AccessKit ID rotation remain active)
 - **Date**: 2026-12-01
 - **References**: [`docs/plan/v0.2.0-pre-release-ux-refactor.md`](../plan/v0.2.0-pre-release-ux-refactor.md), [`docs/contracts.md`](../contracts.md), [`docs/design-system.md`](../design-system.md), [`docs/engine-integration.md`](../engine-integration.md)
 

@@ -1,6 +1,6 @@
 # ADR-0008: Theming, Hostless i18n, Sans-IO Assets, Motion & Sandboxed `PatchOp`
 
-- **Status**: Accepted
+- **Status**: Extended by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) & [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) (portable clock discipline & pluggable `protocol://` resource URIs)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/RmlUi/`, `repo-ref/bevy_cobweb_ui/`, `repo-ref/fluent-rs/`, `repo-ref/floem/`, `repo-ref/slint/`, `repo-ref/json-render/`, `repo-ref/vercel-ui/`
 

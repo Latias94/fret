@@ -1,6 +1,6 @@
 # ADR-0007: Unified Input Routing, Multi-Device Focus, Keymaps & Drag-and-Drop
 
-- **Status**: Accepted
+- **Status**: Extended by [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) (passive scroll passthrough, hostless input & keyed scoped command context)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/RmlUi/Source/Core/{Context.cpp,EventDispatcher.cpp,ElementDocument.cpp}`, `repo-ref/bevy/crates/{bevy_picking,bevy_input_focus}`, `repo-ref/godot/scene/gui/{control.cpp,control.h}`, `repo-ref/zed/crates/gpui/src/{keymap.rs,key_dispatch.rs,window.rs}`, `repo-ref/vercel-ui/packages/core/src/foundation/`, `repo-ref/dockspace/crates/dockspace/src/`
 
@@ -10,11 +10,12 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
 
 ## Decision
 
-### 1. Hit-Testing, `PointerEvents` & 3D Pass-Through (`InputResponse`)
-- **`NodeStyle::pointer_events: PointerEvents`** (3 variants):
-  - `Auto` (default): Node and descendants hit-test. Primary presses consume hits. Non-primary presses and wheel events consume only when a handler, capture, scroll movement, or overlay shield claims them.
-  - `BoxNone`: Node's own rect is transparent to hits, while children still hit-test (essential for full-screen HUD overlays passing empty-space clicks through to the 3D scene).
-  - `None`: O(1) subtree skip (essential for drag previews, VFX overlays, exiting animations).
+### 1. Hit-Testing, `PointerFilter` & 3D Pass-Through (`InputResponse`)
+- **`NodeStyle::pointer_filter: PointerFilter`** (4 variants: `Pass`, `Stop`, `IgnoreSelf`, `IgnoreTree`):
+  - `Pass` (default): Node and descendants hit-test; primary presses consume hits while unhandled non-primary presses and wheel events pass through to enclosing scroll containers or the 3D scene.
+  - `Stop`: Node stops pointer activation without truncating wheel/trackpad scroll bubbling unless the node handles scroll itself or explicitly opts into scroll stopping ([ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md)).
+  - `IgnoreSelf`: Node's own rect is transparent to hits while children still hit-test (essential for full-screen HUD overlays passing empty-space clicks through to the 3D scene).
+  - `IgnoreTree`: O(1) subtree skip (essential for drag previews, VFX overlays, exiting animations).
 - **Single Visual/Hit Order + Unclipped Overflow + Transforms**:
   - Hit-testing follows reverse paint order across `LayerStack`: **Persistent layers (toasts)** → **Active overlays/modals (top-to-bottom)** → **Main root tree**.
   - A parent skips child descent ONLY if it clips (`clip_children || overflow != Overflow::Visible`) AND the point lies outside its rect; unclipped containers always test children first (supporting floating badges/popups).

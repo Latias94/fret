@@ -1,6 +1,6 @@
 # ADR-0002: Three-Tier State, Static-DAG `CompiledExpr` & `UiAction`
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [ADR-0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) (style cascade precedence & color algebra) and [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) (numeric LOC cap)
 - **Date**: 2026-11-28
 - **References**: `repo-ref/vercel-ui/packages/core/src/foundation/kernel/{store,selects,live,change,details}.ts`, `repo-ref/json-render/packages/core/src/`, `repo-ref/nsh/crates/nsh-core/src/reactive.rs`, `repo-ref/slint/internal/interpreter/api.rs`, `repo-ref/Avalonia/src/Avalonia.Base/Data/`
 
@@ -44,16 +44,16 @@ Because `.fret` templates and `UiSchema` rows are declarative, binding dependenc
 - **Reverse unsubscribe**. Per-node reverse indices support swap-removal in time proportional to the node's subscriptions and expression dependencies.
 
 ### 4. Unified Two-Way Bindings, `UiAction` Enum & Separate `UiCue` Queue
-- One-way `value="{x}"` vs two-way `bind:value="{transform.pos.x}"` with optional `commit="change|blur|enter"` (`Avalonia`).
+- One-way `value="{x}"` vs two-way `bind:value="{transform.pos.x}"` with optional `commit="change|blur|enter|session"` (`Avalonia`).
 - **Read gating**: Incoming `DataStore` updates skip writing back into a node while `TextEditState::is_editing` is active.
-- **Write path**: All user commands emit a single canonical `UiAction` enum (no legacy flat-struct compat wrapper) tagged with `ChangeSource` (`Mouse | Touch | Gamepad | Keyboard | Programmatic | Agent`) and `EditPhase` (`Begin | Live | Commit | Cancel`) (`vercel-ui`):
-  - `UiAction::Trigger { source, action, payload, source_kind }` carries an optional authored `UiValue` argument independently of its action ID.
-  - `UiAction::SetPath { source, path, mode, phase, source_kind }` carries `EditMode::Absolute` or `EditMode::RelativeDelta`.
-  - `UiAction::DragDrop { source, target, payload, zone, source_kind }` (M4)
+- **Write path**: All user commands emit a single canonical `UiAction` enum (no legacy flat-struct compat wrapper) tagged with `ChangeSource` (`Mouse | Touch | Pen | Ray3D | Gamepad | Keyboard | Programmatic | Agent`) and `EditPhase` (`Begin | Live | Commit | Cancel`) (`vercel-ui`):
+  - `UiAction::Trigger { source, action, payload, source_kind, seat, surface, tx, point, command_context }` carries an optional authored `UiValue` argument independently of its action ID.
+  - `UiAction::SetPath { source, path, mode, phase, source_kind, seat, surface, tx, channel }` carries `EditMode::Absolute` or `EditMode::RelativeDelta`.
+  - `UiAction::DragDrop`, `UiAction::DragEnd`, `UiAction::DragCancel`, and `UiAction::ExternalFileDrop`.
 - `PathOrigin::Local` writes auto-apply inside `fret-data` before host drain; `PathOrigin::Host` writes are drained once per frame by the host engine, enabling single-transaction Undo/Redo coalescing (`Begin..Live..Commit`) and canonical clamping with zero echo loops.
 - Non-command audio/haptic cues (`cue-hover`, `cue-click`, etc.) drain via a separate `UiTree::drain_cues()` queue ([ADR-0007](./0007-unified-input-focus-keymaps-and-dnd.md)) so sensory feedback never pollutes Undo/Redo or game-command logs.
 
 ## Consequences
 
-- Entire reactive + typed handles + expression + binding core fits cleanly inside `fret-data`'s 5,000 LOC cap with zero `unsafe` and zero proc-macros.
+- Entire reactive + typed handles + expression + binding core stays hostless in `fret-data` with zero `unsafe` and zero proc-macros (per-crate LOC caps retired by [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)).
 - Native sandbox safety for WASM plugins (`extism`), game mod scripts, and AI streaming UI patches.
