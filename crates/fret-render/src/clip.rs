@@ -2,7 +2,9 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::{Affine2d, BorderWidths, Corners, Rect};
+use crate::{Affine2d, BorderWidths, ClipPolygonId, Corners, Rect};
+
+pub const MAX_CLIP_POLYGON_VERTICES: usize = 8;
 
 /// Snaps local edges in the physical pixels of an axis-aligned surface transform.
 #[derive(Debug, Clone, Copy)]
@@ -83,14 +85,45 @@ impl PixelSnap {
 
 /// A clip in the coordinates of the transform active when it is pushed.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClipShape {
+pub enum ClipShape {
+    Box(ClipBox),
+    /// A convex polygon stored in the same draw list.
+    Polygon(ClipPolygonId),
+}
+
+impl ClipShape {
+    #[must_use]
+    pub const fn new(bounds: Rect, corners: Corners) -> Self {
+        Self::Box(ClipBox::new(bounds, corners))
+    }
+
+    #[must_use]
+    pub const fn rect(bounds: Rect) -> Self {
+        Self::Box(ClipBox::rect(bounds))
+    }
+
+    /// Inset the snapped outer box by its painted borders. An open axis forms a strip.
+    #[must_use]
+    pub const fn padding_box(
+        bounds: Rect,
+        corners: Corners,
+        border: BorderWidths,
+        axes: [bool; 2],
+    ) -> Self {
+        Self::Box(ClipBox::padding_box(bounds, corners, border, axes))
+    }
+}
+
+/// A rectangular or rounded clip with optional padding insets and open axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipBox {
     pub bounds: Rect,
     pub corners: Corners,
     border: BorderWidths,
     axes: [bool; 2],
 }
 
-impl ClipShape {
+impl ClipBox {
     #[must_use]
     pub const fn new(bounds: Rect, corners: Corners) -> Self {
         Self::padding_box(bounds, corners, BorderWidths::all(0.0), [true; 2])
@@ -120,7 +153,7 @@ impl ClipShape {
 
     #[must_use]
     #[inline]
-    pub fn resolve(self, snap: Option<PixelSnap>) -> ClipContour {
+    pub fn resolve(self, snap: Option<PixelSnap>) -> ClipContour<'static> {
         let Self {
             mut bounds,
             corners,
@@ -190,6 +223,7 @@ impl ClipShape {
             axes,
             outer_bounds,
             elliptical,
+            polygon: None,
         }
     }
 
@@ -201,9 +235,108 @@ impl ClipShape {
     }
 }
 
-/// A finite, optionally open padding box and its packed elliptical contour.
+/// A finite, strictly convex polygon in clip-local coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipPolygon {
+    bounds: Rect,
+    vertices: [[f32; 2]; MAX_CLIP_POLYGON_VERTICES],
+    planes: [[f32; 3]; MAX_CLIP_POLYGON_VERTICES],
+    len: u8,
+}
+
+impl ClipPolygon {
+    /// Takes 3–8 vertices in boundary order, in either winding, without repeating the first.
+    /// Rejects non-finite, crossed, concave, duplicate, and collinear input.
+    pub fn new(vertices: &[[f32; 2]]) -> Option<Self> {
+        let len = vertices.len();
+        if !(3..=MAX_CLIP_POLYGON_VERTICES).contains(&len)
+            || !vertices.iter().flatten().all(|coord| coord.is_finite())
+        {
+            return None;
+        }
+        let vertices64 = |index: usize| vertices[index].map(f64::from);
+        let [first, second, third] = std::array::from_fn(vertices64);
+        let edge = |from: [f64; 2], to: [f64; 2]| [to[0] - from[0], to[1] - from[1]];
+        let cross = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| ax * by - ay * bx;
+        let turn = cross(edge(first, second), edge(first, third));
+        if turn == 0.0 {
+            return None;
+        }
+        let winding = turn.signum();
+        let mut min = first;
+        let mut max = first;
+        let mut planes = [[0.0; 3]; MAX_CLIP_POLYGON_VERTICES];
+        for (index, plane) in planes[..len].iter_mut().enumerate() {
+            let next = (index + 1) % len;
+            let start = vertices64(index);
+            let direction = edge(start, vertices64(next));
+            for other in (0..len).filter(|&other| other != index && other != next) {
+                if winding * cross(direction, edge(start, vertices64(other))) <= 0.0 {
+                    return None;
+                }
+            }
+            let [dx, dy] = direction;
+            let length = dx.hypot(dy);
+            let nx = (winding * dy / length) as f32;
+            let ny = (-winding * dx / length) as f32;
+            let offset = -vertices
+                .iter()
+                .map(|&[x, y]| nx * x + ny * y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if !offset.is_finite() {
+                return None;
+            }
+            *plane = [nx, ny, offset];
+            for axis in 0..2 {
+                min[axis] = min[axis].min(start[axis]);
+                max[axis] = max[axis].max(start[axis]);
+            }
+        }
+        let mut polygon = Self {
+            bounds: Rect::enclosing(min, max)?,
+            vertices: [[0.0; 2]; MAX_CLIP_POLYGON_VERTICES],
+            planes,
+            len: len as u8,
+        };
+        polygon.vertices[..len].copy_from_slice(vertices);
+        Some(polygon)
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Returns the vertices in the original boundary order.
+    pub fn vertices(&self) -> &[[f32; 2]] {
+        &self.vertices[..usize::from(self.len)]
+    }
+
+    /// Returns unit-normal planes `[nx, ny, offset]` with `nx*x + ny*y + offset <= 0` inside.
+    pub fn planes(&self) -> &[[f32; 3]] {
+        &self.planes[..usize::from(self.len)]
+    }
+
+    pub fn contour(&self) -> ClipContour<'_> {
+        ClipContour {
+            bounds: self.bounds,
+            radii: [0.0; 4],
+            insets: [0; 2],
+            axes: [true; 2],
+            outer_bounds: None,
+            elliptical: false,
+            polygon: Some(self),
+        }
+    }
+
+    pub(crate) fn fingerprint(&self, hash: &mut impl Hasher) {
+        self.len.hash(hash);
+        hash.write(bytemuck::cast_slice(self.vertices()));
+    }
+}
+
+/// A resolved clip in local coordinates, borrowing polygon data when present.
 #[derive(Debug, Clone, Copy)]
-pub struct ClipContour {
+pub struct ClipContour<'a> {
     pub bounds: Rect,
     /// Corner bases in top-left, top-right, bottom-right, bottom-left order.
     pub radii: [f32; 4],
@@ -212,11 +345,16 @@ pub struct ClipContour {
     pub axes: [bool; 2],
     outer_bounds: Option<Rect>,
     elliptical: bool,
+    polygon: Option<&'a ClipPolygon>,
 }
 
-impl ClipContour {
+impl<'a> ClipContour<'a> {
     /// Coarse bounds for the absence of a clip. Shader clip records always use finite local boxes.
     pub const UNBOUNDED: Rect = Rect::new(-1.0e15, -1.0e15, 2.0e15, 2.0e15);
+
+    pub fn polygon(self) -> Option<&'a ClipPolygon> {
+        self.polygon
+    }
 
     /// Asymmetric insets can leave part of an inner ellipse outside the painted outer corner.
     /// Intersect both boundaries to match the filled portion of the quad.
@@ -276,13 +414,22 @@ impl ClipContour {
     }
 
     pub fn contains(self, point: [f32; 2]) -> bool {
+        if let Some(polygon) = self.polygon() {
+            let [x, y] = point;
+            return x.is_finite()
+                && y.is_finite()
+                && polygon
+                    .planes()
+                    .iter()
+                    .all(|&[nx, ny, offset]| nx * x + ny * y + offset <= 0.0);
+        }
         self.contains_point(point)
             && self
                 .outer_boundary()
                 .is_none_or(|outer| outer.contains_point(point))
     }
 
-    /// Tests a local rectangle against the padding box and its rounded corner cutouts.
+    /// Tests for an area of overlap with a local rectangle. Edge-only contact does not count.
     pub fn intersects_rect(self, rect: Rect) -> bool {
         self.intersects_local_rect(rect)
             && self
@@ -294,6 +441,21 @@ impl ClipContour {
         let Some(visible) = self.coarse_bounds(Affine2d::IDENTITY).intersection(rect) else {
             return false;
         };
+        if let Some(polygon) = self.polygon() {
+            return polygon.planes().iter().all(|&[nx, ny, offset]| {
+                let x = if nx >= 0.0 {
+                    visible.x
+                } else {
+                    visible.x + visible.width
+                };
+                let y = if ny >= 0.0 {
+                    visible.y
+                } else {
+                    visible.y + visible.height
+                };
+                nx * x + ny * y + offset < 0.0
+            });
+        }
         if self.radii == [0.0; 4] {
             return true;
         }
@@ -389,6 +551,130 @@ mod tests {
     use super::*;
 
     #[test]
+    fn polygon_planes_include_edges_and_reject_points_just_outside_in_both_windings() {
+        let forward = [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]];
+        let reverse = [forward[0], forward[2], forward[1]];
+        for vertices in [forward, reverse] {
+            let polygon = ClipPolygon::new(&vertices).unwrap();
+            assert_eq!(polygon.bounds(), Rect::new(0.0, 0.0, 8.0, 8.0));
+            assert_eq!(polygon.vertices(), &vertices);
+            assert_eq!(polygon.planes().len(), vertices.len());
+            assert!(
+                polygon
+                    .planes()
+                    .iter()
+                    .all(|&[nx, ny, _]| { (nx.hypot(ny) - 1.0).abs() < 1e-6 })
+            );
+
+            let contour = polygon.contour();
+            assert!(std::ptr::eq(contour.polygon().unwrap(), &polygon));
+            assert_eq!(contour.axes, [true; 2]);
+            assert!(!contour.is_empty());
+            assert!(!contour.is_elliptical());
+            assert!(contour.outer_boundary().is_none());
+            for point in [
+                vertices[0],
+                vertices[1],
+                vertices[2],
+                [2.0, 2.0],
+                [4.0, 4.0],
+            ] {
+                assert!(contour.contains(point), "{point:?}");
+            }
+            for point in [
+                [7.0, 7.0],
+                [2.0, -f32::EPSILON],
+                [4.0, 4.0001],
+                [f32::NAN, 0.0],
+            ] {
+                assert!(!contour.contains(point), "{point:?}");
+            }
+            assert!(!contour.intersects_rect(Rect::new(5.0, 5.0, 2.0, 2.0)));
+            assert!(!contour.intersects_rect(Rect::new(4.0, 4.0, 1.0, 1.0)));
+            assert!(contour.intersects_rect(Rect::new(3.99, 4.0, 1.0, 1.0)));
+            assert!(contour.intersects_rect(Rect::new(-1.0, -1.0, 10.0, 10.0)));
+            assert_eq!(
+                contour.coarse_bounds(Affine2d::translation([1.0, -2.0])),
+                Rect::new(1.0, -2.0, 8.0, 8.0)
+            );
+        }
+    }
+
+    #[test]
+    fn polygon_storage_caps_vertices_and_rejects_non_convex_or_invalid_boundaries() {
+        let octagon = [
+            [2.0, 0.0],
+            [4.0, 0.0],
+            [6.0, 2.0],
+            [6.0, 4.0],
+            [4.0, 6.0],
+            [2.0, 6.0],
+            [0.0, 4.0],
+            [0.0, 2.0],
+        ];
+        assert_eq!(
+            ClipPolygon::new(&octagon).unwrap().planes().len(),
+            MAX_CLIP_POLYGON_VERTICES
+        );
+        assert!(ClipPolygon::new(&octagon[..2]).is_none());
+        assert!(ClipPolygon::new(&[[0.0; 2]; MAX_CLIP_POLYGON_VERTICES + 1]).is_none());
+        let crossed = [[0.0, 0.0], [4.0, 4.0], [0.0, 4.0], [4.0, 0.0]];
+        let star = [
+            [0.0, -3.0],
+            [2.0, 3.0],
+            [-3.0, -1.0],
+            [3.0, -1.0],
+            [-2.0, 3.0],
+        ];
+        let concave = [[0.0, 0.0], [4.0, 0.0], [1.0, 1.0], [4.0, 4.0], [0.0, 4.0]];
+        let collinear = [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [4.0, 4.0], [0.0, 4.0]];
+        let repeated = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]];
+        let duplicate = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [4.0, 0.0], [0.0, 4.0]];
+        let non_finite = [[0.0, 0.0], [4.0, 0.0], [f32::INFINITY, 4.0]];
+        let nan = [[0.0, 0.0], [4.0, 0.0], [0.0, f32::NAN]];
+        for invalid in [
+            crossed.as_slice(),
+            &star,
+            &concave,
+            &collinear,
+            &repeated,
+            &duplicate,
+            &non_finite,
+            &nan,
+        ] {
+            assert!(ClipPolygon::new(invalid).is_none(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn rectangular_strips_preserve_snapping_and_reexpand_open_transformed_axes() {
+        let clip = ClipBox::padding_box(
+            Rect::new(1.2, 2.3, 10.4, 11.2),
+            Corners::all(7.0),
+            BorderWidths([0.0, 0.0, 1.0, 1.0]),
+            [false, true],
+        );
+        let snap = PixelSnap::new(2.0, Affine2d::IDENTITY).unwrap();
+        let contour = clip.resolve(Some(snap));
+        assert_eq!(contour.bounds, Rect::new(1.0, 3.5, 10.5, 9.0));
+        assert_eq!(contour.radii, [0.0; 4]);
+        assert!(contour.polygon().is_none());
+        assert!(contour.contains([1e5, 3.5]));
+        assert!(!contour.contains([1e5, 3.49]));
+        assert!(contour.intersects_rect(Rect::new(1e5, 8.0, 1.0, 1.0)));
+        let swapped = Affine2d::from_cols([0.0, 1.0], [-1.0, 0.0], [20.0, 30.0]);
+        assert_eq!(
+            contour.coarse_bounds(swapped),
+            Rect::new(
+                7.5,
+                ClipContour::UNBOUNDED.y,
+                9.0,
+                ClipContour::UNBOUNDED.height
+            )
+        );
+    }
+
+    #[test]
     fn packed_insets_round_down_and_saturate() {
         assert_eq!(encode_inset(-0.0), 0);
         assert_eq!(encode_inset(f32::MAX), 0x7bff);
@@ -409,7 +695,7 @@ mod tests {
     fn asymmetric_clip_only_retains_the_contours_it_needs() {
         let bounds = Rect::new(0.0, 0.0, 48.0, 40.0);
         let resolve = |widths, radius| {
-            ClipShape::padding_box(
+            ClipBox::padding_box(
                 bounds,
                 Corners::all(radius),
                 BorderWidths(widths),

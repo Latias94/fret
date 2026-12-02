@@ -100,6 +100,29 @@ impl Rect {
         }
     }
 
+    pub(crate) fn enclosing(min: [f64; 2], max: [f64; 2]) -> Option<Self> {
+        fn axis(min: f64, max: f64) -> Option<(f32, f32)> {
+            let (mut start, mut end) = (min as f32, max as f32);
+            if !start.is_finite() || !end.is_finite() || min > max {
+                return None;
+            }
+            if f64::from(start) > min {
+                start = start.next_down();
+            }
+            if f64::from(end) < max {
+                end = end.next_up();
+            }
+            let mut span = end - start;
+            if start + span < end {
+                span = span.next_up();
+            }
+            (span.is_finite() && (start + span).is_finite()).then_some((start, span))
+        }
+        let (x, width) = axis(min[0], max[0])?;
+        let (y, height) = axis(min[1], max[1])?;
+        Some(Self::new(x, y, width, height))
+    }
+
     #[inline]
     #[must_use]
     pub fn contains(&self, px: f32, py: f32) -> bool {

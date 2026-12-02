@@ -626,7 +626,7 @@ fn auto_height_single_line_input_preserves_descenders_below_cap_trimmed_box() {
         .commands()
         .iter()
         .find_map(|cmd| match cmd {
-            DrawCmd::PushClip(clip) => Some(*clip),
+            DrawCmd::PushClip(fret_render::ClipShape::Box(clip)) => Some(*clip),
             _ => None,
         })
         .expect("single-line editor clips horizontal overflow");

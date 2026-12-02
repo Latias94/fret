@@ -3,7 +3,7 @@
 use crate::asset::AssetRef;
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, ManifestEntry, Parsed as Result, PropExpr,
-    SourceSpan, SpanCheck, UiBlueprint, fail, invalid, need,
+    SourceSpan, SpanCheck, UiBlueprint, fail, invalid, literal_string, need,
 };
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox};
@@ -187,6 +187,8 @@ macro_rules! named_values {
 named_values! {
     pub(crate) const TRANSFORM_PROPERTIES: MotionProperty = "translate-x" => TranslateX,
         "translate-y" => TranslateY, "scale-x" => ScaleX, "scale-y" => ScaleY, "rotation" => Rotation,
+        "skew-x" => SkewX, "skew-y" => SkewY, "rotate-x" => RotateX, "rotate-y" => RotateY,
+        "translate-z" => TranslateZ, "perspective" => Perspective,
         "origin-x" => OriginX, "origin-y" => OriginY;
     const CUES: CueTrigger = "cue-hover" => Hover, "cue-focus" => Focus,
         "cue-click" => Click, "cue-disabled" => Disabled, "cue-value-change" => ValueChange,
@@ -194,6 +196,45 @@ named_values! {
         "cue-drop" => Drop, "cue-boundary" => Boundary, "cue-navigate" => Navigate,
         "cue-confirm" => Confirm, "cue-cancel" => Cancel, "cue-invalid" => Invalid,
         "cue-animation-start" => AnimationStart, "cue-animation-cancel" => AnimationCancel;
+}
+
+pub(crate) fn authored_spatial_scalar(name: &str) -> Option<MotionProperty> {
+    MotionProperty::from_name(name).filter(|property| extended_spatial_scalar(*property))
+}
+
+fn extended_spatial_scalar(property: MotionProperty) -> bool {
+    matches!(
+        property,
+        Rotation | SkewX | SkewY | RotateX | RotateY | TranslateZ | Perspective
+    )
+}
+
+fn depth_scalar(property: MotionProperty) -> bool {
+    matches!(property, TranslateZ | Perspective)
+}
+
+pub(crate) fn authored_transform_number(property: MotionProperty, value: &UiValue) -> Option<f32> {
+    let number = match value {
+        I64(number) => *number as f32,
+        F64(number) => *number as f32,
+        UiValue::Length(Px(number)) if depth_scalar(property) => *number,
+        UiValue::Str(unit) if depth_scalar(property) => {
+            let UiValue::Length(Px(number)) = literal_string(unit)?? else {
+                return None;
+            };
+            number
+        }
+        UiValue::Str(angle) => {
+            if let Some(degrees) = angle.strip_suffix("deg") {
+                degrees.parse::<f32>().ok()?.to_radians()
+            } else {
+                angle.strip_suffix("rad")?.parse().ok()?
+            }
+        }
+        _ => return None,
+    };
+    (number.is_finite() && (property != Perspective || number <= 0.0 || number.recip().is_finite()))
+        .then_some(number)
 }
 
 pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Checked<Keyframes> {
@@ -475,6 +516,15 @@ accessors! {
         if property == ShadowOffset {
             let valid = value == Null || value.as_vec2().is_some_and(|offset| offset.into_iter().all(f32::is_finite));
             return need(valid.then_some(value), span, "expected a finite keyframe vec2");
+        }
+        if extended_spatial_scalar(property) {
+            if value == Null { return Ok(Null); }
+            let message = if depth_scalar(property) {
+                "expected a finite keyframe value in logical pixels"
+            } else {
+                "expected a finite keyframe angle in radians or with a deg/rad unit"
+            };
+            return Ok(F64(need(authored_transform_number(property, &value), span, message)?.into()));
         }
         let pixels = matches!(property,
             TranslateX | TranslateY | ShadowOffsetX | ShadowOffsetY | ShadowBlur | ShadowSpread

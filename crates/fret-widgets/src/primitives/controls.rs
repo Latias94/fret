@@ -54,11 +54,7 @@ impl Widgets {
                 uv,
                 interactive,
                 ..
-            } => NodeKind::Viewport {
-                texture: *texture,
-                uv: *uv,
-                interactive: *interactive,
-            },
+            } => NodeKind::viewport(*texture, *uv, *interactive),
             DragNumber(_) | Toggle(_) => NodeKind::Text(SmolStr::default()),
             _ => NodeKind::Box,
         };

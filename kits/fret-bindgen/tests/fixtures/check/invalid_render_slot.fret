@@ -1,0 +1,5 @@
+template Main {
+    if "false" {
+        render-slot id=4294967296
+    }
+}

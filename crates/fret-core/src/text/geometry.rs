@@ -1,6 +1,6 @@
 use std::{iter::successors, ops::Range, sync::Arc};
 
-use fret_render::{Affine2d, PixelSnap, Rect};
+use fret_render::{PixelSnap, Rect};
 use parley::{Affinity, BoundingBox, Cursor, Selection};
 use slotmap::{SlotMap, SparseSecondaryMap};
 use unicode_segmentation::UnicodeSegmentation;
@@ -122,9 +122,9 @@ impl UiTree {
         let world = if self.has_visual_transforms() {
             self.node_to_surface(id)?
         } else {
-            Affine2d::IDENTITY
+            crate::spatial::TransformSpace::IDENTITY
         };
-        self.clip_snap(id, world)
+        self.space_snap(id, world)
     }
 }
 

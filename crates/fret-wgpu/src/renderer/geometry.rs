@@ -2,16 +2,16 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::{Color, DrawCmd, DrawList, FontSource, Rect, TextureId, UvRect};
+use fret_render::{Color, DrawCmd, DrawList, FontSource, Homography2d, Rect, TextureId, UvRect};
 
 use super::instances::{
     GlyphInstance, ImageInstance, MaterialInstance, QuadInstance, unit_opacity,
 };
-use super::snap::{glyph_raster, material_scissor, screen_snap};
+use super::snap::{glyph_raster, material_scissor, screen_snap, visible_projected_bounds};
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, LayerState, Matrix,
-    Pipeline, PreparedPass, RenderError, ResourceRevisions, WgpuUiRenderer, mul, quad_style,
-    transformed_bounds,
+    Pipeline, PreparedPass, RenderError, RenderSlotEntry, ResourceRevisions, WgpuUiRenderer,
+    affine_xy, mul, quad_style, transformed_bounds,
 };
 
 impl WgpuUiRenderer {
@@ -32,17 +32,20 @@ impl WgpuUiRenderer {
         geometry.gpu_clips.clear();
         geometry.clips.clear();
         geometry.clip_records.clear();
+        geometry.polygon_planes.clear();
         geometry.transforms.clear();
         geometry.transforms.push(IDENTITY);
         geometry.transform_ids.clear();
         geometry.transform_stack.clear();
         geometry.layers.clear();
         geometry.backdrops.clear();
+        geometry.render_slots.clear();
         let font_scope = list.font_scope();
         let mut transform = 0;
         let surface_clip = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, width, height)));
         let mut clip = surface_clip;
         let world_space = pass.signature.world_space;
+        let screen_scale = (!world_space).then_some(scale);
         let snap_screen = pass.signature.snap_screen;
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
         let screen_snap = |matrix| snap_screen.then(|| screen_snap(scale, matrix)).flatten();
@@ -59,6 +62,7 @@ impl WgpuUiRenderer {
                         | DrawCmd::PopClip
                         | DrawCmd::PushTransform(_)
                         | DrawCmd::PopTransform
+                        | DrawCmd::RenderSlot { .. }
                 )
             {
                 continue;
@@ -118,9 +122,19 @@ impl WgpuUiRenderer {
                         projected,
                     );
                     let cull_clip = if style.has_ring() { surface_clip } else { clip };
-                    if let Some(visible) = style
-                        .padded_bounds(bounds, scale, &geometry.transforms[transform])
-                        .and_then(|visual| geometry.clipped_bounds(visual, cull_clip, transform))
+                    let matrix = geometry.transforms[transform];
+                    let projective_pad = if affine_xy(matrix) { 0.0 } else { 1.5 / scale };
+                    if let Some(visible) =
+                        style
+                            .padded_bounds(bounds, scale, &matrix)
+                            .and_then(|visual| {
+                                geometry.clipped_bounds_with_pad(
+                                    visual,
+                                    cull_clip,
+                                    transform,
+                                    projective_pad,
+                                )
+                            })
                     {
                         geometry.push_visible(key, clip, visible, |geometry, clip| {
                             let contour = style
@@ -150,7 +164,8 @@ impl WgpuUiRenderer {
                         if let Some(snap) = snap {
                             bounds = snap.rect(bounds);
                         }
-                        let clip = geometry.texture_clip(clip, bounds, corners, transform);
+                        let clip =
+                            geometry.texture_clip(clip, bounds, corners, transform, screen_scale);
                         if let Some(visible) =
                             geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                         {
@@ -203,7 +218,8 @@ impl WgpuUiRenderer {
                         })
                         .transpose()?
                         .unwrap_or_default();
-                    let clip = geometry.texture_clip(clip, bounds, paint.corners, transform);
+                    let clip =
+                        geometry.texture_clip(clip, bounds, paint.corners, transform, screen_scale);
                     let pipeline = if sprite {
                         Pipeline::Sprite(texture.0)
                     } else {
@@ -412,7 +428,10 @@ impl WgpuUiRenderer {
                 DrawCmd::PushClip(shape) => {
                     geometry.clips.push(clip);
                     if !hidden {
-                        clip = geometry.clip_shape(clip, shape.resolve(snap), transform);
+                        let contour = list
+                            .resolve_clip(shape, snap)
+                            .ok_or(RenderError::InvalidDrawPayload)?;
+                        clip = geometry.clip_shape(clip, contour, transform, screen_scale);
                     }
                     stats.clip_changes += 1;
                 }
@@ -466,7 +485,10 @@ impl WgpuUiRenderer {
                     geometry.push_layer(opacity, blend_mode, bounds, clip, transform);
                 }
                 DrawCmd::PopLayer => {
-                    geometry.pop_layer(pass, previous_layers)?;
+                    geometry.pop_layer()?;
+                }
+                DrawCmd::RenderSlot { id, bounds } => {
+                    geometry.push_render_slot(id, bounds, clip, transform, world_space)?;
                 }
                 _ => return Err(RenderError::UnsupportedDrawCommand),
             }
@@ -477,6 +499,12 @@ impl WgpuUiRenderer {
         {
             return Err(RenderError::UnbalancedDrawList);
         }
+        geometry.finalize_layers(
+            scale,
+            pass.pixel_extent,
+            pass.max_texture_dimension,
+            previous_layers,
+        );
         Ok(stats)
     }
 
@@ -495,6 +523,60 @@ impl WgpuUiRenderer {
 }
 
 impl Geometry {
+    fn push_render_slot(
+        &mut self,
+        id: u32,
+        bounds: Rect,
+        clip: ClipState,
+        transform: usize,
+        world_space: bool,
+    ) -> Result<(), RenderError> {
+        if self.layers.depths().is_some() {
+            return Err(RenderError::RenderSlotInIsolatedLayer);
+        }
+        if bounds.width <= 0.0 || bounds.height <= 0.0 || clip.rect.is_empty() {
+            return Ok(());
+        }
+        let homography = Homography2d::from_mat4_z0(self.transforms[transform]);
+        let visible = if world_space {
+            if let Some(projected) = homography.bounds(bounds) {
+                let projected = Bounds::from_rect(projected);
+                if projected.max[0] < clip.rect.min[0]
+                    || projected.min[0] > clip.rect.max[0]
+                    || projected.max[1] < clip.rect.min[1]
+                    || projected.min[1] > clip.rect.max[1]
+                {
+                    return Ok(());
+                }
+                projected.intersection(clip.rect)
+            } else {
+                Bounds::from_rect(Rect::default())
+            }
+        } else {
+            let Some(projected) = homography.bounds(bounds) else {
+                return Ok(());
+            };
+            let visible = Bounds::from_rect(projected).intersection(clip.rect);
+            if visible.is_empty() {
+                return Ok(());
+            }
+            visible
+        };
+        let index = self.render_slots.len() as u32;
+        self.render_slots.push(RenderSlotEntry {
+            id,
+            bounds,
+            visible,
+            clip_rect: clip.rect,
+        });
+        self.batcher.push(
+            BatchKey::quad(Pipeline::RenderSlot(index), transform),
+            visible,
+        );
+        self.instances.push_marker();
+        Ok(())
+    }
+
     fn intern_transform(&mut self, world: Matrix) -> usize {
         if world == IDENTITY {
             return 0;
@@ -520,11 +602,22 @@ impl Geometry {
         clip: ClipState,
         transform: usize,
     ) -> Option<Bounds> {
+        self.clipped_bounds_with_pad(local, clip, transform, 0.0)
+    }
+
+    #[inline]
+    fn clipped_bounds_with_pad(
+        &self,
+        local: Bounds,
+        clip: ClipState,
+        transform: usize,
+        pad: f32,
+    ) -> Option<Bounds> {
         let clip = clip.rect;
         if local.is_empty() {
             return None;
         }
-        let mapped = if transform == 0 {
+        let mut mapped = if transform == 0 {
             if clip.min[0] <= local.min[0]
                 && clip.min[1] <= local.min[1]
                 && local.max[0] <= clip.max[0]
@@ -534,10 +627,19 @@ impl Geometry {
             }
             local
         } else {
-            transformed_bounds(local, self.transforms[transform]).unwrap_or(clip)
+            let matrix = self.transforms[transform];
+            if affine_xy(matrix) {
+                transformed_bounds(local, matrix)?
+            } else {
+                visible_projected_bounds(local, matrix, clip)?
+            }
         };
         if clip.is_empty() || mapped.is_empty() {
             return None;
+        }
+        if pad != 0.0 {
+            mapped.min = mapped.min.map(|edge| edge - pad);
+            mapped.max = mapped.max.map(|edge| edge + pad);
         }
         let visible = mapped.intersection(clip);
         (!visible.is_empty()).then_some(visible)
@@ -585,5 +687,94 @@ impl Geometry {
         let clip = self.materialize_clip(clip.chain);
         let instance = make(self, clip);
         self.instances.push(&instance);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+    use fret_render::BlendMode;
+
+    #[test]
+    fn w2a_slot_splits_nonoverlapping_reorder_segments_without_an_instance() {
+        let mut geometry = Geometry::default();
+        geometry.transforms.push(IDENTITY);
+        let extent = Bounds::from_rect(Rect::new(0.0, 0.0, 128.0, 128.0));
+        let clip = ClipState::new(extent);
+        let quad = BatchKey::quad(Pipeline::Quad, 0);
+        let sprite = BatchKey::quad(Pipeline::Sprite(4), 0);
+        let first = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let slot = Rect::new(32.0, 0.0, 16.0, 16.0);
+        let last = Rect::new(64.0, 0.0, 16.0, 16.0);
+        assert!(geometry.push(quad, first, clip, |_, _| QuadInstance::zeroed()));
+        assert!(geometry.push(sprite, first, clip, |_, _| ImageInstance::zeroed()));
+        geometry.push_render_slot(9, slot, clip, 0, false).unwrap();
+        assert!(geometry.push(quad, last, clip, |_, _| QuadInstance::zeroed()));
+        geometry.batcher.finish();
+
+        let batches = &geometry.batcher.batches;
+        let pipelines: Vec<_> = batches.iter().map(|batch| batch.key.pipeline).collect();
+        assert_eq!(
+            pipelines,
+            [
+                Pipeline::Quad,
+                Pipeline::Sprite(4),
+                Pipeline::RenderSlot(0),
+                Pipeline::Quad
+            ]
+        );
+        assert_eq!(geometry.render_slots[0].id, 9);
+        assert_eq!(geometry.instances.pack(batches), 3 * 64);
+        assert_eq!(geometry.instances.range(3, 1), 2..3);
+        assert!(geometry.gpu_clips.is_empty());
+    }
+
+    #[test]
+    fn w2a_slot_inside_even_a_hidden_layer_is_an_error() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let clip = ClipState::new(Bounds::from_rect(rect));
+        let mut geometry = Geometry::default();
+        geometry.push_layer(0.0, BlendMode::SrcOver, rect, clip, 0);
+        assert!(matches!(
+            geometry.push_render_slot(4, rect, clip, 0, false),
+            Err(RenderError::RenderSlotInIsolatedLayer)
+        ));
+    }
+
+    #[test]
+    fn w2a_fully_behind_slot_never_enqueues_a_callback() {
+        let mut geometry = Geometry::default();
+        let mut perspective = IDENTITY;
+        perspective[0][3] = -0.01;
+        geometry.transforms.extend([IDENTITY, perspective]);
+        let surface = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 128.0, 128.0)));
+        geometry
+            .push_render_slot(1, Rect::new(101.0, 5.0, 20.0, 16.0), surface, 1, false)
+            .unwrap();
+        assert!(geometry.render_slots.is_empty());
+        geometry
+            .push_render_slot(2, Rect::new(5.0, 5.0, 110.0, 16.0), surface, 1, false)
+            .unwrap();
+        assert_eq!(geometry.render_slots.len(), 1);
+        assert_eq!(geometry.render_slots[0].id, 2);
+    }
+
+    #[test]
+    fn w2a_bounds_keep_quads_crossing_the_surface_near_plane() {
+        let mut geometry = Geometry::default();
+        let mut perspective = IDENTITY;
+        perspective[0][3] = -0.01;
+        geometry.transforms.extend([IDENTITY, perspective]);
+        let local = Bounds::from_rect(Rect::new(5.0, 5.0, 110.0, 16.0));
+        let surface = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 128.0, 128.0)));
+        let crossing = geometry.clipped_bounds(local, surface, 1).unwrap();
+        assert!(crossing.min[0] > local.min[0] && crossing.min[1] > local.min[1]);
+        assert_eq!(crossing.max, surface.rect.max);
+        let front = Bounds::from_rect(Rect::new(5.0, 5.0, 20.0, 16.0));
+        let mapped = geometry.clipped_bounds(front, surface, 1).unwrap();
+        assert!(mapped.min[0] > front.min[0] && mapped.max[0] > front.max[0]);
+        let behind = Bounds::from_rect(Rect::new(101.0, 5.0, 20.0, 16.0));
+        assert_eq!(geometry.clipped_bounds(behind, surface, 1), None);
     }
 }

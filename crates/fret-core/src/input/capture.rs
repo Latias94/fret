@@ -124,7 +124,8 @@ impl UiTree {
         }
         let start = match capture.touch_scroll {
             Some(TouchScroll::Active(sample)) => {
-                let delta = self.scroll_drag_delta(capture.spec.target, delta.map(|v| -v))?;
+                let delta =
+                    self.scroll_drag_delta(capture.spec.target, point, delta.map(|v| -v))?;
                 self.touch_scroll(capture.spec.target, delta);
                 let sampled = sample.sample(self.input_time(), delta);
                 if let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id) {
@@ -164,7 +165,7 @@ impl UiTree {
         while let Some(target) = scroll {
             if self.styles.flags[target].scrolls()
                 && self.can_interact_in(root, target, Interaction::Pointer)
-                && let Some(offset) = self.scroll_drag_delta(target, displacement)
+                && let Some(offset) = self.scroll_drag_delta(target, point, displacement)
             {
                 let moves_axis = self.styles.flags[target]
                     .scroll_axes()
@@ -219,9 +220,21 @@ impl UiTree {
         None
     }
 
-    fn scroll_drag_delta(&self, target: NodeId, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
-        let [a, b, c, d, _, _] = self.node_inverse(target)?.to_cols_array();
-        let delta = [a * x + c * y, b * x + d * y];
+    fn scroll_drag_delta(
+        &self,
+        target: NodeId,
+        point: [f32; 2],
+        [x, y]: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        let world = self.node_to_surface(target)?;
+        let delta = if let Some(affine) = world.affine() {
+            let [a, b, c, d, _, _] = affine.inverse(1e-6)?.to_cols_array();
+            [a * x + c * y, b * x + d * y]
+        } else {
+            let from = world.unproject(point)?;
+            let to = world.unproject([point[0] + x, point[1] + y])?;
+            [to[0] - from[0], to[1] - from[1]]
+        };
         let roundoff = f32::EPSILON * delta[0].abs().max(delta[1].abs());
         Some(delta.map(|step| if step.abs() <= roundoff { 0.0 } else { step }))
     }

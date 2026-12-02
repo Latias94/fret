@@ -62,6 +62,42 @@ fn output_matches_compiled_fixture_and_cli() {
 }
 
 #[test]
+fn compositing_bindings_are_typed_paths_and_render_slots_are_not_host_slots() {
+    let blueprint = parse_blueprint(include_str!("fixtures/check/w2a_compositing.fret")).unwrap();
+    let result = generate(&blueprint, &Options::default()).unwrap();
+    for (field, ty, path) in [
+        ("graphics_slot", "::core::primitive::i64", "graphics.slot"),
+        (
+            "graphics_clip",
+            "::std::sync::Arc<::core::primitive::str>",
+            "graphics.clip",
+        ),
+        (
+            "graphics_fit",
+            "::std::sync::Arc<::core::primitive::str>",
+            "graphics.fit",
+        ),
+        (
+            "graphics_depth",
+            "::fret_core::layout::Length",
+            "graphics.depth",
+        ),
+    ] {
+        assert!(
+            result
+                .code
+                .contains(&format!("pub {field}: ::fret_data::PathKey<{ty}>")),
+            "{}",
+            result.code
+        );
+        assert!(result.code.contains(&format!("{path:?}")));
+    }
+    assert!(result.code.contains("OVERLAY: &str = \"overlay\""));
+    assert!(!result.code.contains("4294967295"));
+    assert!(!result.code.contains("EXTERNAL: &str"));
+}
+
+#[test]
 fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let root = fixtures.join("project");

@@ -1,7 +1,4 @@
-use super::{
-    CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, hit::hit_local_point,
-    take_by,
-};
+use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, take_by};
 use crate::EventKind;
 use crate::{NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction};
 
@@ -149,12 +146,9 @@ impl UiTree {
                     .any(|(pointer, path)| *pointer == id && path.contains(&capture.target))
                 && hit.is_some_and(|hit| !self.is_within(hit, capture.target))
                 && self
-                    .node_inverse(capture.target)
+                    .layout_point(capture.target, point)
                     .zip(self.bounds(capture.target))
-                    .is_some_and(|(inverse, bounds)| {
-                        let [x, y] = inverse.point(point);
-                        bounds.contains(x, y)
-                    })
+                    .is_some_and(|([x, y], bounds)| bounds.contains(x, y))
             {
                 self.cancel_pointer(id, false);
             }
@@ -285,9 +279,7 @@ impl UiTree {
             return Grabbing;
         }
         let resolve = |node, point| {
-            resolver.and_then(|resolver| {
-                resolver(node, hit_local_point(self.world_affine(node)?, point)?)
-            })
+            resolver.and_then(|resolver| resolver(node, self.world_space(node)?.unproject(point)?))
         };
         if let Some(capture) = self.capture(id).filter(|capture| capture.spec.pointer_lock) {
             let target = capture.spec.target;

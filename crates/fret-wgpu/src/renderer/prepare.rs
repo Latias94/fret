@@ -323,9 +323,16 @@ impl WgpuUiRenderer {
         let mut captures_in_layer = false;
         let mut has_scene_layers = false;
         for (index, batch) in geometry.batcher.batches.iter().enumerate() {
-            let batch_target = layer_target
-                .filter(|_| batch.key.scope != 0)
-                .unwrap_or(target);
+            let batch_target = if let Some(scope) = batch.key.scope.checked_sub(1) {
+                if geometry.layers.draws[scope as usize].pixels.is_none() {
+                    stats.draw_calls -= 1;
+                    state.resources.push(BatchResources::Inactive);
+                    continue;
+                }
+                layer_target.expect("active layer target")
+            } else {
+                target
+            };
             let resources = match batch.key.pipeline {
                 Pipeline::Quad => BatchResources::Quad,
                 Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
@@ -348,20 +355,29 @@ impl WgpuUiRenderer {
                     let layer = geometry
                         .layers
                         .bind_batches(id, index, &geometry.batcher.batches);
-                    if layer.pixels.is_none() {
+                    let pixels = layer.pixels;
+                    let uses_parent_scene = layer.uses_parent_scene();
+                    let mode = layer.blend_mode;
+                    let parent = layer.parent;
+                    if pixels.is_none() {
                         stats.draw_calls -= 1;
-                    } else if layer.uses_parent_scene() {
+                    } else if uses_parent_scene {
                         has_scene_layers = true;
                         stats.draw_calls += 1;
-                    } else if layer.blend_mode != BlendMode::SrcOver {
-                        let mode = layer.blend_mode;
+                    } else if mode != BlendMode::SrcOver {
                         self.layer_pipelines
                             .entry((batch_target, mode))
                             .or_insert_with(|| {
                                 self.shaders.layer_blend(&self.device, batch_target, mode)
                             });
-                        stats.draw_calls +=
-                            u32::from(matches!(mode, BlendMode::Screen | BlendMode::Multiply));
+                        let parent_uses_scene = mode == BlendMode::DstIn
+                            && parent.checked_sub(1).is_some_and(|parent| {
+                                geometry.layers.draws[parent as usize].uses_parent_scene()
+                            });
+                        stats.draw_calls += u32::from(
+                            matches!(mode, BlendMode::Screen | BlendMode::Multiply)
+                                || parent_uses_scene,
+                        );
                     }
                     BatchResources::Layer(id as usize)
                 }
@@ -369,6 +385,10 @@ impl WgpuUiRenderer {
                     let id = MaterialId(id);
                     let material = Arc::clone(&self.materials[&(id, batch_target)]);
                     BatchResources::Custom(material)
+                }
+                Pipeline::RenderSlot(index) => {
+                    stats.draw_calls -= 1;
+                    BatchResources::RenderSlot(index as usize)
                 }
             };
             state.resources.push(resources);
@@ -378,7 +398,7 @@ impl WgpuUiRenderer {
         } else {
             self.ensure_backdrop_pipelines(target, captures_in_layer, has_scene_layers);
             let backdrop = state.backdrop.get_or_insert_with(Box::default);
-            backdrop.resize(backdrop_ct);
+            backdrop.resize(geometry.backdrops.len(), backdrop_ct);
             backdrop
                 .prepare_prefix(self, geometry, &mut state.revisions, target)
                 .inspect_err(|_| {

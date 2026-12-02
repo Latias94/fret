@@ -18,7 +18,7 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
 - **Single Visual/Hit Order + Unclipped Overflow + Transforms**:
   - Hit-testing follows reverse paint order across `LayerStack`: **Persistent layers (toasts)** → **Active overlays/modals (top-to-bottom)** → **Main root tree**.
   - A parent skips child descent ONLY if it clips (`clip_children || overflow != Overflow::Visible`) AND the point lies outside its rect; unclipped containers always test children first (supporting floating badges/popups).
-  - Transformed nodes use a `SparseSecondaryMap` for local transforms and cached inverse affines. Test each clip in its inverse-transformed local bounds.
+  - Transforms and authored polygon clips are sparse. Use the affine fast path until an ancestor introduces depth or perspective. Then compose the 4×4 transforms and invert the resulting 2D homography for picking. Test each clip in its own local plane.
 - **`UiTree::dispatch(&mut self, root: NodeId, event: InputEvent, options: DispatchOptions<'_>) -> InputResponse`**:
   - Pointer positions and deltas use `[f32; 2]`. `InputResponse` reports `consumed`, `accepts_text`, `target`, `viewport_hit`, and `pointer_lock`. `UiTree::cursor_icon(pointer)` is the authoritative cursor after dispatch and controller updates.
   - **`InputEvent::PointerLeave { id: PointerId }`**: cleanly clears hover chains when a pointer exits a window or a 3D ray leaves a `WorldSpace3D` panel without faking off-screen coordinates.
@@ -40,6 +40,7 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
 4. **Bubble phase.** Walk toward the root for focus acquisition, scroll, and actions until handled, stopped by `stop-propagation`, or reaching a layer boundary.
 
 Hit-testing respects each corner radius. `NodeStyle::hit_slop` expands the local hit shape inside ancestor clips. It resolves percentages against the corresponding box dimension and leaves layout, paint, and visual inspection bounds unchanged. `hit_test_with` and `DispatchOptions::hit_filter` borrow a caller predicate that receives the original node-local coordinates. The dispatch can also borrow `DispatchOptions::drop_allowed` to veto a drop independently. Hosts supplying custom shapes can refresh them with `reconcile_pointer_hover_with_hit_filter` after geometry changes.
+`UiTree::sprite_point_to_uv` and `viewport_point_to_uv` turn those coordinates into sampled UVs. A host can test them against an `AlphaHitMask`, a one-bit-per-texel thresholded copy of source alpha, without retaining the source pixels in the tree.
 
 `NodeEligibility` defines local rules for visibility, geometric picking, focus, and semantics.
 `UiTree::can_interact_in(root, id, intent)` adds routed reachability, ancestor availability,

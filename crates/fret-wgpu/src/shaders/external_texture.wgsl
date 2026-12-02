@@ -124,14 +124,50 @@ fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
     return textureSampleGrad(image, image_sampler, uv, dx, dy);
 }
 
-@fragment
-fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+fn external_color(input: FretVertex) -> vec4<f32> {
     let word = input.instance;
     let refs = fret_instances[word + 3u];
     let texel = external_sample(input, refs.y);
     let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 { discard; }
     return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
+}
+
+@fragment
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    return external_color(input);
+}
+
+@fragment
+fn fs_darken(input: FretVertex) -> @location(0) vec4<f32> {
+    let color = external_color(input);
+    if color.a == 0.0 { discard; }
+    return color;
+}
+
+@fragment
+fn fs_dst_in(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
+    let alpha = external_sample(input, refs.y).a * fret_float_word(word + 1u).a;
+    let clip = fret_clip_coverage(input, refs.x);
+    if clip == 0.0 { discard; }
+    return vec4<f32>(0.0, 0.0, 0.0, min(1.0, 1.0 - clip + alpha));
+}
+
+@fragment
+fn fs_scene_dst_in_underlay(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
+    let alpha = external_sample(input, refs.y).a * fret_float_word(word + 1u).a;
+    let clip = fret_clip_coverage(input, refs.x);
+    if clip == 0.0 { discard; }
+    let keep = min(1.0, 1.0 - clip + alpha);
+    let restore = 1.0 - keep;
+    if restore == 0.0 { discard; }
+    let max_pixel = max(vec2<i32>(textureDimensions(scene_underlay)) - 1, vec2<i32>(0));
+    let pixel = clamp(vec2<i32>(input.position.xy), vec2<i32>(0), max_pixel);
+    return textureLoad(scene_underlay, pixel, 0) * restore;
 }
 
 fn layer_mask(input: FretVertex) -> vec4<f32> {

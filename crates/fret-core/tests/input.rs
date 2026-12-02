@@ -627,11 +627,7 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
         }),
     );
     let viewport = tree.spawn(
-        NodeKind::Viewport {
-            texture: None,
-            uv: fret_render::UvRect::FULL,
-            interactive: true,
-        },
+        NodeKind::viewport(None, fret_render::UvRect::FULL, true),
         NodeStyle::default(),
     );
     tree.append_child(root, viewport).unwrap();
@@ -798,11 +794,7 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
 fn viewport_children_capture_click_and_keep_hover_after_matching_release() {
     let mut tree = UiTree::new();
     let viewport = tree.spawn(
-        NodeKind::Viewport {
-            texture: None,
-            uv: fret_render::UvRect::FULL,
-            interactive: true,
-        },
+        NodeKind::viewport(None, fret_render::UvRect::FULL, true),
         NodeStyle::default(),
     );
     tree.node_mut(viewport)
@@ -1926,11 +1918,7 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let viewport = tree.spawn(
-        NodeKind::Viewport {
-            texture: Some(TextureId(8)),
-            uv: UvRect::FULL,
-            interactive: true,
-        },
+        NodeKind::viewport(Some(TextureId(8)), UvRect::FULL, true),
         NodeStyle::default().with(|style| {
             style.focusable = true;
         }),

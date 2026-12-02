@@ -15,6 +15,9 @@ struct FretGlobals {
         r"
 }
 const FRET_SOFTWARE_SRGB: u32 = 1u;
+const FRET_MIN_SURFACE_W: f32 = 1e-4;
+const FRET_POLYGON_CLIP: u32 = 16u;
+const FRET_PLANAR_CLIP: u32 = 32u;
 
 struct FretClip {
     rect: vec4<f32>,
@@ -52,7 +55,7 @@ fn fret_viewport_clip() -> vec4<f32> {
 
 fn fret_outside_clip(input: FretVertex, rect: vec4<f32>) -> bool {
     let surface = input.surface_position;
-    if surface.w <= 0.0 { return true; }
+    if !(surface.w > FRET_MIN_SURFACE_W) { return true; }
     let point = surface.xy / surface.w;
     return any(point < rect.xy) || any(point >= rect.zw);
 }
@@ -175,6 +178,27 @@ fn fret_box_clip_distance(clip: FretClip, local: vec3<f32>) -> f32 {
     return max(edge.x, edge.y);
 }
 
+fn fret_polygon_coefficient(words: array<vec4<f32>, 6>, offset: u32) -> f32 {
+    return words[offset >> 2u][offset & 3u];
+}
+
+fn fret_polygon_coverage(clip: FretClip, point: vec2<f32>, footprint: mat2x2<f32>) -> f32 {
+    let data = fret_clips[clip.refs.z - 1u];
+    let words = array<vec4<f32>, 6>(data.rect, data.bounds, data.inverse_x,
+                                    data.inverse_y, data.inverse_w, data.radii);
+    var coverage = 1.0;
+    for (var index = 0u; index < clip.refs.w; index += 1u) {
+        let first = index * 3u;
+        let plane = vec3<f32>(fret_polygon_coefficient(words, first),
+                              fret_polygon_coefficient(words, first + 1u),
+                              fret_polygon_coefficient(words, first + 2u));
+        let distance = dot(plane.xy, point) + plane.z;
+        let aa = max(length(plane.xy * footprint), 0.00001);
+        coverage = min(coverage, clamp(0.5 - distance / aa, 0.0, 1.0));
+    }
+    return coverage;
+}
+
 fn fret_clip_coverage(input: FretVertex, handle: u32) -> f32 {
     let position = input.surface_position;
     // Sample derivatives uniformly before traversing the storage-driven chain.
@@ -189,30 +213,39 @@ fn fret_clip_coverage(input: FretVertex, handle: u32) -> f32 {
         let clip = fret_clips[index - 1u];
         if (clip.refs.y & 1u) != 0u {
             let local = fret_clip_local(clip, position);
-            if local.z <= 0.0 { return 0.0; }
+            if !(local.z > 0.0) ||
+               ((clip.refs.y & FRET_PLANAR_CLIP) != 0u && !(position.w > FRET_MIN_SURFACE_W * local.z)) {
+                return 0.0;
+            }
             let lx = fret_clip_local(clip, dx);
             let ly = fret_clip_local(clip, dy);
+            let polygon = (clip.refs.y & FRET_POLYGON_CLIP) != 0u;
             var contour: vec2<f32>;
-            if any(clip.radii > vec4<f32>(0.0)) {
+            var shape_coverage: f32;
+            if polygon || any(clip.radii > vec4<f32>(0.0)) {
                 let point = local.xy / local.z;
                 let footprint = mat2x2<f32>((lx.xy - point * lx.z) / local.z,
                                              (ly.xy - point * ly.z) / local.z);
-                if (clip.refs.y & 8u) != 0u {
+                if polygon {
+                    shape_coverage = fret_polygon_coverage(clip, point, footprint);
+                } else if (clip.refs.y & 8u) != 0u {
                     let insets = vec4<f32>(fret_decode_inset(clip.refs.z), fret_decode_inset(clip.refs.z >> 16u),
                                            fret_decode_inset(clip.refs.w), fret_decode_inset(clip.refs.w >> 16u));
                     let radii = fret_padding_radii(clip.bounds.zw, clip.radii, insets);
                     contour = fret_padding_contour(point - clip.bounds.xy, clip.bounds.zw, radii, footprint);
+                    shape_coverage = clamp(0.5 - contour.x / contour.y, 0.0, 1.0);
                 } else {
                     let half_size = 0.5 * clip.bounds.zw;
                     contour = fret_round_contour(point - clip.bounds.xy - half_size, half_size, clip.radii, footprint);
+                    shape_coverage = clamp(0.5 - contour.x / contour.y, 0.0, 1.0);
                 }
             } else {
                 let distance = fret_box_clip_distance(clip, local);
                 let gradient = vec2<f32>(fret_box_clip_distance(clip, local + lx),
                                          fret_box_clip_distance(clip, local + ly)) - distance;
-                contour = vec2<f32>(distance, max(length(gradient), 0.00001));
+                shape_coverage = clamp(0.5 - distance / max(length(gradient), 0.00001), 0.0, 1.0);
             }
-            coverage = min(coverage, clamp(0.5 - contour.x / contour.y, 0.0, 1.0));
+            coverage = min(coverage, shape_coverage);
             if coverage == 0.0 { return 0.0; }
         }
         index = clip.refs.x;

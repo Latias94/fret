@@ -11,7 +11,7 @@ use std::{
 use bitflags::bitflags;
 use fret_render::{
     Affine2d, Color, Corners, Icon, MaterialId, NineSliceInsets, Rect, StrokeLineCap,
-    StrokeLineJoin, TextureFit, TextureId, UvRect,
+    StrokeLineJoin, TextureFit, TextureId, UvRect, map_sprite_local_to_uv,
 };
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
@@ -28,7 +28,7 @@ use crate::removals::Removals;
 use crate::semantics::{A11yChange, A11yChanges, SemanticsNode};
 pub use crate::state::{PseudoChange, PseudoState};
 use crate::{
-    spatial::SpatialCache,
+    spatial::{SpatialCache, multiply_matrices},
     text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign},
     value::{UiValue, update, update_str},
 };
@@ -96,7 +96,9 @@ records! {
         /// A monochrome vector icon fitted to the content box and painted with `color`.
         Icon(Icon),
         Sprite { texture: TextureId, uv: UvRect, nine_slice: Option<NineSliceInsets> },
-        Viewport { texture: Option<TextureId>, uv: UvRect, interactive: bool },
+        Viewport { texture: Option<TextureId>, uv: UvRect, interactive: bool, fit: TextureFit },
+        /// An insertion point for caller-owned draws in the active render pass.
+        RenderSlot { id: u32 },
         Custom { material: MaterialId, vertex_count: u32 },
     }
 }
@@ -118,6 +120,16 @@ impl NodeKind {
         Self::Custom {
             material,
             vertex_count: 4,
+        }
+    }
+
+    /// Creates a viewport with aspect-preserving contain fit.
+    pub const fn viewport(texture: Option<TextureId>, uv: UvRect, interactive: bool) -> Self {
+        Self::Viewport {
+            texture,
+            uv,
+            interactive,
+            fit: TextureFit::Contain,
         }
     }
 
@@ -199,6 +211,17 @@ impl NodeKind {
                     false
                 } else {
                     typed_value!(value, Bool)?
+                },
+            ),
+            ("fit", Self::Viewport { fit, .. }) => {
+                update(fit, texture_fit(value, TextureFit::Contain)?)
+            }
+            ("id", Self::RenderSlot { id }) => update(
+                id,
+                if *value == V::Null {
+                    0
+                } else {
+                    u32::try_from(typed_value!(value, I64)?).ok()?
                 },
             ),
             ("icon-path", Self::Icon(icon)) => match value {
@@ -320,8 +343,8 @@ pub(crate) use parse_enum;
 mod node;
 pub(crate) mod style;
 pub use node::NodeMut;
-pub use style::NodeStyle;
 use style::StyleColumns;
+pub use style::{ClipPath, NodeStyle};
 
 records! {
     #[derive(Clone, Default)]
@@ -933,10 +956,13 @@ impl UiTree {
         let kind = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
         let was_text = kind.text_content().is_some();
         let was_sprite = matches!(kind, NodeKind::Sprite { .. });
+        let was_viewport = matches!(kind, NodeKind::Viewport { .. });
         let changed = edit(kind);
         if changed == Some(true) {
             let is_text = kind.text_content().is_some();
-            if was_sprite && !matches!(kind, NodeKind::Sprite { .. }) {
+            let is_sprite = matches!(kind, NodeKind::Sprite { .. });
+            let is_viewport = matches!(kind, NodeKind::Viewport { .. });
+            if was_sprite && !is_sprite {
                 self.sprite_fits.remove(id);
             }
             if let Some(state) = self.text_edits.get_mut(id) {
@@ -952,6 +978,10 @@ impl UiTree {
             }
             let mut flags = PAINT_A11Y;
             flags.set(Dirty::LAYOUT, was_text || is_text);
+            flags.set(
+                Dirty::HIT,
+                was_viewport || is_viewport || was_sprite || is_sprite,
+            );
             self.mark_dirty(id, flags);
         }
         Ok(changed)
@@ -1042,14 +1072,9 @@ impl UiTree {
         if let Some(changed) = self.apply_material_property(id, prop, value) {
             return changed;
         }
-        if prop == "fit" {
-            let fit = match (value, value.as_str()) {
-                (UiValue::Null, _) | (_, Some("fill")) => TextureFit::Fill,
-                (_, Some("contain")) => TextureFit::Contain,
-                (_, Some("cover")) => TextureFit::Cover,
-                _ => return false,
-            };
-            return self.set_sprite_fit(id, fit);
+        if prop == "fit" && matches!(self.kind(id), Some(NodeKind::Sprite { .. })) {
+            return texture_fit(value, TextureFit::Fill)
+                .is_some_and(|fit| self.set_sprite_fit(id, fit));
         }
         if prop == "value" && self.is_text_editing(id)
             || prop == "material" && self.text_edit(id).is_some_and(TextEditState::composing)
@@ -1181,42 +1206,157 @@ fields_with_defaults! {
         scale: [f32; 2] = [1.0; 2],
         /// Clockwise radians in the logical Y-down plane.
         rotation: f32 = 0.0,
+        /// X and Y shear angles in radians.
+        skew: [f32; 2] = [0.0; 2],
+        /// Rotation around the X axis, in radians.
+        rotate_x: f32 = 0.0,
+        /// Rotation around the Y axis, in radians.
+        rotate_y: f32 = 0.0,
+        /// Translation toward the camera in logical pixels.
+        translate_z: f32 = 0.0,
+        /// Camera distance in logical pixels. A non-positive value disables perspective.
+        perspective: f32 = 0.0,
         origin: [f32; 2] = [0.5; 2],
     }
 }
 
 impl Transform2d {
     fn is_finite(self) -> bool {
-        self.rotation.is_finite()
-            && [self.translate, self.scale, self.origin]
+        [
+            self.rotation,
+            self.rotate_x,
+            self.rotate_y,
+            self.translate_z,
+            self.perspective,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+            && [self.translate, self.scale, self.skew, self.origin]
                 .into_iter()
                 .flatten()
                 .all(f32::is_finite)
+            && (self.perspective <= 0.0 || self.perspective.recip().is_finite())
+    }
+
+    /// True when the transform leaves depth and homogeneous W unchanged.
+    pub fn is_affine(self) -> bool {
+        self.rotate_x == 0.0
+            && self.rotate_y == 0.0
+            && self.translate_z == 0.0
+            && self.perspective <= 0.0
+    }
+
+    fn pivot(self, bounds: Rect) -> [f32; 2] {
+        [
+            bounds.x + bounds.width * self.origin[0],
+            bounds.y + bounds.height * self.origin[1],
+        ]
+    }
+
+    fn axes(self) -> [[f32; 2]; 2] {
+        let (sin, cos) = self.rotation.sin_cos();
+        let [scale_x, scale_y] = self.scale;
+        if self.skew == [0.0; 2] {
+            return [
+                [cos * scale_x, sin * scale_x],
+                [-sin * scale_y, cos * scale_y],
+            ];
+        }
+        let [skew_x, skew_y] = self.skew.map(f32::tan);
+        [
+            [
+                (cos - sin * skew_y) * scale_x,
+                (sin + cos * skew_y) * scale_x,
+            ],
+            [
+                (cos * skew_x - sin) * scale_y,
+                (sin * skew_x + cos) * scale_y,
+            ],
+        ]
     }
 
     pub(crate) fn affine(self, bounds: Rect) -> Affine2d {
-        let (s, c) = self.rotation.sin_cos();
-        let [sx, sy] = self.scale;
         let [tx, ty] = self.translate;
-        let [ox, oy] = self.origin;
-        let pivot = [bounds.x + bounds.width * ox, bounds.y + bounds.height * oy];
-        let x_axis = [c * sx, s * sx];
-        let y_axis = [-s * sy, c * sy];
+        let pivot = self.pivot(bounds);
+        let [x_axis, y_axis] = self.axes();
         let linear = Affine2d::from_cols(x_axis, y_axis, [0.0; 2]);
         let [x, y] = linear.point(pivot);
         Affine2d::from_cols(x_axis, y_axis, [pivot[0] - x + tx, pivot[1] - y + ty])
     }
+
+    /// Maps draw coordinates around the node's pivot, in column-major order.
+    /// Positive Z approaches the camera and perspective sets `w = 1 - z / distance`.
+    pub fn matrix4(self, bounds: Rect) -> [[f32; 4]; 4] {
+        if self.is_affine() {
+            return self.affine(bounds).matrix();
+        }
+        let pivot = self.pivot(bounds);
+        let [x_axis, y_axis] = self.axes();
+        let linear = Affine2d::from_cols(x_axis, y_axis, [0.0; 2]).matrix();
+        let (sin_x, cos_x) = self.rotate_x.sin_cos();
+        let (sin_y, cos_y) = self.rotate_y.sin_cos();
+        let rotate_x = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, cos_x, sin_x, 0.0],
+            [0.0, -sin_x, cos_x, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let rotate_y = [
+            [cos_y, 0.0, -sin_y, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [sin_y, 0.0, cos_y, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut translate = Affine2d::translation(self.translate).matrix();
+        translate[3][2] = self.translate_z;
+        let mut perspective = Affine2d::IDENTITY.matrix();
+        if self.perspective > 0.0 {
+            perspective[2][3] = -self.perspective.recip();
+        }
+        [
+            linear,
+            rotate_y,
+            rotate_x,
+            translate,
+            perspective,
+            Affine2d::translation(pivot).matrix(),
+        ]
+        .into_iter()
+        .fold(
+            Affine2d::translation(pivot.map(|coord| -coord)).matrix(),
+            |product, transform| multiply_matrices(transform, product),
+        )
+    }
+}
+
+fn texture_fit(value: &UiValue, default: TextureFit) -> Option<TextureFit> {
+    Some(match (value, value.as_str()) {
+        (UiValue::Null, _) => default,
+        (_, Some("fill")) => TextureFit::Fill,
+        (_, Some("contain")) => TextureFit::Contain,
+        (_, Some("cover")) => TextureFit::Cover,
+        _ => return None,
+    })
 }
 
 impl UiTree {
     accessors! {
         pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool = {
             if !transform.is_finite() { return false; }
+            let was_projective = self.transform(id).is_some_and(|old| !old.is_affine());
             let changed = if transform == Transform2d::default() {
                 self.clear_affine(id);
                 self.transforms.remove(id).is_some()
             } else { self.transforms.insert(id, transform) != Some(transform) };
-            self.spatial_changed(id, changed)
+            let updated = self.spatial_changed(id, changed);
+            if updated && (was_projective || !transform.is_affine()) {
+                let mut stack: SmallVec<[NodeId; 16]> = self.children(id).iter().copied().collect();
+                while let Some(child) = stack.pop() {
+                    self.mark_semantic_geometry(child);
+                    stack.extend(self.children(child).iter().copied());
+                }
+            }
+            updated
         };
         pub(crate) fn set_layer_offset(&mut self, id: NodeId, offset: [f32; 2]) -> () = {
             let changed = update_sparse(&mut self.layer_offsets, id, (offset != [0.0; 2]).then_some(offset));
@@ -1233,13 +1373,9 @@ impl UiTree {
             let r = self.visual_bounds(id).unwrap_or_default();
             [r.x + r.width * 0.5, r.y + r.height * 0.5]
         };
-        pub fn viewport_content_rect(&self, id: NodeId) -> Option<Rect> = {
-            let bounds = self.bounds(id)?;
-            if !matches!(self.kind(id)?, NodeKind::Viewport { .. }) { return None; }
-            Some(self.viewport_contents.get(id).map_or(bounds, |&size| {
-                TextureFit::Contain.fit_rect(bounds, size)
-            }))
-        };
+        /// Returns the full fitted image in layout coordinates, before cropping Cover at the border box.
+        pub fn viewport_content_rect(&self, id: NodeId) -> Option<Rect> =
+            self.viewport_fit_rect(id, self.bounds(id)?);
         /// Uses this aspect ratio to fit both the viewport image and its interactive region.
         pub(crate) fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) -> Result<(), TreeError> = {
             if !matches!(self.kind(id).ok_or(TreeError::MissingNode)?, NodeKind::Viewport { .. }) {
@@ -1251,6 +1387,110 @@ impl UiTree {
             if update_sparse(&mut self.viewport_contents, id, size) { self.mark_dirty(id, PAINT_HIT); }
             Ok(())
         };
+    }
+
+    /// Changes how the viewport image fits its box. Returns whether its fit changed.
+    pub fn set_viewport_fit(&mut self, id: NodeId, fit: TextureFit) -> Result<bool, TreeError> {
+        let Some(kind) = self.kinds.get_mut(id) else {
+            return Err(TreeError::MissingNode);
+        };
+        let NodeKind::Viewport { fit: current, .. } = kind else {
+            return Err(TreeError::NotViewport);
+        };
+        let changed = update(current, fit);
+        if changed {
+            self.mark_dirty(id, PAINT_HIT);
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn viewport_fit_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {
+        let NodeKind::Viewport { fit, .. } = self.kind(id)? else {
+            return None;
+        };
+        Some(
+            self.viewport_contents
+                .get(id)
+                .map_or(bounds, |&size| fit.fit_rect(bounds, size)),
+        )
+    }
+
+    pub(crate) fn viewport_paint_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {
+        self.viewport_fit_rect(id, bounds)?.intersection(bounds)
+    }
+
+    /// Maps a node-local point (as supplied by `HitFilter`) to the viewport's texture UV.
+    /// Returns `None` in letterbox bars and outside the visible viewport.
+    pub fn viewport_point_to_uv(&self, id: NodeId, point: [f32; 2]) -> Option<[f32; 2]> {
+        let NodeKind::Viewport { uv, .. } = self.kind(id)? else {
+            return None;
+        };
+        let bounds = self.local_bounds(id)?;
+        let bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+        let (visible, uv) = self.viewport_paint_geometry(id, bounds, *uv)?;
+        let visible = self.texture_hit_rect(id, visible);
+        visible
+            .contains(point[0], point[1])
+            .then(|| viewport_uv(visible, uv, point))
+    }
+
+    pub(crate) fn viewport_paint_geometry(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        uv: UvRect,
+    ) -> Option<(Rect, UvRect)> {
+        let fitted = self.viewport_fit_rect(id, bounds)?;
+        let visible = bounds.intersection(fitted)?;
+        if visible == fitted {
+            return Some((visible, uv));
+        }
+        let [u0, v0] = viewport_uv(fitted, uv, [visible.x, visible.y]);
+        let [u1, v1] = viewport_uv(
+            fitted,
+            uv,
+            [visible.x + visible.width, visible.y + visible.height],
+        );
+        Some((visible, UvRect { u0, v0, u1, v1 }))
+    }
+
+    /// Maps node-local hit coordinates to the sprite atlas UV using the painted fit and RTL direction.
+    /// An optional nine-slice override supplies insets and their scale. Otherwise use the node's insets.
+    pub fn sprite_point_to_uv(
+        &self,
+        id: NodeId,
+        point: [f32; 2],
+        texture_size: [f32; 2],
+        nine_slice: Option<(NineSliceInsets, f32)>,
+    ) -> Option<[f32; 2]> {
+        let NodeKind::Sprite {
+            texture,
+            uv,
+            nine_slice: retained,
+        } = self.kind(id)?
+        else {
+            return None;
+        };
+        if texture.0 == 0 {
+            return None;
+        }
+        let bounds = self.local_bounds(id)?;
+        let bounds = self.texture_hit_rect(id, Rect::new(0.0, 0.0, bounds.width, bounds.height));
+        map_sprite_local_to_uv(
+            point,
+            bounds,
+            *uv,
+            self.sprite_fit(id),
+            texture_size,
+            nine_slice.or_else(|| retained.map(|insets| (insets, insets.inset_scale))),
+            crate::paint::mirror_rtl(self, id),
+        )
+    }
+
+    fn texture_hit_rect(&self, id: NodeId, bounds: Rect) -> Rect {
+        self.world_space(id)
+            .and_then(|world| self.space_snap(id, world))
+            .map_or(bounds, |snap| snap.rect(bounds))
     }
 
     /// Changes a sprite's fit mode. Returns whether its paint changed.
@@ -1265,7 +1505,7 @@ impl UiTree {
             (fit != TextureFit::Fill).then_some(fit),
         );
         if changed {
-            self.mark_dirty(id, Dirty::PAINT);
+            self.mark_dirty(id, PAINT_HIT);
         }
         changed
     }
@@ -1278,4 +1518,11 @@ impl UiTree {
         }
         changed
     }
+}
+
+fn viewport_uv(bounds: Rect, uv: UvRect, [x, y]: [f32; 2]) -> [f32; 2] {
+    [
+        uv.u0 + (uv.u1 - uv.u0) * ((x - bounds.x) / bounds.width),
+        uv.v0 + (uv.v1 - uv.v0) * ((y - bounds.y) / bounds.height),
+    ]
 }

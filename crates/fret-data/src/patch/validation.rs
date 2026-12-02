@@ -267,7 +267,7 @@ impl<'a> SourceValidation<'a> {
                 return fail(node.span, "declaration must be a direct template child");
             }
             "on" | "emit" => {}
-            _ if self.check_properties && !is_flow(&node.tag) => {
+            _ if !is_flow(&node.tag) && (self.check_properties || node.tag == "render-slot") => {
                 self.element_properties(node, locals)?
             }
             _ if !self.check_properties => {
@@ -284,6 +284,14 @@ impl<'a> SourceValidation<'a> {
 
     fn element_properties(&self, node: &Node, locals: &Locals<'a>) -> Parsed<()> {
         let tag = &node.tag;
+        if tag == "render-slot" {
+            if let Some(entry) = node.prop("bind:id") {
+                return fail(entry.span, "use `id` for a render slot, not `bind:id`");
+            }
+            if node.prop("id").is_none() {
+                return fail(node.span, "`render-slot` requires `id`");
+            }
+        }
         if !BUILTIN_TAGS
             .iter()
             .chain(self.module.custom_tags())
@@ -335,6 +343,9 @@ impl<'a> SourceValidation<'a> {
             }
         };
         if let Some(value) = constant(self.module, entry) {
+            if (tag, name) == ("render-slot", "id") {
+                return super::style::validate_render_slot_id(&value, entry.span);
+            }
             if !valid_property_value(name, kind, &value) {
                 return fail(
                     entry.span,
@@ -368,10 +379,15 @@ impl<'a> SourceValidation<'a> {
             let tag = &rule.selector.tag;
             for (node, effect) in &rule.properties {
                 let name = canonical_property(tag, &node.tag);
+                let subject = if (tag.as_str(), name) == ("render-slot", "id") {
+                    tag.as_str()
+                } else {
+                    ""
+                };
                 if effect.is_none()
                     && let Some(kind) = property_kind(tag, name, module.custom_tags())
                     && let Some(entry) = node.arg(0)
-                    && let Err(error) = self.check_property("", name, kind, entry, &[])
+                    && let Err(error) = self.check_property(subject, name, kind, entry, &[])
                 {
                     errors.push(error);
                 }
@@ -423,6 +439,8 @@ impl<'a> SourceValidation<'a> {
                     }
                 } else if declared.is_some() {
                     continue;
+                } else if name == "bind:id" && node.tag == "render-slot" {
+                    return fail(entry.span, "use `id` for a render slot, not `bind:id`");
                 } else if let Some(kind) = property_kind(&node.tag, name, self.module.custom_tags())
                 {
                     accepted = true;
@@ -1065,6 +1083,11 @@ fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> boo
             Text | Enum(_) => actual == K::Str,
             Color | Value(K::Color) => matches!(actual, K::Color | K::Str),
             Length => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
+            Scalar if crate::motion::authored_spatial_scalar(name).is_some() => {
+                matches!(actual, K::I64 | K::F64 | K::Str)
+                    || actual == K::Length
+                        && matches!(name, "perspective" | "rotation" | "translate-z")
+            }
             Scalar => matches!(actual, K::Length | K::I64 | K::F64),
             Asset => matches!(actual, K::Str | K::Texture),
             Value(K::Length) => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),

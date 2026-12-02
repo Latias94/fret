@@ -35,7 +35,7 @@ pub use removals::{RemovalCursor, RemovalLagged};
 pub use surface::{SurfaceMapping, UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
-    DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter, PseudoChange, PseudoState,
-    Transform2d, TreeError, TreeId, UiTree,
+    ClipPath, DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter, PseudoChange,
+    PseudoState, Transform2d, TreeError, TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};

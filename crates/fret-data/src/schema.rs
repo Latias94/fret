@@ -128,7 +128,7 @@ general_properties! {
         "secret", "selected", "stop-propagation", "wrap", "when", "closable", "expanded",
     ],
     Text => [
-        "anchor", "aria-label", "box-shadow", "class", "clear-text", "cursor", "described-by", "drag-preview", "fallback", "font-family",
+        "anchor", "aria-label", "box-shadow", "class", "clear-text", "clip-path", "cursor", "described-by", "drag-preview", "fallback", "font-family",
         "font-features", "font-style", "font-variations",
         "forward-focus", "gradient", "grid-template-columns", "grid-template-rows", "id", "item-key", "key", "key-context",
         "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up",
@@ -153,11 +153,11 @@ general_properties! {
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
         "flex-shrink", "font-weight", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
         "inset-shadow-offset-y", "inset-shadow-spread", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
-        "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left",
-        "radius-top-right", "ring-offset", "ring-width", "rotation", "scale-x", "scale-y", "shadow-blur",
-        "shadow-offset-x", "shadow-offset-y", "shadow-spread", "tab-index", "text-decoration-thickness",
+        "perspective", "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left",
+        "radius-top-right", "ring-offset", "ring-width", "rotate-x", "rotate-y", "rotation", "scale-x", "scale-y", "shadow-blur",
+        "shadow-offset-x", "shadow-offset-y", "shadow-spread", "skew-x", "skew-y", "tab-index", "text-decoration-thickness",
         "text-shadow-offset-x", "text-shadow-offset-y", "text-stroke-width", "text-underline-offset",
-        "translate-x", "translate-y", "z-index",
+        "translate-x", "translate-y", "translate-z", "z-index",
     ],
     Value(ValueKind::Vec2) => ["placement-point", "shadow-offset"],
     Value(ValueKind::I64) => ["vertex-count", "drag-kind"],
@@ -167,7 +167,7 @@ general_properties! {
     Enum(&["off", "polite", "assertive"]) => ["aria-live"],
     Enum(&["horizontal", "vertical"]) => ["aria-orientation"],
     Enum(&["border-box", "padding-box"]) => ["background-clip"],
-    Enum(&["src-over", "multiply", "screen", "additive"]) => ["blend-mode"],
+    Enum(&["src-over", "multiply", "screen", "additive", "darken", "lighten", "subtract", "dst-in"]) => ["blend-mode"],
     Enum(&["solid", "dashed"]) => ["border-style"],
     Enum(&["change", "blur", "enter"]) => ["commit"],
     Enum(&["inherit", "ltr", "rtl"]) => ["direction"],
@@ -195,10 +195,16 @@ const TEXT_INPUT_PROPS: &[PropSpec] = &[
     PropSpec::new("primary-enter-submit", Bool),
     PropSpec::new("clear-on-escape", Bool),
 ];
+const TEXTURE_FIT: PropSpec = PropSpec::new("fit", Enum(&["fill", "contain", "cover"]));
+const RENDER_SLOT_ID: PropSpec = PropSpec {
+    name: "id",
+    kind: Value(ValueKind::I64),
+    required: true,
+};
 const SPRITE_PROPS: &[PropSpec] = &[
     PropSpec::new("texture", Asset),
     PropSpec::new("uv", Value(ValueKind::Vec4)),
-    PropSpec::new("fit", Enum(&["fill", "contain", "cover"])),
+    TEXTURE_FIT,
     PropSpec::new("nine-slice", Value(ValueKind::Vec4)),
     PropSpec::new("inset-scale", Scalar),
 ];
@@ -225,7 +231,9 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
         PropSpec::new("texture", Asset),
         PropSpec::new("uv", Value(ValueKind::Vec4)),
         PropSpec::new("interactive", Bool),
+        TEXTURE_FIT,
     ]),
+    TagSpec::new("render-slot", &[]).with_properties(&[RENDER_SLOT_ID]),
     TagSpec::new("icon", &[]).with_properties(&[
         PropSpec::new("icon-path", Text),
         PropSpec::new("view-box", Text),
@@ -261,6 +269,9 @@ pub const PATTERNED_PROPS: &[PropSpec] = &[
 pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropType> {
     let name = canonical_property(tag, name);
     tag_property_kind(registered, tag, name)
+        .or_else(|| {
+            (tag == "render-slot" && name == RENDER_SLOT_ID.name).then_some(RENDER_SLOT_ID.kind)
+        })
         .or_else(|| general_kind(name))
         .or_else(|| tag_property_kind(BUILTIN_TAGS, tag, name))
         .or_else(|| (tag.is_empty() && name == "text").then_some(Text))

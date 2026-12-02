@@ -37,7 +37,8 @@ pub(crate) use layers::bucket_extent;
 use layers::{LayerGeometry, LayerState};
 use pipeline::{BuiltinShaders, LayerBlendPipelines, PipelineSet};
 pub use prepare::{InstanceUpload, StagingUploadToken};
-pub use record::UiRenderPass;
+use record::RenderSlotEntry;
+pub use record::{RenderSlotCall, UiRenderPass};
 pub(crate) use resources::texture_binding;
 pub use resources::{ExternalTextureDesc, TextureLease, TextureSamplerDesc};
 use resources::{FrameBuffers, TextureSlot, frame_layout, texture_layout};
@@ -216,6 +217,8 @@ pub enum RenderError {
     LayersNotPrepared,
     #[error("a world-space surface requires an explicit projection")]
     ProjectionRequired,
+    #[error("render slots are only supported in the root render pass")]
+    RenderSlotInIsolatedLayer,
 }
 
 /// Statistics for a successfully prepared frame.
@@ -264,6 +267,8 @@ enum BatchResources {
     Backdrop(usize),
     Layer(usize),
     Custom(Arc<Material>),
+    RenderSlot(usize),
+    Inactive,
 }
 
 #[derive(Debug, Default)]
@@ -276,11 +281,13 @@ struct ResourceRevisions {
 struct Geometry {
     clips: Vec<ClipState>,
     clip_records: Vec<clip::ClipRecord>,
+    polygon_planes: Vec<clip::GpuClip>,
     transform_stack: Vec<usize>,
     transforms: Vec<Matrix>,
     transform_ids: FxHashMap<[u32; 16], usize>,
     layers: LayerGeometry,
     backdrops: Vec<BackdropDraw>,
+    render_slots: Vec<RenderSlotEntry>,
     batcher: Batcher,
     instances: instances::Instances,
     gpu_clips: Vec<clip::GpuClip>,

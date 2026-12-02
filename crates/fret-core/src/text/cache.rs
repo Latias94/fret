@@ -1628,13 +1628,13 @@ impl TextLayoutCache {
             || edit_viewport && ([sx, sy] != [0.0; 2] || horizontal_overflow || vertical_overflow);
         let outer_clip = (axes != [false; 2]).then(|| tree.padding_clip(id, outer, axes));
         if let Some(shape) = outer_clip {
-            out.push(DrawCmd::PushClip(shape));
+            out.push(DrawCmd::PushClip(fret_render::ClipShape::Box(shape)));
         }
         let content_clip = content_overflow
             .then(|| tree.text_content_clip(id, outer, [true, clip_y]))
             .flatten();
         if let Some(shape) = content_clip {
-            out.push(DrawCmd::PushClip(shape));
+            out.push(DrawCmd::PushClip(fret_render::ClipShape::Box(shape)));
         }
         let paint_selection = |out: &mut DrawList| {
             let Some((edit, geometry, _)) = &selection_geometry else {

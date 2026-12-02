@@ -1,4 +1,4 @@
-use fret_render::{Color, Corners, Rect};
+use fret_render::{Color, Corners, Rect, TextureFit};
 use smol_str::SmolStr;
 
 use crate::{CursorIcon, UiValue, semantics::SemanticsNode, text::TextStyle};
@@ -57,6 +57,7 @@ node_setters! {
     set_custom_vertex_count(count: u32) -> ();
     set_transform(transform: Transform2d) -> bool;
     set_viewport_content_size(size: Option<[f32; 2]>) -> ();
+    set_viewport_fit(fit: TextureFit) -> bool;
 }
 
 impl NodeMut<'_> {

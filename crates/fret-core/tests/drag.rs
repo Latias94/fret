@@ -447,11 +447,7 @@ fn suspending_or_detaching_a_drag_source_subtree_expires_its_transferred_session
 fn an_interactive_viewport_does_not_start_its_panes_drag() {
     let (mut tree, root, pane, _) = fixture();
     let viewport = tree.spawn(
-        NodeKind::Viewport {
-            texture: Some(TextureId(1)),
-            uv: UvRect::FULL,
-            interactive: true,
-        },
+        NodeKind::viewport(Some(TextureId(1)), UvRect::FULL, true),
         NodeStyle::default(),
     );
     tree.append_child(pane, viewport).unwrap();

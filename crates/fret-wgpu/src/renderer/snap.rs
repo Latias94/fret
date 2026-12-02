@@ -1,6 +1,6 @@
 //! Screen-space snapping, transform bounds, and glyph raster coordinates.
 
-use fret_render::{Affine2d, PixelSnap};
+use fret_render::{Affine2d, Homography2d, PixelSnap};
 
 use crate::atlas::{GlyphRaster, MAX_GLYPH_Q4};
 
@@ -23,6 +23,11 @@ pub fn ortho_projection(width: f32, height: f32) -> Matrix {
         [0.0, 0.0, 1.0, 0.0],
         [-1.0, 1.0, 0.0, 1.0],
     ]
+}
+
+pub(super) fn screen_plane(mut projection: Matrix) -> Matrix {
+    projection[2][2] = 0.0;
+    projection
 }
 
 pub(super) fn planar_affine(matrix: Matrix) -> Option<Affine2d> {
@@ -54,8 +59,12 @@ pub(super) fn transformed_bounds(bounds: Bounds, transform: Matrix) -> Option<Bo
         return Some(bounds);
     }
     if !affine_xy(transform) {
-        // A projective quad can cross the near plane. Keep a conservative clip and ordering bound.
-        return None;
+        let [left, top] = bounds.min;
+        let [right, bottom] = bounds.max;
+        return projected_bounds(
+            [[left, top], [left, bottom], [right, top], [right, bottom]],
+            transform,
+        );
     }
     let [x, y] = bounds.min;
     let [right, bottom] = bounds.max;
@@ -70,6 +79,47 @@ pub(super) fn transformed_bounds(bounds: Bounds, transform: Matrix) -> Option<Bo
             origin(axis) + span_x(axis).max(0.0) + span_y(axis).max(0.0)
         }),
     })
+}
+
+pub(super) fn projected_bounds(
+    points: impl IntoIterator<Item = [f32; 2]>,
+    transform: Matrix,
+) -> Option<Bounds> {
+    let homography = Homography2d::from_mat4_z0(transform);
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for point in points {
+        for (axis, edge) in homography.point(point)?.into_iter().enumerate() {
+            min[axis] = min[axis].min(edge);
+            max[axis] = max[axis].max(edge);
+        }
+    }
+    Some(Bounds { min, max })
+}
+
+/// Uses `fallback` when a visible projection overflows the finite bounds representation.
+pub(super) fn visible_projected_bounds(
+    local: Bounds,
+    transform: Matrix,
+    fallback: Bounds,
+) -> Option<Bounds> {
+    let homography = Homography2d::from_mat4_z0(transform);
+    if let Some(bounds) = homography.bounds(local.as_rect()) {
+        return Some(Bounds::from_rect(bounds));
+    }
+    if !homography.0.iter().flatten().all(|value| value.is_finite()) {
+        return None;
+    }
+    let [x, y, offset] = homography.0.map(|column| f64::from(column[2]));
+    let far_edge = |axis: usize, coefficient| {
+        f64::from(if coefficient >= 0.0 {
+            local.max[axis]
+        } else {
+            local.min[axis]
+        })
+    };
+    let max_w = x * far_edge(0, x) + y * far_edge(1, y) + offset;
+    (max_w > f64::from(1e-4_f32)).then_some(fallback)
 }
 
 pub(super) fn glyph_raster(scale: f32, transform: Matrix, world_space: bool) -> GlyphRaster {
@@ -122,4 +172,19 @@ pub(super) fn mul(a: Matrix, b: Matrix) -> Matrix {
                 + a[3][row] * column[3]
         })
     })
+}
+
+#[cfg(test)]
+#[test]
+fn w2a_screen_plane_suppresses_depth_only() {
+    let mut projection = ortho_projection(100.0, 50.0);
+    projection[2] = [0.1, 0.2, 3.0, -0.01];
+    assert_eq!(screen_plane(projection)[2], [0.1, 0.2, 0.0, -0.01]);
+    let mut local = IDENTITY;
+    local[3][2] = 20.0;
+    assert_eq!(
+        mul(screen_plane(ortho_projection(100.0, 50.0)), local)[3][2],
+        0.0
+    );
+    assert_eq!(mul(ortho_projection(100.0, 50.0), local)[3][2], 20.0);
 }

@@ -11,6 +11,7 @@ use crate::{
     ActionId, ActiveInputDevice, NodeId, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CueTrigger},
     semantics::SemanticsRole,
+    spatial::TransformSpace,
     tree::{accessors, records},
 };
 
@@ -807,12 +808,17 @@ impl UiTree {
 
         let mut changed = false;
         let mut node = id;
-        let mut transform = Affine2d::IDENTITY;
+        let mut transform = TransformSpace::IDENTITY;
         while let Some(parent) = self.route_parent(node).filter(|_| node != boundary) {
-            if let Some(local) = self.local_affine(node) {
+            if let Some(local) = self
+                .bounds(node)
+                .and_then(|bounds| self.space_for_bounds(node, bounds))
+            {
                 transform = local.compose(transform);
             }
-            if self.styles.flags[parent].scrolls() {
+            if self.styles.flags[parent].scrolls()
+                && let Some(projected) = transform.bounds(local_rect)
+            {
                 let axes = self.styles.flags[parent].scroll_axes();
                 let bounds = self.bounds(parent).unwrap_or_default();
                 let view = rect_axes(
@@ -820,7 +826,7 @@ impl UiTree {
                         .map_or(bounds, |shape| shape.resolve(None).bounds),
                 );
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
-                let item = rect_axes(transform.bounds(local_rect).translated(scroll));
+                let item = rect_axes(projected.translated(scroll));
                 let delta = std::array::from_fn(|axis| {
                     if !axes[axis] {
                         return 0.0;
@@ -844,7 +850,9 @@ impl UiTree {
             // Project the original rectangle into the next viewport using the clamped offset.
             let offset = self.scroll_offset(parent);
             if offset != [0.0; 2] {
-                transform = Affine2d::translation(offset.map(|offset| -offset)).compose(transform);
+                transform =
+                    TransformSpace::Affine(Affine2d::translation(offset.map(|offset| -offset)))
+                        .compose(transform);
             }
             node = parent;
         }

@@ -4,12 +4,13 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, ClipShape, DrawCmd, DrawList, Icon, Isolation, PixelSnap,
-    QuadDecoration, QuadPaint, Rect, TexturePaint,
+    Affine2d, BlendMode, BorderWidths, ClipBox, ClipShape, DrawCmd, DrawList, Icon, Isolation,
+    PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 
 use crate::semantics::SemanticsFlags;
+use crate::spatial::TransformSpace;
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, SurfaceMapping, UiTree};
@@ -52,7 +53,7 @@ struct PaintOrder {
 #[derive(Debug)]
 struct PaintScope {
     end: usize,
-    pops: [bool; 4],
+    pops: [bool; 5],
     parent: PaintContext,
     overlay: Option<PaintOverlayContext>,
 }
@@ -61,7 +62,7 @@ struct PaintScope {
 struct PaintContext {
     opacity: f32,
     clip: Option<Rect>,
-    world: Affine2d,
+    world: TransformSpace,
     layout_origin: Option<[f32; 2]>,
 }
 
@@ -272,13 +273,14 @@ fn extract(
         out.push_transform(
             Affine2d::translation([physical.x / map.scale(), physical.y / map.scale()]).matrix(),
         );
-        let shape = ClipShape::rect(map.letterbox_clip());
-        out.push(PushClip(shape));
+        let shape = ClipBox::rect(map.letterbox_clip());
+        out.push(PushClip(ClipShape::Box(shape)));
         shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY)
     });
     let has_transforms = tree.has_visual_transforms();
     let plain_geometry = !has_transforms && overlay.is_none() && preview.is_none();
     let styles = &tree.styles;
+    let has_clip_paths = !styles.clip_paths.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
         && styles.border_inline_widths.is_empty()
         && styles.paint_borders.is_empty()
@@ -290,7 +292,7 @@ fn extract(
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
-        world: Affine2d::IDENTITY,
+        world: TransformSpace::IDENTITY,
         layout_origin: None,
     };
     let mut index = 0;
@@ -298,10 +300,10 @@ fn extract(
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
-            if scope.pops == [false; 4] && scope.overlay.is_none() {
+            if scope.pops == [false; 5] && scope.overlay.is_none() {
                 continue;
             }
-            let mut pops = [PopTransform, PopClip, PopLayer, PopTransform]
+            let mut pops = [PopTransform, PopClip, PopClip, PopLayer, PopTransform]
                 .into_iter()
                 .zip(scope.pops);
             if let Some(context) = scope.overlay
@@ -321,7 +323,7 @@ fn extract(
                 out.push_transform(world.matrix());
                 scopes.push(PaintScope {
                     end: nodes.len(),
-                    pops: [true, false, false, false],
+                    pops: [true, false, false, false, false],
                     parent: ctx,
                     overlay: None,
                 });
@@ -365,7 +367,7 @@ fn extract(
         }
         let flags = styles.flags[id];
         let opacity = ctx.opacity * paint_opacity(flags.opacity);
-        let Some(bounds) = (opacity > 0.0)
+        let Some(bounds) = (opacity > 0.0 || flags.blend_mode == BlendMode::DstIn)
             .then(|| node.rect(tree, ctx.layout_origin))
             .flatten()
         else {
@@ -373,9 +375,11 @@ fn extract(
             continue;
         };
         let clips = node.has_children && flags.clip_axes() != [false; 2];
+        let path = has_clip_paths.then(|| styles.clip_paths.get(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
         if plain_geometry
             && !clips
+            && path.is_none()
             && ctx.clip.is_none()
             && opacity == 1.0
             && flags.isolation == Isolation::Auto
@@ -384,7 +388,7 @@ fn extract(
             if index < end && layout_origin != ctx.layout_origin {
                 scopes.push(PaintScope {
                     end,
-                    pops: [false; 4],
+                    pops: [false; 5],
                     parent: ctx,
                     overlay: None,
                 });
@@ -438,9 +442,15 @@ fn extract(
             }
             continue;
         }
+        let polygon = path.and_then(|path| path.resolve(bounds));
+        let invalid_path = path.is_some() && polygon.is_none();
+        if invalid_path && flags.blend_mode != BlendMode::DstIn {
+            index = end;
+            continue;
+        }
         let style = PaintStyle::new(tree, id);
         let mut child_clip = clips.then(|| {
-            ClipShape::padding_box(
+            ClipBox::padding_box(
                 bounds,
                 style.visual.corners,
                 style.border,
@@ -449,22 +459,20 @@ fn extract(
         });
         // The preview's outer transform already includes the source root's local transform.
         let local = (has_transforms && Some(id) != preview_root)
-            .then(|| tree.affine_for_bounds(id, bounds))
+            .then(|| tree.space_for_bounds(id, bounds))
             .flatten();
         let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
-        let translation = match world.to_cols_array() {
-            [1.0, 0.0, 0.0, 1.0, x, y] => Some([x, y]),
+        let translation = match world.affine().map(Affine2d::to_cols_array) {
+            Some([1.0, 0.0, 0.0, 1.0, x, y]) => Some([x, y]),
             _ => None,
         };
         let active_clip = translation.and(ctx.clip);
         let mut descendant_clip = active_clip;
         if let Some(shape) = child_clip.filter(|_| translation.is_some()) {
-            let contour = shape.resolve(tree.clip_snap(root, world));
-            descendant_clip = (!contour.is_empty())
-                .then(|| contour.coarse_bounds(world))
-                .and_then(|scissor| {
-                    active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor))
-                });
+            let contour = shape.resolve(tree.space_snap(root, world));
+            descendant_clip = world.contour_bounds(contour).and_then(|scissor| {
+                active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor))
+            });
             if descendant_clip.is_none() {
                 child_clip = None;
                 index = end;
@@ -474,7 +482,7 @@ fn extract(
         let scroll = (has_transforms && branch)
             .then(|| tree.visual_scroll_offset(id))
             .filter(|v| *v != [0.0; 2])
-            .map(|v| Affine2d::translation(v.map(|v| -v)));
+            .map(|v| TransformSpace::Affine(Affine2d::translation(v.map(|v| -v))));
         let offset = translation.unwrap_or_default();
         let child_world = scroll.map_or(world, |scroll| world.compose(scroll));
         let paints_overlay = overlay_bounds(overlay.as_deref(), id, bounds).is_some_and(|rect| {
@@ -502,10 +510,22 @@ fn extract(
                 blend_mode: flags.blend_mode,
                 bounds,
             });
+            if opacity == 0.0 || invalid_path {
+                out.push(PopLayer);
+                if local.is_some() {
+                    out.push(PopTransform);
+                }
+                index = end;
+                continue;
+            }
             1.0
         } else {
             opacity
         };
+        let clips_path = polygon.is_some();
+        if let Some(polygon) = polygon {
+            out.push_clip_polygon(polygon);
+        }
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let visible = drawable
             && active_clip.is_none_or(|clip| {
@@ -539,7 +559,7 @@ fn extract(
         } else {
             false
         };
-        let text_snap = || tree.clip_snap(root, world);
+        let text_snap = || tree.space_snap(root, world);
         if visible
             || visible_stroke
             || hidden_text
@@ -565,7 +585,7 @@ fn extract(
             );
         }
         if let Some(child_clip) = child_clip {
-            out.push(PushClip(child_clip));
+            out.push(PushClip(ClipShape::Box(child_clip)));
         }
         if let Some(scroll) = scroll {
             out.push_transform(scroll.matrix());
@@ -573,11 +593,12 @@ fn extract(
         let pops = [
             scroll.is_some(),
             child_clip.is_some(),
+            clips_path,
             isolated,
             local.is_some(),
         ];
         if paints_overlay
-            || pops != [false; 4]
+            || pops != [false; 5]
             || (branch && (layout_origin != ctx.layout_origin || opacity != ctx.opacity))
         {
             scopes.push(PaintScope {
@@ -674,7 +695,7 @@ fn quad_outset(style: &PaintStyle<'_>) -> f32 {
 }
 
 #[inline]
-fn mirror_rtl(tree: &UiTree, id: NodeId) -> bool {
+pub(crate) fn mirror_rtl(tree: &UiTree, id: NodeId) -> bool {
     tree.styles.rtl_mirrors.contains_key(id) && tree.layout.direction(id).is_rtl()
 }
 
@@ -688,12 +709,19 @@ fn icon_reflection(tree: &UiTree, id: NodeId, content: Rect) -> Option<Affine2d>
     })
 }
 
-fn icon_paint_bounds(tree: &UiTree, id: NodeId, icon: &Icon, world: Affine2d) -> Option<Rect> {
+fn icon_paint_bounds(
+    tree: &UiTree,
+    id: NodeId,
+    icon: &Icon,
+    world: TransformSpace,
+) -> Option<Rect> {
     let content = tree
         .content_bounds(id)
         .filter(|&rect| isolation::has_area(rect))?;
-    let world = icon_reflection(tree, id, content).map_or(world, |mirror| world.compose(mirror));
-    Some(world.bounds(icon.paint_bounds(content, tree.clip_snap(id, world))))
+    let world = icon_reflection(tree, id, content).map_or(world, |mirror| {
+        world.compose(TransformSpace::Affine(mirror))
+    });
+    world.bounds(icon.paint_bounds(content, tree.space_snap(id, world)))
 }
 
 #[inline]
@@ -790,13 +818,12 @@ fn paint_node(
             texture: Some(texture),
             uv,
             ..
-        } if texture.0 != 0 => out.push_external_texture(
-            tree.viewport_content_rect(id).unwrap_or(bounds),
-            texture,
-            uv,
-            tint(),
-            style.visual.corners,
-        ),
+        } if texture.0 != 0 => {
+            if let Some((visible, uv)) = tree.viewport_paint_geometry(id, bounds, uv) {
+                out.push_external_texture(visible, texture, uv, tint(), style.visual.corners);
+            }
+        }
+        NodeKind::RenderSlot { id } if visible => out.push(DrawCmd::RenderSlot { id, bounds }),
         NodeKind::Custom {
             material,
             vertex_count,
@@ -807,7 +834,10 @@ fn paint_node(
                 .map_or(&[][..], |p| &p.bytes[..usize::from(p.len)]);
             out.push_material(bounds, material, payload, opacity, vertex_count);
         }
-        NodeKind::Sprite { .. } | NodeKind::Viewport { .. } | NodeKind::Custom { .. } => {}
+        NodeKind::Sprite { .. }
+        | NodeKind::Viewport { .. }
+        | NodeKind::RenderSlot { .. }
+        | NodeKind::Custom { .. } => {}
     }
 }
 

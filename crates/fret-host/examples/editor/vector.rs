@@ -61,6 +61,7 @@ impl CurveOverlay {
             if let Some(NodeKind::Viewport {
                 uv: previous,
                 interactive,
+                fit,
                 ..
             }) = tree.kind(node)
                 && *previous != uv
@@ -69,6 +70,7 @@ impl CurveOverlay {
                     texture: Some(texture),
                     uv,
                     interactive: *interactive,
+                    fit: *fit,
                 };
                 let _ = tree
                     .node_mut(node)

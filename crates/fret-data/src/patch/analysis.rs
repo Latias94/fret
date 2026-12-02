@@ -387,7 +387,7 @@ impl<'a> ProjectAnalysis<'a> {
             .and_then(Entry::as_str)
             .and_then(|anchor| anchor.strip_prefix('#'));
         let scopes = id
-            .filter(|id| node.text("id") != Some(*id))
+            .filter(|id| node.authored_id() != Some(*id))
             .and_then(|id| openers.get(id))
             .map_or_else(
                 || SmallVec::from_iter([&parent.lexical]),
@@ -434,7 +434,7 @@ impl<'a> ProjectAnalysis<'a> {
             let preparable = preparable && node.prop("anchor").is_none();
             let lexical = self.lexical(&scope.lexical, Some(node), &node.children);
             if !is_flow(&node.tag)
-                && let Some(id) = node.text("id").filter(|id| !id.is_empty())
+                && let Some(id) = node.authored_id().filter(|id| !id.is_empty())
             {
                 openers
                     .entry(id)

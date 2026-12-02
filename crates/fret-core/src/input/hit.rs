@@ -1,14 +1,10 @@
 use super::{PointerId, submenu::SubmenuHover};
-use crate::{NodeId, UiTree, semantics::SemanticsFlags, tree::accessors};
-use fret_render::{Affine2d, Rect};
+use crate::{NodeId, UiTree, semantics::SemanticsFlags, spatial::TransformSpace, tree::accessors};
+use fret_render::Rect;
 use smallvec::SmallVec;
 
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
-
-pub(super) fn hit_local_point(world: Affine2d, point: [f32; 2]) -> Option<[f32; 2]> {
-    Some(world.inverse(1e-6)?.point(point))
-}
 
 impl UiTree {
     pub(super) fn submenu_hover(
@@ -127,21 +123,22 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         enum Visit {
-            Branch(NodeId, Rect, Affine2d),
-            Sibling(NodeId, usize, [f32; 2], Affine2d),
+            Branch(NodeId, Rect, TransformSpace),
+            Sibling(NodeId, usize, [f32; 2], TransformSpace),
             Target(NodeId, [f32; 2], Rect),
         }
         let mut pending = SmallVec::<[Visit; 32]>::new();
         let mut siblings = SmallVec::<[(NodeId, usize); 16]>::new();
         let root_bounds = self.bounds(root)?;
+        let has_clip_paths = !self.styles.clip_paths.is_empty();
         let world = self
-            .affine_for_bounds(root, root_bounds)
-            .unwrap_or(Affine2d::IDENTITY);
+            .space_for_bounds(root, root_bounds)
+            .unwrap_or(TransformSpace::IDENTITY);
         pending.push(Visit::Branch(root, root_bounds, world));
-        let child_branch = |child, origin, space: Affine2d| {
+        let child_branch = |child, origin, space: TransformSpace| {
             let bounds = self.local_bounds(child)?.translated(origin);
             let world = self
-                .affine_for_bounds(child, bounds)
+                .space_for_bounds(child, bounds)
                 .map_or(space, |local| space.compose(local));
             Some(Visit::Branch(child, bounds, world))
         };
@@ -176,19 +173,31 @@ impl UiTree {
             } {
                 continue;
             }
-            let Some(layout_point) = hit_local_point(world, point) else {
+            let layout_point = world.unproject(point);
+            if layout_point.is_none() && world.affine().is_some() {
                 continue;
-            };
+            }
+            if has_clip_paths
+                && let Some(path) = self.styles.clip_paths.get(id)
+                && !layout_point.is_some_and(|point| {
+                    path.resolve(bounds)
+                        .is_some_and(|polygon| polygon.contour().contains(point))
+                })
+            {
+                continue;
+            }
             let origin = [bounds.x, bounds.y];
-            if INSPECT || eligibility.is_pointer_hittable() {
+            if (INSPECT || eligibility.is_pointer_hittable())
+                && let Some(layout_point) = layout_point
+            {
                 let local = [layout_point[0] - origin[0], layout_point[1] - origin[1]];
                 let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
                 pending.push(Visit::Target(id, local, local_bounds));
             }
             if self.child_clip_shape(id, bounds).is_some_and(|shape| {
-                !shape
-                    .resolve(self.clip_snap(root, world))
-                    .contains(layout_point)
+                !layout_point.is_some_and(|point| {
+                    shape.resolve(self.space_snap(root, world)).contains(point)
+                })
             }) {
                 continue;
             }

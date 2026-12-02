@@ -189,9 +189,93 @@ impl BuiltinShaders {
                     over_alpha,
                 )),
             ),
+            BlendMode::Darken | BlendMode::Lighten | BlendMode::Subtract | BlendMode::DstIn => {
+                let state = fixed_layer_blend(mode).expect("fixed-function layer mode");
+                (
+                    create(
+                        if mode == BlendMode::DstIn {
+                            target.with_read_only_depth_stencil()
+                        } else {
+                            target
+                        },
+                        "Fret fixed-function layer blend",
+                        match mode {
+                            BlendMode::Darken => "fs_darken",
+                            BlendMode::DstIn => "fs_dst_in",
+                            _ => "fs_main",
+                        },
+                        state.color,
+                        state.alpha,
+                    ),
+                    None,
+                )
+            }
         };
         LayerBlendPipelines { first, second }
     }
+}
+
+fn fixed_layer_blend(mode: BlendMode) -> Option<wgpu::BlendState> {
+    use wgpu::{BlendComponent, BlendFactor as Factor, BlendOperation as Operation};
+
+    let component = |src_factor, dst_factor, operation| BlendComponent {
+        src_factor,
+        dst_factor,
+        operation,
+    };
+    let (color, alpha) = match mode {
+        BlendMode::Darken | BlendMode::Lighten => (
+            component(
+                Factor::One,
+                Factor::One,
+                if mode == BlendMode::Darken {
+                    Operation::Min
+                } else {
+                    Operation::Max
+                },
+            ),
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha,
+        ),
+        BlendMode::Subtract => (
+            component(Factor::One, Factor::One, Operation::ReverseSubtract),
+            component(Factor::Zero, Factor::One, Operation::Add),
+        ),
+        BlendMode::DstIn => {
+            let weight = component(Factor::Zero, Factor::SrcAlpha, Operation::Add);
+            (weight, weight)
+        }
+        _ => return None,
+    };
+    Some(wgpu::BlendState { color, alpha })
+}
+
+#[cfg(test)]
+#[test]
+fn w2a_layer_blends_match_fixed_function_contract() {
+    use wgpu::{BlendFactor as Factor, BlendOperation as Operation};
+
+    let darken = fixed_layer_blend(BlendMode::Darken).unwrap();
+    let lighten = fixed_layer_blend(BlendMode::Lighten).unwrap();
+    for (blend, operation) in [(darken, Operation::Min), (lighten, Operation::Max)] {
+        assert_eq!(blend.color.operation, operation);
+        assert_eq!(blend.color.src_factor, Factor::One);
+        assert_eq!(blend.color.dst_factor, Factor::One);
+        assert_eq!(
+            blend.alpha,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha
+        );
+    }
+    let subtract = fixed_layer_blend(BlendMode::Subtract).unwrap();
+    assert_eq!(subtract.color.operation, Operation::ReverseSubtract);
+    assert_eq!(subtract.color.src_factor, Factor::One);
+    assert_eq!(subtract.color.dst_factor, Factor::One);
+    assert_eq!(subtract.alpha.src_factor, Factor::Zero);
+    assert_eq!(subtract.alpha.dst_factor, Factor::One);
+    let mask = fixed_layer_blend(BlendMode::DstIn).unwrap();
+    assert_eq!(mask.color, mask.alpha);
+    assert_eq!(mask.color.operation, Operation::Add);
+    assert_eq!(mask.color.src_factor, Factor::Zero);
+    assert_eq!(mask.color.dst_factor, Factor::SrcAlpha);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -209,7 +293,24 @@ fn shaders_validate_with_default_naga_capabilities() {
             .validate(&module)
             .unwrap_or_else(|err| panic!("{name}\n{}", err.emit_to_string(source)));
     };
-    validate("QUAD_SHADER_PRELUDE", fret_render::QUAD_SHADER_PRELUDE);
+    validate(
+        "QUAD_SHADER_PRELUDE",
+        &format!(
+            "{}\n{}",
+            fret_render::QUAD_SHADER_PRELUDE,
+            r"
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+    return fret_quad_vertex(vertex, instance, 0.0);
+}
+@fragment
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let item = fret_instances[input.instance];
+    return vec4<f32>(fret_clip_coverage(input, item.clip) * fret_material_opacity(item));
+}
+"
+        ),
+    );
     for (name, source) in BuiltinShaders::SOURCES {
         validate(
             name,

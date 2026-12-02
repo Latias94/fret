@@ -699,12 +699,11 @@ impl UiTree {
                 .then_some(path[index])
         });
         if let Some(viewport) = viewport_owner
-            && let Some(inverse) = self.node_inverse(viewport)
-            && let Some(rect) = self.viewport_content_rect(viewport)
+            && let Some([x, y]) = self.layout_point(viewport, point)
+            && let Some(bounds) = self.bounds(viewport)
+            && let Some(rect) = self.viewport_fit_rect(viewport, bounds)
         {
-            let [x, y] = inverse.point(point);
-            response.viewport_hit = rect
-                .contains(x, y)
+            response.viewport_hit = (bounds.contains(x, y) && rect.contains(x, y))
                 .then_some((viewport, [x - rect.x, y - rect.y]));
         }
         if matches!(phase, Down(PointerButton::Primary)) {

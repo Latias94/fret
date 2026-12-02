@@ -6,9 +6,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{BlendMode, ClipShape, Gradient, QuadDecoration};
 use crate::{
-    Icon,
+    BlendMode, ClipContour, ClipPolygon, ClipShape, Gradient, Icon, PixelSnap, QuadDecoration,
     types::{
         BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
         TextureFit, TextureId, UvRect,
@@ -77,6 +76,10 @@ pub struct TexturePaint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TexturePaintId(NonZeroU32);
+
+/// Frame-local reference to a clip polygon in the same [`DrawList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipPolygonId(NonZeroU32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct TexturePaintRecord {
@@ -171,6 +174,9 @@ pub enum DrawCmd {
     },
     /// Composite the most recent isolated layer once, in paint order.
     PopLayer,
+    /// Paint-order barrier where the caller can record its own draws.
+    /// `bounds` uses the current transform's local coordinates.
+    RenderSlot { id: u32, bounds: Rect },
 }
 
 const _: () = assert!(size_of::<DrawCmd>() <= 64);
@@ -185,6 +191,7 @@ pub struct DrawList {
     decorations: Vec<QuadDecoration>,
     quad_paint: Vec<QuadPaint>,
     texture_paint: Vec<TexturePaintRecord>,
+    clip_polygons: Vec<ClipPolygon>,
     material_bytes: Vec<u8>,
     transforms: Vec<[[f32; 4]; 4]>,
     id: u64,
@@ -231,6 +238,7 @@ impl Clone for DrawList {
             decorations: self.decorations.clone(),
             quad_paint: self.quad_paint.clone(),
             texture_paint: self.texture_paint.clone(),
+            clip_polygons: self.clip_polygons.clone(),
             material_bytes: self.material_bytes.clone(),
             transforms: self.transforms.clone(),
             id: next_id(&DRAW_LIST_IDS),
@@ -253,6 +261,7 @@ impl DrawList {
             decorations: Vec::new(),
             quad_paint: Vec::new(),
             texture_paint: Vec::new(),
+            clip_polygons: Vec::new(),
             material_bytes: Vec::new(),
             transforms: Vec::new(),
             id: next_id(&DRAW_LIST_IDS),
@@ -305,6 +314,29 @@ impl DrawList {
         self.texture_paint
             .get(id.0.get() as usize - 1)
             .map(|record| record.fit)
+    }
+
+    /// Records a polygon clip in the active transform, keeping its geometry outside the command.
+    pub fn push_clip_polygon(&mut self, polygon: ClipPolygon) {
+        let id = ClipPolygonId(push_side_record(&mut self.clip_polygons, polygon));
+        self.push(DrawCmd::PushClip(ClipShape::Polygon(id)));
+    }
+
+    /// Returns the polygon referenced by a command in this draw list.
+    pub fn clip_polygon(&self, id: ClipPolygonId) -> Option<&ClipPolygon> {
+        self.clip_polygons.get(id.0.get() as usize - 1)
+    }
+
+    /// Resolves a box or a frame-local polygon. Only boxes are pixel-snapped.
+    pub fn resolve_clip(
+        &self,
+        shape: ClipShape,
+        snap: Option<PixelSnap>,
+    ) -> Option<ClipContour<'_>> {
+        match shape {
+            ClipShape::Box(clip) => Some(clip.resolve(snap)),
+            ClipShape::Polygon(id) => self.clip_polygon(id).map(ClipPolygon::contour),
+        }
     }
 
     pub fn material_payload(&self, payload: MaterialPayload) -> Option<&[u8]> {
@@ -514,11 +546,12 @@ impl DrawList {
         self.decorations.clear();
         self.quad_paint.clear();
         self.texture_paint.clear();
+        self.clip_polygons.clear();
         self.material_bytes.clear();
         self.transforms.clear();
     }
 
-    /// Hashes the recorded commands, glyphs, and icon contents, including exact float bits.
+    /// Hashes commands and their referenced side-table contents, including exact float bits.
     /// Intended for comparing frames within a build.
     pub fn fingerprint(&self) -> u64 {
         let mut hash = DefaultHasher::new();
@@ -613,7 +646,19 @@ impl DrawList {
                     opacity.to_bits().hash(&mut hash);
                     vertex_count.hash(&mut hash);
                 }
-                DrawCmd::PushClip(shape) => shape.fingerprint(&mut hash),
+                DrawCmd::PushClip(shape) => {
+                    std::mem::discriminant(shape).hash(&mut hash);
+                    match *shape {
+                        ClipShape::Box(clip) => clip.fingerprint(&mut hash),
+                        ClipShape::Polygon(id) => {
+                            let polygon = self.clip_polygon(id);
+                            polygon.is_some().hash(&mut hash);
+                            if let Some(polygon) = polygon {
+                                polygon.fingerprint(&mut hash);
+                            }
+                        }
+                    }
+                }
                 DrawCmd::PushTransform(id) => {
                     if let Some(matrix) = self.transform(*id) {
                         hash.write(bytemuck::bytes_of(matrix));
@@ -637,6 +682,10 @@ impl DrawList {
                 } => {
                     opacity.to_bits().hash(&mut hash);
                     blend_mode.hash(&mut hash);
+                    hash.write(bytemuck::bytes_of(bounds));
+                }
+                DrawCmd::RenderSlot { id, bounds } => {
+                    id.hash(&mut hash);
                     hash.write(bytemuck::bytes_of(bounds));
                 }
                 DrawCmd::PopClip | DrawCmd::PopTransform | DrawCmd::PopLayer => {}
@@ -826,6 +875,106 @@ fn hash_texture(
 mod tests {
     use super::*;
     use crate::{BackgroundClip, BoxShadow, GradientColorSpace, GradientStop, types::GlyphKey};
+
+    #[test]
+    fn polygon_clips_resolve_cloned_and_clear_reuses_their_table() {
+        let mut list = DrawList::new();
+        let points = [[0.25, 0.25], [8.25, 0.25], [0.25, 8.25]];
+        let polygon = ClipPolygon::new(&points).unwrap();
+        let revision = list.revision();
+        list.push_clip_polygon(polygon.clone());
+        assert!(list.revision() > revision);
+        let [DrawCmd::PushClip(shape @ ClipShape::Polygon(id))] = list.commands() else {
+            panic!("expected one polygon clip");
+        };
+        let (shape, id) = (*shape, *id);
+        let snap = PixelSnap::new(1.0, crate::Affine2d::IDENTITY).unwrap();
+        assert_eq!(list.clip_polygon(id), Some(&polygon));
+        let resolved = list.resolve_clip(shape, Some(snap)).unwrap();
+        assert_eq!(resolved.polygon(), Some(&polygon));
+        assert_eq!(resolved.bounds, polygon.bounds());
+        let box_shape = ClipShape::rect(polygon.bounds());
+        let resolved_box = list.resolve_clip(box_shape, Some(snap)).unwrap();
+        assert_eq!(resolved_box.bounds, Rect::new(0.0, 0.0, 8.0, 8.0));
+        assert!(resolved_box.polygon().is_none());
+
+        list.push(DrawCmd::PopClip);
+        assert!(list.is_balanced());
+        let snapshot = list.clone();
+        assert_ne!(snapshot.cache_key().id, list.cache_key().id);
+        assert_eq!(snapshot.clip_polygon(id), Some(&polygon));
+        let capacity = list.clip_polygons.capacity();
+        list.clear();
+        assert_eq!(list.clip_polygons.capacity(), capacity);
+        assert!(list.clip_polygon(id).is_none());
+        assert!(list.resolve_clip(shape, None).is_none());
+        list.push_clip_polygon(polygon);
+        list.push(DrawCmd::PopClip);
+        assert_eq!(list.fingerprint(), snapshot.fingerprint());
+    }
+
+    #[test]
+    fn fingerprints_track_polygon_contents_and_render_slot_bounds_and_id() {
+        assert!(size_of::<DrawCmd>() <= 64);
+        assert_eq!(size_of::<ClipPolygonId>(), size_of::<u32>());
+        let first = ClipPolygon::new(&[[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]]).unwrap();
+        let second = ClipPolygon::new(&[[0.0, 0.0], [4.0, 4.0], [0.0, 4.0]]).unwrap();
+        assert_eq!(first.bounds(), second.bounds());
+        let bounds = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let tail = [DrawCmd::RenderSlot { id: 7, bounds }, DrawCmd::PopClip];
+        let make = |polygon| {
+            let mut list = DrawList::new();
+            list.push_clip_polygon(polygon);
+            list.extend_commands(tail.clone());
+            list
+        };
+        let reference = make(first.clone());
+        let changed = make(second.clone());
+        assert_eq!(changed.commands(), reference.commands());
+        assert_ne!(changed.fingerprint(), reference.fingerprint());
+
+        let mut relocated = DrawList::new();
+        relocated.clip_polygons.push(second);
+        relocated.push_clip_polygon(first);
+        relocated.extend_commands(tail);
+        assert_ne!(relocated.commands(), reference.commands());
+        assert_eq!(relocated.fingerprint(), reference.fingerprint());
+        assert!(relocated.is_balanced());
+
+        relocated.commands_mut()[1] = DrawCmd::RenderSlot { id: 8, bounds };
+        assert_ne!(relocated.fingerprint(), reference.fingerprint());
+        relocated.commands_mut()[1] = DrawCmd::RenderSlot {
+            id: 7,
+            bounds: Rect::new(bounds.x, bounds.y, bounds.width.next_up(), bounds.height),
+        };
+        assert_ne!(relocated.fingerprint(), reference.fingerprint());
+    }
+
+    #[test]
+    fn isolated_blend_modes_have_distinct_fingerprints() {
+        let mut fingerprints = std::collections::HashSet::new();
+        let mut list = DrawList::new();
+        for blend_mode in [
+            BlendMode::SrcOver,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Additive,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+            BlendMode::Subtract,
+            BlendMode::DstIn,
+        ] {
+            list.clear();
+            list.push(DrawCmd::PushLayer {
+                opacity: 0.75,
+                blend_mode,
+                bounds: Rect::new(0.0, 0.0, 4.0, 4.0),
+            });
+            list.push(DrawCmd::PopLayer);
+            assert!(list.is_balanced());
+            assert!(fingerprints.insert(list.fingerprint()));
+        }
+    }
 
     #[test]
     fn draw_list_clear_preserves_capacity() {

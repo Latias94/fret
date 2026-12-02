@@ -16,8 +16,8 @@ pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransf
 pub use renderer::TextureTransaction;
 pub use renderer::{
     BackdropSource, ExternalTextureDesc, FrameStats, GammaParams, MaterialDesc, PassTargetKey,
-    RenderError, RendererCapabilities, StagingUploadToken, TextureLease, TextureSamplerDesc,
-    UiPassState, UiRenderPass, WgpuUiRenderer, ortho_projection,
+    RenderError, RenderSlotCall, RendererCapabilities, StagingUploadToken, TextureLease,
+    TextureSamplerDesc, UiPassState, UiRenderPass, WgpuUiRenderer, ortho_projection,
 };
 pub use sprite::{SpriteUploadError, upload_srgb_sprite};
 #[cfg(feature = "vello")]

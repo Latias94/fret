@@ -13,6 +13,7 @@ use crate::{
     behaviors::{Interaction, Layer, LayerKind},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
+    spatial::TransformSpace,
     tree::{accessors, next_identity, records},
 };
 
@@ -225,7 +226,10 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn drag_subtree_preview(&self, root: NodeId) -> Option<(NodeId, NodeId, Affine2d)> {
+    pub(crate) fn drag_subtree_preview(
+        &self,
+        root: NodeId,
+    ) -> Option<(NodeId, NodeId, TransformSpace)> {
         let drag = self.drag_session()?;
         if self.drag_surface() != Some(root) || !drag.is_live() {
             return None;
@@ -234,7 +238,10 @@ impl UiTree {
         let preview = self.input.drag_preview?;
         let anchor = self.visual_bounds(preview)?;
         let from = self.visual_bounds(subtree)?;
-        let offset = Affine2d::translation([anchor.x - from.x, anchor.y - from.y]);
+        let offset = TransformSpace::Affine(Affine2d::translation([
+            anchor.x - from.x,
+            anchor.y - from.y,
+        ]));
         Some((
             subtree,
             preview,
@@ -673,7 +680,7 @@ impl UiTree {
             if !target.accepts.contains(&kind) || self.eligibility(id).is_disabled() {
                 return None;
             }
-            let [left, top] = self.node_inverse(id)?.point(point);
+            let [left, top] = self.layout_point(id, point)?;
             let rect = self.bounds(id)?;
             if rect.width <= 0.0
                 || rect.height <= 0.0

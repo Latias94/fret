@@ -13,7 +13,7 @@ use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
     Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, text_input_multiline,
-    valid_authored_value, validate_authored_name,
+    valid_authored_value, validate_authored_name, validate_render_slot_id,
 };
 use super::theme_scope::{ThemeLinks, ThemeScope, ThemeTokens, inline_token};
 use super::{
@@ -1587,7 +1587,7 @@ impl Expansion<'_> {
                         &scope,
                         prop,
                         decl.require_arg(0)?,
-                        spec,
+                        (tag, spec),
                         decl.text("fallback"),
                         false,
                     )?,
@@ -1728,7 +1728,8 @@ impl Expansion<'_> {
         let mut child_values = SmallVec::<[_; 1]>::new();
         for (prop, binding, entry, declaring_scope) in effective {
             if matches!(prop, "commit" | "theme" | "fallback" | "when")
-                || matches!(prop, "id" | "key") && !self.program.selector_attrs.contains(prop)
+                || (prop == "key" || prop == "id" && node.tag != "render-slot")
+                    && !self.program.selector_attrs.contains(prop)
                 || text_edit.is_some()
                     && matches!(
                         prop,
@@ -1754,7 +1755,7 @@ impl Expansion<'_> {
                     declaring_scope.scope,
                     prop,
                     entry,
-                    spec,
+                    (&node.tag, spec),
                     node.text("fallback"),
                     binding,
                 )?
@@ -1929,9 +1930,9 @@ impl Expansion<'_> {
                     depth + 1,
                 )?
             },
-            positional: scope.positional && node.text("id").is_none(),
+            positional: scope.positional && node.authored_id().is_none(),
             link_scope: scope.link_scope,
-            explicit_id: node.text("id").is_some_and(|id| !id.is_empty()),
+            explicit_id: node.authored_id().is_some_and(|id| !id.is_empty()),
             has_links,
         })
     }
@@ -1955,7 +1956,7 @@ impl Expansion<'_> {
             }
             Ok(())
         };
-        fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec, fallback: Option<&str>, binding: bool) -> Checked<PropertyValue> = {
+        fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, (tag, spec): (&str, TagSpec), fallback: Option<&str>, binding: bool) -> Checked<PropertyValue> = {
             validate_authored_name(name, entry.span)?;
             if let Asset(reference) = &entry.value {
                 let uri = self.program.source.asset_uri(entry.span, reference)?;
@@ -1967,6 +1968,9 @@ impl Expansion<'_> {
                 }
                 return Ok(PropertyValue::Literal(UiValue::Str(uri.as_str().into())));
             }
+            let schema = PropSchema::lookup(tag, name).kind;
+            let schema_kind = schema.value_kind().or_else(|| matches!(name, "translate-z" | "perspective").then_some(ValueKind::Length));
+            let custom_kind = spec.and_then(|spec| spec.kind(name));
             let constant = self.program.expression(entry).and_then(Expr::constant).cloned().or_else(|| entry.literal());
             let value = if let Some(value) = constant {
                 value
@@ -1979,23 +1983,25 @@ impl Expansion<'_> {
                 }
                 expr.set_fallback(fallback);
                 if expr.dependencies().next().is_some() {
-                    if let Some(kind) = spec.and_then(|spec| spec.kind(name)).or_else(|| PropSchema::lookup("", name).kind.value_kind()) {
+                    if let Some(kind) = custom_kind.or(schema_kind) {
                         expr = expr.coerce(kind);
                     }
                     return Ok(PropertyValue::Bound(expr.into()));
                 }
                 self.evaluate(&expr, entry.span)?
             };
-            let value = match spec.and_then(|spec| spec.kind(name)) {
+            if (tag, name) == ("render-slot", "id") {
+                validate_render_slot_id(&value, entry.span)?;
+            }
+            let value = match custom_kind {
                 Some(kind) => coerce_kind(value, kind),
                 None => {
-                    let kind = PropSchema::lookup("", name).kind;
-                    if let PropType::Enum(values) = kind
+                    if let PropType::Enum(values) = schema
                         && let Some(value) = value.as_str() && !values.contains(&value)
                     {
                         return Err(invalid(entry.span, format!("invalid `{name}` value `{value}`")).into());
                     }
-                    let value = if let Some(kind) = kind.value_kind().filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
+                    let value = if let Some(kind) = schema_kind.filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
                     else if !matches!(entry.value, Literal(_)) && typed_property(name) { parse_literal(&value).unwrap_or(value) }
                     else { value };
                     if !valid_authored_value(name, &value) {
@@ -2147,7 +2153,9 @@ pub(super) fn element_declarations<'a, T: Copy>(
         .entries
         .iter()
         .map(|entry| (entry.field(), entry, scope));
-    let rest = forwarded.iter().copied().filter(|_| forwards_rest(node));
+    let rest = forwarded.iter().copied().filter(|(name, ..)| {
+        forwards_rest(node) && (node.tag != "render-slot" || parameter_name(name) != "id")
+    });
     let caller_class = caller_class.map(|(entry, scope)| ("@caller-class", entry, scope));
     property_winners(&node.tag, inline.chain(rest).chain(caller_class))
 }
@@ -2161,7 +2169,9 @@ pub(super) fn selector_key<'a, T>(
         let (_, _, entry, _) = properties.iter().find(|(name, ..)| *name == field)?;
         entry.as_str()
     };
-    node.key().or_else(|| text("id")).or_else(|| text("key"))
+    node.key()
+        .or_else(|| (node.tag != "render-slot").then(|| text("id")).flatten())
+        .or_else(|| text("key"))
 }
 
 pub(super) fn property_winners<'a, T>(

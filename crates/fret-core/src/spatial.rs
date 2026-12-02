@@ -1,16 +1,112 @@
 //! Parent-relative layout geometry and its forward surface projection.
 
-use fret_render::{Affine2d, ClipContour, ClipShape, PixelSnap, Rect};
+use fret_render::{Affine2d, ClipBox, ClipContour, Homography2d, PixelSnap, Rect};
 use slotmap::{SecondaryMap, SparseSecondaryMap};
 use smallvec::SmallVec;
 
 use crate::{NodeId, UiTree, value::update};
 
+pub(crate) type Matrix4 = [[f32; 4]; 4];
+
+pub(crate) fn multiply_matrices(left: Matrix4, right: Matrix4) -> Matrix4 {
+    right.map(|[x, y, z, w]| {
+        std::array::from_fn(|row| {
+            left[0][row] * x + left[1][row] * y + left[2][row] * z + left[3][row] * w
+        })
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TransformSpace {
+    Affine(Affine2d),
+    Projective(Matrix4),
+}
+
+impl TransformSpace {
+    pub(crate) const IDENTITY: Self = Self::Affine(Affine2d::IDENTITY);
+
+    pub(crate) fn compose(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::Affine(left), Self::Affine(right)) => Self::Affine(left.compose(right)),
+            _ => Self::Projective(multiply_matrices(self.matrix(), rhs.matrix())),
+        }
+    }
+
+    pub(crate) fn matrix(self) -> Matrix4 {
+        match self {
+            Self::Affine(affine) => affine.matrix(),
+            Self::Projective(matrix) => matrix,
+        }
+    }
+
+    pub(crate) fn affine(self) -> Option<Affine2d> {
+        match self {
+            Self::Affine(value) => Some(value),
+            Self::Projective(_) => None,
+        }
+    }
+
+    fn snap_affine(self) -> Option<Affine2d> {
+        match self {
+            Self::Affine(affine) => Some(affine),
+            Self::Projective([x, y, _, offset])
+                if x[3] == 0.0 && y[3] == 0.0 && offset[3] == 1.0 =>
+            {
+                Some(Affine2d::from_cols(
+                    [x[0], x[1]],
+                    [y[0], y[1]],
+                    [offset[0], offset[1]],
+                ))
+            }
+            Self::Projective(_) => None,
+        }
+    }
+
+    pub(crate) fn homography(self) -> Homography2d {
+        match self {
+            Self::Affine(affine) => Homography2d::from_affine(affine),
+            Self::Projective(matrix) => Homography2d::from_mat4_z0(matrix),
+        }
+    }
+
+    pub(crate) fn bounds(self, bounds: Rect) -> Option<Rect> {
+        match self {
+            Self::Affine(affine) => Some(affine.bounds(bounds)),
+            Self::Projective(_) => self.homography().bounds(bounds),
+        }
+    }
+
+    pub(crate) fn point(self, point: [f32; 2]) -> Option<[f32; 2]> {
+        match self {
+            Self::Affine(affine) => Some(affine.point(point)),
+            Self::Projective(_) => self.homography().point(point),
+        }
+    }
+
+    pub(crate) fn unproject(self, point: [f32; 2]) -> Option<[f32; 2]> {
+        match self {
+            Self::Affine(affine) => Some(affine.inverse(1e-6)?.point(point)),
+            Self::Projective(_) => self.homography().unproject(point),
+        }
+    }
+
+    pub(crate) fn contour_bounds(self, contour: ClipContour<'_>) -> Option<Rect> {
+        if contour.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Affine(affine) => Some(contour.coarse_bounds(affine)),
+            Self::Projective(_) if contour.axes == [true; 2] => self.bounds(contour.bounds),
+            Self::Projective(_) => Some(ClipContour::UNBOUNDED),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SpatialCache {
     bounds: SecondaryMap<NodeId, Rect>,
-    transformed: SparseSecondaryMap<NodeId, Affine2d>,
-    dirty_affines: bool,
+    transformed: SparseSecondaryMap<NodeId, TransformSpace>,
+    dirty_transforms: bool,
 }
 
 impl SpatialCache {
@@ -76,9 +172,18 @@ impl UiTree {
         true
     }
 
-    /// Maps node-local coordinates to a projected parent's coordinates before parent scroll.
-    /// Use `None` for a surface root or a detached overlay.
+    /// Maps a node to its projected parent's coordinates before scroll when the mapping is affine.
+    /// Use `None` as the parent for a surface root or a detached overlay.
     pub fn parent_affine(&self, id: NodeId, parent: Option<NodeId>) -> Option<Affine2d> {
+        self.parent_space(id, parent)?.affine()
+    }
+
+    /// Projects a node's plane into the parent's coordinates before scroll.
+    pub fn parent_homography(&self, id: NodeId, parent: Option<NodeId>) -> Option<Homography2d> {
+        Some(self.parent_space(id, parent)?.homography())
+    }
+
+    fn parent_space(&self, id: NodeId, parent: Option<NodeId>) -> Option<TransformSpace> {
         let local = self.local_bounds(id)?;
         let position = if parent == self.layout.parent(id) {
             local
@@ -90,68 +195,74 @@ impl UiTree {
         };
         let origin = [position.x, position.y];
         let local = Rect::new(0.0, 0.0, local.width, local.height);
-        let transform = self
-            .transform(id)
-            .map_or(Affine2d::IDENTITY, |value| value.affine(local));
-        let transform = self
-            .motion
-            .flips
-            .affine(id, local)
-            .map_or(transform, |flip| flip.compose(transform));
-        let offset = self.layer_offsets.get(id).copied().unwrap_or_default();
-        let offset = std::array::from_fn(|i| origin[i] + offset[i]);
-        Some(Affine2d::translation(offset).compose(transform))
+        Some(
+            TransformSpace::Affine(Affine2d::translation(origin)).compose(
+                self.space_for_bounds(id, local)
+                    .unwrap_or(TransformSpace::IDENTITY),
+            ),
+        )
     }
 
-    pub(crate) fn child_space(&self, id: NodeId, world: Affine2d) -> Affine2d {
+    pub(crate) fn child_space(&self, id: NodeId, world: TransformSpace) -> TransformSpace {
         let scroll = self.visual_scroll_offset(id);
         if scroll == [0.0; 2] {
             world
         } else {
-            world.compose(Affine2d::translation(scroll.map(|px| -px)))
+            world.compose(TransformSpace::Affine(Affine2d::translation(
+                scroll.map(|px| -px),
+            )))
         }
     }
 
-    /// Projects node-local points to the surface, including inherited scroll and transforms.
-    /// This mapping remains valid for singular transforms.
+    /// Projects node-local points to the surface when all inherited transforms are affine.
+    /// Use [`Self::world_homography`] when the tree uses depth or perspective.
     pub fn world_affine(&self, id: NodeId) -> Option<Affine2d> {
-        if !self.spatial.dirty_affines
+        self.world_space(id)?.affine()
+    }
+
+    /// Projects the node-local Z=0 plane to the surface, including inherited scroll and transforms.
+    pub fn world_homography(&self, id: NodeId) -> Option<Homography2d> {
+        Some(self.world_space(id)?.homography())
+    }
+
+    pub(crate) fn world_space(&self, id: NodeId) -> Option<TransformSpace> {
+        if !self.spatial.dirty_transforms
             && let Some(&cached) = self.spatial.transformed.get(id)
         {
             return Some(cached);
         }
-        self.compute_world_affine(id)
+        self.compute_world_space(id)
     }
 
-    fn compute_world_affine(&self, id: NodeId) -> Option<Affine2d> {
+    fn compute_world_space(&self, id: NodeId) -> Option<TransformSpace> {
         self.local_bounds(id)?;
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
         let mut parent = None;
-        let mut world = Affine2d::IDENTITY;
+        let mut world = TransformSpace::IDENTITY;
         while let Some(node) = path.pop() {
             if let Some(parent) = parent {
                 world = self.child_space(parent, world);
             }
-            world = world.compose(self.parent_affine(node, parent)?);
+            world = world.compose(self.parent_space(node, parent)?);
             parent = Some(node);
         }
         Some(world)
     }
 
     pub(crate) fn invalidate_affines(&mut self) {
-        self.spatial.dirty_affines = !self.transforms.is_empty();
+        self.spatial.dirty_transforms = !self.transforms.is_empty();
     }
 
     pub(crate) fn refresh_affines(&mut self) {
-        if !self.spatial.dirty_affines {
+        if !self.spatial.dirty_transforms {
             return;
         }
         for id in self.transforms.keys() {
-            if let Some(affine) = self.compute_world_affine(id) {
-                self.spatial.transformed.insert(id, affine);
+            if let Some(world) = self.compute_world_space(id) {
+                self.spatial.transformed.insert(id, world);
             }
         }
-        self.spatial.dirty_affines = false;
+        self.spatial.dirty_transforms = false;
         self.track_observation(|stats| stats.affine_refreshes += 1);
     }
 
@@ -159,14 +270,21 @@ impl UiTree {
         self.spatial.transformed.remove(id);
     }
 
-    pub(crate) fn affine_for_bounds(&self, id: NodeId, bounds: Rect) -> Option<Affine2d> {
+    pub(crate) fn space_for_bounds(&self, id: NodeId, bounds: Rect) -> Option<TransformSpace> {
         let placement = self
             .layer_offsets
             .get(id)
             .copied()
-            .map(Affine2d::translation);
-        let local = self.transform(id).map(|transform| transform.affine(bounds));
+            .map(|offset| TransformSpace::Affine(Affine2d::translation(offset)));
+        let local = self.transform(id).map(|transform| {
+            if transform.is_affine() {
+                TransformSpace::Affine(transform.affine(bounds))
+            } else {
+                TransformSpace::Projective(transform.matrix4(bounds))
+            }
+        });
         let local = self.motion.flips.affine(id, bounds).map_or(local, |flip| {
+            let flip = TransformSpace::Affine(flip);
             Some(local.map_or(flip, |local| flip.compose(local)))
         });
         match (placement, local) {
@@ -175,48 +293,49 @@ impl UiTree {
         }
     }
 
-    /// Maps untransformed surface layout coordinates into the parent's scrolled draw space.
+    /// The node's local visual effect in draw space, when present and affine.
     pub fn local_affine(&self, id: NodeId) -> Option<Affine2d> {
-        self.affine_for_bounds(id, self.bounds(id)?)
+        self.space_for_bounds(id, self.bounds(id)?)?.affine()
     }
 
-    pub(crate) fn node_to_surface(&self, id: NodeId) -> Option<Affine2d> {
+    pub(crate) fn node_to_surface(&self, id: NodeId) -> Option<TransformSpace> {
         let bounds = self.bounds(id)?;
         Some(
-            self.world_affine(id)?
-                .compose(Affine2d::translation([-bounds.x, -bounds.y])),
+            self.world_space(id)?
+                .compose(TransformSpace::Affine(Affine2d::translation([
+                    -bounds.x, -bounds.y,
+                ]))),
         )
-    }
-
-    pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2d> {
-        self.node_to_surface(id)?.inverse(1e-6)
     }
 
     /// Converts a surface point to the coordinate space returned by [`Self::bounds`].
     pub fn layout_point(&self, id: NodeId, point: [f32; 2]) -> Option<[f32; 2]> {
-        Some(self.node_inverse(id)?.point(point))
+        self.node_to_surface(id)?.unproject(point)
     }
 
+    /// The projected border box in surface coordinates, clipped to the camera's front half-space.
     pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
         let bounds = self.local_bounds(id)?;
-        Some(
-            self.world_affine(id)?
-                .bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height)),
-        )
+        self.world_space(id)?
+            .bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height))
     }
 
-    pub(crate) fn child_clip_shape(&self, id: NodeId, bounds: Rect) -> Option<ClipShape> {
+    pub(crate) fn child_clip_shape(&self, id: NodeId, bounds: Rect) -> Option<ClipBox> {
         let axes = self.styles.flags[id].clip_axes();
         (axes != [false; 2]).then(|| self.padding_clip(id, bounds, axes))
     }
 
-    pub(crate) fn padding_clip(&self, id: NodeId, bounds: Rect, axes: [bool; 2]) -> ClipShape {
-        ClipShape::padding_box(
+    pub(crate) fn padding_clip(&self, id: NodeId, bounds: Rect, axes: [bool; 2]) -> ClipBox {
+        ClipBox::padding_box(
             bounds,
             self.styles.visual[id].corners,
             self.styles.painted_border(id, self.layout.direction(id)),
             axes,
         )
+    }
+
+    pub(crate) fn space_snap(&self, id: NodeId, world: TransformSpace) -> Option<PixelSnap> {
+        self.clip_snap(id, world.snap_affine()?)
     }
 
     pub(crate) fn clip_snap(&self, id: NodeId, world: Affine2d) -> Option<PixelSnap> {
@@ -234,7 +353,7 @@ impl UiTree {
     }
 
     fn clip_in_surface_except(&self, id: NodeId, except: impl Fn(NodeId) -> bool) -> Option<Rect> {
-        self.clip_surface_rect(id, ClipContour::UNBOUNDED, except, |_, _, _| true)
+        self.clip_surface_rect(id, ClipContour::UNBOUNDED, except, |_, _| true)
     }
 
     fn clip_surface_rect(
@@ -242,33 +361,40 @@ impl UiTree {
         id: NodeId,
         mut clip: Rect,
         except: impl Fn(NodeId) -> bool,
-        mut intersects: impl FnMut(ClipContour, Affine2d, Rect) -> bool,
+        mut intersects: impl FnMut(ClipContour<'_>, TransformSpace) -> bool,
     ) -> Option<Rect> {
-        let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).skip(1).collect();
+        let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
         if let Some(map) = self.surface_mapping(id).filter(|map| map.has_letterbox()) {
             let [width, height] = map.viewport().size;
             clip = clip.intersection(Rect::new(0.0, 0.0, width, height))?;
         }
         let mut origin = None;
-        let mut world = Affine2d::IDENTITY;
+        let mut world = TransformSpace::IDENTITY;
         while let Some(node) = path.pop() {
             let bounds = match origin {
                 Some(origin) => self.local_bounds(node)?.translated(origin),
                 None => self.bounds(node)?,
             };
-            if let Some(local) = self.affine_for_bounds(node, bounds) {
+            if let Some(local) = self.space_for_bounds(node, bounds) {
                 world = world.compose(local);
             }
-            if !except(node)
-                && let Some(shape) = self.child_clip_shape(node, bounds)
-            {
-                let contour = shape.resolve(self.clip_snap(id, world));
-                if contour.is_empty() {
-                    return None;
+            if !except(node) {
+                if let Some(authored) = self.styles.clip_paths.get(node) {
+                    let polygon = authored.resolve(bounds)?;
+                    let contour = polygon.contour();
+                    clip = clip.intersection(world.contour_bounds(contour)?)?;
+                    if !intersects(contour, world) {
+                        return None;
+                    }
                 }
-                clip = clip.intersection(contour.coarse_bounds(world))?;
-                if !intersects(contour, world, clip) {
-                    return None;
+                if node != id
+                    && let Some(shape) = self.child_clip_shape(node, bounds)
+                {
+                    let contour = shape.resolve(self.space_snap(id, world));
+                    clip = clip.intersection(world.contour_bounds(contour)?)?;
+                    if !intersects(contour, world) {
+                        return None;
+                    }
                 }
             }
             world = self.child_space(node, world);
@@ -283,37 +409,54 @@ impl UiTree {
         bounds: Rect,
         viewport: Rect,
     ) -> Option<Rect> {
-        let affine = self.node_to_surface(id)?;
-        let bounds_in_view = affine.bounds(bounds).intersection(viewport)?;
-        let mut contours = SmallVec::<[_; 4]>::new();
+        let transform = self.node_to_surface(id)?;
+        let bounds_in_view = transform.bounds(bounds)?.intersection(viewport)?;
+        let shaped = |contour: ClipContour<'_>, world| {
+            world != TransformSpace::IDENTITY
+                || contour.radii != [0.0; 4]
+                || contour.polygon().is_some()
+        };
+        let mut needs_precision = false;
         let clipped = self.clip_surface_rect(
             id,
             bounds_in_view,
             |_| false,
-            |contour, world, _| {
-                if contour.radii != [0.0; 4] || world != Affine2d::IDENTITY {
-                    contours.push((contour, world));
-                }
+            |contour, world| {
+                needs_precision |= shaped(contour, world);
                 true
             },
         )?;
-        contours
-            .into_iter()
-            .all(|(contour, world)| {
-                world.inverse(1e-6).is_some_and(|inverse| {
-                    let anchor = inverse.compose(affine).bounds(bounds);
-                    inverse
-                        .bounds(clipped)
-                        .intersection(anchor)
-                        .is_some_and(|part| contour.intersects_rect(part))
-                })
-            })
-            .then_some(clipped)
+        if !needs_precision {
+            return Some(clipped);
+        }
+        self.clip_surface_rect(
+            id,
+            clipped,
+            |_| false,
+            |contour, world| {
+                if !shaped(contour, world) {
+                    return true;
+                }
+                let part = match (world.affine(), transform.affine()) {
+                    (Some(world), Some(transform)) => world.inverse(1e-6).and_then(|inverse| {
+                        inverse
+                            .bounds(clipped)
+                            .intersection(inverse.compose(transform).bounds(bounds))
+                    }),
+                    _ => world.homography().inverse().and_then(|inverse| {
+                        inverse
+                            .bounds(clipped)?
+                            .intersection(inverse.compose(transform.homography()).bounds(bounds)?)
+                    }),
+                };
+                part.is_some_and(|part| contour.intersects_rect(part))
+            },
+        )
     }
 
     pub(crate) fn visible_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {
         self.node_to_surface(id)?
-            .bounds(bounds)
+            .bounds(bounds)?
             .intersection(self.clip_in_surface(id)?)
     }
 
@@ -324,7 +467,7 @@ impl UiTree {
         except: impl Fn(NodeId) -> bool,
     ) -> Option<Rect> {
         self.node_to_surface(id)?
-            .bounds(bounds)
+            .bounds(bounds)?
             .intersection(self.clip_in_surface_except(id, except)?)
     }
 }

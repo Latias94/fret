@@ -678,8 +678,20 @@ impl Accessibility {
                 },
             );
         }
-        for id in transforms {
+        let mut index = 0;
+        let mut seen_transforms = HashSet::new();
+        while index < transforms.len() {
+            let id = transforms[index];
+            index += 1;
+            if !seen_transforms.insert(id) {
+                continue;
+            }
             if work.full.contains(&id) {
+                if tree.world_affine(id).is_none()
+                    && let Some(node) = self.nodes.get(&id)
+                {
+                    transforms.extend(node.children.iter().copied());
+                }
                 continue;
             }
             let Some(old) = self.nodes.get_mut(&id) else {
@@ -701,6 +713,9 @@ impl Accessibility {
                     projection.set_transform(content);
                     output.push((*scroll, projection.clone()));
                 }
+            }
+            if tree.world_affine(id).is_none() {
+                transforms.extend(old.children.iter().copied());
             }
         }
         output
@@ -875,13 +890,54 @@ fn local_rect(tree: &UiTree, id: NodeId) -> Rect {
     Rect::new(0.0, 0.0, rect.width, rect.height)
 }
 
+fn surface_spatial(tree: &UiTree, id: NodeId) -> Option<Spatial> {
+    let local = local_rect(tree, id);
+    if let Some(affine) = tree.world_affine(id) {
+        return Some((local, Affine::new(affine.to_cols_array().map(f64::from))));
+    }
+    let projected = tree.visual_bounds(id)?;
+    if local.width > 0.0 && local.height > 0.0 {
+        Some((
+            local,
+            Affine::new([
+                f64::from(projected.width) / f64::from(local.width),
+                0.0,
+                0.0,
+                f64::from(projected.height) / f64::from(local.height),
+                f64::from(projected.x),
+                f64::from(projected.y),
+            ]),
+        ))
+    } else {
+        Some((
+            Rect::new(0.0, 0.0, projected.width, projected.height),
+            Affine::translate((f64::from(projected.x), f64::from(projected.y))),
+        ))
+    }
+}
+
 fn spatial(tree: &UiTree, id: NodeId, parent: Option<NodeId>) -> Spatial {
-    let transform = tree
-        .parent_affine(id, parent)
-        .map_or(Affine::IDENTITY, |matrix| {
-            Affine::new(matrix.to_cols_array().map(f64::from))
-        });
-    (local_rect(tree, id), transform)
+    if tree.world_affine(id).is_some()
+        && parent.is_none_or(|parent| tree.world_affine(parent).is_some())
+        && let Some(matrix) = tree.parent_affine(id, parent)
+    {
+        return (
+            local_rect(tree, id),
+            Affine::new(matrix.to_cols_array().map(f64::from)),
+        );
+    }
+    let Some((rect, world)) = surface_spatial(tree, id) else {
+        return (Rect::default(), Affine::IDENTITY);
+    };
+    let Some(parent) = parent else {
+        return (rect, world);
+    };
+    let parent_world = surface_spatial(tree, parent).map_or(Affine::IDENTITY, |(_, world)| world);
+    let parent_effective = parent_world * content_transform(tree, parent);
+    if parent_effective.determinant().abs() <= 1e-12 {
+        return (Rect::default(), Affine::IDENTITY);
+    }
+    (rect, parent_effective.inverse() * world)
 }
 
 fn content_transform(tree: &UiTree, id: NodeId) -> Affine {

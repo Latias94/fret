@@ -6,6 +6,7 @@ use fret_render::{BlendMode, Color as UiColor, ColorTransfer, Rect, UvRect};
 use wgpu::{Color, LoadOp, TextureUsages as Usage};
 
 use super::instances::{ImageInstance, unit_opacity};
+use super::snap::screen_plane;
 use super::{
     BackdropSource, BatchKey, BatchResources, Bounds, ClipState, Geometry, IDENTITY, Matrix,
     PassTargetKey, Pipeline, PreparedPass, RenderError, TextureSamplerDesc, UiPassState,
@@ -27,13 +28,13 @@ impl PixelRegion {
         }
     }
 
-    fn crop(bounds: Bounds, frame: &PreparedPass) -> Option<Self> {
-        let scale = f64::from(frame.signature.scale);
+    fn crop(bounds: Bounds, scale: f32, extent: [u32; 2]) -> Option<Self> {
+        let scale = f64::from(scale);
         let [x, y] = std::array::from_fn(|i| {
-            ((f64::from(bounds.min[i]) * scale).floor() as u32).min(frame.pixel_extent[i])
+            ((f64::from(bounds.min[i]) * scale).floor() as u32).min(extent[i])
         });
         let [right, bottom] = std::array::from_fn(|i| {
-            ((f64::from(bounds.max[i]) * scale).ceil() as u32).min(frame.pixel_extent[i])
+            ((f64::from(bounds.max[i]) * scale).ceil() as u32).min(extent[i])
         });
         (right > x && bottom > y).then(|| Self {
             origin: [x, y],
@@ -68,6 +69,7 @@ pub(super) struct RecordTarget {
     pub(super) target_encoding: ColorTransfer,
     pub(super) is_layer: bool,
     pub(super) coverage_only: bool,
+    pub(super) scene_underlay: bool,
 }
 
 impl RecordTarget {
@@ -81,12 +83,13 @@ impl RecordTarget {
             key: frame.signature.target,
             view_proj: frame
                 .world_from_pixels()
-                .map_or(projection, |world| mul(projection, world)),
+                .map_or_else(|| screen_plane(projection), |world| mul(projection, world)),
             pixels: PixelRegion::attachment(size),
             hdr_white_scale: state.hdr_white_scale,
             target_encoding: state.target_encoding,
             is_layer: false,
             coverage_only: false,
+            scene_underlay: false,
         }
     }
 
@@ -94,8 +97,7 @@ impl RecordTarget {
         let rect = pixels.logical(scale);
         let mut translation = IDENTITY;
         translation[3] = [-rect.x, -rect.y, 0.0, 1.0];
-        let mut projection = ortho_projection(rect.width, rect.height);
-        projection[2] = [0.0; 4];
+        let projection = screen_plane(ortho_projection(rect.width, rect.height));
         Self {
             key,
             view_proj: mul(projection, translation),
@@ -104,6 +106,7 @@ impl RecordTarget {
             target_encoding: ColorTransfer::Linear,
             is_layer: true,
             coverage_only: false,
+            scene_underlay: false,
         }
     }
 
@@ -133,12 +136,13 @@ impl RecordTarget {
 
 #[derive(Debug)]
 pub(super) struct LayerDraw {
-    parent: u32,
+    pub(super) parent: u32,
     depths: [usize; 2],
     instance: usize,
     end_instance: usize,
     bounds: Option<Bounds>,
     has_content: bool,
+    mask_clip: Option<u32>,
     pub(super) opacity: f32,
     backing: Option<wgpu::Extent3d>,
     has_backdrop: bool,
@@ -223,6 +227,124 @@ impl LayerGeometry {
     }
 }
 
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use fret_render::ClipBox;
+
+    #[test]
+    fn w2a_isolated_mask_covers_parent_overflow_without_expanding_it() {
+        let root = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let hint = Rect::new(10.0, 10.0, 10.0, 10.0);
+        let mask_hint = Rect::new(12.0, 12.0, 2.0, 2.0);
+        let parent_pixels = PixelRegion {
+            origin: [10, 10],
+            size: [24, 24],
+        };
+        for is_empty in [false, true] {
+            let mut geometry = Geometry::default();
+            geometry.transforms.push(IDENTITY);
+            geometry.push_layer(1.0, BlendMode::SrcOver, hint, root, 0);
+            geometry.emit_pending_layer_composites();
+            geometry.layers.include(Bounds::from_rect(hint));
+            geometry.push_layer(
+                if is_empty { 0.0 } else { 1.0 },
+                BlendMode::DstIn,
+                mask_hint,
+                root,
+                0,
+            );
+            if !is_empty {
+                geometry.emit_pending_layer_composites();
+                geometry.layers.include(root.rect);
+            }
+            geometry.pop_layer().unwrap();
+            geometry
+                .layers
+                .include(Bounds::from_rect(Rect::new(30.0, 30.0, 4.0, 4.0)));
+            geometry.pop_layer().unwrap();
+            geometry.finalize_layers(1.0, [100; 2], 100, None);
+            let mask = &geometry.layers.draws[1];
+            assert_eq!(geometry.layers.draws[0].pixels, Some(parent_pixels));
+            assert_eq!(mask.pixels, Some(parent_pixels));
+            assert_eq!(mask.end_instance, mask.instance + 1);
+        }
+    }
+
+    #[test]
+    fn w2a_empty_root_mask_uses_its_declared_crop_and_keeps_the_ancestor_clip() {
+        let mut geometry = Geometry::default();
+        geometry.transforms.push(IDENTITY);
+        let root = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let clip = geometry.clip_shape(
+            root,
+            ClipBox::rect(Rect::new(20.0, 5.0, 40.0, 20.0)).resolve(None),
+            0,
+            Some(1.0),
+        );
+        geometry.push_layer(
+            0.0,
+            BlendMode::DstIn,
+            Rect::new(10.0, 10.0, 30.0, 15.0),
+            clip,
+            0,
+        );
+        geometry.pop_layer().unwrap();
+        geometry.finalize_layers(1.0, [100; 2], 100, None);
+        assert_eq!(
+            geometry.layers.draws[0].pixels,
+            Some(PixelRegion {
+                origin: [20, 10],
+                size: [20, 15],
+            })
+        );
+        assert_eq!(geometry.gpu_clips.len(), 1);
+    }
+
+    #[test]
+    fn w2a_root_mask_fully_behind_the_near_plane_has_no_crop() {
+        let mut geometry = Geometry::default();
+        let mut perspective = IDENTITY;
+        perspective[0][3] = -0.01;
+        geometry.transforms.extend([IDENTITY, perspective]);
+        let root = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 128.0, 128.0)));
+        geometry.push_layer(
+            0.0,
+            BlendMode::DstIn,
+            Rect::new(101.0, 5.0, 20.0, 16.0),
+            root,
+            1,
+        );
+        geometry.pop_layer().unwrap();
+        geometry.finalize_layers(1.0, [128; 2], 128, None);
+        assert_eq!(geometry.layers.active_count, 0);
+        assert_eq!(geometry.layers.draws[0].pixels, None);
+    }
+
+    #[test]
+    fn w2a_nested_mask_does_not_create_a_destination_in_an_empty_layer() {
+        let mut geometry = Geometry::default();
+        geometry.transforms.push(IDENTITY);
+        let bounds = Rect::new(10.0, 10.0, 20.0, 20.0);
+        let clip = ClipState::new(Bounds::from_rect(bounds));
+        geometry.push_layer(1.0, BlendMode::SrcOver, bounds, clip, 0);
+        geometry.push_layer(1.0, BlendMode::DstIn, bounds, clip, 0);
+        geometry.emit_pending_layer_composites();
+        geometry.layers.include_backdrop(clip.rect);
+        geometry.pop_layer().unwrap();
+        geometry.pop_layer().unwrap();
+        geometry.finalize_layers(1.0, [100; 2], 100, None);
+        assert_eq!(geometry.layers.active_count, 0);
+        assert!(
+            geometry
+                .layers
+                .draws
+                .iter()
+                .all(|draw| draw.pixels.is_none())
+        );
+    }
+}
+
 impl Geometry {
     pub(super) fn push_layer(
         &mut self,
@@ -234,7 +356,7 @@ impl Geometry {
     ) {
         let depths = [self.clips.len(), self.transform_stack.len()];
         let opacity = unit_opacity(opacity);
-        if self.layers.is_hidden() || opacity == 0.0 {
+        if self.layers.is_hidden() || (opacity == 0.0 && blend_mode != BlendMode::DstIn) {
             self.layers.hidden_depths.push(depths);
             return;
         }
@@ -248,6 +370,8 @@ impl Geometry {
             end_instance: 0,
             bounds,
             has_content: false,
+            mask_clip: (blend_mode == BlendMode::DstIn && !clip.rect.is_empty())
+                .then_some(clip.chain),
             opacity,
             backing: None,
             has_backdrop: false,
@@ -266,27 +390,25 @@ impl Geometry {
         let bounds = Rect::default();
         // Emit each enclosing barrier before the first drawable in its layer.
         for index in start..self.layers.count() {
+            let clip = self.layers.draws[index]
+                .mask_clip
+                .map_or(0, |chain| self.materialize_clip(chain));
             let layer = &mut self.layers.draws[index];
             layer.instance = self.instances.len();
             let mut key = BatchKey::quad(Pipeline::Layer(index as u32), 0);
             key.scope = layer.parent;
             self.batcher.push(key, Bounds::from_rect(bounds));
-            // The children already apply inherited clips. The composite uses the viewport clip.
             self.instances.push(&ImageInstance::new(
                 bounds,
                 UiColor::WHITE.modulate_alpha(layer.opacity),
                 UvRect::FULL,
-                0,
+                clip,
                 ImageInstance::ISOLATED_LAYER_FLAGS,
             ));
         }
     }
 
-    pub(super) fn pop_layer(
-        &mut self,
-        frame: &PreparedPass,
-        previous: Option<&LayerState>,
-    ) -> Result<(), RenderError> {
+    pub(super) fn pop_layer(&mut self) -> Result<(), RenderError> {
         if self.layers.depths() != Some([self.clips.len(), self.transform_stack.len()]) {
             return Err(RenderError::UnbalancedDrawList);
         }
@@ -297,6 +419,10 @@ impl Geometry {
             .layers
             .current()
             .ok_or(RenderError::UnbalancedDrawList)?;
+        let dst_in = self.layers.draws[index].blend_mode == BlendMode::DstIn;
+        if dst_in {
+            self.emit_pending_layer_composites();
+        }
         self.layers.scope = self.layers.draws[index].parent;
         if let Some(start) = self.layers.pending_start {
             debug_assert_eq!(index + 1, self.layers.draws.len());
@@ -308,22 +434,55 @@ impl Geometry {
         }
         let layer = &mut self.layers.draws[index];
         layer.end_instance = self.instances.len();
-        if !layer.has_content {
-            return Ok(());
+        let has_backdrop = layer.has_backdrop;
+        let reads_parent = layer.uses_parent_scene();
+        let visible = (!dst_in && layer.has_content)
+            .then_some(layer.bounds)
+            .flatten();
+        if let Some(parent) = self.layers.current() {
+            let parent = &mut self.layers.draws[parent];
+            parent.has_backdrop |= has_backdrop;
+            parent.needs_parent_scene |= reads_parent && parent.blend_mode == BlendMode::SrcOver;
         }
-        layer.pixels = layer
-            .bounds
-            .and_then(|bounds| PixelRegion::crop(bounds, frame));
-        if let Some(pixels) = layer.pixels {
+        if let Some(visible) = visible {
+            self.layers.include(visible);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finalize_layers(
+        &mut self,
+        scale: f32,
+        extent: [u32; 2],
+        max_dimension: u32,
+        previous: Option<&LayerState>,
+    ) {
+        for index in 0..self.layers.count() {
+            let layer = &self.layers.draws[index];
+            let is_mask = layer.blend_mode == BlendMode::DstIn;
+            if is_mask && layer.mask_clip.is_none() {
+                continue;
+            }
+            let pixels = match layer.parent.checked_sub(1) {
+                Some(parent) if is_mask => self.layers.draws[parent as usize].pixels,
+                Some(parent) if self.layers.draws[parent as usize].pixels.is_none() => None,
+                _ if layer.has_content || is_mask => layer
+                    .bounds
+                    .and_then(|bounds| PixelRegion::crop(bounds, scale, extent)),
+                _ => None,
+            };
+            let Some(pixels) = pixels else { continue };
             self.layers.active_count += 1;
-            let rect = pixels.logical(frame.signature.scale);
+            let layer = &mut self.layers.draws[index];
+            layer.pixels = Some(pixels);
             let previous = previous
                 .and_then(|layers| layers.textures.get(index))
                 .and_then(Option::as_ref)
                 .map(|texture| texture.view.texture().size());
-            let backing = bucket_extent(pixels.size, previous, frame.max_texture_dimension);
+            let backing = bucket_extent(pixels.size, previous, max_dimension);
             layer.backing = Some(backing);
-            self.instances.set_bounds(layer.instance, rect);
+            self.instances
+                .set_bounds(layer.instance, pixels.logical(scale));
             self.instances.set_image_uv(
                 layer.instance,
                 UvRect {
@@ -332,17 +491,7 @@ impl Geometry {
                     ..UvRect::FULL
                 },
             );
-            let has_backdrop = layer.has_backdrop;
-            let reads_parent = layer.uses_parent_scene();
-            if let Some(parent) = self.layers.current() {
-                let parent = &mut self.layers.draws[parent];
-                parent.has_backdrop |= has_backdrop;
-                parent.needs_parent_scene |=
-                    reads_parent && parent.blend_mode == BlendMode::SrcOver;
-            }
-            self.layers.include(Bounds::from_rect(rect));
         }
-        Ok(())
     }
 }
 
@@ -351,6 +500,7 @@ pub(super) struct LayerTexture {
     pub(super) view: wgpu::TextureView,
     pub(super) binding: wgpu::BindGroup,
     pub(super) coverage: Option<LayerCoverage>,
+    pub(super) scene_mask_binding: Option<wgpu::BindGroup>,
 }
 
 #[derive(Debug)]
@@ -376,8 +526,13 @@ impl LayerState {
 impl WgpuUiRenderer {
     /// Records isolated-layer and optional backdrop pre-passes before the main UI pass.
     /// Supply the main attachment's physical size and submit the pre-pass and UI in order.
+    /// A `DstIn` layer masks earlier draws across its parent layer's full pixel footprint.
+    /// At the root it masks only its declared bounds plus visible overflow, rounded to pixels.
+    /// Ancestor clips still apply. Transparent source pixels, including an entirely empty mask,
+    /// clear the destination within that footprint.
     /// `source` supplies the preceding scene when any backdrop is visible. With no visible
     /// isolated scopes or backdrop captures, this returns without encoding or allocating resources.
+    /// The root backdrop capture does not invoke render slots or include their draws.
     /// Root custom materials replayed into a backdrop capture also need a pipeline for the
     /// single-sampled, depthless scene color target with the main target's cull mode.
     pub fn prepare_layers(
@@ -407,20 +562,23 @@ impl WgpuUiRenderer {
             .layers
             .as_ref()
             .map_or(0, |layers| layers.textures.len());
-        for index in (0..layer_count).rev() {
+        let mut reallocated = vec![false; layer_count];
+        for index in 0..layer_count {
             let layer = &state.geometry.layers.draws[index];
-            let cache = &mut state.layers.as_mut().expect("layer state").textures[index];
             let Some(pixels) = layer.pixels else {
-                *cache = None;
+                state.layers.as_mut().expect("layer state").textures[index] = None;
                 continue;
             };
             let layer_target = layer_target.ok_or(RenderError::UnsupportedLayerTarget)?;
             self.validate_attachment_size(pixels.size)?;
             let extent = layer.backing.expect("visible layer backing");
-            if cache.as_ref().is_none_or(|old| {
-                old.view.texture().size() != extent
-                    || old.coverage.is_some() != layer.uses_parent_scene()
-            }) {
+            let needs_alloc = state.layers.as_ref().expect("layer state").textures[index]
+                .as_ref()
+                .is_none_or(|old| {
+                    old.view.texture().size() != extent
+                        || old.coverage.is_some() != layer.uses_parent_scene()
+                });
+            if needs_alloc {
                 let texture = attachment_texture(
                     self,
                     "Fret isolated layer",
@@ -464,14 +622,62 @@ impl WgpuUiRenderer {
                     Some(mask) => self.scene_layer_binding([&view, &mask.view, &mask.seed]),
                     None => bind(&view),
                 };
-                *cache = Some(LayerTexture {
+                state.layers.as_mut().expect("layer state").textures[index] = Some(LayerTexture {
                     view,
                     binding,
                     coverage,
+                    scene_mask_binding: None,
                 });
+                reallocated[index] = true;
             }
+            let scene_parent = (layer.blend_mode == BlendMode::DstIn)
+                .then(|| layer.parent.checked_sub(1).map(|parent| parent as usize))
+                .flatten()
+                .filter(|&parent| state.geometry.layers.draws[parent].uses_parent_scene());
+            if let Some(parent) = scene_parent {
+                let layers = state.layers.as_mut().expect("layer state");
+                let needs_binding = reallocated[index]
+                    || reallocated[parent]
+                    || layers.textures[index]
+                        .as_ref()
+                        .expect("allocated mask layer")
+                        .scene_mask_binding
+                        .is_none();
+                if needs_binding {
+                    let binding = {
+                        let mask_view = &layers.textures[index]
+                            .as_ref()
+                            .expect("allocated mask layer")
+                            .view;
+                        let parent_seed = &layers.textures[parent]
+                            .as_ref()
+                            .expect("allocated scene parent layer")
+                            .coverage
+                            .as_ref()
+                            .expect("scene parent coverage")
+                            .seed;
+                        self.scene_mask_binding(mask_view, parent_seed)
+                    };
+                    layers.textures[index]
+                        .as_mut()
+                        .expect("allocated mask layer")
+                        .scene_mask_binding = Some(binding);
+                }
+            } else {
+                state.layers.as_mut().expect("layer state").textures[index]
+                    .as_mut()
+                    .expect("allocated isolated layer")
+                    .scene_mask_binding = None;
+            }
+        }
+        for index in (0..layer_count).rev() {
+            let layer = &state.geometry.layers.draws[index];
+            let Some(pixels) = layer.pixels else {
+                continue;
+            };
             if !layer.has_backdrop {
-                let view = cache
+                let layer_target = layer_target.ok_or(RenderError::UnsupportedLayerTarget)?;
+                let view = state.layers.as_ref().expect("layer state").textures[index]
                     .as_ref()
                     .expect("allocated isolated layer")
                     .view
@@ -532,6 +738,7 @@ impl WgpuUiRenderer {
                         &mask.view,
                         RecordTarget {
                             coverage_only: true,
+                            scene_underlay: false,
                             ..scope.target
                         },
                         LoadOp::Clear(Color::TRANSPARENT),
@@ -590,6 +797,7 @@ impl WgpuUiRenderer {
                             attachment_extent(pixels.size),
                         );
                         child.load = LoadOp::Load;
+                        child.target.scene_underlay = true;
                     }
                     parents.push((scope, id));
                     scope = child;

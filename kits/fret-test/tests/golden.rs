@@ -101,7 +101,12 @@ fn screen_capture_blurs_the_backdrop_of_an_authored_popover() {
     );
     let mut renderer = GoldenRenderer::new().unwrap();
     let offscreen = renderer.capture(&tester, [64, 48]).unwrap();
-    assert_eq!(offscreen.image.pixel(32, 24), Some([0, 0, 0, 255]));
+    // Since W1b, UiSurface::Offscreen blurs earlier paint just like ScreenOverlay.
+    let [r, g, b, a] = offscreen.image.pixel(32, 24).unwrap();
+    assert!(
+        (171..=181).contains(&r) && [g, b, a] == [r, r, 255],
+        "{r},{g},{b},{a}"
+    );
     tester.set_screen_overlay(true);
     tester.pump(Duration::ZERO).unwrap();
     let screen = renderer.capture(&tester, [64, 48]).unwrap();

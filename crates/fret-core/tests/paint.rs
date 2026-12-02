@@ -8,7 +8,7 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
 use fret_core::{DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, UiTree, UiValue};
 use fret_render::{
-    BoxShadow, Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets,
+    BoxShadow, ClipShape, Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets,
     QuadDecoration, QuadPaintId, Rect, TextureId, UvRect,
 };
 
@@ -151,11 +151,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         }),
     );
     let viewport = tree.spawn(
-        NodeKind::Viewport {
-            texture: Some(TextureId(2)),
-            uv: fret_render::UvRect::FULL,
-            interactive: true,
-        },
+        NodeKind::viewport(Some(TextureId(2)), UvRect::FULL, true),
         NodeStyle::default(),
     );
     let custom = tree.spawn(NodeKind::custom(MaterialId(3)), NodeStyle::default());
@@ -190,7 +186,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(list.is_balanced());
     assert!(matches!(list.commands(), [
-        DrawCmd::PushClip(bounds),
+        DrawCmd::PushClip(ClipShape::Box(bounds)),
         DrawCmd::ExternalTexture { texture: TextureId(2), .. },
         DrawCmd::CustomMaterial { material: MaterialId(3), payload, .. },
         DrawCmd::Sprite { paint: Some(paint), tint, .. },
@@ -229,16 +225,8 @@ fn pending_textures_and_materials_keep_the_fallback_and_accept_ready_handles() {
             },
         ),
         (
-            NodeKind::Viewport {
-                texture: None,
-                uv: UvRect::FULL,
-                interactive: true,
-            },
-            NodeKind::Viewport {
-                texture: Some(TextureId(1)),
-                uv: UvRect::FULL,
-                interactive: true,
-            },
+            NodeKind::viewport(None, UvRect::FULL, true),
+            NodeKind::viewport(Some(TextureId(1)), UvRect::FULL, true),
         ),
         (
             NodeKind::custom(MaterialId(0)),
@@ -363,11 +351,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
         NodeStyle::default(),
     );
     let viewport = tree.spawn(
-        NodeKind::Viewport {
-            texture: Some(TextureId(2)),
-            uv: fret_render::UvRect::FULL,
-            interactive: false,
-        },
+        NodeKind::viewport(Some(TextureId(2)), UvRect::FULL, false),
         NodeStyle::default().with(|style| {
             style.opacity = f32::INFINITY;
         }),
@@ -401,7 +385,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::PushLayer { opacity: 0.5, .. },
         DrawCmd::SdfQuad { fill: Color::WHITE, paint: Some(paint), opacity: 1.0, .. },
-        DrawCmd::PushClip(clip),
+        DrawCmd::PushClip(ClipShape::Box(clip)),
         DrawCmd::GlyphRun { color, .. },
         DrawCmd::Sprite { tint: sprite_tint, .. },
         DrawCmd::PopClip,
@@ -494,7 +478,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
         } else {
             assert_eq!(tree.hit_test(root, [40.0, 5.0]), None);
             assert!(matches!(list.commands(), [
-                DrawCmd::PushClip(bounds), DrawCmd::SdfQuad { .. }, DrawCmd::PopClip,
+                DrawCmd::PushClip(ClipShape::Box(bounds)), DrawCmd::SdfQuad { .. }, DrawCmd::PopClip,
             ] if Some(bounds.bounds) == tree.bounds(root)));
         }
     }

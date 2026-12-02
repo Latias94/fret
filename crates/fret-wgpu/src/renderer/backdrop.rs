@@ -316,6 +316,7 @@ pub(super) struct BackdropState {
     pub(super) prefix_materials: FxHashMap<usize, Arc<Material>>,
     seeds: FxHashMap<usize, Seed>,
     captures: Vec<Option<Capture>>,
+    active_count: usize,
     prepass_pins: Vec<Arc<()>>,
     attachment_size: Option<[u32; 2]>,
 }
@@ -345,7 +346,15 @@ impl BackdropState {
         self.reads_root = last_reader.is_some();
         let key = main.backdrop_prefix();
         let end = last_reader.unwrap_or(0);
-        if key == main || end == 0 {
+        let prefix = batches[..end].iter().enumerate().filter(|(_, batch)| {
+            batch.key.scope == 0
+                && match batch.key.pipeline {
+                    Pipeline::RenderSlot(_) => false,
+                    Pipeline::Layer(id) => geometry.layers.draws[id as usize].pixels.is_some(),
+                    _ => true,
+                }
+        });
+        if key == main || prefix.clone().next().is_none() {
             self.prefix_pin = None;
             return Ok(());
         }
@@ -368,11 +377,7 @@ impl BackdropState {
             .pipelines
             .entry(key)
             .or_insert_with(|| renderer.shaders.pipelines(&renderer.device, key));
-        for (index, batch) in batches[..end]
-            .iter()
-            .enumerate()
-            .filter(|(_, batch)| batch.key.scope == 0)
-        {
+        for (index, batch) in prefix {
             match batch.key.pipeline {
                 Pipeline::Layer(id) => {
                     let mode = geometry.layers.draws[id as usize].blend_mode;
@@ -421,8 +426,9 @@ impl BackdropState {
         Ok(())
     }
 
-    pub(super) fn resize(&mut self, count: usize) {
-        self.captures.resize_with(count, || None);
+    pub(super) fn resize(&mut self, slots: usize, active: usize) {
+        self.captures.resize_with(slots, || None);
+        self.active_count = active;
         self.invalidate();
     }
 
@@ -435,7 +441,7 @@ impl BackdropState {
     }
 
     pub(super) fn count(&self) -> usize {
-        self.captures.len()
+        self.active_count
     }
 
     pub(super) fn binding(&self, index: usize) -> &FilterBinding {
@@ -528,11 +534,13 @@ impl BackdropState {
 pub(super) struct BackdropPipelines {
     layout: wgpu::BindGroupLayout,
     scene_textures: wgpu::BindGroupLayout,
+    scene_mask_textures: wgpu::BindGroupLayout,
     copy: wgpu::RenderPipeline,
     reduce: wgpu::RenderPipeline,
     gaussian: wgpu::RenderPipeline,
     composite: FxHashMap<PassTargetKey, LayerBlendPipelines>,
     coverage: Option<wgpu::RenderPipeline>,
+    scene_dst_in: Option<LayerBlendPipelines>,
     scene_layer: FxHashMap<PassTargetKey, LayerBlendPipelines>,
 }
 
@@ -549,16 +557,17 @@ impl BackdropPipelines {
             },
             count: None,
         };
+        let sampler = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Fret backdrop texture layout"),
             entries: &[
                 texture(0),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                sampler,
                 texture(2),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
@@ -581,6 +590,11 @@ impl BackdropPipelines {
             label: Some("Fret scene-backed layer textures"),
             entries: &[texture(0), texture(2), texture(4)],
         });
+        let scene_mask_textures =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Fret scene-backed mask textures"),
+                entries: &[texture(0), sampler, texture(4)],
+            });
         let post = |entry| {
             pipeline(
                 device,
@@ -600,11 +614,13 @@ impl BackdropPipelines {
         Self {
             layout,
             scene_textures,
+            scene_mask_textures,
             copy,
             reduce,
             gaussian,
             composite: FxHashMap::default(),
             coverage: None,
+            scene_dst_in: None,
             scene_layer: FxHashMap::default(),
         }
     }
@@ -620,6 +636,12 @@ impl BackdropPipelines {
 
     pub(super) fn coverage(&self) -> &wgpu::RenderPipeline {
         self.coverage.as_ref().expect("backdrop coverage pipeline")
+    }
+
+    pub(super) fn scene_dst_in(&self) -> &LayerBlendPipelines {
+        self.scene_dst_in
+            .as_ref()
+            .expect("scene-backed DstIn pipeline")
     }
 
     pub(super) fn scene_layer(&self, target: PassTargetKey) -> &LayerBlendPipelines {
@@ -643,6 +665,7 @@ impl WgpuUiRenderer {
             .as_mut()
             .expect("allocated backdrop pipelines");
         if has_scene_layers && pipelines.coverage.is_none() {
+            let isolated = layer_target.expect("isolated backdrop target");
             let layout = self
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -655,13 +678,65 @@ impl WgpuUiRenderer {
                 &layout,
                 self.shaders.external_shader(),
                 "Fret backdrop coverage",
-                layer_target.expect("isolated backdrop target"),
+                isolated,
                 "vs_main",
                 (
                     "fs_backdrop_coverage",
                     Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 ),
             ));
+            let mask_layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Fret scene-backed mask layout"),
+                    bind_group_layouts: &[
+                        Some(&self.frame_layout),
+                        Some(&pipelines.scene_mask_textures),
+                    ],
+                    immediate_size: 0,
+                });
+            let dst_in = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let additive = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            pipelines.scene_dst_in = Some(LayerBlendPipelines {
+                first: pipeline(
+                    &self.device,
+                    &mask_layout,
+                    self.shaders.external_shader(),
+                    "Fret scene-backed DstIn mask",
+                    isolated,
+                    "vs_main",
+                    (
+                        "fs_dst_in",
+                        Some(wgpu::BlendState {
+                            color: dst_in,
+                            alpha: dst_in,
+                        }),
+                    ),
+                ),
+                second: Some(pipeline(
+                    &self.device,
+                    &mask_layout,
+                    self.shaders.external_shader(),
+                    "Fret scene-backed DstIn underlay",
+                    isolated,
+                    "vs_main",
+                    (
+                        "fs_scene_dst_in_underlay",
+                        Some(wgpu::BlendState {
+                            color: additive,
+                            alpha: additive,
+                        }),
+                    ),
+                )),
+            });
         }
         for key in [target, target.backdrop_prefix()]
             .into_iter()
@@ -749,6 +824,36 @@ impl WgpuUiRenderer {
             label: Some("Fret scene-backed layer textures"),
             layout: &pipelines.scene_textures,
             entries: &entries,
+        })
+    }
+
+    pub(super) fn scene_mask_binding(
+        &self,
+        mask: &wgpu::TextureView,
+        underlay: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let pipelines = self
+            .backdrop_pipelines
+            .as_ref()
+            .expect("backdrop pipelines");
+        let sampler = &self.samplers[&TextureSamplerDesc::LINEAR];
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Fret scene-backed mask textures"),
+            layout: &pipelines.scene_mask_textures,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(mask),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(underlay),
+                },
+            ],
         })
     }
 

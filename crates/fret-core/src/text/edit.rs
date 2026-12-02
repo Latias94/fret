@@ -507,7 +507,7 @@ impl UiTree {
         origin: [f32; 2],
         scale: f32,
     ) -> Option<[f32; 2]> {
-        let [x, y] = self.node_inverse(id)?.point(point);
+        let [x, y] = self.layout_point(id, point)?;
         Some([(x - origin[0]) * scale, (y - origin[1]) * scale])
     }
 

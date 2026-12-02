@@ -4,7 +4,7 @@ use fret_core::behaviors::MaterialParam;
 use fret_core::layout::{InlineEdgePrecedence, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiTree};
-use fret_render::UvRect;
+use fret_render::{TextureFit, UvRect};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -23,7 +23,10 @@ use crate::blueprint::{
 };
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
-use crate::motion::{Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
+use crate::motion::{
+    Effect, Effects, Keyframes, TRANSFORM_PROPERTIES, authored_spatial_scalar,
+    authored_transform_number,
+};
 use crate::schema::{edge_targets, property_kind, replacement_for};
 use crate::store::{BindingExpr, DataStore, MountToken};
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
@@ -607,7 +610,8 @@ pub(super) fn kind(tag: &str, button_container: bool) -> NodeKind = {
         tag if !button_container && is_text_tag(tag) => Text(SmolStr::default()),
         "icon" => Icon(empty_icon()),
         "sprite" | "nine_slice" => Sprite { texture: Default::default(), uv: UvRect::FULL, nine_slice: None },
-        "viewport" => Viewport { texture: Default::default(), uv: UvRect::FULL, interactive: false },
+        "viewport" => Viewport { texture: Default::default(), uv: UvRect::FULL, interactive: false, fit: TextureFit::Contain },
+        "render-slot" => RenderSlot { id: 0 },
         "custom" => NodeKind::custom(Default::default()),
         _ => Box,
     }
@@ -634,6 +638,26 @@ pub(super) fn validate_authored_name(
     Ok(())
 }
 
+pub(super) fn validate_render_slot_id(value: &UiValue, span: SourceSpan) -> Result<()> {
+    span.ensure(
+        render_slot_id(value).is_some(),
+        "`render-slot` property `id` requires a u32 integer (0..=4294967295)",
+    )
+}
+
+fn render_slot_id(value: &UiValue) -> Option<u32> {
+    u32::try_from(value.as_i64()?).ok()
+}
+
+pub(crate) fn valid_compositing_binding(name: &str, value: &UiValue, render_slot: bool) -> bool {
+    match name {
+        "id" if render_slot => *value == Null || render_slot_id(value).is_some(),
+        "blend-mode" | "clip-path" | "fit" | "perspective" | "rotate-x" | "rotate-y" | "skew-x"
+        | "skew-y" | "translate-z" => valid_authored_value(name, value),
+        _ => true,
+    }
+}
+
 pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     if let Some(param) = MaterialParam::from_name(name) {
         return param.authored_value(value).is_some();
@@ -641,11 +665,18 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     if *value == Null {
         return true;
     }
+    if let Some(property) = authored_spatial_scalar(name) {
+        return authored_transform_number(property, value).is_some()
+            || name == "rotation"
+                && matches!(value, UiValue::Length(fret_core::layout::Length::Px(px)) if px.is_finite());
+    }
     match name {
         "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
         "pointer-filter" | "scroll-axis" | "box-shadow" | "gradient" | "shadow-blur"
-        | "inset-shadow-blur" => NodeStyle::default().apply_property(name, value),
+        | "inset-shadow-blur" | "blend-mode" | "clip-path" => {
+            NodeStyle::default().apply_property(name, value)
+        }
         "font-features"
         | "font-style"
         | "font-variant-numeric"
@@ -896,10 +927,16 @@ fn refresh_node_with_origin(
         .chain(ordinary.into_iter().rev())
         .chain(quad_properties)
         .map(|(name, prop, seed)| {
-            (
-                name,
-                prop.resolve(store, name == "value" && editing, seed, max_bytes),
-            )
+            let (mut value, expr) =
+                prop.resolve(store, name == "value" && editing, seed, max_bytes);
+            if expr.is_some() && !valid_compositing_binding(name, &value, tag == "render-slot") {
+                value = store
+                    .mount_changes(mount)
+                    .and_then(|active| active.prop(id, name))
+                    .cloned()
+                    .unwrap_or(Null);
+            }
+            (name, (value, expr))
         });
     for (name, (mut value, expr)) in resolved.chain(edges_resolved) {
         if let Some(param) = MaterialParam::from_name(name)

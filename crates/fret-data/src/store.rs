@@ -6,7 +6,7 @@ use crate::{
     expr::{CompiledExpr as Expr, EvalScratch, PathAccess, VectorChannel},
     i18n::Localizer,
     macros::{accessors, data_records},
-    patch::{MountChanges, events::RegisteredEvents},
+    patch::{MountChanges, events::RegisteredEvents, valid_compositing_binding},
     sandbox::{Checked, SandboxLimit},
     value::{
         INPUT_DEVICE_PATH, MountId, PathId, PathInterner, PathKey, PathOrigin,
@@ -1665,6 +1665,15 @@ impl DataStore {
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
                     let mount = self.mounts.get_mut(&binding.owner);
+                    if mount.is_some()
+                        && !valid_compositing_binding(
+                            &binding.prop,
+                            &value,
+                            binding.prop == "id" && matches!(tree.kind(binding.node), Some(NodeKind::RenderSlot { .. })),
+                        )
+                    {
+                        return false;
+                    }
                     let patched = mount.as_deref()
                         .and_then(|mount| mount.changes.patch_quad_shorthand(tree, binding.node, &binding.prop, &value))
                         .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));

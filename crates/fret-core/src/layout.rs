@@ -905,7 +905,7 @@ impl UiTree {
         id: NodeId,
         outer: Rect,
         axes: [bool; 2],
-    ) -> Option<fret_render::ClipShape> {
+    ) -> Option<fret_render::ClipBox> {
         let layout = self.layout.nodes.get(id)?.measured;
         let content = layout.padding + layout.border;
         let border = self
@@ -915,7 +915,7 @@ impl UiTree {
         let insets = [content.left, content.right, content.top, content.bottom];
         let edges = fret_render::BorderWidths(std::array::from_fn(|i| insets[i].max(border.0[i])));
         (edges != border)
-            .then(|| fret_render::ClipShape::padding_box(outer, Default::default(), edges, axes))
+            .then(|| fret_render::ClipBox::padding_box(outer, Default::default(), edges, axes))
     }
 
     /// Margin, border, padding, and content boxes in surface coordinates.
@@ -933,10 +933,10 @@ impl UiTree {
         let world = self.node_to_surface(id)?;
         let [margin, border, padding, content] = boxes.map(|rect| world.bounds(rect));
         Some(BoxModel {
-            margin,
-            border,
-            padding,
-            content,
+            margin: margin?,
+            border: border?,
+            padding: padding?,
+            content: content?,
         })
     }
 }

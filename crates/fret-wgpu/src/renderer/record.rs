@@ -2,23 +2,100 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::{BlendMode, ColorTransfer};
+use fret_render::{BlendMode, ColorTransfer, Homography2d, Rect};
 
 use super::layers::RecordTarget;
 use super::uniforms::Globals;
 use super::{
-    BatchKey, BatchResources, IDENTITY, Matrix, PassTargetKey, RenderError, TextureLease,
-    UiPassState, WgpuUiRenderer, ortho_projection,
+    BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, RenderError, TextureLease,
+    UiPassState, WgpuUiRenderer, mul, ortho_projection,
 };
 use crate::atlas::GlyphPins;
 
+/// Geometry and effective scissor for a caller draw at a render-slot command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderSlotCall {
+    pub id: u32,
+    /// The slot bounds in local draw-list coordinates.
+    pub bounds: Rect,
+    /// Physical `[x, y, width, height]` already set on the pass. For shaped clips this is coarse.
+    pub scissor_px: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RenderSlotEntry {
+    pub(super) id: u32,
+    pub(super) bounds: Rect,
+    pub(super) visible: Bounds,
+    pub(super) clip_rect: Bounds,
+}
+
+impl RenderSlotEntry {
+    fn scissor(
+        self,
+        viewport: [f32; 6],
+        caller: [u32; 4],
+        view_proj: Matrix,
+        transform: Matrix,
+    ) -> Option<[u32; 4]> {
+        let visible = self.visible.as_rect();
+        let [zx, zy, _, zw] = view_proj[2];
+        let projected = if [zx, zy, zw] == [0.0; 3] {
+            Homography2d::from_mat4_z0(view_proj).bounds(visible)?
+        } else {
+            let projected =
+                Homography2d::from_mat4_z0(mul(view_proj, transform)).bounds(self.bounds)?;
+            let mut plane = IDENTITY;
+            if let Some(inverse) = Homography2d::from_mat4_z0(transform).inverse() {
+                let depth = [transform[0][2], transform[1][2], transform[3][2]];
+                for (index, column) in [0, 1, 3].into_iter().zip(inverse.0) {
+                    plane[index][2] = depth.into_iter().zip(column).map(|(a, b)| a * b).sum();
+                }
+                let clip_bounds = if self.visible.is_empty() {
+                    self.clip_rect.as_rect()
+                } else {
+                    visible
+                };
+                match Homography2d::from_mat4_z0(mul(view_proj, plane)).bounds(clip_bounds) {
+                    Some(clip) => projected.intersection(clip)?,
+                    None => projected,
+                }
+            } else {
+                projected
+            }
+        };
+        let [x, y, width, height, ..] = viewport.map(f64::from);
+        let [left, top, right, bottom] = Bounds::from_rect(projected).as_array().map(f64::from);
+        let edge = |value: f64| (value - 0.5).ceil() as u32;
+        let left = edge(x + (1.0 + left) * width * 0.5);
+        let right = edge(x + (1.0 + right) * width * 0.5);
+        let top_px = edge(y + (1.0 - bottom) * height * 0.5);
+        let bottom_px = edge(y + (1.0 - top) * height * 0.5);
+        intersect_scissor(
+            [
+                left,
+                top_px,
+                right.saturating_sub(left),
+                bottom_px.saturating_sub(top_px),
+            ],
+            caller,
+        )
+    }
+}
+
+type RenderSlotCallback<'callback, 'encoder> =
+    dyn FnMut(RenderSlotCall, &mut wgpu::RenderPass<'encoder>) + 'callback;
+
 /// Records one or more surfaces into a caller-owned pass and retains their resources together.
-/// Keep one wrapper alive for the whole pass. Drop it before resuming engine commands.
+/// Keep one wrapper alive for the whole pass. Rebind engine draw state after dropping it.
 #[derive(Debug)]
 pub struct UiRenderPass<'pass, 'encoder> {
     pass: &'pass mut wgpu::RenderPass<'encoder>,
     size: [u32; 2],
     scissor: [u32; 4],
+    viewport: [f32; 6],
+    blend_constant: wgpu::Color,
+    stencil_reference: u32,
     retained: PassResources,
     #[cfg(test)]
     completed_fences: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -43,6 +120,9 @@ impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
             pass,
             size: [width, height],
             scissor: [0, 0, width, height],
+            viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
+            blend_constant: wgpu::Color::TRANSPARENT,
+            stencil_reference: 0,
             retained: PassResources::default(),
             #[cfg(test)]
             completed_fences: None,
@@ -53,6 +133,28 @@ impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
     #[must_use]
     pub fn with_scissor(mut self, scissor: [u32; 4]) -> Self {
         self.scissor = scissor;
+        self
+    }
+
+    /// Supplies the caller's already-set `[x, y, width, height, min_depth, max_depth]`.
+    /// Render-slot scissors are computed in this viewport, which is restored after each callback.
+    #[must_use]
+    pub fn with_viewport(mut self, viewport: [f32; 6]) -> Self {
+        self.viewport = viewport;
+        self
+    }
+
+    /// Supplies a non-default blend constant already set by the caller for slot recording.
+    #[must_use]
+    pub fn with_blend_constant(mut self, color: wgpu::Color) -> Self {
+        self.blend_constant = color;
+        self
+    }
+
+    /// Supplies a non-default stencil reference already set by the caller for slot recording.
+    #[must_use]
+    pub fn with_stencil_reference(mut self, reference: u32) -> Self {
+        self.stencil_reference = reference;
         self
     }
 }
@@ -86,26 +188,27 @@ fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
 
 pub(super) fn screen_projection((width, height): (f32, f32), target: PassTargetKey) -> Matrix {
     let mut projection = ortho_projection(width, height);
-    projection[2] = [0.0; 4];
     projection[3][2] = target.screen_depth();
     projection
 }
 
 impl WgpuUiRenderer {
     /// Records a screen overlay or offscreen surface using its prepared logical extent.
+    /// Render slots are skipped.
     /// Returns [`RenderError::StagingUploadNotSubmitted`] while a staging submission is pending.
     pub fn render_screen(
         &self,
         state: &UiPassState,
         pass: &mut UiRenderPass<'_, '_>,
     ) -> Result<(), RenderError> {
-        self.record(state, pass, None)
+        self.record(state, pass, None, None)
     }
 
     /// Records this state inside the caller's active pass with a caller-provided projection.
     /// For world panels pass the camera projection times view matrix and the actual viewport's
     /// attachment size, which can differ from the panel's local dimensions.
     /// A prepared state can be drawn with several projections in the same submission.
+    /// Render slots are skipped.
     /// Returns [`RenderError::StagingUploadNotSubmitted`] while a staging submission is pending.
     /// Custom hardware scissors require an orthographic 2D viewport.
     pub fn render_with_projection(
@@ -114,7 +217,33 @@ impl WgpuUiRenderer {
         pass: &mut UiRenderPass<'_, '_>,
         projection: Matrix,
     ) -> Result<(), RenderError> {
-        self.record(state, pass, Some(projection))
+        self.record(state, pass, Some(projection), None)
+    }
+
+    /// Records a screen overlay or offscreen surface, invoking the callback at each visible slot.
+    /// The callback sets its own pipeline, bindings, and any draw buffers. Fret restores the
+    /// caller's dynamic state and rebinds its own draw state before continuing. Slots do not
+    /// participate in isolated layers. Root backdrop capture replays Fret batches without
+    /// invoking the callbacks or capturing their draws.
+    pub fn render_screen_with_slots<'encoder>(
+        &self,
+        state: &UiPassState,
+        pass: &mut UiRenderPass<'_, 'encoder>,
+        mut callback: impl FnMut(RenderSlotCall, &mut wgpu::RenderPass<'encoder>),
+    ) -> Result<(), RenderError> {
+        self.record(state, pass, None, Some(&mut callback))
+    }
+
+    /// Like [`Self::render_screen_with_slots`], using an explicit camera or screen projection.
+    /// The world's slot scissor is a conservative attachment bound, not a shaped clip.
+    pub fn render_with_projection_and_slots<'encoder>(
+        &self,
+        state: &UiPassState,
+        pass: &mut UiRenderPass<'_, 'encoder>,
+        projection: Matrix,
+        mut callback: impl FnMut(RenderSlotCall, &mut wgpu::RenderPass<'encoder>),
+    ) -> Result<(), RenderError> {
+        self.record(state, pass, Some(projection), Some(&mut callback))
     }
 
     pub(super) fn check_recording_state(&self, state: &UiPassState) -> Result<(), RenderError> {
@@ -140,11 +269,12 @@ impl WgpuUiRenderer {
         }
     }
 
-    fn record(
+    fn record<'encoder>(
         &self,
         state: &UiPassState,
-        pass: &mut UiRenderPass<'_, '_>,
+        pass: &mut UiRenderPass<'_, 'encoder>,
         projection: Option<Matrix>,
+        callback: Option<&mut RenderSlotCallback<'_, 'encoder>>,
     ) -> Result<(), RenderError> {
         self.check_recording_state(state)?;
         let attachment_size = pass.size;
@@ -169,7 +299,7 @@ impl WgpuUiRenderer {
         }
         self.validate_attachment_size(attachment_size)?;
         let target = RecordTarget::root(state, frame, attachment_size, projection);
-        self.record_batches(state, pass, target, 0..state.resources.len())
+        self.record_batches_with_slots(state, pass, target, 0..state.resources.len(), callback)
     }
 
     pub(super) fn record_batches(
@@ -179,11 +309,23 @@ impl WgpuUiRenderer {
         target: RecordTarget,
         batches: std::ops::Range<usize>,
     ) -> Result<(), RenderError> {
+        self.record_batches_with_slots(state, recording, target, batches, None)
+    }
+
+    fn record_batches_with_slots<'encoder>(
+        &self,
+        state: &UiPassState,
+        recording: &mut UiRenderPass<'_, 'encoder>,
+        target: RecordTarget,
+        batches: std::ops::Range<usize>,
+        mut callback: Option<&mut RenderSlotCallback<'_, 'encoder>>,
+    ) -> Result<(), RenderError> {
         if batches.is_empty() {
             return Ok(());
         }
         let pass = &mut *recording.pass;
         let retained = &mut recording.retained;
+        let viewport = recording.viewport;
         let frame = state.prepared.as_ref().expect("prepared draw batches");
         // Isolated attachments are linear, but their glyph coverage must match the root blend.
         let root_blends_in_srgb = state.target_encoding == ColorTransfer::Srgb
@@ -192,7 +334,7 @@ impl WgpuUiRenderer {
             view_proj: target.view_proj,
             local_transform: IDENTITY,
             viewport_size: frame.viewport_size,
-            attachment_size: target.pixels.size.map(|size| size as f32),
+            attachment_size: [viewport[2], viewport[3]],
             scale_factor: frame.signature.scale,
             hdr_white_scale: target.white_scale(),
             flags: Globals::encode_flags(
@@ -210,20 +352,54 @@ impl WgpuUiRenderer {
         let mut active_transform = None;
         let mut active_pipeline = None;
         let mut active_scissor = recording.scissor;
-        let pipelines = &self.pipelines[&target.key];
+        let pipelines = self.pipelines.get(&target.key);
         let mut index = batches.start;
         while index < batches.end {
             let batch_index = index;
             let batch = &state.geometry.batcher.batches[index];
             let resources = &state.resources[index];
             index = self.next_batch(state, index);
+            if matches!(resources, BatchResources::Inactive) {
+                continue;
+            }
+            if let BatchResources::RenderSlot(id) = *resources {
+                let Some(callback) = callback.as_deref_mut() else {
+                    continue;
+                };
+                let entry = state.geometry.render_slots[id];
+                let transform = state.geometry.transforms[batch.key.transform];
+                let Some(scissor) =
+                    entry.scissor(viewport, recording.scissor, target.view_proj, transform)
+                else {
+                    continue;
+                };
+                let [x, y, width, height] = scissor;
+                pass.set_scissor_rect(x, y, width, height);
+                callback(
+                    RenderSlotCall {
+                        id: entry.id,
+                        bounds: entry.bounds,
+                        scissor_px: scissor,
+                    },
+                    pass,
+                );
+                let [x, y, width, height, min_depth, max_depth] = viewport;
+                pass.set_viewport(x, y, width, height, min_depth, max_depth);
+                let [x, y, width, height] = recording.scissor;
+                pass.set_scissor_rect(x, y, width, height);
+                pass.set_blend_constant(recording.blend_constant);
+                pass.set_stencil_reference(recording.stencil_reference);
+                active_transform = None;
+                active_pipeline = None;
+                active_scissor = recording.scissor;
+                continue;
+            }
             let mut layer_blend = None;
             if let BatchResources::Layer(id) = *resources {
                 let layer = &state.geometry.layers.draws[id];
                 if layer.pixels.is_none() {
                     continue;
                 }
-                // Every layer blend mode contributes the same source-over alpha to coverage.
                 if !target.coverage_only && layer.uses_parent_scene() {
                     layer_blend = Some(
                         self.backdrop_pipelines
@@ -231,7 +407,19 @@ impl WgpuUiRenderer {
                             .expect("backdrop pipelines")
                             .scene_layer(target.key),
                     );
-                } else if !target.coverage_only && layer.blend_mode != BlendMode::SrcOver {
+                } else if target.scene_underlay
+                    && !target.coverage_only
+                    && layer.blend_mode == BlendMode::DstIn
+                {
+                    layer_blend = Some(
+                        self.backdrop_pipelines
+                            .as_ref()
+                            .expect("backdrop pipelines")
+                            .scene_dst_in(),
+                    );
+                } else if layer.blend_mode == BlendMode::DstIn
+                    || !target.coverage_only && layer.blend_mode != BlendMode::SrcOver
+                {
                     layer_blend = Some(&self.layer_pipelines[&(target.key, layer.blend_mode)]);
                 }
             }
@@ -278,6 +466,7 @@ impl WgpuUiRenderer {
                 active_transform = Some(transform);
             }
             if active_pipeline != Some(pipeline) {
+                let pipelines = pipelines.expect("pipelines for a drawable batch");
                 match resources {
                     BatchResources::Quad => pass.set_pipeline(&pipelines[0]),
                     BatchResources::Sprite(texture) | BatchResources::External(texture) => {
@@ -328,6 +517,13 @@ impl WgpuUiRenderer {
                                 .coverage
                                 .as_ref()
                                 .map_or(&layer.binding, |mask| &mask.binding)
+                        } else if target.scene_underlay
+                            && state.geometry.layers.draws[*id].blend_mode == BlendMode::DstIn
+                        {
+                            layer
+                                .scene_mask_binding
+                                .as_ref()
+                                .expect("scene-backed DstIn binding")
                         } else {
                             &layer.binding
                         };
@@ -351,6 +547,7 @@ impl WgpuUiRenderer {
                             }
                         }
                     }
+                    BatchResources::Inactive | BatchResources::RenderSlot(_) => continue,
                 }
                 active_pipeline = Some(pipeline);
             }
@@ -378,6 +575,35 @@ impl WgpuUiRenderer {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w2a_slot_scissor_uses_transformed_bounds_and_restores_caller_extent() {
+    let bounds = Rect::new(4.0, 2.0, 32.0, 40.0);
+    let visible = Bounds::from_rect(Rect::new(12.0, 12.0, 24.0, 20.0));
+    let entry = RenderSlotEntry {
+        id: 7,
+        bounds,
+        visible,
+        clip_rect: visible,
+    };
+    let transform = fret_render::Affine2d::translation([8.0, 10.0]).matrix();
+    let viewport = [10.0, 20.0, 128.0, 128.0, 0.0, 1.0];
+    let caller = [40, 36, 40, 70];
+    assert_eq!(
+        entry.scissor(viewport, caller, ortho_projection(64.0, 64.0), transform),
+        Some([40, 44, 40, 40])
+    );
+    assert_eq!(
+        entry.scissor(
+            viewport,
+            [0, 0, 12, 12],
+            ortho_projection(64.0, 64.0),
+            transform
+        ),
+        None
+    );
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

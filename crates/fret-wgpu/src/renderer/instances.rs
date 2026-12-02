@@ -94,6 +94,7 @@ impl Pipeline {
                 size_of::<ImageInstance>()
             }
             Self::Custom(_) => size_of::<MaterialInstance>(),
+            Self::RenderSlot(_) => 0,
         };
         (bytes / size_of::<Word>()) as u32
     }
@@ -133,6 +134,10 @@ impl Instances {
             .extend_from_slice(cast_slice(std::slice::from_ref(instance)));
     }
 
+    pub fn push_marker(&mut self) {
+        self.offsets.push(self.words.len() as u32);
+    }
+
     pub fn set_bounds(&mut self, index: usize, bounds: Rect) {
         self.words[self.offsets[index] as usize] = bytemuck::cast(bounds);
     }
@@ -162,6 +167,13 @@ impl Instances {
         let mut offset = 0_u32;
         for batch in batches {
             let stride = batch.key.pipeline.words();
+            if stride == 0 {
+                self.batches.push(PackedBatch {
+                    first: 0,
+                    padding: 0,
+                });
+                continue;
+            }
             let first = offset.div_ceil(stride);
             let padding = first * stride - offset;
             self.batches.push(PackedBatch { first, padding });
@@ -185,6 +197,9 @@ impl Instances {
         for (batch, packed) in batches.iter().zip(&self.batches) {
             let padding = packed.padding as usize * size_of::<Word>();
             let stride = batch.key.pipeline.words() as usize * size_of::<Word>();
+            if stride == 0 {
+                continue;
+            }
             let entries = &permutation[batch.start as usize..batch.end as usize];
             let (mut pad, remaining) = target.split_at(padding);
             pad.copy_from_slice(&[0; 80][..padding]);

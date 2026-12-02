@@ -252,6 +252,78 @@ fn check_validates_quad_decoration_syntax_and_exports_its_schema() {
 }
 
 #[test]
+fn check_exports_the_w2a_compositing_schema() {
+    fn named<'a>(items: &'a Value, name: &str) -> &'a Value {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap()
+    }
+
+    let output = run(&[
+        "check",
+        "check/w2a_compositing.fret",
+        "--schema-json",
+        "--deny-warnings",
+    ]);
+    let schema: Value = serde_json::from_str(success(&output)).unwrap();
+    let general = |name| named(&schema["general_props"], name);
+    assert_eq!(general("id")["kind"], "text");
+    assert_eq!(general("clip-path")["kind"], "text");
+    assert_eq!(
+        general("blend-mode")["enum_values"],
+        serde_json::json!([
+            "src-over", "multiply", "screen", "additive", "darken", "lighten", "subtract", "dst-in"
+        ])
+    );
+    for prop in [
+        "skew-x",
+        "skew-y",
+        "rotate-x",
+        "rotate-y",
+        "translate-z",
+        "perspective",
+    ] {
+        assert_eq!(general(prop)["kind"], "scalar", "{prop}");
+    }
+    let tag = |name| named(&schema["tags"], name);
+    let slot = named(&tag("render-slot")["properties"], "id");
+    assert_eq!(slot["kind"], "i64");
+    assert_eq!(slot["required"], true);
+    assert_eq!(
+        named(&tag("viewport")["properties"], "fit")["enum_values"],
+        serde_json::json!(["fill", "contain", "cover"])
+    );
+    let main = named(&schema["templates"], "Main");
+    assert_eq!(main["slots"], serde_json::json!(["overlay"]));
+}
+
+#[test]
+fn check_rejects_invalid_w2a_compositing_and_slot_values() {
+    let output = run(&["check", "check/invalid_w2a_compositing.fret"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{error}");
+    for prop in ["blend-mode", "fit", "clip-path", "translate-z", "rotate-x"] {
+        assert!(
+            error.contains(&format!("invalid value for style property `{prop}`")),
+            "{error}"
+        );
+    }
+    assert!(error.contains("invalid_w2a_compositing.fret:") && error.contains('^'));
+
+    let output = run(&["check", "check/invalid_render_slot.fret"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("`render-slot`") && error.contains("`id`") && error.contains("u32"),
+        "{error}"
+    );
+    assert!(error.contains("invalid_render_slot.fret:") && error.contains('^'));
+}
+
+#[test]
 fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
     for (file, expected) in [
         ("missing_part.fret", "thumb"),

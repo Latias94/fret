@@ -143,7 +143,7 @@ impl OpenerIndex {
                 can_prepare,
             });
             if !is_flow(tag)
-                && let Some(id) = node.text("id").filter(|name| !name.is_empty())
+                && let Some(id) = node.authored_id().filter(|name| !name.is_empty())
             {
                 self.targets.entry(id.into()).or_default().push(index);
             }
@@ -452,7 +452,7 @@ impl Expansion<'_> {
         let Some(links) = scope.theme_links else {
             return Ok(inherited());
         };
-        if node.text("id") == Some(anchor) {
+        if node.authored_id() == Some(anchor) {
             return Ok(inherited());
         }
         if let Some(prepared) = links.resolved.borrow().get(anchor) {

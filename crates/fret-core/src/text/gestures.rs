@@ -176,7 +176,7 @@ impl UiTree {
 
     fn selection_edge(&self, id: NodeId, point: [f32; 2]) -> Option<SelectionEdge> {
         let content = self.content_bounds(id)?;
-        let [x, y] = self.node_inverse(id)?.point(point);
+        let [x, y] = self.layout_point(id, point)?;
         if ![x, y].into_iter().all(f32::is_finite) {
             return None;
         }
@@ -189,7 +189,7 @@ impl UiTree {
             return None;
         }
         Some(SelectionEdge {
-            point: self.node_to_surface(id)?.point(edge),
+            point: self.node_to_surface(id)?.point(edge)?,
             overrun,
         })
     }

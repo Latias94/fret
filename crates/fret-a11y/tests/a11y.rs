@@ -2417,3 +2417,106 @@ fn a_declined_factory_does_not_advance_the_cursor_and_interrupted_grafts_rebuild
         panic!("the accepted update advanced the cursor");
     });
 }
+
+#[test]
+fn perspective_ancestor_projects_child_depth_and_clears_behind_horizon() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let button = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(root, button).unwrap();
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(fret_render::Rect::new(0.0, 0.0, 200.0, 200.0))
+        .unwrap();
+    tree.node_mut(button)
+        .unwrap()
+        .set_bounds(fret_render::Rect::new(60.0, 60.0, 20.0, 20.0))
+        .unwrap();
+    let mut perspective = fret_core::Transform2d {
+        perspective: 100.0,
+        ..Default::default()
+    };
+    tree.node_mut(root)
+        .unwrap()
+        .set_transform(perspective)
+        .unwrap();
+    let mut depth = fret_core::Transform2d {
+        translate_z: 50.0,
+        ..Default::default()
+    };
+    tree.node_mut(button).unwrap().set_transform(depth).unwrap();
+
+    let mut text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let target = GraftTarget {
+        tree_id: TreeId::ROOT,
+        scale: 1.0,
+    };
+    let [initial]: [TreeUpdate; 1] = bridge
+        .update(&tree, root, &mut text, target)
+        .try_into()
+        .unwrap();
+
+    let surface_rect = |update: &TreeUpdate, parent_id, child_id| {
+        let parent_node = node(update, access_id(parent_id));
+        let child_node = node(update, access_id(child_id));
+        let composed = *parent_node
+            .transform()
+            .unwrap_or(&accesskit::Affine::IDENTITY)
+            * *child_node
+                .transform()
+                .unwrap_or(&accesskit::Affine::IDENTITY);
+        let b = child_node.bounds().unwrap();
+        let p0 = composed * accesskit::Point::new(b.x0, b.y0);
+        let p1 = composed * accesskit::Point::new(b.x1, b.y1);
+        [p0.x, p0.y, p1.x - p0.x, p1.y - p0.y]
+    };
+    let projected = surface_rect(&initial, root, button);
+    for (actual, expected) in projected.into_iter().zip([20.0, 20.0, 40.0, 40.0]) {
+        assert!((actual - expected).abs() < 1e-3, "got {projected:?}");
+    }
+
+    // Move button past the camera horizon (z = 101 > perspective 100): bounds must collapse to empty.
+    depth.translate_z = 101.0;
+    tree.node_mut(button).unwrap().set_transform(depth).unwrap();
+    let [behind]: [TreeUpdate; 1] = bridge
+        .update(&tree, root, &mut text, target)
+        .try_into()
+        .unwrap();
+    let behind_bounds = node(&behind, access_id(button)).bounds().unwrap();
+    assert_eq!(
+        (behind_bounds.width(), behind_bounds.height()),
+        (0.0, 0.0),
+        "behind-horizon node must not publish non-empty bounds"
+    );
+
+    // Changing ancestor perspective triggers incremental child update too.
+    depth.translate_z = 50.0;
+    tree.node_mut(button).unwrap().set_transform(depth).unwrap();
+    let _ = bridge.update(&tree, root, &mut text, target);
+    perspective.perspective = 200.0;
+    tree.node_mut(root)
+        .unwrap()
+        .set_transform(perspective)
+        .unwrap();
+    let [rescaled]: [TreeUpdate; 1] = bridge
+        .update(&tree, root, &mut text, target)
+        .try_into()
+        .unwrap();
+    let child_node = node(&rescaled, access_id(button));
+    let child_transform = *child_node
+        .transform()
+        .unwrap_or(&accesskit::Affine::IDENTITY);
+    let b = child_node.bounds().unwrap();
+    let p0 = child_transform * accesskit::Point::new(b.x0, b.y0);
+    let p1 = child_transform * accesskit::Point::new(b.x1, b.y1);
+    // With perspective=200 and z=50, w = 0.75 -> scale = 4/3 around (100, 100).
+    let expected_x = 100.0 + (60.0 - 100.0) / 0.75;
+    let expected_w = 20.0 / 0.75;
+    assert!((p0.x - expected_x).abs() < 1e-2, "got {p0:?}..{p1:?}");
+    assert!(
+        (p1.x - p0.x - expected_w).abs() < 1e-2,
+        "got {p0:?}..{p1:?}"
+    );
+}

@@ -7,22 +7,28 @@ mod batching;
 mod clip;
 pub mod draw_list;
 mod font;
+mod homography;
 mod icon;
 mod quad_shader;
+mod sprite;
 pub mod surface;
 pub mod types;
 mod visual;
 
 pub use batching::{BatchBreakCounts, BatchBreakReason};
-pub use clip::{ClipContour, ClipShape, PixelSnap};
+pub use clip::{
+    ClipBox, ClipContour, ClipPolygon, ClipShape, MAX_CLIP_POLYGON_VERTICES, PixelSnap,
+};
 pub use draw_list::{
-    DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, MaterialPayload,
+    ClipPolygonId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, MaterialPayload,
     QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint, TexturePaintId, TransformId,
     next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
+pub use homography::Homography2d;
 pub use icon::{Icon, IconId, IconPath, IconStyle, StrokeLineCap, StrokeLineJoin};
 pub use quad_shader::{FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE};
+pub use sprite::{AlphaHitMask, map_sprite_local_to_uv};
 pub use surface::UiSurface;
 pub use types::{
     Affine2d, AlphaMode, BorderWidths, Color, ColorTransfer, Corners, GlyphKey, MaterialId,

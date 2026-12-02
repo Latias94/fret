@@ -1,3 +1,5 @@
+use fret_render::ClipBox;
+
 use super::*;
 
 #[test]
@@ -348,9 +350,9 @@ fn unscaled_asymmetric_padding_clip_matches_the_painted_edge_alpha() {
         },
     );
     let other = bounds.translated([0.0, 48.0]);
-    let shape = ClipShape::padding_box(other, corners, border, [true; 2]);
+    let shape = ClipBox::padding_box(other, corners, border, [true; 2]);
     assert!(shape.resolve(None).outer_boundary().is_none());
-    list.push(DrawCmd::PushClip(shape));
+    list.push(DrawCmd::PushClip(ClipShape::Box(shape)));
     solid_material(&mut list, material, other, Color::WHITE, 1.0);
     list.push(DrawCmd::PopClip);
     let mut state = renderer.create_pass_state();
@@ -381,7 +383,7 @@ fn deductions_below_binary16_precision_still_select_the_inset_contour() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let k = 2.0_f32.powi(-26);
-    let shape = ClipShape::padding_box(
+    let shape = ClipBox::padding_box(
         Rect::new(0.0, 0.0, 16.0 * k, 16.0 * k),
         Corners {
             top_left: 8.0 * k,
@@ -399,7 +401,7 @@ fn deductions_below_binary16_precision_still_select_the_inset_contour() {
     transform[1][1] = 4.0 / k;
     let mut list = DrawList::new();
     list.push_transform(transform);
-    list.push(DrawCmd::PushClip(shape));
+    list.push(DrawCmd::PushClip(ClipShape::Box(shape)));
     list.push(DrawCmd::PopTransform);
     list.push(quad(Rect::new(0.0, 0.0, 64.0, 64.0), Color::WHITE));
     list.push(DrawCmd::PopClip);
@@ -429,7 +431,7 @@ fn thin_elliptical_padding_radius_survives_axis_scaling() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let bounds = Rect::new(8.0, 0.0, 2048.0, 16.0);
-    let shape = ClipShape::padding_box(
+    let shape = ClipBox::padding_box(
         bounds,
         Corners {
             top_left: 5.0 + 1.0 / 1024.0,
@@ -443,7 +445,7 @@ fn thin_elliptical_padding_radius_survives_axis_scaling() {
     transform[3][1] = 16.0 - 5.0 * 4096.0;
     let mut list = DrawList::new();
     list.push_transform(transform);
-    list.push(DrawCmd::PushClip(shape));
+    list.push(DrawCmd::PushClip(ClipShape::Box(shape)));
     list.push(DrawCmd::PopTransform);
     list.push(quad(Rect::new(0.0, 0.0, 32.0, 32.0), Color::WHITE));
     list.push(DrawCmd::PopClip);
@@ -766,11 +768,7 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
         (
             68,
             68,
-            NodeKind::Viewport {
-                texture: Some(id),
-                uv: UvRect::FULL,
-                interactive: false,
-            },
+            NodeKind::viewport(Some(id), UvRect::FULL, false),
             BLUE,
         ),
     ] {

@@ -565,7 +565,7 @@ impl UiTree {
                     }
                 }
                 NodeKind::Sprite { .. } => R::Image,
-                NodeKind::Viewport { .. } => R::Viewport,
+                NodeKind::Viewport { .. } | NodeKind::RenderSlot { .. } => R::Viewport,
                 NodeKind::Custom { .. } => R::Custom,
             };
         }

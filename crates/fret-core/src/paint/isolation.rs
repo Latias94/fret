@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, ops::Range};
 
-use fret_render::{Affine2d, Rect};
+use fret_render::Rect;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -10,18 +10,18 @@ use super::{
     PaintNode, PaintOverlay, icon_paint_bounds, overlay_bounds, paint_opacity, paints_backdrop,
     paints_quad, quad_outset,
 };
-use crate::{NodeId, NodeKind, UiTree};
+use crate::{NodeId, NodeKind, UiTree, spatial::TransformSpace};
 
 const INLINE_SIBLINGS: usize = 8;
-type ClipSpace = (Option<Rect>, Affine2d);
+type ClipSpace = (Option<Rect>, TransformSpace);
 type SpatialPaint<'a> = (bool, Option<&'a dyn PaintOverlay>);
 
 #[derive(Debug)]
 struct PendingFootprint {
     index: usize,
     bounds: Rect,
-    world: Affine2d,
-    child_world: Affine2d,
+    world: TransformSpace,
+    child_world: TransformSpace,
     children: Option<Rect>,
 }
 
@@ -96,7 +96,7 @@ impl Footprints {
         tree: &UiTree,
         order: &[PaintNode],
         mut index: usize,
-        parent: (Rect, Affine2d),
+        parent: (Rect, TransformSpace),
         spatial: SpatialPaint<'_>,
     ) -> Option<Rect> {
         loop {
@@ -111,7 +111,7 @@ impl Footprints {
                 && let Some(bounds) = node.rect(tree, Some([parent_bounds.x, parent_bounds.y]))
             {
                 let world = if spatial.0 {
-                    tree.affine_for_bounds(node.id, bounds)
+                    tree.space_for_bounds(node.id, bounds)
                         .map_or(parent_world, |local| parent_world.compose(local))
                 } else {
                     parent_world
@@ -164,7 +164,7 @@ impl Footprints {
 fn node_footprint(
     tree: &UiTree,
     id: NodeId,
-    (bounds, world): (Rect, Affine2d),
+    (bounds, world): (Rect, TransformSpace),
     mut children: Option<Rect>,
     (has_transforms, overlay): SpatialPaint<'_>,
 ) -> Option<Rect> {
@@ -172,51 +172,65 @@ fn node_footprint(
         && let Some(shape) = tree.child_clip_shape(id, bounds)
         && (!has_transforms || tree.screen_snap(id).is_none())
     {
-        let contour = shape.resolve(tree.clip_snap(id, world));
-        children = (!contour.is_empty())
-            .then(|| contour.coarse_bounds(world))
+        let contour = shape.resolve(tree.space_snap(id, world));
+        children = world
+            .contour_bounds(contour)
             .and_then(|clip| rect.intersection(clip));
     }
-    self_paint(tree, id, bounds, world)
+    let footprint = self_paint(tree, id, bounds, world)
         .into_iter()
-        .chain([overlay_bounds(overlay, id, bounds).map(|rect| world.bounds(rect))])
-        .fold(children, union)
-        .filter(|&rect| has_area(rect))
+        .chain([overlay_bounds(overlay, id, bounds).and_then(|rect| world.bounds(rect))])
+        .fold(children, union)?;
+    let footprint = if let Some(path) = tree.styles.clip_paths.get(id) {
+        let polygon = path.resolve(bounds)?;
+        footprint.intersection(world.contour_bounds(polygon.contour())?)?
+    } else {
+        footprint
+    };
+    has_area(footprint).then_some(footprint)
 }
 
-fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: Affine2d) -> [Option<Rect>; 3] {
+fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) -> [Option<Rect>; 3] {
     if !has_area(bounds) {
         return [None; 3];
     }
     let style = super::PaintStyle::new(tree, id);
-    let pixel_snap = tree.clip_snap(id, world);
+    let pixel_snap = tree.space_snap(id, world);
     let snap = |rect: Rect| pixel_snap.map_or(rect, |snap| snap.rect(rect));
     let project = |rect| world.bounds(rect);
-    let quad = paints_quad(&style)
-        .then(|| project(snap(bounds).outset(Default::default(), quad_outset(&style))));
+    let quad = if paints_quad(&style) {
+        project(snap(bounds).outset(Default::default(), quad_outset(&style)))
+    } else {
+        None
+    };
     // Text uses its layout box. The renderer accounts for rasterized glyph extents.
     let content = match &tree.kinds[id] {
         NodeKind::Text(text)
             if style.visual.text_color.a > 0.0
                 && (!text.is_empty() || tree.text_edit(id).is_some()) =>
         {
-            Some(project(bounds))
+            project(bounds)
         }
-        NodeKind::RichText(text) if !text.text.is_empty() => Some(project(bounds)),
+        NodeKind::RichText(text) if !text.text.is_empty() => project(bounds),
         NodeKind::Icon(icon) if !icon.paths().is_empty() && style.visual.text_color.a > 0.0 => {
             icon_paint_bounds(tree, id, icon, world)
         }
-        NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => Some(project(snap(bounds))),
+        NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => project(snap(bounds)),
         NodeKind::Viewport {
             texture: Some(texture),
             ..
-        } if texture.0 != 0 && style.visual.tint.a > 0.0 => Some(project(snap(
-            tree.viewport_content_rect(id).unwrap_or(bounds),
-        ))),
-        NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(project(bounds)),
+        } if texture.0 != 0 && style.visual.tint.a > 0.0 => tree
+            .viewport_paint_rect(id, bounds)
+            .and_then(|rect| project(snap(rect))),
+        NodeKind::RenderSlot { .. } => project(bounds),
+        NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => project(bounds),
         _ => None,
     };
-    let backdrop = paints_backdrop(tree, id, style.backdrop_blur).then(|| project(snap(bounds)));
+    let backdrop = if paints_backdrop(tree, id, style.backdrop_blur) {
+        project(snap(bounds))
+    } else {
+        None
+    };
     [quad, content, backdrop].map(|rect| rect.filter(|&rect| has_area(rect)))
 }
 

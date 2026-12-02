@@ -157,8 +157,9 @@ fn text_glyphs_with_clip(
         .filter_map(move |(cmd, world)| {
             let (start, count, color) = match cmd {
                 DrawCmd::PushClip(shape) => {
-                    let bounds = shape
-                        .resolve(PixelSnap::new(SCALE, world))
+                    let bounds = list
+                        .resolve_clip(*shape, PixelSnap::new(SCALE, world))
+                        .unwrap()
                         .coarse_bounds(world);
                     clips.push(clips.last().map_or(bounds, |parent| {
                         parent.intersection(bounds).unwrap_or_default()

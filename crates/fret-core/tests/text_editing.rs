@@ -162,7 +162,7 @@ fn long_single_line_input_clips_glyphs_and_reveals_its_caret_at_both_edges() {
         &mut draw,
     );
     assert!(
-        matches!(draw.commands().first(), Some(DrawCmd::PushClip(clip)) if clip.bounds == tree.bounds(field).unwrap())
+        matches!(draw.commands().first(), Some(DrawCmd::PushClip(fret_render::ClipShape::Box(clip))) if clip.bounds == tree.bounds(field).unwrap())
     );
     assert!(draw.glyphs()[0].x < -100.0);
 

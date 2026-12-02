@@ -23,7 +23,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 
 fn pad_projected_vertex(base: FretVertex) -> FretVertex {
     let w = base.position.w;
-    if w <= 0.0 { return base; }
+    if w <= 0.0 || base.surface_position.w <= FRET_MIN_SURFACE_W { return base; }
     let axis_x = fret_globals.view_proj * fret_globals.local_transform[0];
     let axis_y = fret_globals.view_proj * fret_globals.local_transform[1];
     let ndc = base.position.xy / w;
@@ -45,7 +45,7 @@ fn pad_projected_vertex(base: FretVertex) -> FretVertex {
     let point = base.point + clamp(step * (w / factor), -max_pad, max_pad);
     let surface = fret_globals.local_transform * vec4<f32>(point, 0.0, 1.0);
     let position = fret_globals.view_proj * surface;
-    if position.w > 0.0 && all(abs(position) <= vec4<f32>(3.4e38)) {
+    if position.w > 0.0 && surface.w > FRET_MIN_SURFACE_W && all(abs(position) <= vec4<f32>(3.4e38)) {
         return FretVertex(position, point, base.unit, surface, base.instance);
     }
     return base;

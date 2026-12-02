@@ -1,0 +1,46 @@
+extern "graphics.slot" int
+extern "graphics.clip" string
+extern "graphics.fit" string
+extern "graphics.depth" length
+
+keyframes lean {
+    at 0 {
+        skew-x 0
+        skew-y 0
+        rotate-x 0
+        rotate-y 0
+        translate-z "-16px"
+        perspective "400px"
+    }
+    at 1 {
+        skew-x "12deg"
+        skew-y -0.1
+        rotate-x "0.3rad"
+        rotate-y -0.4
+        translate-z "16px"
+        perspective "800px"
+    }
+}
+
+style ".projected" {
+    animation lean "1s"
+    blend-mode lighten
+    clip-path "polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%)"
+}
+
+template Preview {
+    param slot_id: int
+    param mask: string
+    render-slot id="{slot_id}" key=external clip-path="{mask}" ...rest
+}
+
+template Main {
+    box class=projected
+    box blend-mode=darken clip-path=none
+    box blend-mode=subtract translate-z="{graphics.depth}"
+    box blend-mode=dst-in
+    viewport fit="{graphics.fit}"
+    render-slot id=4294967295
+    use Preview id=preview slot_id="{graphics.slot}" mask="{graphics.clip}"
+    host_slot id=overlay
+}

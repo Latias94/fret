@@ -304,6 +304,8 @@ macro_rules! motion_properties {
                     ($(Self::$color)|*, _) => None,
                     (Self::Opacity, UiValue::Null) => Some(scalar(1.0)),
                     (_, UiValue::Null) if self.spatial() => Some(self.transform(&mut Transform2d::default())?.read()),
+                    (Self::Rotation | Self::SkewX | Self::SkewY | Self::RotateX | Self::RotateY, UiValue::Str(angle)) =>
+                        angle_radians(angle).map(scalar),
                     _ => value.pixel_scalar().map(scalar),
                 }
             }
@@ -321,9 +323,15 @@ motion_properties! {
     spatial {
         TranslateX: translate[0] => "translate-x",
         TranslateY: translate[1] => "translate-y",
+        TranslateZ: translate_z => "translate-z",
         ScaleX: scale[0] => "scale-x",
         ScaleY: scale[1] => "scale-y",
         Rotation: rotation => "rotation",
+        SkewX: skew[0] => "skew-x",
+        SkewY: skew[1] => "skew-y",
+        RotateX: rotate_x => "rotate-x",
+        RotateY: rotate_y => "rotate-y",
+        Perspective: perspective => "perspective",
         OriginX: origin[0] => "origin-x",
         OriginY: origin[1] => "origin-y",
     }
@@ -340,6 +348,15 @@ motion_properties! {
         InsetShadowSpread: Spread, true => "inset-shadow-spread",
         InsetShadowColor: Color, true => "inset-shadow-color",
     }
+}
+
+fn angle_radians(text: &str) -> Option<f32> {
+    let radians = if let Some(degrees) = text.strip_suffix("deg") {
+        degrees.parse::<f32>().ok()?.to_radians()
+    } else {
+        text.strip_suffix("rad")?.parse().ok()?
+    };
+    radians.is_finite().then_some(radians)
 }
 
 impl MotionProperty {

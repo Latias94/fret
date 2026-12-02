@@ -43,6 +43,11 @@ impl Bounds {
         [self.min[0], self.min[1], self.max[0], self.max[1]]
     }
 
+    pub fn as_rect(self) -> Rect {
+        let [x, y, right, bottom] = self.as_array();
+        Rect::new(x, y, right - x, bottom - y)
+    }
+
     fn overlaps(self, other: Self) -> bool {
         // The tree only indexes and queries nonempty bounds.
         self.min[0] < other.max[0]
@@ -113,6 +118,7 @@ pub(crate) enum Pipeline {
     Backdrop(u32),
     Custom(u32),
     Layer(u32),
+    RenderSlot(u32),
 }
 
 impl Pipeline {
@@ -419,7 +425,10 @@ impl BatchKey {
             transform,
             scissor: None,
             vertex_count: 4,
-            barrier: matches!(pipeline, Pipeline::Backdrop(_) | Pipeline::Layer(_)),
+            barrier: matches!(
+                pipeline,
+                Pipeline::Backdrop(_) | Pipeline::Layer(_) | Pipeline::RenderSlot(_)
+            ),
         }
     }
 

@@ -1,5 +1,7 @@
 use super::*;
-use fret_render::BlendMode;
+use fret_render::{
+    BlendMode, Gradient, GradientColorSpace, GradientStop, Icon, IconPath, IconStyle, Isolation,
+};
 use fret_wgpu::BackdropSource;
 
 fn group(list: &mut DrawList, opacity: f32, blend_mode: BlendMode, bounds: Rect) {
@@ -267,6 +269,186 @@ fn blend_layers_use_premultiplied_source_and_destination_alpha() {
         let [r, g, b] = rgb.map(|c: f32| (c * 255.0).round() as u8);
         close_pixel(at(&pixels, i as u32 * 24 + 10, 16), [r, g, b, 159]);
     }
+}
+
+#[test]
+fn fixed_layer_blends_handle_translucent_overlap_and_transparent_texels() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let dest = Color::from_linear(0.25, 0.75, 0.5, 0.5);
+    let source = Color::from_linear(0.75, 0.25, 0.5, 0.5);
+    let cases = [
+        (BlendMode::Darken, [32, 16, 32, 159], [0, 0, 0, 64]),
+        (BlendMode::Lighten, [48, 96, 64, 159], [48, 16, 32, 64]),
+        (BlendMode::Subtract, [0, 80, 32, 128], [0; 4]),
+        (BlendMode::DstIn, [8, 24, 16, 32], [0; 4]),
+    ];
+    for (index, (mode, _, _)) in cases.into_iter().enumerate() {
+        let x = 8.0 + index as f32 * 28.0;
+        list.push(quad(Rect::new(x, 4.0, 20.0, 60.0), dest));
+        group(&mut list, 0.5, mode, Rect::new(x, 12.0, 20.0, 72.0));
+        list.push(quad(Rect::new(x, 28.0, 20.0, 56.0), source));
+        list.push(DrawCmd::PopLayer);
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    for (index, (mode, in_overlap, source_only)) in cases.into_iter().enumerate() {
+        let x = 18 + index as u32 * 28;
+        for (y, expected) in [
+            (8, [32, 96, 64, 128]),
+            (
+                20,
+                if mode == BlendMode::DstIn {
+                    [0; 4]
+                } else {
+                    [32, 96, 64, 128]
+                },
+            ),
+            (40, in_overlap),
+            (72, source_only),
+        ] {
+            let actual = at(&pixels, x, y);
+            assert!(
+                actual
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+                "{mode:?} at ({x}, {y}): got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn isolated_gradient_and_icon_masks_cut_out_a_card_and_its_children_without_masking_siblings() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32))
+        .unwrap();
+    let colored = |color| NodeStyle::default().with(|style| style.background = color);
+    spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::Box,
+        Rect::new(8.0, 12.0, 112.0, 20.0),
+        colored(BLUE),
+    );
+    let card_bounds = Rect::new(16.0, 20.0, 96.0, 72.0);
+    let card = spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::Box,
+        card_bounds,
+        colored(RED).with(|style| style.isolation = Isolation::Isolate),
+    );
+    for (bounds, color) in [
+        (Rect::new(20.0, 36.0, 52.0, 28.0), GREEN),
+        (Rect::new(60.0, 44.0, 48.0, 20.0), BLUE),
+    ] {
+        spawn_bounded_child(&mut tree, card, NodeKind::Box, bounds, colored(color));
+    }
+    let label = spawn_bounded_child(
+        &mut tree,
+        card,
+        NodeKind::Text("XXXXX".into()),
+        Rect::new(24.0, 70.0, 80.0, 20.0),
+        NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+    );
+    tree.node_mut(label)
+        .unwrap()
+        .set_text_style(Some(TextStyle::default().with(|style| {
+            style.font_family = "Ahem".into();
+            style.font_size = Length::Px(16.0);
+        })))
+        .unwrap();
+    let mask_tint = Color::from_linear(1.0, 0.0, 1.0, 1.0);
+    let mask = spawn_bounded_child(
+        &mut tree,
+        card,
+        NodeKind::Box,
+        card_bounds,
+        NodeStyle::default().with(|style| {
+            style.blend_mode = BlendMode::DstIn;
+            style.decoration = Some(QuadDecoration {
+                gradient: Some(Gradient::Linear {
+                    angle: 0.0,
+                    stops: [(0.25, mask_tint), (0.75, Color::TRANSPARENT)]
+                        .map(|(offset, color)| GradientStop { offset, color })
+                        .into_iter()
+                        .collect(),
+                    color_space: GradientColorSpace::Linear,
+                }),
+                ..Default::default()
+            });
+        }),
+    );
+    spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::Box,
+        Rect::new(92.0, 57.0, 12.0, 8.0),
+        colored(Color::WHITE),
+    );
+
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    let mut list = DrawList::new();
+    let mut paint = PaintCache::new();
+    let mut capture = |tree: &UiTree| {
+        extract_draw_list(tree, root, &mut text, &mut paint, 1.0, &mut list);
+        renderer
+            .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+            .unwrap();
+        assert_eq!(state.layer_count(), 2);
+        read_layers(&device, &queue, &renderer, &mut state, TARGET)
+    };
+    let pixels = capture(&tree);
+    close_pixel(at(&pixels, 32, 34), [255, 0, 0, 255]);
+    close_pixel(at(&pixels, 32, 46), [0, 255, 0, 255]);
+    close_pixel(at(&pixels, 64, 38), [0, 125, 0, 125]);
+    close_pixel(at(&pixels, 64, 50), [0, 0, 125, 125]);
+    close_pixel(at(&pixels, 64, 30), [125, 0, 130, 255]);
+    assert_eq!(at(&pixels, 96, 30), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 96, 50), [0; 4]);
+    assert_eq!(at(&pixels, 96, 60), [255; 4]);
+    for (x, expected) in [(32, 255), (64, 125)] {
+        assert!(
+            (70..90).any(|y| {
+                at(&pixels, x, y)
+                    .into_iter()
+                    .all(|channel| channel.abs_diff(expected) <= 2)
+            }),
+            "missing glyph with masked alpha {expected} at x={x}"
+        );
+    }
+    assert!((70..90).all(|y| at(&pixels, 96, y) == [0; 4]));
+
+    let icon = Icon::new([IconPath::new("M0 0H56V72H0Z", IconStyle::Fill)])
+        .with_view_box(Rect::new(0.0, 0.0, 96.0, 72.0));
+    let mut mask = tree.node_mut(mask).unwrap();
+    mask.set_kind(NodeKind::Icon(icon)).unwrap();
+    mask.edit_style(|style| {
+        style.decoration = None;
+        style.text_color = mask_tint;
+    })
+    .unwrap();
+    let pixels = capture(&tree);
+    close_pixel(at(&pixels, 32, 46), [0, 255, 0, 255]);
+    close_pixel(at(&pixels, 64, 50), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 80, 50), [0; 4]);
+    assert_eq!(at(&pixels, 96, 30), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 96, 60), [255; 4]);
+    assert!((70..90).any(|y| at(&pixels, 32, y) == [255; 4]));
+    assert!((70..90).all(|y| at(&pixels, 96, y) == [0; 4]));
 }
 
 #[test]
@@ -940,4 +1122,98 @@ fn hdr_white_scale_works_in_rgb10a2_and_optional_float32_targets() {
     });
     let pixels: Vec<[f32; 4]> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     assert_eq!(pixels[(SIDE * 16 + 16) as usize], [1.0, 0.5, 0.0, 1.0]);
+}
+
+#[test]
+fn skipped_inactive_mask_backdrop_does_not_misindex_root_backdrop() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let full = Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32);
+    list.push(quad(Rect::new(0.0, 0.0, 64.0, SIDE as f32), Color::WHITE));
+    list.push(quad(Rect::new(64.0, 0.0, 64.0, SIDE as f32), Color::BLACK));
+
+    // Empty isolated parent whose only child is a DstIn mask containing a backdrop-blur.
+    // Both layers are inactive (no destination content in parent), skipping backdrop ID 0.
+    let panel = Rect::new(8.0, 8.0, 32.0, 32.0);
+    group(&mut list, 1.0, BlendMode::SrcOver, panel);
+    group(&mut list, 1.0, BlendMode::DstIn, panel);
+    list.push(DrawCmd::BackdropBlur {
+        bounds: panel,
+        corners: Corners::default(),
+        radius: 4.0,
+        opacity: 1.0,
+    });
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopLayer);
+
+    // Visible root backdrop gets ID 1; prepare_layers must not panic indexing captures[1].
+    list.push(DrawCmd::BackdropBlur {
+        bounds: Rect::new(48.0, 32.0, 32.0, 32.0),
+        corners: Corners::default(),
+        radius: 6.0,
+        opacity: 1.0,
+    });
+    let _ = full;
+
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(state.backdrop_count(), 1);
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    let blurred = at(&pixels, 64, 48);
+    assert!(
+        blurred[0] > 40 && blurred[0] < 220 && blurred[3] == 255,
+        "expected blurred gray across the black/white seam, got {blurred:?}"
+    );
+}
+
+#[test]
+fn dst_in_mask_inside_backdrop_layer_preserves_opaque_parent_scene() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    // Opaque blue parent background.
+    list.push(quad(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32), BLUE));
+
+    // Card 1: backdrop-blur + red content masked by an entirely empty (zero-alpha) DstIn mask.
+    // Must leave the opaque blue parent background untouched (zero transparent hole).
+    let card_zero = Rect::new(16.0, 16.0, 36.0, 36.0);
+    group(&mut list, 1.0, BlendMode::SrcOver, card_zero);
+    list.push(DrawCmd::BackdropBlur {
+        bounds: card_zero,
+        corners: Corners::default(),
+        radius: 4.0,
+        opacity: 1.0,
+    });
+    list.push(quad(card_zero, RED));
+    group(&mut list, 1.0, BlendMode::DstIn, card_zero);
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopLayer);
+
+    // Card 2: backdrop-blur + red content masked on only its left half.
+    // Left half stays red; right half restores opaque blue background.
+    let card_half = Rect::new(68.0, 16.0, 40.0, 36.0);
+    group(&mut list, 1.0, BlendMode::SrcOver, card_half);
+    list.push(DrawCmd::BackdropBlur {
+        bounds: card_half,
+        corners: Corners::default(),
+        radius: 4.0,
+        opacity: 1.0,
+    });
+    list.push(quad(card_half, RED));
+    group(&mut list, 1.0, BlendMode::DstIn, card_half);
+    list.push(quad(Rect::new(68.0, 16.0, 20.0, 36.0), Color::WHITE));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopLayer);
+
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    assert_eq!(at(&pixels, 34, 34), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 76, 34), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 98, 34), [0, 0, 255, 255]);
 }

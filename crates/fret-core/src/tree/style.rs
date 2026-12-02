@@ -1,7 +1,10 @@
 //! Authored style values and the retained columns used by layout, paint, and input.
 
 use bitflags::bitflags;
-use fret_render::{BlendMode, BorderWidths, Color, Corners, Isolation, QuadDecoration};
+use fret_render::{
+    BlendMode, BorderWidths, ClipPolygon, Color, Corners, Isolation, MAX_CLIP_POLYGON_VERTICES,
+    QuadDecoration, Rect,
+};
 use slotmap::SparseSecondaryMap;
 
 use crate::layout::{
@@ -21,6 +24,79 @@ pub(crate) use decoration::{
     ShadowField, ShadowProperty, ShadowValue, edit_decoration, edit_shadow, has_primary_shadow,
     primary_shadow, remove_primary_shadow,
 };
+
+/// An ordered convex polygon in distances from the node's untransformed top-left corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipPath {
+    points: [[Length; 2]; MAX_CLIP_POLYGON_VERTICES],
+    len: u8,
+}
+
+impl ClipPath {
+    /// Accepts three to eight strictly convex points in either winding, using percentages or pixels.
+    /// Mixed units are checked in a 100-by-100 reference box and again at the actual layout size.
+    pub fn polygon(points: &[[Length; 2]]) -> Option<Self> {
+        if !(3..=MAX_CLIP_POLYGON_VERTICES).contains(&points.len())
+            || !points.iter().flatten().all(|length| {
+                matches!(length, Length::Px(value) | Length::Percent(value) if value.is_finite())
+            })
+        {
+            return None;
+        }
+        let mut path = Self {
+            points: [[Length::Auto; 2]; MAX_CLIP_POLYGON_VERTICES],
+            len: points.len() as u8,
+        };
+        path.points[..points.len()].copy_from_slice(points);
+        path.resolve(Rect::new(0.0, 0.0, 100.0, 100.0))?;
+        Some(path)
+    }
+
+    /// Parses `none` or `polygon(x y, ...)`. The outer `None` denotes invalid syntax or geometry.
+    pub fn parse(text: &str) -> Option<Option<Self>> {
+        let text = text.trim();
+        if text == "none" {
+            return Some(None);
+        }
+        let coordinate = |text: &str| {
+            if let Some(value) = text.strip_suffix('%') {
+                Some(Length::Percent(value.parse().ok()?))
+            } else {
+                Some(Length::Px(text.strip_suffix("px")?.parse().ok()?))
+            }
+        };
+        let mut points = [[Length::Auto; 2]; MAX_CLIP_POLYGON_VERTICES];
+        let mut len = 0;
+        for pair in text.strip_prefix("polygon(")?.strip_suffix(')')?.split(',') {
+            let mut axes = pair.split_whitespace();
+            *points.get_mut(len)? = [coordinate(axes.next()?)?, coordinate(axes.next()?)?];
+            if axes.next().is_some() {
+                return None;
+            }
+            len += 1;
+        }
+        Some(Some(Self::polygon(&points[..len])?))
+    }
+
+    /// Resolves the same local polygon used by paint and hit testing.
+    /// Returns `None` if mixed-unit vertices become degenerate or nonconvex at this size.
+    pub fn resolve(&self, bounds: Rect) -> Option<ClipPolygon> {
+        let length = |value, extent| match value {
+            Length::Px(px) => px,
+            Length::Percent(percent) => (percent / 100.0) * extent,
+            _ => unreachable!("clip coordinates are validated during construction"),
+        };
+        let mut vertices = [[0.0; 2]; MAX_CLIP_POLYGON_VERTICES];
+        let vertices = &mut vertices[..usize::from(self.len)];
+        for (vertex, &[x, y]) in vertices.iter_mut().zip(&self.points) {
+            *vertex = [
+                bounds.x + length(x, bounds.width),
+                bounds.y + length(y, bounds.height),
+            ];
+        }
+        ClipPolygon::new(vertices)
+    }
+}
 
 // Each property declares its default, invalidation and storage once. NodeStyle is an authored
 // value. The runtime updates the corresponding retained column directly.
@@ -308,7 +384,9 @@ style_columns! {
             },
         /// How this node's layer composites with earlier draws.
         blend_mode: BlendMode [Dirty::PAINT] = BlendMode::SrcOver => "blend-mode" =>
-            parse_enum!(v, BlendMode, "src-over" => SrcOver, "multiply" => Multiply, "screen" => Screen, "additive" => Additive),
+            parse_enum!(v, BlendMode, "src-over" => SrcOver, "multiply" => Multiply, "screen" => Screen,
+                "additive" => Additive, "darken" => Darken, "lighten" => Lighten,
+                "subtract" => Subtract, "dst-in" => DstIn),
       }
       layout: LayoutStyle {
         width: Length [STYLE_LAYOUT] = Length::Auto => "width" => v.length()?,
@@ -349,7 +427,7 @@ style_columns! {
     }
     sparse {
         /// Paints sprite and icon content horizontally reflected in a right-to-left layout.
-        mirror_rtl in rtl_mirrors: bool [Dirty::PAINT] = false => "mirror-rtl" =>
+        mirror_rtl in rtl_mirrors: bool [PAINT_HIT] = false => "mirror-rtl" =>
             if *v == UiValue::Null { false } else { typed_value!(v, Bool)? },
         /// Overrides the uniform layout border, in left, right, top, bottom order.
         border_width_overrides in border_widths: [Option<f32>; 4] [STYLE_LAYOUT] = [None; 4],
@@ -365,6 +443,8 @@ style_columns! {
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
     }
     optional {
+        /// Clips this node and its inline descendants without changing layout.
+        clip_path in clip_paths: ClipPath [PAINT_HIT] => "clip-path" => ClipPath::parse(v.as_str()?)?,
         /// Vertical spacing between rows. Falls back to `gap`.
         row_gap in row_gaps: Length [STYLE_LAYOUT] => "row-gap" => Some(v.length()?),
         /// Horizontal spacing between columns. Falls back to `gap`.

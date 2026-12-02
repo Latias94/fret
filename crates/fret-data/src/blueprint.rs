@@ -126,7 +126,8 @@ impl BlueprintNode {
         pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
-        pub(crate) fn key(&self) -> Option<&str> = self.text("id").or_else(|| self.text("key").filter(|_| self.tag != "for"));
+        pub(crate) fn authored_id(&self) -> Option<&str> = (self.tag != "render-slot").then(|| self.text("id")).flatten();
+        pub(crate) fn key(&self) -> Option<&str> = self.authored_id().or_else(|| self.text("key").filter(|_| self.tag != "for"));
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
         pub(crate) fn name(&self) -> Parsed<&str> = self.require_arg(0)?.require_text("expected a name");

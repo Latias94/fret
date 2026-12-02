@@ -905,7 +905,7 @@ fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
         );
         assert_eq!(draw.glyphs().len(), 6);
         assert!(
-            matches!(draw.commands(), [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !clip.resolve(None).contains([24.1, 8.0]) && clip.resolve(None).contains([23.9, 25.0]) && !clip.bounds.contains(23.9, 25.0))
+            matches!(draw.commands(), [DrawCmd::PushClip(fret_render::ClipShape::Box(clip)), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !clip.resolve(None).contains([24.1, 8.0]) && clip.resolve(None).contains([23.9, 25.0]) && !clip.bounds.contains(23.9, 25.0))
         );
     }
 }

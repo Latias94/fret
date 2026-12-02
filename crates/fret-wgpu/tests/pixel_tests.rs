@@ -10,10 +10,14 @@ mod glyph_effects;
 mod glyph_weight;
 #[path = "support/layers.rs"]
 mod layers;
+#[path = "support/projective_clipping.rs"]
+mod projective_clipping;
 #[path = "support/quad_compositing.rs"]
 mod quad_compositing;
 #[path = "support/quad_style.rs"]
 mod quad_style;
+#[path = "support/render_slots.rs"]
+mod render_slots;
 #[path = "support/screen_polish.rs"]
 mod screen_polish;
 #[path = "support/sprite_sampling.rs"]
@@ -26,7 +30,7 @@ use std::sync::Arc;
 
 use bytemuck::Pod;
 use fret_core::{
-    NodeKind, NodeStyle, UiTree,
+    NodeId, NodeKind, NodeStyle, UiTree,
     layout::Length,
     paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
@@ -261,6 +265,18 @@ fn read_pixels<T: Pod>(
 
 fn at(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
     pixels[(x + y * SIDE) as usize]
+}
+
+fn spawn_bounded_child(
+    tree: &mut UiTree,
+    parent: NodeId,
+    kind: NodeKind,
+    bounds: Rect,
+    style: NodeStyle,
+) -> NodeId {
+    let id = tree.spawn_child(parent, kind, style).unwrap();
+    tree.node_mut(id).unwrap().set_bounds(bounds).unwrap();
+    id
 }
 
 fn quad(bounds: Rect, fill: Color) -> DrawCmd {

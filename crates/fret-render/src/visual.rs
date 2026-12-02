@@ -15,6 +15,11 @@ pub enum BlendMode {
     Multiply,
     Screen,
     Additive,
+    Darken,
+    Lighten,
+    Subtract,
+    /// Keeps the destination scaled by the source alpha.
+    DstIn,
 }
 
 /// Whether a node paints into an isolated group independent of its surroundings.
