@@ -250,17 +250,25 @@ fn unsupported_root_prefix_releases_the_backdrop_state() {
     let target = PassTargetKey::new(FORMAT)
         .with_depth_format(wgpu::TextureFormat::Depth32Float)
         .with_depth_compare(wgpu::CompareFunction::Greater);
-    let surface = UiSurface::ScreenOverlay {
-        width: 32.0,
-        height: 32.0,
-        scale_factor: 1.0,
-    };
-    assert!(matches!(
-        renderer.prepare(&mut state, &queue, &list, target, surface),
-        Err(RenderError::UnsupportedBackdropDepthStencil)
-    ));
-    assert!(state.backdrop.is_none());
-    assert!(state.resources.is_empty());
+    for surface in [
+        UiSurface::ScreenOverlay {
+            width: 32.0,
+            height: 32.0,
+            scale_factor: 1.0,
+        },
+        UiSurface::Offscreen {
+            width: 32.0,
+            height: 32.0,
+            scale_factor: 1.0,
+        },
+    ] {
+        assert!(matches!(
+            renderer.prepare(&mut state, &queue, &list, target, surface),
+            Err(RenderError::UnsupportedBackdropDepthStencil)
+        ));
+        assert!(state.backdrop.is_none());
+        assert!(state.resources.is_empty());
+    }
     prepare(&mut renderer, &mut state, &queue, &list, [32; 2]);
     assert_eq!(state.backdrop_count(), 1);
 }

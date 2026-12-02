@@ -8,11 +8,11 @@ This document is the canonical visual design, orthogonal UI-state, and component
 
 Fret delivers modern SaaS and pro-editor aesthetics inside its existing `<= 5` `.wgsl` single-pass GPU pipeline with zero extra nodes or draw-call bloat:
 
-1. **Single-Instance `SdfQuad` Polish (`W9`)**: One `SdfQuad` renders `padding-box` fills (solid or 2-stop linear gradient), non-bleeding translucent hairline borders (`Solid` or `Dashed` for empty asset slots & drop lines), a `1px` top inner rim highlight (`rim_color`, reproducing Coss UI's tactile finish with 0 extra nodes), non-layout-shifting outer focus/selection rings (`ring_width` + `ring_offset` + `ring_color`, visible even over validation error borders), and analytical dual shadows (1px contact + offset-Y/spread/colored ambient).
+1. **Single-Instance `SdfQuad` Polish (`W9`, expanded in `W1b`)**. One `SdfQuad` renders solid or multi-stop gradient fills, solid or dashed borders, outer focus rings, and up to eight outer and inset shadows. Use `padding-box` for a disjoint solid border and a sharp inset shadow for a one-logical-pixel bevel.
 2. **Vector Icons via `GlyphAtlas` (`W9`)**: `NodeKind::Icon` rasterizes Lucide-compatible 24×24 SVG stroke/fill paths into existing `GlyphAtlas` alpha pages — **0 new `.wgsl` shaders, 0 extra draw calls** (batched directly inside `GlyphRun`), full `color` tinting, and crisp HiDPI rendering.
 3. **Visual vs Hit-Target Decoupling (`hit_slop`, `W7`)**: `NodeStyle::hit_slop: EdgeInsets` expands pointer hit areas without altering layout or paint — enabling `1px` visual / `6px` hit splitters, `6px` visual / `12px` hit scrollbars, and `24×24px` minimum hit targets on compact `16px` icons and graph ports.
 4. **Complete `Parley` Typography (`W8`)** includes `line-height`, `letter-spacing`, `font-style: italic`, `font-variant-numeric: tabular` (OpenType `tnum`), and `text-overflow: ellipsis` with `max-lines`.
-5. **Rounded-Rect Child Clipping & Rotated/3D AA (`W9`)** + **Per-Side Borders & Per-Corner Radii (`W10`)** + **Selective Overlay Backdrop Blur (`W9`, only on floating modals/palettes, never on static cards)**.
+5. **Rounded-Rect Child Clipping & Rotated/3D AA (`W9`)**, **Per-Side Borders & Per-Corner Radii (`W10`)**, and **Backdrop Blur (`W9`, expanded in `W1b`)**. Any visible node on a screen or offscreen surface can sample earlier paint behind it.
 
 ---
 
@@ -53,7 +53,7 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 | `font.ui` / `font.mono` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` |
 
 > [!NOTE]
-> **Resting Chrome vs Contrast Affordance Separation (`ADR-0012`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), modern Light and Dark themes separate quiet resting chrome (`border.subtle` / `border.default` — refined `#e4e7ec` / `#cfd5df` on Light, `#ffffff12` / `#ffffff22` on Dark, zero light-mode `rim-color` bevels, whisper `5%` card shadows) from high-contrast interactive affordances (`border.strong` `#64748b` / `#ffffff44` on checkboxes, radios, switches, slider thumbs, and hover states, vivid `border.focus` rings, and strict `>= 3:1` / `>= 7:1` guarantees across High-Contrast themes), verified by GPU pixel readback.
+> **Resting Chrome vs Contrast Affordance Separation (`ADR-0012`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), modern Light and Dark themes separate quiet resting chrome (`border.subtle` / `border.default` — refined `#e4e7ec` / `#cfd5df` on Light, `#ffffff12` / `#ffffff22` on Dark, no light-mode bevels, whisper `5%` card shadows) from high-contrast interactive affordances (`border.strong` `#64748b` / `#ffffff44` on checkboxes, radios, switches, slider thumbs, and hover states, vivid `border.focus` rings, and strict `>= 3:1` / `>= 7:1` guarantees across High-Contrast themes), verified by GPU pixel readback.
 
 ### 3.2 Form Spine & Priority Components
 - **Metrics**: `xs=12px (lh 1.35)`, `sm=13px (lh 1.45)`, `md=14px (lh 1.45)`, `lg=16px (lh 1.35, -0.015em)`, `xl=18px (lh 1.3, -0.02em)`. Weights: `400` body, **`500`** controls/labels/tabs/card titles, `600` page titles. Control heights `sm=28, md=34–36, lg=40`; radii `sm=6, md=8, lg=12, pill=999`.
@@ -110,7 +110,7 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 
 ## 6. Visual Craft Standards, Micro-Interaction Matrix & Official Catalog (`ADR-0012`)
 
-1. **4-Tier Surface Elevation Ladder** uses subtle surface tone steps, quiet resting `1px` borders, dark-only top `rim-color` highlights, and whisper `shadow.overlay` to distinguish `canvas/recessed`, `panel/base`, `raised/control`, and `overlay/floating`. In App Light, `#f5f6f8` canvas elevates crisp `#ffffff` cards with `#e4e7ec` hairline borders and a subtle 5% shadow; modals add `shadow.overlay` and `scrim.modal`.
+1. **4-Tier Surface Elevation Ladder** uses subtle surface tone steps, quiet resting `1px` borders, dark-only top inset shadows, and whisper `shadow.overlay` to distinguish `canvas/recessed`, `panel/base`, `raised/control`, and `overlay/floating`. In App Light, `#f5f6f8` canvas elevates crisp `#ffffff` cards with `#e4e7ec` hairline borders and a subtle 5% shadow. Modals add `shadow.overlay` and `scrim.modal`.
 2. **Typography, First-Line Baseline & Tabular Figures** use three ink tiers (`primary`, `secondary`, `muted`) over native system fonts (`system-ui` / `ui-monospace` in interactive apps, deterministic bundled fallback in headless/golden tests). Single-line inputs and buttons center a shared text origin on the physical pixel grid and self-clip within their padding-box via shader `clip_rect`. Mixed-font Studio rows use `align-self: baseline` to align Parley's first baselines. Live numeric readouts (`ScrubNumber` with inline bounded range fill bars, `Vec3Row`, `StatusBar`, `DataTable`) use `font-variant-numeric: tabular` to keep digits aligned during scrubbing.
 3. **Unified Iconography (`@fret-ui/icons`)** uses a `view-box="0 0 24 24"`, a `1.5px` stroke, round caps and joins, and physical-pixel snapping.
 

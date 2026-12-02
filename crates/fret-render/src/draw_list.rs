@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{BlendMode, ClipShape, QuadDecoration};
+use crate::{BlendMode, ClipShape, Gradient, QuadDecoration};
 use crate::{
     Icon,
     types::{
@@ -61,8 +61,6 @@ pub struct QuadDecorationId(NonZeroU32);
 pub struct QuadPaint {
     pub border_color: Color,
     pub corners: Corners,
-    /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
-    pub shadow_blur: f32,
     pub decoration: Option<QuadDecorationId>,
 }
 
@@ -101,7 +99,7 @@ pub struct TransformId(u32);
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum DrawCmd {
-    /// Analytical SDF rounded rectangle with optional border and single-pass `erf7` shadow.
+    /// Analytical SDF rounded rectangle with an optional border and decorations.
     SdfQuad {
         bounds: Rect,
         fill: Color,
@@ -149,7 +147,7 @@ pub enum DrawCmd {
     },
     /// Intersect subsequent draws with a clip shape in the current transform.
     PushClip(ClipShape),
-    /// Composites the blurred backdrop of a floating screen layer.
+    /// Composites the blurred backdrop of a 2D surface region.
     /// The backend captures earlier commands in a pre-pass.
     BackdropBlur {
         bounds: Rect,
@@ -543,7 +541,6 @@ impl DrawList {
                     if let Some(paint) = paint.and_then(|id| self.quad_paint(id)) {
                         hash.write(bytemuck::bytes_of(&paint.border_color));
                         hash.write(bytemuck::bytes_of(&paint.corners));
-                        paint.shadow_blur.to_bits().hash(&mut hash);
                         paint.decoration.is_some().hash(&mut hash);
                         if let Some(decoration) =
                             paint.decoration.and_then(|id| self.decoration(id))
@@ -772,27 +769,43 @@ impl DrawList {
 }
 
 fn hash_decoration(hash: &mut DefaultHasher, decoration: &QuadDecoration) {
-    for color in [
-        decoration.rim_color,
-        decoration.ring_color,
-        decoration.shadow_color,
-    ] {
-        hash.write(bytemuck::bytes_of(&color));
+    hash.write(bytemuck::bytes_of(&decoration.ring_color));
+    decoration.ring_width.to_bits().hash(hash);
+    decoration.ring_offset.to_bits().hash(hash);
+    decoration.border_style.hash(hash);
+    decoration.background_clip.hash(hash);
+    decoration.shadows.len().hash(hash);
+    for shadow in &decoration.shadows {
+        hash.write(bytemuck::cast_slice(&shadow.offset));
+        shadow.blur.to_bits().hash(hash);
+        shadow.spread.to_bits().hash(hash);
+        hash.write(bytemuck::bytes_of(&shadow.color));
+        shadow.inset.hash(hash);
     }
-    hash.write(bytemuck::cast_slice(&decoration.shadow_offset));
-    for value in [
-        decoration.ring_width,
-        decoration.ring_offset,
-        decoration.shadow_spread,
-    ] {
-        value.to_bits().hash(hash);
-    }
-    std::mem::discriminant(&decoration.border_style).hash(hash);
     decoration.gradient.is_some().hash(hash);
-    if let Some(gradient) = decoration.gradient {
-        gradient.angle.to_bits().hash(hash);
-        hash.write(bytemuck::bytes_of(&gradient.start));
-        hash.write(bytemuck::bytes_of(&gradient.end));
+    if let Some(gradient) = &decoration.gradient {
+        std::mem::discriminant(gradient).hash(hash);
+        match gradient {
+            Gradient::Linear { angle, .. } => angle.to_bits().hash(hash),
+            Gradient::Radial { center, radius, .. } => {
+                hash.write(bytemuck::cast_slice(center));
+                hash.write(bytemuck::cast_slice(radius));
+            }
+            Gradient::Conic {
+                center,
+                start_angle,
+                ..
+            } => {
+                hash.write(bytemuck::cast_slice(center));
+                start_angle.to_bits().hash(hash);
+            }
+        }
+        gradient.color_space().hash(hash);
+        gradient.stops().len().hash(hash);
+        for stop in gradient.stops() {
+            hash.write(bytemuck::bytes_of(&stop.color));
+            stop.offset.to_bits().hash(hash);
+        }
     }
 }
 
@@ -812,7 +825,7 @@ fn hash_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::GlyphKey;
+    use crate::{BackgroundClip, BoxShadow, GradientColorSpace, GradientStop, types::GlyphKey};
 
     #[test]
     fn draw_list_clear_preserves_capacity() {
@@ -828,7 +841,6 @@ mod tests {
             QuadPaint {
                 border_color: Color::BLACK,
                 corners: Corners::all(4.0),
-                shadow_blur: 0.0,
                 decoration: None,
             },
         );
@@ -867,29 +879,62 @@ mod tests {
                 QuadPaint {
                     border_color: Color::TRANSPARENT,
                     corners: Corners::default(),
-                    shadow_blur: 0.0,
                     decoration: Some(decoration),
                 },
             )
         };
-        let rim = QuadDecoration {
-            rim_color: Color::WHITE,
+        let decoration = QuadDecoration {
+            shadows: smallvec::smallvec![
+                BoxShadow {
+                    offset: [0.0, 1.0],
+                    color: Color::BLACK,
+                    ..BoxShadow::default()
+                },
+                BoxShadow {
+                    offset: [0.0, 1.0],
+                    color: Color::WHITE,
+                    inset: true,
+                    ..BoxShadow::default()
+                },
+            ],
+            gradient: Some(Gradient::Radial {
+                center: [0.5; 2],
+                radius: [0.5; 2],
+                stops: smallvec::smallvec![GradientStop {
+                    color: Color::WHITE,
+                    offset: 0.0
+                }],
+                color_space: GradientColorSpace::Linear,
+            }),
             ..QuadDecoration::default()
         };
-        let id = list.push_decoration(rim);
+        let id = list.push_decoration(decoration.clone());
         quad(&mut list, id);
         let old = list.clone();
         list.clear();
         assert_eq!(list.decoration(id), None);
-        assert_eq!(old.decoration(id), Some(&rim));
-        let now = list.push_decoration(QuadDecoration {
-            rim_color: Color::BLACK,
-            ..rim
-        });
-        assert_eq!(id, now);
-        quad(&mut list, now);
-        assert_eq!(old.commands(), list.commands());
-        assert_ne!(old.fingerprint(), list.fingerprint());
+        assert_eq!(old.decoration(id), Some(&decoration));
+
+        let mut reordered = decoration.clone();
+        reordered.shadows.swap(0, 1);
+        let mut outer = decoration.clone();
+        outer.shadows[1].inset = false;
+        let mut gradient = decoration.clone();
+        if let Some(Gradient::Radial { stops, .. }) = &mut gradient.gradient {
+            stops[0].offset = 0.5;
+        }
+        let padding_box = QuadDecoration {
+            background_clip: BackgroundClip::PaddingBox,
+            ..decoration
+        };
+        for variant in [reordered, outer, gradient, padding_box] {
+            list.clear();
+            let now = list.push_decoration(variant);
+            assert_eq!(id, now);
+            quad(&mut list, now);
+            assert_eq!(old.commands(), list.commands());
+            assert_ne!(old.fingerprint(), list.fingerprint());
+        }
     }
 
     #[test]

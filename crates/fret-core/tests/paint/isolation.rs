@@ -5,8 +5,8 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{NodeId, NodeKind, NodeStyle, Transform2d, UiTree, UiValue};
 use fret_render::{
-    BlendMode, Color, DrawCmd, DrawList, Icon, IconPath, IconStyle, MaterialId, QuadDecoration,
-    Rect, UiSurface,
+    BlendMode, BoxShadow, Color, DrawCmd, DrawList, Icon, IconPath, IconStyle, MaterialId,
+    QuadDecoration, Rect, UiSurface,
 };
 
 fn child_box(tree: &mut UiTree, parent: NodeId, bounds: Rect, fill: Color) -> NodeId {
@@ -195,8 +195,12 @@ fn non_finite_decoration_does_not_cull_a_visible_shadow() {
         .and_then(|mut node| {
             node.edit_style(|style| {
                 style.decoration = Some(QuadDecoration {
-                    shadow_offset: [-16.0, f32::NAN],
-                    shadow_spread: f32::INFINITY,
+                    shadows: smallvec::smallvec![BoxShadow {
+                        offset: [-16.0, f32::NAN],
+                        spread: f32::INFINITY,
+                        color: Color::BLACK,
+                        ..Default::default()
+                    }],
                     ring_width: f32::INFINITY,
                     ring_color: Color::WHITE,
                     ..Default::default()
@@ -564,7 +568,14 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
             NodeKind::Box,
             absolute(55.0, 20.0).with(|style| {
                 style.clip_children = true;
-                style.shadow_blur = 4.0;
+                style.decoration = Some(QuadDecoration {
+                    shadows: smallvec::smallvec![BoxShadow {
+                        blur: 4.0,
+                        color: Color::BLACK,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
                 style.opacity = 0.5;
             }),
         )
@@ -606,5 +617,5 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::PopTransform, DrawCmd::PopClip, DrawCmd::PopLayer,
     ] if *bounds == Rect::new(55.0, 20.0, 20.0, 20.0) && list.transform(*scroll).unwrap()[3][..2] == [0.0, -10.0]
-        && list.quad_paint(*paint).is_some_and(|record| record.shadow_blur == 4.0)));
+        && super::quad_shadows(&list, *paint).first().is_some_and(|shadow| shadow.blur == 4.0)));
 }

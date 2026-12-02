@@ -117,7 +117,7 @@ impl TreeRowStyle {
         base: Option<QuadDecoration>,
     ) -> Option<QuadDecoration> {
         let focused = state.contains(PseudoState::FOCUS_VISIBLE);
-        if let Some(ring) = self.focus_ring.filter(|_| focused) {
+        if let Some(ring) = self.focus_ring.as_ref().filter(|_| focused) {
             Some(QuadDecoration {
                 ring_width: ring.ring_width,
                 ring_offset: ring.ring_offset,
@@ -826,7 +826,7 @@ impl VirtualTree {
         }
         let update = |tree: &mut UiTree, row| {
             let state = tree.pseudo_state(row);
-            let decoration = self.row_style.row(state).decoration;
+            let decoration = self.row_style.row(state).decoration.clone();
             let decoration = self.row_style.decoration(state, decoration);
             let _ = tree
                 .node_mut(row)

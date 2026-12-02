@@ -197,6 +197,61 @@ fn check_rejects_malformed_typography_values() {
 }
 
 #[test]
+fn check_validates_quad_decoration_syntax_and_exports_its_schema() {
+    let output = run(&[
+        "check",
+        "check/quad_style.fret",
+        "--schema-json",
+        "--deny-warnings",
+    ]);
+    let schema: Value = serde_json::from_str(success(&output)).unwrap();
+    let props = schema["general_props"].as_array().unwrap();
+    let property = |name: &str| props.iter().find(|item| item["name"] == name).unwrap();
+    assert_eq!(
+        property("background-clip")["enum_values"],
+        serde_json::json!(["border-box", "padding-box"])
+    );
+    assert!(props.iter().all(|item| item["name"] != "rim-color"));
+    for (name, kind) in [
+        ("box-shadow", "text"),
+        ("gradient", "text"),
+        ("inset-shadow-color", "color"),
+        ("inset-shadow-offset-x", "scalar"),
+        ("inset-shadow-offset-y", "scalar"),
+        ("inset-shadow-blur", "scalar"),
+        ("inset-shadow-spread", "scalar"),
+    ] {
+        assert_eq!(property(name)["kind"], kind, "{name}");
+    }
+
+    let output = run(&["check", "check/invalid_quad_style.fret"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{error}");
+    for name in [
+        "box-shadow",
+        "gradient",
+        "inset-shadow-blur",
+        "background-clip",
+    ] {
+        assert!(
+            error.contains(&format!("invalid value for style property `{name}`")),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        error
+            .matches("invalid value for style property `gradient`")
+            .count(),
+        2,
+        "{error}"
+    );
+    assert!(
+        error.contains("invalid value for `box` property `box-shadow`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
     for (file, expected) in [
         ("missing_part.fret", "thumb"),

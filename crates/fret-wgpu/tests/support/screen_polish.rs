@@ -1,6 +1,6 @@
 use fret_render::{
-    ClipShape, Color, Corners, DrawCmd, DrawList, Icon, IconPath, IconStyle, LinearGradient,
-    QuadDecoration, Rect, TextureId, UiSurface, UvRect,
+    ClipShape, Color, Corners, DrawCmd, DrawList, Gradient, GradientColorSpace, GradientStop, Icon,
+    IconPath, IconStyle, QuadDecoration, Rect, TextureId, UiSurface, UvRect,
 };
 use fret_wgpu::{BackdropSource, RenderError, UiRenderPass, WgpuUiRenderer};
 
@@ -43,7 +43,6 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
             fret_render::QuadPaint {
                 border_color: Color::WHITE,
                 corners: Corners::default(),
-                shadow_blur: 0.0,
                 decoration: None,
             },
         );
@@ -56,10 +55,21 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
             Color::WHITE,
         ));
         let gradient = commands.push_decoration(QuadDecoration {
-            gradient: Some(LinearGradient {
+            gradient: Some(Gradient::Linear {
                 angle: 0.0,
-                start: Color::BLACK,
-                end: RED,
+                stops: [
+                    GradientStop {
+                        offset: 0.0,
+                        color: Color::BLACK,
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: RED,
+                    },
+                ]
+                .into_iter()
+                .collect(),
+                color_space: GradientColorSpace::Linear,
             }),
             ..Default::default()
         });
@@ -71,7 +81,6 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
             fret_render::QuadPaint {
                 border_color: Color::TRANSPARENT,
                 corners: Corners::default(),
-                shadow_blur: 0.0,
                 decoration: Some(gradient),
             },
         );
@@ -300,6 +309,18 @@ fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
     };
     renderer
         .prepare(&mut state, &queue, &list, TARGET, offscreen)
+        .unwrap();
+    assert_eq!(state.backdrop_count(), 1);
+
+    let world = UiSurface::WorldSpace3D {
+        width: SIDE as f32,
+        height: SIDE as f32,
+        pixels_per_unit: 1.0,
+        raster_scale: 1.0,
+        model_matrix: crate::IDENTITY,
+    };
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, world)
         .unwrap();
     assert_eq!(state.backdrop_count(), 0);
 }

@@ -460,7 +460,7 @@ fn parse_node(
             }
             (Template, _) => tag != "use" && name.is_some_and(typed_property),
             (File, _) if tag == "state" => false,
-            (Style, Some(_)) => edges(field).is_some(),
+            (Style, Some(_)) => edges(field).is_some() || typed_property(field),
             _ => {
                 PropSchema::lookup(tag, field).kind != PropType::Text
                     || signature == [Value] && name.is_none()
@@ -676,15 +676,7 @@ accessors! {
         unit_value(unit, || number.parse().ok())
     };
     fn hex_color(text: &str) -> Option<Color> = {
-        let hex = text.strip_prefix('#')?;
-        (!hex.starts_with('+')).then_some(())?;
-        let rgba = u32::from_str_radix(hex, 16).ok()?;
-        let [r, g, b, a] = match hex.len() {
-            6 => (rgba << 8 | 0xff).to_be_bytes(),
-            8 => rgba.to_be_bytes(),
-            _ => return None,
-        };
-        Some(Color::from_srgb8(r, g, b, a))
+        if matches!(text.len(), 7 | 9) { Color::from_hex(text) } else { None }
     };
 }
 

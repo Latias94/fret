@@ -43,6 +43,29 @@ impl Color {
         Self::from_srgb(r, g, b, a)
     }
 
+    /// Decodes a `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` sRGB color.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let hex = text.strip_prefix('#')?;
+        if !matches!(hex.len(), 3 | 4 | 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        let [r, g, b, a] = match hex.len() {
+            3 | 4 => {
+                let rgba = if hex.len() == 3 {
+                    value << 4 | 0xf
+                } else {
+                    value
+                };
+                [12, 8, 4, 0].map(|shift| (((rgba >> shift) & 0xf) * 17) as u8)
+            }
+            6 => (value << 8 | 0xff).to_be_bytes(),
+            _ => value.to_be_bytes(),
+        };
+        Some(Self::from_srgb8(r, g, b, a))
+    }
+
     #[must_use]
     pub const fn modulate_alpha(self, opacity: f32) -> Self {
         Self::from_linear(self.r, self.g, self.b, self.a * opacity)

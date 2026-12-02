@@ -18,7 +18,9 @@ use super::configuration::{
 use super::expand::{Expansion, Scope};
 use super::instances::{InstanceId, Instances};
 use super::semantics::{self, LinkIndex, SemanticProperty};
-use super::style::{find_prop, kind, refresh_node, refresh_node_for_input, selector_state};
+use super::style::{
+    find_prop, kind, patch_quad_shorthand, refresh_node, refresh_node_for_input, selector_state,
+};
 use super::theme_scope::ThemeScope;
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
@@ -121,6 +123,18 @@ impl MountChanges {
     }
     pub(super) fn queue_configuration(&mut self, id: NodeId) {
         self.configuration.insert(id);
+    }
+    pub(crate) fn patch_quad_shorthand(
+        &self,
+        tree: &mut UiTree,
+        id: NodeId,
+        prop: &str,
+        value: &UiValue,
+    ) -> Option<bool> {
+        if !matches!(prop, "box-shadow" | "shadow-offset" | "gradient") {
+            return None;
+        }
+        patch_quad_shorthand(tree, id, self.props(id), prop, value)
     }
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
         self.changed(id);

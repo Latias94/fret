@@ -124,7 +124,6 @@ fn native_unorm_pass_matches_the_srgb_swapchain_pixel() {
         fret_render::QuadPaint {
             border_color: Color::TRANSPARENT,
             corners: Default::default(),
-            shadow_blur: 0.0,
             decoration: None,
         },
     );

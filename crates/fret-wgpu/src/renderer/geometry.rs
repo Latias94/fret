@@ -113,7 +113,6 @@ impl WgpuUiRenderer {
                         paint.border_color,
                         border_width,
                         paint.corners,
-                        paint.shadow_blur,
                         opacity,
                         decoration,
                         projected,
@@ -128,10 +127,9 @@ impl WgpuUiRenderer {
                                 .contour
                                 .as_ref()
                                 .map_or(0, |record| geometry.instances.extra(record));
-                            let decoration = style
-                                .decoration
-                                .as_ref()
-                                .map_or(0, |record| geometry.instances.extra(record));
+                            let decoration = style.decoration.as_ref().map_or(0, |record| {
+                                geometry.instances.write_extra(|words| record.write(words))
+                            });
                             QuadInstance {
                                 bounds,
                                 fill: fill.to_array(),
@@ -148,11 +146,7 @@ impl WgpuUiRenderer {
                     radius,
                     opacity,
                 } => {
-                    if pass.signature.snap_screen
-                        && radius.is_finite()
-                        && radius > 0.0
-                        && opacity > 0.0
-                    {
+                    if !world_space && radius.is_finite() && radius > 0.0 && opacity > 0.0 {
                         if let Some(snap) = snap {
                             bounds = snap.rect(bounds);
                         }

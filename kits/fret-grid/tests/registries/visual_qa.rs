@@ -555,10 +555,8 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                     let outside = pixels::at(&image, off_edge);
                     pixels::assert_color(outside, pixels::srgb(ground));
                     let edge = pixels::at(&image, on_edge);
-                    pixels::assert_color(
-                        edge,
-                        pixels::srgb(composite_over(border, pixels::linear(outside))),
-                    );
+                    let under = composite_over(fill, pixels::linear(outside));
+                    pixels::assert_color(edge, pixels::srgb(composite_over(border, under)));
                     let reference = if high_contrast {
                         outside
                     } else {
@@ -576,7 +574,8 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let rect = visual(&ui, hover);
         let _ = ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, center(rect)));
         settle(&mut ui);
-        let (_, widths, paint) = quad(&ui, rect);
+        #[cfg_attr(not(feature = "registry-goldens"), allow(unused_variables))]
+        let (hover_fill, widths, paint) = quad(&ui, rect);
         assert_eq!(widths, BorderWidths::all(1.0));
         assert_eq!(
             paint.unwrap().border_color,
@@ -590,10 +589,8 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             let edge = pixels::at(&hovered, [rect.x + 0.5, y]);
             let outside = pixels::at(&hovered, [rect.x - 2.0, y]);
             pixels::assert_color(outside, pixels::srgb(raised));
-            pixels::assert_color(
-                edge,
-                pixels::srgb(composite_over(strong, pixels::linear(outside))),
-            );
+            let under = composite_over(hover_fill, pixels::linear(outside));
+            pixels::assert_color(edge, pixels::srgb(composite_over(strong, under)));
             let ratio = pixels::contrast_ratio(edge, outside);
             assert!(ratio >= 3.0, "{registry}/{theme} hover: {ratio:.2}:1");
         }

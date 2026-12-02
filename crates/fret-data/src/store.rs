@@ -1664,11 +1664,14 @@ impl DataStore {
                     let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { return false };
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
-                    let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value));
+                    let mount = self.mounts.get_mut(&binding.owner);
+                    let patched = mount.as_deref()
+                        .and_then(|mount| mount.changes.patch_quad_shorthand(tree, binding.node, &binding.prop, &value))
+                        .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));
                     stats.bindings_patched += usize::from(patched);
                     if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
                     if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
-                        if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                        if let Some(mount) = mount {
                             mount.changes.update_binding(binding.node, &binding.prop, &value);
                         }
                         binding.previous = Some(value);

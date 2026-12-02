@@ -32,8 +32,8 @@ use fret_core::{
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_render::{
-    ClipShape, Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets,
-    PositionedGlyph, Rect, TextureId, UiSurface, UvRect, next_font_namespace,
+    BoxShadow, ClipShape, Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets,
+    PositionedGlyph, QuadDecoration, Rect, TextureId, UiSurface, UvRect, next_font_namespace,
 };
 use fret_wgpu::{
     AlphaMode, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats, GammaParams,
@@ -271,6 +271,20 @@ fn quad(bounds: Rect, fill: Color) -> DrawCmd {
         paint: None,
         opacity: 1.0,
     }
+}
+
+fn add_shadow(list: &mut DrawList, blur: f32, inset: bool) -> fret_render::QuadDecorationId {
+    list.push_decoration(QuadDecoration {
+        shadows: [BoxShadow {
+            blur,
+            inset,
+            color: Color::BLACK.modulate_alpha(0.5),
+            ..Default::default()
+        }]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    })
 }
 
 fn static_panel(fill: Color) -> DrawList {
@@ -2650,7 +2664,8 @@ fn invalid_quad_bounds_and_shadow_parameters_do_not_corrupt_the_frame() {
     ] {
         list.push(quad(bounds, RED));
     }
-    let shadow = |list: &mut DrawList, x, y, shadow_blur, opacity, fill| {
+    let shadow = |list: &mut DrawList, x, y, blur, opacity, fill| {
+        let decoration = add_shadow(list, blur, false);
         list.push_quad(
             Rect::new(x, y, 20.0, 20.0),
             fill,
@@ -2659,8 +2674,7 @@ fn invalid_quad_bounds_and_shadow_parameters_do_not_corrupt_the_frame() {
             fret_render::QuadPaint {
                 border_color: Color::TRANSPARENT,
                 corners: Corners::all(2.0),
-                shadow_blur,
-                decoration: None,
+                decoration: Some(decoration),
             },
         )
     };
@@ -2833,6 +2847,8 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         register_solid_material(&device, &mut renderer, "@test/solid", TARGET, true, true);
 
     let mut list = DrawList::default();
+    let drop_decoration = add_shadow(&mut list, 3.0, false);
+    let inset_decoration = add_shadow(&mut list, 3.0, true);
     list.push_quad(
         Rect::new(8.0, 8.0, 24.0, 24.0),
         red,
@@ -2841,8 +2857,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         fret_render::QuadPaint {
             border_color: green,
             corners: Corners::all(6.0),
-            shadow_blur: 3.0,
-            decoration: None,
+            decoration: Some(drop_decoration),
         },
     );
     list.push_quad(
@@ -2853,8 +2868,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         fret_render::QuadPaint {
             border_color: Color::TRANSPARENT,
             corners: Corners::all(4.0),
-            shadow_blur: -3.0,
-            decoration: None,
+            decoration: Some(inset_decoration),
         },
     );
     let drop_shadow = |list: &mut DrawList, x, opacity| {
@@ -2866,8 +2880,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
             fret_render::QuadPaint {
                 border_color: Color::TRANSPARENT,
                 corners: Corners::all(4.0),
-                shadow_blur: 3.0,
-                decoration: None,
+                decoration: Some(drop_decoration),
             },
         )
     };

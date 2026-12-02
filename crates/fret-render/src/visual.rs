@@ -1,6 +1,11 @@
 //! Backend-neutral decorations for an SDF quad.
 
+use smallvec::SmallVec;
+
 use crate::Color;
+
+pub const MAX_BOX_SHADOWS: usize = 8;
+pub const MAX_GRADIENT_STOPS: usize = 8;
 
 /// How an isolated group combines its premultiplied output with the destination.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,7 +26,7 @@ pub enum Isolation {
 }
 
 /// Pattern painted within the quad's border area.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BorderStyle {
     /// Paint a continuous border.
     #[default]
@@ -30,48 +35,122 @@ pub enum BorderStyle {
     Dashed,
 }
 
-/// Two-stop fill interpolated between the extreme projections of the quad.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BackgroundClip {
+    #[default]
+    BorderBox,
+    PaddingBox,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BoxShadow {
+    pub offset: [f32; 2],
+    /// Non-negative Gaussian blur radius in logical pixels. `0.0` produces a crisp shadow or bevel.
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+impl BoxShadow {
+    /// Sanitizes lengths before expanding or uploading the caster geometry.
+    pub fn sanitized(self) -> Self {
+        let finite = |value: f32| {
+            if (12.0 * value).is_finite() {
+                value
+            } else {
+                0.0
+            }
+        };
+        Self {
+            offset: self.offset.map(finite),
+            blur: finite(self.blur).max(0.0) + 0.0,
+            spread: finite(self.spread),
+            ..self
+        }
+    }
+
+    /// Conservative symmetric paint margin, excluding rasterization coverage.
+    pub fn outer_outset(self) -> f32 {
+        if self.inset || self.color.a.is_nan() || self.color.a <= 0.0 {
+            return 0.0;
+        }
+        let shadow = self.sanitized();
+        3.0 * shadow.blur
+            + shadow.spread.max(0.0)
+            + shadow.offset[0].abs().max(shadow.offset[1].abs())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GradientColorSpace {
+    #[default]
+    Linear,
+    Srgb,
+    Oklab,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinearGradient {
-    /// Angle in radians, measured from positive X towards positive Y.
-    pub angle: f32,
-    pub start: Color,
-    pub end: Color,
+pub struct GradientStop {
+    pub color: Color,
+    pub offset: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gradient {
+    Linear {
+        /// Angle in radians, measured from positive X towards positive Y.
+        angle: f32,
+        stops: SmallVec<[GradientStop; 4]>,
+        color_space: GradientColorSpace,
+    },
+    Radial {
+        /// Center and radii in normalized quad coordinates.
+        center: [f32; 2],
+        radius: [f32; 2],
+        stops: SmallVec<[GradientStop; 4]>,
+        color_space: GradientColorSpace,
+    },
+    Conic {
+        /// Center in normalized quad coordinates.
+        center: [f32; 2],
+        /// Start angle in radians, measured from positive X towards positive Y.
+        start_angle: f32,
+        stops: SmallVec<[GradientStop; 4]>,
+        color_space: GradientColorSpace,
+    },
+}
+
+impl Gradient {
+    pub fn stops(&self) -> &[GradientStop] {
+        match self {
+            Self::Linear { stops, .. } | Self::Radial { stops, .. } | Self::Conic { stops, .. } => {
+                stops
+            }
+        }
+    }
+
+    pub fn color_space(&self) -> GradientColorSpace {
+        match *self {
+            Self::Linear { color_space, .. }
+            | Self::Radial { color_space, .. }
+            | Self::Conic { color_space, .. } => color_space,
+        }
+    }
 }
 
 /// Additional paint on a single quad. Colors include their own alpha before subtree opacity.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuadDecoration {
-    /// One physical pixel of highlight along the top inner contour.
-    pub rim_color: Color,
     /// Width of the outer ring in logical pixels. A visible quad's ring is clipped to the surface.
     pub ring_width: f32,
     /// Nonnegative gap between the border and ring in logical pixels.
     pub ring_offset: f32,
     pub ring_color: Color,
-    /// Translation of the shadow caster in logical pixels.
-    pub shadow_offset: [f32; 2],
-    /// Outset of the outer shadow or inset of the hole in an inset shadow.
-    pub shadow_spread: f32,
-    /// Color of the ambient shadow. Transparent disables the ambient and contact shadows.
-    pub shadow_color: Color,
+    /// Shadows in paint order. Only the first [`MAX_BOX_SHADOWS`] are rendered.
+    pub shadows: SmallVec<[BoxShadow; 2]>,
     /// Replaces the solid fill when present.
-    pub gradient: Option<LinearGradient>,
+    pub gradient: Option<Gradient>,
     pub border_style: BorderStyle,
-}
-
-impl Default for QuadDecoration {
-    fn default() -> Self {
-        Self {
-            rim_color: Color::TRANSPARENT,
-            ring_width: 0.0,
-            ring_offset: 0.0,
-            ring_color: Color::TRANSPARENT,
-            shadow_offset: [0.0; 2],
-            shadow_spread: 0.0,
-            shadow_color: Color::from_linear(0.0, 0.0, 0.0, 0.5),
-            gradient: None,
-            border_style: BorderStyle::Solid,
-        }
-    }
+    pub background_clip: BackgroundClip,
 }

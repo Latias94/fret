@@ -30,7 +30,8 @@ style ".app-menu-panel" {
     bg $surface.overlay
     border-width 1
     border-color $border.default
-    rim-color $rim.highlight
+    inset-shadow-offset-y 1
+    inset-shadow-color $rim.highlight
     radius $radius.md
     shadow-color $shadow.overlay
     shadow-blur 16

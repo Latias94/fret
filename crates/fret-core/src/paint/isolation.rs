@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::{
     PaintNode, PaintOverlay, icon_paint_bounds, overlay_bounds, paint_opacity, paints_backdrop,
-    paints_quad, quad_outset, quad_shadow,
+    paints_quad, quad_outset,
 };
 use crate::{NodeId, NodeKind, UiTree};
 
@@ -192,7 +192,7 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: Affine2d) -> [Opti
     let pixel_snap = tree.clip_snap(id, world);
     let snap = |rect: Rect| pixel_snap.map_or(rect, |snap| snap.rect(rect));
     let project = |rect| world.bounds(rect);
-    let quad = paints_quad(&style, quad_shadow(&style))
+    let quad = paints_quad(&style)
         .then(|| project(snap(bounds).outset(Default::default(), quad_outset(&style))));
     // Text uses its layout box. The renderer accounts for rasterized glyph extents.
     let content = match &tree.kinds[id] {

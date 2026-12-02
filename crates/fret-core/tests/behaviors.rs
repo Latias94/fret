@@ -89,6 +89,70 @@ fn opacity(tree: &UiTree, node: NodeId) -> f32 {
     tree.style(node).unwrap().opacity
 }
 
+#[test]
+fn shadow_transitions_and_keyframes_edit_only_their_primary_slots() {
+    let mut style = NodeStyle::default();
+    for (name, value) in [
+        (
+            "box-shadow",
+            "0 1px 2px #000, inset 0 1px #fff, 3px 4px #f00".into(),
+        ),
+        ("inset-shadow-spread", 1.into()),
+    ] {
+        assert!(style.apply_property(name, &value));
+    }
+    let mut tree = UiTree::new();
+    let id = tree.spawn(NodeKind::Box, style);
+    let spec = TransitionSpec {
+        duration: 1.0,
+        curve: Curve::Linear,
+    };
+    tree.set_transitions(
+        id,
+        &[
+            (MotionProperty::ShadowBlur, spec),
+            (MotionProperty::ShadowOffset, spec),
+            (MotionProperty::ShadowColor, spec),
+        ],
+    );
+    for (name, value) in [
+        ("shadow-blur", 6.into()),
+        ("shadow-offset", [4.0, 7.0].into()),
+        ("shadow-color", Color::WHITE.into()),
+    ] {
+        assert!(tree.node_mut(id).unwrap().apply_property(name, &value));
+    }
+    let bevel = KeyframeTrack::new(
+        MotionProperty::InsetShadowOffsetY,
+        vec![(0.0, 1.into()), (1.0, (-3).into())],
+    )
+    .unwrap();
+    tree.set_animation(
+        id,
+        Some(Animation {
+            tracks: vec![bevel],
+            ..Default::default()
+        }),
+    );
+    tree.clear_dirty();
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.dirty_flags(id), DirtyFlags::PAINT);
+    let list = tree.style(id).unwrap().decoration.unwrap().shadows;
+    assert_eq!((list[0].blur, list[0].offset), (4.0, [2.0, 4.0]));
+    assert_eq!(list[0].color, Color::from_linear(0.5, 0.5, 0.5, 1.0));
+    assert_eq!((list[1].offset, list[1].spread), ([0.0, -1.0], 1.0));
+    assert_eq!(list[1].color, Color::WHITE);
+    assert_eq!(list[2].offset, [3.0, 4.0]);
+    assert!(tree.tick_animations(0.5));
+    let list = tree.style(id).unwrap().decoration.unwrap().shadows;
+    assert_eq!(
+        (list[0].blur, list[0].offset, list[0].color),
+        (6.0, [4.0, 7.0], Color::WHITE)
+    );
+    assert_eq!(list[1].offset, [0.0, 1.0]);
+    assert_eq!(list[2].offset, [3.0, 4.0]);
+}
+
 fn exit_halfway(tree: &mut UiTree, popup: NodeId) {
     assert!(tree.start_exit_for_seat(popup, ChangeSource::Gamepad, SeatId(1)));
     assert!(tree.tick_animations(0.5));
@@ -989,4 +1053,81 @@ fn spatial_navigation_skips_clipped_sibling_rows_and_reveals_in_nested_scrollers
     assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
     assert_eq!(tree.scroll_offset(outer), [0.0, 50.0]);
     assert_eq!(tree.visual_bounds(next).unwrap().y, 30.0);
+}
+
+#[test]
+fn non_filling_shadow_animation_and_transition_to_none_remove_phantom_shadow_entries() {
+    use fret_render::{BoxShadow, Color, QuadDecoration};
+
+    let inset = BoxShadow {
+        offset: [0.0, 1.0],
+        blur: 0.0,
+        spread: 0.0,
+        color: Color::WHITE,
+        inset: true,
+    };
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            let mut decoration = QuadDecoration::default();
+            decoration.shadows.push(inset);
+            style.decoration = Some(decoration);
+        }),
+    );
+    tree.set_animation(
+        node,
+        Some(Animation {
+            duration: 1.0,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::ShadowOffsetY,
+                    vec![(0.0, UiValue::F64(4.0)), (1.0, UiValue::F64(12.0))],
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        tree.style(node).unwrap().decoration.unwrap().shadows.len(),
+        2
+    );
+    let _ = tree.tick_animations(0.5);
+    let mid = tree.style(node).unwrap().decoration.unwrap();
+    assert_eq!(mid.shadows.len(), 2);
+    assert_eq!(mid.shadows[1].offset[1], 8.0);
+    let _ = tree.tick_animations(0.5);
+    let restored = tree.style(node).unwrap().decoration.unwrap();
+    assert_eq!(restored.shadows.as_slice(), &[inset]);
+
+    // Clearing a shadowed node to `box-shadow: none` with a shadow transition drops the entry on settle.
+    let plain = tree.spawn(NodeKind::Box, NodeStyle::default());
+    assert!(
+        tree.node_mut(plain)
+            .unwrap()
+            .apply_property("box-shadow", &UiValue::Str("0 6px 8px #00000080".into()))
+    );
+    tree.set_transitions(
+        plain,
+        &[(
+            MotionProperty::ShadowOffsetY,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    assert!(
+        tree.node_mut(plain)
+            .unwrap()
+            .apply_property("box-shadow", &UiValue::Str("none".into()))
+    );
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(
+        tree.style(plain).unwrap().decoration.unwrap().shadows[0].offset[1],
+        3.0
+    );
+    let _ = tree.tick_animations(0.5);
+    assert!(tree.style(plain).unwrap().decoration.is_none());
 }

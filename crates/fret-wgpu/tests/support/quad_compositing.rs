@@ -4,7 +4,10 @@ use fret_core::{
     paint::{PaintCache, extract_draw_list},
     text::{TextEditConfig, TextLayoutCache, TextStyle},
 };
-use fret_render::{ClipShape, Color, Corners, DrawCmd, DrawList, QuadDecoration, Rect, UiSurface};
+use fret_render::{
+    Affine2d, BackgroundClip, BoxShadow, ClipShape, Color, Corners, DrawCmd, DrawList,
+    QuadDecoration, Rect, UiSurface,
+};
 use fret_wgpu::{BackdropSource, WgpuUiRenderer, ortho_projection};
 use glam::Mat4;
 
@@ -28,7 +31,6 @@ fn quad_opacity_fades_opaque_fill_and_border_once() {
             fret_render::QuadPaint {
                 border_color: Color::BLACK,
                 corners: Corners::default(),
-                shadow_blur: 0.0,
                 decoration: None,
             },
         );
@@ -138,12 +140,25 @@ fn translucent_quad_decorations_composite_before_opacity() {
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let decoration = list.push_decoration(QuadDecoration {
-        rim_color: BLUE.modulate_alpha(0.5),
+        background_clip: BackgroundClip::PaddingBox,
         ring_color: BLUE.modulate_alpha(0.5),
         ring_width: 2.0,
         ring_offset: 2.0,
-        shadow_offset: [6.0, 0.0],
-        shadow_color: Color::WHITE.modulate_alpha(0.5),
+        shadows: [
+            BoxShadow {
+                offset: [0.0, 1.0],
+                color: BLUE.modulate_alpha(0.5),
+                inset: true,
+                ..Default::default()
+            },
+            BoxShadow {
+                offset: [6.0, 0.0],
+                color: Color::WHITE.modulate_alpha(0.5),
+                ..Default::default()
+            },
+        ]
+        .into_iter()
+        .collect(),
         ..QuadDecoration::default()
     });
     list.push_quad(
@@ -154,7 +169,6 @@ fn translucent_quad_decorations_composite_before_opacity() {
         fret_render::QuadPaint {
             border_color: RED.modulate_alpha(0.5),
             corners: Corners::default(),
-            shadow_blur: 0.0,
             decoration: Some(decoration),
         },
     );
@@ -172,13 +186,83 @@ fn translucent_quad_decorations_composite_before_opacity() {
     // The left border and the rightmost shadow pixel each have one 50% paint layer.
     assert_pixel_near(&pixels, 33, 44, [64, 0, 0, 64]);
     assert_pixel_near(&pixels, 69, 44, [64; 4]);
-    // Border over shadow, then contact over shadow just beyond the quad.
+    // Border over shadow, with just the shifted shadow beyond the quad.
     assert_pixel_near(&pixels, 62, 44, [96, 32, 32, 96]);
-    assert_pixel_near(&pixels, 64, 44, [96; 4]);
-    // The rim covers the fill, with the shifted shadow behind both.
+    assert_pixel_near(&pixels, 64, 44, [64; 4]);
+    // The inset bevel covers the fill, with the shifted shadow behind both.
     assert_pixel_near(&pixels, 46, 36, [16, 48, 80, 112]);
     assert_pixel_near(&pixels, 28, 44, [0, 0, 64, 64]);
     assert_pixel_near(&pixels, 67, 44, [32, 32, 96, 96]);
+}
+
+#[test]
+fn offscreen_backdrop_samples_the_previous_scene_at_fractional_scale_and_translation() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let scale = 1.5;
+    let extent = SIDE as f32 / scale;
+    let center = extent * 0.5;
+    let surface = UiSurface::Offscreen {
+        width: extent,
+        height: extent,
+        scale_factor: scale,
+    };
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(0.0, 0.0, center, extent), RED));
+    list.push(quad(Rect::new(center, 0.0, center, extent), BLUE));
+    list.push_transform(Affine2d::translation([0.17, 0.31]).matrix());
+    list.push(DrawCmd::BackdropBlur {
+        bounds: Rect::new(47.2 / scale, 24.4 / scale, 34.0 / scale, 64.0 / scale),
+        corners: Corners::all(10.0 / scale),
+        radius: 8.0 / scale,
+        opacity: 1.0,
+    });
+    list.push(DrawCmd::PopTransform);
+    list.push(quad(
+        Rect::new(60.0 / scale, 70.0 / scale, 8.0 / scale, 8.0 / scale),
+        GREEN,
+    ));
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, surface)
+        .unwrap();
+    assert_eq!(state.backdrop_count(), 1);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer
+        .prepare_layers(
+            &mut state,
+            &mut encoder,
+            [SIDE; 2],
+            BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )
+        .unwrap();
+    let buffer = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        renderer
+            .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
+    });
+    let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &buffer);
+    assert_eq!(at(&pixels, 63, 15), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 64, 15), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 47, 25), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 63, 73), [0, 255, 0, 255]);
+    for x in [63, 64] {
+        let [red, green, blue, alpha] = at(&pixels, x, 50);
+        assert_eq!((green, alpha), (0, 255));
+        assert!((95..160).contains(&red) && (95..160).contains(&blue));
+    }
+
+    let world = UiSurface::WorldSpace3D {
+        width: extent,
+        height: extent,
+        pixels_per_unit: 32.0,
+        raster_scale: scale,
+        model_matrix: super::IDENTITY,
+    };
+    renderer
+        .prepare(&mut state, &queue, &list, WORLD_TARGET, world)
+        .unwrap();
+    assert_eq!(state.backdrop_count(), 0);
 }
 
 #[test]

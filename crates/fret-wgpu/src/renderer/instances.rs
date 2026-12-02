@@ -28,18 +28,6 @@ pub(crate) struct QuadContour {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct DecorationRecord {
-    pub rim: [f32; 4],
-    pub ring: [f32; 4],
-    pub shadow_color: [f32; 4],
-    pub gradient_start: [f32; 4],
-    pub gradient_end: [f32; 4],
-    pub geometry: [f32; 4],
-    pub shadow: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct GlyphInstance {
     pub bounds: Rect,
     pub color: [f32; 4],
@@ -154,9 +142,14 @@ impl Instances {
     }
 
     pub fn extra(&mut self, record: &impl Pod) -> u32 {
+        self.write_extra(|words| {
+            words.extend_from_slice(cast_slice(std::slice::from_ref(record)));
+        })
+    }
+
+    pub fn write_extra(&mut self, write: impl FnOnce(&mut Vec<Word>)) -> u32 {
         let index = self.extra.len() as u32 + 1;
-        self.extra
-            .extend_from_slice(cast_slice(std::slice::from_ref(record)));
+        write(&mut self.extra);
         index
     }
 
@@ -220,5 +213,35 @@ impl Instances {
                 .try_into()
                 .expect("packed instance stride")
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        batch::{BatchKey, Batcher, Bounds},
+        renderer::clip::GpuClip,
+    };
+
+    #[test]
+    fn b1_plain_instances_keep_two_batches_and_the_exact_upload_budget() {
+        let mut batcher = Batcher::default();
+        batcher.begin();
+        for (count, row, pipeline) in [
+            (10_000, 0.0, Pipeline::Quad),
+            (2_000, 2.0, Pipeline::Glyph(0)),
+        ] {
+            for index in 0..count {
+                batcher.push(
+                    BatchKey::quad(pipeline, 0),
+                    Bounds::from_rect(Rect::new(2.0 * index as f32, row, 1.0, 1.0)),
+                );
+            }
+        }
+        batcher.finish();
+        let bytes = Instances::default().pack(&batcher.batches) + size_of::<GpuClip>() as u64;
+        assert_eq!(batcher.batches.len(), 2);
+        assert_eq!(bytes, 736_144);
     }
 }

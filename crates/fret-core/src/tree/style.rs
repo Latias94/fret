@@ -15,6 +15,13 @@ use super::{
     UiValue, update, update_sparse,
 };
 
+mod decoration;
+use decoration::DecorationEdit;
+pub(crate) use decoration::{
+    ShadowField, ShadowProperty, ShadowValue, edit_decoration, edit_shadow, has_primary_shadow,
+    primary_shadow, remove_primary_shadow,
+};
+
 // Each property declares its default, invalidation and storage once. NodeStyle is an authored
 // value. The runtime updates the corresponding retained column directly.
 macro_rules! style_columns {
@@ -100,8 +107,8 @@ macro_rules! style_columns {
                         self.border_inline_widths[side] = optional_pixels($value)?;
                     } else if let Some(corner) = corner_field(name) {
                         *corner(&mut self.corners) = optional_pixels($value)?.unwrap_or_default();
-                    } else if let Some(next) = decoration_property(self.decoration, name, $value) {
-                        self.decoration = next;
+                    } else if let Some(edit) = DecorationEdit::parse(name, $value) {
+                        edit_decoration(&mut self.decoration, |decoration| edit.apply(decoration))?;
                     } else {
                         let (edge, side) = edge_property(name)?;
                         let edges = match edge {
@@ -138,7 +145,7 @@ macro_rules! style_columns {
                     $($bfield: self.flags[id].bits.contains(NodeBits::$bit),)+
                     $($($field: $column.$field,)+)+
                     $($sfield: self.$scolumn.get(id).copied().unwrap_or_else(|| $sdefault),)+
-                    $($ofield: self.$ocolumn.get(id).copied(),)+
+                    $($ofield: self.$ocolumn.get(id).cloned(),)+
                     grid_template_rows: grid.map_or_else(Vec::new, |grid| grid.grid_template_rows.clone()),
                     grid_template_columns: grid.map_or_else(Vec::new, |grid| grid.grid_template_columns.clone()),
                     cursor: self.authored_cursor(id),
@@ -210,8 +217,8 @@ macro_rules! style_columns {
                         (set_nondefault(&mut self.border_inline_widths, id, next, [None; 2]), STYLE_LAYOUT)
                     } else if let Some(corner) = corner_field(name) {
                         (update(corner(&mut self.visual[id].corners), optional_pixels($value)?.unwrap_or_default()), PAINT_HIT)
-                    } else if let Some(next) = decoration_property(self.decorations.get(id).copied(), name, $value) {
-                        (update_sparse(&mut self.decorations, id, next), Dirty::PAINT)
+                    } else if let Some(edit) = DecorationEdit::parse(name, $value) {
+                        (self.edit_decoration(id, |decoration| edit.apply(decoration))?, Dirty::PAINT)
                     } else {
                         let (edge, side) = edge_property(name)?;
                         let (column, default) = match edge {
@@ -356,8 +363,6 @@ style_columns! {
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(v.length()?),
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
-        /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
-        shadow_blur in shadow_blurs: f32 [Dirty::PAINT] = 0.0 => "shadow-blur" => v.pixel_scalar()?,
     }
     optional {
         /// Vertical spacing between rows. Falls back to `gap`.
@@ -426,6 +431,26 @@ pub(super) struct StyleKeys {
 }
 
 impl StyleColumns {
+    pub(crate) fn edit_decoration(
+        &mut self,
+        id: NodeId,
+        edit: impl FnOnce(&mut QuadDecoration) -> Option<bool>,
+    ) -> Option<bool> {
+        if let Some(decoration) = self.decorations.get_mut(id) {
+            let changed = edit(decoration)?;
+            if changed && *decoration == QuadDecoration::default() {
+                self.decorations.remove(id);
+            }
+            return Some(changed);
+        }
+        let mut decoration = QuadDecoration::default();
+        let changed = edit(&mut decoration)?;
+        if changed {
+            self.decorations.insert(id, decoration);
+        }
+        Some(changed)
+    }
+
     pub(super) fn keys(&self, id: NodeId, direction: Direction) -> StyleKeys {
         let flags = self.flags[id];
         StyleKeys {
@@ -591,55 +616,4 @@ fn read_edge(mut edges: EdgeInsets, side: &str, value: &UiValue) -> Option<EdgeI
         _ => return None,
     }
     Some(edges)
-}
-
-fn decoration_property(
-    decoration: Option<QuadDecoration>,
-    name: &str,
-    value: &UiValue,
-) -> Option<Option<QuadDecoration>> {
-    use fret_render::{BorderStyle, LinearGradient};
-    let mut next = decoration.unwrap_or_default();
-    let gradient = || {
-        next.gradient.unwrap_or(LinearGradient {
-            angle: 0.0,
-            start: Color::TRANSPARENT,
-            end: Color::TRANSPARENT,
-        })
-    };
-    match name {
-        "rim-color" => next.rim_color = value.as_color()?,
-        "ring-color" => next.ring_color = value.as_color()?,
-        "ring-width" => next.ring_width = value.pixel_scalar()?,
-        "ring-offset" => next.ring_offset = value.pixel_scalar()?,
-        "shadow-offset" => next.shadow_offset = value.as_vec2()?,
-        "shadow-offset-x" => next.shadow_offset[0] = value.pixel_scalar()?,
-        "shadow-offset-y" => next.shadow_offset[1] = value.pixel_scalar()?,
-        "shadow-spread" => next.shadow_spread = value.pixel_scalar()?,
-        "shadow-color" => next.shadow_color = value.as_color()?,
-        "border-style" => {
-            next.border_style =
-                parse_enum!(value, BorderStyle, "solid" => Solid, "dashed" => Dashed)
-        }
-        "gradient-angle" => {
-            next.gradient = Some(LinearGradient {
-                angle: value.pixel_scalar()?,
-                ..gradient()
-            })
-        }
-        "gradient-start" => {
-            next.gradient = Some(LinearGradient {
-                start: value.as_color()?,
-                ..gradient()
-            })
-        }
-        "gradient-end" => {
-            next.gradient = Some(LinearGradient {
-                end: value.as_color()?,
-                ..gradient()
-            })
-        }
-        _ => return None,
-    }
-    Some((next != QuadDecoration::default()).then_some(next))
 }

@@ -8,7 +8,8 @@ style ".studio-asset-picker-panel" {
     bg $surface.elevated
     border-width 1
     border-color $border.default
-    rim-color $rim.highlight
+    inset-shadow-offset-y 1
+    inset-shadow-color $rim.highlight
     radius $radius.lg
     shadow-color $shadow.overlay
     shadow-blur 12

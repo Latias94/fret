@@ -221,7 +221,10 @@ fn deselected_outliner_row_paints_its_keyboard_focus_ring() {
     let outline = ui.node("outline");
     let ring_part = ui.widgets.part(outline, "focus-ring").unwrap();
     let expected = ui.tree.style(ring_part).unwrap().decoration.unwrap();
-    assert_eq!(ui.tree.style(first).unwrap().decoration, Some(expected));
+    assert_eq!(
+        ui.tree.style(first).unwrap().decoration.as_ref(),
+        Some(&expected)
+    );
 
     ui.key(
         KeyCode::Space,
@@ -235,7 +238,10 @@ fn deselected_outliner_row_paints_its_keyboard_focus_ring() {
     let state = ui.tree.pseudo_state(first);
     assert!(state.contains(PseudoState::FOCUS_VISIBLE));
     assert!(!state.contains(PseudoState::SELECTED));
-    assert_eq!(ui.tree.style(first).unwrap().decoration, Some(expected));
+    assert_eq!(
+        ui.tree.style(first).unwrap().decoration.as_ref(),
+        Some(&expected)
+    );
     assert!(expected.ring_width > 0.0 && expected.ring_color.a > 0.0);
     let bounds = ui.tree.bounds(first).unwrap();
     assert!(ui.draw.commands().iter().any(|command| matches!(command,

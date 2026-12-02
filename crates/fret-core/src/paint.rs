@@ -9,7 +9,6 @@ use fret_render::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::behaviors::LayerKind;
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
@@ -284,7 +283,6 @@ fn extract(
         && styles.border_inline_widths.is_empty()
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
-        && styles.shadow_blurs.is_empty()
         && styles.backdrop_blurs.is_empty());
     let mut scrim = tree
         .active_modal(root)
@@ -404,7 +402,6 @@ fn extract(
                             || styles.border_inline_widths.contains_key(id)
                             || styles.paint_borders.contains_key(id)
                             || styles.decorations.contains_key(id)
-                            || styles.shadow_blurs.contains_key(id)
                             || styles.backdrop_blurs.contains_key(id)))
                 {
                     if visual.background.a > 0.0 {
@@ -620,7 +617,6 @@ struct PaintStyle<'a> {
     visual: &'a VisualStyle,
     border: BorderWidths,
     decoration: Option<&'a QuadDecoration>,
-    shadow_blur: f32,
     backdrop_blur: f32,
 }
 
@@ -631,21 +627,14 @@ impl<'a> PaintStyle<'a> {
             visual: &styles.visual[id],
             border: styles.painted_border(id, tree.layout.direction(id)),
             decoration: styles.decorations.get(id),
-            shadow_blur: styles.shadow_blurs.get(id).copied().unwrap_or_default(),
             backdrop_blur: styles.backdrop_blurs.get(id).copied().unwrap_or_default(),
         }
     }
 }
 
-fn quad_shadow(style: &PaintStyle<'_>) -> f32 {
-    let blur = style.shadow_blur;
-    if blur.is_finite() { blur } else { 0.0 }
-}
-
-fn paints_quad(style: &PaintStyle<'_>, blur: f32) -> bool {
+fn paints_quad(style: &PaintStyle<'_>) -> bool {
     style.visual.background.a > 0.0
         || style.visual.border_color.a > 0.0
-        || blur != 0.0
         || style
             .decoration
             .is_some_and(|decoration| *decoration != Default::default())
@@ -654,32 +643,34 @@ fn paints_quad(style: &PaintStyle<'_>, blur: f32) -> bool {
 fn paints_backdrop(tree: &UiTree, id: NodeId, radius: f32) -> bool {
     radius.is_finite()
         && radius > 0.0
-        && tree.layers().layer(id).is_some_and(|layer| {
-            layer.backdrop_blur <= 0.0
-                && matches!(
-                    layer.kind,
-                    LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
-                )
-        })
+        && tree
+            .layers()
+            .layer(id)
+            .is_none_or(|layer| layer.backdrop_blur <= 0.0)
 }
 
 fn quad_outset(style: &PaintStyle<'_>) -> f32 {
-    let blur = quad_shadow(style);
-    // Include the one-pixel contact band and the edge coverage of an outer shadow.
-    let mut shadow = if blur > 0.0 { 3.0 * blur + 3.0 } else { 0.0 };
-    if let Some(decoration) = style.decoration {
-        let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
-        let spread = finite(decoration.shadow_spread);
-        let [x, y] = decoration.shadow_offset.map(finite);
-        if blur >= 0.0 && (spread != 0.0 || x != 0.0 || y != 0.0) {
-            shadow = shadow.max(3.0) + spread.max(0.0) + x.abs().max(y.abs());
+    let Some(decoration) = style.decoration else {
+        return 0.0;
+    };
+    let finite = |value: f32| {
+        if (12.0 * value).is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
         }
-        let ring_width = finite(decoration.ring_width);
-        if decoration.ring_color.a > 0.0 && ring_width > 0.0 {
-            shadow = shadow.max(finite(decoration.ring_offset).max(0.0) + ring_width + 1.0);
-        }
-    }
-    shadow.min(f32::MAX / 4.0)
+    };
+    let ring_width = finite(decoration.ring_width);
+    let ring = if decoration.ring_color.a > 0.0 && ring_width > 0.0 {
+        finite(decoration.ring_offset) + ring_width
+    } else {
+        0.0
+    };
+    decoration
+        .shadows
+        .iter()
+        .take(fret_render::MAX_BOX_SHADOWS)
+        .fold(ring, |outset, shadow| outset.max(shadow.outer_outset()))
 }
 
 #[inline]
@@ -723,9 +714,10 @@ fn paint_node(
             opacity,
         });
     }
-    let blur = quad_shadow(style);
-    if visible && paints_quad(style, blur) {
-        let decoration = style.decoration.map(|&data| out.push_decoration(data));
+    if visible && paints_quad(style) {
+        let decoration = style
+            .decoration
+            .map(|data| out.push_decoration(data.clone()));
         out.push_quad(
             bounds,
             style.visual.background,
@@ -734,7 +726,6 @@ fn paint_node(
             QuadPaint {
                 border_color: style.visual.border_color,
                 corners: style.visual.corners,
-                shadow_blur: blur,
                 decoration,
             },
         );
@@ -939,10 +930,29 @@ mod tests {
     #[test]
     fn invalid_shadow_and_ring_components_leave_finite_paint_bounds() {
         let style = crate::NodeStyle::default().with(|style| {
-            style.shadow_blur = 2.0;
             style.decoration = Some(QuadDecoration {
-                shadow_offset: [f32::INFINITY, 4.0],
-                shadow_spread: f32::NAN,
+                shadows: smallvec::smallvec![
+                    fret_render::BoxShadow {
+                        offset: [f32::INFINITY, 4.0],
+                        spread: f32::NAN,
+                        blur: 2.0,
+                        color: Color::BLACK,
+                        inset: false,
+                    },
+                    fret_render::BoxShadow {
+                        offset: [-7.0, 1.0],
+                        spread: -2.0,
+                        blur: 2.0,
+                        color: Color::WHITE,
+                        inset: false,
+                    },
+                    fret_render::BoxShadow {
+                        blur: 50.0,
+                        color: Color::WHITE,
+                        inset: true,
+                        ..Default::default()
+                    },
+                ],
                 ring_width: 2.0,
                 ring_offset: f32::INFINITY,
                 ring_color: Color::WHITE,

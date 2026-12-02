@@ -644,7 +644,8 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     match name {
         "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
-        "pointer-filter" | "scroll-axis" => NodeStyle::default().apply_property(name, value),
+        "pointer-filter" | "scroll-axis" | "box-shadow" | "gradient" | "shadow-blur"
+        | "inset-shadow-blur" => NodeStyle::default().apply_property(name, value),
         "font-features"
         | "font-style"
         | "font-variant-numeric"
@@ -667,6 +668,76 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
         }
         _ => true,
     }
+}
+
+fn quad_shorthand_overrides(name: &str, previous: &str) -> bool {
+    match name {
+        "box-shadow" => previous.starts_with("shadow-") || previous.starts_with("inset-shadow-"),
+        "shadow-offset" => matches!(previous, "shadow-offset-x" | "shadow-offset-y"),
+        "gradient" => matches!(
+            previous,
+            "gradient-angle" | "gradient-start" | "gradient-end"
+        ),
+        _ => false,
+    }
+}
+
+fn overlapping_quad_property(name: &str) -> bool {
+    matches!(name, "box-shadow" | "gradient")
+        || name.starts_with("shadow-")
+        || name.starts_with("inset-shadow-")
+        || name.starts_with("gradient-")
+}
+
+pub(super) fn patch_quad_shorthand(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    name: &str,
+    value: &UiValue,
+) -> Option<bool> {
+    let mut overrides = props
+        .iter()
+        .filter(|(other, _)| quad_shorthand_overrides(name, other))
+        .peekable();
+    if name != "box-shadow" && overrides.peek().is_none() {
+        return None;
+    }
+
+    let mut resolved = NodeStyle::default();
+    if !resolved.apply_property(name, value) {
+        return Some(false);
+    }
+    for (other, value) in overrides {
+        let _ = resolved.apply_property(other, value);
+    }
+    let next = resolved.decoration.unwrap_or_default();
+    let Ok(mut node) = tree.node_mut(id) else {
+        return Some(false);
+    };
+    if name == "shadow-offset" {
+        let offset = next
+            .shadows
+            .first()
+            .map_or([0.0; 2], |shadow| shadow.offset);
+        return Some(node.apply_property(name, &UiValue::Vec2(offset)));
+    }
+
+    let mut patched = false;
+    let result = node.edit_style(|style| {
+        let decoration = style.decoration.get_or_insert_with(Default::default);
+        patched = if name == "box-shadow" {
+            let old = std::mem::replace(&mut decoration.shadows, next.shadows);
+            old != decoration.shadows
+        } else {
+            let old = std::mem::replace(&mut decoration.gradient, next.gradient);
+            old != decoration.gradient
+        };
+        if *decoration == Default::default() {
+            style.decoration = None;
+        }
+    });
+    Some(result.is_ok() && patched)
 }
 
 pub(super) fn refresh_node(
@@ -781,7 +852,9 @@ fn refresh_node_with_origin(
             }
         } else {
             ordinary.retain(|(key, _, _)| {
-                *key != name && (name != "gap" || !matches!(*key, "row-gap" | "column-gap"))
+                *key != name
+                    && !quad_shorthand_overrides(name, key)
+                    && (name != "gap" || !matches!(*key, "row-gap" | "column-gap"))
             });
             ordinary.push((name, prop, seed));
         }
@@ -806,16 +879,28 @@ fn refresh_node_with_origin(
         .iter()
         .position(|(name, _, _)| *name == "material")
         .map(|index| ordinary.remove(index));
-    let resolved =
-        material
-            .into_iter()
-            .chain(ordinary.into_iter().rev())
-            .map(|(name, prop, seed)| {
-                (
-                    name,
-                    prop.resolve(store, name == "value" && editing, seed, max_bytes),
-                )
-            });
+    let mut quad_properties = SmallVec::<[_; 4]>::new();
+    ordinary.retain_mut(|(name, prop, seed)| {
+        if overlapping_quad_property(name) {
+            quad_properties.push((*name, *prop, seed.take()));
+            false
+        } else {
+            true
+        }
+    });
+    let first_quad = usize::from(material.is_some()) + ordinary.len();
+    let quad_count = quad_properties.len();
+    let non_quad_count = first_quad + edges_resolved.len();
+    let resolved = material
+        .into_iter()
+        .chain(ordinary.into_iter().rev())
+        .chain(quad_properties)
+        .map(|(name, prop, seed)| {
+            (
+                name,
+                prop.resolve(store, name == "value" && editing, seed, max_bytes),
+            )
+        });
     for (name, (mut value, expr)) in resolved.chain(edges_resolved) {
         if let Some(param) = MaterialParam::from_name(name)
             && let Some(typed) = param.authored_value(&value)
@@ -838,7 +923,8 @@ fn refresh_node_with_origin(
         icon.reuse_mask(previous);
     }
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
-    values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    values[first_quad..].rotate_left(quad_count);
+    values[..non_quad_count].sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let is_text = matches!(kind, NodeKind::Text(_));
     let has_text = kind.text_content().is_some();
     let is_sprite = matches!(kind, NodeKind::Sprite { .. });

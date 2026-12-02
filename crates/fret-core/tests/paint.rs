@@ -8,11 +8,19 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
 use fret_core::{DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, UiTree, UiValue};
 use fret_render::{
-    Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets, Rect, TextureId, UvRect,
+    BoxShadow, Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets,
+    QuadDecoration, QuadPaintId, Rect, TextureId, UvRect,
 };
 
 #[path = "paint/isolation.rs"]
 mod isolation;
+
+fn quad_shadows(list: &DrawList, paint: QuadPaintId) -> &[BoxShadow] {
+    list.quad_paint(paint)
+        .and_then(|paint| paint.decoration)
+        .and_then(|id| list.decoration(id))
+        .map_or(&[], |decoration| decoration.shadows.as_slice())
+}
 
 fn ahem() -> TextLayoutCache {
     let mut cache = TextLayoutCache::new();
@@ -543,19 +551,27 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
         })
         .collect();
     let additions = [
-        (rows[50], 4.0, Color::BLACK, 0.0, 0.0),
-        (rows[51], 8.0, Color::BLACK, 0.0, 0.0),
-        (root, 84.0, Color::BLACK, 2.0, 0.0),
-        (root, 82.0, Color::BLACK, 0.0, 3.0),
-        (root, 88.0, Color::BLACK, -3.0, 0.0),
+        (rows[50], 4.0, None, 0.0),
+        (rows[51], 8.0, None, 0.0),
+        (root, 84.0, Some((2.0, false)), 0.0),
+        (root, 82.0, None, 3.0),
+        (root, 88.0, Some((3.0, true)), 0.0),
     ];
-    let badges = additions.map(|(parent, y, background, shadow_blur, border_width)| {
+    let badges = additions.map(|(parent, y, shadow, border_width)| {
         let id = tree.spawn(
             NodeKind::Box,
             NodeStyle::default().with(|style| {
                 style.position = Position::Absolute;
-                style.background = background;
-                style.shadow_blur = shadow_blur;
+                style.background = Color::BLACK;
+                style.decoration = shadow.map(|(blur, inset)| QuadDecoration {
+                    shadows: smallvec::smallvec![BoxShadow {
+                        blur,
+                        inset,
+                        color: Color::BLACK,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
                 style.border_width = border_width;
                 style.border_color = Color::BLACK;
             }),
@@ -826,7 +842,14 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         NodeKind::Box,
         NodeStyle::default().with(|style| {
             style.clip_children = true;
-            style.shadow_blur = 2.0;
+            style.decoration = Some(QuadDecoration {
+                shadows: smallvec::smallvec![BoxShadow {
+                    blur: 2.0,
+                    color: Color::BLACK,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
         }),
     );
     let effect = tree.spawn(
@@ -835,24 +858,17 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
             style.opacity = 0.5;
         }),
     );
-    let bad_shadow = tree.spawn(
-        NodeKind::Box,
-        NodeStyle::default().with(|style| {
-            style.shadow_blur = f32::INFINITY;
-            style.pointer_filter = fret_core::PointerFilter::IgnoreTree;
-        }),
-    );
     let overlay = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
             style.background = Color::WHITE;
         }),
     );
-    for child in [panel, bad_shadow, overlay] {
+    for child in [panel, overlay] {
         tree.append_child(root, child).unwrap();
     }
     tree.append_child(panel, effect).unwrap();
-    for id in [root, bad_shadow, overlay] {
+    for id in [root, overlay] {
         tree.node_mut(id)
             .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0)))
             .unwrap();
@@ -905,7 +921,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
                     opacity: 1.0,
                     ..
                 },
-            ] if list.quad_paint(*paint).is_some_and(|record| record.shadow_blur == 2.0)
+            ] if quad_shadows(&list, *paint).first().is_some_and(|shadow| shadow.blur == 2.0)
         ),
         "{:?}",
         list.commands()
@@ -920,7 +936,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
 }
 
 #[test]
-fn only_floating_overlay_roots_extract_backdrop_blur() {
+fn visible_boxes_and_persistent_layers_blur_without_duplicating_a_modal_backdrop() {
     use fret_core::behaviors::{Layer, LayerKind};
     let mut tree = UiTree::new();
     let style = NodeStyle::default().with(|style| {
@@ -931,19 +947,41 @@ fn only_floating_overlay_roots_extract_backdrop_blur() {
     let card = tree
         .spawn_child(surface, NodeKind::Box, style.clone())
         .unwrap();
-    let dialog = tree.spawn(NodeKind::Box, style);
+    let dialog = tree.spawn(NodeKind::Box, style.clone());
+    let persistent = tree.spawn(NodeKind::Box, style);
+    let surface_bounds = Rect::new(0.0, 0.0, 180.0, 120.0);
+    let card_bounds = Rect::new(5.0, 5.0, 80.0, 70.0);
+    let persistent_bounds = Rect::new(100.0, 5.0, 60.0, 70.0);
     tree.node_mut(surface)
-        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 180.0, 120.0)))
+        .and_then(|mut node| node.set_bounds(surface_bounds))
         .unwrap();
     tree.node_mut(card)
-        .and_then(|mut node| node.set_bounds(Rect::new(5.0, 5.0, 80.0, 70.0)))
+        .and_then(|mut node| node.set_bounds(card_bounds))
         .unwrap();
-    let floating = Rect::new(38.0, 24.0, 100.0, 70.0);
+    tree.node_mut(persistent)
+        .and_then(|mut node| node.set_bounds(persistent_bounds))
+        .unwrap();
+    tree.open_layer(surface, Layer::new(persistent, LayerKind::Persistent))
+        .unwrap();
     tree.node_mut(dialog)
-        .and_then(|mut node| node.set_bounds(floating))
+        .and_then(|mut node| node.set_bounds(Rect::new(38.0, 24.0, 100.0, 70.0)))
         .unwrap();
-    tree.open_layer(surface, Layer::new(dialog, LayerKind::Modal))
-        .unwrap();
+    tree.open_layer(
+        surface,
+        Layer::new(dialog, LayerKind::Modal).with(|layer| {
+            layer.backdrop_blur = 6.0;
+        }),
+    )
+    .unwrap();
+    tree.spawn_child(
+        surface,
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.backdrop_blur = 10.0;
+            style.display = Display::None;
+        }),
+    )
+    .unwrap();
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
     extract_draw_list(
@@ -954,7 +992,22 @@ fn only_floating_overlay_roots_extract_backdrop_blur() {
         1.0,
         &mut list,
     );
-    assert!(
-        matches!(list.commands(), [DrawCmd::SdfQuad { .. }, DrawCmd::BackdropBlur { bounds, radius: 4.0, .. }, DrawCmd::SdfQuad { .. }] if *bounds == floating)
+    assert_eq!(
+        list.commands()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::BackdropBlur { bounds, radius, .. } => Some((*bounds, *radius)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [
+            (card_bounds, 4.0),
+            (surface_bounds, 6.0),
+            (persistent_bounds, 4.0)
+        ]
     );
+    assert!(matches!(
+        list.commands()[..2],
+        [DrawCmd::BackdropBlur { .. }, DrawCmd::SdfQuad { .. }]
+    ));
 }

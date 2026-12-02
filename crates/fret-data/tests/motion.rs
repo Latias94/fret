@@ -314,6 +314,52 @@ fn a_store_flush_starts_a_transition_after_an_idle_tick() {
 }
 
 #[test]
+fn keyframes_animate_outer_and_inset_shadows_in_the_same_stack() {
+    let source = r##"
+        tokens { bevel "#ffffff80"; }
+        style ".animated" { animation shadow-motion "1s" linear; }
+        keyframes shadow-motion {
+            at 0.0 {
+                shadow-blur 0
+                shadow-color "#000000"
+                shadow-offset-x "0px"
+                inset-shadow-offset-y "1px"
+                inset-shadow-color $bevel
+            }
+            at 1.0 {
+                shadow-blur "8px"
+                shadow-color "#ffffff"
+                shadow-offset-x "6px"
+                inset-shadow-offset-y "-1px"
+                inset-shadow-color "#ffffff00"
+            }
+        }
+        template Main {
+            box class=animated box-shadow="0 3px 2px #000, inset 0 1px #fff"
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount(source, &mut tree, &mut store);
+    let node = tree.children(mounted.root())[0];
+    let _ = tree.tick_animations(0.5);
+    let decoration = tree.style(node).unwrap().decoration.unwrap();
+    let [outer, inset] = decoration.shadows.as_slice() else {
+        panic!("expected an outer and an inset shadow");
+    };
+    assert_eq!(
+        (outer.inset, outer.blur, outer.offset),
+        (false, 4.0, [3.0; 2])
+    );
+    assert_eq!(outer.color, Color::from_linear(0.5, 0.5, 0.5, 1.0));
+    assert_eq!(
+        (inset.inset, inset.blur, inset.offset),
+        (true, 0.0, [0.0; 2])
+    );
+    assert_eq!(inset.color, Color::WHITE.modulate_alpha(64.0 / 255.0));
+}
+
+#[test]
 fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     let source = r#"
         style ".pulse" { animation pulse "1s" linear iterations=infinite; transition opacity "200ms" linear; }
@@ -1513,5 +1559,46 @@ fn late_bound_material_keeps_parameters_set_before_the_shader_arrives() {
     assert!(
         matches!(list.commands(), [DrawCmd::CustomMaterial { material: MaterialId(7), payload, .. }]
         if list.material_payload(*payload) == Some(expected.as_flattened()))
+    );
+}
+
+#[test]
+fn reactive_box_shadow_without_longhand_overrides_updates_keyframe_base_without_pop() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shadow = store.path("shadow");
+    assert!(store.set(shadow, UiValue::Str("0 4px 8px #00000080".into())));
+    let mut mounted = mount(
+        r#"
+        keyframes lift {
+            at 0 { shadow-offset-y 0; }
+            at 1 { shadow-offset-y 20; }
+        }
+        style ".card" { animation lift "1s" linear; }
+        template Main {
+            box class=card width=40 height=40 box-shadow="{shadow}"
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let id = tree.children(mounted.root())[0];
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(
+        tree.style(id).unwrap().decoration.unwrap().shadows[0].offset[1],
+        10.0
+    );
+    assert!(store.set(shadow, UiValue::Str("0 12px 8px #00000080".into())));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    // Updating the reactive binding must preserve the live animated sample (10px), not pop to 12px.
+    assert_eq!(
+        tree.style(id).unwrap().decoration.unwrap().shadows[0].offset[1],
+        10.0
+    );
+    let _ = tree.tick_animations(0.5);
+    // After the non-filling keyframe ends, it restores to the updated reactive binding (12px).
+    assert_eq!(
+        tree.style(id).unwrap().decoration.unwrap().shadows[0].offset[1],
+        12.0
     );
 }

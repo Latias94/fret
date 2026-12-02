@@ -18,7 +18,8 @@ style ".app-command-panel" {
 }
 style ".app-command-panel[presentation='modal']" {
     border-color $border.default
-    rim-color $rim.highlight
+    inset-shadow-offset-y 1
+    inset-shadow-color $rim.highlight
     shadow-color $shadow.overlay
     shadow-blur 24
     shadow-offset-y 8

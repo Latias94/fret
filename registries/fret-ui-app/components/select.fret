@@ -44,6 +44,8 @@ style ".app-select-options" {
     border-width 1
     border-color $border.default
     radius $radius.md
+    inset-shadow-offset-y 1
+    inset-shadow-color $rim.highlight
     shadow-color $shadow.overlay
     shadow-blur 14
     shadow-offset-y 6

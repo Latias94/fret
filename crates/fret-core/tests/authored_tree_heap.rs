@@ -3,7 +3,7 @@ use fret_core::layout::{
     EdgeInsets, FlexDirection, GridTrack, LayoutPass, Length, ViewportMetrics,
 };
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, UiValue};
-use fret_render::{Color, Corners, QuadDecoration};
+use fret_render::{BoxShadow, Color, Corners, QuadDecoration};
 
 const NODE_COUNT: usize = 10_000;
 
@@ -81,7 +81,13 @@ fn hot_style_setters_do_not_clone_authored_grid_tracks_or_decoration() {
         NodeStyle::default().with(|style| {
             style.grid_template_columns = vec![GridTrack::fr(1.0); 64];
             style.decoration = Some(QuadDecoration {
-                rim_color: Color::WHITE,
+                shadows: (0..3)
+                    .map(|_| BoxShadow {
+                        color: Color::WHITE,
+                        inset: true,
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             });
         }),
@@ -117,7 +123,9 @@ fn hot_style_setters_do_not_clone_authored_grid_tracks_or_decoration() {
     });
     let style = tree.style(root).unwrap();
     assert_eq!(style.grid_template_columns.len(), 64);
-    assert_eq!(style.decoration.unwrap().rim_color, Color::WHITE);
+    let decoration = style.decoration.unwrap();
+    assert_eq!(decoration.shadows.len(), 3);
+    assert_eq!(decoration.shadows[0].color, Color::WHITE);
     assert_eq!(style.opacity, 0.5);
     assert_eq!(style.corners, Corners::all(2.0));
     assert_eq!(style.border_width, 1.0);

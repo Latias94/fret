@@ -468,16 +468,28 @@ accessors! {
         if let MotionProperty::MaterialParam(param) = property {
             return need(param.authored_value(&value), span, "expected a finite material parameter of the declared type");
         }
-        if matches!(property, Background | BorderColor | TextColor | Tint) {
+        if matches!(property, Background | BorderColor | TextColor | Tint | ShadowColor | InsetShadowColor) {
             let value = super::patch::coerce_kind(value, crate::ValueKind::Color);
             return need(matches!(value, Color(_) | Null).then_some(value), span, "expected a keyframe color");
         }
+        if property == ShadowOffset {
+            let valid = value == Null || value.as_vec2().is_some_and(|offset| offset.into_iter().all(f32::is_finite));
+            return need(valid.then_some(value), span, "expected a finite keyframe vec2");
+        }
+        let pixels = matches!(property,
+            TranslateX | TranslateY | ShadowOffsetX | ShadowOffsetY | ShadowBlur | ShadowSpread
+            | InsetShadowOffsetX | InsetShadowOffsetY | InsetShadowBlur | InsetShadowSpread);
         let number = match value {
             I64(value) => Some(value as f32), F64(value) => Some(value as f32),
-            UiValue::Length(Px(value)) if matches!(property, TranslateX | TranslateY) => Some(value),
+            UiValue::Length(Px(value)) if pixels => Some(value),
             Null => return Ok(Null), _ => None,
         };
-        need(number.filter(|value| value.is_finite()), span, "expected a finite keyframe number").map(|value| F64(value.into()))
+        let number = need(number.filter(|value| value.is_finite()), span, "expected a finite keyframe number")?;
+        span.ensure(
+            number >= 0.0 || !matches!(property, ShadowBlur | InsetShadowBlur),
+            "expected a non-negative keyframe blur",
+        )?;
+        Ok(F64(number.into()))
     };
     fn numeric(entry: &Entry, pixels: bool) -> Option<f32> = {
         let value = match entry.value {

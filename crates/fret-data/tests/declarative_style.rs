@@ -428,7 +428,7 @@ fn template_lengths_and_live_aspect_ratio_reset_use_the_same_style_contract() {
 #[test]
 fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     use fret_core::paint::{PaintCache, extract_draw_list};
-    use fret_render::{BorderStyle, Color, DrawCmd, DrawList};
+    use fret_render::{BackgroundClip, BorderStyle, Color, DrawCmd, DrawList, Gradient};
     let source = parse_blueprint(
         r##"
         style ".field" {
@@ -436,11 +436,13 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
             border-width 1
             border-style dashed
             border-color "#ffffff20"
-            rim-color "#ffffff40"
+            background-clip padding-box
             shadow-offset-y "2px"
             shadow-blur 3
             shadow-spread 1
             shadow-color "#0000ff80"
+            inset-shadow-offset-y 1
+            inset-shadow-color "#ffffff40"
             gradient-angle 1.5
             gradient-start "#202020"
             gradient-end "#404040"
@@ -466,12 +468,35 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
         1.0,
         &mut list,
     );
+    let [
+        DrawCmd::SdfQuad {
+            paint: Some(paint), ..
+        },
+    ] = list.commands()
+    else {
+        panic!("expected one decorated quad: {:?}", list.commands());
+    };
+    let decoration = list
+        .decoration(list.quad_paint(*paint).unwrap().decoration.unwrap())
+        .unwrap();
+    assert_eq!(decoration.border_style, BorderStyle::Dashed);
+    assert_eq!(decoration.background_clip, BackgroundClip::PaddingBox);
+    assert_eq!(decoration.ring_width, 0.0);
+    let [outer, inset] = decoration.shadows.as_slice() else {
+        panic!("expected two shadows")
+    };
+    assert_eq!(
+        (outer.inset, outer.blur, outer.offset, outer.spread),
+        (false, 3.0, [0.0, 2.0], 1.0)
+    );
+    assert_eq!(
+        (inset.inset, inset.blur, inset.offset),
+        (true, 0.0, [0.0, 1.0])
+    );
+    assert_eq!(inset.color, Color::from_srgb8(255, 255, 255, 64));
     assert!(
-        matches!(list.commands(), [DrawCmd::SdfQuad { paint: Some(id), .. }]
-        if list.quad_paint(*id).filter(|paint| paint.shadow_blur == 3.0).and_then(|paint| paint.decoration).and_then(|id| list.decoration(id)).is_some_and(|data| data.border_style == BorderStyle::Dashed
-            && data.ring_width == 0.0 && data.shadow_offset == [0.0, 2.0] && data.shadow_spread == 1.0
-            && data.rim_color == Color::from_srgb8(255, 255, 255, 64)
-            && data.gradient.is_some_and(|g| g.angle == 1.5 && g.end == Color::from_srgb8(64, 64, 64, 255))))
+        matches!(&decoration.gradient, Some(Gradient::Linear { angle, stops, .. })
+        if *angle == 1.5 && stops[1].color == Color::from_srgb8(64, 64, 64, 255))
     );
     tree.set_pseudo_state(id, PseudoState::INVALID, true);
     mount.flush(&mut tree, &mut store).unwrap();
@@ -489,4 +514,137 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
         if list.quad_paint(*id).and_then(|paint| paint.decoration).and_then(|id| list.decoration(id)).is_some_and(|data| data.ring_width == 2.0
             && data.ring_offset == 1.0 && data.ring_color == Color::from_srgb8(255, 0, 0, 255)))
     );
+}
+
+#[test]
+fn shadow_lists_gradient_kinds_and_longhands_cascade_as_quad_paint() {
+    use fret_render::{BackgroundClip, Color, Gradient, GradientColorSpace};
+
+    let source = parse_blueprint(r##"
+        tokens { bevel "#ffffff29"; }
+        style ".glass" {
+            shadow-blur 12
+            box-shadow "0 1px 2px -1px #0000000d, inset 0 1px 0 rgb(255, 255, 255, 0.1), inset 0 -1px #fff1"
+            inset-shadow-offset-x "1px"
+            inset-shadow-color $bevel
+            background-clip padding-box
+            gradient "linear-gradient(in linear, 90deg, #f00 20%, rgb(0 255 0), transparent, #00f 80%)"
+        }
+        style ".glass:invalid" { box-shadow none; gradient none; background-clip border-box; }
+        template Main {
+            box class=glass
+            box gradient="radial-gradient(in srgb, at 25% 0.75, #000, rgb(50% 50% 50%), #fff)"
+            box gradient="conic-gradient(in oklab, from 0.25turn at 30% 70%, #f00, #0f0 50%, #00f)"
+            box box-shadow="{shadow_list}" gradient="{sweep}"
+        }
+    "##).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shadows = store.key::<SmolStr>("shadow_list");
+    let sweep = store.key::<SmolStr>("sweep");
+    assert!(store.set_typed(shadows, "0 3px #0008".into()));
+    assert!(store.set_typed(sweep, "linear-gradient(#000, #fff)".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [glass, radial, conic, reactive]: [NodeId; 4] =
+        tree.children(mount.root()).try_into().unwrap();
+    let style = |tree: &UiTree, id| tree.style(id).unwrap().decoration.unwrap();
+    let glass_decoration = style(&tree, glass);
+    assert_eq!(glass_decoration.background_clip, BackgroundClip::PaddingBox);
+    let [outer, first_inset, last_inset] = glass_decoration.shadows.as_slice() else {
+        panic!("expected the authored three-shadow stack");
+    };
+    assert_eq!((outer.inset, outer.blur, outer.spread), (false, 2.0, -1.0));
+    assert_eq!(
+        (first_inset.inset, first_inset.blur, first_inset.offset),
+        (true, 0.0, [1.0, 1.0])
+    );
+    assert_eq!(first_inset.color, Color::from_srgb8(255, 255, 255, 41));
+    assert_eq!((last_inset.inset, last_inset.offset), (true, [0.0, -1.0]));
+    assert!(
+        matches!(glass_decoration.gradient, Some(Gradient::Linear { angle, stops, color_space: GradientColorSpace::Linear })
+        if angle == std::f32::consts::FRAC_PI_2
+        && stops.iter().map(|stop| stop.offset).eq([0.2, 0.4, 0.6, 0.8])
+        && stops[2].color == Color::TRANSPARENT)
+    );
+    assert!(
+        matches!(style(&tree, radial).gradient, Some(Gradient::Radial { center, radius, stops, color_space: GradientColorSpace::Srgb })
+        if center == [0.25, 0.75] && radius == [0.5; 2] && stops[1].offset == 0.5
+        && stops[1].color == Color::from_srgb(0.5, 0.5, 0.5, 1.0))
+    );
+    assert!(
+        matches!(style(&tree, conic).gradient, Some(Gradient::Conic { center, start_angle, color_space: GradientColorSpace::Oklab, .. })
+        if center == [0.3, 0.7] && start_angle == std::f32::consts::FRAC_PI_2)
+    );
+    assert_eq!(style(&tree, reactive).shadows[0].offset, [0.0, 3.0]);
+    assert!(style(&tree, reactive).gradient.is_some());
+
+    assert!(store.set_typed(shadows, "none".into()));
+    assert!(store.set_typed(sweep, "none".into()));
+    tree.set_pseudo_state(glass, PseudoState::INVALID, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(glass).unwrap().decoration, None);
+    assert_eq!(tree.style(reactive).unwrap().decoration, None);
+}
+
+#[test]
+fn reactive_quad_shorthands_keep_later_longhand_overrides() {
+    use fret_render::{Color, Gradient};
+
+    let source = parse_blueprint(
+        r##"
+        template Main {
+            box box-shadow="{shadows}" inset-shadow-color="{bevel}" gradient="{gradient}" gradient-end="#00ffff"
+            box shadow-offset="{offset}" shadow-offset-x=3
+        }
+        "##,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shadows = store.key::<SmolStr>("shadows");
+    let bevel = store.key::<SmolStr>("bevel");
+    let gradient = store.key::<SmolStr>("gradient");
+    let offset = store.key::<[f32; 2]>("offset");
+    assert!(store.set_typed(shadows, "0 2px #0008, inset 0 1px #ff0000".into()));
+    assert!(store.set_typed(bevel, "#ffffff29".into()));
+    assert!(store.set_typed(gradient, "linear-gradient(#000, #f00)".into()));
+    assert!(store.set_typed(offset, [2.0, 4.0]));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [node, offset_node] = tree.children(mount.root()).try_into().unwrap();
+    let assert_style = |tree: &UiTree, offset, bevel, gradient_start| {
+        let decoration = tree.style(node).unwrap().decoration.unwrap();
+        assert_eq!(decoration.shadows[0].offset, [0.0, offset]);
+        assert_eq!(decoration.shadows[1].color, bevel);
+        let Some(Gradient::Linear { stops, .. }) = decoration.gradient else {
+            panic!("expected a linear gradient");
+        };
+        assert_eq!(stops[0].color, gradient_start);
+        assert_eq!(stops[1].color, Color::from_srgb8(0, 255, 255, 255));
+    };
+    assert_style(
+        &tree,
+        2.0,
+        Color::from_srgb8(255, 255, 255, 41),
+        Color::BLACK,
+    );
+
+    assert!(store.set_typed(shadows, "0 4px #0008, inset 0 -1px #00ff00".into()));
+    assert!(store.set_typed(gradient, "linear-gradient(#fff, #00f)".into()));
+    assert!(store.set_typed(offset, [5.0, 2.0]));
+    store.flush(&mut tree);
+    assert_style(
+        &tree,
+        4.0,
+        Color::from_srgb8(255, 255, 255, 41),
+        Color::WHITE,
+    );
+    assert_eq!(
+        tree.style(offset_node).unwrap().decoration.unwrap().shadows[0].offset,
+        [3.0, 2.0]
+    );
+
+    assert!(store.set_typed(bevel, "#00000023".into()));
+    assert!(store.set_typed(shadows, "0 5px #0008, inset 0 1px #00ff00".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_style(&tree, 5.0, Color::from_srgb8(0, 0, 0, 35), Color::WHITE);
 }

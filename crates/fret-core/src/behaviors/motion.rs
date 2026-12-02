@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use fret_render::Color;
+use fret_render::{BoxShadow, Color, QuadDecoration};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -13,7 +13,13 @@ use thiserror::Error;
 use super::finite;
 use crate::{
     ChangeSource, DirtyFlags, EventKind, NodeId, NodeStyle, SeatId, Transform2d, UiTree, UiValue,
-    tree::{accessors, records, style::StyleColumns},
+    tree::{
+        accessors, records,
+        style::{
+            ShadowField, ShadowProperty, ShadowValue, StyleColumns, edit_decoration, edit_shadow,
+            has_primary_shadow, primary_shadow, remove_primary_shadow,
+        },
+    },
     value::update,
 };
 
@@ -56,11 +62,17 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum AnimationIterations { Count(NonZeroU32), Infinite }
     #[derive()]
-    struct TransitionTrack { property: MotionProperty, spec: TransitionSpec, running: Option<RunningTransition> }
+    struct TransitionTrack {
+        property: MotionProperty,
+        spec: TransitionSpec,
+        running: Option<RunningTransition>,
+        remove_shadow_on_end: bool,
+    }
     #[derive()]
     struct AnimationPlayer {
         animation: Arc<Animation>, elapsed: f64, sampled: Option<f32>, markers: MarkerCursor,
-        base: SmallVec<[(MotionProperty, Sample); 4]>, material: Option<Box<MaterialPlayback>>,
+        base: SmallVec<[(MotionProperty, Sample); 4]>, base_shadow_absent: [bool; 2],
+        material: Option<Box<MaterialPlayback>>,
         resume_from: Option<ResumeSamples>,
         origin: (ChangeSource, SeatId), started: bool,
     }
@@ -154,6 +166,24 @@ type ResumeSamples = Box<[(MotionProperty, Sample)]>;
 enum Channel<'a> {
     Color(&'a mut Color),
     Number(&'a mut f32),
+    Vector(&'a mut [f32; 2]),
+    Shadow(ShadowStorage<'a>, ShadowProperty),
+}
+
+enum ShadowStorage<'a> {
+    Authored(&'a mut Option<QuadDecoration>),
+    Retained(&'a mut StyleColumns, NodeId),
+}
+
+fn shadow_channel(shadow: &mut BoxShadow, field: ShadowField) -> Channel<'_> {
+    match field {
+        ShadowField::Offset => Channel::Vector(&mut shadow.offset),
+        ShadowField::OffsetX => Channel::Number(&mut shadow.offset[0]),
+        ShadowField::OffsetY => Channel::Number(&mut shadow.offset[1]),
+        ShadowField::Blur => Channel::Number(&mut shadow.blur),
+        ShadowField::Spread => Channel::Number(&mut shadow.spread),
+        ShadowField::Color => Channel::Color(&mut shadow.color),
+    }
 }
 
 impl Channel<'_> {
@@ -161,6 +191,15 @@ impl Channel<'_> {
         match self {
             Self::Color(color) => premultiplied(**color),
             Self::Number(n) => scalar(**n),
+            Self::Vector(offset) => [offset[0], offset[1], 0.0, 0.0],
+            Self::Shadow(storage, property) => {
+                let decoration = match storage {
+                    ShadowStorage::Authored(slot) => slot.as_ref(),
+                    ShadowStorage::Retained(styles, id) => styles.decorations.get(*id),
+                };
+                let mut shadow = primary_shadow(decoration, property.inset);
+                shadow_channel(&mut shadow, property.field).read()
+            }
         }
     }
     fn write(self, [r, g, b, a]: Sample) -> bool {
@@ -174,6 +213,19 @@ impl Channel<'_> {
                 },
             ),
             Self::Number(slot) => update(slot, r),
+            Self::Vector(slot) => update(slot, [r, g]),
+            Self::Shadow(storage, property) => {
+                let edit = |decoration: &mut QuadDecoration| {
+                    edit_shadow(decoration, property.inset, |shadow| {
+                        shadow_channel(shadow, property.field).write([r, g, b, a])
+                    })
+                };
+                match storage {
+                    ShadowStorage::Authored(slot) => edit_decoration(slot, edit),
+                    ShadowStorage::Retained(styles, id) => styles.edit_decoration(id, edit),
+                }
+                .unwrap_or(false)
+            }
         }
     }
 }
@@ -195,9 +247,10 @@ accessors! {
 
 macro_rules! motion_properties {
     (colors { $($color:ident : $rgb:ident => $names:pat,)* }
-     spatial { $($spatial:ident : $axis:ident $([$index:literal])? => $name:literal,)* }) => {
+     spatial { $($spatial:ident : $axis:ident $([$index:literal])? => $name:literal,)* }
+     shadows { $($shadow:ident : $field:ident, $inset:literal => $shadow_name:literal,)* }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        pub enum MotionProperty { $($color,)* Opacity, $($spatial,)* MaterialParam(MaterialParam) }
+        pub enum MotionProperty { $($color,)* Opacity, $($spatial,)* $($shadow,)* MaterialParam(MaterialParam) }
 
         impl MotionProperty {
             pub fn from_name(name: &str) -> Option<Self> {
@@ -205,22 +258,29 @@ macro_rules! motion_properties {
                     $($names => Self::$color,)*
                     "opacity" => Self::Opacity,
                     $($name => Self::$spatial,)*
+                    $($shadow_name => Self::$shadow,)*
                     _ => Self::MaterialParam(MaterialParam::from_name(name)?),
                 })
             }
             pub(crate) fn spatial(self) -> bool { matches!(self, $(Self::$spatial)|*) }
+            fn shadow(self) -> Option<ShadowProperty> {
+                match self {
+                    $(Self::$shadow => Some(ShadowProperty { inset: $inset, field: ShadowField::$field }),)*
+                    _ => None,
+                }
+            }
             fn style(self, s: &mut NodeStyle) -> Option<Channel<'_>> {
                 match self {
                     $(Self::$color => Some(Channel::Color(&mut s.$rgb)),)*
                     Self::Opacity => Some(Channel::Number(&mut s.opacity)),
-                    _ => None,
+                    _ => Some(Channel::Shadow(ShadowStorage::Authored(&mut s.decoration), self.shadow()?)),
                 }
             }
             fn retained(self, styles: &mut StyleColumns, id: NodeId) -> Option<Channel<'_>> {
                 match self {
                     $(Self::$color => Some(Channel::Color(&mut styles.visual.get_mut(id)?.$rgb)),)*
                     Self::Opacity => Some(Channel::Number(&mut styles.flags.get_mut(id)?.opacity)),
-                    _ => None,
+                    _ => Some(Channel::Shadow(ShadowStorage::Retained(styles, id), self.shadow()?)),
                 }
             }
             fn transform(self, t: &mut Transform2d) -> Option<Channel<'_>> {
@@ -230,6 +290,13 @@ macro_rules! motion_properties {
                 }
             }
             fn value(self, value: &UiValue) -> Option<Sample> {
+                if let Some(property) = self.shadow() {
+                    return Some(match property.parse(value)? {
+                        ShadowValue::Offset([x, y]) => [x, y, 0.0, 0.0],
+                        ShadowValue::Scalar(value) => scalar(value),
+                        ShadowValue::Color(color) => premultiplied(color),
+                    });
+                }
                 match (self, value) {
                     (Self::MaterialParam(param), _) => param.sample(value),
                     ($(Self::$color)|*, UiValue::Color(color)) => Some(premultiplied(*color)),
@@ -260,12 +327,27 @@ motion_properties! {
         OriginX: origin[0] => "origin-x",
         OriginY: origin[1] => "origin-y",
     }
+    shadows {
+        ShadowOffset: Offset, false => "shadow-offset",
+        ShadowOffsetX: OffsetX, false => "shadow-offset-x",
+        ShadowOffsetY: OffsetY, false => "shadow-offset-y",
+        ShadowBlur: Blur, false => "shadow-blur",
+        ShadowSpread: Spread, false => "shadow-spread",
+        ShadowColor: Color, false => "shadow-color",
+        InsetShadowOffsetX: OffsetX, true => "inset-shadow-offset-x",
+        InsetShadowOffsetY: OffsetY, true => "inset-shadow-offset-y",
+        InsetShadowBlur: Blur, true => "inset-shadow-blur",
+        InsetShadowSpread: Spread, true => "inset-shadow-spread",
+        InsetShadowColor: Color, true => "inset-shadow-color",
+    }
 }
 
 impl MotionProperty {
     fn clamp(self, mut value: Sample) -> Sample {
         if self == Self::Opacity {
             value[0] = finite(value[0]).clamp(0.0, 1.0);
+        } else if matches!(self, Self::ShadowBlur | Self::InsetShadowBlur) {
+            value[0] = finite(value[0]).max(0.0);
         }
         value
     }
@@ -391,6 +473,11 @@ impl AnimationPlayer {
 
     fn activate(&mut self, tree: &mut UiTree, id: NodeId) {
         self.capture_material_base(tree, id);
+        let decoration = tree.styles.decorations.get(id);
+        self.base_shadow_absent = [
+            !has_primary_shadow(decoration, false),
+            !has_primary_shadow(decoration, true),
+        ];
         self.base
             .extend(self.animation.tracks.iter().filter_map(|track| {
                 let property = track.property;
@@ -418,6 +505,9 @@ impl AnimationPlayer {
     fn owns_sample(&mut self, property: MotionProperty, value: Sample) -> bool {
         if let Some((_, base)) = self.base.iter_mut().find(|(target, _)| *target == property) {
             *base = value;
+            if let Some(shadow) = property.shadow() {
+                self.base_shadow_absent[usize::from(shadow.inset)] = false;
+            }
             return self.sampled.is_some();
         }
         false
@@ -431,11 +521,23 @@ impl AnimationPlayer {
             .material
             .as_deref()
             .is_some_and(|state| tree.restore_material_payload(id, state));
-        self.base
+        let mut changed = self
+            .base
             .iter()
             .fold(material_changed, |changed, &(prop, value)| {
                 tree.apply_motion(id, prop, value, false) | changed
-            })
+            });
+        for inset in [false, true] {
+            if self.base_shadow_absent[usize::from(inset)]
+                && self
+                    .base
+                    .iter()
+                    .any(|(prop, _)| prop.shadow().is_some_and(|shadow| shadow.inset == inset))
+            {
+                changed |= tree.remove_shadow_entry(id, inset);
+            }
+        }
+        changed
     }
 
     fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32, budget: &mut MarkerBudget) -> bool {
@@ -558,12 +660,28 @@ impl MotionState {
         replace: bool,
     ) {
         new.opacity = finite(new.opacity).clamp(0.0, 1.0);
+        let old_shadows = styles
+            .decorations
+            .get(id)
+            .map(|decoration| decoration.shadows.as_slice())
+            .unwrap_or(&[]);
+        let new_shadows = new
+            .decoration
+            .as_ref()
+            .map(|decoration| decoration.shadows.as_slice())
+            .unwrap_or(&[]);
+        let shadows_changed = old_shadows != new_shadows;
+        let new_shadow_absent = [
+            !has_primary_shadow(new.decoration.as_ref(), false),
+            !has_primary_shadow(new.decoration.as_ref(), true),
+        ];
         self.retarget_all(
             id,
             |property| Some(property.retained(styles, id)?.read()),
             new,
             MotionProperty::style,
             replace,
+            Some((shadows_changed, new_shadow_absent)),
         );
     }
 
@@ -574,16 +692,25 @@ impl MotionState {
         new: &mut T,
         get: for<'a> fn(MotionProperty, &'a mut T) -> Option<Channel<'a>>,
         replace: bool,
+        shadow_info: Option<(bool, [bool; 2])>,
     ) {
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
+        let shadows_changed = shadow_info.is_some_and(|(changed, _)| changed);
         if let Some(player) = &mut node.player {
             for (property, base) in &mut player.base {
                 if let (Some(previous), Some(next)) = (old(*property), get(*property, new)) {
                     let target = next.read();
-                    if replace || target != previous {
+                    let force_shadow = shadows_changed && property.shadow().is_some();
+                    if replace || force_shadow || target != previous {
                         *base = target;
+                    }
+                    if let (Some(shadow), Some((_, absent))) = (property.shadow(), shadow_info)
+                        && (replace || shadows_changed)
+                    {
+                        player.base_shadow_absent[usize::from(shadow.inset)] =
+                            absent[usize::from(shadow.inset)];
                     }
                     if player.sampled.is_some() {
                         next.write(previous);
@@ -602,16 +729,28 @@ impl MotionState {
             if let (Some(previous), Some(next)) = (old(prop), get(prop, new)) {
                 // Partial edits carry the current sample for untouched channels.
                 let target = next.read();
-                if (replace || target != previous) && transition.retarget(previous, target, snap) {
+                let force_shadow = shadows_changed && prop.shadow().is_some();
+                if (replace || force_shadow || target != previous)
+                    && transition.retarget(previous, target, snap)
+                {
+                    transition.remove_shadow_on_end = prop
+                        .shadow()
+                        .zip(shadow_info)
+                        .is_some_and(|(shadow, (_, absent))| absent[usize::from(shadow.inset)]);
                     next.write(previous);
+                } else if let (Some(shadow), Some((_, absent))) = (prop.shadow(), shadow_info)
+                    && !absent[usize::from(shadow.inset)]
+                {
+                    transition.remove_shadow_on_end = false;
                 }
             }
         }
         self.prune_idle(id);
     }
     accessors! {
+        pub(crate) fn has_node(&self, id: NodeId) -> bool = self.nodes.contains_key(&id);
         pub(crate) fn retarget_transform(&mut self, id: NodeId, mut old: Transform2d, new: &mut Transform2d) -> () =
-            self.retarget_all(id, |property| Some(property.transform(&mut old)?.read()), new, MotionProperty::transform, false);
+            self.retarget_all(id, |property| Some(property.transform(&mut old)?.read()), new, MotionProperty::transform, false, None);
         pub(crate) fn remove(&mut self, id: NodeId) -> () = {
             self.nodes.remove(&id); self.active.remove(&id); self.flips.remove(id);
         };
@@ -670,16 +809,27 @@ impl UiTree {
             .filter(|(_, spec)| valid_duration(spec.duration))
         {
             let index = old.iter().position(|t| t.property == property);
-            let running = index.and_then(|i| old.swap_remove(i).running);
+            let (running, remove_shadow_on_end) = index
+                .map(|i| {
+                    let old_track = old.swap_remove(i);
+                    (old_track.running, old_track.remove_shadow_on_end)
+                })
+                .unwrap_or((None, false));
             node.transitions.push(TransitionTrack {
                 property,
                 spec,
                 running,
+                remove_shadow_on_end,
             });
         }
         for track in old {
             if let Some(running) = track.running {
-                self.write_transition_target(id, track.property, running.target());
+                self.write_transition_target(
+                    id,
+                    track.property,
+                    running.target(),
+                    track.remove_shadow_on_end,
+                );
             }
         }
         self.motion.prune_idle(id);
@@ -698,15 +848,24 @@ impl UiTree {
         let targets: SmallVec<[_; 2]> = node
             .transitions
             .iter_mut()
-            .filter_map(|track| Some((track.property, track.running.take()?.target())))
+            .filter_map(|track| {
+                let remove = std::mem::take(&mut track.remove_shadow_on_end);
+                Some((track.property, track.running.take()?.target(), remove))
+            })
             .collect();
-        for (property, target) in targets {
-            self.write_transition_target(id, property, target);
+        for (property, target, remove) in targets {
+            self.write_transition_target(id, property, target, remove);
         }
         self.motion.prune_idle(id);
     }
 
-    fn write_transition_target(&mut self, id: NodeId, property: MotionProperty, target: Sample) {
+    fn write_transition_target(
+        &mut self,
+        id: NodeId,
+        property: MotionProperty,
+        target: Sample,
+        remove_shadow_on_end: bool,
+    ) {
         if let MotionProperty::MaterialParam(param) = property {
             self.write_underlying_material_sample(id, param, target);
         } else if !self
@@ -716,8 +875,24 @@ impl UiTree {
             .and_then(|node| node.player.as_mut())
             .is_some_and(|player| player.owns_sample(property, target))
         {
-            self.apply_motion(id, property, target, false);
+            if remove_shadow_on_end && let Some(shadow) = property.shadow() {
+                self.remove_shadow_entry(id, shadow.inset);
+            } else {
+                self.apply_motion(id, property, target, false);
+            }
         }
+    }
+
+    fn remove_shadow_entry(&mut self, id: NodeId, inset: bool) -> bool {
+        let mut slot = self.styles.decorations.remove(id);
+        let removed = remove_primary_shadow(&mut slot, inset);
+        if let Some(decoration) = slot {
+            self.styles.decorations.insert(id, decoration);
+        }
+        if removed {
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
+        removed
     }
 
     pub fn set_animation(&mut self, id: NodeId, animation: Option<Animation>) {
@@ -857,6 +1032,7 @@ impl UiTree {
             elapsed,
             sampled: None,
             base: SmallVec::new(),
+            base_shadow_absent: [false; 2],
             material: None,
             resume_from,
             origin,
@@ -1062,6 +1238,7 @@ impl UiTree {
         let mut tick_node = |id| {
             let node = nodes.get_mut(&id).expect("active motion");
             let mut running = false;
+            let mut remove_shadow = [false; 2];
             for transition in &mut node.transitions {
                 if let Some(value) = transition.tick(dt, reduced) {
                     busy |= self.apply_transition_sample(
@@ -1072,9 +1249,32 @@ impl UiTree {
                     );
                     running |= transition.running.is_some();
                     if transition.running.is_none() {
+                        if std::mem::take(&mut transition.remove_shadow_on_end)
+                            && let Some(shadow) = transition.property.shadow()
+                        {
+                            remove_shadow[usize::from(shadow.inset)] = true;
+                        }
                         let _ =
                             self.trigger(id, &EventKind::TransitionEnd, ChangeSource::Programmatic);
                     }
+                }
+            }
+            for inset in [false, true] {
+                let still_running = node.transitions.iter().any(|track| {
+                    track.running.is_some()
+                        && track
+                            .property
+                            .shadow()
+                            .is_some_and(|shadow| shadow.inset == inset)
+                });
+                let owned_by_player = node.player.as_ref().is_some_and(|player| {
+                    player.sampled.is_some()
+                        && player.base.iter().any(|(prop, _)| {
+                            prop.shadow().is_some_and(|shadow| shadow.inset == inset)
+                        })
+                });
+                if remove_shadow[usize::from(inset)] && !still_running && !owned_by_player {
+                    busy |= self.remove_shadow_entry(id, inset);
                 }
             }
             if let Some(player) = &mut node.player {

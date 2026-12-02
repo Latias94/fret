@@ -29,4 +29,7 @@ pub use types::{
     NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, UvRect,
 };
 
-pub use visual::{BlendMode, BorderStyle, Isolation, LinearGradient, QuadDecoration};
+pub use visual::{
+    BackgroundClip, BlendMode, BorderStyle, BoxShadow, Gradient, GradientColorSpace, GradientStop,
+    Isolation, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecoration,
+};

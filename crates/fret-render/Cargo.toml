@@ -19,3 +19,4 @@ workspace = true
 [dependencies]
 bytemuck = { workspace = true }
 serde = { workspace = true }
+smallvec = { workspace = true }

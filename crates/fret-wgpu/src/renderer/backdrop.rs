@@ -86,6 +86,23 @@ impl BackdropDraw {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn fractional_offscreen_bounds_keep_their_subpixel_backdrop_padding() {
+    let visible = Bounds {
+        min: [14.25, 8.75],
+        max: [46.25, 30.25],
+    };
+    let scale = 1.5;
+    let draw = BackdropDraw::new(visible, 4.0, scale);
+    assert_eq!((draw.sigma, draw.reductions), (3.0, 0));
+    for axis in 0..2 {
+        let before = (visible.min[axis] - draw.sample_bounds.min[axis]) * scale;
+        let after = (draw.sample_bounds.max[axis] - visible.max[axis]) * scale;
+        assert!((before - 11.0).abs() < 1e-5 && (after - 11.0).abs() < 1e-5);
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct FilterParams {

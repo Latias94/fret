@@ -55,7 +55,7 @@ To allow `fret-ui-app` and `fret-ui-studio` to coexist cleanly inside **one `UiT
 ### 4. Zero-Overhead Visual & Ergonomic Primitives (`W7` / `W8` / `W9`)
 Keep all visual upgrades strictly inside Fret's **`<= 5` built-in `.wgsl` shader cap** and single-pass fast path:
 - **`NodeStyle::hit_slop: EdgeInsets`** (`W7`): decouples visual thickness from pointer hit target (`1px` visual / `6px` hit splitter, `6px` visual / `12px` hit scrollbar, `24×24px` minimum hit target) without affecting Taffy layout or rendering.
-- **Single-Instance `SdfQuad` Polish** (`W9`): `padding-box` translucent borders, `rim_color` (1px top inner highlight), `ring_width` + `ring_offset` + `ring_color` (outer focus halo), `border_style: Solid | Dashed`, analytical dual shadow (1px contact + offset/spread/colored ambient), and 2-stop `LinearGradient` — all in `sdf_quad.wgsl` with zero extra nodes or draw calls.
+- **Single-Instance `SdfQuad` Polish** (`W9`, expanded in `W1b`): border- and padding-box fills, focus rings, solid or dashed borders, up to eight linear, radial, or conic gradient stops, and up to eight outer or inset shadows. Sharp inset shadows replace the dedicated top rim. All effects stay in `sdf_quad.wgsl` with no extra nodes or draw calls.
 - **Lightweight Vector `NodeKind::Icon`** (`W9`): Lucide-compatible 24×24 SVG paths rasterized into existing `GlyphAtlas` alpha pages and batched straight into `DrawCmd::GlyphRun` (zero new `.wgsl` files, zero extra draw calls).
 - **Full `Parley` Typography** (`W8`): `line-height`, `letter-spacing`, `font-style: italic`, `tabular-nums` (`tnum`), `text-overflow: ellipsis` / `max-lines`.
 

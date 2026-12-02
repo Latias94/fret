@@ -1071,6 +1071,15 @@ impl UiTree {
         if !flag.is_empty() {
             return self.set_local_pseudo(id, flag, *value == UiValue::Bool(true));
         }
+        if prop == "box-shadow" && self.motion.has_node(id) {
+            let mut changed = false;
+            let _ = self.node_mut(id).and_then(|mut node| {
+                node.edit_style(|style| {
+                    changed = style.apply_property(prop, value);
+                })
+            });
+            return changed;
+        }
         if let Some(property) = MotionProperty::from_name(prop) {
             if self.update_animation_base(id, property, value) {
                 return false;
