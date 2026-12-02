@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use fret_core::behaviors::{Interaction, Layer, LayerKind, SelectionMode};
-use fret_core::input::{ControlKeys, CursorIcon};
+use fret_core::input::{ControlKeys, CursorIcon, DragKindId};
+use fret_core::layout::Overflow;
 use fret_core::semantics::{Orientation, SemanticsActions, SemanticsRole};
 use fret_core::{
     ChangeSource, EditMode, EditPhase, EventKind, NodeId, NodeKind, PathId, PseudoState, SeatId,
@@ -17,7 +18,10 @@ use smol_str::SmolStr;
 use super::{
     Control, DragNumber, NumberFormat, NumberRange, Primitive, RangeControl, ScrollBar,
     ScrollBarParts, ScrollSource, Slider, SliderParts, SplitPane, SplitPaneParts, TabActivation,
-    Tabs, Target, Toggle, TreeRowParts, TreeView, WidgetKind, Widgets, emit, tabs::AuthoredTab,
+    Tabs, Target, Toggle, TreeModel, TreeRowParts, TreeRowStyle, TreeView, TreeVirtualOptions,
+    WidgetKind, Widgets, emit,
+    number::{NUMBER_KEYS, set_scrub_cursor},
+    tabs::AuthoredTab,
     tree_view::AuthoredTreeRow,
 };
 use super::{range::ScrollBarVisibility, store::ValueSlot};
@@ -88,9 +92,15 @@ authored_tags! {
         PropSpec::new("selection-mode", Enum(&["single", "multiple"])),
         PropSpec::new("selection", Value(ValueKind::List)),
         PropSpec::new("expanded", Value(ValueKind::List)),
+        PropSpec::new("model", Value(ValueKind::List)),
+        PropSpec::new("row-height", Scalar),
+        PropSpec::new("indentation", Scalar),
+        PropSpec::new("overscan", Value(ValueKind::I64)),
+        PropSpec::new("drag-kind", Value(ValueKind::I64)),
     ], &[
         PartSpec::optional("row"), PartSpec::optional("row-group"), PartSpec::optional("children"),
         PartSpec::optional("fold"), PartSpec::optional("label"),
+        PartSpec::optional("glyph"), PartSpec::optional("selected-row"),
     ];
     "viewport" => Viewport, &[], &[];
     "slider" => Slider, &[NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP, ORIENTATION], &[
@@ -334,6 +344,9 @@ impl Widgets {
         match self.controls.remove(&controller) {
             Some(Control::Modal(modal)) => tree.unregister_layer(modal.popup),
             Some(Control::Menu(menu)) => menu.unregister_layers(tree),
+            Some(Control::Outline(mut outline)) => {
+                self.remove_virtual_tree(tree, controller, &mut outline);
+            }
             Some(Control::Range(mut range)) => {
                 let focus = range.focus_target(root);
                 tree.suspend_input(focus);
@@ -405,15 +418,9 @@ impl Widgets {
             WidgetKind::DragNumber => {
                 let range =
                     if prop("integer") == UiValue::Bool(true) || matches!(value, UiValue::I64(_)) {
-                        NumberRange::Integer {
-                            min: integer(&prop("min")).unwrap_or(i64::MIN),
-                            max: integer(&prop("max")).unwrap_or(i64::MAX),
-                        }
+                        NumberRange::integer(integer(&prop("min")), integer(&prop("max")))
                     } else {
-                        NumberRange::Float {
-                            min: numeric("min", f64::MIN),
-                            max: numeric("max", f64::MAX),
-                        }
+                        NumberRange::float(scalar(&prop("min")), scalar(&prop("max")))
                     };
                 let range = range.normalized();
                 let speed = numeric("drag-speed", 1.0) as f32;
@@ -425,21 +432,21 @@ impl Widgets {
                     unit: prop("unit").as_str().map(SmolStr::new),
                     step: scalar(&prop("step")).filter(|step| *step > 0.0),
                 };
-                if let Some(Control::Number(config)) = self.controls.get_mut(&id) {
+                if let Some(Control::Number(config, interaction)) = self.controls.get_mut(&id) {
                     if !matches!(tree.kind(id), Some(NodeKind::Text(_))) {
                         let _ = tree
                             .node_mut(id)
                             .and_then(|mut node| node.set_kind(NodeKind::Text(SmolStr::default())));
                     }
+                    if config.format != format || config.speed != speed || config.path != path {
+                        interaction.fine_step = None;
+                    }
                     config.format = format;
                     config.speed = speed;
                     (config.path, config.range) = (path, range);
-                    attach_focusable(
-                        tree,
-                        id,
-                        ControlKeys::VERTICAL | ControlKeys::PAGE | ControlKeys::EDGES,
-                    );
+                    attach_focusable(tree, id, NUMBER_KEYS);
                     if !tree.is_text_editing(id) {
+                        set_scrub_cursor(tree, id);
                         config.show(tree, id);
                     }
                 } else {
@@ -470,10 +477,12 @@ impl Widgets {
                 if let Some(handle) = anatomy.part("handle").filter(|&handle| handle != id) {
                     tree.set_control_activation(handle, true);
                     tree.set_touch_drag(handle, true);
-                    let _ = tree
-                        .node_mut(handle)
-                        .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)));
+                    set_scrub_cursor(tree, handle);
                     self.targets.insert(handle, Target::NumberHandle(id));
+                }
+                if id == root && path.is_some() {
+                    // Keep the text editor from publishing a raw string for this numeric binding.
+                    tree.set_write_bindings(id, &[]);
                 }
                 for (name, direction) in [("decrease", -1), ("increase", 1)] {
                     if let Some(stepping) = anatomy.part(name) {
@@ -738,58 +747,45 @@ impl Widgets {
         root: NodeId,
         parts: &Attachment,
     ) -> Result<(), TreeError> {
-        let mut rows = Vec::new();
-        let mut owners = HashMap::new();
-        for row in parts.named("row") {
-            let key = part_key(tree, store, mount, row).ok_or(TreeError::InvalidChildOrder)?;
-            let group = tree
-                .parent(row)
-                .filter(|&parent| mount.part(parent) == Some("row-group"))
-                .unwrap_or(row);
-            owners.insert(row, rows.len());
-            owners.insert(group, rows.len());
-            rows.push(AuthoredTreeRow {
-                key,
-                row,
-                parts: TreeRowParts {
-                    group,
-                    children: None,
-                    fold: None,
-                    label: None,
-                },
-                expanded: mount.active_prop(store, row, "expanded") == Some(UiValue::Bool(true)),
-            });
-        }
-        for (name, node) in &parts.parts {
-            if !matches!(name.as_str(), "children" | "fold" | "label") {
-                continue;
-            }
-            if let Some(index) =
-                std::iter::successors(tree.parent(*node), |&parent| tree.parent(parent))
-                    .take_while(|&parent| parent != root)
-                    .find_map(|parent| owners.get(&parent))
-                    .copied()
-            {
-                let parts = &mut rows[index].parts;
-                match name.as_str() {
-                    "children" => parts.children = Some(*node),
-                    "fold" => parts.fold = Some(*node),
-                    "label" => parts.label = Some(*node),
-                    _ => {}
-                }
-            }
-        }
-        let mode = if mount
-            .active_prop(store, root, "selection-mode")
-            .as_ref()
-            .and_then(UiValue::as_str)
-            == Some("multiple")
+        let prop = |name| mount.active_prop(store, root, name);
+        let mode = if prop("selection-mode").as_ref().and_then(UiValue::as_str) == Some("multiple")
         {
             SelectionMode::Multiple
         } else {
             SelectionMode::Single
         };
-        let mut config = TreeView::new(Vec::new(), mode);
+        let model = prop("model");
+        let mut config = if model.is_some() {
+            let mut options = TreeVirtualOptions::default();
+            options.row_height = prop("row-height")
+                .as_ref()
+                .and_then(scalar)
+                .map_or(options.row_height, |value| value as f32);
+            options.indentation = prop("indentation")
+                .as_ref()
+                .and_then(scalar)
+                .map_or(options.indentation, |value| value as f32);
+            options.overscan = prop("overscan")
+                .and_then(|value| usize::try_from(value.as_i64()?).ok())
+                .unwrap_or(options.overscan);
+            if tree
+                .style(root)
+                .is_some_and(|style| style.overflow_y != Overflow::Scroll)
+            {
+                options.viewport = tree.parent(root).filter(|&parent| {
+                    tree.style(parent)
+                        .is_some_and(|style| style.overflow_y == Overflow::Scroll)
+                });
+            }
+            TreeView::virtualized(TreeModel::default(), mode)
+                .with_virtual_options(options)
+                .with_row_style(virtual_row_style(tree, parts))
+        } else {
+            TreeView::new(Vec::new(), mode)
+        };
+        config.drag_kind = prop("drag-kind")
+            .and_then(|value| u32::try_from(value.as_i64()?).ok())
+            .map(DragKindId);
         config.selection_path = mount
             .write_binding(root, "selection")
             .map(|binding| binding.path);
@@ -798,13 +794,23 @@ impl Widgets {
             .map(|binding| binding.path);
         config.on_select = mount.event_action(root, &EventKind::named("select"));
         config.on_expand = mount.event_action(root, &EventKind::Expand);
-        self.track_slot(root, ValueSlot::Selection, config.selection_path);
-        self.track_slot(root, ValueSlot::Expanded, config.expanded_path);
-        self.attach_tree_view(tree, root, rows, config)?;
-        if let Some(value) = mount.active_prop(store, root, "selection") {
+        config.on_activate = mount.event_action(root, &EventKind::named("activate"));
+        config.on_rename = mount.event_action(root, &EventKind::named("rename"));
+        config.on_delete = mount.event_action(root, &EventKind::named("delete"));
+        config.on_drop = mount.event_action(root, &EventKind::Drop);
+        let (selection, expanded) = (config.selection_path, config.expanded_path);
+        if let Some(model) = model {
+            self.attach_virtual_tree(tree, root, config, model)?;
+        } else {
+            let rows = authored_tree_rows(tree, store, mount, root, parts)?;
+            self.attach_tree_view(tree, root, rows, config)?;
+        }
+        self.track_slot(root, ValueSlot::Selection, selection);
+        self.track_slot(root, ValueSlot::Expanded, expanded);
+        if let Some(value) = prop("selection") {
             let _ = self.set_tree_selection_value(tree, root, &value);
         }
-        if let Some(value) = mount.active_prop(store, root, "expanded") {
+        if let Some(value) = prop("expanded") {
             let _ = self.set_tree_expanded_value(tree, root, &value);
         }
         Ok(())
@@ -867,6 +873,80 @@ impl Widgets {
     pub(super) fn apply_modal_value(&self, tree: &mut UiTree, root: NodeId, open: bool) -> bool {
         matches!(self.controls.get(&root), Some(Control::Modal(modal)) if modal.present(tree, root, open))
     }
+}
+
+fn virtual_row_style(tree: &UiTree, parts: &Attachment) -> TreeRowStyle {
+    let style = |name| parts.part(name).and_then(|id| tree.style(id));
+    let mut resolved = TreeRowStyle::default();
+    resolved.row = style("row").unwrap_or(resolved.row);
+    resolved.selected = style("selected-row");
+    resolved.fold = style("fold").unwrap_or(resolved.fold);
+    resolved.label = style("label").unwrap_or(resolved.label);
+    let glyph = parts.part("glyph").or_else(|| {
+        tree.children(parts.part("fold")?)
+            .iter()
+            .copied()
+            .find(|&node| matches!(tree.kind(node), Some(NodeKind::Icon(_))))
+    });
+    resolved.glyph = glyph
+        .and_then(|id| tree.style(id))
+        .unwrap_or(resolved.glyph);
+    resolved.chevron = glyph.and_then(|id| match tree.kind(id)? {
+        NodeKind::Icon(icon) => Some(icon.clone()),
+        _ => None,
+    });
+    resolved
+}
+
+fn authored_tree_rows(
+    tree: &UiTree,
+    store: &DataStore,
+    mount: &MountedBlueprint,
+    root: NodeId,
+    parts: &Attachment,
+) -> Result<Vec<AuthoredTreeRow>, TreeError> {
+    let mut rows = Vec::new();
+    let mut owners = HashMap::new();
+    for row in parts.named("row") {
+        let key = part_key(tree, store, mount, row).ok_or(TreeError::InvalidChildOrder)?;
+        let group = tree
+            .parent(row)
+            .filter(|&parent| mount.part(parent) == Some("row-group"))
+            .unwrap_or(row);
+        owners.insert(row, rows.len());
+        owners.insert(group, rows.len());
+        rows.push(AuthoredTreeRow {
+            key,
+            row,
+            parts: TreeRowParts {
+                group,
+                children: None,
+                fold: None,
+                label: None,
+            },
+            expanded: mount.active_prop(store, row, "expanded") == Some(UiValue::Bool(true)),
+        });
+    }
+    for (name, node) in &parts.parts {
+        if !matches!(name.as_str(), "children" | "fold" | "label") {
+            continue;
+        }
+        if let Some(index) =
+            std::iter::successors(tree.parent(*node), |&parent| tree.parent(parent))
+                .take_while(|&parent| parent != root)
+                .find_map(|parent| owners.get(&parent))
+                .copied()
+        {
+            let parts = &mut rows[index].parts;
+            match name.as_str() {
+                "children" => parts.children = Some(*node),
+                "fold" => parts.fold = Some(*node),
+                "label" => parts.label = Some(*node),
+                _ => {}
+            }
+        }
+    }
+    Ok(rows)
 }
 
 fn part_key(

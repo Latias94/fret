@@ -157,7 +157,7 @@ impl UiTree {
                     overlay => overlay,
                 };
                 let interrupted = primary
-                    && ((self.drag_surface() == Some(root) && self.end_drag(true).is_some())
+                    && ((self.drag_surface() == Some(root) && self.cancel_drag())
                         || available && self.cancel_key_chord(root)
                         || self.clear_pointers(root, true)
                         || editing.is_some_and(|id| self.cancel_text_draft(id, source)));

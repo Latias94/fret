@@ -9,7 +9,8 @@ use fret_core::{
     behaviors::{Layer, LayerKind, Tooltip},
     layout::{Display, LayoutDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics},
     semantics::{
-        HasPopup, LiveRegion, Orientation, SemanticsFlags as F, SemanticsNode, SemanticsRole as R,
+        HasPopup, LiveRegion, Orientation, SemanticsActions as A, SemanticsFlags as F,
+        SemanticsNode, SemanticsRole as R,
     },
     text::TextLayoutCache,
 };
@@ -1006,6 +1007,75 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
     );
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
     check(&consumer, 13, 6, 250);
+}
+
+#[test]
+fn flat_tree_item_keeps_model_metadata_and_rejects_a_recycled_disclosure_id() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let row = box_node(&mut tree, Some(root));
+    let bind = |tree: &mut UiTree, level, position, size, open| {
+        tree.node_mut(row)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::new(R::TreeItem).with(|sem| {
+                sem.level = Some(level);
+                sem.position_in_set = Some(position);
+                sem.size_of_set = Some(size);
+                (sem.flags, sem.actions) = if open {
+                    (F::EXPANDED, A::COLLAPSE)
+                } else {
+                    (F::COLLAPSED, A::EXPAND)
+                };
+            })))
+            .unwrap();
+    };
+    bind(&mut tree, 3, 2, 5, false);
+    let mut projection = Projection::new(TreeId::ROOT);
+    let old_id = access_id(row);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    fn get(consumer: &Tree, id: AccessId) -> Option<NodeRef<'_>> {
+        consumer.state().node_by_tree_local_id(id, TreeId::ROOT)
+    }
+    let (target_node, target_tree) = {
+        let row = get(&consumer, old_id).unwrap();
+        assert_eq!(row.role(), Role::TreeItem);
+        assert_eq!(row.level(), Some(3));
+        assert_eq!(row.position_in_set(), Some(1));
+        assert_eq!(row.size_of_set(), Some(5));
+        assert_eq!(row.data().is_expanded(), Some(false));
+        assert!(row.data().supports_action(Action::Expand));
+        row.locate()
+    };
+    let request = ActionRequest {
+        action: Action::Expand,
+        target_node,
+        target_tree,
+        data: None,
+    };
+    assert!(matches!(
+        projection.bridge.action(&mut tree, request.clone()),
+        ActionResult::Widget(request) if request.target == row && request.action == A::EXPAND
+    ));
+
+    tree.rotate_semantic_ids(row);
+    bind(&mut tree, 0, 1, 2, true);
+    assert_eq!(
+        projection.bridge.action(&mut tree, request.clone()),
+        ActionResult::Ignored
+    );
+    consumer.update_and_process_changes(projection.update(&mut tree, root), &mut IgnoreChanges);
+    assert!(get(&consumer, old_id).is_none());
+    let new_id = AccessId(tree.semantics_id(row));
+    let published = get(&consumer, new_id).unwrap();
+    assert_eq!(published.level(), Some(0));
+    assert_eq!(published.position_in_set(), Some(0));
+    assert_eq!(published.size_of_set(), Some(2));
+    assert_eq!(published.data().is_expanded(), Some(true));
+    assert!(published.data().supports_action(Action::Collapse));
+    assert_eq!(
+        projection.bridge.action(&mut tree, request),
+        ActionResult::Ignored
+    );
 }
 
 #[test]

@@ -80,6 +80,7 @@ impl UiTree {
                 let _ = self.cancel_text_editing(id);
                 self.recover_focus_where(id, |_, focused| focused == id);
                 self.cancel_target_input(id, false);
+                self.invalidate_drag_registration(id);
                 self.break_click_sequence_in(id);
                 self.reset_scroll(id);
                 self.invalidate_pointer_geometry();
@@ -246,7 +247,7 @@ impl UiTree {
         self.cancel_key_chord(root);
         self.change_window_focus(root, false);
         let consumed = editing.is_some()
-            | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())
+            | (self.drag_surface() == Some(root) && self.cancel_drag())
             | self.clear_pointers(root, false)
             | self.cancel_surface_scroll(root)
             | self.leave_external_files(root).consumed

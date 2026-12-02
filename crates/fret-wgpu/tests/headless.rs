@@ -278,17 +278,14 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
         .node_mut(source)
         .and_then(|mut node| node.set_key("source"))
         .unwrap();
-    let payload = DragPayload {
-        kind: DragKindId(7),
-        handle: 42,
-        text: None,
-    };
+    let payload = DragPayload::new(DragKindId(7), 42);
     ui.tree.set_drag_source(source, Some(payload.clone()));
     ui.tree.set_drop_target(
         target,
         Some(DropTarget {
             accepts: [payload.kind].into_iter().collect(),
             zones: Default::default(),
+            allow_ui_descendant: false,
         }),
     );
     let finder = Finder::Key("source");
@@ -307,16 +304,30 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
         .unwrap();
     ui.pump(Duration::ZERO);
     ui.drag(&finder, delta, true).unwrap();
+    let surface = ui.tree.surface_origin(root);
     assert_eq!(
         ui.tree.drain_actions().collect::<Vec<_>>(),
-        [UiAction::DragDrop {
-            source: Some(source),
-            target,
-            payload,
-            zone: DropZone::Inside,
-            source_kind: ChangeSource::Mouse,
-            surface: ui.tree.surface_origin(root),
-        }]
+        [
+            UiAction::DragDrop {
+                source: Some(source),
+                target,
+                payload: payload.clone(),
+                zone: DropZone::Inside,
+                source_kind: ChangeSource::Mouse,
+                surface,
+            },
+            UiAction::DragEnd {
+                source,
+                payload,
+                source_kind: ChangeSource::Mouse,
+                surface,
+                destination: fret_core::DropDestination {
+                    surface,
+                    target,
+                    zone: DropZone::Inside
+                },
+            }
+        ]
     );
 }
 

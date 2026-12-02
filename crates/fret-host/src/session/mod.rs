@@ -56,8 +56,9 @@ use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
-    CloseDecision, ClosePlan, DockPlacement, Dockspace, HostWindowId, PointerClearance,
-    RetirementTicket, SurfaceId, WorkspaceLayout, accessors, records,
+    CloseDecision, ClosePlan, DockPlacement, Dockspace, HostWindowId, MonitorBounds,
+    PointerClearance, RetirementTicket, SavedWorkspaceLayout, SplitBranch, SurfaceId,
+    WindowGeometry, WorkspaceLayout, WorkspaceLayoutError, accessors, records,
 };
 
 records! {
@@ -193,8 +194,11 @@ impl HostedSurface {
 
     /// Resolves layout with native text measurement and the default intrinsic sizes.
     pub fn layout(&mut self, surface: UiSurface) {
-        frame_input(self.root, surface, 0.0).layout(&mut self.tree, &mut self.text);
-        self.widgets.sync_layout(&mut self.tree);
+        let input = frame_input(self.root, surface, 0.0);
+        input.layout(&mut self.tree, &mut self.text);
+        if self.widgets.sync_layout(&mut self.tree) {
+            input.layout(&mut self.tree, &mut self.text);
+        }
     }
 
     /// Resolves layout with the application's intrinsic measurement hook.
@@ -206,7 +210,9 @@ impl HostedSurface {
     ) {
         input.root = self.root;
         input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
-        self.widgets.sync_layout(&mut self.tree);
+        if self.widgets.sync_layout(&mut self.tree) {
+            input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
+        }
     }
 
     pub fn draw_list(&self) -> &DrawList {
@@ -341,7 +347,7 @@ impl HostedSurface {
     accessors! {
         /// Makes a node a grip for docking this surface when it is in a floating window.
         pub fn set_dock_drag_handle(&mut self, node: NodeId, surface: SurfaceId) -> () =
-            self.tree.set_drag_source(node, Some(DragPayload { kind: DragKindId::DOCK, handle: surface.0, text: None }));
+            self.tree.set_drag_source(node, Some(DragPayload::new(DragKindId::DOCK, surface.0)));
     }
 }
 
@@ -398,11 +404,15 @@ records! {
     pub enum HostCommand {
         TearOut { surface: SurfaceId, config: HostConfig },
         Dock { surface: SurfaceId, window: HostWindowId, placement: DockPlacement },
+        /// Resizes a committed split. An empty path addresses the window's root split.
+        SetSplitRatio { window: HostWindowId, path: Vec<SplitBranch>, ratio: f32 },
         CloseTab(SurfaceId),
         Show(SurfaceId),
         OpenPopup(NativePopup),
         ClosePopup(SurfaceId),
         Zoom { window: HostWindowId, factor: f64 },
+        /// Delivers the committed workspace to [`HostApp::workspace_snapshot`].
+        SnapshotWorkspace,
         Redraw(SurfaceId),
         /// Flushes mounted bindings and native semantics for the presenting window.
         FlushSemantics(SurfaceId),
@@ -541,8 +551,12 @@ pub trait HostApp {
         fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
             -> Vec<HostCommand> = Vec::new();
         fn on_close(&mut self, _plan: &ClosePlan, _reason: CloseReason) -> CloseDecision = CloseDecision::Allow;
-        /// Receives the committed ordered layout, including splits, after a docking change.
+        /// Receives the committed ordered layout after docking or resizing a split.
         fn dock_layout(&mut self, _window: HostWindowId, _layout: &WorkspaceLayout) -> () = ();
+        /// Supplies a stable key for a persistent panel when capturing the workspace.
+        fn workspace_panel_key(&self, _surface: SurfaceId) -> Option<&str> = None;
+        /// Receives the snapshot requested by [`HostCommand::SnapshotWorkspace`].
+        fn workspace_snapshot(&mut self, _layout: SavedWorkspaceLayout) -> () = ();
         fn restore_tab(&mut self, _id: SurfaceId) -> Option<HostedSurface> = None;
         fn pointer_clearance(&mut self, _id: SurfaceId, _ui: &HostedSurface, _point: [f32; 2])
             -> PointerClearance = PointerClearance::Unobstructed;
@@ -554,6 +568,7 @@ records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         dock: Dockspace, drag: MouseDrag,
+        restored_windows: Vec<(HostWindowId, WindowGeometry)>,
         clipboard: ClipboardService,
         #[cfg(target_os = "linux")]
         x11: files::X11,
@@ -596,6 +611,48 @@ impl HostSession {
         &mut self.clipboard
     }
 
+    /// Restores a workspace before [`Self::run`]. Install its surfaces with [`Self::add_tab`]
+    /// first. The primary surface passed to [`Self::new`] uses [`SurfaceId::ROOT`].
+    /// Keys resolving to unavailable surfaces are treated as missing panels.
+    /// If no monitor bounds are supplied, native startup still clamps to the live work areas.
+    pub fn restore_workspace(
+        &mut self,
+        saved: &SavedWorkspaceLayout,
+        mut panel_id: impl FnMut(&str) -> Option<SurfaceId>,
+        monitors: &[MonitorBounds],
+    ) -> Result<(), WorkspaceLayoutError> {
+        let surfaces = &self.surfaces;
+        self.restored_windows = self.dock.restore(
+            saved,
+            |key| panel_id(key).filter(|id| surfaces.contains_key(id)),
+            monitors,
+        )?;
+        if let Some((last, _)) = self.restored_windows.last() {
+            self.next_window = last.0 + 1;
+        }
+        Ok(())
+    }
+
+    /// Captures the committed workspace, using startup geometry before native windows open.
+    /// During [`Self::run`], request a snapshot through [`HostCommand::SnapshotWorkspace`].
+    pub fn snapshot_workspace<'key>(
+        &self,
+        panel_key: impl FnMut(SurfaceId) -> Option<&'key str>,
+    ) -> SavedWorkspaceLayout {
+        self.dock.snapshot(panel_key, |id| {
+            self.windows.get(&id).map_or_else(
+                || {
+                    self.restored_windows
+                        .iter()
+                        .find(|(window, _)| *window == id)
+                        .expect("placement for a restored window")
+                        .1
+                },
+                NativeWindow::workspace_geometry,
+            )
+        })
+    }
+
     accessors! {
         pub fn new(config: HostConfig, primary: HostedSurface) -> Self =
             Self::with_ownership(config, primary, GpuOwnership::Owned(Default::default()));
@@ -604,16 +661,22 @@ impl HostSession {
         pub fn with_gpu(config: HostConfig, primary: HostedSurface, gpu: SharedGpuConfig) -> Result<Self, HostError> = {
             Ok(Self::with_ownership(config, primary, GpuOwnership::external(gpu)?))
         };
-        fn with_ownership(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership) -> Self = Self {
+        fn with_ownership(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership) -> Self = {
+            let instance = Some(gpu_ownership.initial_instance());
+            Self::with_instance(config, primary, gpu_ownership, instance)
+        };
+        fn with_instance(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership,
+            instance: Option<wgpu::Instance>,
+        ) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
-            drag: MouseDrag::default(),
+            drag: MouseDrag::default(), restored_windows: Vec::new(),
             clipboard: ClipboardService::default(),
             #[cfg(target_os = "linux")]
             x11: files::X11::default(),
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
-            instance: Some(gpu_ownership.initial_instance()), gpu_ownership, gpu: None, proxy: None,
+            instance, gpu_ownership, gpu: None, proxy: None,
             recovery_observer: None,
             #[cfg(feature = "vello")]
             vectors: None,

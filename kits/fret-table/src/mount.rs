@@ -466,7 +466,9 @@ impl MountedTable {
         let Some(key) = self.row_targets.get(&request.target).cloned() else {
             return false;
         };
-        if !tree.semantic_action_allowed(surface, request.target, request.action) {
+        if tree.semantics_id(request.target) != request.semantics_id
+            || !tree.semantic_action_allowed(surface, request.target, request.action)
+        {
             return false;
         }
         match (request.action, key) {

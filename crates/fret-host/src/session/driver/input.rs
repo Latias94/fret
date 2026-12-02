@@ -19,7 +19,7 @@ use super::super::input::{
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
 use super::super::{HostApp, HostEnvironment, HostError, LockOwner, NativeKey};
-use super::drag::{Drag, MOUSE_CANCEL};
+use super::drag::{ActiveDrag, Drag, MOUSE_CANCEL};
 use super::{Driver, drain_actions};
 use crate::dock::HostWindowId;
 use crate::session::SurfaceCoordinates;
@@ -92,6 +92,66 @@ fn locked_motion(
     })
 }
 
+fn mouse_lock_hides_cursor(tree: &UiTree) -> bool {
+    // An application can request a native lock directly from `HostApp::on_actions`.
+    tree.pointer_capture(PointerId::Mouse)
+        .is_none_or(|capture| !capture.pointer_lock)
+        || tree.pointer_lock_hides_cursor(PointerId::Mouse)
+}
+
+#[cfg(test)]
+#[test]
+fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
+    use crate::dock::SurfaceId;
+    use crate::session::{ClipboardService, HostCommand, HostedSurface};
+    use fret_core::input::{PointerCapture, PointerLockCursor};
+    use fret_core::{NodeKind, PointerButton};
+
+    struct App;
+    impl HostApp for App {
+        fn on_actions(
+            &mut self,
+            _: SurfaceId,
+            _: &mut HostedSurface,
+            _: Option<&InputEvent>,
+            response: &mut InputResponse,
+            _: &mut ClipboardService,
+        ) -> Vec<HostCommand> {
+            response.pointer_lock = Some(true);
+            Vec::new()
+        }
+    }
+
+    for (capture_locks, hide_cursor) in [(None, true), (Some(false), true), (Some(true), false)] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, Default::default());
+        if let Some(pointer_lock) = capture_locks {
+            assert!(tree.capture_controller_edit_pointer_with_cursor(
+                PointerCapture {
+                    id: PointerId::Mouse,
+                    button: PointerButton::Primary,
+                    target: root,
+                    pointer_lock,
+                    cancel_on_escape: true,
+                },
+                PointerLockCursor::Visible,
+            ));
+        }
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        let mut response = InputResponse::default();
+        drain_actions(
+            &mut App,
+            &mut ClipboardService::default(),
+            SurfaceId::ROOT,
+            &mut ui,
+            None,
+            &mut response,
+        );
+        assert_eq!(response.pointer_lock, Some(true));
+        assert_eq!(mouse_lock_hides_cursor(&ui.tree), hide_cursor);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn locked_motion_without_a_native_cursor_still_delivers_fps_delta() {
@@ -156,9 +216,8 @@ impl<A: HostApp> Driver<A> {
             event,
             &mut response,
         );
-        if response
-            .pointer_lock
-            .is_some_and(|lock| !window.pointer_lock(lock))
+        if let Some(lock) = response.pointer_lock
+            && !window.pointer_lock(lock, mouse_lock_hides_cursor(&ui.tree))
         {
             response = ui
                 .widgets
@@ -172,7 +231,7 @@ impl<A: HostApp> Driver<A> {
                 &mut response,
             ));
             if response.pointer_lock == Some(false) {
-                window.pointer_lock(false);
+                window.pointer_lock(false, true);
             }
         }
         if ui.store.value_revision() != revision
@@ -261,13 +320,18 @@ impl<A: HostApp> Driver<A> {
             .filter(|drag| drag.pointer() == PointerId::Mouse)
         {
             let transferable = drag.payload().kind != DragKindId::DOCK;
-            let floating =
-                !transferable && id != HostWindowId::PRIMARY && drag.payload().handle == surface.0;
+            let floating = !transferable
+                && id != HostWindowId::PRIMARY
+                && drag.payload().handles.as_slice() == [surface.0];
             if self
                 .session
                 .drag
                 .active
-                .replace((id, Drag::Attached { transferable }))
+                .replace(ActiveDrag {
+                    window: id,
+                    surface,
+                    state: Drag::Attached { transferable },
+                })
                 .is_none()
             {
                 event_loop.listen_device_events(DeviceEvents::Always);
@@ -275,14 +339,14 @@ impl<A: HostApp> Driver<A> {
             if floating {
                 self.detach_drag(event_loop, id);
             }
-        } else if matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id)
-        {
+        } else if self.session.drag.attached_to(id) {
             self.session.clear_drag(event_loop, Some(id));
         }
         self.actions(event_loop, id, Some(&event), response)
     }
 
     pub(super) fn sync_window_input(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
+        let dragging = self.session.drag.attached_to(id);
         let Some((window, _, ui)) = self.session.active_mut(id) else {
             return;
         };
@@ -292,7 +356,9 @@ impl<A: HostApp> Driver<A> {
         } else {
             Default::default()
         };
-        ui.tree.set_input_modifiers(modifiers);
+        if !dragging {
+            ui.tree.set_input_modifiers(modifiers);
+        }
         if focused != ui.tree.window_has_focus(ui.root) {
             self.focus_changed(event_loop, id, focused);
         } else {
@@ -307,6 +373,10 @@ impl<A: HostApp> Driver<A> {
         focused: bool,
     ) {
         self.check_popup_lifetimes = true;
+        if !focused {
+            self.leave_drag_window(event_loop, id);
+        }
+        let dragging = self.session.drag.attached_to(id);
         let Some(window) = live_window(&mut self.session.windows, id) else {
             return;
         };
@@ -329,13 +399,36 @@ impl<A: HostApp> Driver<A> {
                 self.actions(event_loop, id, None, InputResponse::default());
                 return;
             }
-            self.leave_drag_window(event_loop, id);
         } else {
             window.transfer_blur = false;
+            if !dragging && let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {
+                ui.tree
+                    .set_input_modifiers(input_modifiers(window.modifiers));
+            }
         }
         self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
         if focused && let Some((window, _, ui)) = self.session.active_mut(id) {
             window.update_ime(ui);
+        }
+    }
+
+    fn modifiers_changed(&mut self, id: HostWindowId, modifiers: NativeModifiers) {
+        let host = &mut self.session;
+        let Some(window) = live_window(&mut host.windows, id) else {
+            return;
+        };
+        let focused = window.window.has_focus();
+        if host.drag.attached_to(id) {
+            window.modifiers = modifiers;
+        } else {
+            window.set_modifiers(modifiers, &mut host.surfaces);
+        }
+        if let Some(owner) = host
+            .drag
+            .set_modifiers(&mut host.surfaces, modifiers, focused)
+            && let Some(window) = live_window(&mut host.windows, owner)
+        {
+            window.window.request_redraw();
         }
     }
 
@@ -469,9 +562,9 @@ impl<A: HostApp> Driver<A> {
                 if window.lock != LockOwner::None {
                     return;
                 }
-                let dragging = matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id);
+                let dragging = self.session.drag.attached_to(id);
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                let preserve_cursor = matches!(self.session.drag.active, Some((owner, Drag::Floating(_))) if owner == id);
+                let preserve_cursor = matches!(self.session.drag.active, Some(ActiveDrag { window: owner, state: Drag::Floating(_), .. }) if owner == id);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 let preserve_cursor = false;
                 #[cfg(target_os = "linux")]
@@ -558,7 +651,7 @@ impl<A: HostApp> Driver<A> {
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                window.set_modifiers(modifiers, &mut self.session.surfaces);
+                self.modifiers_changed(id, modifiers);
             }
             WindowEvent::KeyboardInput {
                 event,

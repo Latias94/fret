@@ -119,17 +119,19 @@ macro_rules! general_properties {
 }
 
 general_properties! {
-    Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio"],
+    Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio", "drag-handle", "drop-kinds"],
     Bool => [
         "aria-expanded", "aria-invalid", "autofocus", "checked", "click-through-dismiss",
         "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape",
+        "draggable", "drop-allow-ui-descendant",
         "focusable", "hide-when-detached", "isolate-layer", "mirror-rtl", "open", "read-only",
         "secret", "selected", "stop-propagation", "wrap", "when", "closable", "expanded",
     ],
     Text => [
-        "anchor", "aria-label", "class", "cursor", "described-by", "fallback", "font-family",
+        "anchor", "aria-label", "class", "cursor", "described-by", "drag-preview", "fallback", "font-family",
         "forward-focus", "grid-template-columns", "grid-template-rows", "id", "item-key", "key", "key-context",
-        "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up", "part",
+        "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up",
+        "on-drag-start", "on-drag-end", "on-drag-cancel", "on-drop", "part",
         "placement", "placement-size", "placeholder", "role", "test-id", "theme", "tooltip", "value",
     ],
     Color => [
@@ -154,7 +156,7 @@ general_properties! {
         "z-index",
     ],
     Value(ValueKind::Vec2) => ["placement-point", "shadow-offset"],
-    Value(ValueKind::I64) => ["vertex-count"],
+    Value(ValueKind::I64) => ["vertex-count", "drag-kind"],
     Asset => ["font", "font-src", "image", "material", "src"],
     Enum(&["start", "center", "end", "bottom-left", "stretch"]) => ["align-items"],
     Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self"],
@@ -173,6 +175,8 @@ general_properties! {
     Enum(&["auto", "contain"]) => ["overscroll-behavior"],
     Enum(&["pass", "stop", "ignore-self", "ignore-tree"]) => ["pointer-filter"],
     Enum(&["relative", "absolute"]) => ["position"],
+    Enum(&["move", "copy", "link"]) => ["drag-effect"],
+    Enum(&["inside", "horizontal", "vertical", "vertical-split", "vertical-inset"]) => ["drop-zones"],
     Enum(&["vertical", "horizontal", "both"]) => ["scroll-axis"],
     Enum(&["start", "end", "left", "right", "center", "justify"]) => ["text-align"],
     Enum(&["ltr", "rtl", "auto", "inherit"]) => ["text-direction"],

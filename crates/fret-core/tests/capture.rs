@@ -490,6 +490,39 @@ fn read_only_ancestor_retires_only_edit_pointer_capture() {
 }
 
 #[test]
+fn raw_pointer_lock_hides_while_controller_resize_lock_keeps_its_cursor() {
+    use fret_core::{
+        CursorIcon,
+        input::{PointerCapture, PointerLockCursor},
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 40.0, 40.0));
+    tree.node_mut(target)
+        .unwrap()
+        .set_cursor(Some(CursorIcon::EwResize))
+        .unwrap();
+    let capture = PointerCapture {
+        id: PointerId::Mouse,
+        target,
+        button: PointerButton::Primary,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    };
+    assert!(tree.capture_pointer(capture));
+    assert!(tree.pointer_lock_hides_cursor(capture.id));
+    assert!(tree.release_pointer_capture(capture.id, target));
+    assert!(tree.capture_controller_edit_pointer_with_cursor(capture, PointerLockCursor::Visible));
+    assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    assert!(!tree.pointer_lock_hides_cursor(capture.id));
+    assert_eq!(tree.cursor_icon(capture.id), CursorIcon::EwResize);
+    assert!(tree.release_pointer_capture(capture.id, target));
+    assert_eq!(tree.take_pointer_lock_request(), Some(false));
+    assert!(!tree.pointer_lock_hides_cursor(capture.id));
+}
+
+#[test]
 fn a_late_release_after_pointer_cancel_does_not_reach_the_target() {
     for id in [PointerId::Touch(7), PointerId::Mouse] {
         let mut tree = UiTree::new();

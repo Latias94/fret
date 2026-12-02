@@ -20,12 +20,14 @@ bitflags! {
         /// Applies this declaration to key strokes only, leaving gamepad directions spatial.
         const KEYBOARD_ONLY = 1 << 10;
         const SPACE = 1 << 11;
+        const PRIMARY_SPACE = 1 << 12;
+        const F2 = 1 << 13;
     }
 }
 
 impl ControlKeys {
     fn matches(self, stroke: &KeyStroke, platform: ShortcutPlatform) -> bool {
-        use KeyCode::{Arrow, Character, Delete, End, Home, PageDown, PageUp, Space};
+        use KeyCode::{Arrow, Character, Delete, End, Function, Home, PageDown, PageUp, Space};
         use NavDirection::{Down, Left, Right, Up};
         let modifiers = stroke.modifiers;
         if modifiers.shortcut() {
@@ -36,6 +38,9 @@ impl ControlKeys {
                     _ => false,
                 };
             }
+            if stroke.key == Space && platform.is_primary(modifiers) && !modifiers.alt {
+                return self.contains(Self::PRIMARY_SPACE);
+            }
             return self.contains(Self::SELECT_ALL) && stroke.primary_letter_for(platform, b'a');
         }
         let flag = match &stroke.key {
@@ -44,6 +49,7 @@ impl ControlKeys {
             Home | End => Self::EDGES,
             PageUp | PageDown => Self::PAGE,
             Space => Self::SPACE,
+            Function(2) if !modifiers.shift => Self::F2,
             Character(text) if text == "*" && self.contains(Self::ASTERISK) => Self::ASTERISK,
             Character(text) if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) => {
                 Self::TYPEAHEAD

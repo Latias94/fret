@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use fret_host::dock::{
-    BindingChange, CloseDecision, CloseOutcome, DockEdge, DockPlacement, Dockspace,
-    FloatingWindowLayout, HostWindowId, PointerClearance, PointerPassthrough,
-    PointerPassthroughAck, PresentationOutcome, PresentationReceipt, SplitAxis, SurfaceId,
-    WorkspaceLayout,
+    BindingChange, CloseDecision, CloseOutcome, DockEdge, DockPlacement, Dockspace, HostWindowId,
+    MonitorBounds, PointerClearance, PointerPassthrough, PointerPassthroughAck,
+    PresentationOutcome, PresentationReceipt, SavedPaneLayout, SavedWindowLayout,
+    SavedWorkspaceLayout, SplitAxis, SplitBranch, SurfaceId, WORKSPACE_LAYOUT_SCHEMA_VERSION,
+    WindowGeometry, WindowMode, WorkspaceLayout, WorkspaceLayoutError,
 };
 
 const ROOT: HostWindowId = HostWindowId(1);
@@ -626,22 +629,6 @@ fn placement_changes_only_commit_on_presentation_and_prune_empty_panes() {
         }),
     };
     assert_eq!(dock.layout(ROOT), Some(&expected));
-    let floating = FloatingWindowLayout {
-        layout: expected,
-        position: Some([-230, 90]),
-        size: [960, 540],
-        zoom: 1.25,
-    };
-    let json = serde_json::to_value(&floating).unwrap();
-    assert_eq!(json["layout"]["kind"], "split");
-    assert_eq!(
-        json["layout"]["second"]["first"]["surfaces"],
-        serde_json::json!([4])
-    );
-    assert_eq!(
-        serde_json::from_value::<FloatingWindowLayout>(json).unwrap(),
-        floating
-    );
 
     assert_eq!(dock.detach_surface(TAB_A), Some(ROOT));
     assert_eq!(dock.detach_surface(TAB_C), Some(ROOT));
@@ -703,4 +690,192 @@ fn placement_rejects_invalid_anchors_and_unrepresentable_ratios_without_reservin
             .is_some()
     );
     assert_eq!(dock.layout(ROOT), Some(&tabs(&[MAIN, TAB_B], TAB_B)));
+}
+
+#[test]
+fn split_ratio_edits_clamp_the_addressed_split() {
+    let mut dock = dockspace();
+    for (surface, anchor, edge) in [
+        (TAB_A, MAIN, DockEdge::Right),
+        (TAB_B, TAB_A, DockEdge::Top),
+    ] {
+        let ticket = dock
+            .begin_presentation_at(
+                surface,
+                ROOT,
+                DockPlacement::Split {
+                    anchor,
+                    edge,
+                    ratio: 0.25,
+                },
+            )
+            .unwrap();
+        assert!(
+            dock.acknowledge(ticket, PresentationReceipt::Presented(ROOT))
+                .is_some()
+        );
+    }
+
+    assert!(dock.set_split_ratio(ROOT, &[], -1.0));
+    assert!(dock.set_split_ratio(ROOT, &[SplitBranch::Second], 2.0));
+    assert!(!dock.set_split_ratio(ROOT, &[SplitBranch::First], 0.5));
+    assert!(!dock.set_split_ratio(ROOT, &[], f32::NAN));
+    assert!(!dock.set_split_ratio(OTHER, &[], 0.5));
+
+    let pending = dock.begin_presentation(TAB_C, ROOT).unwrap();
+    assert!(!dock.set_split_ratio(ROOT, &[], 0.5));
+    assert_eq!(dock.cancel_presentation(ROOT), Some(pending));
+    assert_eq!(
+        dock.layout(ROOT),
+        Some(&WorkspaceLayout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.05,
+            first: Box::new(tabs(&[MAIN], MAIN)),
+            second: Box::new(WorkspaceLayout::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 0.95,
+                first: Box::new(tabs(&[TAB_B], TAB_B)),
+                second: Box::new(tabs(&[TAB_A], TAB_A)),
+            }),
+        })
+    );
+}
+
+#[test]
+fn cold_start_prunes_missing_panels_and_recovers_active_tabs() {
+    let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "windows": [
+            {"mode": "windowed", "size": [1200, 800], "active": "old-active", "layout": {
+                "kind": "split", "axis": "horizontal", "ratio": 0.625,
+                "first": {"kind": "split", "axis": "vertical", "ratio": 0.5,
+                    "first": {"kind": "tabs", "panels": ["old-tree"], "active": "old-tree"},
+                    "second": {"kind": "tabs", "panels": ["editor", "layers"], "active": "layers"}
+                },
+                "second": {"kind": "split", "axis": "vertical", "ratio": 0.25,
+                    "first": {"kind": "tabs", "panels": ["preview", "old-active", "inspector"],
+                        "active": "old-active"},
+                    "second": {"kind": "tabs", "panels": ["old-notes"]}
+                }
+            }},
+            {"mode": "maximized", "size": [700, 500], "layout": {
+                "kind": "tabs", "panels": ["old-files", "inspector-alias"]
+            }},
+            {"mode": "windowed", "size": [640, 400], "layout": {
+                "kind": "tabs", "panels": ["console", "editor"]
+            }}
+        ]
+    }))
+    .unwrap();
+    let editor = SurfaceId(31);
+    let layers = SurfaceId(32);
+    let preview = SurfaceId(33);
+    let inspector = SurfaceId(34);
+    let console = SurfaceId(35);
+    let panels = HashMap::from([
+        ("editor", editor),
+        ("layers", layers),
+        ("preview", preview),
+        ("inspector", inspector),
+        ("inspector-alias", inspector),
+        ("console", console),
+    ]);
+    let mut dock = Dockspace::default();
+    let windows = dock
+        .restore(&saved, |key| panels.get(key).copied(), &[])
+        .unwrap();
+
+    assert_eq!(
+        windows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [ROOT, CHILD]
+    );
+    assert_eq!(dock.window(console), Some(CHILD));
+    assert_eq!(dock.surfaces(CHILD).collect::<Vec<_>>(), [console]);
+    assert!(dock.is_admitted(ROOT));
+    assert!(!dock.is_admitted(OTHER));
+    assert_eq!(
+        dock.layout(ROOT),
+        Some(&WorkspaceLayout::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.625,
+            first: Box::new(tabs(&[editor, layers], layers)),
+            second: Box::new(tabs(&[preview, inspector], preview)),
+        })
+    );
+    assert_eq!(dock.active_surface(ROOT), Some(preview));
+    assert_eq!(dock.active_surface(CHILD), Some(console));
+    assert_eq!(dock.detach_surface(preview), Some(ROOT));
+    assert_eq!(dock.active_surface(ROOT), Some(layers));
+    assert_eq!(dock.detach_surface(inspector), Some(ROOT));
+    assert_eq!(dock.layout(ROOT), Some(&tabs(&[editor, layers], layers)));
+    assert_eq!(
+        dock.restore(&saved, |_| panic!("already started"), &[]),
+        Err(WorkspaceLayoutError::AlreadyStarted)
+    );
+
+    let mut empty = Dockspace::default();
+    let windows = empty.restore(&saved, |_| None, &[]).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].0, ROOT);
+    assert!(empty.is_admitted(ROOT));
+    assert_eq!(empty.layout(ROOT), Some(&WorkspaceLayout::default()));
+    open_tabs(&mut empty, ROOT, &[MAIN]);
+    assert_eq!(empty.active_surface(ROOT), Some(MAIN));
+}
+
+#[test]
+fn cold_start_fits_windows_into_the_nearest_or_primary_monitor() {
+    let saved = SavedWorkspaceLayout {
+        schema_version: WORKSPACE_LAYOUT_SCHEMA_VERSION,
+        windows: [
+            ("editor", [2200, 900], Some([-2250, 780])),
+            ("preview", [800, 420], Some([2350, 1330])),
+            ("console", [600, 300], None),
+        ]
+        .into_iter()
+        .map(|(panel, size, position)| SavedWindowLayout {
+            layout: SavedPaneLayout::Tabs {
+                panels: vec![panel.to_owned()],
+                active: None,
+            },
+            active: None,
+            geometry: WindowGeometry {
+                mode: WindowMode::Windowed,
+                size,
+                position,
+            },
+        })
+        .collect(),
+    };
+    let monitors = [
+        MonitorBounds {
+            position: [-1920, -120],
+            size: [1920, 1080],
+            scale_factor: 1.5,
+            primary: false,
+        },
+        MonitorBounds {
+            position: [0, 0],
+            size: [2560, 1440],
+            scale_factor: 2.0,
+            primary: true,
+        },
+    ];
+    let panels = HashMap::from([("editor", MAIN), ("preview", TAB_A), ("console", TAB_B)]);
+    let mut dock = Dockspace::default();
+    let windows = dock
+        .restore(&saved, |key| panels.get(key).copied(), &monitors)
+        .unwrap();
+
+    assert_eq!(
+        windows
+            .iter()
+            .map(|(id, geometry)| (*id, geometry.size, geometry.position))
+            .collect::<Vec<_>>(),
+        [
+            (ROOT, [1280, 720], Some([-1920, -120])),
+            (CHILD, [800, 420], Some([960, 600])),
+            (OTHER, [600, 300], Some([680, 420])),
+        ]
+    );
 }

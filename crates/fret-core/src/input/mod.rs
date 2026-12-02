@@ -18,7 +18,7 @@ mod world;
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use commands::{CommandContext, CommandDescriptor, CommandRegistry};
 pub use control::ControlKeys;
-pub use drag::{DragPreview, DragSession};
+pub use drag::{DragPreview, DragPreviewContent, DragSession};
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keymap::{KeyBinding, KeyChord, Keymap, PendingKeyChord, ShortcutStroke};
@@ -108,18 +108,36 @@ records! {
     pub struct ContextTag(pub SmolStr);
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     pub struct DragKindId(pub u32);
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub enum DragEffect { #[default] Move, Copy, Link, }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
-    pub struct DragPayload { pub kind: DragKindId, pub handle: u64, pub text: Option<SmolStr>, }
+    pub struct DragPayload {
+        pub kind: DragKindId, pub handles: SmallVec<[u64; 2]>,
+        #[serde(default)] pub effect: DragEffect, pub text: Option<SmolStr>,
+    }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
     pub enum DropZone { Inside, Before, After, }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum DropZones { #[default] Inside, Horizontal, Vertical, }
-    #[derive(Clone, PartialEq, Eq)]
+    pub enum DropZones {
+        #[default] Inside,
+        /// Three equal zones along the x axis.
+        Horizontal,
+        /// Three equal zones along the y axis.
+        Vertical,
+        /// Two equal zones, Before and After, along the y axis.
+        VerticalSplit,
+        /// Outer quarters for Before and After, and the middle half for Inside.
+        VerticalInset,
+    }
+    #[derive(Clone, PartialEq, Eq, Default)]
     pub struct DropTarget {
         pub accepts: SmallVec<[DragKindId; 2]>,
-        /// Split the chosen local axis into Before, Inside, and After thirds.
         pub zones: DropZones,
+        /// The host validates the model hierarchy. Core still rejects dropping onto the source itself.
+        pub allow_ui_descendant: bool,
     }
+    #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DropDestination { pub surface: SurfaceOrigin, pub target: NodeId, pub zone: DropZone }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
@@ -142,6 +160,10 @@ records! {
         },
         /// A foreign source has no local node ID. Its identity travels in the payload.
         DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource, surface: SurfaceOrigin },
+        /// One terminal action on the source surface after an accepted drop.
+        DragEnd { source: NodeId, payload: DragPayload, destination: DropDestination, source_kind: ChangeSource, surface: SurfaceOrigin },
+        /// One terminal action on the source surface when no drop was accepted.
+        DragCancel { source: NodeId, payload: DragPayload, source_kind: ChangeSource, surface: SurfaceOrigin },
         ExternalFileDrop { target: NodeId, #[serde(with = "files::paths")] paths: Vec<PathBuf>, surface: SurfaceOrigin },
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
@@ -167,6 +189,8 @@ records! {
         /// Escape and a secondary press cancel an edit or gesture with this flag.
         pub cancel_on_escape: bool,
     }
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub enum PointerLockCursor { #[default] Hidden, Visible }
     #[derive(Clone, Copy, PartialEq)]
     pub struct GestureSlop { pub mouse: f32, pub touch: f32 }
     #[derive(Clone, PartialEq, Copy, Eq)]
@@ -203,6 +227,8 @@ impl UiAction {
             Self::Trigger { surface, .. }
             | Self::SetPath { surface, .. }
             | Self::DragDrop { surface, .. }
+            | Self::DragEnd { surface, .. }
+            | Self::DragCancel { surface, .. }
             | Self::ExternalFileDrop { surface, .. } => *surface,
         }
     }
@@ -317,6 +343,34 @@ impl DragKindId {
     pub const EXTERNAL_FILES: Self = Self(u32::MAX - 1);
 }
 
+impl DragPayload {
+    pub fn new(kind: DragKindId, handle: u64) -> Self {
+        Self::with_handles(kind, [handle])
+    }
+
+    pub fn with_handles(kind: DragKindId, handles: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            kind,
+            handles: handles.into_iter().collect(),
+            effect: DragEffect::Move,
+            text: None,
+        }
+    }
+
+    pub fn first_handle(&self) -> Option<u64> {
+        self.handles.first().copied()
+    }
+}
+
+impl DropTarget {
+    pub fn new(kind: DragKindId) -> Self {
+        Self {
+            accepts: smallvec::smallvec![kind],
+            ..Self::default()
+        }
+    }
+}
+
 impl SeatId {
     /// The seat for the system pointer, keyboard, IME, and accessibility focus.
     pub const PRIMARY: Self = Self(0);
@@ -406,6 +460,7 @@ event_kinds! {
     KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
     AnimationStart => "animation-start", AnimationCancel => "animation-cancel",
     AnimationEnd => "animation-end", TransitionEnd => "transition-end",
+    DragStart => "drag-start", DragEnd => "drag-end", DragCancel => "drag-cancel", Drop => "drop",
 }
 
 input_events! {
@@ -505,7 +560,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CaptureMode { Pointer, BoundEdit, ControllerEdit }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,9 +579,9 @@ records! {
         gestures: gestures::GestureClock,
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
-        drag_sources: FxHashMap<NodeId, drag::DragSource>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
-        drop_targets: FxHashMap<NodeId, DropTarget>,
-        drag: Option<DragSession>,
+        drag_sources: FxHashMap<NodeId, drag::DragSource>,
+        drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
+        drag: Option<DragSession>, drag_completions: Option<Arc<drag::DragCompletions>>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
@@ -635,12 +690,15 @@ impl UiTree {
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             if self.accepts_action(&action) { self.input.actions.push(action); }
         };
-        pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
+        pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = {
+            self.flush_drag_events();
+            self.input.actions.drain(..)
+        };
         pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () =
             self.input.handlers.retain_actions(&mut self.input.actions, keep);
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
         pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.handlers.pending.is_empty()
-            || !self.input.cues.is_empty() || self.has_dismiss_attempts();
+            || !self.input.cues.is_empty() || self.has_dismiss_attempts() || self.has_pending_drag_events();
         /// The enabled node activated by the most recent input dispatch.
         pub fn input_activation(&self) -> Option<NodeId> = self.input.activation;
         /// Controller that claimed the current key or directional navigation event.
@@ -929,7 +987,6 @@ impl UiTree {
             self.input.nodes.remove(id);
             self.retire_authored_input(id);
             self.input.drag_sources.remove(&id);
-            self.input.drag_lifetimes.remove(&id);
             self.input.drop_targets.remove(&id);
         };
     }

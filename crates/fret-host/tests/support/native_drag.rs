@@ -1,16 +1,318 @@
 use super::{
-    Drag, HostWindowId, HostedSurface, Mouse, MouseDrag, PointerButton, PointerId, SurfaceId,
-    has_active_overlay,
+    ActiveDrag, Drag, HostApp, HostWindowId, HostedSurface, Mouse, MouseDrag, PointerButton,
+    PointerId, SurfaceId, Surfaces, has_active_overlay,
 };
+use crate::dock::{Dockspace, PresentationOutcome, PresentationReceipt};
+use crate::session::driver::suspend_surface;
 use fret_core::{
-    NodeKind, NodeStyle, UiAction, UiTree,
-    behaviors::{Layer, LayerKind},
-    input::{DragKindId, DragPayload, DropTarget},
+    NodeId, NodeKind, NodeStyle, UiAction, UiTree,
+    behaviors::{KeepLifecycle, Layer, LayerKind},
+    input::{
+        DragEffect, DragKindId, DragPayload, DragSession, DropDestination, DropTarget, DropZone,
+    },
     semantics::{SemanticsFlags, SemanticsNode},
 };
 use fret_render::Rect;
+use winit::keyboard::ModifiersState;
 
 const CHILD: HostWindowId = HostWindowId(2);
+const ORIGIN: SurfaceId = SurfaceId::ROOT;
+const RECEIVER: SurfaceId = SurfaceId(2);
+const KIND: DragKindId = DragKindId(7);
+
+fn surface() -> HostedSurface {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    set_bounds(&mut tree, root);
+    HostedSurface::new(tree, Default::default(), Default::default(), root)
+}
+
+fn set_bounds(tree: &mut UiTree, node: NodeId) {
+    tree.node_mut(node)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
+        .unwrap();
+}
+
+fn start(ui: &mut HostedSurface) {
+    for (event, point) in [
+        (Mouse::Down(PointerButton::Primary), [5.0, 5.0]),
+        (Mouse::Move([20.0, 0.0]), [25.0, 5.0]),
+    ] {
+        let _ = ui.widgets.dispatch(
+            &mut ui.tree,
+            ui.root,
+            event.at(PointerId::Mouse, point),
+            Default::default(),
+        );
+    }
+    assert!(ui.tree.drag_session().is_some());
+}
+
+fn floating_session() -> (HostedSurface, DragSession) {
+    let mut origin = surface();
+    origin.set_dock_drag_handle(origin.root, ORIGIN);
+    start(&mut origin);
+    let session = origin.tree.take_drag_session().unwrap();
+    (origin, session)
+}
+
+#[test]
+fn cross_window_drag_forwards_native_modifier_changes_to_live_session() {
+    let mut origin = surface();
+    let mut receiver = surface();
+    origin
+        .tree
+        .set_drag_source(origin.root, Some(DragPayload::new(KIND, 42)));
+    receiver
+        .tree
+        .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
+    origin
+        .tree
+        .set_input_modifiers(super::input_modifiers(ModifiersState::CONTROL.into()));
+    start(&mut origin);
+    let mut mouse = MouseDrag {
+        active: Some(ActiveDrag {
+            window: HostWindowId::PRIMARY,
+            surface: ORIGIN,
+            state: Drag::Transfer(origin.tree.take_drag_session().unwrap()),
+        }),
+        ..Default::default()
+    };
+    let mut surfaces = Surfaces::from([(ORIGIN, (origin, KeepLifecycle::Keep))]);
+    mouse.set_modifiers(&mut surfaces, ModifiersState::empty().into(), false);
+    assert!(mouse.attach_transfer(CHILD, RECEIVER, &mut receiver, [5.0, 5.0]));
+    assert_eq!(receiver.tree.input_modifiers(), Default::default());
+    assert_eq!(
+        receiver.tree.drag_session().unwrap().payload().effect,
+        DragEffect::Copy
+    );
+
+    surfaces.insert(RECEIVER, (receiver, KeepLifecycle::Keep));
+    for (state, focused, expected) in [
+        (
+            ModifiersState::CONTROL | ModifiersState::ALT,
+            true,
+            DragEffect::Link,
+        ),
+        (ModifiersState::empty(), false, DragEffect::Link),
+        (ModifiersState::ALT, true, DragEffect::Copy),
+        (ModifiersState::empty(), true, DragEffect::Move),
+    ] {
+        let owner = mouse.set_modifiers(&mut surfaces, state.into(), focused);
+        assert_eq!(owner, focused.then_some(CHILD));
+        assert_eq!(
+            surfaces[&RECEIVER]
+                .0
+                .tree
+                .drag_session()
+                .unwrap()
+                .payload()
+                .effect,
+            expected
+        );
+    }
+
+    let receiver = &mut surfaces.get_mut(&RECEIVER).unwrap().0;
+    mouse.active.as_mut().unwrap().state =
+        Drag::Transfer(receiver.tree.take_drag_session().unwrap());
+    mouse.set_modifiers(
+        &mut surfaces,
+        (ModifiersState::CONTROL | ModifiersState::ALT).into(),
+        true,
+    );
+    let receiver = &mut surfaces.get_mut(&RECEIVER).unwrap().0;
+    assert!(mouse.attach_transfer(CHILD, RECEIVER, receiver, [5.0, 5.0]));
+    let response = receiver.widgets.dispatch(
+        &mut receiver.tree,
+        receiver.root,
+        Mouse::Up(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]),
+        Default::default(),
+    );
+    assert!(response.consumed);
+    assert!(receiver.tree.drain_actions().any(|action| matches!(action,
+        UiAction::DragDrop { target, payload, .. }
+            if target == receiver.root && payload.effect == DragEffect::Link
+    )));
+    let origin = &mut surfaces.get_mut(&ORIGIN).unwrap().0;
+    assert!(origin.tree.drain_actions().any(|action| matches!(action,
+        UiAction::DragEnd { payload, .. } if payload.effect == DragEffect::Link
+    )));
+}
+
+#[test]
+fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
+    use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint};
+
+    #[derive(Default)]
+    struct App(Vec<&'static str>);
+    impl HostApp for App {
+        fn unhandled_action(&mut self, id: SurfaceId, action: UiAction) {
+            assert_eq!(id, ORIGIN);
+            match action {
+                UiAction::DragCancel { .. } => self.0.push("cancel"),
+                UiAction::Trigger { .. } => self.0.push("authored cancellation"),
+                _ => panic!("unexpected action: {action:?}"),
+            }
+        }
+
+        fn on_surface_destroyed(&mut self, id: SurfaceId, _: &mut HostedSurface) {
+            assert_eq!(id, ORIGIN);
+            self.0.push("destroy");
+        }
+    }
+
+    for attached in [false, true] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mount = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"template Main {
+                box draggable=#true drag-kind=7 drag-handle=42 on-drag-cancel="test.cancel";
+            }"#,
+            )
+            .unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
+        let root = mount.root();
+        let source = tree.children(root)[0];
+        set_bounds(&mut tree, source);
+        let mut origin = HostedSurface::new(tree, store, Default::default(), root);
+        start(&mut origin);
+        let mut mouse = MouseDrag {
+            active: Some(ActiveDrag {
+                window: HostWindowId::PRIMARY,
+                surface: ORIGIN,
+                state: Drag::Transfer(origin.tree.take_drag_session().unwrap()),
+            }),
+            ..Default::default()
+        };
+        let mut receiver = surface();
+        receiver
+            .tree
+            .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
+        if attached {
+            assert!(mouse.attach_transfer(CHILD, RECEIVER, &mut receiver, [5.0, 5.0]));
+            let response = receiver.widgets.dispatch(
+                &mut receiver.tree,
+                receiver.root,
+                Mouse::Move([2.0, 0.0]).at(PointerId::Mouse, [7.0, 5.0]),
+                Default::default(),
+            );
+            assert!(response.consumed);
+            assert_eq!(
+                receiver.tree.drag_over(),
+                Some((receiver.root, DropZone::Inside))
+            );
+        }
+        let mut surfaces = Surfaces::from([
+            (ORIGIN, (origin, KeepLifecycle::Destroy)),
+            (RECEIVER, (receiver, KeepLifecycle::Keep)),
+        ]);
+        let closing = mouse.take_for_surface(&surfaces, ORIGIN).unwrap();
+        assert_eq!(
+            closing.window,
+            if attached {
+                CHILD
+            } else {
+                HostWindowId::PRIMARY
+            }
+        );
+        assert!(closing.cancel(&mut surfaces).is_some());
+        assert!(mouse.active.is_none());
+        assert!(surfaces[&RECEIVER].0.tree.drag_session().is_none());
+        assert!(surfaces[&RECEIVER].0.tree.drag_over().is_none());
+        assert!(surfaces[&ORIGIN].0.tree.has_pending_drag_events());
+
+        let mut app = App::default();
+        suspend_surface(&mut app, &mut Default::default(), &mut surfaces, ORIGIN);
+        assert_eq!(app.0, ["cancel", "authored cancellation", "destroy"]);
+        assert!(!surfaces.contains_key(&ORIGIN));
+    }
+}
+
+#[test]
+fn expired_floating_drag_is_rejected_before_staging_a_presentation() {
+    let (mut origin, session) = floating_session();
+    let mut mouse = MouseDrag {
+        active: Some(ActiveDrag {
+            window: CHILD,
+            surface: ORIGIN,
+            state: Drag::Floating(session),
+        }),
+        ..Default::default()
+    };
+    origin.tree.set_drag_source(origin.root, None);
+    assert!(mouse.take_live_floating(CHILD).is_none());
+    assert!(mouse.active.is_none());
+    assert!(matches!(
+        origin.tree.drain_actions().next(),
+        Some(UiAction::DragCancel { .. })
+    ));
+}
+
+#[test]
+fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
+    use fret_core::semantics::SemanticsFlags;
+
+    for expired in [false, true] {
+        let (mut origin, session) = floating_session();
+        let receiver = surface();
+        let mut dock = Dockspace::default();
+        let primary = HostWindowId::PRIMARY;
+        assert!(dock.register(RECEIVER, primary));
+        let first = dock.begin_presentation(ORIGIN, CHILD).unwrap();
+        assert!(
+            dock.acknowledge(first, PresentationReceipt::Presented(CHILD))
+                .is_some()
+        );
+        let ticket = dock.begin_presentation(ORIGIN, primary).unwrap();
+        let destination = DropDestination {
+            surface: receiver.surface_origin(),
+            target: receiver.root,
+            zone: DropZone::Inside,
+        };
+        let mut mouse = MouseDrag::default();
+        mouse.docking.insert(ticket, (session, destination));
+        if expired {
+            origin
+                .tree
+                .node_mut(origin.root)
+                .unwrap()
+                .set_semantics(Some(
+                    SemanticsNode::default().with(|spec| spec.flags = SemanticsFlags::DISABLED),
+                ))
+                .unwrap();
+        }
+        assert_eq!(mouse.expired_dock(ticket), expired);
+        let presented = mouse.settle_dock(&mut dock, ticket, true).unwrap();
+        assert!(mouse.docking.is_empty());
+        assert_eq!(
+            dock.window(ORIGIN),
+            Some(if expired { CHILD } else { primary })
+        );
+        if expired {
+            assert_eq!(presented, PresentationOutcome::Dropped);
+            assert_eq!(dock.surfaces(primary).collect::<Vec<_>>(), [RECEIVER]);
+            assert_eq!(dock.active_surface(CHILD), Some(ORIGIN));
+            assert!(matches!(
+                origin.tree.drain_actions().next(),
+                Some(UiAction::DragCancel { .. })
+            ));
+            assert!(dock.begin_presentation(ORIGIN, primary).is_some());
+        } else {
+            assert!(matches!(presented, PresentationOutcome::Presented { .. }));
+            assert!(matches!(
+                origin.tree.drain_actions().next(),
+                Some(UiAction::DragEnd { .. })
+            ));
+        }
+    }
+}
 
 #[test]
 fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
@@ -30,19 +332,13 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     tree.append_child(root, source).unwrap();
     tree.append_child(root, target).unwrap();
     let kind = DragKindId(7);
-    tree.set_drag_source(
-        source,
-        Some(DragPayload {
-            kind,
-            handle: 42,
-            text: None,
-        }),
-    );
+    tree.set_drag_source(source, Some(DragPayload::new(kind, 42)));
     tree.set_drop_target(
         target,
         Some(DropTarget {
             accepts: [kind].into_iter().collect(),
             zones: Default::default(),
+            allow_ui_descendant: false,
         }),
     );
     let button = PointerButton::Primary;
@@ -60,12 +356,16 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     assert!(tree.drag_session().is_some());
 
     let mut drag = MouseDrag {
-        active: Some((HostWindowId::PRIMARY, Drag::Attached { transferable: true })),
+        active: Some(ActiveDrag {
+            window: HostWindowId::PRIMARY,
+            surface: ORIGIN,
+            state: Drag::Attached { transferable: true },
+        }),
         ..Default::default()
     };
-    drag.rebind(HostWindowId::PRIMARY, CHILD);
+    assert!(drag.rebind(HostWindowId::PRIMARY, CHILD, ORIGIN));
     assert!(drag.take(Some(HostWindowId::PRIMARY)).is_none());
-    assert!(matches!(drag.active, Some((CHILD, Drag::Attached { .. }))));
+    assert!(drag.attached_to(CHILD));
 
     let _ = tree.dispatch(
         root,
@@ -75,19 +375,42 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     assert!(matches!(
         tree.drain_actions().next(),
         Some(UiAction::DragDrop { source: Some(origin), target: hit, payload, .. })
-            if origin == source && hit == target && payload.handle == 42
+            if origin == source && hit == target && payload.handles.as_slice() == [42]
     ));
 }
 
 #[test]
 fn floating_drag_stays_with_its_native_passthrough_window() {
     let surface = SurfaceId(3);
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0)))
+        .unwrap();
+    tree.set_drag_source(root, Some(DragPayload::new(DragKindId::DOCK, surface.0)));
+    let _ = tree.dispatch(
+        root,
+        Mouse::Down(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]),
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        root,
+        Mouse::Move([20.0, 0.0]).at(PointerId::Mouse, [25.0, 5.0]),
+        Default::default(),
+    );
+    let session = tree.take_drag_session().unwrap();
     let mut drag = MouseDrag {
-        active: Some((CHILD, Drag::Floating(surface))),
+        active: Some(ActiveDrag {
+            window: CHILD,
+            surface,
+            state: Drag::Floating(session),
+        }),
         ..Default::default()
     };
-    drag.rebind(CHILD, HostWindowId::PRIMARY);
-    assert!(matches!(drag.take(Some(CHILD)), Some((CHILD, Drag::Floating(id))) if id == surface));
+    assert!(!drag.rebind(CHILD, HostWindowId::PRIMARY, surface));
+    assert!(
+        matches!(drag.take(Some(CHILD)), Some(ActiveDrag { window: CHILD, surface: id, state: Drag::Floating(_) }) if id == surface)
+    );
 }
 
 #[test]
@@ -135,7 +458,11 @@ fn only_available_overlays_on_the_destination_surface_block_a_native_drag() {
 fn raw_release_only_survives_for_the_drag_it_ended() {
     let mut drag = MouseDrag::default();
     drag.note_release();
-    drag.active = Some((HostWindowId::PRIMARY, Drag::Attached { transferable: true }));
+    drag.active = Some(ActiveDrag {
+        window: HostWindowId::PRIMARY,
+        surface: ORIGIN,
+        state: Drag::Attached { transferable: true },
+    });
     assert!(!drag.released);
 
     drag.note_release();
@@ -148,7 +475,7 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
 
 #[test]
 fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
-    use super::{HostApp, InputResponse, drain_actions, finish_presentation};
+    use super::{InputResponse, drain_actions, finish_presentation};
     use crate::ClipboardService;
     use fret_core::input::PointerCapture;
 
@@ -202,6 +529,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
                 if let Some(old) = window.active.replace(surface) {
                     window.tabs[old.0 as usize].suspend();
                 }
+                true
             },
             |window| {
                 window.tabs[window.active?.0 as usize]

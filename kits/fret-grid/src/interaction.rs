@@ -4,7 +4,8 @@ use std::{
 };
 
 use fret_core::{
-    DragPreview, NodeId, NodeKind, PseudoState, TreeError, TreeId, UiAction, UiTree,
+    DragEffect, DragPreview, DragPreviewContent, NodeId, NodeKind, PseudoState, TreeError, TreeId,
+    UiAction, UiTree,
     input::{ControlKeys, DragKindId, DragPayload, DragSession, DropTarget, DropZone, DropZones},
     layout::{EdgeInsets, Length, Position},
     semantics::SemanticsRole,
@@ -144,9 +145,8 @@ impl Grid {
                     }
                     let payload = match key {
                         GridSlot::Item(key) => Some(DragPayload {
-                            kind: GRID_ITEM_DRAG,
-                            handle: u64::from(instance),
                             text: Some(key.clone()),
+                            ..DragPayload::new(GRID_ITEM_DRAG, u64::from(instance))
                         }),
                         _ => None,
                     };
@@ -154,13 +154,11 @@ impl Grid {
                     tree.set_drag_source(*node, payload);
                     tree.set_control_activation(*node, draggable);
                     if draggable {
-                        let _ = tree.set_drag_preview(
-                            *node,
-                            Some(DragPreview {
-                                kind: Some(NodeKind::Box),
-                                ..Default::default()
-                            }),
-                        );
+                        let mut preview = DragPreview::default();
+                        if let DragPreviewContent::Node { kind, .. } = &mut preview.content {
+                            *kind = Some(NodeKind::Box);
+                        }
+                        let _ = tree.set_drag_preview(*node, Some(preview));
                     }
                     tree.set_drop_target(
                         *node,
@@ -398,7 +396,10 @@ impl Grid {
     }
 
     fn drag_key<'a>(&self, payload: &'a DragPayload) -> Option<&'a str> {
-        if payload.kind != GRID_ITEM_DRAG || payload.handle != u64::from(self.slots.instance) {
+        if payload.kind != GRID_ITEM_DRAG
+            || payload.handles.as_slice() != [u64::from(self.slots.instance)]
+            || payload.effect != DragEffect::Move
+        {
             return None;
         }
         payload.text.as_deref()
@@ -534,6 +535,7 @@ fn drop_target(zones: DropZones) -> DropTarget {
     DropTarget {
         accepts: [GRID_ITEM_DRAG].into_iter().collect(),
         zones,
+        allow_ui_descendant: false,
     }
 }
 

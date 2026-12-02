@@ -37,6 +37,7 @@ fn file_drop_surface() -> (HostedSurface, NodeId) {
         Some(DropTarget {
             accepts: [DragKindId::EXTERNAL_FILES].into_iter().collect(),
             zones: Default::default(),
+            allow_ui_descendant: false,
         }),
     );
     (

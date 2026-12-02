@@ -15,11 +15,9 @@ use super::super::{
     restore_surface,
 };
 use super::Driver;
-use super::drag::Drag;
+use super::drag::{ActiveDrag, Drag};
 use super::input::redraw_after_input;
-use crate::dock::{
-    HostWindowId, PresentationOutcome, PresentationReceipt, RetirementTicket, SurfaceId,
-};
+use crate::dock::{HostWindowId, PresentationOutcome, RetirementTicket, SurfaceId};
 
 fn validate_submission(
     errors: &DeviceErrorState,
@@ -80,11 +78,13 @@ fn flush_window_semantics(
 
 pub(super) fn finish_presentation<H>(
     host: &mut H,
-    settle: impl FnOnce(&mut H),
+    settle: impl FnOnce(&mut H) -> bool,
     take_lock: impl FnOnce(&mut H) -> Option<bool>,
     apply_lock: impl FnOnce(&mut H, InputResponse),
-) {
-    settle(host);
+) -> bool {
+    if !settle(host) {
+        return false;
+    }
     if let Some(lock) = take_lock(host) {
         apply_lock(
             host,
@@ -94,25 +94,32 @@ pub(super) fn finish_presentation<H>(
             },
         );
     }
+    true
 }
 
 impl<A: HostApp> Driver<A> {
-    fn settle_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, surface: SurfaceId) {
+    fn settle_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        surface: SurfaceId,
+    ) -> bool {
         let pending = self
             .session
             .windows
             .get_mut(&id)
             .and_then(|window| window.pending.take_if(|(target, _)| *target == surface));
         let Some((_, ticket)) = pending else {
-            return;
+            return true;
         };
         let moved = ticket.and_then(|ticket| {
             self.session
-                .dock
-                .acknowledge(ticket, PresentationReceipt::Presented(id))
+                .drag
+                .settle_dock(&mut self.session.dock, ticket, true)
         });
-        if ticket.is_some() && moved.is_none() {
-            return;
+        if ticket.is_some() && !matches!(moved, Some(PresentationOutcome::Presented { .. })) {
+            self.discard_frame(event_loop, id, surface);
+            return false;
         }
         self.session.dock.activate(id, surface);
         if self.session.windows[&id].active != Some(surface) {
@@ -133,8 +140,8 @@ impl<A: HostApp> Driver<A> {
                     continue;
                 };
                 let host = &mut self.session;
-                let retained_drag = if matches!(host.drag.active,
-                    Some((owner, Drag::Attached { transferable: true })) if owner == source)
+                let retained_drag = if host.drag.attached_to(source)
+                    && host.drag.is_transferable()
                     && host
                         .windows
                         .get(&source)
@@ -142,9 +149,10 @@ impl<A: HostApp> Driver<A> {
                 {
                     let window = &host.windows[&source];
                     let point = window.cursor.and_then(|cursor| window.point(cursor));
-                    host.surfaces
-                        .get_mut(&binding.surface)
-                        .and_then(|(ui, _)| Some((ui.tree.take_drag_session()?, point?)))
+                    point.and_then(|point| {
+                        let (ui, _) = host.surfaces.get_mut(&binding.surface)?;
+                        Some((ui.tree.take_drag_session()?, point))
+                    })
                 } else {
                     None
                 };
@@ -153,9 +161,10 @@ impl<A: HostApp> Driver<A> {
                     .get(&source)
                     .is_some_and(|window| window.active == Some(binding.surface))
                 {
-                    if retained_drag.is_some() && binding.surface == surface {
-                        host.drag.rebind(source, id);
-                    } else {
+                    if binding.surface != surface
+                        || host.drag.attached_to(source) && retained_drag.is_none()
+                        || !host.drag.rebind(source, id, binding.surface)
+                    {
                         host.clear_drag(event_loop, Some(source));
                     }
                     let window = host.windows.get_mut(&source).expect("presented source");
@@ -188,7 +197,7 @@ impl<A: HostApp> Driver<A> {
             }
         }
         if let Some(previous) = previous.filter(|&old| old != surface) {
-            commands.extend(self.suspend_tab(previous));
+            commands.extend(self.suspend_tab(event_loop, previous));
         }
         for source in sources {
             let host = &mut self.session;
@@ -219,6 +228,7 @@ impl<A: HostApp> Driver<A> {
         self.sync_window_input(event_loop, id);
         self.report_layout(id);
         self.commands(event_loop, commands);
+        true
     }
 
     pub(in crate::session) fn drop_frame(
@@ -232,9 +242,18 @@ impl<A: HostApp> Driver<A> {
             return;
         };
         if let Some(ticket) = ticket {
-            host.dock
-                .acknowledge(ticket, PresentationReceipt::Dropped(id));
+            host.drag.settle_dock(&mut host.dock, ticket, false);
         }
+        self.discard_frame(event_loop, id, surface);
+    }
+
+    fn discard_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        surface: SurfaceId,
+    ) {
+        let host = &mut self.session;
         let blurred_source = host.dock.window(surface).filter(|&source| {
             live_window(&mut host.windows, source).is_some_and(|window| {
                 window.active == Some(surface) && std::mem::take(&mut window.transfer_blur)
@@ -271,6 +290,16 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
     ) -> Result<(), HostError> {
         self.advance_window_shortcut_clock(event_loop, id, Instant::now());
+        if self
+            .session
+            .windows
+            .get(&id)
+            .and_then(|window| window.pending?.1)
+            .is_some_and(|ticket| self.session.drag.expired_dock(ticket))
+        {
+            self.drop_frame(event_loop, id);
+            return Ok(());
+        }
         let host = &mut self.session;
         if let Some(window) = live_window(&mut host.windows, id)
             && !flush_window_semantics(id, window, &mut host.surfaces, &mut self.app)
@@ -476,6 +505,15 @@ impl<A: HostApp> Driver<A> {
             prepass.submitted(&_submission);
             registry.submitted(&_submission);
         }
+        if window
+            .pending
+            .and_then(|(_, ticket)| ticket)
+            .is_some_and(|ticket| host.drag.expired_dock(ticket))
+        {
+            drop(frame);
+            self.drop_frame(event_loop, id);
+            return Ok(());
+        }
         window.window.pre_present_notify();
         gpu.queue.present(frame);
         if gpu.errors.is_lost() {
@@ -494,7 +532,7 @@ impl<A: HostApp> Driver<A> {
         if redraw_after_frame(&mut ui.tree, redraw) {
             window.window.request_redraw();
         }
-        finish_presentation(
+        if !finish_presentation(
             self,
             |driver| driver.settle_frame(event_loop, id, surface),
             |driver| {
@@ -506,7 +544,9 @@ impl<A: HostApp> Driver<A> {
             |driver, response| {
                 driver.actions(event_loop, id, None, response);
             },
-        );
+        ) {
+            return Ok(());
+        }
         if self
             .session
             .active_mut(id)
@@ -602,7 +642,11 @@ impl<A: HostApp> Driver<A> {
         let hovering_files = self.dispatch_file_batch(event_loop);
         let host = &self.session;
         if host.drag.released
-            && let Some((source, Drag::Floating(surface))) = host.drag.active
+            && let Some(ActiveDrag {
+                window: source,
+                surface,
+                state: Drag::Floating(_),
+            }) = host.drag.active
         {
             self.drop_floating(
                 event_loop,
@@ -611,22 +655,24 @@ impl<A: HostApp> Driver<A> {
                 native_drop_target(host, source),
             );
         } else if host.drag.released
-            && let Some((source, Drag::Transfer(_))) = host.drag.active
+            && host.drag.is_transferable()
+            && let Some(active) = &host.drag.active
         {
             self.route_transfer(
                 event_loop,
                 PointerPhase::Up(PointerButton::Primary),
-                native_drop_target(host, source),
+                native_drop_target(host, active.window),
             );
             self.cancel_drag(event_loop);
         } else if host.drag.active.is_some()
             && (host.drag.released
                 || !host.drag_has_window()
-                || matches!(host.drag.active, Some((id, Drag::Attached { .. })) if host.windows.get(&id).and_then(|w| w.active)
-                .and_then(|surface| host.surfaces.get(&surface)).is_none_or(|(ui, _)| ui.tree.drag_session().is_none())))
+                || matches!(host.drag.active, Some(ActiveDrag { surface, state: Drag::Attached { .. }, .. })
+                    if host.surfaces.get(&surface).is_none_or(|(ui, _)| ui.tree.drag_session().is_none())))
         {
             self.cancel_drag(event_loop);
         }
+        self.drain_transferred_drag_events(event_loop);
         let host = &mut self.session;
         for (&id, window) in host
             .windows

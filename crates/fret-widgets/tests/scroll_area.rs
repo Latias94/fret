@@ -465,15 +465,9 @@ fn wheel_over_the_gutter_keyboard_and_accessibility_share_one_offset_and_no_empt
     let semantics = ui.tree.semantic_node(track).unwrap();
     assert_eq!(semantics.role, SemanticsRole::ScrollBar);
     assert_eq!(semantics.controls, [viewport]);
-    assert!(ui.widgets.run_semantic_action(
-        &mut ui.tree,
-        root,
-        SemanticActionRequest {
-            target: track,
-            action: SemanticsActions::SET_VALUE,
-            numeric: Some(105.0),
-        }
-    ));
+    let request =
+        SemanticActionRequest::new(&ui.tree, track, SemanticsActions::SET_VALUE, Some(105.0));
+    assert!(ui.widgets.run_semantic_action(&mut ui.tree, root, request));
     assert_eq!(ui.tree.scroll_offset(viewport)[1], 105.0);
 
     ui.resize_content(30.0);

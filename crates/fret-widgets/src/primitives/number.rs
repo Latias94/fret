@@ -1,5 +1,7 @@
 use fret_core::behaviors::Interaction;
-use fret_core::input::{CursorIcon, KeyStroke, PointerCapture};
+use fret_core::input::{
+    ControlKeys, CursorIcon, KeyStroke, Modifiers, PointerCapture, PointerLockCursor,
+};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNumeric};
 use fret_core::{
     ChangeSource, CueTrigger, EditMode, EditPhase, InputEvent, InputResponse, KeyCode,
@@ -13,9 +15,29 @@ use super::{Control, Widgets, emit};
 
 #[derive(Debug, Clone, Copy)]
 pub enum NumberRange {
-    Integer { min: i64, max: i64 },
-    Float { min: f64, max: f64 },
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    /// An integer range with either endpoint omitted.
+    IntegerBounds {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+    /// Nonfinite endpoints are treated as omitted.
+    Float {
+        min: f64,
+        max: f64,
+    },
 }
+
+pub(super) const NUMBER_KEYS: ControlKeys = ControlKeys::VERTICAL
+    .union(ControlKeys::PAGE)
+    .union(ControlKeys::EDGES)
+    .union(ControlKeys::ALT_UP)
+    .union(ControlKeys::ALT_DOWN);
+
+const MAX_NUMBER_EXPRESSION_BYTES: usize = 512;
 
 #[derive(Debug)]
 pub struct DragNumber {
@@ -32,6 +54,37 @@ pub struct NumberFormat {
     pub precision: Option<u8>,
     pub unit: Option<SmolStr>,
     pub step: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct NumberInteraction {
+    pub(super) fine_step: Option<(SeatId, i8)>,
+    relative_scrub: bool,
+}
+
+impl NumberInteraction {
+    fn arrow_value(
+        &mut self,
+        number: &DragNumber,
+        scale: f64,
+        direction: i8,
+        seat: SeatId,
+    ) -> UiValue {
+        let previous = self.fine_step.take();
+        let step = number.step_size();
+        if scale == 0.1 && (1.0..10.0).contains(&step) && matches!(number.value, UiValue::I64(_)) {
+            let increment = (step as i8) * direction;
+            let previous =
+                previous.filter(|&(owner, tenths)| owner == seat && tenths.signum() == direction);
+            let tenths = previous.map_or(0, |(_, tenths)| tenths) + increment;
+            if tenths.abs() < 10 {
+                self.fine_step = Some((seat, tenths));
+                return number.value.clone();
+            }
+            return number.value_after_delta(&number.value, f64::from(tenths / 10));
+        }
+        number.step_value(scale * f64::from(direction))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,14 +114,19 @@ pub(super) enum NumberMode {
         pointer: PointerId,
         hit: NodeId,
         travel: [f64; 2],
-        delta: f64,
     },
     Scrub {
         pointer: PointerId,
-        base: UiValue,
-        delta: f64,
+        scrub: NumberScrub,
     },
     Type,
+}
+
+#[derive(Debug)]
+pub(super) struct NumberScrub {
+    base: UiValue,
+    delta: f64,
+    relative: bool,
 }
 
 #[derive(Debug)]
@@ -87,6 +145,24 @@ struct NumberPreview {
 }
 
 impl Widgets {
+    /// Publishes scrub deltas for targets that resolve a shared gesture against their own baselines.
+    #[must_use]
+    pub(crate) fn set_number_relative_scrub(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+        relative: bool,
+    ) -> bool {
+        if !self.owns_tree(tree) || tree.kind(id).is_none() {
+            return false;
+        }
+        let Some(Control::Number(_, interaction)) = self.controls.get_mut(&id) else {
+            return false;
+        };
+        interaction.relative_scrub = relative;
+        true
+    }
+
     /// Exposes the current draft feedback for localization or custom presentation.
     pub fn number_feedback(&self, id: NodeId) -> impl Iterator<Item = &NumberFeedback> {
         static CONFLICT: NumberFeedback = NumberFeedback::Conflict;
@@ -112,10 +188,11 @@ impl Widgets {
         {
             return false;
         }
-        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+        let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id) else {
             return false;
         };
-        let next = number.step_value(increment);
+        interaction.fine_step = None;
+        let next = number.step_value(f64::from(increment));
         if next == number.value {
             return false;
         }
@@ -142,7 +219,12 @@ impl Widgets {
         stroke: &KeyStroke,
         seat: SeatId,
     ) -> bool {
-        if stroke.modifiers.shortcut()
+        use KeyCode::{Arrow, End, Home, PageDown, PageUp};
+        use NavDirection::{Down, Up};
+        let modifiers = stroke.modifiers;
+        if modifiers.ctrl
+            || modifiers.meta
+            || modifiers.alt && !matches!(stroke.key, Arrow(Up | Down))
             || tree.focused_for_seat(seat) != Some(id)
             || !matches!(tree.kind(id), Some(NodeKind::Text(_)))
             || tree.is_text_editing(id)
@@ -152,24 +234,23 @@ impl Widgets {
         {
             return false;
         }
-        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+        let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id) else {
             return false;
         };
-        use KeyCode::{Arrow, End, Home, PageDown, PageUp};
-        use NavDirection::{Down, Up};
-        use NumberRange::{Float, Integer};
-        let value = match (&stroke.key, number.range) {
-            (Arrow(Up), _) => number.step_value(1),
-            (Arrow(Down), _) => number.step_value(-1),
-            (PageUp, _) => number.step_value(10),
-            (PageDown, _) => number.step_value(-10),
-            (Home, Integer { min, .. }) => UiValue::I64(min),
-            (End, Integer { max, .. }) => UiValue::I64(max),
-            (Home, Float { min, .. }) => UiValue::F64(min),
-            (End, Float { max, .. }) => UiValue::F64(max),
+        if !matches!(stroke.key, Arrow(Up | Down)) {
+            interaction.fine_step = None;
+        }
+        let value = match stroke.key {
+            Arrow(Up | Down) => {
+                let direction = if stroke.key == Arrow(Up) { 1 } else { -1 };
+                Some(interaction.arrow_value(number, precision_scale(modifiers), direction, seat))
+            }
+            PageUp => Some(number.step_value(10.0)),
+            PageDown => Some(number.step_value(-10.0)),
+            Home | End => number.range.endpoint(stroke.key == End),
             _ => return false,
         };
-        if value != number.value {
+        if let Some(value) = value.filter(|value| *value != number.value) {
             let source = tree.active_input_device_for_seat(seat).source();
             number.value = value;
             number.show(tree, id);
@@ -194,11 +275,12 @@ impl Widgets {
             None
         };
         let draft = self.number_drafts.remove(&id);
-        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+        let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id) else {
             return;
         };
-        if let Some(NumberMode::Scrub { base, .. }) = mode {
-            number.cancel_scrub(tree, id, base, source);
+        interaction.fine_step = None;
+        if let Some(NumberMode::Scrub { scrub, .. }) = mode {
+            number.cancel_scrub(tree, id, scrub, source);
         }
         if let Some(draft) = draft {
             let _ = tree.cancel_text_editing(id);
@@ -258,7 +340,7 @@ impl Widgets {
     }
 
     pub(super) fn update_number_semantics(&self, tree: &mut UiTree, id: NodeId) {
-        if let Some(Control::Number(number)) = self.controls.get(&id) {
+        if let Some(Control::Number(number, _)) = self.controls.get(&id) {
             let value = self
                 .number_drafts
                 .get(&id)
@@ -307,7 +389,7 @@ impl Widgets {
         id: NodeId,
         value: UiValue,
     ) -> bool {
-        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+        let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id) else {
             return false;
         };
         if !matches!(tree.kind(id), Some(NodeKind::Text(_)))
@@ -323,6 +405,9 @@ impl Widgets {
             };
             value
         };
+        if number.value != display {
+            interaction.fine_step = None;
+        }
         if let Some(draft) = self.number_drafts.get_mut(&id) {
             let changed = match draft.preview() {
                 Some(preview) => preview
@@ -363,7 +448,7 @@ impl Widgets {
         let Some(draft) = self.number_drafts.get_mut(&id) else {
             return false;
         };
-        let Some(Control::Number(number)) = self.controls.get(&id) else {
+        let Some(Control::Number(number, _)) = self.controls.get(&id) else {
             return false;
         };
         let Some(preview) = draft.live.as_mut() else {
@@ -394,7 +479,7 @@ impl Widgets {
         let target = response.target;
         let mut finished = None;
         if let Some((id, mode)) = self.number.take()
-            && let Some(Control::Number(number)) = self.controls.get_mut(&id)
+            && let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id)
         {
             let read_only = tree
                 .semantic_flags(id)
@@ -405,7 +490,6 @@ impl Widgets {
                     pointer,
                     hit,
                     mut travel,
-                    mut delta,
                 } => {
                     let capture = tree.pointer_capture(pointer);
                     if matches!(event, PointerUp { id, button: PointerButton::Primary, .. } if *id == pointer)
@@ -427,51 +511,59 @@ impl Widgets {
                     } = event
                         && *moving == pointer
                     {
-                        for (acc, step) in travel.iter_mut().zip(step) {
+                        let previous = travel;
+                        let step = step.map(|step| {
                             if step.is_finite() {
-                                *acc += f64::from(*step);
+                                f64::from(step)
+                            } else {
+                                0.0
                             }
-                        }
-                        if step[0].is_finite() {
-                            delta += scrub_motion(tree, step[0]);
+                        });
+                        for (acc, step) in travel.iter_mut().zip(step) {
+                            *acc += step;
                         }
                         let distance = travel[0].hypot(travel[1]);
+                        let slop = f64::from(tree.gesture_slop(pointer));
                         let locked = !self.number_drafts.contains_key(&id)
                             && distance > 0.0
-                            && distance >= f64::from(tree.gesture_slop(pointer))
-                            && tree.capture_controller_edit_pointer(PointerCapture {
-                                id: pointer,
-                                button: PointerButton::Primary,
-                                target: id,
-                                pointer_lock: pointer == PointerId::Mouse,
-                                cancel_on_escape: true,
-                            });
+                            && distance >= slop
+                            && tree.capture_controller_edit_pointer_with_cursor(
+                                PointerCapture {
+                                    id: pointer,
+                                    button: PointerButton::Primary,
+                                    target: id,
+                                    pointer_lock: pointer == PointerId::Mouse,
+                                    cancel_on_escape: true,
+                                },
+                                PointerLockCursor::Visible,
+                            );
                         if locked {
-                            let base = number.value.clone();
-                            let origin = number.scrub_edit(&base, 0.0);
+                            interaction.fine_step = None;
+                            let mut scrub = NumberScrub {
+                                base: number.value.clone(),
+                                delta: 0.0,
+                                relative: interaction.relative_scrub,
+                            };
+                            let begin = number.scrub_edit(&scrub);
                             emit(
                                 tree,
                                 id,
                                 number.path,
-                                origin.clone(),
+                                begin.clone(),
                                 EditPhase::Begin,
                                 source,
                             );
-                            number.preview_scrub(tree, id, &base, delta, origin, source);
-                            tree.node_mut(id)
-                                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grabbing)))
-                                .unwrap_or_default();
-                            Some(NumberMode::Scrub {
-                                pointer,
-                                base,
-                                delta,
-                            })
+                            if distance > slop {
+                                scrub.delta = scrub_crossing_remainder(previous, step, slop)
+                                    * precision_scale(tree.input_modifiers());
+                                number.preview_scrub(tree, id, &scrub, begin, source);
+                            }
+                            Some(NumberMode::Scrub { pointer, scrub })
                         } else {
                             Some(NumberMode::Press {
                                 pointer,
                                 hit,
                                 travel,
-                                delta,
                             })
                         }
                     } else {
@@ -479,15 +571,10 @@ impl Widgets {
                             pointer,
                             hit,
                             travel,
-                            delta,
                         })
                     }
                 }
-                NumberMode::Scrub {
-                    pointer,
-                    base,
-                    mut delta,
-                } => {
+                NumberMode::Scrub { pointer, mut scrub } => {
                     let release = matches!(event, PointerUp { id, button: PointerButton::Primary, .. } if *id == pointer)
                         && target == Some(id);
                     if release
@@ -496,7 +583,7 @@ impl Widgets {
                             .is_some_and(|capture| capture.target == id)
                     {
                         if release && !read_only {
-                            let mode = number.scrub_edit(&base, delta);
+                            let mode = number.scrub_edit(&scrub);
                             emit(
                                 tree,
                                 id,
@@ -505,11 +592,8 @@ impl Widgets {
                                 EditPhase::Commit,
                                 pointer.source(),
                             );
-                            tree.node_mut(id)
-                                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
-                                .unwrap_or_default();
                         } else {
-                            number.cancel_scrub(tree, id, base, pointer.source());
+                            number.cancel_scrub(tree, id, scrub, pointer.source());
                         }
                         None
                     } else {
@@ -522,22 +606,11 @@ impl Widgets {
                             && dx.is_finite()
                             && !read_only
                         {
-                            let previous = number.scrub_edit(&base, delta);
-                            delta += scrub_motion(tree, *dx);
-                            number.preview_scrub(
-                                tree,
-                                id,
-                                &base,
-                                delta,
-                                previous,
-                                pointer.source(),
-                            );
+                            let previous = number.scrub_edit(&scrub);
+                            scrub.delta += f64::from(*dx) * precision_scale(tree.input_modifiers());
+                            number.preview_scrub(tree, id, &scrub, previous, pointer.source());
                         }
-                        Some(NumberMode::Scrub {
-                            pointer,
-                            base,
-                            delta,
-                        })
+                        Some(NumberMode::Scrub { pointer, scrub })
                     }
                 }
                 NumberMode::Type => {
@@ -565,26 +638,27 @@ impl Widgets {
                 Some(super::Target::NumberHandle(id)) => *id,
                 _ => hit,
             }
-            && matches!(self.controls.get(&id), Some(Control::Number(_)))
+            && let Some(Control::Number(_, interaction)) = self.controls.get_mut(&id)
             && matches!(tree.kind(id), Some(NodeKind::Text(_)))
             && tree.can_interact_in(tree.interaction_root(id), id, Interaction::Edit)
             && tree
                 .pointer_capture(*pointer)
                 .is_some_and(|capture| capture.target == hit)
         {
+            interaction.fine_step = None;
             self.number = Some((
                 id,
                 NumberMode::Press {
                     pointer: *pointer,
                     hit,
                     travel: [0.0; 2],
-                    delta: 0.0,
                 },
             ));
         } else if let Some(id) = activation.filter(|&id| Some(id) != finished)
-            && matches!(self.controls.get(&id), Some(Control::Number(_)))
+            && let Some(Control::Number(_, interaction)) = self.controls.get_mut(&id)
             && matches!(tree.kind(id), Some(NodeKind::Text(_)))
         {
+            interaction.fine_step = None;
             self.number =
                 start_number_typing(tree, id, &mut self.number_drafts).map(|mode| (id, mode));
             response.consumed |= self.number.is_some();
@@ -601,7 +675,7 @@ impl Widgets {
         {
             return;
         }
-        if let Some(Control::Number(number)) = self.controls.get(&id)
+        if let Some(Control::Number(number, _)) = self.controls.get(&id)
             && let Some(draft) = self.number_drafts.get_mut(&id)
             && let Some(NodeKind::Text(text)) = tree.kind(id)
         {
@@ -634,7 +708,7 @@ impl Widgets {
                 || !in_edit
                     && response.target == Some(id)
                     && matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Enter && !stroke.modifiers.shortcut()));
-        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+        let Some(Control::Number(number, _)) = self.controls.get_mut(&id) else {
             return None;
         };
         if !composing
@@ -698,6 +772,17 @@ impl Widgets {
                 None
             }
             result => {
+                if !in_edit && !confirm && result.is_err() && draft.live.take().is_some() {
+                    emit(
+                        tree,
+                        id,
+                        number.path,
+                        EditMode::Absolute(number.value.clone()),
+                        EditPhase::Cancel,
+                        source,
+                    );
+                    number.semantics(tree, id, &number.value);
+                }
                 draft.update(tree, id, number, result, source, feedback);
                 if !in_edit && confirm {
                     tree.set_text_editing(id, true);
@@ -708,9 +793,7 @@ impl Widgets {
                 if tree.is_text_editing(id) {
                     Some(NumberMode::Type)
                 } else {
-                    tree.node_mut(id)
-                        .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
-                        .unwrap_or_default();
+                    set_scrub_cursor(tree, id);
                     None
                 }
             }
@@ -718,47 +801,90 @@ impl Widgets {
     }
 }
 
+enum NumberLimits {
+    Integer { min: i64, max: i64 },
+    Float { min: f64, max: f64 },
+}
+
 impl NumberRange {
+    /// Constructs an integer range with optional endpoints.
+    pub fn integer(min: Option<i64>, max: Option<i64>) -> Self {
+        match (min, max) {
+            (Some(min), Some(max)) => Self::Integer { min, max },
+            _ => Self::IntegerBounds { min, max },
+        }
+    }
+
+    /// Constructs a float range with optional finite endpoints.
+    pub fn float(min: Option<f64>, max: Option<f64>) -> Self {
+        Self::Float {
+            min: min.unwrap_or(f64::NEG_INFINITY),
+            max: max.unwrap_or(f64::INFINITY),
+        }
+    }
+
     pub(super) fn normalized(self) -> Self {
         match self {
-            Self::Integer { min, max } => Self::Integer {
+            Self::Integer { min, max }
+            | Self::IntegerBounds {
+                min: Some(min),
+                max: Some(max),
+            } => Self::Integer {
                 min: min.min(max),
                 max: min.max(max),
             },
+            Self::Float { min, max } if min.is_finite() && max.is_finite() && min > max => {
+                Self::Float { min: max, max: min }
+            }
+            Self::Float { min, max } => Self::float(
+                min.is_finite().then_some(min),
+                max.is_finite().then_some(max),
+            ),
+            _ => self,
+        }
+    }
+
+    fn endpoint(self, upper: bool) -> Option<UiValue> {
+        match self {
+            Self::Integer { min, max } => Some(UiValue::I64(if upper { max } else { min })),
+            Self::IntegerBounds { min, max } => (if upper { max } else { min }).map(UiValue::I64),
             Self::Float { min, max } => {
-                let min = if min.is_nan() {
-                    f64::MIN
-                } else {
-                    min.clamp(f64::MIN, f64::MAX)
-                };
-                let max = if max.is_nan() {
-                    f64::MAX
-                } else {
-                    max.clamp(f64::MIN, f64::MAX)
-                };
-                Self::Float {
-                    min: min.min(max),
-                    max: min.max(max),
-                }
+                let value = if upper { max } else { min };
+                value.is_finite().then_some(UiValue::F64(value))
             }
         }
     }
 
-    pub(super) fn zero(self) -> UiValue {
+    // Clamp values and project numeric semantics within the scalar type's finite domain.
+    fn limits(self) -> NumberLimits {
         match self {
-            Self::Integer { min, max } => UiValue::I64(0.clamp(min, max)),
-            Self::Float { min, max } => UiValue::F64(0.0_f64.clamp(min, max)),
+            Self::Integer { min, max } => NumberLimits::Integer { min, max },
+            Self::IntegerBounds { min, max } => NumberLimits::Integer {
+                min: min.unwrap_or(i64::MIN),
+                max: max.unwrap_or(i64::MAX),
+            },
+            Self::Float { min, max } => NumberLimits::Float {
+                min: min.max(f64::MIN),
+                max: max.min(f64::MAX),
+            },
+        }
+    }
+
+    pub(super) fn zero(self) -> UiValue {
+        match self.limits() {
+            NumberLimits::Integer { min, max } => UiValue::I64(0.clamp(min, max)),
+            NumberLimits::Float { min, max } => UiValue::F64(0.0_f64.clamp(min, max)),
         }
     }
 }
 
 impl DragNumber {
     fn semantics(&self, tree: &mut UiTree, id: NodeId, value: &UiValue) {
-        let numeric = match (self.range, value) {
-            (NumberRange::Integer { min, max }, UiValue::I64(value)) => {
+        let numeric = match (self.range.limits(), value) {
+            (NumberLimits::Integer { min, max }, UiValue::I64(value)) => {
                 Some((*value as f64, min as f64, max as f64))
             }
-            (NumberRange::Float { min, max }, UiValue::F64(value)) => Some((*value, min, max)),
+            (NumberLimits::Float { min, max }, UiValue::F64(value)) => Some((*value, min, max)),
             _ => None,
         };
         let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
@@ -804,8 +930,8 @@ impl DragNumber {
         }
     }
     pub(super) fn coerce(&self, value: &UiValue) -> Option<UiValue> {
-        use NumberRange::{Float, Integer};
-        Some(match (self.range, value) {
+        use NumberLimits::{Float, Integer};
+        Some(match (self.range.limits(), value) {
             (Integer { min, max }, UiValue::I64(value)) => UiValue::I64((*value).clamp(min, max)),
             (Integer { min, max }, UiValue::F64(value)) if value.is_finite() => {
                 UiValue::I64((value.round() as i64).clamp(min, max))
@@ -821,6 +947,12 @@ impl DragNumber {
     }
 
     fn parse(&self, text: &str) -> Result<UiValue, NumberFeedback> {
+        if text.len() > MAX_NUMBER_EXPRESSION_BYTES {
+            return Err(match self.range {
+                NumberRange::Float { .. } => NumberFeedback::InvalidNumber,
+                _ => NumberFeedback::InvalidInteger,
+            });
+        }
         let text = text.trim();
         let text = self
             .format
@@ -828,46 +960,45 @@ impl DragNumber {
             .as_deref()
             .and_then(|unit| text.strip_suffix(unit))
             .map_or(text, str::trim_end);
-        match self.range {
-            NumberRange::Integer { min, max } => {
-                use std::num::IntErrorKind::{NegOverflow, PosOverflow};
-                match text.parse::<i64>() {
-                    Ok(value) if value < min => Err(NumberFeedback::Minimum(UiValue::I64(min))),
-                    Ok(value) if value > max => Err(NumberFeedback::Maximum(UiValue::I64(max))),
-                    Ok(value) => Ok(UiValue::I64(value)),
-                    Err(error) if *error.kind() == NegOverflow => {
-                        Err(NumberFeedback::Minimum(UiValue::I64(min)))
-                    }
-                    Err(error) if *error.kind() == PosOverflow => {
-                        Err(NumberFeedback::Maximum(UiValue::I64(max)))
-                    }
-                    Err(_) => Err(NumberFeedback::InvalidInteger),
+        match self.range.limits() {
+            NumberLimits::Integer { min, max } => {
+                let Some(ArithmeticValue::Integer(Fraction {
+                    numerator,
+                    denominator: 1,
+                })) = Arithmetic::evaluate(text, true)
+                else {
+                    return Err(NumberFeedback::InvalidInteger);
+                };
+                if numerator < i128::from(min) {
+                    Err(NumberFeedback::Minimum(UiValue::I64(min)))
+                } else if numerator > i128::from(max) {
+                    Err(NumberFeedback::Maximum(UiValue::I64(max)))
+                } else {
+                    Ok(UiValue::I64(numerator as i64))
                 }
             }
-            NumberRange::Float { min, max } => match text.parse::<f64>() {
-                Ok(value) if value.is_finite() && value < min => {
+            NumberLimits::Float { min, max } => {
+                let Some(ArithmeticValue::Float(value)) = Arithmetic::evaluate(text, false) else {
+                    return Err(NumberFeedback::InvalidNumber);
+                };
+                if value < min {
                     Err(NumberFeedback::Minimum(UiValue::F64(min)))
-                }
-                Ok(value) if value.is_finite() && value > max => {
+                } else if value > max {
                     Err(NumberFeedback::Maximum(UiValue::F64(max)))
+                } else {
+                    Ok(UiValue::F64(value))
                 }
-                Ok(value) if value.is_finite() => Ok(UiValue::F64(value)),
-                _ => Err(NumberFeedback::InvalidNumber),
-            },
+            }
         }
     }
 
     fn scrub_delta(&self, delta: f64) -> f64 {
-        let delta = delta
+        delta
             * f64::from(if self.speed.is_finite() {
                 self.speed
             } else {
                 0.0
-            });
-        match self.range {
-            NumberRange::Integer { .. } => delta.round(),
-            NumberRange::Float { .. } => delta,
-        }
+            })
     }
 
     fn step_size(&self) -> f64 {
@@ -879,16 +1010,16 @@ impl DragNumber {
             return 0.0;
         }
         match self.range {
-            NumberRange::Integer { .. } => speed.round().max(1.0),
             NumberRange::Float { .. } => speed,
+            _ => speed.round().max(1.0),
         }
     }
 
-    pub(super) fn step_value(&self, steps: i32) -> UiValue {
+    pub(super) fn step_value(&self, steps: f64) -> UiValue {
         if self.value == UiValue::Null {
             return UiValue::Null;
         }
-        self.value_after_delta(&self.value, self.step_size() * f64::from(steps))
+        self.value_after_delta(&self.value, self.step_size() * steps)
     }
 
     pub(super) fn scrub_value(&self, base: &UiValue, delta: f64) -> UiValue {
@@ -896,23 +1027,29 @@ impl DragNumber {
     }
 
     fn value_after_delta(&self, base: &UiValue, increment: f64) -> UiValue {
-        match (self.range, base) {
-            (NumberRange::Integer { min, max }, UiValue::I64(base)) => {
-                let value = i128::from(*base).saturating_add(increment as i128);
+        match (self.range.limits(), base) {
+            (NumberLimits::Integer { min, max }, UiValue::I64(base)) => {
+                let value = i128::from(*base).saturating_add(increment.round() as i128);
                 UiValue::I64(value.clamp(i128::from(min), i128::from(max)) as i64)
             }
-            (NumberRange::Float { min, max }, UiValue::F64(base)) => {
+            (NumberLimits::Float { min, max }, UiValue::F64(base)) => {
                 UiValue::F64((base + increment).clamp(min, max))
             }
             _ => self.range.zero(),
         }
     }
 
-    fn scrub_edit(&self, base: &UiValue, delta: f64) -> EditMode {
-        if *base == UiValue::Null {
-            EditMode::RelativeDelta(self.scrub_delta(delta))
+    fn scrub_edit(&self, scrub: &NumberScrub) -> EditMode {
+        if scrub.relative || scrub.base == UiValue::Null {
+            let delta = self.scrub_delta(scrub.delta);
+            EditMode::RelativeDelta(match self.range {
+                NumberRange::Float { .. } => delta,
+                _ => delta.round(),
+            })
+        } else if scrub.delta == 0.0 {
+            EditMode::Absolute(scrub.base.clone())
         } else {
-            EditMode::Absolute(self.scrub_value(base, delta))
+            EditMode::Absolute(self.scrub_value(&scrub.base, scrub.delta))
         }
     }
 
@@ -920,44 +1057,69 @@ impl DragNumber {
         &mut self,
         tree: &mut UiTree,
         id: NodeId,
-        base: &UiValue,
-        delta: f64,
+        scrub: &NumberScrub,
         previous: EditMode,
         source: ChangeSource,
     ) {
-        let mode = self.scrub_edit(base, delta);
+        let mode = self.scrub_edit(scrub);
         if mode == previous {
             return;
         }
-        if let EditMode::Absolute(value) = &mode {
-            self.value = value.clone();
-            self.show(tree, id);
+        if scrub.base != UiValue::Null {
+            let value = self.scrub_value(&scrub.base, scrub.delta);
+            if value != self.value {
+                self.value = value;
+                self.show(tree, id);
+            }
         }
         emit(tree, id, self.path, mode, EditPhase::Live, source);
         control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
     }
 
-    fn cancel_scrub(&mut self, tree: &mut UiTree, id: NodeId, base: UiValue, source: ChangeSource) {
-        let mode = self.scrub_edit(&base, 0.0);
-        self.value = base;
-        if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
-            self.show(tree, id);
-            tree.node_mut(id)
-                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
-                .unwrap_or_default();
-        }
+    fn cancel_scrub(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        mut scrub: NumberScrub,
+        source: ChangeSource,
+    ) {
+        scrub.delta = 0.0;
+        let mode = self.scrub_edit(&scrub);
+        self.value = scrub.base;
+        self.show(tree, id);
         emit(tree, id, self.path, mode, EditPhase::Cancel, source);
     }
 }
 
-fn scrub_motion(tree: &UiTree, dx: f32) -> f64 {
-    let modifiers = tree.input_modifiers();
-    let scale = match (modifiers.shift, modifiers.alt) {
+/// Horizontal travel after the current motion segment exits the circular gesture slop.
+fn scrub_crossing_remainder([x, y]: [f64; 2], [dx, dy]: [f64; 2], slop: f64) -> f64 {
+    let step_length_squared = dx * dx + dy * dy;
+    let inside = slop * slop - x * x - y * y;
+    if step_length_squared == 0.0 || inside < 0.0 {
+        return dx;
+    }
+    let dot = x * dx + y * dy;
+    let intersection =
+        ((dot * dot + step_length_squared * inside).sqrt() - dot) / step_length_squared;
+    dx * (1.0 - intersection.clamp(0.0, 1.0))
+}
+
+fn precision_scale(modifiers: Modifiers) -> f64 {
+    match (modifiers.shift, modifiers.alt) {
         (true, false) => 0.1,
         (false, true) => 10.0,
         _ => 1.0,
-    };
-    f64::from(dx) * scale
+    }
+}
+
+pub(super) fn set_scrub_cursor(tree: &mut UiTree, id: NodeId) {
+    let cursor = tree
+        .style(id)
+        .filter(|style| style.cursor.is_none())
+        .map(|_| CursorIcon::EwResize);
+    let _ = tree
+        .node_mut(id)
+        .and_then(|mut node| node.set_cursor(cursor));
 }
 
 fn start_number_typing(
@@ -1075,10 +1237,182 @@ impl NumberDraft {
         self.conflict = false;
         self.publish(tree, id, label);
         if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
-            tree.node_mut(id)
-                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
-                .unwrap_or_default();
+            set_scrub_cursor(tree, id);
         }
+    }
+}
+
+struct Arithmetic<'a> {
+    rest: &'a str,
+    integer: bool,
+}
+
+impl<'a> Arithmetic<'a> {
+    fn evaluate(text: &'a str, integer: bool) -> Option<ArithmeticValue> {
+        const MAX_DEPTH: u8 = 32;
+        let mut parser = Self {
+            rest: text,
+            integer,
+        };
+        let value = parser.expression(0, MAX_DEPTH)?;
+        parser.rest.is_empty().then_some(value)
+    }
+
+    fn expression(&mut self, min_precedence: u8, budget: u8) -> Option<ArithmeticValue> {
+        let budget = budget.checked_sub(1)?;
+        let mut value = match self.rest.as_bytes().first().copied()? {
+            sign @ (b'+' | b'-') => {
+                self.rest = self.rest[1..].trim_start();
+                let value = self.expression(3, budget)?;
+                if sign == b'-' { value.negate()? } else { value }
+            }
+            b'(' => {
+                self.rest = self.rest[1..].trim_start();
+                let value = self.expression(0, budget)?;
+                self.rest = self.rest.strip_prefix(')')?.trim_start();
+                value
+            }
+            _ => self.literal()?,
+        };
+        while let Some(op) = self.rest.as_bytes().first().copied() {
+            let precedence = match op {
+                b'+' | b'-' => 1,
+                b'*' | b'/' => 2,
+                _ => break,
+            };
+            if precedence < min_precedence {
+                break;
+            }
+            self.rest = self.rest[1..].trim_start();
+            let rhs = self.expression(precedence + 1, budget)?;
+            value = value.apply(op, rhs)?;
+        }
+        Some(value)
+    }
+
+    fn literal(&mut self) -> Option<ArithmeticValue> {
+        let digits = |text: &'a str| text.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        let whole = digits(self.rest);
+        let mut tail = whole.strip_prefix('.').map_or(whole, digits);
+        if let Some(exp) = tail.strip_prefix(['e', 'E']) {
+            tail = digits(exp.strip_prefix(['+', '-']).unwrap_or(exp));
+        }
+        let literal = &self.rest[..self.rest.len() - tail.len()];
+        self.rest = tail.trim_start();
+        if self.integer {
+            Fraction::parse(literal).map(ArithmeticValue::Integer)
+        } else {
+            let value: f64 = literal.parse().ok()?;
+            value.is_finite().then_some(ArithmeticValue::Float(value))
+        }
+    }
+}
+
+enum ArithmeticValue {
+    Integer(Fraction),
+    Float(f64),
+}
+
+impl ArithmeticValue {
+    fn negate(self) -> Option<Self> {
+        Some(match self {
+            Self::Integer(mut value) => {
+                value.numerator = value.numerator.checked_neg()?;
+                Self::Integer(value)
+            }
+            Self::Float(value) => Self::Float(-value),
+        })
+    }
+
+    fn apply(self, op: u8, rhs: Self) -> Option<Self> {
+        match (self, rhs) {
+            (Self::Integer(left), Self::Integer(right)) => left.apply(op, right).map(Self::Integer),
+            (Self::Float(left), Self::Float(right)) => {
+                let result = match op {
+                    b'+' => left + right,
+                    b'-' => left - right,
+                    b'*' => left * right,
+                    b'/' if right != 0.0 => left / right,
+                    _ => return None,
+                };
+                result.is_finite().then_some(Self::Float(result))
+            }
+            _ => None,
+        }
+    }
+}
+
+// Integer controls retain exact i64 values even when an intermediate value is fractional.
+struct Fraction {
+    numerator: i128,
+    denominator: i128,
+}
+
+impl Fraction {
+    fn parse(literal: &str) -> Option<Self> {
+        let (whole, digits) = literal.split_once('.').unwrap_or((literal, ""));
+        if whole.is_empty() && digits.is_empty() {
+            return None;
+        }
+        let digits = digits.trim_end_matches('0');
+        let whole = if whole.is_empty() {
+            0i128
+        } else {
+            whole.parse().ok()?
+        };
+        let fraction = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().ok()?
+        };
+        let denominator = 10i128.checked_pow(digits.len() as u32)?;
+        Self::reduce(
+            whole.checked_mul(denominator)?.checked_add(fraction)?,
+            denominator,
+        )
+    }
+
+    fn apply(self, op: u8, rhs: Self) -> Option<Self> {
+        let (numerator, denominator) = match op {
+            b'+' | b'-' => {
+                let left = self.numerator.checked_mul(rhs.denominator)?;
+                let right = rhs.numerator.checked_mul(self.denominator)?;
+                let numerator = if op == b'+' {
+                    left.checked_add(right)?
+                } else {
+                    left.checked_sub(right)?
+                };
+                (numerator, self.denominator.checked_mul(rhs.denominator)?)
+            }
+            b'*' => (
+                self.numerator.checked_mul(rhs.numerator)?,
+                self.denominator.checked_mul(rhs.denominator)?,
+            ),
+            b'/' => (
+                self.numerator.checked_mul(rhs.denominator)?,
+                self.denominator.checked_mul(rhs.numerator)?,
+            ),
+            _ => return None,
+        };
+        Self::reduce(numerator, denominator)
+    }
+
+    fn reduce(mut numerator: i128, mut denominator: i128) -> Option<Self> {
+        if denominator == 0 {
+            return None;
+        }
+        if denominator < 0 {
+            numerator = numerator.checked_neg()?;
+            denominator = denominator.checked_neg()?;
+        }
+        let (mut divisor, mut remainder) = (denominator, numerator.rem_euclid(denominator));
+        while remainder != 0 {
+            (divisor, remainder) = (remainder, divisor % remainder);
+        }
+        Some(Self {
+            numerator: numerator / divisor,
+            denominator: denominator / divisor,
+        })
     }
 }
 

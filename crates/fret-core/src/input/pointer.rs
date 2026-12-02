@@ -1,10 +1,10 @@
 use crate::EventKind;
-use std::sync::Arc;
 
 use super::{
     ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, CueTrigger, GestureSlop,
     HoverTracking, InputFilters, InputPath, InputResponse, PointerButton, PointerCapture,
-    PointerId, PointerInput, PointerPhase, ScrollPhase, capture::TouchScroll, take_by,
+    PointerId, PointerInput, PointerLockCursor, PointerPhase, ScrollPhase, capture::TouchScroll,
+    take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -16,6 +16,9 @@ impl UiTree {
     accessors! {
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
+        /// Whether an active lock for this pointer asks the platform to hide the cursor.
+        pub fn pointer_lock_hides_cursor(&self, id: PointerId) -> bool = self.capture(id)
+            .is_some_and(|capture| capture.spec.pointer_lock && capture.lock_cursor == PointerLockCursor::Hidden);
         /// Consecutive click count on the active implicit press for this pointer.
         pub fn pointer_press_count(&self, id: PointerId) -> Option<u8> = Some(self.capture(id)?.press?.count);
         /// Sets the logical-pixel travel required to begin drag and scrub gestures.
@@ -34,22 +37,37 @@ impl UiTree {
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     #[must_use]
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, CaptureMode::Pointer)
+        self.capture_pointer_with_intent(spec, CaptureMode::Pointer, PointerLockCursor::Hidden)
     }
 
     /// Claims the pointer for an edit gesture that ends when the target becomes read-only.
     #[must_use]
     pub fn capture_edit_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, CaptureMode::BoundEdit)
+        self.capture_pointer_with_intent(spec, CaptureMode::BoundEdit, PointerLockCursor::Hidden)
     }
 
     /// Claims an edit gesture whose controller publishes its terminal action after capture ends.
     #[must_use]
     pub fn capture_controller_edit_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, CaptureMode::ControllerEdit)
+        self.capture_controller_edit_pointer_with_cursor(spec, PointerLockCursor::Hidden)
     }
 
-    fn capture_pointer_with_intent(&mut self, spec: PointerCapture, mode: CaptureMode) -> bool {
+    /// Claims a controller edit gesture with an explicit cursor policy for pointer lock.
+    #[must_use]
+    pub fn capture_controller_edit_pointer_with_cursor(
+        &mut self,
+        spec: PointerCapture,
+        lock_cursor: PointerLockCursor,
+    ) -> bool {
+        self.capture_pointer_with_intent(spec, CaptureMode::ControllerEdit, lock_cursor)
+    }
+
+    fn capture_pointer_with_intent(
+        &mut self,
+        spec: PointerCapture,
+        mode: CaptureMode,
+        lock_cursor: PointerLockCursor,
+    ) -> bool {
         let surface = self.interaction_root(spec.target);
         if self.pointer_drag(spec.id).is_some()
             || self.capture(spec.id).is_some_and(|capture| {
@@ -80,6 +98,7 @@ impl UiTree {
                 press: None,
                 touch_scroll: None,
                 mode,
+                lock_cursor,
             }),
         );
         true
@@ -200,7 +219,7 @@ impl UiTree {
         }
     }
     pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
-        let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
+        let drag = self.pointer_drag(id).is_some() && self.cancel_drag();
         let target = self.set_capture(id, None).map(|c| {
             self.retire_button(id, c.spec.button);
             if matches!(c.touch_scroll, Some(TouchScroll::Active(_))) {
@@ -273,6 +292,7 @@ impl UiTree {
     pub(crate) fn remove_subtree_input(&mut self, root: NodeId) {
         if self.input.drag_preview == Some(root) {
             self.input.drag_preview = None;
+            self.cancel_drag();
         }
         self.cancel_target_input(root, true);
     }
@@ -281,7 +301,7 @@ impl UiTree {
             if let Some(surface) = self.drag_surface() {
                 let blocked = |id| !self.can_interact_in(surface, id, Interaction::Pointer);
                 if !self.is_available(surface) || self.drag_session().and_then(|drag| self.local_drag_source(drag)).is_some_and(blocked) {
-                    self.end_drag(true);
+                    self.cancel_drag();
                 } else if self.drag_over().is_some_and(|(id, _)| blocked(id)) {
                     self.set_drag_over(None);
                 }
@@ -299,22 +319,16 @@ impl UiTree {
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
         let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
-        if subtree {
-            let mut lifetimes = std::mem::take(&mut self.input.drag_lifetimes);
-            lifetimes.retain(|&id, lifetime| !matches(self, id) && Arc::weak_count(lifetime) > 0);
-            self.input.drag_lifetimes = lifetimes;
-        } else {
-            self.input.drag_lifetimes.remove(&root);
-        }
         let source = self
             .drag_session()
             .and_then(|drag| self.local_drag_source(drag));
         let over = self.drag_over().is_some_and(|(id, _)| matches(self, id));
         if source.is_some_and(|id| matches(self, id)) {
-            self.end_drag(true);
+            self.cancel_drag();
         } else if over {
             self.set_drag_over(None);
         }
+        self.retire_drag_sources(root, subtree);
         self.cancel_captures(|tree, c| matches(tree, c.spec.target), false);
         self.clear_file_hover_in(matches);
         self.clear_hovers(Some(root));
@@ -379,11 +393,8 @@ impl UiTree {
         if track_position {
             self.remember_pointer(root, id, point, filters.hit.is_some());
         }
-        if self
-            .pointer_drag(id)
-            .is_some_and(|drag| drag.lifetime.strong_count() == 0)
-        {
-            self.end_drag(true);
+        if self.pointer_drag(id).is_some_and(|drag| !drag.is_live()) {
+            self.cancel_drag();
         }
         if matches!(phase, Down(button) if button != PointerButton::Primary) {
             self.break_click_sequence_in(root);
@@ -594,6 +605,7 @@ impl UiTree {
                             press: None,
                             touch_scroll: Some(TouchScroll::Pending { start: point }),
                             mode: CaptureMode::Pointer,
+                            lock_cursor: PointerLockCursor::Hidden,
                         }),
                     );
                 }
@@ -664,8 +676,7 @@ impl UiTree {
             } else {
                 self.blur_pointer_focus(root);
             }
-            if capture.is_none()
-                && (viewport_owner.is_none() || self.input.drag_sources.contains_key(&target))
+            if capture.is_none() && (viewport_owner.is_none() || self.drag_source(target).is_some())
             {
                 if touch {
                     for &id in path.iter() {
@@ -689,6 +700,7 @@ impl UiTree {
                         press: Some(press),
                         touch_scroll: None,
                         mode: CaptureMode::Pointer,
+                        lock_cursor: PointerLockCursor::Hidden,
                     }),
                 );
                 self.start_text_selection(

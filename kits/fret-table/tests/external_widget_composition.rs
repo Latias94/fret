@@ -209,15 +209,8 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     assert!(ui.tree.pseudo_state(toggle).contains(PseudoState::CHECKED));
     assert_eq!(ui.tree.focused(), Some(toggle));
     let root = ui.root();
-    assert!(!number.semantic_action(
-        &mut ui.tree,
-        root,
-        SemanticActionRequest {
-            target: toggle,
-            action: SemanticsActions::ACTIVATE,
-            numeric: None,
-        }
-    ));
+    let request = SemanticActionRequest::new(&ui.tree, toggle, SemanticsActions::ACTIVATE, None);
+    assert!(!number.semantic_action(&mut ui.tree, root, request));
     let enter = dispatch(&mut ui, &mut number, table, divider, key(KeyCode::Enter));
     assert_eq!(enter.target, Some(toggle));
     assert!(enter.consumed);

@@ -12,14 +12,16 @@ mod toast;
 pub mod virtual_list;
 
 pub use devtools::VisualInspector;
-pub use edit_history::{EditHistory, TransactionCoalescer};
+pub use edit_history::{EditHistory, HistoryEntry, MergeMode, TransactionCoalescer};
 pub use primitives::{
     DragNumber, Dropdown, MenuItem, NumberFeedback, NumberFormat, Primitive, ScrollBar,
     ScrollBarParts, ScrollSource, Slider, SliderParts, SplitPane, SplitPaneParts, Tab,
     TabActivation, TabParts, Tabs, TabsParts, Toggle, TreeItem, TreeRowParts, TreeView,
     WIDGET_TAGS, WidgetKind, WidgetThemePaths, Widgets,
 };
-pub use property_inspector::{BuiltInspector, InspectTargets, build_inspector};
+pub use property_inspector::{
+    BuiltInspector, InspectTarget, InspectorEdit, TargetId, build_inspector,
+};
 pub use runtime::UiSurfaceRuntime;
 pub use toast::{Toast, ToastId, ToastQueue};
 pub use virtual_list::{NodePool, ScrollAlign, VirtualAxis};

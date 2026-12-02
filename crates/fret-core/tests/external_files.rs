@@ -33,6 +33,7 @@ fn external_file_hover_moves_and_clears_and_drop_rechecks_the_live_target() {
     let zone = DropTarget {
         accepts: [DragKindId::EXTERNAL_FILES].into_iter().collect(),
         zones: Default::default(),
+        allow_ui_descendant: false,
     };
     tree.set_drop_target(first, Some(zone.clone()));
     tree.set_drop_target(final_zone, Some(zone));

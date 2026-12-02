@@ -19,7 +19,10 @@ pub use range::{
 };
 pub use tabs::{Tab, TabActivation, TabParts, Tabs, TabsParts};
 pub use theme::WidgetThemePaths;
-pub use tree_view::{TreeItem, TreeRowParts, TreeView};
+pub use tree_view::{
+    TreeDrop, TreeItem, TreeModel, TreeModelError, TreeReparent, TreeRow, TreeRowParts,
+    TreeRowStyle, TreeView, TreeVirtualOptions,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,7 +38,7 @@ use fret_render::{TextureId, UvRect};
 use smol_str::SmolStr;
 
 use self::menu::Menu;
-use self::number::{NumberDraft, NumberMode};
+use self::number::{NumberDraft, NumberInteraction, NumberMode};
 use self::range::RangeControl;
 use self::tabs::TabSet;
 use self::tree_view::{Branch, Outline};
@@ -131,7 +134,7 @@ impl Toggle {
 
 #[derive(Debug)]
 enum Control {
-    Number(DragNumber),
+    Number(DragNumber, NumberInteraction),
     Toggle(Toggle),
     Menu(Menu),
     Modal(authored::Modal),
@@ -163,6 +166,7 @@ pub struct Widgets {
     controls: HashMap<NodeId, Control>,
     ranges: HashSet<NodeId>,
     range_drags: HashSet<NodeId>,
+    virtual_trees: HashSet<NodeId>,
     targets: HashMap<NodeId, Target>,
     number: Option<(NodeId, NumberMode)>,
     number_drafts: HashMap<NodeId, NumberDraft>,

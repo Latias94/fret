@@ -21,6 +21,13 @@ use super::{
     Control, Target, Typeahead, Widgets, column, emit, roving, set_display, spawn, text_child,
 };
 
+mod model;
+mod virtualized;
+
+pub use model::{TreeDrop, TreeModel, TreeModelError, TreeReparent, TreeRow};
+pub use virtualized::{TreeRowStyle, TreeVirtualOptions};
+use virtualized::{VirtualTree, VirtualTreeConfig};
+
 #[derive(Debug)]
 pub struct TreeItem {
     pub key: RowKey,
@@ -38,7 +45,16 @@ pub struct TreeView {
     pub expanded_path: Option<PathId>,
     pub on_select: Option<ActionId>,
     pub on_expand: Option<ActionId>,
+    /// Receives the active model key on Enter or equivalent activation.
+    pub on_activate: Option<ActionId>,
+    /// Receives the active model key when the user requests rename.
+    pub on_rename: Option<ActionId>,
+    /// Receives the selected keys, or the active key when the selection is empty.
+    pub on_delete: Option<ActionId>,
+    /// Receives a [`TreeDrop`] payload addressed to model keys.
+    pub on_drop: Option<ActionId>,
     indicators: [SmolStr; 2],
+    virtualized: Option<Box<VirtualTreeConfig>>,
 }
 
 impl TreeView {
@@ -51,8 +67,41 @@ impl TreeView {
             expanded_path: None,
             on_select: None,
             on_expand: None,
+            on_activate: None,
+            on_rename: None,
+            on_delete: None,
+            on_drop: None,
             indicators: ["▸".into(), "▾".into()],
+            virtualized: None,
         }
+    }
+
+    /// Uses the flat model to realize only the rows near the current viewport.
+    /// Give the outline or its enclosing scroll viewport a finite layout height.
+    pub fn virtualized(model: TreeModel, selection: SelectionMode) -> Self {
+        let mut config = Self::new(Vec::new(), selection);
+        config.virtualized = Some(Box::new(VirtualTreeConfig {
+            model,
+            options: TreeVirtualOptions::default(),
+            row_style: TreeRowStyle::default(),
+        }));
+        config
+    }
+
+    #[must_use]
+    pub fn with_virtual_options(mut self, options: TreeVirtualOptions) -> Self {
+        if let Some(config) = &mut self.virtualized {
+            config.options = options;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_row_style(mut self, style: TreeRowStyle) -> Self {
+        if let Some(config) = &mut self.virtualized {
+            config.row_style = style;
+        }
+        self
     }
 
     #[must_use]
@@ -109,8 +158,13 @@ pub(super) struct Outline {
     expanded_path: Option<PathId>,
     on_select: Option<ActionId>,
     on_expand: Option<ActionId>,
+    on_activate: Option<ActionId>,
+    on_rename: Option<ActionId>,
+    on_delete: Option<ActionId>,
+    on_drop: Option<ActionId>,
     indicators: [SmolStr; 2],
     typeahead: Typeahead,
+    virtualized: Option<Box<VirtualTree>>,
 }
 
 impl Outline {
@@ -125,8 +179,13 @@ impl Outline {
             expanded_path: config.expanded_path,
             on_select: config.on_select,
             on_expand: config.on_expand,
+            on_activate: config.on_activate,
+            on_rename: config.on_rename,
+            on_delete: config.on_delete,
+            on_drop: config.on_drop,
             indicators: config.indicators.clone(),
             typeahead: Typeahead::default(),
+            virtualized: None,
         }
     }
 
@@ -149,11 +208,11 @@ impl Outline {
 
     fn retain_selection(&mut self, mode: SelectionMode) {
         if self.selection.mode == mode
-            && self.selection.iter().all(|key| self.rows.contains_key(key))
+            && self.selection.iter().all(|key| self.contains_key(key))
             && self
                 .selection
                 .anchor()
-                .is_none_or(|key| self.rows.contains_key(key))
+                .is_none_or(|key| self.contains_key(key))
         {
             return;
         }
@@ -161,7 +220,7 @@ impl Outline {
         let mut selected: Vec<_> = self
             .selection
             .iter()
-            .filter(|&key| self.rows.contains_key(key))
+            .filter(|&key| self.contains_key(key))
             .cloned()
             .collect();
         selected.sort_unstable();
@@ -181,11 +240,7 @@ impl Outline {
         if self.selection_path.is_none() && self.on_select.is_none() {
             return;
         }
-        let value = key_list(
-            self.selection
-                .iter()
-                .filter(|&key| self.rows.contains_key(key)),
-        );
+        let value = key_list(self.selection.iter().filter(|&key| self.contains_key(key)));
         emit(
             tree,
             root,
@@ -199,20 +254,30 @@ impl Outline {
         }
     }
 
+    fn contains_key(&self, key: &str) -> bool {
+        self.virtualized.as_ref().map_or_else(
+            || self.rows.contains_key(key),
+            |list| list.model.row(key).is_some(),
+        )
+    }
+
     fn publish_expansion(
         &self,
         tree: &mut UiTree,
         root: NodeId,
-        key: RowKey,
-        open: bool,
+        changes: impl IntoIterator<Item = (RowKey, bool)>,
         source_kind: ChangeSource,
     ) {
         if let Some(path) = self.expanded_path {
-            let value = key_list(
-                self.expanded
-                    .iter()
-                    .filter(|&key| self.rows.contains_key(key)),
-            );
+            let value = if let Some(list) = &self.virtualized {
+                key_list(list.model.expanded())
+            } else {
+                key_list(
+                    self.expanded
+                        .iter()
+                        .filter(|key| self.rows.contains_key(*key)),
+                )
+            };
             emit(
                 tree,
                 root,
@@ -223,14 +288,16 @@ impl Outline {
             );
         }
         if let Some(action) = self.on_expand {
-            let payload = UiValue::Object(std::sync::Arc::new(
-                [
-                    ("key".into(), UiValue::Str(key.as_str().into())),
-                    ("expanded".into(), UiValue::Bool(open)),
-                ]
-                .into(),
-            ));
-            tree.emit_trigger(root, action, Some(payload), source_kind, tree.event_seat());
+            for (key, open) in changes {
+                let payload = UiValue::Object(std::sync::Arc::new(
+                    [
+                        ("key".into(), UiValue::Str(key.as_str().into())),
+                        ("expanded".into(), UiValue::Bool(open)),
+                    ]
+                    .into(),
+                ));
+                tree.emit_trigger(root, action, Some(payload), source_kind, tree.event_seat());
+            }
         }
     }
 
@@ -260,8 +327,11 @@ impl Widgets {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
-        config: TreeView,
+        mut config: TreeView,
     ) -> Result<Outline, TreeError> {
+        if let Some(virtualized) = config.virtualized.take() {
+            return self.mount_virtual_tree(tree, root, config, *virtualized);
+        }
         validate_items(&config.items)?;
         let mut outline = Outline::new(&config, false);
         self.update_outline_items(tree, root, &mut outline, config.items)?;
@@ -280,7 +350,7 @@ impl Widgets {
         }
         tree.kind(root).ok_or(TreeError::MissingNode)?;
         validate_items(&items)?;
-        if !matches!(self.controls.get(&root), Some(Control::Outline(outline)) if !outline.authored)
+        if !matches!(self.controls.get(&root), Some(Control::Outline(outline)) if !outline.authored && outline.virtualized.is_none())
         {
             return Err(TreeError::InvalidChildOrder);
         }
@@ -423,12 +493,11 @@ impl Widgets {
         let mut outline = Outline::new(&config, true);
         let mut previous = HashMap::new();
         let mut expanded = HashSet::new();
-        let mut previous_drag = None;
-        if let Some(Control::Outline(old)) = self.controls.remove(&root) {
+        if let Some(Control::Outline(mut old)) = self.controls.remove(&root) {
+            self.remove_virtual_tree(tree, root, &mut old);
             outline.selection = old.selection;
             outline.typeahead = old.typeahead;
             expanded = old.expanded;
-            previous_drag = old.drag_kind;
             for (key, row) in old.rows {
                 if let Some(Target::Row(branch)) = self.targets.remove(&row) {
                     if let Some(fold) = branch.parts.fold {
@@ -485,9 +554,6 @@ impl Widgets {
                     open,
                 },
             )?;
-            if prior.is_none() || previous_drag != config.drag_kind {
-                self.register_tree_drag(tree, part.row, config.drag_kind);
-            }
             order.push(part.row);
         }
         outline.retain_selection(config.selection);
@@ -557,11 +623,9 @@ impl Widgets {
         let payload = drag_kind.map(|kind| {
             let handle = self.next_drag_handle;
             self.next_drag_handle = self.next_drag_handle.wrapping_add(1);
-            DragPayload {
-                kind,
-                handle,
-                text: tree.key(row).map(SmolStr::new),
-            }
+            let mut payload = DragPayload::new(kind, handle);
+            payload.text = tree.key(row).map(SmolStr::new);
+            payload
         });
         tree.set_drag_source(row, payload);
         tree.set_drop_target(
@@ -569,6 +633,7 @@ impl Widgets {
             drag_kind.map(|kind| DropTarget {
                 accepts: [kind].into_iter().collect(),
                 zones: fret_core::input::DropZones::Vertical,
+                allow_ui_descendant: false,
             }),
         );
     }
@@ -618,6 +683,9 @@ impl Widgets {
         let Some(key) = tree.key(row).map(SmolStr::new) else {
             return false;
         };
+        if self.virtual_trees.contains(&branch.tree) {
+            return self.activate_virtual_row(tree, branch.tree, key, source, multi, extend);
+        }
         let Some(Control::Outline(outline)) = self.controls.get_mut(&branch.tree) else {
             return false;
         };
@@ -657,7 +725,7 @@ impl Widgets {
         let mut seen = HashSet::new();
         let keys: Vec<_> = keys
             .into_iter()
-            .filter(|key| outline.rows.contains_key(*key) && seen.insert(*key))
+            .filter(|key| outline.contains_key(key) && seen.insert(*key))
             .take(if outline.selection.mode == SelectionMode::Single {
                 1
             } else {
@@ -667,12 +735,13 @@ impl Widgets {
         if keys.len() != outline.selection.len()
             || keys.iter().any(|key| !outline.selection.contains(*key))
         {
-            outline.update_selection(tree, |selection| {
-                selection.clear();
-                for key in keys {
-                    selection.select(SmolStr::new(key), &[], SelectionOp::Toggle);
-                }
-            });
+            outline.selection.clear();
+            for key in keys {
+                outline
+                    .selection
+                    .select(SmolStr::new(key), &[], SelectionOp::Toggle);
+            }
+            outline.sync_selected_rows(tree);
         }
         true
     }
@@ -693,6 +762,9 @@ impl Widgets {
             return false;
         };
         let keys: HashSet<_> = keys.into_iter().collect();
+        if self.virtual_trees.contains(&root) {
+            return self.set_virtual_expanded_keys(tree, root, &keys);
+        }
         let closing: Vec<_> = outline
             .expanded
             .iter()
@@ -736,6 +808,9 @@ impl Widgets {
         let Some(key) = tree.key(row).map(SmolStr::new) else {
             return false;
         };
+        if self.virtual_trees.contains(&branch.tree) {
+            return self.change_virtual_expansion(tree, branch.tree, key, open, source);
+        }
         let Some(Control::Outline(outline)) = self.controls.get(&branch.tree) else {
             return false;
         };
@@ -765,7 +840,7 @@ impl Widgets {
             outline.expanded.remove(&key);
         }
         if let Some(source) = source {
-            outline.publish_expansion(tree, branch.tree, key, open, source);
+            outline.publish_expansion(tree, branch.tree, [(key, open)], source);
         }
         true
     }
@@ -785,6 +860,9 @@ impl Widgets {
 
         if !self.owns_tree(tree) || !tree.window_has_focus(root) {
             return false;
+        }
+        if self.virtual_trees.contains(&outline) {
+            return self.virtual_tree_key(tree, root, outline, stroke, seat);
         }
         let Some(row) = tree.focused_for_seat(seat) else {
             return false;
@@ -938,7 +1016,7 @@ impl Widgets {
         };
         if source == target
             || from.tree != to.tree
-            || !matches!(self.controls.get(&from.tree), Some(Control::Outline(outline)) if !outline.authored)
+            || !matches!(self.controls.get(&from.tree), Some(Control::Outline(outline)) if !outline.authored && outline.virtualized.is_none())
         {
             return false;
         }
@@ -1170,6 +1248,9 @@ fn apply_row_expansion(
     }
     if let Some(mut semantics) = tree.authored_semantics(row).cloned() {
         semantics.flags.set(SemanticsFlags::EXPANDED, open);
+        semantics
+            .flags
+            .set(SemanticsFlags::COLLAPSED, expandable && !open);
         semantics
             .actions
             .set(SemanticAction::EXPAND, expandable && !open);

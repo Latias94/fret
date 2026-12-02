@@ -1,7 +1,7 @@
 //! Multi-viewport docking protocol. The host owns native windows, rendering and drag sessions.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -55,6 +55,13 @@ pub enum SplitAxis {
     Vertical,
 }
 
+/// One step in the path from a window's root to a split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitBranch {
+    First,
+    Second,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockEdge {
     Left,
@@ -78,9 +85,8 @@ pub enum DockPlacement {
     },
 }
 
-/// A window's committed pane tree, without native window IDs or pending presentations.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// A window's committed pane tree with session-local surface IDs.
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceLayout {
     Split {
         axis: SplitAxis,
@@ -135,6 +141,53 @@ impl WorkspaceLayout {
             Self::Tabs { surfaces, .. } => surfaces.contains(&anchor).then_some(self),
             Self::Split { first, second, .. } => {
                 first.pane_mut(anchor).or_else(|| second.pane_mut(anchor))
+            }
+        }
+    }
+
+    fn snapshot(&self, keys: &HashMap<SurfaceId, &str>) -> Option<SavedPaneLayout> {
+        Some(match self {
+            Self::Tabs { surfaces, active } => {
+                let panels: Vec<_> = surfaces
+                    .iter()
+                    .filter_map(|surface| keys.get(surface).copied())
+                    .map(str::to_owned)
+                    .collect();
+                let active = active
+                    .and_then(|surface| keys.get(&surface).copied())
+                    .map(str::to_owned)
+                    .or_else(|| panels.first().cloned())?;
+                SavedPaneLayout::Tabs {
+                    panels,
+                    active: Some(active),
+                }
+            }
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.snapshot(keys), second.snapshot(keys)) {
+                (Some(first), Some(second)) => SavedPaneLayout::Split {
+                    axis: *axis,
+                    ratio: *ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                },
+                (first, second) => return first.or(second),
+            },
+        })
+    }
+
+    fn restore_recency(&self, recency: &mut Vec<SurfaceId>) {
+        match self {
+            Self::Tabs { surfaces, active } => {
+                recency.extend(surfaces.iter().rev().filter(|&&tab| Some(tab) != *active));
+                recency.extend(active);
+            }
+            Self::Split { first, second, .. } => {
+                second.restore_recency(recency);
+                first.restore_recency(recency);
             }
         }
     }
@@ -220,15 +273,196 @@ impl WorkspaceLayout {
     }
 }
 
-/// Persistent layout and geometry for a floating window. The host allocates its native ID.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FloatingWindowLayout {
-    pub layout: WorkspaceLayout,
-    /// Desktop position in physical pixels, when the platform can provide it.
-    pub position: Option<[i32; 2]>,
-    /// Client size in logical pixels.
+pub const WORKSPACE_LAYOUT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// Window placement supplied by the native host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub mode: WindowMode,
+    /// Client size in native logical pixels.
     pub size: [u32; 2],
-    pub zoom: f64,
+    /// Desktop position, in logical points on macOS and physical pixels elsewhere.
+    /// This is the client origin on macOS and the outer window origin elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[i32; 2]>,
+}
+
+/// Available window placement bounds on a live monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorBounds {
+    /// Work area origin in the same desktop units as [`WindowGeometry::position`].
+    pub position: [i32; 2],
+    /// Work area extent in desktop units.
+    pub size: [u32; 2],
+    /// Desktop units per native logical pixel. Use `1.0` on macOS.
+    pub scale_factor: f64,
+    pub primary: bool,
+}
+
+impl MonitorBounds {
+    fn distance_squared(&self, position: [i32; 2]) -> i128 {
+        (0..2)
+            .map(|axis| {
+                let start = i64::from(self.position[axis]);
+                let end = start + i64::from(self.size[axis]) - 1;
+                let point = i64::from(position[axis]);
+                i128::from(point - point.clamp(start, end)).pow(2)
+            })
+            .sum()
+    }
+}
+
+impl WindowGeometry {
+    pub(crate) fn clamped(mut self, monitors: &[MonitorBounds]) -> (Self, Option<usize>) {
+        self.size = self.size.map(|extent| extent.max(1));
+        let Some((index, monitor)) = monitors
+            .iter()
+            .enumerate()
+            .filter(|(_, monitor)| {
+                monitor.scale_factor.is_finite()
+                    && monitor.scale_factor > 0.0
+                    && monitor
+                        .size
+                        .iter()
+                        .all(|&extent| f64::from(extent) >= monitor.scale_factor.round().max(1.0))
+            })
+            .min_by_key(|(_, monitor)| {
+                let distance = self
+                    .position
+                    .map_or(0, |position| monitor.distance_squared(position));
+                (distance, !monitor.primary)
+            })
+        else {
+            return (self, None);
+        };
+
+        for (extent, limit) in self.size.iter_mut().zip(monitor.size) {
+            let logical_limit = (f64::from(limit) / monitor.scale_factor).floor() as u32;
+            *extent = (*extent).min(logical_limit.max(1));
+        }
+        self.position = Some(std::array::from_fn(|axis| {
+            let desktop_extent = (f64::from(self.size[axis]) * monitor.scale_factor).round() as u32;
+            let start = i64::from(monitor.position[axis]);
+            let room = monitor.size[axis].saturating_sub(desktop_extent.max(1));
+            let end = (start + i64::from(room)).min(i64::from(i32::MAX));
+            self.position.map_or(start + (end - start) / 2, |position| {
+                i64::from(position[axis]).clamp(start, end)
+            }) as i32
+        }));
+        (self, Some(index))
+    }
+}
+
+/// A cold-start snapshot. The first window is primary and subsequent windows float.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWorkspaceLayout {
+    pub schema_version: u32,
+    pub windows: Vec<SavedWindowLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowLayout {
+    pub layout: SavedPaneLayout,
+    /// The key of the window's most recently active panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    #[serde(flatten)]
+    pub geometry: WindowGeometry,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedPaneLayout {
+    Split {
+        axis: SplitAxis,
+        /// The first pane's fraction along `axis`.
+        ratio: f32,
+        first: Box<Self>,
+        second: Box<Self>,
+    },
+    Tabs {
+        panels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+    },
+}
+
+impl SavedPaneLayout {
+    fn restore<'key>(
+        &'key self,
+        window_active: Option<&str>,
+        window_selection: &mut Option<SurfaceId>,
+        resolve: &mut impl FnMut(&'key str) -> Option<SurfaceId>,
+    ) -> Option<WorkspaceLayout> {
+        Some(match self {
+            Self::Tabs { panels, active } => {
+                let mut was_active_pane = false;
+                let mut window_tab = None;
+                let mut pane_tab = None;
+                let surfaces: Vec<_> = panels
+                    .iter()
+                    .filter_map(|key| {
+                        let was_active_tab = window_active == Some(key.as_str());
+                        was_active_pane |= was_active_tab;
+                        let surface = resolve(key)?;
+                        if was_active_tab {
+                            window_tab = Some(surface);
+                        } else if active.as_ref() == Some(key) {
+                            pane_tab = Some(surface);
+                        }
+                        Some(surface)
+                    })
+                    .collect();
+                let active = window_tab
+                    .or(pane_tab)
+                    .or_else(|| surfaces.first().copied())?;
+                if was_active_pane && window_selection.is_none() {
+                    *window_selection = Some(active);
+                }
+                WorkspaceLayout::Tabs {
+                    surfaces,
+                    active: Some(active),
+                }
+            }
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (
+                first.restore(window_active, window_selection, resolve),
+                second.restore(window_active, window_selection, resolve),
+            ) {
+                (Some(first), Some(second)) => WorkspaceLayout::Split {
+                    axis: *axis,
+                    ratio: if valid_split_ratio(*ratio) {
+                        *ratio
+                    } else {
+                        0.5
+                    },
+                    first: Box::new(first),
+                    second: Box::new(second),
+                },
+                (first, second) => return first.or(second),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WorkspaceLayoutError {
+    #[error("unsupported workspace layout schema version {found} (expected {supported})")]
+    UnsupportedVersion { found: u32, supported: u32 },
+    #[error("workspace layout can only be restored before docking starts")]
+    AlreadyStarted,
 }
 
 records! {
@@ -408,6 +642,124 @@ impl Dockspace {
         true
     }
 
+    /// Captures the committed panes of live windows, with the primary window first.
+    ///
+    /// Supply a unique, stable key for each persistent panel. Panels without a key and
+    /// floating windows with no persistent panels are omitted.
+    pub fn snapshot<'key>(
+        &self,
+        mut panel_key: impl FnMut(SurfaceId) -> Option<&'key str>,
+        mut geometry: impl FnMut(HostWindowId) -> WindowGeometry,
+    ) -> SavedWorkspaceLayout {
+        let mut ids: Vec<_> = self.live_windows().collect();
+        ids.sort_unstable_by_key(|&id| (id != HostWindowId::PRIMARY, id.0));
+        let windows = ids
+            .into_iter()
+            .filter_map(|id| {
+                let state = &self.windows[&id];
+                let keys: HashMap<_, _> = state
+                    .layout
+                    .surfaces()
+                    .filter_map(|surface| Some((surface, panel_key(surface)?)))
+                    .collect();
+                let layout = match state.layout.snapshot(&keys) {
+                    Some(layout) => layout,
+                    None if id == HostWindowId::PRIMARY => SavedPaneLayout::Tabs {
+                        panels: Vec::new(),
+                        active: None,
+                    },
+                    None => return None,
+                };
+                let active = state
+                    .recency
+                    .iter()
+                    .rev()
+                    .find_map(|surface| keys.get(surface).copied())
+                    .map(str::to_owned);
+                Some(SavedWindowLayout {
+                    layout,
+                    active,
+                    geometry: geometry(id),
+                })
+            })
+            .collect();
+        SavedWorkspaceLayout {
+            schema_version: WORKSPACE_LAYOUT_SCHEMA_VERSION,
+            windows,
+        }
+    }
+
+    /// Bootstraps a fresh dockspace with panels recreated by the caller.
+    ///
+    /// Missing panels and repeated keys or surface IDs are skipped in pane order. Empty
+    /// floating windows are dropped. A saved primary window can start with no tabs.
+    /// Missing selections fall back to a surviving tab in the same pane, then to the first
+    /// surviving pane in order.
+    ///
+    /// Returns the fresh window IDs and placement for the host to use at startup. Windowed
+    /// geometry fits within the monitor nearest its saved origin, with ties favoring the primary.
+    /// Windows without a saved position are centered on the primary or first available monitor.
+    pub fn restore(
+        &mut self,
+        saved: &SavedWorkspaceLayout,
+        mut panel_id: impl FnMut(&str) -> Option<SurfaceId>,
+        monitors: &[MonitorBounds],
+    ) -> Result<Vec<(HostWindowId, WindowGeometry)>, WorkspaceLayoutError> {
+        if saved.schema_version != WORKSPACE_LAYOUT_SCHEMA_VERSION {
+            return Err(WorkspaceLayoutError::UnsupportedVersion {
+                found: saved.schema_version,
+                supported: WORKSPACE_LAYOUT_SCHEMA_VERSION,
+            });
+        }
+        if self.started {
+            return Err(WorkspaceLayoutError::AlreadyStarted);
+        }
+
+        let mut restored = Self::default();
+        let mut windows = Vec::new();
+        let mut seen_keys = HashSet::new();
+        for window in &saved.windows {
+            let id = HostWindowId(HostWindowId::PRIMARY.0 + windows.len() as u64);
+            let mut selected = None;
+            let layout =
+                window
+                    .layout
+                    .restore(window.active.as_deref(), &mut selected, &mut |key| {
+                        if !seen_keys.insert(key) {
+                            return None;
+                        }
+                        let surface = panel_id(key)?;
+                        let Entry::Vacant(binding) = restored.bindings.entry(surface) else {
+                            return None;
+                        };
+                        binding.insert(Some(id));
+                        Some(surface)
+                    });
+            let layout = match layout {
+                Some(layout) => layout,
+                None if id == HostWindowId::PRIMARY => WorkspaceLayout::default(),
+                None => continue,
+            };
+            let mut recency = Vec::new();
+            layout.restore_recency(&mut recency);
+            let mut state = WindowState {
+                phase: WindowPhase::Live,
+                layout,
+                recency,
+                ..WindowState::default()
+            };
+            if let Some(surface) = selected {
+                state.mark_recent(surface);
+            }
+            restored.windows.insert(id, state);
+            windows.push((id, window.geometry.clamped(monitors).0));
+        }
+
+        restored.started = !windows.is_empty();
+        *self = restored;
+        Ok(windows)
+    }
+
     accessors! {
         pub fn window(&self, surface: SurfaceId) -> Option<HostWindowId> = self.bindings.get(&surface).copied().flatten();
         /// Returns the committed pane tree, including the empty tab group of an empty window.
@@ -452,6 +804,37 @@ impl Dockspace {
         true
     }
 
+    /// Resizes a committed split, clamping the first pane's fraction to `0.05..=0.95`.
+    /// An empty path addresses the root. Reserved windows, invalid paths, and NaN are rejected.
+    pub fn set_split_ratio(
+        &mut self,
+        window: HostWindowId,
+        path: &[SplitBranch],
+        ratio: f32,
+    ) -> bool {
+        let Some(state) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        if !state.accepts_presentation() || ratio.is_nan() {
+            return false;
+        }
+        let mut layout = &mut state.layout;
+        for branch in path {
+            let WorkspaceLayout::Split { first, second, .. } = layout else {
+                return false;
+            };
+            layout = match branch {
+                SplitBranch::First => first,
+                SplitBranch::Second => second,
+            };
+        }
+        let WorkspaceLayout::Split { ratio: stored, .. } = layout else {
+            return false;
+        };
+        *stored = ratio.clamp(0.05, 0.95);
+        true
+    }
+
     /// Permanently removes a committed surface. Cancel any participant reservation first.
     pub fn detach_surface(&mut self, surface: SurfaceId) -> Option<HostWindowId> {
         let window = self.window(surface)?;
@@ -485,7 +868,7 @@ impl Dockspace {
                 DockPlacement::Tab => self.active_surface(target),
                 DockPlacement::Before(anchor) | DockPlacement::After(anchor) => Some(anchor),
                 DockPlacement::Split { anchor, ratio, .. }
-                    if ratio > 0.0 && ratio < 1.0 && 1.0 - ratio < 1.0 => Some(anchor),
+                    if valid_split_ratio(ratio) => Some(anchor),
                 DockPlacement::Split { .. } => return None,
             };
             if anchor.is_some_and(|anchor| self.window(anchor) != Some(target) || surfaces.contains(&anchor)) {
@@ -752,6 +1135,10 @@ impl Dockspace {
         self.windows.remove(&ticket.window);
         true
     }
+}
+
+fn valid_split_ratio(ratio: f32) -> bool {
+    ratio > 0.0 && ratio < 1.0 && 1.0 - ratio < 1.0
 }
 
 fn settled_passthrough(enabled: bool) -> PointerPassthrough {

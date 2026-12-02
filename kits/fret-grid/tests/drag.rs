@@ -99,7 +99,15 @@ fn route(tree: &mut UiTree, root: NodeId, destination: &Grid, source: &Grid, eve
 fn take_drop(tree: &mut UiTree) -> UiAction {
     let mut actions = tree.drain_actions();
     let action = actions.next().expect("successful drop");
-    assert!(matches!(action, UiAction::DragDrop { .. }));
+    let UiAction::DragDrop { source, target, .. } = action else {
+        panic!("expected a drop")
+    };
+    if let Some(source) = source {
+        assert!(
+            matches!(actions.next(), Some(UiAction::DragEnd { source: from, destination, .. })
+            if from == source && destination.target == target)
+        );
+    }
     assert!(actions.next().is_none());
     action
 }
@@ -144,7 +152,10 @@ fn responsive_reorder_applies_after_release_and_survives_cancel_and_veto() {
                 },
             );
         }
-        assert!(tree.drain_actions().next().is_none());
+        assert!(matches!(
+            tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::DragCancel { .. }]
+        ));
         assert_eq!(keys(&grid), ["asset:木", "asset:metal", "asset:tile"]);
     }
 

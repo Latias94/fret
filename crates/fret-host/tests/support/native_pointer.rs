@@ -1,15 +1,19 @@
 use super::{
-    HostedSurface, SurfaceCoordinates, TouchPositions, refresh_input_layout, surface_input,
+    HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, refresh_input_layout,
+    surface_input,
 };
 use crate::dock::SurfaceId;
-use crate::session::{HostApp, frame_input};
+use crate::session::{HostApp, LockOwner, frame_input, window::apply_cursor_lock};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{AvailableSpace, Length, Size};
 use fret_core::text::ResolvedTextStyle;
-use fret_core::{NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiTree, UiValue};
+use fret_core::{
+    CursorIcon, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiTree, UiValue,
+};
 use fret_widgets::primitives::{DragNumber, NumberRange, Primitive, Widgets};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, Touch, TouchPhase};
+use winit::window::CursorGrabMode;
 
 #[test]
 fn native_coordinates_normalize_invalid_scales_before_hit_testing() {
@@ -24,8 +28,7 @@ fn native_coordinates_normalize_invalid_scales_before_hit_testing() {
     assert_eq!(saturated.surface().logical_size(), (200.0, 100.0));
 }
 
-#[test]
-fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
+fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut widgets = Widgets::default();
@@ -52,6 +55,73 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
     let coordinates = SurfaceCoordinates::new([200, 200], 2.0, 1.0);
     ui.layout(coordinates.surface());
+    (ui, number, coordinates)
+}
+
+#[test]
+fn mouse_scrub_grabs_the_pointer_and_keeps_the_native_resize_cursor_visible() {
+    let (mut ui, number, _) = number_surface();
+    let pointer = PointerId::Mouse;
+    let down = PointerPhase::Down(PointerButton::Primary).at(pointer, [10.0, 10.0]);
+    assert_eq!(surface_input(&mut ui, &down, |_| None).target, Some(number));
+    let moved = PointerPhase::Move([8.0, 0.0]).at(pointer, [18.0, 10.0]);
+    assert_eq!(
+        surface_input(&mut ui, &moved, |_| None).pointer_lock,
+        Some(true)
+    );
+    assert_eq!(
+        cursor_icon(ui.tree.cursor_icon(pointer)),
+        winit::window::CursorIcon::EwResize
+    );
+    assert_eq!(ui.tree.cursor_icon(pointer), CursorIcon::EwResize);
+
+    let mut grabs = Vec::new();
+    let mut visibility = Vec::new();
+    let mut current = LockOwner::None;
+    let mut grab = |mode| {
+        grabs.push(mode);
+        true
+    };
+    assert!(apply_cursor_lock(
+        &mut current,
+        LockOwner::FretWidget,
+        ui.tree.pointer_lock_hides_cursor(pointer),
+        &mut grab,
+        |visible| visibility.push(visible),
+    ));
+    let up = PointerPhase::Up(PointerButton::Primary).at(pointer, [18.0, 10.0]);
+    assert_eq!(
+        surface_input(&mut ui, &up, |_| None).pointer_lock,
+        Some(false)
+    );
+    assert!(apply_cursor_lock(
+        &mut current,
+        LockOwner::None,
+        true,
+        &mut grab,
+        |visible| visibility.push(visible)
+    ));
+    assert!(apply_cursor_lock(
+        &mut current,
+        LockOwner::EngineFpsLook,
+        false,
+        &mut grab,
+        |visible| visibility.push(visible)
+    ));
+    assert_eq!(
+        grabs,
+        [
+            CursorGrabMode::Locked,
+            CursorGrabMode::None,
+            CursorGrabMode::Locked
+        ]
+    );
+    assert_eq!(visibility, [true, true, false]);
+}
+
+#[test]
+fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
+    let (mut ui, number, coordinates) = number_surface();
     let touch = |id, phase, x, y| Touch {
         device_id: DeviceId::dummy(),
         phase,
@@ -68,25 +138,39 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
         Some(number)
     );
     positions.route(coordinates, touch(2, TouchPhase::Started, 100.0, 100.0));
-    let moved = positions
+    let crossed = positions
         .route(coordinates, touch(1, TouchPhase::Moved, 38.0, 22.0))
         .unwrap();
     assert_eq!(
-        moved,
+        crossed,
         PointerPhase::Move([9.0, 1.0]).at(PointerId::Touch(1), [19.0, 11.0])
     );
-    let response = surface_input(&mut ui, &moved, |_| None);
+    let response = surface_input(&mut ui, &crossed, |_| None);
     assert!(response.consumed);
     assert_eq!(response.pointer_lock, None);
-    assert_eq!(
+    let value = |ui: &HostedSurface| {
         ui.tree
             .semantic_node(number)
             .unwrap()
             .numeric
             .unwrap()
-            .value,
-        13.0
+            .value
+    };
+    let remainder = 9.0 * (1.0 - 8.0 / 9.0_f64.hypot(1.0));
+    assert!((value(&ui) - (4.0 + remainder)).abs() < 1e-6);
+
+    let moved = positions
+        .route(coordinates, touch(1, TouchPhase::Moved, 56.0, 24.0))
+        .unwrap();
+    assert_eq!(
+        moved,
+        PointerPhase::Move([9.0, 1.0]).at(PointerId::Touch(1), [28.0, 12.0])
     );
+    let response = surface_input(&mut ui, &moved, |_| None);
+    assert!(response.consumed);
+    assert_eq!(response.pointer_lock, None);
+    assert!((value(&ui) - (13.0 + remainder)).abs() < 1e-6);
+
     let other = positions
         .route(coordinates, touch(2, TouchPhase::Moved, 96.0, 104.0))
         .unwrap();
@@ -94,15 +178,18 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
         other,
         PointerPhase::Move([-2.0, 2.0]).at(PointerId::Touch(2), [48.0, 52.0])
     );
-    for (id, phase) in [(1, TouchPhase::Ended), (2, TouchPhase::Cancelled)] {
+    for (id, phase, x, y) in [
+        (1, TouchPhase::Ended, 56.0, 24.0),
+        (2, TouchPhase::Cancelled, 96.0, 104.0),
+    ] {
         assert!(
             positions
-                .route(coordinates, touch(id, phase, 38.0, 22.0))
+                .route(coordinates, touch(id, phase, x, y))
                 .is_some()
         );
         assert!(
             positions
-                .route(coordinates, touch(id, TouchPhase::Moved, 39.0, 22.0))
+                .route(coordinates, touch(id, TouchPhase::Moved, x + 1.0, y))
                 .is_none()
         );
     }

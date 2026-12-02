@@ -1,47 +1,106 @@
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-use fret_render::{Color, Rect};
+use fret_render::{Affine2d, Color, Rect};
 
 use super::{
-    ButtonPress, ButtonState, Capture, CueTrigger, DragKindId, DragPayload, DropHit, DropTarget,
-    DropZone, HitFilter, InputFilters, InputResponse, PointerButton, PointerId, PointerInput,
-    PointerPhase, SeatId, UiAction, take_by,
+    ButtonPress, ButtonState, Capture, CueTrigger, DispatchOptions, DragEffect, DragKindId,
+    DragPayload, DropDestination, DropHit, DropTarget, DropZone, DropZones, EventKind, HitFilter,
+    InputFilters, InputResponse, Modifiers, PointerButton, PointerId, PointerInput, PointerPhase,
+    SeatId, SurfaceOrigin, UiAction, take_by,
 };
 use crate::{
-    NodeId, NodeKind, NodeStyle, PointerFilter, Transform2d, TreeId, UiTree,
+    DirtyFlags, NodeId, NodeKind, NodeStyle, PointerFilter, Transform2d, UiTree,
     behaviors::{Interaction, Layer, LayerKind},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
-    tree::{accessors, records},
+    tree::{accessors, next_identity, records},
 };
 
 records! {
     #[derive(Clone)]
     /// Appearance and pointer-relative offset of a drag preview.
-    pub struct DragPreview { pub kind: Option<NodeKind>, pub style: NodeStyle, pub offset: [f32; 2] }
+    pub struct DragPreview { pub content: DragPreviewContent, pub offset: [f32; 2] }
+    #[derive(Clone)]
+    pub enum DragPreviewContent {
+        Node { kind: Option<NodeKind>, style: Box<NodeStyle> },
+        /// Paints a laid-out subtree of the source tree without moving or cloning its nodes.
+        /// A different tree uses the standard payload text preview until the drag returns.
+        Subtree(NodeId),
+    }
     #[derive()]
-    pub(super) struct DragSource { payload: DragPayload, preview: Option<Arc<DragPreview>> }
+    pub(super) struct DragSource {
+        payload: DragPayload, preview: Option<Arc<DragPreview>>, owner: Option<Weak<()>>,
+        registration: u64, lifetime: Option<Arc<()>>,
+    }
+    #[derive()]
+    pub(super) struct DropRegistration { target: DropTarget, owner: Option<Weak<()>> }
     #[derive()]
     /// An in-flight drag that can be moved to another tree by the host.
     pub struct DragSession {
-        origin: TreeId, source: NodeId, pointer: PointerId, payload: DragPayload,
-        preview: Option<Arc<DragPreview>>, pub(super) lifetime: Weak<()>,
+        origin: SurfaceOrigin, source: NodeId, pointer: PointerId,
+        payload: Box<DragPayload>, default_effect: DragEffect, effect_override: Option<DragEffect>,
+        modifiers: Modifiers, preview: Option<Arc<DragPreview>>, subtree: Option<(NodeId, u64)>,
+        lifetime: DragLifetime,
+        completions: Option<Weak<DragCompletions>>,
     }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DragCompletions(Mutex<Vec<CompletedDrag>>);
+
+#[derive(Debug)]
+struct DragLifetime {
+    registration: u64,
+    entity: u64,
+    source: Weak<()>,
+    owner: Option<Weak<()>>,
+}
+
+#[derive(Debug)]
+struct CompletedDrag {
+    action: UiAction,
+    registration: u64,
+    entity: u64,
 }
 
 impl Default for DragPreview {
     fn default() -> Self {
+        Self::node(None, Self::default_style())
+    }
+}
+
+impl DragPreview {
+    fn default_style() -> NodeStyle {
+        NodeStyle {
+            background: Color::from_linear(1.0, 1.0, 1.0, 0.85),
+            direction: LayoutDirection::Ltr,
+            width: Length::Px(96.0),
+            height: Length::Px(24.0),
+            ..Default::default()
+        }
+    }
+
+    pub fn node(kind: Option<NodeKind>, style: NodeStyle) -> Self {
         Self {
-            kind: None,
-            style: NodeStyle {
-                background: Color::from_linear(1.0, 1.0, 1.0, 0.85),
-                direction: LayoutDirection::Ltr,
-                width: Length::Px(96.0),
-                height: Length::Px(24.0),
-                ..Default::default()
+            content: DragPreviewContent::Node {
+                kind,
+                style: Box::new(style),
             },
             offset: [8.0; 2],
         }
+    }
+
+    pub fn subtree(root: NodeId) -> Self {
+        Self {
+            content: DragPreviewContent::Subtree(root),
+            offset: [8.0; 2],
+        }
+    }
+
+    #[must_use]
+    pub fn with_offset(mut self, offset: [f32; 2]) -> Self {
+        self.offset = offset;
+        self
     }
 }
 
@@ -49,6 +108,84 @@ impl DragSession {
     accessors! {
         pub fn pointer(&self) -> PointerId = self.pointer;
         pub fn payload(&self) -> &DragPayload = &self.payload;
+        pub fn origin(&self) -> SurfaceOrigin = self.origin;
+    }
+
+    /// Applies an explicit modifier update while the host owns a detached drag.
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        self.update_effect();
+    }
+
+    fn update_effect(&mut self) {
+        let modified = match (self.modifiers.ctrl, self.modifiers.alt) {
+            (true, true) => DragEffect::Link,
+            (true, false) | (false, true) => DragEffect::Copy,
+            _ => self.default_effect,
+        };
+        self.payload.effect = self.effect_override.unwrap_or(modified);
+    }
+
+    fn completion(&self, destination: Option<DropDestination>) -> CompletedDrag {
+        let surface = self.origin;
+        let source = self.source;
+        let source_kind = self.pointer.source();
+        let payload = (*self.payload).clone();
+        let action = match destination {
+            Some(destination) => UiAction::DragEnd {
+                source,
+                payload,
+                destination,
+                source_kind,
+                surface,
+            },
+            None => UiAction::DragCancel {
+                source,
+                payload,
+                source_kind,
+                surface,
+            },
+        };
+        CompletedDrag {
+            action,
+            registration: self.lifetime.registration,
+            entity: self.lifetime.entity,
+        }
+    }
+
+    /// Completes a detached drag whose drop was handled by the host.
+    pub fn complete(mut self, destination: DropDestination) {
+        self.notify_origin(Some(destination));
+    }
+
+    fn notify_origin(&mut self, destination: Option<DropDestination>) {
+        if let Some(inbox) = self.completions.take().and_then(|inbox| inbox.upgrade()) {
+            let destination = destination.filter(|_| self.is_live());
+            inbox
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(self.completion(destination));
+        }
+    }
+
+    /// Whether the origin still owns this drag and can accept a successful completion.
+    pub fn is_live(&self) -> bool {
+        self.lifetime.source.strong_count() != 0 && route_is_live(&self.lifetime.owner)
+    }
+
+    fn local_preview_subtree(&self, tree: &UiTree) -> Option<NodeId> {
+        let (node, identity) = self.subtree?;
+        (self.origin.tree == tree.id()
+            && tree.kind(node).is_some()
+            && tree.semantics_id(node) == identity)
+            .then_some(node)
+    }
+}
+
+impl Drop for DragSession {
+    fn drop(&mut self) {
+        self.notify_origin(None);
     }
 }
 
@@ -56,13 +193,13 @@ impl UiTree {
     accessors! {
         pub fn drag_session(&self) -> Option<&DragSession> = self.input.drag.as_ref();
         /// Whether the source has a live drag, including one transferred to another tree.
-        pub fn drag_source_active(&self, source: NodeId) -> bool = self.kind(source).is_some()
-            && self.input.drag_lifetimes.get(&source).is_some_and(|life| Arc::weak_count(life) > 0);
+        pub fn drag_source_active(&self, source: NodeId) -> bool = self.drag_source(source)
+            .and_then(|source| source.lifetime.as_ref()).is_some_and(|life| Arc::weak_count(life) > 0);
         pub fn drag_over(&self) -> Option<(NodeId, DropZone)> = self.input.drag_over;
         pub(super) fn pointer_drag(&self, id: PointerId) -> Option<&DragSession> = self.drag_session().filter(|drag| drag.pointer == id);
         pub(crate) fn drag_surface(&self) -> Option<NodeId> = self.layers().surface(self.input.drag_preview?);
         pub(super) fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> =
-            (self.id() == drag.origin && self.kind(drag.source).is_some()).then_some(drag.source);
+            (self.id() == drag.origin.tree && self.kind(drag.source).is_some()).then_some(drag.source);
         fn move_drag_preview(&mut self, [x, y]: [f32; 2]) -> () = {
             if let Some(preview) = self.input.drag_preview {
                 let [dx, dy] = self.drag_session().and_then(|drag| drag.preview.as_ref()).map_or([8.0; 2], |preview| preview.offset);
@@ -71,10 +208,61 @@ impl UiTree {
         };
     }
 
+    /// Overrides the effect of the active drag. `None` restores modifier-based resolution.
+    pub fn set_drag_effect_override(&mut self, effect: Option<DragEffect>) -> bool {
+        let Some(drag) = &mut self.input.drag else {
+            return false;
+        };
+        drag.effect_override = effect;
+        drag.update_effect();
+        true
+    }
+
+    pub(super) fn refresh_drag_effect(&mut self) {
+        let modifiers = self.input_modifiers();
+        if let Some(drag) = &mut self.input.drag {
+            drag.set_modifiers(modifiers);
+        }
+    }
+
+    pub(crate) fn drag_subtree_preview(&self, root: NodeId) -> Option<(NodeId, NodeId, Affine2d)> {
+        let drag = self.drag_session()?;
+        if self.drag_surface() != Some(root) || !drag.is_live() {
+            return None;
+        }
+        let subtree = drag.local_preview_subtree(self)?;
+        let preview = self.input.drag_preview?;
+        let anchor = self.visual_bounds(preview)?;
+        let from = self.visual_bounds(subtree)?;
+        let offset = Affine2d::translation([anchor.x - from.x, anchor.y - from.y]);
+        Some((
+            subtree,
+            preview,
+            offset.compose(self.node_to_surface(subtree)?),
+        ))
+    }
+
+    pub(crate) fn invalidate_recycled_drag_preview(&mut self, id: NodeId) {
+        if let Some(preview) = self.input.drag_preview
+            && let Some(drag) = self.drag_session()
+            && drag.origin.tree == self.id()
+            && drag.subtree.is_some_and(|(subtree, _)| subtree == id)
+        {
+            self.mark_dirty(preview, DirtyFlags::PAINT);
+        }
+    }
+
     /// Detaches the drag for transfer. Hover can resume before the originating window sees release.
     pub fn take_drag_session(&mut self) -> Option<DragSession> {
         let surface = self.drag_surface();
-        let drag = self.detach_drag(false)?;
+        let mut drag = self.detach_drag(false)?;
+        if self.id() == drag.origin.tree && drag.completions.is_none() {
+            let inbox = self
+                .input
+                .drag_completions
+                .get_or_insert_with(Default::default);
+            drag.completions = Some(Arc::downgrade(inbox));
+        }
         let key = (drag.pointer, PointerButton::Primary);
         take_by(&mut self.input.buttons, |entry| entry.key == key);
         if !matches!(drag.pointer, PointerId::Touch(_)) {
@@ -86,22 +274,81 @@ impl UiTree {
         }
         Some(drag)
     }
+    /// Registers a source for future drags, superseding its previous registration.
     pub fn set_drag_source(&mut self, id: NodeId, payload: Option<DragPayload>) {
+        self.register_drag_source(id, payload, None);
+    }
+
+    /// Registers a source that expires when its authored owner is retired.
+    pub fn set_owned_drag_source(
+        &mut self,
+        id: NodeId,
+        payload: Option<DragPayload>,
+        owner: Weak<()>,
+    ) {
+        self.register_drag_source(id, payload, Some(owner));
+    }
+
+    fn register_drag_source(
+        &mut self,
+        id: NodeId,
+        payload: Option<DragPayload>,
+        owner: Option<Weak<()>>,
+    ) {
         if let Some(payload) = payload
             .filter(|payload| payload.kind != DragKindId::EXTERNAL_FILES && self.kind(id).is_some())
         {
-            self.input
-                .drag_sources
-                .entry(id)
-                .and_modify(|source| source.payload.clone_from(&payload))
-                .or_insert(DragSource {
-                    payload,
-                    preview: None,
-                });
+            if let Some(source) = self.input.drag_sources.get_mut(&id) {
+                source.payload = payload;
+                source.lifetime = None;
+                source.owner = owner;
+                source.registration = next_identity();
+            } else {
+                self.input.drag_sources.insert(
+                    id,
+                    DragSource {
+                        payload,
+                        preview: None,
+                        owner,
+                        registration: next_identity(),
+                        lifetime: None,
+                    },
+                );
+            }
         } else {
+            if owner.is_some()
+                && self
+                    .input
+                    .drag_sources
+                    .get(&id)
+                    .is_none_or(|source| !same_owner(&source.owner, &owner))
+            {
+                return;
+            }
+            if self
+                .drag_session()
+                .and_then(|drag| self.local_drag_source(drag))
+                == Some(id)
+            {
+                self.cancel_drag();
+            }
             self.input.drag_sources.remove(&id);
-            self.input.drag_lifetimes.remove(&id);
         }
+    }
+
+    pub(super) fn drag_source(&self, id: NodeId) -> Option<&DragSource> {
+        self.input
+            .drag_sources
+            .get(&id)
+            .filter(|source| route_is_live(&source.owner))
+    }
+
+    pub(super) fn drop_target(&self, id: NodeId) -> Option<&DropTarget> {
+        self.input
+            .drop_targets
+            .get(&id)
+            .filter(|registration| route_is_live(&registration.owner))
+            .map(|registration| &registration.target)
     }
 
     /// Sets the preview for future drags from this registered source.
@@ -114,12 +361,42 @@ impl UiTree {
         true
     }
     pub fn set_drop_target(&mut self, id: NodeId, target: Option<DropTarget>) {
-        let target = target.filter(|_| self.kind(id).is_some());
-        if self.input.drop_targets.get(&id) == target.as_ref() {
+        self.register_drop_target(id, target, None);
+    }
+
+    /// Registers a drop target that expires when its authored owner is retired.
+    pub fn set_owned_drop_target(
+        &mut self,
+        id: NodeId,
+        target: Option<DropTarget>,
+        owner: Weak<()>,
+    ) {
+        self.register_drop_target(id, target, Some(owner));
+    }
+
+    fn register_drop_target(
+        &mut self,
+        id: NodeId,
+        target: Option<DropTarget>,
+        owner: Option<Weak<()>>,
+    ) {
+        let existing = self.input.drop_targets.get(&id);
+        let unchanged = match target.as_ref() {
+            Some(target) => existing.is_some_and(|previous| {
+                *target == previous.target && same_owner(&owner, &previous.owner)
+            }),
+            None => existing
+                .is_none_or(|previous| owner.is_some() && !same_owner(&owner, &previous.owner)),
+        };
+        if unchanged {
             return;
         }
+        let target = target.filter(|_| self.kind(id).is_some());
         match target {
-            Some(target) => self.input.drop_targets.insert(id, target),
+            Some(target) => self
+                .input
+                .drop_targets
+                .insert(id, DropRegistration { target, owner }),
             None => self.input.drop_targets.remove(&id),
         };
         if self.drag_over().is_some_and(|(over, _)| over == id) {
@@ -138,15 +415,23 @@ impl UiTree {
         drag: DragSession,
         point: [f32; 2],
     ) -> Result<(), DragSession> {
-        if self.kind(root).is_none()
-            || self.input.drag.is_some()
-            || drag.lifetime.strong_count() == 0
-        {
+        if self.kind(root).is_none() || self.input.drag.is_some() || !drag.is_live() {
             return Err(drag);
         }
-        let DragPreview {
-            kind, mut style, ..
-        } = drag.preview.as_deref().cloned().unwrap_or_default();
+        let (kind, mut style) = match drag.preview.as_deref().map(|preview| &preview.content) {
+            Some(DragPreviewContent::Node { kind, style }) => (kind.clone(), (**style).clone()),
+            _ => {
+                let mut style = DragPreview::default_style();
+                if let Some(bounds) = drag
+                    .local_preview_subtree(self)
+                    .and_then(|id| self.visual_bounds(id))
+                {
+                    style.width = Length::Px(bounds.width);
+                    style.height = Length::Px(bounds.height);
+                }
+                (None, style)
+            }
+        };
         let kind = kind.unwrap_or_else(|| {
             drag.payload
                 .text
@@ -199,18 +484,100 @@ impl UiTree {
         }
         Some(drag)
     }
-    pub(crate) fn end_drag(&mut self, suppress_release: bool) -> Option<DragPayload> {
-        let DragSession {
-            payload, lifetime, ..
-        } = self.detach_drag(suppress_release)?;
-        drop(lifetime);
-        self.prune_drag_lifetimes();
-        Some(payload)
+    pub(crate) fn cancel_drag(&mut self) -> bool {
+        let Some(drag) = self.detach_drag(true) else {
+            return false;
+        };
+        self.finish_drag(drag, None);
+        true
     }
-    fn prune_drag_lifetimes(&mut self) {
-        self.input
-            .drag_lifetimes
-            .retain(|_, lifetime| Arc::weak_count(lifetime) != 0);
+
+    fn finish_drag(&mut self, mut drag: DragSession, destination: Option<DropDestination>) {
+        if drag.origin.tree == self.id() {
+            drag.completions = None;
+            let completed = drag.completion(destination.filter(|_| drag.is_live()));
+            drop(drag);
+            self.publish_drag_completion(completed);
+        } else {
+            drag.notify_origin(destination);
+        }
+    }
+
+    /// Whether another tree completed a transferred drag since the last drain.
+    pub fn has_pending_drag_events(&self) -> bool {
+        self.input.drag_completions.as_ref().is_some_and(|inbox| {
+            !inbox
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        })
+    }
+
+    /// Delivers terminal events from transferred drags before resolving authored actions.
+    pub fn flush_drag_events(&mut self) {
+        let Some(inbox) = &self.input.drag_completions else {
+            return;
+        };
+        let events =
+            std::mem::take(&mut *inbox.0.lock().unwrap_or_else(|error| error.into_inner()));
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            self.publish_drag_completion(event);
+        }
+    }
+
+    fn publish_drag_completion(&mut self, completed: CompletedDrag) {
+        let (source, source_kind, surface, route) = match &completed.action {
+            UiAction::DragEnd {
+                source,
+                source_kind,
+                surface,
+                ..
+            } => (*source, *source_kind, *surface, EventKind::DragEnd),
+            UiAction::DragCancel {
+                source,
+                source_kind,
+                surface,
+                ..
+            } => (*source, *source_kind, *surface, EventKind::DragCancel),
+            _ => unreachable!("drag completion contains a terminal action"),
+        };
+        let registered = self
+            .input
+            .drag_sources
+            .get_mut(&source)
+            .is_some_and(|source| {
+                source.lifetime.take_if(|life| Arc::weak_count(life) == 0);
+                source.registration == completed.registration && route_is_live(&source.owner)
+            });
+        self.emit_action(completed.action);
+        if registered && self.semantics_id(source) == completed.entity {
+            self.with_input_origin(surface.root, SeatId::PRIMARY, |tree| {
+                let _ = tree.trigger(source, &route, source_kind);
+            });
+        }
+    }
+    pub(crate) fn invalidate_drag_registration(&mut self, id: NodeId) {
+        if let Some(source) = self.input.drag_sources.get_mut(&id) {
+            source.registration = next_identity();
+        }
+    }
+
+    pub(super) fn retire_drag_sources(&mut self, root: NodeId, subtree: bool) {
+        if subtree {
+            let mut sources = std::mem::take(&mut self.input.drag_sources);
+            for (&id, source) in &mut sources {
+                if source.lifetime.is_some() && (id == root || self.is_within(id, root)) {
+                    source.lifetime = None;
+                }
+            }
+            self.input.drag_sources = sources;
+        } else if let Some(source) = self.input.drag_sources.get_mut(&root) {
+            source.lifetime = None;
+        }
     }
     pub(super) fn set_drag_over(&mut self, over: Option<DropHit>) {
         let old = std::mem::replace(&mut self.input.drag_over, over);
@@ -232,26 +599,55 @@ impl UiTree {
         let source = self
             .routed_ancestors(root, capture.spec.target)
             .find(|id| {
-                self.input.drag_sources.contains_key(id)
+                self.drag_source(*id).is_some()
                     || self.owns_activation(*id)
                     || self.interactive_viewport(*id)
             })?;
-        self.prune_drag_lifetimes();
-        let config = self.input.drag_sources.get(&source)?;
-        let lifetime = Arc::downgrade(self.input.drag_lifetimes.entry(source).or_default());
-        let pointer = capture.spec.id;
-        let drag = DragSession {
-            source,
-            pointer,
-            payload: config.payload.clone(),
-            preview: config.preview.clone(),
-            origin: self.id(),
-            lifetime,
-        };
-        if self.resume_drag_session(root, drag, point).is_err() {
-            self.prune_drag_lifetimes();
+        let config = self.input.drag_sources.get_mut(&source)?;
+        if !route_is_live(&config.owner)
+            || config
+                .lifetime
+                .as_ref()
+                .is_some_and(|life| Arc::weak_count(life) != 0)
+        {
             return None;
         }
+        let payload = Box::new(config.payload.clone());
+        let life = Arc::new(());
+        let lifetime = Arc::downgrade(&life);
+        config.lifetime = Some(life);
+        let registration = config.registration;
+        let owner = config.owner.clone();
+        let preview = config.preview.clone();
+        let subtree = match preview.as_deref().map(|preview| &preview.content) {
+            Some(DragPreviewContent::Subtree(node)) => Some((*node, self.semantics_id(*node))),
+            _ => None,
+        };
+        let pointer = capture.spec.id;
+        let mut drag = DragSession {
+            source,
+            pointer,
+            default_effect: payload.effect,
+            payload,
+            effect_override: None,
+            modifiers: self.input_modifiers(),
+            preview,
+            subtree,
+            origin: self.surface_origin(root),
+            lifetime: DragLifetime {
+                registration,
+                entity: self.semantics_id(source),
+                source: lifetime,
+                owner,
+            },
+            completions: None,
+        };
+        drag.update_effect();
+        if self.resume_drag_session(root, drag, point).is_err() {
+            self.retire_drag_sources(source, false);
+            return None;
+        }
+        let _ = self.trigger(source, &EventKind::DragStart, pointer.source());
         let _ = self.emit_cue(
             source,
             CueTrigger::DragStart,
@@ -267,11 +663,11 @@ impl UiTree {
         point: [f32; 2],
         kind: DragKindId,
         filter: Option<&HitFilter<'_>>,
-        allowed: impl Fn(NodeId, DropZone) -> bool,
+        allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
     ) -> Option<DropHit> {
         let hit = self.layer_hit::<false>(root, point, filter).0?;
         let drop_hit = |id| {
-            let target = self.input.drop_targets.get(&id)?;
+            let target = self.drop_target(id)?;
             if !target.accepts.contains(&kind) || self.eligibility(id).is_disabled() {
                 return None;
             }
@@ -284,17 +680,24 @@ impl UiTree {
             {
                 return None;
             }
-            let third = match target.zones {
-                super::DropZones::Inside => 1.0,
-                super::DropZones::Horizontal => (left - rect.x) / rect.width * 3.0,
-                super::DropZones::Vertical => (top - rect.y) / rect.height * 3.0,
+            let y = (top - rect.y) / rect.height;
+            let split = |fraction: f32, before: f32, after: f32| {
+                if fraction < before {
+                    DropZone::Before
+                } else if fraction >= after {
+                    DropZone::After
+                } else {
+                    DropZone::Inside
+                }
             };
-            let zone = match third {
-                third if third < 1.0 => DropZone::Before,
-                third if third >= 2.0 => DropZone::After,
-                _ => DropZone::Inside,
+            let zone = match target.zones {
+                DropZones::Inside => DropZone::Inside,
+                DropZones::Horizontal => split((left - rect.x) / rect.width, 1.0 / 3.0, 2.0 / 3.0),
+                DropZones::Vertical => split(y, 1.0 / 3.0, 2.0 / 3.0),
+                DropZones::VerticalSplit => split(y, 0.5, 0.5),
+                DropZones::VerticalInset => split(y, 0.25, 0.75),
             };
-            allowed(id, zone).then_some((id, zone))
+            allowed(id, zone, target).then_some((id, zone))
         };
         for id in self.routed_ancestors(root, hit) {
             if let Some(hit) = drop_hit(id) {
@@ -306,6 +709,54 @@ impl UiTree {
         }
         None
     }
+
+    /// Picks a current drag target at a stationary pointer after layout or scrolling.
+    /// Hosts can supply the same shape and acceptance policies used for pointer dispatch.
+    pub fn reconcile_drag_over(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+        options: DispatchOptions<'_>,
+    ) {
+        if self.drag_surface() != Some(root) {
+            return;
+        }
+        let Some(drag) = self.pointer_drag(pointer) else {
+            return;
+        };
+        if !drag.is_live() {
+            self.cancel_drag();
+            return;
+        }
+        let over = self.pick_drag_target(root, point, drag, options);
+        self.set_drag_over(over);
+    }
+
+    fn pick_drag_target(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        drag: &DragSession,
+        options: DispatchOptions<'_>,
+    ) -> Option<DropHit> {
+        let source = self.local_drag_source(drag);
+        self.drop_target_at(
+            root,
+            point,
+            drag.payload.kind,
+            options.hit_filter,
+            |target, zone, config| {
+                !source.is_some_and(|source| {
+                    source == target
+                        || (!config.allow_ui_descendant && self.is_within(target, source))
+                }) && options
+                    .drop_allowed
+                    .is_none_or(|allowed| allowed(self, source, target, &drag.payload, zone))
+            },
+        )
+    }
+
     pub(super) fn route_drag(
         &mut self,
         root: NodeId,
@@ -318,27 +769,33 @@ impl UiTree {
         let over = match phase {
             Move(_) | Up(PointerButton::Primary) => {
                 let source = self.local_drag_source(drag);
-                let hit = self.drop_target_at(
+                let hit = self.pick_drag_target(
                     root,
                     point,
-                    drag.payload.kind,
-                    filters.hit,
-                    |target, zone| {
-                        !source.is_some_and(|source| self.is_within(target, source))
-                            && (filters.drop)(self, source, target, &drag.payload, zone)
+                    drag,
+                    DispatchOptions {
+                        hit_filter: filters.hit,
+                        drop_allowed: Some(filters.drop),
                     },
                 );
                 if matches!(phase, Up(_)) {
-                    let payload = self.end_drag(false)?;
-                    if let Some((target, zone)) = hit {
+                    let drag = self.detach_drag(false)?;
+                    let surface = self.surface_origin(root);
+                    let destination = hit.map(|(target, zone)| DropDestination {
+                        surface,
+                        target,
+                        zone,
+                    });
+                    if let Some(DropDestination { target, zone, .. }) = destination {
                         self.emit_action(UiAction::DragDrop {
                             source,
                             target,
-                            payload,
+                            payload: (*drag.payload).clone(),
                             zone,
                             source_kind: id.source(),
-                            surface: self.surface_origin(root),
+                            surface,
                         });
+                        let _ = self.trigger(target, &EventKind::Drop, id.source());
                         let _ = self.emit_cue(
                             target,
                             CueTrigger::Drop,
@@ -347,6 +804,7 @@ impl UiTree {
                             point,
                         );
                     }
+                    self.finish_drag(drag, destination);
                 } else {
                     self.move_drag_preview(point);
                     self.set_drag_over(hit);
@@ -356,6 +814,18 @@ impl UiTree {
             _ => self.drag_over(),
         };
         Some(InputResponse::routed(over.map(|over| over.0), true))
+    }
+}
+
+fn route_is_live(owner: &Option<Weak<()>>) -> bool {
+    owner.as_ref().is_none_or(|owner| owner.strong_count() != 0)
+}
+
+fn same_owner(left: &Option<Weak<()>>, right: &Option<Weak<()>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.ptr_eq(right),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -372,14 +842,7 @@ mod tests {
                 .spawn_child(root, NodeKind::Box, NodeStyle::default())
                 .unwrap();
             tree.set_bounds(id, Rect::new(x, 0.0, 40.0, 40.0));
-            tree.set_drag_source(
-                id,
-                Some(DragPayload {
-                    kind: DragKindId(1),
-                    handle: 1,
-                    text: None,
-                }),
-            );
+            tree.set_drag_source(id, Some(DragPayload::new(DragKindId(1), 1)));
             id
         };
         let source = add_source(&mut origin, 0.0);
@@ -411,7 +874,7 @@ mod tests {
         assert!(origin.drag_source_active(source));
         release(&mut origin, root);
         assert!(!origin.drag_source_active(source));
-        assert!(origin.input.drag_lifetimes.is_empty());
+        assert!(origin.input.drag_sources[&source].lifetime.is_none());
 
         start(&mut origin, 5.0);
         let session = origin.take_drag_session().unwrap();
@@ -420,13 +883,48 @@ mod tests {
         receiver
             .resume_drag_session(receiver_root, session, [15.0, 5.0])
             .unwrap();
-        assert!(origin.input.drag_lifetimes.contains_key(&source));
+        assert!(origin.input.drag_sources[&source].lifetime.is_some());
         assert!(origin.drag_source_active(source));
         release(&mut receiver, receiver_root);
         assert!(!origin.drag_source_active(source));
 
+        origin.flush_drag_events();
         start(&mut origin, 55.0);
-        assert!(origin.input.drag_lifetimes.contains_key(&other));
-        assert!(!origin.input.drag_lifetimes.contains_key(&source));
+        assert!(origin.input.drag_sources[&other].lifetime.is_some());
+        assert!(origin.input.drag_sources[&source].lifetime.is_none());
+    }
+
+    #[test]
+    fn plain_button_motion_leaves_unrelated_drag_lifetimes_untouched() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let button = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.set_bounds(button, Rect::new(0.0, 0.0, 40.0, 40.0));
+        tree.set_control_activation(button, true);
+        let mut sources = Vec::new();
+        for handle in 0..128 {
+            let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+            tree.set_drag_source(id, Some(DragPayload::new(DragKindId(1), handle)));
+            tree.input.drag_sources.get_mut(&id).unwrap().lifetime = Some(Arc::new(()));
+            sources.push(id);
+        }
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]),
+            Default::default(),
+        );
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Move([12.0, 0.0]).at(PointerId::Mouse, [17.0, 5.0]),
+            Default::default(),
+        );
+        assert!(tree.drag_session().is_none());
+        assert!(
+            sources
+                .iter()
+                .all(|id| tree.input.drag_sources[id].lifetime.is_some())
+        );
     }
 }

@@ -60,6 +60,8 @@ records! {
     /// A host-neutral request for an advertised action on a retained node.
     pub struct SemanticActionRequest {
         pub target: NodeId, pub action: SemanticsActions,
+        /// The external identity of `target` when the request was validated.
+        pub semantics_id: u64,
         /// Proposed absolute result of a numeric action, resolved at request time.
         pub numeric: Option<f64>,
     }
@@ -72,6 +74,8 @@ records! {
         pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>, pub source_span: Option<SourceSpan>,
         pub live: Option<LiveRegion>,
         pub active_descendant: Option<NodeId>,
+        /// Zero-based hierarchy depth, independent of retained ancestry.
+        pub level: Option<usize>,
         /// One-based position within the full collection, including unrealized items.
         pub position_in_set: Option<usize>,
         pub size_of_set: Option<usize>,
@@ -80,6 +84,23 @@ records! {
         pub has_popup: Option<HasPopup>,
         pub controls: Vec<NodeId>,
         pub owns: Vec<NodeId>,
+    }
+}
+
+impl SemanticActionRequest {
+    /// Captures the current identity for a request issued directly by an embedding host.
+    pub fn new(
+        tree: &UiTree,
+        target: NodeId,
+        action: SemanticsActions,
+        numeric: Option<f64>,
+    ) -> Self {
+        Self {
+            target,
+            semantics_id: tree.semantics_id(target),
+            action,
+            numeric,
+        }
     }
 }
 
@@ -233,7 +254,7 @@ impl SemanticsNode {
             (&self.label, &self.value, &self.description, &self.test_id, &self.placeholder),
             self.numeric.map(|n| [n.value, n.min, n.max, n.step].map(f64::to_bits)),
             (
-                self.live, self.active_descendant, self.position_in_set, self.size_of_set,
+                self.live, self.active_descendant, self.level, self.position_in_set, self.size_of_set,
                 self.orientation, self.has_popup,
             ),
             (&self.controls, &self.owns),

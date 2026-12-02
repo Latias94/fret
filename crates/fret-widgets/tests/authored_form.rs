@@ -337,11 +337,7 @@ impl Form {
     }
 
     fn semantic_action(&mut self, scope: &str, id: &str, action: A, numeric: Option<f64>) -> bool {
-        let request = SemanticActionRequest {
-            target: self.node(scope, id),
-            action,
-            numeric,
-        };
+        let request = SemanticActionRequest::new(&self.tree, self.node(scope, id), action, numeric);
         let handled = self
             .widgets
             .run_semantic_action(&mut self.tree, self.mount.root(), request);
@@ -425,10 +421,9 @@ fn authored_toggles_follow_the_winning_checked_value_and_write_permission() {
 
     let checked = |tree: &UiTree, node| tree.semantic_flags(node).contains(F::CHECKED);
     let indicator = |tree: &UiTree, node| tree.style(tree.children(node)[0]).unwrap().opacity;
-    let activate = |target| SemanticActionRequest {
-        target,
-        action: A::ACTIVATE,
-        numeric: None,
+    let activate = |widgets: &mut Widgets, tree: &mut UiTree, target| {
+        let request = SemanticActionRequest::new(tree, target, A::ACTIVATE, None);
+        widgets.run_semantic_action(tree, root, request)
     };
     for (node, role, expected, opacity) in [
         (literal, R::CheckBox, true, 0.25),
@@ -446,7 +441,7 @@ fn authored_toggles_follow_the_winning_checked_value_and_write_permission() {
             },
             Default::default(),
         );
-        let _ = widgets.run_semantic_action(&mut tree, root, activate(node));
+        let _ = activate(&mut widgets, &mut tree, node);
         assert_eq!(checked(&tree, node), expected);
         assert_eq!(indicator(&tree, node), opacity);
         assert!(store.drain_actions(&mut tree).is_empty());
@@ -456,7 +451,7 @@ fn authored_toggles_follow_the_winning_checked_value_and_write_permission() {
     assert!(checked(&tree, one_way));
     assert_eq!(indicator(&tree, one_way), 0.25);
 
-    assert!(widgets.run_semantic_action(&mut tree, root, activate(two_way)));
+    assert!(activate(&mut widgets, &mut tree, two_way));
     assert!(!checked(&tree, two_way));
     let actions = store.drain_actions(&mut tree);
     assert!(matches!(actions.as_slice(), [UiAction::SetPath {
@@ -465,7 +460,7 @@ fn authored_toggles_follow_the_winning_checked_value_and_write_permission() {
     assert!(store.set(flag, true.into()));
     sync(&mut tree, &mut store, &mut widgets);
     assert!(checked(&tree, two_way));
-    assert!(widgets.run_semantic_action(&mut tree, root, activate(free)));
+    assert!(activate(&mut widgets, &mut tree, free));
     assert!(checked(&tree, free));
     assert!(store.drain_actions(&mut tree).is_empty());
 }
@@ -616,24 +611,23 @@ fn authored_number_handle_scrubs_and_a_rejected_step_restores_the_store_value() 
         bounds.x + bounds.width * 0.5,
         bounds.y + bounds.height * 0.5,
     ];
-    let end = [start[0] + 8.0, start[1]];
+    let crossed = [start[0] + 8.0, start[1]];
+    let end = [crossed[0] + 8.0, crossed[1]];
     form.pointer(PointerPhase::Down(PointerButton::Primary), start);
+    form.pointer(PointerPhase::Move([8.0, 0.0]), crossed);
+    assert_eq!(form.value("video.amount"), &UiValue::I64(14));
     form.pointer(PointerPhase::Move([8.0, 0.0]), end);
-    assert_eq!(form.value("video.amount"), &UiValue::I64(18));
+    assert_eq!(form.value("video.amount"), &UiValue::I64(22));
     form.pointer(PointerPhase::Up(PointerButton::Primary), end);
     assert_eq!(form.history.undo_len(), 1);
     form.undo();
 
     let step = form.node("video", "amount-up");
-    assert!(form.widgets.run_semantic_action(
-        &mut form.tree,
-        form.mount.root(),
-        SemanticActionRequest {
-            target: step,
-            action: A::ACTIVATE,
-            numeric: None,
-        }
-    ));
+    let request = SemanticActionRequest::new(&form.tree, step, A::ACTIVATE, None);
+    assert!(
+        form.widgets
+            .run_semantic_action(&mut form.tree, form.mount.root(), request,)
+    );
     let actions = form.store.drain_actions(&mut form.tree);
     assert!(matches!(
         actions.as_slice(),
@@ -711,15 +705,8 @@ fn authored_submenu_preserves_row_sizes_and_emits_check_and_keyed_selection() {
     let check = tree.find_by_key(root, "snap").unwrap();
     let final_choice = tree.find_by_key(root, "final").unwrap();
     let activate = |widgets: &mut Widgets, tree: &mut UiTree, target, action| {
-        assert!(widgets.run_semantic_action(
-            tree,
-            root,
-            SemanticActionRequest {
-                target,
-                action,
-                numeric: None
-            }
-        ));
+        let request = SemanticActionRequest::new(tree, target, action, None);
+        assert!(widgets.run_semantic_action(tree, root, request));
     };
     activate(&mut widgets, &mut tree, trigger, A::EXPAND);
     step(&mut tree, &mut store, &mut widgets);

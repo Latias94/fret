@@ -4,8 +4,9 @@ use fret_core::input::{
     KeyStroke, PointerPhase,
 };
 use fret_core::{
-    ActionId, ChangeSource, CueId, CueTrigger, InputEvent, InputResponse, NodeId, NodeKind,
-    NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ActionId, ChangeSource, CueId, CueTrigger, DropDestination, InputEvent, InputResponse, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, SeatId, UiAction,
+    UiTree,
 };
 use fret_render::{Rect, TextureId, UvRect};
 
@@ -14,9 +15,8 @@ const POINTER: PointerId = PointerId::Pen(3);
 
 fn payload() -> DragPayload {
     DragPayload {
-        kind: KIND,
-        handle: 42,
         text: Some("Row".into()),
+        ..DragPayload::new(KIND, 42)
     }
 }
 
@@ -50,6 +50,7 @@ fn fixture() -> (UiTree, NodeId, NodeId, NodeId) {
         Some(DropTarget {
             accepts: [KIND].into_iter().collect(),
             zones: DropZones::Vertical,
+            allow_ui_descendant: false,
         }),
     );
     (tree, root, source, target)
@@ -58,17 +59,21 @@ fn fixture() -> (UiTree, NodeId, NodeId, NodeId) {
 #[test]
 fn custom_drag_preview_transfers_with_session_and_keeps_drop_target_hittable() {
     let (mut owner, root, source, _) = fixture();
-    assert!(owner.set_drag_preview(
-        source,
-        Some(fret_core::DragPreview {
-            kind: Some(NodeKind::Text("Ghost".into())),
-            offset: [-4.0, -3.0],
-            style: NodeStyle::default().with(|style| {
-                style.width = fret_core::layout::Length::Px(28.0);
-                style.height = fret_core::layout::Length::Px(12.0);
-            }),
-        })
-    ));
+    assert!(
+        owner.set_drag_preview(
+            source,
+            Some(
+                fret_core::DragPreview::node(
+                    Some(NodeKind::Text("Ghost".into())),
+                    NodeStyle::default().with(|style| {
+                        style.width = fret_core::layout::Length::Px(28.0);
+                        style.height = fret_core::layout::Length::Px(12.0);
+                    }),
+                )
+                .with_offset([-4.0, -3.0])
+            )
+        )
+    );
     down(&mut owner, root);
     assert!(motion(&mut owner, root, 18.0, 12.0).consumed);
     let session = owner.take_drag_session().unwrap();
@@ -176,7 +181,7 @@ fn unrelated_surface_input_does_not_disrupt_a_drag_or_capture() {
     assert!(tree.drag_session().is_some());
     assert!(up(&mut tree, root, 80.0, 5.0, PointerButton::Primary).consumed);
     assert!(
-        matches!(tree.pending_actions(), [UiAction::DragDrop { source: Some(from), target: to, .. }] if *from == source && *to == target)
+        matches!(tree.pending_actions(), [UiAction::DragDrop { source: Some(from), target: to, .. }, UiAction::DragEnd { .. }] if *from == source && *to == target)
     );
 }
 
@@ -222,6 +227,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
         Some(DropTarget {
             accepts: [DragKindId(99)].into_iter().collect(),
             zones: DropZones::Inside,
+            allow_ui_descendant: false,
         }),
     );
     down(&mut tree, root);
@@ -245,16 +251,30 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
     let released = up(&mut tree, root, 75.0, 85.0, PointerButton::Primary);
     assert_eq!((released.consumed, released.target), (true, Some(target)));
     let actions: Vec<_> = tree.drain_actions().collect();
+    let surface = tree.surface_origin(root);
     assert_eq!(
         actions,
-        [UiAction::DragDrop {
-            source: Some(source),
-            target,
-            payload: payload(),
-            zone: DropZone::After,
-            source_kind: ChangeSource::Pen,
-            surface: tree.surface_origin(root),
-        }]
+        [
+            UiAction::DragDrop {
+                source: Some(source),
+                target,
+                payload: payload(),
+                zone: DropZone::After,
+                source_kind: ChangeSource::Pen,
+                surface,
+            },
+            UiAction::DragEnd {
+                source,
+                payload: payload(),
+                destination: DropDestination {
+                    surface,
+                    target,
+                    zone: DropZone::After
+                },
+                source_kind: ChangeSource::Pen,
+                surface,
+            }
+        ]
     );
     let cues = tree.drain_cues().collect::<Vec<_>>();
     assert_eq!(
@@ -286,7 +306,7 @@ fn cancel_events_remove_drag_state_and_consume_the_release() {
         InputEvent::PointerCancel { id: POINTER },
         InputEvent::WindowFocus(false),
     ] {
-        let (mut tree, root, _, target) = fixture();
+        let (mut tree, root, source, target) = fixture();
         down(&mut tree, root);
         motion(&mut tree, root, 75.0, 5.0);
         let preview = preview(&tree);
@@ -296,7 +316,7 @@ fn cancel_events_remove_drag_state_and_consume_the_release() {
         assert!(!tree.pseudo_state(target).contains(PseudoState::DRAG_OVER));
         let released = up(&mut tree, root, 500.0, 500.0, PointerButton::Primary);
         assert!(released.consumed && released.target.is_none());
-        assert!(tree.drain_actions().next().is_none());
+        assert_cancel(&mut tree, root, source);
     }
 }
 
@@ -309,6 +329,7 @@ fn transferred_drag_accepts_a_target_with_the_same_node_id() {
     let drop = DropTarget {
         accepts: [DragKindId(99), KIND].into_iter().collect(),
         zones: DropZones::Inside,
+        allow_ui_descendant: false,
     };
     origin.set_drop_target(source, Some(drop.clone()));
     receiver.set_drop_target(target, Some(drop));
@@ -362,7 +383,21 @@ fn transferred_drag_accepts_a_target_with_the_same_node_id() {
     assert_eq!(motion(&mut origin, root, 75.0, 5.0).target, Some(hovered));
     assert!(origin.pseudo_state(hovered).contains(PseudoState::HOVERED));
     assert!(up(&mut origin, root, 500.0, 500.0, PointerButton::Primary).consumed);
-    assert!(origin.drain_actions().next().is_none());
+    let surface = origin.surface_origin(root);
+    assert_eq!(
+        origin.drain_actions().collect::<Vec<_>>(),
+        [UiAction::DragEnd {
+            source,
+            payload: payload(),
+            destination: DropDestination {
+                surface: receiver.surface_origin(destination),
+                target,
+                zone: DropZone::Inside
+            },
+            source_kind: ChangeSource::Pen,
+            surface,
+        }]
+    );
 }
 
 #[test]
@@ -478,7 +513,7 @@ fn host_drop_veto_is_checked_on_hover_and_again_on_release() {
         )
         .consumed
     );
-    assert!(tree.drain_actions().next().is_none());
+    assert_cancel(&mut tree, root, source);
 }
 
 #[test]
@@ -525,7 +560,7 @@ fn a_single_dispatch_honors_both_hit_shape_and_drop_policy() {
     assert!(tree.dispatch(root, release, options).consumed);
     assert!(matches!(
         tree.pending_actions(),
-        [UiAction::DragDrop { source: Some(from), target: to, .. }] if *from == source && *to == target
+        [UiAction::DragDrop { source: Some(from), target: to, .. }, UiAction::DragEnd { .. }] if *from == source && *to == target
     ));
 }
 
@@ -537,7 +572,7 @@ fn drop_routing_skips_disabled_children_but_respects_the_bubble_boundary() {
         (true, true, true),
         (false, true, true),
     ] {
-        let (mut tree, root, _, zone) = fixture();
+        let (mut tree, root, source, zone) = fixture();
         let label = child(&mut tree, zone, 70.0);
         tree.node_mut(label)
             .and_then(|mut node| node.edit_style(|style| style.stop_propagation = stops))
@@ -549,6 +584,7 @@ fn drop_routing_skips_disabled_children_but_respects_the_bubble_boundary() {
                 Some(DropTarget {
                     accepts: [KIND].into_iter().collect(),
                     zones: DropZones::Vertical,
+                    allow_ui_descendant: false,
                 }),
             );
         }
@@ -567,17 +603,17 @@ fn drop_routing_skips_disabled_children_but_respects_the_bubble_boundary() {
         if let Some(target) = expected {
             assert!(matches!(
                 tree.pending_actions(),
-                [UiAction::DragDrop { target: actual, .. }] if *actual == target
+                [UiAction::DragDrop { target: actual, .. }, UiAction::DragEnd { .. }] if *actual == target
             ));
         } else {
-            assert!(tree.pending_actions().is_empty());
+            assert_cancel(&mut tree, root, source);
         }
     }
 }
 
 #[test]
 fn removing_the_hovered_target_and_opening_a_modal_clears_drag_routing() {
-    let (mut tree, root, _, target) = fixture();
+    let (mut tree, root, source, target) = fixture();
     down(&mut tree, root);
     motion(&mut tree, root, 75.0, 5.0);
     let preview = preview(&tree);
@@ -594,7 +630,7 @@ fn removing_the_hovered_target_and_opening_a_modal_clears_drag_routing() {
     let released = up(&mut tree, root, 75.0, 5.0, PointerButton::Primary);
     assert!(released.consumed && released.target.is_none());
     assert!(tree.kind(preview).is_none() && tree.drag_session().is_none());
-    assert!(tree.drain_actions().next().is_none());
+    assert_cancel(&mut tree, root, source);
 }
 
 #[test]
@@ -613,12 +649,12 @@ fn moving_a_drag_source_into_an_off_surface_container_cancels_the_drop() {
         Default::default(),
     );
     assert!(released.consumed);
-    assert!(tree.drain_actions().next().is_none());
+    assert_cancel(&mut tree, root, source);
 }
 
 #[test]
 fn secondary_press_cancels_drag_and_consumes_its_primary_release() {
-    let (mut tree, root, _, _) = fixture();
+    let (mut tree, root, source, _) = fixture();
     down(&mut tree, root);
     motion(&mut tree, root, 75.0, 5.0);
     let ghost = preview(&tree);
@@ -644,7 +680,359 @@ fn secondary_press_cancels_drag_and_consumes_its_primary_release() {
             .consumed
         );
     }
-    assert!(tree.pending_actions().is_empty());
+    assert_cancel(&mut tree, root, source);
+}
+
+fn assert_cancel(tree: &mut UiTree, root: NodeId, source: NodeId) {
+    let surface = tree.surface_origin(root);
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::DragCancel {
+            source,
+            surface,
+            payload: payload(),
+            source_kind: ChangeSource::Pen,
+        }]
+    );
+}
+
+#[test]
+fn modifiers_and_host_override_keep_ordered_handles_on_drop_and_end() {
+    use fret_core::{DragEffect, Modifiers};
+
+    let (mut tree, root, source, target) = fixture();
+    assert_eq!(DragPayload::new(KIND, 42).effect, DragEffect::Move);
+    let mut payload = DragPayload::with_handles(KIND, [u64::MAX, 8, 42]);
+    payload.effect = DragEffect::Link;
+    tree.set_drag_source(source, Some(payload));
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 35.0);
+    let effect = |tree: &UiTree| tree.drag_session().unwrap().payload().effect;
+    assert_eq!(effect(&tree), DragEffect::Link);
+    tree.set_input_modifiers(Modifiers {
+        ctrl: true,
+        ..Default::default()
+    });
+    assert_eq!(effect(&tree), DragEffect::Copy);
+    tree.set_input_modifiers(Modifiers {
+        ctrl: true,
+        alt: true,
+        ..Default::default()
+    });
+    assert_eq!(effect(&tree), DragEffect::Link);
+    assert!(tree.set_drag_effect_override(Some(DragEffect::Move)));
+    assert_eq!(effect(&tree), DragEffect::Move);
+    assert!(tree.set_drag_effect_override(None));
+    assert_eq!(effect(&tree), DragEffect::Link);
+    tree.set_input_modifiers(Modifiers {
+        alt: true,
+        ..Default::default()
+    });
+    up(&mut tree, root, 75.0, 35.0, PointerButton::Primary);
+    assert!(matches!(tree.pending_actions(), [
+        UiAction::DragDrop { target: hit, payload: dropped, .. },
+        UiAction::DragEnd { source: from, payload: ended, .. },
+    ] if *hit == target && *from == source && dropped == ended
+        && dropped.handles.as_slice() == [u64::MAX, 8, 42] && dropped.effect == DragEffect::Copy));
+}
+
+#[test]
+fn cross_surface_transfer_keeps_modifiers_until_explicitly_updated() {
+    use fret_core::{DragEffect, Modifiers};
+
+    for modifiers in [
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        },
+    ] {
+        let expected = if modifiers.ctrl && modifiers.alt {
+            DragEffect::Link
+        } else {
+            DragEffect::Copy
+        };
+        let (mut origin, root, _, _) = fixture();
+        origin.set_input_modifiers(modifiers);
+        down(&mut origin, root);
+        motion(&mut origin, root, 15.0, 5.0);
+        let session = origin.take_drag_session().unwrap();
+        assert_eq!(session.payload().effect, expected);
+
+        let (mut receiver, receiving_root, _, _) = fixture();
+        receiver
+            .resume_drag_session(receiving_root, session, [75.0, 5.0])
+            .unwrap();
+        let effect = |tree: &UiTree| tree.drag_session().unwrap().payload().effect;
+        assert_eq!(effect(&receiver), expected);
+        assert!(receiver.set_drag_effect_override(Some(DragEffect::Move)));
+        assert!(receiver.set_drag_effect_override(None));
+        assert_eq!(effect(&receiver), expected);
+        receiver.set_input_modifiers(Modifiers::default());
+        assert_eq!(effect(&receiver), DragEffect::Move);
+    }
+}
+
+#[test]
+fn descendant_opt_in_still_requires_host_drop_policy() {
+    for (allow_ui_descendant, host_accepts) in [(false, true), (true, false), (true, true)] {
+        let (mut tree, root, source, _) = fixture();
+        let descendant = child(&mut tree, source, 20.0);
+        tree.set_drop_target(
+            descendant,
+            Some(DropTarget {
+                allow_ui_descendant,
+                ..DropTarget::new(KIND)
+            }),
+        );
+        let allowed = |_: &UiTree, from, target, _: &DragPayload, _| {
+            assert_eq!((from, target), (Some(source), descendant));
+            host_accepts
+        };
+        let opts = fret_core::DispatchOptions {
+            drop_allowed: Some(&allowed),
+            ..Default::default()
+        };
+        down(&mut tree, root);
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Move([20.0, 0.0]).at(POINTER, [25.0, 5.0]),
+            opts,
+        );
+        let should_accept = allow_ui_descendant && host_accepts;
+        assert_eq!(
+            tree.drag_over(),
+            should_accept.then_some((descendant, DropZone::Inside))
+        );
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Up(PointerButton::Primary).at(POINTER, [25.0, 5.0]),
+            opts,
+        );
+        if should_accept {
+            assert!(
+                matches!(tree.pending_actions(), [UiAction::DragDrop { target, .. }, UiAction::DragEnd { .. }] if *target == descendant)
+            );
+        } else {
+            assert_cancel(&mut tree, root, source);
+        }
+    }
+}
+
+#[test]
+fn subtree_preview_paints_live_children_at_the_pointer_without_reparenting() {
+    use fret_core::{
+        DragPreview,
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Affine2d, Color, DrawCmd, DrawList};
+
+    let (mut tree, root, source, target) = fixture();
+    let item = child(&mut tree, source, 18.0);
+    let first = Color::from_srgb8(20, 150, 230, 255);
+    let second = Color::from_srgb8(230, 30, 10, 255);
+    let set_color = |tree: &mut UiTree, color| {
+        tree.node_mut(item)
+            .and_then(|mut node| node.edit_style(|style| style.background = color))
+            .unwrap();
+    };
+    set_color(&mut tree, first);
+    let initial_count = tree.len();
+    assert!(tree.set_drag_preview(source, Some(DragPreview::subtree(source))));
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+    assert_eq!(tree.len(), initial_count + 1);
+    assert_eq!(tree.parent(item), Some(source));
+    assert_eq!(tree.hit_test(root, [85.0, 15.0]), Some(target));
+
+    let mut text = TextLayoutCache::default();
+    let mut paint = PaintCache::default();
+    let mut draws = DrawList::new();
+    let check = |draws: &DrawList, color, translate| {
+        let quads = draws
+            .commands()
+            .iter()
+            .filter(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == color));
+        assert_eq!(quads.count(), 2);
+        let preview = draws.commands().last_chunk::<3>().unwrap();
+        assert!(
+            matches!(preview, [DrawCmd::PushTransform(transform), DrawCmd::SdfQuad { fill, .. }, DrawCmd::PopTransform]
+            if *fill == color && draws.transform(*transform) == Some(&Affine2d::translation(translate).matrix()))
+        );
+    };
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut draws);
+    check(&draws, first, [83.0, 13.0]);
+    set_color(&mut tree, second);
+    motion(&mut tree, root, 85.0, 10.0);
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut draws);
+    check(&draws, second, [93.0, 18.0]);
+    up(&mut tree, root, 85.0, 10.0, PointerButton::Primary);
+    assert_eq!(tree.len(), initial_count);
+}
+
+#[test]
+fn subtree_preview_anchors_in_visual_space_and_falls_back_after_recycling() {
+    use fret_core::{
+        DragPreview, Transform2d,
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Affine2d, Color, DrawCmd, DrawList};
+
+    let (mut tree, root, source, _) = fixture();
+    let item = child(&mut tree, root, 140.0);
+    let color = Color::from_srgb8(20, 150, 230, 255);
+    let _ = tree
+        .node_mut(item)
+        .and_then(|mut node| {
+            node.edit_style(|style| style.background = color)?;
+            node.set_transform(Transform2d {
+                translate: [7.0, 4.0],
+                scale: [2.0, 1.0],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(tree.set_drag_preview(source, Some(DragPreview::subtree(item))));
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+
+    let mut text = TextLayoutCache::default();
+    let mut paint = PaintCache::new();
+    let mut draws = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut draws);
+    assert!(matches!(draws.commands().last_chunk::<3>(),
+        Some([DrawCmd::PushTransform(transform), DrawCmd::SdfQuad { bounds, fill, .. }, DrawCmd::PopTransform])
+        if *fill == color && draws.transform(*transform) == Some(&Affine2d::from_cols(
+            [2.0, 0.0], [0.0, 1.0], [83.0 - 2.0 * bounds.x, 13.0 - bounds.y],
+        ).matrix())
+    ));
+
+    tree.clear_dirty();
+    let identity = tree.semantics_id(item);
+    tree.rotate_semantic_ids(item);
+    assert_ne!(tree.semantics_id(item), identity);
+    assert!(tree.has_dirty_visuals());
+    assert!(tree.kind(item).is_some());
+    assert_eq!(
+        tree.kind(preview(&tree)),
+        Some(&NodeKind::Text("Row".into()))
+    );
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut draws);
+    assert_eq!(
+        draws
+            .commands()
+            .iter()
+            .filter(|cmd| { matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == color) })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn translucent_subtree_preview_isolates_overlapping_children() {
+    use fret_core::{
+        DragPreview,
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Affine2d, Color, DrawCmd, DrawList};
+
+    let (mut tree, root) = surface();
+    let color = Color::from_srgb8(20, 150, 230, 255);
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| style.opacity = 0.8)
+        .unwrap();
+    let decoy = child(&mut tree, root, 300.0);
+    let decoy_paint = child(&mut tree, decoy, 310.0);
+    tree.node_mut(decoy_paint)
+        .unwrap()
+        .edit_style(|style| style.background = color)
+        .unwrap();
+    let source = child(&mut tree, root, 0.0);
+    tree.node_mut(source)
+        .unwrap()
+        .edit_style(|style| {
+            style.opacity = 0.5;
+            style.background = color;
+        })
+        .unwrap();
+    let nested = child(&mut tree, source, 12.0);
+    let visible = child(&mut tree, nested, 15.0);
+    tree.node_mut(visible)
+        .unwrap()
+        .edit_style(|style| style.background = color)
+        .unwrap();
+    tree.set_drag_source(source, Some(payload()));
+    assert!(tree.set_drag_preview(source, Some(DragPreview::subtree(source))));
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+
+    let mut draws = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::default(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut draws,
+    );
+    let preview = draws
+        .commands()
+        .iter()
+        .position(|command| {
+            matches!(command, DrawCmd::PushTransform(id) if draws.transform(*id)
+            == Some(&Affine2d::translation([83.0, 13.0]).matrix()))
+        })
+        .unwrap();
+    assert!(matches!(
+        &draws.commands()[preview + 1..],
+        [
+            DrawCmd::PushLayer { opacity: 0.5, .. },
+            DrawCmd::SdfQuad { opacity: 1.0, .. },
+            DrawCmd::SdfQuad { opacity: 1.0, .. },
+            DrawCmd::PopLayer,
+            DrawCmd::PopTransform,
+        ]
+    ));
+}
+
+#[test]
+fn dropping_an_unattached_session_delivers_one_cancellation_to_its_source() {
+    let (mut origin, root, source, _) = fixture();
+    down(&mut origin, root);
+    motion(&mut origin, root, 75.0, 5.0);
+    drop(origin.take_drag_session().unwrap());
+    assert!(origin.has_pending_drag_events());
+    assert_cancel(&mut origin, root, source);
+    assert!(!origin.has_pending_drag_events());
+    assert!(origin.drain_actions().next().is_none());
+}
+
+#[test]
+fn replacing_a_drag_source_registration_retires_its_transferred_session() {
+    use fret_core::EventKind;
+
+    let (mut origin, root, source, _) = fixture();
+    down(&mut origin, root);
+    motion(&mut origin, root, 75.0, 5.0);
+    let session = origin.take_drag_session().unwrap();
+    assert!(session.is_live());
+    origin.set_drag_source(source, Some(payload()));
+    origin.set_event_actions(source, &[(EventKind::DragCancel, ActionId(123))]);
+    assert!(!session.is_live());
+    drop(session);
+    assert_cancel(&mut origin, root, source);
 }
 
 #[test]
@@ -740,7 +1128,8 @@ fn touch_drag_source_wins_against_ancestor_scroll() {
         .consumed
     );
     assert_eq!(
-        tree.drag_session().map(|drag| drag.payload().handle),
+        tree.drag_session()
+            .and_then(|drag| drag.payload().first_handle()),
         Some(42)
     );
     assert_eq!(tree.scroll_offset(root), [0.0; 2]);

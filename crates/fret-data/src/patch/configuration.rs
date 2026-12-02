@@ -1,7 +1,10 @@
+use std::sync::Weak;
+
 use fret_core::behaviors::{
     FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap, Placement, PlacementAlign,
     PlacementSide, PlacementSize, PlacementTarget,
 };
+use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
 use fret_core::{ActionId, EventKind, NodeId, UiTree};
 use fret_render::Color;
@@ -88,6 +91,147 @@ impl CompiledModule {
 
 pub(super) fn event_property(name: &str) -> bool {
     name == "arg" || name.starts_with("on-")
+}
+
+pub(super) fn drag_property(name: &str) -> bool {
+    matches!(
+        name,
+        "draggable"
+            | "drag-kind"
+            | "drag-handle"
+            | "drag-effect"
+            | "drag-preview"
+            | "drop-kinds"
+            | "drop-zones"
+            | "drop-allow-ui-descendant"
+    )
+}
+
+pub(super) fn configuration_link(name: &str) -> bool {
+    focus_link(name) || name == "drag-preview"
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct DragConfig {
+    source: Option<DragPayload>,
+    target: Option<DropTarget>,
+    preview: Option<NodeId>,
+}
+
+impl DragConfig {
+    pub(super) fn read(
+        tree: &UiTree,
+        id: NodeId,
+        values: &[(SmolStr, UiValue)],
+        links: Option<&LinkIndex>,
+    ) -> Self {
+        let value = |name| find_prop(values, name);
+        let source = (value("draggable").and_then(UiValue::as_bool) == Some(true))
+            .then(|| {
+                let kind = value("drag-kind").and_then(drag_kind)?;
+                if kind == DragKindId::EXTERNAL_FILES {
+                    return None;
+                }
+                let handles = match value("drag-handle") {
+                    Some(value) if *value != UiValue::Null => match value.as_list() {
+                        Some(handles) => handles.iter().map(unsigned).collect::<Option<_>>()?,
+                        None => [unsigned(value)?].into_iter().collect(),
+                    },
+                    _ => Default::default(),
+                };
+                let effect = match value("drag-effect").and_then(UiValue::as_str) {
+                    Some("copy") => DragEffect::Copy,
+                    Some("link") => DragEffect::Link,
+                    _ => DragEffect::Move,
+                };
+                Some(DragPayload {
+                    kind,
+                    handles,
+                    effect,
+                    text: None,
+                })
+            })
+            .flatten();
+        let target = value("drop-kinds").and_then(|kinds| {
+            let accepts = if let Some(kinds) = kinds.as_list() {
+                kinds
+                    .iter()
+                    .map(drag_kind)
+                    .collect::<Option<smallvec::SmallVec<_>>>()?
+            } else if let Some(names) = kinds.as_str() {
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .map(drag_kind_name)
+                    .collect::<Option<_>>()?
+            } else {
+                [drag_kind(kinds)?].into_iter().collect()
+            };
+            let zones = match value("drop-zones").and_then(UiValue::as_str) {
+                Some("horizontal") => DropZones::Horizontal,
+                Some("vertical") => DropZones::Vertical,
+                Some("vertical-split") => DropZones::VerticalSplit,
+                Some("vertical-inset") => DropZones::VerticalInset,
+                _ => DropZones::Inside,
+            };
+            let allow_ui_descendant = value("drop-allow-ui-descendant")
+                .and_then(UiValue::as_bool)
+                .unwrap_or_default();
+            (!accepts.is_empty()).then_some(DropTarget {
+                accepts,
+                zones,
+                allow_ui_descendant,
+            })
+        });
+        let preview = source.as_ref().and_then(|_| {
+            let reference = value("drag-preview");
+            if reference.and_then(UiValue::as_str) == Some("self") {
+                Some(id)
+            } else {
+                links?.resolve(tree, id, reference)
+            }
+        });
+        Self {
+            source,
+            target,
+            preview,
+        }
+    }
+
+    pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self, owner: Weak<()>) {
+        if self.source != previous.source {
+            tree.set_owned_drag_source(id, self.source.clone(), owner.clone());
+        }
+        if self.source.is_some() && self.preview != previous.preview {
+            let _ = tree.set_drag_preview(id, self.preview.map(DragPreview::subtree));
+        }
+        if self.target != previous.target {
+            tree.set_owned_drop_target(id, self.target.clone(), owner);
+        }
+    }
+}
+
+fn unsigned(value: &UiValue) -> Option<u64> {
+    value
+        .as_i64()
+        .and_then(|number| number.try_into().ok())
+        .or_else(|| value.as_str()?.parse().ok())
+}
+
+fn drag_kind(value: &UiValue) -> Option<DragKindId> {
+    if let Some(name) = value.as_str() {
+        return drag_kind_name(name);
+    }
+    let kind = DragKindId(unsigned(value)?.try_into().ok()?);
+    (kind != DragKindId::DOCK).then_some(kind)
+}
+
+fn drag_kind_name(name: &str) -> Option<DragKindId> {
+    if name == "external-files" {
+        return Some(DragKindId::EXTERNAL_FILES);
+    }
+    let kind = DragKindId(name.parse().ok()?);
+    (kind != DragKindId::DOCK).then_some(kind)
 }
 
 pub(super) fn focus_link(name: &str) -> bool {

@@ -71,6 +71,52 @@ fn request(id: NodeId, action: Action, data: Option<ActionData>) -> ActionReques
     }
 }
 
+#[test]
+fn property_row_custom_slot_keeps_the_control_labelled() {
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+    use fret_data::{DataStore, parse_blueprint};
+
+    let source = concat!(
+        include_str!("../../../registries/fret-ui-studio/themes/light.fret"),
+        "\n",
+        include_str!("../../../registries/fret-ui-studio/components/property_row.fret"),
+        r#"
+        template Inspector {
+            use PropertyRow label="Exposure" {
+                slot label { text "EV" id=custom-label; }
+                slot control { text_input id=editor labelled-by="{label_ref}"; }
+            }
+        }
+        "#,
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = parse_blueprint(source)
+        .unwrap()
+        .compile(fret_widgets::WIDGET_TAGS)
+        .unwrap()
+        .mount(&mut tree, &mut store, "Inspector", Default::default())
+        .unwrap();
+    let root = mount.root();
+    let column = tree.find_by_key(root, "label-column").unwrap();
+    let custom = tree.find_by_key(root, "custom-label").unwrap();
+    let editor = tree.find_by_key(root, "editor").unwrap();
+    assert_eq!(tree.parent(custom), Some(column));
+    let mut text = TextLayoutCache::new();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([300.0, 60.0])).with_text(&mut text, 1.0));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let projected = update(&mut bridge, &tree, root, &mut text);
+    assert_eq!(
+        node(&projected, access_id(editor)).labelled_by(),
+        [access_id(column)]
+    );
+    assert_eq!(
+        node(&projected, access_id(column)).label(),
+        Some("Exposure")
+    );
+}
+
 #[derive(Default)]
 struct SemanticHost {
     requests: Vec<SemanticActionRequest>,
@@ -269,6 +315,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
                 app.requests.pop(),
                 Some(SemanticActionRequest {
                     target: root,
+                    semantics_id: ui.tree.semantics_id(root),
                     action,
                     numeric
                 })

@@ -11,7 +11,8 @@ use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::{
-    EventConfig, FocusConfig, LayerRequest, event_property, focus_property, layer_property,
+    DragConfig, EventConfig, FocusConfig, LayerRequest, drag_property, event_property,
+    focus_property, layer_property,
 };
 use super::expand::{Expansion, Scope};
 use super::instances::{InstanceId, Instances};
@@ -185,6 +186,7 @@ impl MountChanges {
             )
             || prop.starts_with("class:")
             || event_property(prop)
+            || drag_property(prop)
             || focus_property(prop)
             || layer_property(prop) && (prop == "layer" || has_layer)
     }
@@ -215,7 +217,7 @@ data_records! {
         theme_overrides: Box<[SmolStr]>,
         links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
         layers: FxHashMap<NodeId, Option<LayerRequest>>, layer_surface: Option<NodeId>, rtl: bool,
-        focus_rules: FxHashMap<NodeId, FocusConfig>,
+        focus_rules: FxHashMap<NodeId, FocusConfig>, drag_rules: FxHashMap<NodeId, DragConfig>,
         key_contexts: FxHashSet<NodeId>,
         instances: Instances,
         node_instances: SparseSecondaryMap<NodeId, InstanceId>,
@@ -602,6 +604,14 @@ impl MountedBlueprint {
             let _ =
                 tree.set_tooltip_text(id, changes.prop(id, "tooltip").and_then(UiValue::as_str));
             let values = changes.props(id);
+            if values.iter().any(|(name, _)| drag_property(name)) {
+                let next = DragConfig::read(tree, id, values, self.links.as_deref());
+                let previous = self.drag_rules.entry(id).or_default();
+                next.apply(tree, id, previous, Arc::downgrade(&self.lifetime));
+                *previous = next;
+            } else if let Some(previous) = self.drag_rules.remove(&id) {
+                DragConfig::default().apply(tree, id, &previous, Arc::downgrade(&self.lifetime));
+            }
             if let Some(context) = find_prop(values, "key-context").and_then(UiValue::as_str) {
                 tree.set_owned_key_context(
                     id,
@@ -863,6 +873,11 @@ impl MountedBlueprint {
             self.node_instances.clear();
             self.root_theme = ThemeScope::default();
             self.key_contexts.clear();
+            let owner = Arc::downgrade(&self.lifetime);
+            self.lifetime = Arc::default();
+            for (id, previous) in self.drag_rules.drain() {
+                DragConfig::default().apply(tree, id, &previous, owner.clone());
+            }
             self.remove(tree, store, root);
             store.preserve_unmount_edits(tree, self.token);
             for (id, node) in self.nodes.drain() {
@@ -961,6 +976,7 @@ impl MountedBlueprint {
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
                 store.unsubscribe_node(tree.id(), id);
                 store.events.remove(&(tree.id(), id));
+                self.drag_rules.remove(&id);
                 self.key_contexts.remove(&id);
                 self.node_instances.remove(id);
                 self.exit_paint.remove(&id);
@@ -1305,6 +1321,7 @@ impl MountedBlueprint {
                     .and_then(|mut node| node.set_semantics(Some(semantics)))?;
             }
             if self.layers.contains_key(&id)
+                || self.drag_rules.contains_key(&id)
                 || store
                     .mount_changes(self.token)
                     .and_then(|c| c.prop(id, "layer"))
@@ -1368,6 +1385,9 @@ impl MountedBlueprint {
             };
             self.exit_paint.insert(id);
             tree.cancel_path_edits(id);
+            if let Some(previous) = self.drag_rules.remove(&id) {
+                DragConfig::default().apply(tree, id, &previous, Arc::downgrade(&self.lifetime));
+            }
             self.node_instances.remove(id);
             if self.key_contexts.remove(&id) {
                 tree.set_owned_key_context(id, None, Arc::downgrade(&self.lifetime));
@@ -1392,6 +1412,7 @@ impl MountedBlueprint {
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
             self.layers.remove(&id);
+            self.drag_rules.remove(&id);
             self.focus_rules.remove(&id);
             self.key_contexts.remove(&id);
             self.exiting.remove(&id);
@@ -1470,7 +1491,7 @@ accessors! {
             tree: tree.id(), store: store.id(), root, surface, template: template.into(), namespace,
             program: Arc::clone(&program),
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
-            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), exit_paint: FxHashSet::default(), focus_rules: FxHashMap::default(),
+            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), exit_paint: FxHashSet::default(), focus_rules: FxHashMap::default(), drag_rules: FxHashMap::default(),
             instances: Instances::default(), node_instances: SparseSecondaryMap::new(),
             root_theme: ThemeScope::default(),
             key_contexts: FxHashSet::default(),

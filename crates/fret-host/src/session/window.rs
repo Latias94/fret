@@ -9,12 +9,15 @@ use fret_core::{
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Color, ColorTransfer, UiSurface};
 use fret_wgpu::{UiPassState, WgpuUiRenderer};
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position};
 use winit::event::{Ime, InnerSizeWriter, Modifiers as NativeModifiers};
 use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Theme, Window, WindowAttributes};
+use winit::window::{
+    CursorGrabMode, Fullscreen, ImePurpose as WinitIme, Theme, Window, WindowAttributes,
+};
 
 use super::files::FileDrag;
 use super::gpu::gpu_error;
@@ -27,7 +30,8 @@ use super::{
 };
 use crate::a11y::{Accessibility, GraftTarget};
 use crate::dock::{
-    HostWindowId, PresentationReceipt, PresentationTicket, SurfaceId, accessors, records,
+    HostWindowId, MonitorBounds, PresentationTicket, SurfaceId, WindowGeometry, WindowMode,
+    accessors, records,
 };
 
 records! {
@@ -410,6 +414,28 @@ impl NativeWindow {
         };
     }
 
+    pub(super) fn workspace_geometry(&self) -> WindowGeometry {
+        let mode = if self.window.fullscreen().is_some() {
+            WindowMode::Fullscreen
+        } else if self.window.is_maximized() {
+            WindowMode::Maximized
+        } else {
+            WindowMode::Windowed
+        };
+        // Winit interprets startup positions as client origins on macOS.
+        let position = if cfg!(target_os = "macos") {
+            self.window.inner_position()
+        } else {
+            self.window.outer_position()
+        };
+        sampled_workspace_geometry(
+            mode,
+            self.window.inner_size(),
+            position.ok(),
+            self.window.scale_factor(),
+        )
+    }
+
     pub(super) fn show(
         &mut self,
         surface: Option<SurfaceId>,
@@ -540,38 +566,32 @@ impl NativeWindow {
         true
     }
 
-    pub(super) fn pointer_lock(&mut self, request: bool) -> bool {
+    pub(super) fn pointer_lock(&mut self, request: bool, hide_cursor: bool) -> bool {
         if !matches!(self.lock, LockOwner::None | LockOwner::FretWidget) {
             return !request;
         }
-        self.set_lock(if request {
-            LockOwner::FretWidget
-        } else {
-            LockOwner::None
-        })
+        self.set_lock_with_cursor(
+            if request {
+                LockOwner::FretWidget
+            } else {
+                LockOwner::None
+            },
+            hide_cursor,
+        )
     }
 
     pub(super) fn set_lock(&mut self, owner: LockOwner) -> bool {
-        if owner == self.lock {
-            return true;
-        }
-        if self.lock != LockOwner::None && owner != LockOwner::None {
-            return false;
-        }
-        let request = owner != LockOwner::None;
-        let grab = if request {
-            self.window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
-        } else {
-            self.window.set_cursor_grab(CursorGrabMode::None)
-        };
-        if grab.is_err() {
-            return false;
-        }
-        self.window.set_cursor_visible(!request);
-        self.lock = owner;
-        true
+        self.set_lock_with_cursor(owner, true)
+    }
+
+    fn set_lock_with_cursor(&mut self, owner: LockOwner, hide_widget_cursor: bool) -> bool {
+        apply_cursor_lock(
+            &mut self.lock,
+            owner,
+            hide_widget_cursor,
+            |mode| self.window.set_cursor_grab(mode).is_ok(),
+            |visible| self.window.set_cursor_visible(visible),
+        )
     }
 
     pub(super) fn update_ime(&mut self, ui: &mut HostedSurface) {
@@ -602,6 +622,39 @@ impl NativeWindow {
                 ),
             });
     }
+}
+
+pub(super) fn apply_cursor_lock(
+    current: &mut LockOwner,
+    owner: LockOwner,
+    hide_widget_cursor: bool,
+    mut grab: impl FnMut(CursorGrabMode) -> bool,
+    set_visible: impl FnOnce(bool),
+) -> bool {
+    let visible = match owner {
+        LockOwner::None => true,
+        LockOwner::FretWidget => !hide_widget_cursor,
+        LockOwner::EngineFpsLook | LockOwner::EngineCameraOrbit => false,
+    };
+    if owner == *current {
+        if owner == LockOwner::FretWidget {
+            set_visible(visible);
+        }
+        return true;
+    }
+    if *current != LockOwner::None && owner != LockOwner::None {
+        return false;
+    }
+    let grabbed = if owner == LockOwner::None {
+        grab(CursorGrabMode::None)
+    } else {
+        grab(CursorGrabMode::Locked) || grab(CursorGrabMode::Confined)
+    };
+    if grabbed {
+        set_visible(visible);
+        *current = owner;
+    }
+    grabbed
 }
 
 pub(super) fn publish_accessibility(
@@ -680,13 +733,14 @@ records! {
         let observed = host.cursor_window?;
         let window = host.windows.get(&observed).filter(|w| !w.retiring && w.window.is_minimized() != Some(true))?;
         let cursor = window.cursor?;
-        if observed != source && window.cursor_entered && in_client(cursor, window.coordinates.pixels) {
-            return Some((observed, cursor));
+        let observed_hit = (window.cursor_entered && in_client(cursor, window.coordinates.pixels)).then_some((observed, cursor));
+        if observed != source && observed_hit.is_some() {
+            return observed_hit;
         }
         let origin = |window: &Window| window.inner_position().or_else(|error| {
             if window.is_decorated() { Err(error) } else { window.outer_position() }
         }).ok();
-        let from = origin(&window.window)?;
+        let Some(from) = origin(&window.window) else { return observed_hit };
         host.windows.iter().filter_map(|(&id, window)| {
             if id == source || window.retiring || !host.dock.is_admitted(id) { return None; }
             let to = origin(&window.window)?;
@@ -697,7 +751,7 @@ records! {
             let size = window.window.inner_size();
             (in_client(point, [size.width, size.height]) && window.window.is_minimized() != Some(true))
                 .then_some((id, point, window.focused_at))
-        }).max_by_key(|(id, _, focused_at)| (*focused_at, id.0)).map(|(id, point, _)| (id, point))
+        }).max_by_key(|(id, _, focused_at)| (*focused_at, id.0)).map(|(id, point, _)| (id, point)).or(observed_hit)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn in_client(cursor: PhysicalPosition<f64>, [width, height]: [u32; 2]) -> bool {
@@ -730,6 +784,215 @@ pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
         return attributes.with_position(PhysicalPosition::new(x, y));
     }
     attributes
+}
+
+pub(super) fn restored_window_attributes(
+    config: &HostConfig,
+    geometry: WindowGeometry,
+    monitor: Option<MonitorHandle>,
+) -> WindowAttributes {
+    let [width, height] = geometry.size;
+    let mut attributes = window_attributes(config).with_inner_size(LogicalSize::new(width, height));
+    attributes.position = geometry.position.map(workspace_position);
+    match geometry.mode {
+        WindowMode::Windowed => attributes,
+        WindowMode::Maximized => attributes.with_maximized(true),
+        WindowMode::Fullscreen => attributes.with_fullscreen(Some(Fullscreen::Borderless(monitor))),
+    }
+}
+
+pub(super) fn workspace_position([x, y]: [i32; 2]) -> Position {
+    if cfg!(target_os = "macos") {
+        LogicalPosition::new(x, y).into()
+    } else {
+        PhysicalPosition::new(x, y).into()
+    }
+}
+
+pub(super) fn sampled_workspace_geometry(
+    mode: WindowMode,
+    size: PhysicalSize<u32>,
+    position: Option<PhysicalPosition<i32>>,
+    scale: f64,
+) -> WindowGeometry {
+    let size = size.to_logical::<u32>(scale);
+    let position = position.map(|point| {
+        if cfg!(target_os = "macos") {
+            // Winit scaled the entire AppKit desktop position by this window's backing scale.
+            let point = point.to_logical::<i32>(scale);
+            [point.x, point.y]
+        } else {
+            [point.x, point.y]
+        }
+    });
+    WindowGeometry {
+        mode,
+        size: [size.width, size.height],
+        position,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn workspace_monitor_bounds(
+    monitor: &MonitorHandle,
+    primary: bool,
+    config: &HostConfig,
+) -> MonitorBounds {
+    use objc2_app_kit::{NSScreen, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{MainThreadMarker, NSNumber, NSPoint, NSRect, NSSize, NSString};
+    use winit::platform::macos::MonitorHandleExtMacOS;
+
+    let scale = monitor.scale_factor();
+    let origin = monitor.position().to_logical::<f64>(scale);
+    let size = monitor.size().to_logical::<u32>(scale);
+    let fallback = MonitorBounds {
+        position: [origin.x.round() as i32, origin.y.round() as i32],
+        size: [size.width, size.height],
+        scale_factor: 1.0,
+        primary,
+    };
+    let Some(main) = MainThreadMarker::new() else {
+        return fallback;
+    };
+    let screens = NSScreen::screens(main);
+    let key = NSString::from_str("NSScreenNumber");
+    let Some(screen) = screens.iter().find(|screen| {
+        screen
+            .deviceDescription()
+            .objectForKey(&key)
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .is_some_and(|number| number.unsignedIntValue() == monitor.native_id())
+    }) else {
+        return fallback;
+    };
+    let frame = screen.frame();
+    let visible = screen.visibleFrame();
+    // Match winit's top-left content coordinates while keeping the title bar in the work area.
+    let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+    let decoration = if config.decorations {
+        NSWindow::frameRectForContentRect_styleMask(content, NSWindowStyleMask::Titled, main)
+    } else {
+        content
+    };
+    let x = origin.x + visible.origin.x - frame.origin.x;
+    let y = origin.y + frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
+    let left = (x - decoration.origin.x).ceil() as i32;
+    let top =
+        (y + decoration.origin.y + decoration.size.height - content.size.height).ceil() as i32;
+    let right = (x + visible.size.width - decoration.origin.x - decoration.size.width
+        + content.size.width)
+        .floor() as i32;
+    let bottom = (y + visible.size.height + decoration.origin.y).floor() as i32;
+    MonitorBounds {
+        position: [left, top],
+        size: [
+            right.saturating_sub(left).max(0) as u32,
+            bottom.saturating_sub(top).max(0) as u32,
+        ],
+        ..fallback
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn workspace_monitor_bounds(
+    monitor: &MonitorHandle,
+    primary: bool,
+    #[cfg(target_os = "linux")] desktop_work_area: Option<[i32; 4]>,
+) -> MonitorBounds {
+    let position = monitor.position();
+    let size = monitor.size();
+    let bounds = MonitorBounds {
+        position: [position.x, position.y],
+        size: [size.width, size.height],
+        scale_factor: monitor.scale_factor(),
+        primary,
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use winsafe::{HMONITOR, POINT, co::MONITOR};
+        let [x, y] = std::array::from_fn(|axis| {
+            bounds.position[axis].saturating_add_unsigned(bounds.size[axis] / 2)
+        });
+        let native = HMONITOR::MonitorFromPoint(POINT::with(x, y), MONITOR::DEFAULTTONEAREST);
+        if let Ok(info) = native.GetMonitorInfo() {
+            let area = info.rcWork;
+            return MonitorBounds {
+                position: [area.left, area.top],
+                size: [
+                    (area.right - area.left) as u32,
+                    (area.bottom - area.top) as u32,
+                ],
+                ..bounds
+            };
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some([left, top, width, height]) = desktop_work_area {
+        let [x, y] = bounds.position;
+        let right = x
+            .saturating_add_unsigned(bounds.size[0])
+            .min(left.saturating_add(width));
+        let bottom = y
+            .saturating_add_unsigned(bounds.size[1])
+            .min(top.saturating_add(height));
+        let left = left.max(x);
+        let top = top.max(y);
+        if right > left && bottom > top {
+            return MonitorBounds {
+                position: [left, top],
+                size: [right.abs_diff(left), bottom.abs_diff(top)],
+                ..bounds
+            };
+        }
+    }
+    bounds
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn workspace_x11_work_area(event_loop: &ActiveEventLoop) -> Option<[i32; 4]> {
+    use winit::platform::x11::ActiveEventLoopExtX11;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+    if !event_loop.is_x11() {
+        return None;
+    }
+    let (connection, index) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(index)?.root;
+    let property = |name| Some(connection.intern_atom(true, name).ok()?.reply().ok()?.atom);
+    let desktop = connection
+        .get_property(
+            false,
+            root,
+            property(b"_NET_CURRENT_DESKTOP")?,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )
+        .ok()?
+        .reply()
+        .ok()?
+        .value32()?
+        .next()?;
+    let area = connection
+        .get_property(
+            false,
+            root,
+            property(b"_NET_WORKAREA")?,
+            AtomEnum::CARDINAL,
+            desktop.checked_mul(4)?,
+            4,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut values = area.value32()?;
+    Some([
+        values.next()? as i32,
+        values.next()? as i32,
+        values.next()? as i32,
+        values.next()? as i32,
+    ])
 }
 
 impl HostSession {
@@ -785,9 +1048,9 @@ impl HostSession {
             self.clear_drag(event_loop, None);
             self.exiting = true;
             self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
-            for (&id, window) in &mut self.windows {
+            for window in self.windows.values_mut() {
                 if let Some((_, Some(ticket))) = window.pending.take() {
-                    self.dock.acknowledge(ticket, PresentationReceipt::Dropped(id));
+                    self.drag.settle_dock(&mut self.dock, ticket, false);
                 }
                 window.show(None, &mut self.surfaces, Instant::now());
             }

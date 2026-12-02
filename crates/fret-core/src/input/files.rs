@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    ChangeSource, CueTrigger, NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction,
+    ChangeSource, CueTrigger, EventKind, NodeId, PseudoState, SeatId, UiTree,
+    behaviors::Interaction,
 };
 
 use super::{DragKindId, HitFilter, InputResponse, UiAction};
@@ -52,6 +53,7 @@ impl UiTree {
                 paths,
                 surface: self.surface_origin(root),
             });
+            let _ = self.trigger(target, &EventKind::Drop, ChangeSource::Mouse);
             let _ = self.emit_cue(
                 target,
                 CueTrigger::Drop,
@@ -79,9 +81,7 @@ impl UiTree {
             over.target = over.target.filter(|&id| {
                 self.can_interact_in(root, id, Interaction::Pointer)
                     && self
-                        .input
-                        .drop_targets
-                        .get(&id)
+                        .drop_target(id)
                         .is_some_and(|zone| zone.accepts.contains(&DragKindId::EXTERNAL_FILES))
             });
         } else {
@@ -107,8 +107,14 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        self.drop_target_at(root, point, DragKindId::EXTERNAL_FILES, filter, |_, _| true)
-            .map(|(target, _)| target)
+        self.drop_target_at(
+            root,
+            point,
+            DragKindId::EXTERNAL_FILES,
+            filter,
+            |_, _, _| true,
+        )
+        .map(|(target, _)| target)
     }
 
     fn set_file_hover(&mut self, hover: Option<FileHover>) {

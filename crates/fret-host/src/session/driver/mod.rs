@@ -15,17 +15,21 @@ use fret_render::DrawList;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
 use winit::window::{WindowAttributes, WindowId};
 
 use super::gpu::GpuRecovery;
-use super::window::{WindowOptions, live_window, window_attributes};
+use super::window::{
+    WindowOptions, live_window, restored_window_attributes, window_attributes,
+    workspace_monitor_bounds,
+};
 use super::{
     ClipboardService, CloseReason, HostApp, HostCommand, HostError, HostEvent, HostSession,
     HostedSurface, Surfaces, restore_surface,
 };
 use crate::dock::{
-    CloseDecision, CloseOutcome, ClosePlan, DockPlacement, HostWindowId, PresentationReceipt,
-    SurfaceId, records,
+    CloseDecision, CloseOutcome, ClosePlan, DockPlacement, HostWindowId, MonitorBounds,
+    PresentationReceipt, SurfaceId, records,
 };
 
 pub(super) struct Driver<A> {
@@ -33,6 +37,40 @@ pub(super) struct Driver<A> {
     pub(super) app: A,
     pub(super) check_popup_lifetimes: bool,
     pub(super) gpu_recovery: GpuRecovery,
+}
+
+struct StartupWindow {
+    id: HostWindowId,
+    active: Option<SurfaceId>,
+    attributes: WindowAttributes,
+}
+
+impl HostSession {
+    fn startup_windows(
+        &self,
+        monitors: &[MonitorHandle],
+        work_areas: &[MonitorBounds],
+    ) -> Vec<StartupWindow> {
+        if self.restored_windows.is_empty() {
+            return vec![StartupWindow {
+                id: HostWindowId::PRIMARY,
+                active: Some(SurfaceId::ROOT),
+                attributes: window_attributes(&self.config),
+            }];
+        }
+        self.restored_windows
+            .iter()
+            .map(|&(id, geometry)| {
+                let (geometry, monitor) = geometry.clamped(work_areas);
+                let monitor = monitor.and_then(|index| monitors.get(index)).cloned();
+                StartupWindow {
+                    id,
+                    active: self.dock.active_surface(id),
+                    attributes: restored_window_attributes(&self.config, geometry, monitor),
+                }
+            })
+            .collect()
+    }
 }
 
 pub(super) fn drain_actions(
@@ -76,15 +114,26 @@ pub(super) fn suspend_surface(
     let Some((ui, lifecycle)) = surfaces.get_mut(&surface) else {
         return Vec::new();
     };
+    let mut commands = Vec::new();
+    if ui.tree.has_pending_drag_events() {
+        commands.extend(drain_actions(
+            app,
+            clipboard,
+            surface,
+            ui,
+            None,
+            &mut InputResponse::default(),
+        ));
+    }
     ui.suspend();
-    let commands = drain_actions(
+    commands.extend(drain_actions(
         app,
         clipboard,
         surface,
         ui,
         None,
         &mut InputResponse::default(),
-    );
+    ));
     match lifecycle {
         KeepLifecycle::Release => ui.list = DrawList::new(),
         KeepLifecycle::Destroy => remove_surface(app, surfaces, surface),
@@ -102,6 +151,68 @@ pub(super) fn remove_surface(app: &mut impl HostApp, surfaces: &mut Surfaces, su
 }
 
 impl<A: HostApp> Driver<A> {
+    fn open_startup_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
+        let monitors = if self.session.restored_windows.is_empty() {
+            Vec::new()
+        } else {
+            event_loop.available_monitors().collect()
+        };
+        let primary = (!monitors.is_empty())
+            .then(|| event_loop.primary_monitor())
+            .flatten();
+        #[cfg(target_os = "linux")]
+        let desktop_work_area = (!monitors.is_empty())
+            .then(|| super::window::workspace_x11_work_area(event_loop))
+            .flatten();
+        let work_areas: Vec<_> = monitors
+            .iter()
+            .map(|monitor| {
+                workspace_monitor_bounds(
+                    monitor,
+                    primary.as_ref() == Some(monitor),
+                    #[cfg(target_os = "macos")]
+                    &self.session.config,
+                    #[cfg(target_os = "linux")]
+                    desktop_work_area,
+                )
+            })
+            .collect();
+        let windows = self.session.startup_windows(&monitors, &work_areas);
+        let options = WindowOptions::from(&self.session.config);
+        let mut opened = Vec::with_capacity(windows.len());
+        for StartupWindow {
+            id,
+            active,
+            attributes,
+        } in windows
+        {
+            self.session.open(event_loop, id, attributes, options)?;
+            opened.push((id, active));
+        }
+        if self.session.restored_windows.is_empty() {
+            let _ = self
+                .session
+                .dock
+                .register(SurfaceId::ROOT, HostWindowId::PRIMARY);
+        }
+        self.session.restored_windows.clear();
+        let now = Instant::now();
+        for (id, active) in opened {
+            let window = self.session.windows.get_mut(&id).expect("opened window");
+            window.show(active, &mut self.session.surfaces, now);
+            // An empty window has no panel frame to trigger the normal reveal.
+            if active.is_none() {
+                window.window.set_visible(true);
+                window.revealed = true;
+            }
+            window.window.request_redraw();
+            self.sync_environment(id, event_loop.system_theme());
+            self.sync_window_input(event_loop, id);
+            self.report_layout(id);
+        }
+        Ok(())
+    }
+
     fn commands(&mut self, event_loop: &ActiveEventLoop, commands: Vec<HostCommand>) {
         use HostCommand::*;
         for command in commands {
@@ -138,12 +249,15 @@ impl<A: HostApp> Driver<A> {
                             WindowOptions::from(&config),
                         )),
                     )
+                    .map(|_| ())
                 }
                 Dock {
                     surface,
                     window,
                     placement,
-                } => self.present_at(event_loop, surface, window, placement, None),
+                } => self
+                    .present_at(event_loop, surface, window, placement, None)
+                    .map(|_| ()),
                 CloseTab(surface) => self.close_tab(event_loop, surface),
                 OpenPopup(popup) => self.open_popup(event_loop, popup),
                 ClosePopup(surface) => {
@@ -153,6 +267,7 @@ impl<A: HostApp> Driver<A> {
                 Show(surface) => {
                     let window = host.dock.window(surface).unwrap_or(HostWindowId::PRIMARY);
                     self.present_at(event_loop, surface, window, DockPlacement::Tab, None)
+                        .map(|_| ())
                 }
                 Zoom { window: id, factor } => {
                     let zoom = factor.clamp(0.25, 4.0);
@@ -166,6 +281,9 @@ impl<A: HostApp> Driver<A> {
                     }
                     self.sync_environment(id, None);
                     Ok(())
+                }
+                command @ (SetSplitRatio { .. } | SnapshotWorkspace) => {
+                    self.workspace_command(command)
                 }
                 Redraw(surface) => {
                     if let Some(window) = host
@@ -208,11 +326,34 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
+    fn workspace_command(&mut self, command: HostCommand) -> Result<(), HostError> {
+        match command {
+            HostCommand::SetSplitRatio {
+                window,
+                path,
+                ratio,
+            } => {
+                if !self.session.dock.set_split_ratio(window, &path, ratio) {
+                    return Err(HostError::Dock);
+                }
+                self.report_layout(window);
+            }
+            HostCommand::SnapshotWorkspace => {
+                let layout = self
+                    .session
+                    .snapshot_workspace(|surface| self.app.workspace_panel_key(surface));
+                self.app.workspace_snapshot(layout);
+            }
+            _ => return Err(HostError::Dock),
+        }
+        Ok(())
+    }
+
     records! {
         pub(super) fn present_at(
             &mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, id: HostWindowId,
             placement: DockPlacement, create: Option<(WindowAttributes, f64, WindowOptions)>,
-        ) -> Result<(), HostError> {
+        ) -> Result<Option<crate::dock::PresentationTicket>, HostError> {
             let host = &mut self.session;
             let source = host.dock.window(surface);
             if host.exiting || host.exit_pending.is_some() || host.deferred_close.contains_key(&id)
@@ -250,7 +391,7 @@ impl<A: HostApp> Driver<A> {
                 window.pending = None;
             }
             window.window.request_redraw();
-            Ok(())
+            Ok(transfer)
         }
         pub(super) fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, decision: CloseDecision) {
             if let Some(waiting) = &mut self.session.exit_pending {
@@ -274,17 +415,29 @@ impl<A: HostApp> Driver<A> {
             self.session.deferred_close.remove(&plan.window());
             self.session.clear_drag(event_loop, Some(plan.window()));
             self.session.retire(event_loop, plan.window());
-            let commands = surfaces.into_iter().flat_map(|surface| self.destroy_surface(surface)).collect();
+            let commands = surfaces.into_iter().flat_map(|surface| self.destroy_surface(event_loop, surface)).collect();
             self.sync_popups(event_loop, plan.window());
             self.commands(event_loop, commands);
         }
         pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
-            let commands = self.suspend_tab(surface);
+            let commands = self.suspend_tab(event_loop, surface);
             self.commands(event_loop, commands);
         }
     }
 
-    fn suspend_tab(&mut self, surface: SurfaceId) -> Vec<HostCommand> {
+    fn suspend_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        surface: SurfaceId,
+    ) -> Vec<HostCommand> {
+        if self
+            .session
+            .surfaces
+            .get(&surface)
+            .is_some_and(|(_, lifecycle)| *lifecycle == KeepLifecycle::Destroy)
+        {
+            self.settle_surface_drag(event_loop, surface);
+        }
         suspend_surface(
             &mut self.app,
             &mut self.session.clipboard,
@@ -293,11 +446,15 @@ impl<A: HostApp> Driver<A> {
         )
     }
 
-    fn destroy_surface(&mut self, surface: SurfaceId) -> Vec<HostCommand> {
+    fn destroy_surface(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        surface: SurfaceId,
+    ) -> Vec<HostCommand> {
         if let Some((_, lifecycle)) = self.session.surfaces.get_mut(&surface) {
             *lifecycle = KeepLifecycle::Destroy;
         }
-        self.suspend_tab(surface)
+        self.suspend_tab(event_loop, surface)
     }
 
     fn close_tab(
@@ -337,7 +494,7 @@ impl<A: HostApp> Driver<A> {
         if id != HostWindowId::PRIMARY && host.dock.surfaces(id).next().is_none() {
             host.retire(event_loop, id);
         }
-        let commands = self.destroy_surface(surface);
+        let commands = self.destroy_surface(event_loop, surface);
         self.report_layout(id);
         self.sync_popups(event_loop, id);
         self.commands(event_loop, commands);
@@ -414,7 +571,7 @@ impl<A: HostApp> Driver<A> {
         self.session.shutdown(event_loop);
         let surfaces: Vec<_> = self.session.surfaces.keys().copied().collect();
         for surface in surfaces {
-            self.destroy_surface(surface);
+            self.destroy_surface(event_loop, surface);
         }
     }
 }
@@ -441,31 +598,15 @@ fn exit_plans(
         .collect()
 }
 
-#[cfg(test)]
-#[path = "../../../tests/support/native_shutdown.rs"]
-mod native_shutdown;
-
 impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
-    records! {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.session.windows.contains_key(&HostWindowId::PRIMARY) {
-                return;
-            }
-            let config = self.session.config.clone();
-            let result = self.session.open(event_loop, HostWindowId::PRIMARY,
-                window_attributes(&config), WindowOptions::from(&config));
-            if let Err(error) = result {
-                self.session.fatal = Some(error);
-                event_loop.exit();
-                return;
-            }
-            let _ = self.session.dock.register(SurfaceId::ROOT, HostWindowId::PRIMARY);
-            let window = self.session.windows.get_mut(&HostWindowId::PRIMARY).expect("primary window");
-            window.show(Some(SurfaceId::ROOT), &mut self.session.surfaces, Instant::now());
-            window.window.request_redraw();
-            self.sync_environment(HostWindowId::PRIMARY, event_loop.system_theme());
-            self.sync_window_input(event_loop, HostWindowId::PRIMARY);
-            self.report_layout(HostWindowId::PRIMARY);
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.session.fatal.is_some() || self.session.windows.contains_key(&HostWindowId::PRIMARY)
+        {
+            return;
+        }
+        if let Err(error) = self.open_startup_windows(event_loop) {
+            self.session.fatal = Some(error);
+            event_loop.exit();
         }
     }
 
@@ -531,5 +672,355 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.wait(event_loop);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/native_shutdown.rs"]
+mod native_shutdown;
+
+#[cfg(test)]
+mod workspace_tests {
+    use std::collections::HashMap;
+
+    use fret_core::{NodeKind, NodeStyle, UiTree};
+    use winit::dpi::{LogicalSize, PhysicalPosition};
+    use winit::window::Fullscreen;
+
+    use super::*;
+    use crate::dock::{SavedWorkspaceLayout, SplitBranch, WindowMode, WorkspaceLayout};
+    use crate::session::{HostConfig, gpu::GpuOwnership, window::workspace_position};
+
+    fn surface() -> HostedSurface {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        HostedSurface::new(tree, Default::default(), Default::default(), root)
+    }
+
+    fn headless_session(config: HostConfig) -> HostSession {
+        HostSession::with_instance(
+            config,
+            surface(),
+            GpuOwnership::Owned(Default::default()),
+            None,
+        )
+    }
+
+    #[test]
+    fn restored_workspace_maps_installed_surfaces_to_startup_windows() {
+        let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "windows": [
+                {"mode": "maximized", "size": [1100, 720], "position": [-80, 40], "active": "inspect", "layout": {
+                    "kind": "split", "axis": "horizontal", "ratio": 0.625,
+                    "first": {"kind": "tabs", "panels": ["editor"], "active": "editor"},
+                    "second": {"kind": "tabs", "panels": ["uninstalled", "inspect"], "active": "inspect"}
+                }},
+                {"mode": "windowed", "size": [640, 480], "layout": {"kind": "tabs", "panels": ["uninstalled"]}},
+                {"mode": "fullscreen", "size": [960, 540], "layout": {"kind": "tabs", "panels": ["preview"]}}
+            ]
+        })).unwrap();
+        let mut config = HostConfig::new("Restored workspace", 800, 600);
+        config.position = Some([20, 30]);
+        let mut session = headless_session(config);
+        let inspect = SurfaceId(87);
+        let preview = SurfaceId(94);
+        assert!(session.add_tab(inspect, surface(), KeepLifecycle::Keep));
+        assert!(session.add_tab(preview, surface(), KeepLifecycle::Keep));
+        let panels = HashMap::from([
+            ("editor", SurfaceId::ROOT),
+            ("inspect", inspect),
+            ("preview", preview),
+            ("uninstalled", SurfaceId(99)),
+        ]);
+
+        session
+            .restore_workspace(&saved, |key| panels.get(key).copied(), &[])
+            .unwrap();
+
+        let startup = session.startup_windows(&[], &[]);
+        let [primary, floating] = startup.as_slice() else {
+            panic!("expected two startup windows");
+        };
+        assert_eq!(primary.id, HostWindowId::PRIMARY);
+        assert_eq!(primary.active, Some(inspect));
+        assert_eq!(
+            primary.attributes.inner_size,
+            Some(LogicalSize::new(1100_u32, 720).into())
+        );
+        assert_eq!(
+            primary.attributes.position,
+            Some(workspace_position([-80, 40]))
+        );
+        assert!(primary.attributes.maximized);
+        assert_eq!(floating.id, HostWindowId(2));
+        assert_eq!(floating.active, Some(preview));
+        assert_eq!(
+            floating.attributes.inner_size,
+            Some(LogicalSize::new(960_u32, 540).into())
+        );
+        assert_eq!(floating.attributes.position, None);
+        assert_eq!(
+            floating.attributes.fullscreen,
+            Some(Fullscreen::Borderless(None))
+        );
+        assert_eq!(session.next_window, 3);
+        assert!(session.windows.is_empty());
+        assert!(session.instance.is_none());
+
+        assert!(
+            matches!(session.dock.layout(primary.id), Some(WorkspaceLayout::Split { ratio, .. }) if *ratio == 0.625)
+        );
+        assert_eq!(
+            session.dock.surfaces(primary.id).collect::<Vec<_>>(),
+            [SurfaceId::ROOT, inspect]
+        );
+        assert_eq!(session.dock.window(SurfaceId(99)), None);
+        let keys: HashMap<_, _> = panels.into_iter().map(|(key, id)| (id, key)).collect();
+        let snapshot = session.snapshot_workspace(|id| keys.get(&id).copied());
+        assert_eq!(snapshot.windows.len(), 2);
+        assert_eq!(snapshot.windows[0].active.as_deref(), Some("inspect"));
+        assert_eq!(snapshot.windows[1].geometry.mode, WindowMode::Fullscreen);
+    }
+
+    #[test]
+    fn startup_reclamps_a_workspace_restored_without_monitors() {
+        let preview = SurfaceId(2);
+        let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "windows": [
+                {"mode": "windowed", "size": [800, 600], "position": [40, 80], "layout": {"kind": "tabs", "panels": ["editor"]}},
+                {"mode": "windowed", "size": [1600, 1000], "position": [2200, -200], "layout": {"kind": "tabs", "panels": ["preview"]}}
+            ]
+        })).unwrap();
+        let mut session = headless_session(HostConfig::default());
+        assert!(session.add_tab(preview, surface(), KeepLifecycle::Keep));
+        session
+            .restore_workspace(
+                &saved,
+                |key| match key {
+                    "editor" => Some(SurfaceId::ROOT),
+                    "preview" => Some(preview),
+                    _ => None,
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(session.restored_windows[1].1.position, Some([2200, -200]));
+
+        let live = [MonitorBounds {
+            position: [0, 32],
+            size: [1400, 870],
+            scale_factor: 1.0,
+            primary: true,
+        }];
+        let startup = session.startup_windows(&[], &live);
+        let [primary, floating] = startup.as_slice() else {
+            panic!("expected two startup windows")
+        };
+        assert_eq!(
+            primary.attributes.position,
+            Some(workspace_position([40, 80]))
+        );
+        assert_eq!(
+            floating.attributes.position,
+            Some(workspace_position([0, 32]))
+        );
+        assert_eq!(
+            floating.attributes.inner_size,
+            Some(LogicalSize::new(1400_u32, 870).into())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_workspace_uses_desktop_points_across_mixed_dpi_monitors() {
+        use winit::dpi::PhysicalSize;
+
+        use crate::session::window::sampled_workspace_geometry;
+
+        let work_areas = [
+            MonitorBounds {
+                position: [0, 30],
+                size: [1920, 1000],
+                scale_factor: 1.0,
+                primary: true,
+            },
+            MonitorBounds {
+                position: [1920, -180],
+                size: [1512, 980],
+                scale_factor: 1.0,
+                primary: false,
+            },
+        ];
+        for (scale, position, size, expected_monitor) in [
+            (1.0, [1600, 75], [300, 400], 0),
+            (2.0, [2220, -100], [780, 500], 1),
+        ] {
+            let [x, y] = position;
+            let geometry = sampled_workspace_geometry(
+                WindowMode::Windowed,
+                LogicalSize::new(size[0], size[1]).to_physical::<u32>(scale),
+                Some(winit::dpi::LogicalPosition::new(x, y).to_physical::<i32>(scale)),
+                scale,
+            );
+            assert_eq!(geometry.position, Some(position));
+            assert_eq!(geometry.size, size);
+            assert_eq!(
+                geometry.clamped(&work_areas),
+                (geometry, Some(expected_monitor))
+            );
+            let attributes = restored_window_attributes(&HostConfig::default(), geometry, None);
+            for startup_scale in [1.0, 2.0] {
+                assert_eq!(
+                    attributes
+                        .position
+                        .unwrap()
+                        .to_logical::<i32>(startup_scale),
+                    winit::dpi::LogicalPosition::new(x, y)
+                );
+                assert_eq!(
+                    attributes
+                        .inner_size
+                        .unwrap()
+                        .to_physical::<u32>(startup_scale),
+                    PhysicalSize::new(
+                        (f64::from(size[0]) * startup_scale) as u32,
+                        (f64::from(size[1]) * startup_scale) as u32
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_ratio_command_reports_layout_and_round_trips_through_workspace_snapshot() {
+        #[derive(Default)]
+        struct App {
+            layouts: Vec<(HostWindowId, WorkspaceLayout)>,
+            snapshot: Option<SavedWorkspaceLayout>,
+        }
+        impl HostApp for App {
+            fn dock_layout(&mut self, window: HostWindowId, layout: &WorkspaceLayout) {
+                self.layouts.push((window, layout.clone()));
+            }
+
+            fn workspace_panel_key(&self, surface: SurfaceId) -> Option<&str> {
+                match surface.0 {
+                    1 => Some("editor"),
+                    2 => Some("inspector"),
+                    3 => Some("preview"),
+                    _ => None,
+                }
+            }
+
+            fn workspace_snapshot(&mut self, snapshot: SavedWorkspaceLayout) {
+                self.snapshot = Some(snapshot);
+            }
+        }
+        let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "windows": [{"mode": "windowed", "size": [800, 600], "layout": {
+                "kind": "split", "axis": "horizontal", "ratio": 0.5,
+                "first": {"kind": "tabs", "panels": ["editor"]},
+                "second": {"kind": "split", "axis": "vertical", "ratio": 0.5,
+                    "first": {"kind": "tabs", "panels": ["inspector"]},
+                    "second": {"kind": "tabs", "panels": ["preview"]}
+                }
+            }}]
+        }))
+        .unwrap();
+        let mut session = headless_session(HostConfig::default());
+        let mut fresh = headless_session(HostConfig::default());
+        for (host, inspector, preview) in [
+            (&mut session, SurfaceId(2), SurfaceId(3)),
+            (&mut fresh, SurfaceId(4), SurfaceId(5)),
+        ] {
+            assert!(host.add_tab(inspector, surface(), KeepLifecycle::Keep));
+            assert!(host.add_tab(preview, surface(), KeepLifecycle::Keep));
+        }
+        let panels = |key: &str, ids: [SurfaceId; 2]| match key {
+            "editor" => Some(SurfaceId::ROOT),
+            "inspector" => Some(ids[0]),
+            "preview" => Some(ids[1]),
+            _ => None,
+        };
+        session
+            .restore_workspace(&saved, |key| panels(key, [SurfaceId(2), SurfaceId(3)]), &[])
+            .unwrap();
+        let mut driver = Driver {
+            session,
+            app: App::default(),
+            check_popup_lifetimes: false,
+            gpu_recovery: Default::default(),
+        };
+        let primary = HostWindowId::PRIMARY;
+        assert!(
+            driver
+                .workspace_command(HostCommand::SetSplitRatio {
+                    window: primary,
+                    path: vec![SplitBranch::First],
+                    ratio: 0.4
+                })
+                .is_err()
+        );
+        assert!(driver.app.layouts.is_empty());
+        driver
+            .workspace_command(HostCommand::SetSplitRatio {
+                window: primary,
+                path: vec![SplitBranch::Second],
+                ratio: 0.375,
+            })
+            .unwrap();
+        let check = |layout: &WorkspaceLayout, preview| {
+            let WorkspaceLayout::Split { ratio, second, .. } = layout else {
+                panic!("expected a split")
+            };
+            assert_eq!(*ratio, 0.5);
+            let WorkspaceLayout::Split { ratio, second, .. } = second.as_ref() else {
+                panic!("expected nested split")
+            };
+            assert_eq!(*ratio, 0.375);
+            assert_eq!(second.surfaces().collect::<Vec<_>>(), [preview]);
+        };
+        let [(window, layout)] = driver.app.layouts.as_slice() else {
+            panic!("expected one layout update")
+        };
+        assert_eq!(*window, primary);
+        check(layout, SurfaceId(3));
+        driver
+            .workspace_command(HostCommand::SnapshotWorkspace)
+            .unwrap();
+        let snapshot = driver.app.snapshot.unwrap();
+        fresh
+            .restore_workspace(
+                &snapshot,
+                |key| panels(key, [SurfaceId(4), SurfaceId(5)]),
+                &[],
+            )
+            .unwrap();
+        check(fresh.dock.layout(primary).unwrap(), SurfaceId(5));
+    }
+
+    #[test]
+    fn startup_without_saved_windows_uses_the_primary_config() {
+        let mut config = HostConfig::new("Default startup", 712, 492);
+        config.position = Some([50, 80]);
+        let session = headless_session(config);
+        let startup = session.startup_windows(&[], &[]);
+        let [primary] = startup.as_slice() else {
+            panic!("expected a primary window");
+        };
+        assert_eq!(primary.id, HostWindowId::PRIMARY);
+        assert_eq!(primary.active, Some(SurfaceId::ROOT));
+        assert_eq!(
+            primary.attributes.inner_size,
+            Some(LogicalSize::new(712_u32, 492).into())
+        );
+        assert_eq!(
+            primary.attributes.position,
+            Some(PhysicalPosition::new(50, 80).into())
+        );
+        assert_eq!(session.next_window, 2);
     }
 }

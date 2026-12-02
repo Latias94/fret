@@ -44,6 +44,7 @@ impl UiTree {
     /// Updates the modifiers that accompany the next pointer gesture.
     pub fn set_input_modifiers(&mut self, modifiers: Modifiers) {
         self.input.gestures.modifiers = modifiers;
+        self.refresh_drag_effect();
     }
 
     /// Modifiers used for the current pointer gesture.
@@ -71,7 +72,7 @@ impl UiTree {
         };
         if changed {
             if !active {
-                self.set_input_modifiers(Modifiers::default());
+                self.input.gestures.modifiers = Modifiers::default();
                 self.break_click_sequence_in(root);
             }
             if let Some(id) = self

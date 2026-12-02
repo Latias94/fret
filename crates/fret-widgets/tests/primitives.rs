@@ -461,7 +461,7 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
         point: [x + dx, y],
     };
     ui.press([x, y]);
-    assert_eq!(ui.send(forward(5.0)).pointer_lock, Some(true));
+    assert_eq!(ui.send(forward(4.0)).pointer_lock, Some(true));
     let other = ui.send(InputEvent::PointerUp {
         id: PointerId::Mouse,
         button: PointerButton::Secondary,
@@ -472,6 +472,7 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
         ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
         number
     );
+    ui.send(forward(5.0));
     ui.send(forward(3.0));
     assert_eq!(ui.release([x + 8.0, y]).pointer_lock, Some(false));
 
@@ -501,7 +502,8 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
     assert_eq!(undo, [(2.0, 6.0)]);
 
     ui.press([x, y]);
-    assert_eq!(ui.send(forward(5.0)).pointer_lock, Some(true));
+    assert_eq!(ui.send(forward(4.0)).pointer_lock, Some(true));
+    ui.send(forward(5.0));
     assert_eq!(ui.key(KeyCode::Escape).pointer_lock, Some(false));
     assert!(ui.release([x, y]).consumed);
     assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("6".into())));
@@ -688,6 +690,7 @@ fn mixed_number_scrubs_each_host_baseline_and_types_one_absolute_value() {
     for cancel in [true, false] {
         ui.press([x, y]);
         assert_eq!(ui.send(motion(4.0)).pointer_lock, Some(true));
+        ui.send(motion(4.0));
         drain(
             &mut ui.tree,
             &[(EditPhase::Begin, 0.0), (EditPhase::Live, 0.10)],
@@ -1263,7 +1266,10 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert!(ui.tree.drag_session().is_some());
     assert!(!ui.tree.pseudo_state(b).contains(PseudoState::DRAG_OVER));
     ui.release(to);
-    assert!(ui.tree.drain_actions().next().is_none());
+    assert!(matches!(
+        ui.tree.drain_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::DragCancel { source, .. }] if *source == a
+    ));
     let from = center(ui.tree.bounds(b).unwrap());
     let to = center(ui.tree.bounds(c).unwrap());
     ui.press(from);
@@ -1275,10 +1281,16 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert!(ui.tree.pseudo_state(c).contains(PseudoState::DRAG_OVER));
     ui.release(to);
     assert_eq!(ui.tree.parent(ui.tree.parent(b).unwrap()), Some(children));
-    let drop = ui.tree.drain_actions().next().unwrap();
+    let [drop, terminal]: [_; 2] = ui
+        .tree
+        .drain_actions()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     assert!(
         matches!(drop, UiAction::DragDrop { source: Some(source), target, .. } if source == b && target == c)
     );
+    assert!(matches!(terminal, UiAction::DragEnd { source, .. } if source == b));
     assert!(ui.widgets.apply_tree_drop(&mut ui.tree, &drop));
     assert_eq!(ui.widgets.tree_row(outline, "B"), Some(b));
     assert_eq!(
@@ -1441,6 +1453,11 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
     });
     assert_eq!(moved.pointer_lock, Some(true));
     assert!(ui.tree.drag_session().is_none());
+    ui.send(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        delta: [3.0, 0.0],
+        point: [x + 8.0, y],
+    });
     assert!(
         ui.widgets
             .set_value(&mut ui.tree, tabs, UiValue::Str("two".into()))
@@ -1498,12 +1515,17 @@ fn recycling_a_row_aborts_its_number_before_rebinding() {
     assert_eq!(
         ui.send(InputEvent::PointerMove {
             id: PointerId::Mouse,
-            delta: [6.0, 0.0],
-            point: [x + 6.0, y]
+            delta: [4.0, 0.0],
+            point: [x + 4.0, y]
         })
         .pointer_lock,
         Some(true)
     );
+    ui.send(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        delta: [6.0, 0.0],
+        point: [x + 6.0, y],
+    });
     assert_eq!(ui.tree.drain_actions().count(), 2);
     pool.reconcile(&mut ui.tree, [50], |tree, _| {
         assert!(ui.widgets.set_value(tree, number, UiValue::F64(8.0)));
@@ -1544,12 +1566,13 @@ fn secondary_press_reverts_drag_number_and_releases_pointer_lock() {
     let point = center(ui.tree.bounds(id).unwrap());
     ui.press(point);
     let mouse = PointerId::Mouse;
-    let moved = [point[0] + 5.0, point[1]];
+    let moved = [point[0] + 4.0, point[1]];
     assert_eq!(
-        ui.send(PointerPhase::Move([5.0, 0.0]).at(mouse, moved))
+        ui.send(PointerPhase::Move([4.0, 0.0]).at(mouse, moved))
             .pointer_lock,
         Some(true)
     );
+    ui.send(PointerPhase::Move([5.0, 0.0]).at(mouse, moved));
     assert_eq!(
         ui.tree.semantic_node(id).unwrap().numeric.unwrap().value,
         15.0

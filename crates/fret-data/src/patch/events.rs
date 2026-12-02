@@ -111,6 +111,7 @@ impl DataStore {
         tree: &mut UiTree,
         mut confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
     ) {
+        tree.flush_drag_events();
         self.release_delivered_projections(tree);
         let events = tree.take_authored_events();
         if events.is_empty() {

@@ -70,6 +70,7 @@ impl UiTree {
         while let Some(node) = pending.pop() {
             self.a11y_changes.rebound_ids.rotate(node);
             self.mark_semantics(node);
+            self.invalidate_recycled_drag_preview(node);
             pending.extend_from_slice(self.children(node));
         }
         self.retire_detached_layers(Some(root));

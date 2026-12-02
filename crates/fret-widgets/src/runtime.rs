@@ -38,10 +38,8 @@ impl UiSurfaceRuntime<'_> {
         self.step_with_layout(
             input,
             |runtime| runtime.flush(mounts),
-            |input, tree, text| {
-                input.layout(tree, text);
-                Some(overlay)
-            },
+            SurfaceFrameInput::layout,
+            Some(overlay),
         )
     }
 
@@ -50,7 +48,7 @@ impl UiSurfaceRuntime<'_> {
         self,
         input: SurfaceFrameInput,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
-        measure: impl FnMut(
+        mut measure: impl FnMut(
             NodeId,
             &NodeKind,
             ResolvedTextStyle<'_>,
@@ -61,26 +59,26 @@ impl UiSurfaceRuntime<'_> {
         self.step_with_layout(
             input,
             |runtime| runtime.flush(mounts),
-            |input, tree, text| {
-                input.layout_with_measure(tree, text, measure);
-                None
-            },
+            |input, tree, text| input.layout_with_measure(tree, text, &mut measure),
+            None,
         )
     }
 
-    fn step_with_layout<'overlay>(
+    fn step_with_layout(
         mut self,
         input: SurfaceFrameInput,
         flush: impl FnOnce(&mut Self) -> Result<(), BlueprintError>,
-        layout: impl FnOnce(
-            SurfaceFrameInput,
-            &mut UiTree,
-            &mut TextLayoutCache,
-        ) -> Option<&'overlay mut dyn PaintOverlay>,
+        mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+        overlay: Option<&mut dyn PaintOverlay>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         input.publish_metrics(self.frame.tree, self.frame.store);
         flush(&mut self)?;
-        Ok(self.finish(input, layout))
+        Ok(self.finish_with_context(
+            input,
+            (),
+            |(), input, tree, text| layout(input, tree, text),
+            |()| overlay,
+        ))
     }
 
     /// Runs an embedded frame and dispatches tracked changes before layout.
@@ -93,10 +91,8 @@ impl UiSurfaceRuntime<'_> {
         self.step_with_layout(
             input,
             |runtime| runtime.flush_with_mount_deltas(mounts, receive),
-            |input, tree, text| {
-                input.layout(tree, text);
-                None
-            },
+            SurfaceFrameInput::layout,
+            None,
         )
     }
 
@@ -111,10 +107,8 @@ impl UiSurfaceRuntime<'_> {
         self.step_with_layout(
             input,
             |runtime| runtime.flush_with_mount_deltas(mounts, receive),
-            |input, tree, text| {
-                input.layout(tree, text);
-                Some(overlay)
-            },
+            SurfaceFrameInput::layout,
+            Some(overlay),
         )
     }
 
@@ -195,6 +189,8 @@ impl UiSurfaceRuntime<'_> {
     }
 
     /// Advances time and presents a frame after the caller has flushed its mounts.
+    /// A follow-up virtual row layout uses the default measurement. Use
+    /// [`Self::finish_with_context`] when both passes need custom measurement.
     pub fn finish<'overlay>(
         self,
         input: SurfaceFrameInput,
@@ -204,13 +200,43 @@ impl UiSurfaceRuntime<'_> {
             &mut TextLayoutCache,
         ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
+        self.finish_with_context(
+            input,
+            (Some(layout), None),
+            |(layout, overlay), input, tree, text| {
+                if let Some(layout) = layout.take() {
+                    *overlay = layout(input, tree, text);
+                } else {
+                    input.layout(tree, text);
+                }
+            },
+            |(_, overlay)| overlay,
+        )
+    }
+
+    /// Presents a flushed frame with shared state for layout and optional overlay paint.
+    /// Layout can run twice when the measured viewport changes the resident virtual rows.
+    pub fn finish_with_context<'overlay, T>(
+        self,
+        input: SurfaceFrameInput,
+        mut context: T,
+        mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+        overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
+    ) -> SurfaceFrameResult {
         let mut fading = false;
         let mut result = self.frame.finish(input, |input, tree, text| {
-            let overlay = layout(input, tree, text);
+            self.widgets.prepare_virtual_trees(tree);
+            layout(&mut context, input, tree, text);
             tree.reconcile_active_pointer_hover();
             fading = self.widgets.tick_scroll_overlays(tree, input.delta_seconds);
-            self.widgets.sync_layout(tree);
-            overlay
+            if self.widgets.sync_layout(tree) {
+                layout(&mut context, input, tree, text);
+                if self.widgets.sync_layout(tree) {
+                    tree.request_anim_frame(input.root);
+                }
+                tree.reconcile_active_pointer_hover();
+            }
+            overlay(context)
         });
         result.motion_busy |= fading;
         result

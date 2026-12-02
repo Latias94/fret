@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeSource, CueId, CueTrigger, EditPhase, HapticKind, InputEvent, InputResponse, KeyCode,
-    NavDirection, NodeId, PointerButton, PointerId, PseudoState,
+    NavDirection, NodeId, PointerButton, PointerId, PseudoState, UiTree,
     input::{PointerCapture, PointerPhase},
     semantics::{SemanticActionRequest, SemanticsActions as A, SemanticsNumeric},
 };
@@ -255,10 +255,9 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
     let field = number.field();
     let root = ui.root();
     let parent = ui.tree.parent(field).unwrap();
-    let request = |target, action, numeric| SemanticActionRequest {
-        target,
-        action,
-        numeric,
+    let act = |number: &mut DragNumber, tree: &mut UiTree, target, action, numeric| {
+        let request = SemanticActionRequest::new(tree, target, action, numeric);
+        number.semantic_action(tree, root, request)
     };
     assert_eq!(
         numeric(&ui, field),
@@ -269,13 +268,13 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
             step: 0.5
         }
     );
-    assert!(!number.semantic_action(&mut ui.tree, root, request(parent, A::INCREMENT, None)));
+    assert!(!act(&mut number, &mut ui.tree, parent, A::INCREMENT, None));
     for data in [None, Some(f64::NAN), Some(f64::INFINITY)] {
-        assert!(!number.semantic_action(&mut ui.tree, root, request(field, A::SET_VALUE, data)));
+        assert!(!act(&mut number, &mut ui.tree, field, A::SET_VALUE, data));
     }
     ui.tree
         .set_pseudo_state(parent, PseudoState::DISABLED, true);
-    assert!(!number.semantic_action(&mut ui.tree, root, request(field, A::DECREMENT, None)));
+    assert!(!act(&mut number, &mut ui.tree, field, A::DECREMENT, None));
     ui.tree
         .set_pseudo_state(parent, PseudoState::DISABLED, false);
     assert!(ui.take_output().actions.is_empty());
@@ -285,7 +284,7 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
         (A::DECREMENT, None, 10.0),
         (A::SET_VALUE, Some(200.0), 100.0),
     ] {
-        assert!(number.semantic_action(&mut ui.tree, root, request(field, action, data)));
+        assert!(act(&mut number, &mut ui.tree, field, action, data));
         assert_eq!(numeric(&ui, field).value, value);
         let output = ui.take_output();
         assert_eq!(
@@ -300,7 +299,7 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
         assert!(output.cues.is_empty());
     }
     assert_eq!(ui.tree.focused(), None);
-    assert!(number.semantic_action(&mut ui.tree, root, request(field, A::ACTIVATE, None)));
+    assert!(act(&mut number, &mut ui.tree, field, A::ACTIVATE, None));
     assert_eq!(ui.ime_query().unwrap().node, field);
     assert!(ui.take_output().actions.is_empty());
     check_a11y_invariants(&ui.snapshot()).unwrap();

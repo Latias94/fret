@@ -348,19 +348,14 @@ fn checked_pointer_gestures_cannot_take_an_existing_mouse_drag() {
     let finder = Finder::Label("Save");
     let [button] = finder.find(&ui.snapshot()).try_into().unwrap();
     let kind = DragKindId(1);
-    ui.tree.set_drag_source(
-        button,
-        Some(DragPayload {
-            kind,
-            handle: 1,
-            text: None,
-        }),
-    );
+    ui.tree
+        .set_drag_source(button, Some(DragPayload::new(kind, 1)));
     ui.tree.set_drop_target(
         container,
         Some(DropTarget {
             accepts: [kind].into_iter().collect(),
             zones: Default::default(),
+            allow_ui_descendant: false,
         }),
     );
     let mouse = PointerId::Mouse;

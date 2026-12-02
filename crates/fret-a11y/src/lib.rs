@@ -795,9 +795,11 @@ impl Accessibility {
             return None;
         }
         let action = capability;
+        let semantics_id = tree.semantics_id(id);
         let widget = |numeric| {
             Some(ActionResult::Widget(SemanticActionRequest {
                 target: id,
+                semantics_id,
                 action,
                 numeric,
             }))
@@ -1121,6 +1123,9 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
             HasPopup::Grid => accesskit::HasPopup::Grid,
             HasPopup::Dialog => accesskit::HasPopup::Dialog,
         });
+    }
+    if let Some(level) = semantic.level {
+        node.set_level(level);
     }
     if let Some(size) = semantic.size_of_set {
         node.set_size_of_set(size);

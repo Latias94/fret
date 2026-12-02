@@ -339,20 +339,12 @@ fn accessible_actions_expand_rows_and_keyboard_reveals_unrealized_rows() {
     assert!(!table.handle_row_action(
         &ui.tree,
         surface,
-        SemanticActionRequest {
-            target: parent,
-            action: SemanticsActions::COLLAPSE,
-            numeric: None
-        }
+        SemanticActionRequest::new(&ui.tree, parent, SemanticsActions::COLLAPSE, None),
     ));
     assert!(table.handle_row_action(
         &ui.tree,
         surface,
-        SemanticActionRequest {
-            target: parent,
-            action: SemanticsActions::EXPAND,
-            numeric: None
-        }
+        SemanticActionRequest::new(&ui.tree, parent, SemanticsActions::EXPAND, None),
     ));
     let window = table.table.window(request);
     table
@@ -937,14 +929,8 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
     assert!(set_visible(&mut ui, true));
     assert_eq!(width(&ui), 65.5);
 
-    ui.tree.set_drag_source(
-        ui.id,
-        Some(DragPayload {
-            kind: DragKindId(1),
-            handle: 1,
-            text: None,
-        }),
-    );
+    ui.tree
+        .set_drag_source(ui.id, Some(DragPayload::new(DragKindId(1), 1)));
     ui.resize_input(down(), true);
     ui.resize_input(movement(x - 100.0), false);
     assert!(ui.tree.drag_session().is_none());

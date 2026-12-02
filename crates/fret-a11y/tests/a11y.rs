@@ -1204,6 +1204,7 @@ fn scrollbar_relative_actions_and_projection_follow_the_live_viewport() {
             bridge.action(&mut tree, request(track, action, None)),
             ActionResult::Widget(SemanticActionRequest {
                 target: track,
+                semantics_id: tree.semantics_id(track),
                 action: capability,
                 numeric: Some(value)
             })
@@ -2153,6 +2154,7 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
             bridge.action(&mut tree, request(number, native, data)),
             ActionResult::Widget(SemanticActionRequest {
                 target: number,
+                semantics_id: tree.semantics_id(number),
                 action,
                 numeric
             },)

@@ -32,6 +32,7 @@ enum Visit {
 #[derive(Debug, Default)]
 pub struct PaintCache {
     orders: FxHashMap<(TreeId, NodeId), PaintOrder>,
+    preview: (Option<(TreeId, NodeId)>, PaintOrder),
     stack: Vec<Visit>,
     scopes: Vec<PaintScope>,
     footprints: Footprints,
@@ -83,7 +84,7 @@ impl PaintNode {
 }
 
 impl PaintOrder {
-    fn refresh(&mut self, tree: &UiTree, root: NodeId, stack: &mut Vec<Visit>) {
+    fn refresh(&mut self, tree: &UiTree, root: NodeId, stack: &mut Vec<Visit>, layers: bool) {
         let revision = Some(tree.paint_order_revision());
         if self.revision == revision {
             return;
@@ -95,12 +96,12 @@ impl PaintOrder {
         if tree.has_presentation_flag(root, SemanticsFlags::HIDDEN) {
             return;
         }
-        let overlays = tree
-            .surface_layers(root)
-            .rev()
-            .map(|layer| layer.root)
-            .filter(|&id| id != root);
-        stack.extend(overlays.chain([root]).map(|id| Visit::Node(id, (0, 0))));
+        if layers {
+            stack.extend(tree.surface_layers(root).rev().filter_map(|layer| {
+                (layer.root != root).then_some(Visit::Node(layer.root, (0, 0)))
+            }));
+        }
+        stack.push(Visit::Node(root, (0, 0)));
         while let Some(visit) = stack.pop() {
             let id = match visit {
                 Visit::Node(id, _) => id,
@@ -235,6 +236,7 @@ fn extract(
     out.set_font_scope(text_cache.font_scope());
     let PaintCache {
         orders,
+        preview: (preview_key, preview_order),
         stack,
         scopes,
         footprints,
@@ -245,8 +247,23 @@ fn extract(
         return;
     }
     let order = orders.entry(key).or_default();
-    order.refresh(tree, root, stack);
-    let order = &order.nodes;
+    order.refresh(tree, root, stack, true);
+    let mut order = order.nodes.as_slice();
+    let mut preview = tree
+        .drag_subtree_preview(root)
+        .and_then(|(subtree, fallback, world)| {
+            let key = (tree.id(), subtree);
+            if preview_key.replace(key) != Some(key) {
+                preview_order.revision = None;
+            }
+            preview_order.refresh(tree, subtree, stack, false);
+            (!preview_order.nodes.is_empty()).then_some((
+                preview_order.nodes.as_slice(),
+                fallback,
+                world,
+            ))
+        });
+    let fallback = preview.map(|(_, fallback, _)| fallback);
     scopes.clear();
     footprints.clear();
     let root_font_size = tree.layout_font_size(root);
@@ -261,7 +278,7 @@ fn extract(
         shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY)
     });
     let has_transforms = tree.has_visual_transforms();
-    let plain_geometry = !has_transforms && overlay.is_none();
+    let plain_geometry = !has_transforms && overlay.is_none() && preview.is_none();
     let styles = &tree.styles;
     let has_quad_details = !(styles.border_widths.is_empty()
         && styles.border_inline_widths.is_empty()
@@ -269,7 +286,7 @@ fn extract(
         && styles.decorations.is_empty()
         && styles.shadow_blurs.is_empty()
         && styles.backdrop_blurs.is_empty());
-    let scrim = tree
+    let mut scrim = tree
         .active_modal(root)
         .filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0);
     let mut ctx = PaintContext {
@@ -279,6 +296,7 @@ fn extract(
         layout_origin: None,
     };
     let mut index = 0;
+    let mut preview_root = None;
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
@@ -301,10 +319,31 @@ fn extract(
             out.extend_commands(pops.filter_map(|(cmd, pop)| pop.then_some(cmd)));
         }
         let Some(&node) = order.get(index) else {
+            if let Some((nodes, _, world)) = preview.take() {
+                out.push_transform(world.matrix());
+                scopes.push(PaintScope {
+                    end: nodes.len(),
+                    pops: [true, false, false, false],
+                    parent: ctx,
+                    overlay: None,
+                });
+                ctx.world = world;
+                order = nodes;
+                index = 0;
+                preview_root = nodes.first().map(|node| node.id);
+                footprints.clear();
+                scrim = None;
+                overlay = None;
+                continue;
+            }
             break;
         };
         let PaintNode { id, end, .. } = node;
         index += 1;
+        if Some(id) == fallback {
+            index = end;
+            continue;
+        }
         if let Some(layer) = scrim.filter(|layer| layer.root == id)
             && let Some(bounds) = tree.placement_viewport(root)
         {
@@ -411,7 +450,8 @@ fn extract(
                 flags.clip_axes(),
             )
         });
-        let local = has_transforms
+        // The preview's outer transform already includes the source root's local transform.
+        let local = (has_transforms && Some(id) != preview_root)
             .then(|| tree.affine_for_bounds(id, bounds))
             .flatten();
         let world = local.map_or(ctx.world, |local| ctx.world.compose(local));

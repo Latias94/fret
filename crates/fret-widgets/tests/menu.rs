@@ -132,15 +132,10 @@ impl MenuUi {
     }
 
     fn semantic_action(&mut self, target: NodeId, action: A) -> bool {
-        let handled = self.widgets.run_semantic_action(
-            &mut self.tree,
-            self.root,
-            SemanticActionRequest {
-                target,
-                action,
-                numeric: None,
-            },
-        );
+        let request = SemanticActionRequest::new(&self.tree, target, action, None);
+        let handled = self
+            .widgets
+            .run_semantic_action(&mut self.tree, self.root, request);
         self.layout();
         handled
     }

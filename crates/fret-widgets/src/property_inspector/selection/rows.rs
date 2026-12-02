@@ -1,0 +1,649 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt::Write as _,
+    sync::Arc,
+};
+
+use fret_core::{NodeId, PathId, UiTree};
+use fret_data::{
+    BlueprintError, BlueprintNode, DataStore, FieldKind, FieldMeta, PropExpr, UiBlueprint,
+    UiReflect, UiSchema, UiValue as Value, parse_blueprint, patch::MountedBlueprint,
+    reflect::map_entry_path,
+};
+use smol_str::{SmolStr, format_smolstr};
+
+use crate::property_inspector::{
+    Field, InspectorError, display, drag_speed, field_label, is_color, label_control,
+};
+
+pub(super) const LABEL_WIDTH: &str = "label_width";
+pub(super) const DEFAULT_LABEL_WIDTH: f64 = 112.0;
+pub(super) const TEMPLATE: &str = "FretInspectorRows";
+pub(super) const RESET: &str = "fret.inspector.reset";
+pub(super) const KEYFRAME: &str = "fret.inspector.keyframe";
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Row {
+    pub meta: FieldMeta,
+    pub presence: bool,
+    reason: SmolStr,
+}
+
+impl Row {
+    pub fn key(&self) -> SmolStr {
+        if self.presence {
+            format_smolstr!("{}?", self.meta.path)
+        } else {
+            self.meta.path.clone()
+        }
+    }
+
+    fn id(&self, epoch: u64) -> String {
+        let prefix = if self.presence { 'p' } else { 'v' };
+        let mut id = format!("{prefix}{epoch}_");
+        for byte in self.meta.path.bytes() {
+            let _ = write!(id, "{byte:02x}");
+        }
+        id
+    }
+
+    pub fn value(&self, object: &dyn UiReflect) -> Option<Value> {
+        if self.presence {
+            Some(Value::Bool(object.is_present(&self.meta.path)))
+        } else {
+            object.get_field(&self.meta.path)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CollectionKind {
+    Optional,
+    List,
+}
+
+pub(super) fn shared_schema(objects: &[&dyn UiReflect]) -> UiSchema {
+    let mut schemas = objects.iter().map(|object| object.schema());
+    let Some(mut shared) = schemas.next() else {
+        return UiSchema {
+            type_name: "Properties".into(),
+            fields: Vec::new(),
+        };
+    };
+    for schema in schemas {
+        if schema == shared {
+            continue;
+        }
+        shared.to_mut().fields.retain_mut(|field| {
+            if let Some(other) = schema
+                .fields
+                .iter()
+                .find(|other| other.path == field.path && other.kind == field.kind)
+            {
+                field.read_only |= other.read_only;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    shared.into_owned()
+}
+
+pub(super) fn selection_rows(
+    schema: &UiSchema,
+    objects: &[&dyn UiReflect],
+) -> (Vec<Row>, HashMap<SmolStr, CollectionKind>) {
+    let mut rows = SelectionRows {
+        objects,
+        fields: Vec::new(),
+        collections: HashMap::new(),
+    };
+    for field in &schema.fields {
+        rows.visit(field, "");
+    }
+    (rows.fields, rows.collections)
+}
+
+struct SelectionRows<'a> {
+    objects: &'a [&'a dyn UiReflect],
+    fields: Vec<Row>,
+    collections: HashMap<SmolStr, CollectionKind>,
+}
+
+impl SelectionRows<'_> {
+    fn visit(&mut self, field: &FieldMeta, inherited_reason: &str) {
+        let reason = self
+            .objects
+            .iter()
+            .find_map(|object| object.read_only_reason(&field.path));
+        let mut field = field.clone();
+        field.read_only |= reason.is_some();
+        let reason = reason.as_deref().unwrap_or(inherited_reason);
+        match &field.kind {
+            FieldKind::Record(schema) => {
+                for child in &schema.fields {
+                    let mut child = child.clone();
+                    child.path = format_smolstr!("{}.{}", field.path, child.path);
+                    child.read_only |= field.read_only;
+                    if child.category.is_none() {
+                        child.category = field.category.clone();
+                    }
+                    self.visit(&child, reason);
+                }
+            }
+            FieldKind::Optional(kind) => {
+                self.collection(&field, CollectionKind::Optional);
+                let mut toggle = field.clone();
+                toggle.kind = FieldKind::Bool;
+                toggle.label = format_smolstr!("{} present", field.label);
+                self.fields.push(Row {
+                    meta: toggle,
+                    presence: true,
+                    reason: reason.into(),
+                });
+                if self
+                    .objects
+                    .iter()
+                    .all(|object| object.is_present(&field.path))
+                {
+                    self.child(
+                        &field,
+                        kind,
+                        field.path.clone(),
+                        field.label.clone(),
+                        reason,
+                    );
+                }
+            }
+            FieldKind::List(kind) => {
+                self.collection(&field, CollectionKind::List);
+                let len = self
+                    .objects
+                    .iter()
+                    .map(|object| object.list_len(&field.path).unwrap_or_default())
+                    .min()
+                    .unwrap_or_default();
+                for index in 0..len {
+                    self.child(
+                        &field,
+                        kind,
+                        format_smolstr!("{}[{index}]", field.path),
+                        format_smolstr!("{} [{index}]", field.label),
+                        reason,
+                    );
+                }
+            }
+            FieldKind::Map { value, .. } => {
+                let mut keys = self.objects.iter().map(|object| {
+                    object
+                        .map_keys(&field.path)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect::<BTreeSet<_>>()
+                });
+                let mut common = keys.next().unwrap_or_default();
+                for keys in keys {
+                    common.retain(|key| keys.contains(key));
+                }
+                for key in common {
+                    self.child(
+                        &field,
+                        value,
+                        map_entry_path(&field.path, &key),
+                        format_smolstr!("{} [{key}]", field.label),
+                        reason,
+                    );
+                }
+            }
+            _ => self.fields.push(Row {
+                meta: field,
+                presence: false,
+                reason: reason.into(),
+            }),
+        }
+    }
+
+    fn collection(&mut self, field: &FieldMeta, kind: CollectionKind) {
+        if !field.read_only {
+            self.collections.insert(field.path.clone(), kind);
+        }
+    }
+
+    fn child(
+        &mut self,
+        field: &FieldMeta,
+        kind: &FieldKind,
+        path: SmolStr,
+        label: SmolStr,
+        reason: &str,
+    ) {
+        let mut child = field.clone();
+        child.kind = kind.clone();
+        child.path = path;
+        child.label = label;
+        self.visit(&child, reason);
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct RowPaths {
+    mixed: PathId,
+    overridden: PathId,
+    keyframed: PathId,
+    keyframe_action: PathId,
+    caption: Option<PathId>,
+}
+
+impl RowPaths {
+    pub fn publish(
+        &self,
+        store: &mut DataStore,
+        row: &Row,
+        objects: &[&dyn UiReflect],
+        value: &Value,
+        mixed: bool,
+    ) {
+        let path = row.meta.path.as_str();
+        let mut override_supported = !row.presence && !objects.is_empty();
+        let mut keyframe_supported = override_supported;
+        let mut overridden = false;
+        let mut keyframed = keyframe_supported;
+        if !row.presence {
+            for object in objects {
+                let local = object.field_override(path);
+                let keyframe = object.field_keyframe(path);
+                override_supported &= local.is_some();
+                keyframe_supported &= keyframe.is_some();
+                overridden |= local.is_some_and(|value| value.is_some());
+                keyframed &= keyframe.is_some_and(|value| value.is_some());
+            }
+        }
+        let _ = store.set(self.mixed, Value::Bool(mixed));
+        let _ = store.set(
+            self.overridden,
+            Value::Bool(override_supported && overridden),
+        );
+        let _ = store.set(self.keyframed, Value::Bool(keyframed));
+        let _ = store.set(
+            self.keyframe_action,
+            if keyframe_supported {
+                KEYFRAME.into()
+            } else {
+                Value::Null
+            },
+        );
+        if let Some(caption) = self.caption {
+            let text = if matches!(row.meta.kind, FieldKind::Asset { .. })
+                && !row.meta.read_only
+                && !mixed
+            {
+                value.as_str().unwrap_or_default().into()
+            } else {
+                display(value)
+            };
+            let _ = store.set(caption, text.as_str().into());
+        }
+    }
+}
+
+pub(super) fn row_parts(
+    tree: &mut UiTree,
+    store: &DataStore,
+    mount: &MountedBlueprint,
+    rows: &[Row],
+    epoch: u64,
+) -> Result<Vec<(NodeId, Field, RowPaths)>, InspectorError> {
+    let mut nodes = HashMap::new();
+    let mut pending = vec![mount.root()];
+    while let Some(node) = pending.pop() {
+        pending.extend_from_slice(tree.children(node));
+        if let Some(key) = tree.key(node) {
+            nodes.entry(SmolStr::new(key)).or_insert(node);
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let id = row.id(epoch);
+            let get = |key: &str| nodes.get(key).copied().ok_or(InspectorError::Skin);
+            let wrapper = get(&format!("row-{id}"))?;
+            let skin = find_part(tree, mount, wrapper, "property").ok_or(InspectorError::Skin)?;
+            let label = find_part(tree, mount, skin, "label-column")
+                .or_else(|| find_part(tree, mount, skin, "label"))
+                .ok_or(InspectorError::Skin)?;
+            let control = find_part(tree, mount, skin, "control").ok_or(InspectorError::Skin)?;
+            let path = |prop: &str| local_path(mount, store, &format!("{prop}_{id}"));
+            let channels = if row.meta.read_only {
+                &[]
+            } else {
+                row.meta.kind.channels()
+            };
+            let editor_count = channels.len().max(1);
+            let asset = !row.meta.read_only && matches!(row.meta.kind, FieldKind::Asset { .. });
+            let mut editors = Vec::with_capacity(editor_count);
+            let mut axis_paths = Vec::with_capacity(channels.len());
+            for axis in 0..editor_count {
+                let node = get(&format!("editor-{id}-{axis}"))?;
+                let editor = if asset {
+                    find_part(tree, mount, node, "picker").ok_or(InspectorError::Skin)?
+                } else {
+                    node
+                };
+                if !std::iter::successors(Some(editor), |&node| tree.parent(node))
+                    .any(|node| node == control)
+                {
+                    return Err(InspectorError::Skin);
+                }
+                if row.reason.is_empty() {
+                    label_control(tree, editor, label, row.meta.tooltip.as_ref())?;
+                }
+                editors.push(editor);
+                if !channels.is_empty() {
+                    axis_paths.push(local_path(mount, store, &format!("field_{id}_{axis}"))?);
+                }
+            }
+            label_control(tree, skin, label, row.meta.tooltip.as_ref())?;
+            let field = Field {
+                path: path("field")?,
+                meta: row.meta.clone(),
+                editors,
+                axis_paths,
+                swatch: None,
+                edit: None,
+                published: Vec::new(),
+            };
+            let paths = RowPaths {
+                mixed: path("mixed")?,
+                overridden: path("overridden")?,
+                keyframed: path("keyframed")?,
+                keyframe_action: path("keyframe_action")?,
+                caption: (row.meta.read_only || asset)
+                    .then(|| path("caption"))
+                    .transpose()?,
+            };
+            Ok((skin, field, paths))
+        })
+        .collect()
+}
+
+pub(super) fn local_path(
+    mount: &MountedBlueprint,
+    store: &DataStore,
+    name: &str,
+) -> Result<PathId, InspectorError> {
+    store
+        .find_path(&mount.namespace().qualify(name))
+        .filter(|&path| store.origin(path) == Some(fret_data::PathOrigin::Local))
+        .ok_or(InspectorError::Skin)
+}
+
+fn find_part(tree: &UiTree, mount: &MountedBlueprint, node: NodeId, part: &str) -> Option<NodeId> {
+    tree.children(node).iter().copied().find_map(|child| {
+        if mount.part(child) == Some(part) {
+            Some(child)
+        } else {
+            find_part(tree, mount, child, part)
+        }
+    })
+}
+
+pub(super) fn selection_source(
+    skin: &UiBlueprint,
+    rows: &[Row],
+    epoch: u64,
+) -> Result<UiBlueprint, BlueprintError> {
+    let mut source = Source::default();
+    for row in rows {
+        let id = row.id(epoch);
+        let _ = writeln!(
+            source.code,
+            "state field_{id} #null\nstate mixed_{id} #false\nstate overridden_{id} #false\nstate keyframed_{id} #false\nstate keyframe_action_{id} #null"
+        );
+        if row.meta.read_only || matches!(row.meta.kind, FieldKind::Asset { .. }) {
+            let _ = writeln!(source.code, "state caption_{id} \"\"");
+        }
+        for axis in 0..row.meta.kind.channels().len() {
+            let _ = writeln!(source.code, "state field_{id}_{axis} #null");
+        }
+    }
+    let _ = writeln!(
+        source.code,
+        "state {LABEL_WIDTH} {DEFAULT_LABEL_WIDTH:.1}\ntemplate {TEMPLATE} {{"
+    );
+    source.code.push_str(
+        r##"
+        box width="100%" flex-direction=column {
+            box id=divider-track {
+                box width="{label_width}" flex-shrink=0 height=10
+                box id=inspector-divider width=1 height=10 background="#687080"
+            }
+    "##,
+    );
+    let mut groups = Vec::<(&SmolStr, Vec<&Row>)>::new();
+    for row in rows {
+        if let Some(category) = &row.meta.category {
+            if let Some((_, rows)) = groups.iter_mut().find(|(name, _)| *name == category) {
+                rows.push(row);
+            } else {
+                groups.push((category, vec![row]));
+            }
+        } else {
+            source.row(row, epoch);
+        }
+    }
+    for (index, (category, rows)) in groups.into_iter().enumerate() {
+        let category = source.literal(category.as_str().into());
+        let _ = writeln!(
+            source.code,
+            "use PropertyGroup id=group-{index} label={category} {{"
+        );
+        for row in rows {
+            source.row(row, epoch);
+        }
+        source.code.push_str("}\n");
+    }
+    source.code.push_str("}\n}\n");
+    let mut generated = parse_blueprint(&source.code)?;
+    for declaration in &mut generated.declarations {
+        source.replace_literals(declaration);
+    }
+    let mut combined = skin.clone();
+    combined.declarations.extend(generated.declarations);
+    Ok(combined)
+}
+
+#[derive(Default)]
+struct Source {
+    code: String,
+    literals: Vec<Value>,
+}
+
+impl Source {
+    // Public model strings stay literal even when they contain braces or KDL syntax.
+    fn literal(&mut self, value: Value) -> String {
+        let index = self.literals.len();
+        self.literals.push(value);
+        format!("\"inspector-literal-{index}\"")
+    }
+
+    fn replace_literals(&self, node: &mut BlueprintNode) {
+        for entry in Arc::make_mut(&mut node.entries) {
+            if let PropExpr::Literal(value) = &mut entry.value
+                && let Some(index) = value
+                    .as_str()
+                    .and_then(|text| text.strip_prefix("inspector-literal-"))
+                    .and_then(|index| index.parse::<usize>().ok())
+            {
+                *value = self.literals[index].clone();
+            }
+        }
+        for child in &mut node.children {
+            self.replace_literals(child);
+        }
+    }
+
+    fn row(&mut self, row: &Row, epoch: u64) {
+        let id = row.id(epoch);
+        let label = self.literal(field_label(&row.meta).as_str().into());
+        let reason = self.literal(row.reason.as_str().into());
+        let read_only = row.meta.read_only;
+        let _ = writeln!(
+            self.code,
+            r#"
+            box id=row-{id} width="100%" {{
+                use PropertyRow id=skin-{id} label={label} label_width="{{label_width}}" read_only=#{read_only} reason={reason} \
+                    mixed="{{mixed_{id}}}" overridden="{{overridden_{id}}}" keyframed="{{keyframed_{id}}}" \
+                    on_reset="{RESET}" on_keyframe="{{keyframe_action_{id}}}" {{
+                    slot control {{
+                        box align-items=center gap=4 min-width=0 flex-shrink=0 {{
+        "#
+        );
+        if is_color(&row.meta.kind) {
+            let _ = writeln!(
+                self.code,
+                "box width=18 height=18 flex-shrink=0 bg=\"{{field_{id}}}\""
+            );
+        }
+        self.editors(row, &id);
+        self.code.push_str("}\n}\n}\n}\n");
+    }
+
+    fn editors(&mut self, row: &Row, id: &str) {
+        const A11Y: &str = r#"labelled-by="{label_ref}" described-by="{reason_ref}""#;
+        let meta = &row.meta;
+        let key = format!("editor-{id}-0");
+        let value = format!("{{field_{id}}}");
+        if meta.read_only {
+            let _ = writeln!(
+                self.code,
+                "text id={key} {A11Y} read-only=#true selectable=#true focusable=#true value=\"{{caption_{id}}}\""
+            );
+            return;
+        }
+        let size = "height=24 flex-shrink=0";
+        match &meta.kind {
+            FieldKind::Bool => {
+                let _ = writeln!(
+                    self.code,
+                    "toggle id={key} {A11Y} bind:checked=\"{value}\" width=32 {size}"
+                );
+            }
+            FieldKind::String => {
+                let _ = writeln!(
+                    self.code,
+                    "text_input id={key} {A11Y} bind:value=\"{value}\" commit=blur width=144 {size}"
+                );
+            }
+            FieldKind::Asset { .. } => {
+                let label = self.literal(field_label(meta).as_str().into());
+                let path = self.literal(meta.path.as_str().into());
+                let _ = writeln!(
+                    self.code,
+                    r#"box id={key} width=144 {{
+                    use AssetReferenceField label={label} reference="{{caption_{id}}}" label_ref="{{label_ref}}" reason_ref="{{reason_ref}}" action_arg={path}
+                }}"#
+                );
+            }
+            FieldKind::Enum(options) => {
+                let _ = writeln!(
+                    self.code,
+                    r#"dropdown id={key} {A11Y} bind:value="{value}" width=120 {size} {{
+                    text part=label value="{value}" width=120 {size}
+                    box part=popup width=120 flex-direction=column {{"#
+                );
+                for (index, option) in options.iter().enumerate() {
+                    let option = self.literal(option.as_str().into());
+                    let _ = writeln!(
+                        self.code,
+                        "text id=option-{index} part=option value={option} aria-label={option} height=24"
+                    );
+                }
+                self.code.push_str("}\n}\n");
+            }
+            FieldKind::Int { min, max } => {
+                let min = min.map(Value::I64);
+                let max = max.map(Value::I64);
+                let props = self.number_props(meta, 1.0, min, max);
+                self.number(&key, &value, 104, true, &props);
+            }
+            FieldKind::Float {
+                min,
+                max,
+                drag_speed,
+            } => {
+                let props =
+                    self.number_props(meta, *drag_speed, min.map(Value::F64), max.map(Value::F64));
+                self.number(&key, &value, 104, false, &props);
+            }
+            kind if !kind.channels().is_empty() => {
+                let color = is_color(kind);
+                let min = color.then_some(Value::F64(0.0));
+                let max = color.then_some(Value::F64(1.0));
+                let props = self.number_props(meta, drag_speed(kind).unwrap_or(1.0), min, max);
+                for (axis, channel) in kind.channels().iter().enumerate() {
+                    let _ = writeln!(
+                        self.code,
+                        r#"
+                        box gap=3 align-items=center flex-shrink=0 {{
+                            text "{}" width=12 flex-shrink=0"#,
+                        channel.label
+                    );
+                    self.number(
+                        &format!("editor-{id}-{axis}"),
+                        &format!("{{field_{id}_{axis}}}"),
+                        54,
+                        false,
+                        &props,
+                    );
+                    self.code.push_str("}\n");
+                }
+            }
+            _ => {
+                let _ = writeln!(self.code, "text id={key} {A11Y} value=\"{value}\"");
+            }
+        }
+    }
+
+    fn number(&mut self, id: &str, value: &str, width: u32, integer: bool, props: &str) {
+        // Keep the model's number binding on the control. Its input part owns the text draft.
+        let _ = writeln!(
+            self.code,
+            r#"
+            drag_number id=number-{id} bind:value="{value}" width={width} height=24 flex-shrink=0 focusable=#false integer=#{integer} {props} {{
+                text id={id} part=input width="100%" height="100%" focusable=#true labelled-by="{{label_ref}}" described-by="{{reason_ref}}"
+            }}"#
+        );
+    }
+
+    fn number_props(
+        &mut self,
+        meta: &FieldMeta,
+        speed: f32,
+        min: Option<Value>,
+        max: Option<Value>,
+    ) -> String {
+        let mut props = String::new();
+        let properties = [
+            (
+                "drag-speed",
+                speed.is_finite().then_some(Value::F64(speed.into())),
+            ),
+            ("min", min),
+            ("max", max),
+            (
+                "precision",
+                meta.precision.map(|value| Value::I64(value.into())),
+            ),
+            ("unit", meta.unit.as_ref().map(|unit| unit.as_str().into())),
+            ("step", meta.step.map(Value::F64)),
+        ];
+        for (name, value) in properties {
+            if let Some(value) =
+                value.filter(|value| !matches!(value, Value::F64(value) if !value.is_finite()))
+            {
+                let _ = write!(props, " {name}={}", self.literal(value));
+            }
+        }
+        props
+    }
+}

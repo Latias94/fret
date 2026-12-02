@@ -1,7 +1,7 @@
 use fret_core::EventKind;
 use std::{collections::BTreeSet, iter::successors};
 
-use fret_core::input::{ControlKeys, CursorIcon, DragPayload, KeyCode, KeyStroke};
+use fret_core::input::{CursorIcon, DragPayload, KeyCode, KeyStroke};
 use fret_core::layout::{FlexDirection, Overflow};
 use fret_core::semantics::{
     SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsRole,
@@ -14,8 +14,9 @@ use smol_str::SmolStr;
 
 use super::store::{SLOTS, ValueSlot};
 use super::{
-    Control, NumberMode, NumberRange, Primitive, RangeControl, Target, Toggle, WidgetKind, Widgets,
-    emit, set_semantics, spawn,
+    Control, NumberMode, Primitive, RangeControl, Target, Toggle, WidgetKind, Widgets, emit,
+    number::{NUMBER_KEYS, set_scrub_cursor},
+    set_semantics, spawn,
 };
 
 impl Widgets {
@@ -146,10 +147,7 @@ impl Widgets {
             }
             Primitive::DragNumber(mut number) => {
                 tree.set_touch_drag(id, true);
-                tree.set_control_keys(
-                    id,
-                    ControlKeys::VERTICAL | ControlKeys::PAGE | ControlKeys::EDGES,
-                );
+                tree.set_control_keys(id, NUMBER_KEYS);
                 number.range = number.range.normalized();
                 if number.value != UiValue::Null {
                     number.value = number
@@ -158,10 +156,8 @@ impl Widgets {
                 }
                 tree.node_mut(id)
                     .and_then(|mut node| node.set_text(number.label()))?;
-                tree.node_mut(id)
-                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
-                    .unwrap_or_default();
-                Control::Number(number)
+                set_scrub_cursor(tree, id);
+                Control::Number(number, Default::default())
             }
             Primitive::Toggle(toggle) => {
                 toggle.show(tree, id, false);
@@ -228,6 +224,7 @@ impl Widgets {
                     self.kinds.remove(&id);
                     self.controls.remove(&id);
                     self.ranges.remove(&id);
+                    self.virtual_trees.remove(&id);
                     self.number_drafts.remove(&id);
                     for slot in SLOTS {
                         self.store_values.remove(&(id, slot));
@@ -256,6 +253,7 @@ impl Widgets {
                 self.kinds.retain(|&id, _| live(id));
                 self.targets.retain(|&id, _| live(id));
                 self.ranges.retain(|&id| live(id));
+                self.virtual_trees.retain(|&id| live(id));
                 self.store_values.retain(|&(id, _), _| live(id));
                 self.number_drafts.retain(|&id, _| live(id));
                 self.number_feedback.retain(|&id, label| {
@@ -322,16 +320,29 @@ impl Widgets {
         self.kinds.get(&id).copied()
     }
 
-    /// Synchronizes derived control geometry after a caller-managed layout pass.
-    pub fn sync_layout(&mut self, tree: &mut UiTree) {
-        if self.owns_tree(tree) {
-            self.sync_menu_layout(tree);
-            for id in &self.ranges {
-                if let Some(Control::Range(control)) = self.controls.get(id) {
-                    control.sync_layout(tree, *id);
-                }
+    /// Synchronizes derived control geometry after layout. A `true` result means
+    /// virtual row slots changed and the caller should lay them out before input or paint.
+    pub fn sync_layout(&mut self, tree: &mut UiTree) -> bool {
+        self.sync_layout_with_options(tree, DispatchOptions::default())
+    }
+
+    /// Synchronizes layout with the host's current pointer policies for stationary drag picking.
+    pub fn sync_layout_with_options(
+        &mut self,
+        tree: &mut UiTree,
+        options: DispatchOptions<'_>,
+    ) -> bool {
+        if !self.owns_tree(tree) {
+            return false;
+        }
+        let layout_changed = self.sync_virtual_trees(tree, options);
+        self.sync_menu_layout(tree);
+        for id in &self.ranges {
+            if let Some(Control::Range(control)) = self.controls.get(id) {
+                control.sync_layout(tree, *id);
             }
         }
+        layout_changed
     }
 
     fn range_owner(&self, tree: &UiTree, target: NodeId) -> Option<NodeId> {
@@ -441,6 +452,12 @@ impl Widgets {
         }
         let seat = event.seat();
         let focus = tree.focused_for_seat(seat);
+        if (is_cancel(&event) || matches!(event, WindowFocus(false)))
+            && let Some(Control::Number(_, interaction)) =
+                focus.and_then(|id| self.controls.get_mut(&id))
+        {
+            interaction.fine_step = None;
+        }
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
         let selection = if matches!(&event, KeyDown { stroke, .. } if stroke.key == KeyCode::Enter)
             && let Some(id) = focus
@@ -469,15 +486,10 @@ impl Widgets {
         };
         let allowed =
             |tree: &UiTree, source: Option<NodeId>, target, payload: &DragPayload, zone| {
-                let branch = source.and_then(|id| match self.targets.get(&id) {
-                    Some(Target::Row(branch)) => Some(branch.parts.group),
-                    _ => None,
-                });
-                !branch.is_some_and(|group| {
-                    successors(Some(target), |&id| tree.parent(id)).any(|id| id == group)
-                }) && options
-                    .drop_allowed
-                    .is_none_or(|allowed| allowed(tree, source, target, payload, zone))
+                self.tree_drop_allowed(tree, source, target, payload, zone)
+                    && options
+                        .drop_allowed
+                        .is_none_or(|allowed| allowed(tree, source, target, payload, zone))
             };
         let mut response = tree.dispatch(
             root,
@@ -502,7 +514,7 @@ impl Widgets {
             );
         }
         if let Some(id) =
-            activation.filter(|id| !matches!(self.controls.get(id), Some(Control::Number(_))))
+            activation.filter(|id| !matches!(self.controls.get(id), Some(Control::Number(..))))
         {
             response.consumed |= self.activate(tree, root, id, source, seat);
         }
@@ -551,6 +563,7 @@ impl Widgets {
         self.cancel_interrupted_ranges(tree);
         self.sync_dropdown_semantics(tree);
         self.sync_modal_semantics(tree);
+        self.virtual_tree_after_input(tree, &event, action_start, options);
         response.pointer_lock = tree.take_pointer_lock_request().or(response.pointer_lock);
         self.invalidate_store_edits(tree, action_start);
         response
@@ -565,7 +578,7 @@ impl Widgets {
         seat: SeatId,
     ) -> bool {
         match self.controls.get(&id) {
-            Some(Control::Number(_)) => self.number_key(tree, root, id, stroke, seat),
+            Some(Control::Number(..)) => self.number_key(tree, root, id, stroke, seat),
             Some(Control::Outline(_)) => self.outline_key(tree, root, id, stroke, seat),
             Some(Control::Range(_)) => false,
             _ if matches!(self.targets.get(&id), Some(Target::Tab(..))) => {
@@ -655,7 +668,7 @@ impl Widgets {
         root: NodeId,
         request: SemanticActionRequest,
     ) -> bool {
-        if !self.owns_tree(tree) {
+        if !self.owns_tree(tree) || tree.semantics_id(request.target) != request.semantics_id {
             return false;
         }
         let action_start = tree.pending_actions().len();
@@ -674,6 +687,7 @@ impl Widgets {
             target: id,
             action,
             numeric,
+            ..
         } = request;
         self.cancel_interrupted_number(tree);
         if !tree.semantic_action_allowed(root, id, action) {
@@ -713,7 +727,7 @@ impl Widgets {
                 {
                     return false;
                 }
-                let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+                let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id) else {
                     return numeric.is_some_and(|value| {
                         tree.edit_semantic_value(root, id, action, UiValue::F64(value))
                     });
@@ -721,19 +735,17 @@ impl Widgets {
                 if !matches!(tree.kind(id), Some(NodeKind::Text(_))) || tree.is_text_editing(id) {
                     return false;
                 }
+                interaction.fine_step = None;
                 let next = match action {
-                    SemanticAction::INCREMENT => number.step_value(1),
-                    SemanticAction::DECREMENT => number.step_value(-1),
+                    SemanticAction::INCREMENT => number.step_value(1.0),
+                    SemanticAction::DECREMENT => number.step_value(-1.0),
                     _ => {
-                        let Some(value) = numeric.filter(|v| v.is_finite()) else {
+                        let Some(value) =
+                            numeric.and_then(|value| number.coerce(&UiValue::F64(value)))
+                        else {
                             return false;
                         };
-                        match number.range {
-                            NumberRange::Integer { min, max } => {
-                                UiValue::I64((value.round() as i64).clamp(min, max))
-                            }
-                            NumberRange::Float { min, max } => UiValue::F64(value.clamp(min, max)),
-                        }
+                        value
                     }
                 };
                 if next == number.value {

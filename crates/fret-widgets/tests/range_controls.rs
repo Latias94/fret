@@ -79,15 +79,9 @@ impl Ui {
     }
 
     fn semantic(&mut self, id: NodeId, action: A, value: f64) -> bool {
-        self.widgets.run_semantic_action(
-            &mut self.tree,
-            self.root,
-            SemanticActionRequest {
-                target: id,
-                action,
-                numeric: Some(value),
-            },
-        )
+        let request = SemanticActionRequest::new(&self.tree, id, action, Some(value));
+        self.widgets
+            .run_semantic_action(&mut self.tree, self.root, request)
     }
 
     fn numeric(&self, id: NodeId) -> f64 {
@@ -570,7 +564,7 @@ fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
     assert!(ui.tree.scroll_limit(ui.root)[0] >= 30.0);
 
     let touch = PointerId::Touch(1);
-    for (target, value) in [(divider, 0.35), (number, 20.0)] {
+    for (target, value) in [(divider, 0.35), (number, 0.0)] {
         let rect = ui.tree.visual_bounds(target).unwrap();
         let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
         let press = ui.send(InputEvent::PointerDown {
@@ -579,21 +573,33 @@ fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
             point: [x, y],
         });
         assert_eq!(press.target, Some(target));
+        let mut end = [x - 30.0, y];
         let drag = ui.send(InputEvent::PointerMove {
             id: touch,
             delta: [-30.0, 0.0],
-            point: [x - 30.0, y],
+            point: end,
         });
         assert_eq!(drag.target, Some(target));
         let capture = ui.tree.pointer_capture(touch).unwrap();
         assert_eq!(capture.target, target);
         assert!(capture.cancel_on_escape);
         assert_eq!(ui.tree.scroll_offset(ui.root), [0.0; 2]);
+        if target == number {
+            assert_eq!(ui.numeric(number), 28.0);
+            end[0] -= 30.0;
+            let drag = ui.send(InputEvent::PointerMove {
+                id: touch,
+                delta: [-30.0, 0.0],
+                point: end,
+            });
+            assert_eq!(drag.target, Some(number));
+            assert_eq!(ui.tree.scroll_offset(ui.root), [0.0; 2]);
+        }
         assert_eq!(ui.numeric(target), value);
         let _ = ui.send(InputEvent::PointerUp {
             id: touch,
             button: PointerButton::Primary,
-            point: [x - 30.0, y],
+            point: end,
         });
         assert!(ui.tree.pointer_capture(touch).is_none());
     }

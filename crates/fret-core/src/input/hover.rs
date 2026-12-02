@@ -50,8 +50,8 @@ impl UiTree {
     }
 
     /// Resolves the current cursor without another hit test or a retained callback.
-    /// The resolver runs along the eligible hit route, target first, before each node's retained
-    /// cursor. Returning `None` keeps the normal fallback. Drag, lock and disabled rules still win.
+    /// The resolver runs before each eligible node's retained cursor, starting at the hit target.
+    /// During pointer lock it queries the capture target alone, with `Grabbing` as the fallback.
     pub fn cursor_icon_with(
         &self,
         id: PointerId,
@@ -280,11 +280,22 @@ impl UiTree {
         if self.pointer_drag(id).is_some() {
             return Grabbing;
         }
-        if self
-            .pointer_capture(id)
-            .is_some_and(|capture| capture.pointer_lock)
-        {
-            return Grabbing;
+        let resolve = |node, point| {
+            resolver.and_then(|resolver| {
+                resolver(node, hit_local_point(self.world_affine(node)?, point)?)
+            })
+        };
+        if let Some(capture) = self.capture(id).filter(|capture| capture.spec.pointer_lock) {
+            let target = capture.spec.target;
+            if !self.can_interact_in(capture.surface, target, Interaction::Pointer) {
+                return Grabbing;
+            }
+            return position
+                .filter(|position| position.root == capture.surface)
+                .and_then(|position| resolve(target, position.point))
+                .or_else(|| self.styles.authored_cursor(target))
+                .or_else(|| self.styles.cursor(target))
+                .unwrap_or(Grabbing);
         }
         let Some(&PointerPosition {
             root, hit, point, ..
@@ -306,14 +317,7 @@ impl UiTree {
             };
         }
         self.routed_ancestors(root, target)
-            .find_map(|id| {
-                resolver
-                    .and_then(|resolve| {
-                        let local = hit_local_point(self.world_affine(id)?, point)?;
-                        resolve(id, local)
-                    })
-                    .or_else(|| self.styles.cursor(id))
-            })
+            .find_map(|id| resolve(id, point).or_else(|| self.styles.cursor(id)))
             .unwrap_or_else(|| {
                 if self.is_text_input(target)
                     || self.is_text_editing(target)

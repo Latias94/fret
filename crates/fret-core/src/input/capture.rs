@@ -140,7 +140,7 @@ impl UiTree {
                     .take_while(|&node| !self.styles.flags[node].scrolls())
                     .any(|node| {
                         self.selection_edit(node).is_some()
-                            || self.input.drag_sources.contains_key(&node)
+                            || self.drag_source(node).is_some()
                             || self
                                 .input
                                 .nodes
@@ -211,6 +211,7 @@ impl UiTree {
                         velocity: [0.0; 2],
                     })),
                     mode: CaptureMode::Pointer,
+                    lock_cursor: capture.lock_cursor,
                 }),
             );
             return Some(InputResponse::routed(Some(target), true));

@@ -9,7 +9,7 @@ use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{configuration::focus_link, reconcile::MountChanges};
+use super::{configuration::configuration_link, reconcile::MountChanges};
 use crate::value::UiValue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +70,11 @@ struct LinkScope {
 impl LinkScope {
     fn queue(&self, changes: &mut MountChanges) {
         for &id in &self.sources {
-            if changes.props(id).iter().any(|(name, _)| focus_link(name)) {
+            if changes
+                .props(id)
+                .iter()
+                .any(|(name, _)| configuration_link(name))
+            {
                 changes.queue_configuration(id);
             }
             for field in SemanticProperty::RELATIONS {

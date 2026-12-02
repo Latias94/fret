@@ -34,6 +34,23 @@ style ".studio-property-action" {
 style ".studio-property-action:hover" { bg $surface.hover; }
 style ".studio-property-action:active" { bg $surface.pressed; }
 style ".studio-property-action:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-property-group" { width "100%"; flex-direction column; }
+style ".studio-property-group-label" {
+    padding-top $space.sm
+    padding-bottom $space.xs
+    font-family $font.ui
+    font-size $font.size-sm
+    color $text.secondary
+}
+
+export template "PropertyGroup" {
+    param label
+
+    box id=property-group part=group class=studio-property-group role=group aria-label="{label}" {
+        text id=group-label part=group-label class=studio-property-group-label value="{label}"
+        slot default
+    }
+}
 
 export template "PropertyRow" {
     param label "Property"
@@ -43,19 +60,22 @@ export template "PropertyRow" {
     param read_only #false
     param disabled #false
     param reason ""
+    param mixed: bool = #false
     param on_reset #null
     param on_keyframe #null
     param on_copy #null
     param action_arg #null
 
     box id=property part=property class=studio-property-row disabled="{disabled}" ...rest {
-        box id=label-column part=label-column class=studio-property-label-column width="{label_width}" {
+        box id=label-column part=label-column class=studio-property-label-column width="{label_width}" aria-label="{label}" {
             box id=override part=override width=2 height=14 flex-shrink=0 \
                 bg="{overridden ? $accent.primary : null}" pointer-filter=ignore-tree
-            text id=property-label part=label class=studio-property-label value="{label}"
+            slot label id=slot-label {
+                text id=property-label part=label class=studio-property-label value="{label}"
+            }
         }
         box id=control part=control class=studio-property-control read-only="{read_only}" {
-            slot control id=slot-control label_ref="#property-label" \
+            slot control id=slot-control label_ref="#label-column" \
                 reason_ref="{reason != '' ? '#property-reason' : null}"
         }
         if "{read_only}" id=locked {
@@ -70,6 +90,9 @@ export template "PropertyRow" {
         }
         if "{reason != ''}" id=has-reason {
             text id=property-reason part=reason class=studio-property-reason value="{reason}"
+        }
+        if "{mixed}" id=has-mixed {
+            text "Mixed" id=mixed part=mixed class=studio-property-reason aria-label="Mixed values"
         }
         if "{overridden && on_reset != null}" id=reset-action {
             button id=reset part=reset class=studio-property-action disabled="{read_only}" \
