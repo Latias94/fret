@@ -55,6 +55,58 @@ fn actions(tree: &mut UiTree) -> Vec<ActionId> {
 }
 
 #[test]
+fn popover_autofocus_tabs_locally_and_restores_its_opener() {
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let opener = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 40.0, 24.0));
+    let outside = boxed(&mut tree, Some(root), Rect::new(50.0, 0.0, 40.0, 24.0));
+    let popover = boxed(&mut tree, Some(root), Rect::new(0.0, 24.0, 100.0, 80.0));
+    let first = boxed(&mut tree, Some(popover), Rect::new(0.0, 24.0, 40.0, 24.0));
+    let second = boxed(&mut tree, Some(popover), Rect::new(0.0, 48.0, 40.0, 24.0));
+    tree.node_mut(popover)
+        .unwrap()
+        .edit_style(|style| style.focusable = false)
+        .unwrap();
+    let popover = layer(popover, LayerKind::Popover).with(|layer| {
+        layer.anchor = Some(opener);
+        layer.dismiss_on_escape = true;
+    });
+    assert!(tree.set_focus_in(root, opener));
+    tree.open_layer(root, popover).unwrap();
+    assert_eq!(tree.focused(), Some(opener));
+    assert!(tree.close_layer(popover.root));
+
+    tree.node_mut(first)
+        .unwrap()
+        .edit_style(|style| style.autofocus = true)
+        .unwrap();
+    tree.open_layer(root, popover).unwrap();
+    assert_eq!(tree.focused(), Some(first));
+    let key = |tree: &mut UiTree, key| {
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(key, Modifiers::default()),
+                    repeat: false,
+                },
+                Default::default()
+            )
+            .consumed
+        );
+    };
+    key(&mut tree, KeyCode::Tab);
+    assert_eq!(tree.focused(), Some(second));
+    key(&mut tree, KeyCode::Escape);
+    assert_eq!(tree.focused(), Some(opener));
+
+    tree.open_layer(root, popover).unwrap();
+    key(&mut tree, KeyCode::Tab);
+    key(&mut tree, KeyCode::Tab);
+    assert_eq!(tree.focused(), Some(outside));
+}
+
+#[test]
 fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
     use fret_core::{CueId, CueTrigger, HapticKind, Ray3, WorldPointerRouter, WorldPointerTarget};
     use fret_core::{input::CueSpec, text::TextEditConfig};

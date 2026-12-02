@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -28,6 +29,20 @@ pub(crate) struct Slots {
     parent: Option<NodeId>,
     collection: Option<CollectionRoot>,
     targets: HashMap<NodeId, GridTile>,
+    drag_mapper: Option<DragPayloadMapper>,
+    mapped_payloads: HashMap<NodeId, Option<DragPayload>>,
+}
+
+type PayloadMap = dyn Fn(&GridItem) -> Option<DragPayload> + Send + Sync;
+
+struct DragPayloadMapper(Box<PayloadMap>);
+
+impl fmt::Debug for DragPayloadMapper {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DragPayloadMapper")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -45,6 +60,8 @@ impl Default for Slots {
             parent: None,
             collection: None,
             targets: HashMap::new(),
+            drag_mapper: None,
+            mapped_payloads: HashMap::new(),
         }
     }
 }
@@ -58,6 +75,21 @@ struct ItemMove {
 }
 
 impl Grid {
+    /// Supplies drag payloads for item slots at the next `sync_nodes`. A `None` result disables
+    /// dragging that item. A changed payload retires any live drag from the item. The mapper can
+    /// use project identities carried in the item's data.
+    pub fn set_drag_payload_mapper(
+        &mut self,
+        map: impl Fn(&GridItem) -> Option<DragPayload> + Send + Sync + 'static,
+    ) {
+        self.slots.drag_mapper = Some(DragPayloadMapper(Box::new(map)));
+    }
+
+    /// Restores the grid's default item payloads at the next `sync_nodes`.
+    pub fn clear_drag_payload_mapper(&mut self) {
+        self.slots.drag_mapper = None;
+    }
+
     pub(crate) fn slot_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.slots.pool.nodes()
     }
@@ -132,46 +164,53 @@ impl Grid {
             parent,
             (responsive && self.locations.is_empty()).then(|| drop_target(DropZones::Inside)),
         );
-        let instance = self.slots.instance;
+        if self.slots.drag_mapper.is_some() || !self.slots.mapped_payloads.is_empty() {
+            for tile in &plan.tiles {
+                if let GridSlot::Item(key) = &tile.slot
+                    && let Some(node) = self.slots.pool.get(&tile.slot)
+                    && tree.kind(node).is_some()
+                {
+                    self.sync_slot_drag(tree, node, key, false);
+                }
+            }
+        }
+        let mut pool = std::mem::take(&mut self.slots.pool);
         let mut attach_error = None;
-        self.slots.pool.reconcile(
+        pool.reconcile(
             tree,
             plan.tiles.iter().map(|tile| tile.slot.clone()),
             |tree, change| {
-                if let PoolChange::Bind { key, node, .. } = &change {
-                    if let Err(error) = tree.append_child(parent, *node) {
-                        attach_error = Some(error);
-                        return;
-                    }
-                    let payload = match key {
-                        GridSlot::Item(key) => Some(DragPayload {
-                            text: Some(key.clone()),
-                            ..DragPayload::new(GRID_ITEM_DRAG, u64::from(instance))
-                        }),
-                        _ => None,
-                    };
-                    let draggable = payload.is_some();
-                    tree.set_drag_source(*node, payload);
-                    tree.set_control_activation(*node, draggable);
-                    if draggable {
-                        let mut preview = DragPreview::default();
-                        if let DragPreviewContent::Node { kind, .. } = &mut preview.content {
-                            *kind = Some(NodeKind::Box);
+                match &change {
+                    PoolChange::Bind { key, node, .. } => {
+                        self.slots.mapped_payloads.remove(node);
+                        if let Err(error) = tree.append_child(parent, *node) {
+                            attach_error = Some(error);
+                            return;
                         }
-                        let _ = tree.set_drag_preview(*node, Some(preview));
-                    }
-                    tree.set_drop_target(
-                        *node,
-                        Some(drop_target(if responsive && draggable {
-                            DropZones::Horizontal
+                        let item = matches!(key, GridSlot::Item(_));
+                        if let GridSlot::Item(key) = key {
+                            self.sync_slot_drag(tree, *node, key, true);
                         } else {
-                            DropZones::Inside
-                        })),
-                    );
+                            tree.set_drag_source(*node, None);
+                        }
+                        tree.set_control_activation(*node, item);
+                        tree.set_drop_target(
+                            *node,
+                            Some(drop_target(if responsive && item {
+                                DropZones::Horizontal
+                            } else {
+                                DropZones::Inside
+                            })),
+                        );
+                    }
+                    PoolChange::Remove { node, .. } => {
+                        self.slots.mapped_payloads.remove(node);
+                    }
                 }
                 bind(tree, change);
             },
         );
+        self.slots.pool = pool;
         if let Some(error) = attach_error {
             self.detach_nodes(tree, bind);
             return Err(error.into());
@@ -217,6 +256,27 @@ impl Grid {
         Ok(plan)
     }
 
+    fn sync_slot_drag(&mut self, tree: &mut UiTree, node: NodeId, key: &RowKey, binding: bool) {
+        let previous = self.slots.mapped_payloads.get(&node);
+        let mapper = self.slots.drag_mapper.as_ref();
+        if !binding && mapper.is_none() && previous.is_none() {
+            return;
+        }
+        let default_payload = || Some(grid_payload(self.slots.instance, key));
+        let payload = mapper.map_or_else(default_payload, |mapper| {
+            self.item(key).and_then(|item| (mapper.0)(item))
+        });
+        if binding || previous.map_or_else(|| payload != default_payload(), |old| *old != payload) {
+            let initialize_preview = binding || previous.is_some_and(Option::is_none);
+            set_slot_drag(tree, node, payload.clone(), initialize_preview);
+        }
+        if mapper.is_none() {
+            self.slots.mapped_payloads.remove(&node);
+        } else if previous != Some(&payload) {
+            self.slots.mapped_payloads.insert(node, payload);
+        }
+    }
+
     /// Detaches the grid from its parent and reports each retired slot to `change`.
     pub fn detach_nodes(
         &mut self,
@@ -245,6 +305,7 @@ impl Grid {
         self.slots.pool = NodePool::default();
         self.slots.tree = None;
         self.slots.targets.clear();
+        self.slots.mapped_payloads.clear();
     }
 
     pub(super) fn publish_collection_semantics(&mut self, tree: &mut UiTree, parent: NodeId) {
@@ -528,6 +589,30 @@ fn reindex(
 ) {
     for (index, item) in items.iter().enumerate().skip(start) {
         locations.insert(item.key.clone(), Place::Flow { section, index });
+    }
+}
+
+fn grid_payload(instance: u32, key: &RowKey) -> DragPayload {
+    DragPayload {
+        text: Some(key.clone()),
+        ..DragPayload::new(GRID_ITEM_DRAG, u64::from(instance))
+    }
+}
+
+fn set_slot_drag(
+    tree: &mut UiTree,
+    node: NodeId,
+    payload: Option<DragPayload>,
+    initialize_preview: bool,
+) {
+    let set_preview = initialize_preview && payload.is_some();
+    tree.set_drag_source(node, payload);
+    if set_preview {
+        let mut preview = DragPreview::default();
+        if let DragPreviewContent::Node { kind, .. } = &mut preview.content {
+            *kind = Some(NodeKind::Box);
+        }
+        let _ = tree.set_drag_preview(node, Some(preview));
     }
 }
 

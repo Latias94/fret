@@ -4,16 +4,20 @@ use std::{
     sync::Arc,
 };
 
-use fret_core::{NodeId, PathId, UiTree};
+use fret_core::{NodeId, PathId, UiTree, input::DropTarget};
 use fret_data::{
     BlueprintError, BlueprintNode, DataStore, FieldKind, FieldMeta, PropExpr, UiBlueprint,
     UiReflect, UiSchema, UiValue as Value, parse_blueprint, patch::MountedBlueprint,
     reflect::map_entry_path,
 };
+use fret_render::Color;
 use smol_str::{SmolStr, format_smolstr};
 
-use crate::property_inspector::{
-    Field, InspectorError, display, drag_speed, field_label, is_color, label_control,
+use crate::{
+    asset::{ASSET_DRAG, AssetCatalog},
+    property_inspector::{
+        Field, InspectorError, display, drag_speed, field_label, is_color, label_control,
+    },
 };
 
 pub(super) const LABEL_WIDTH: &str = "label_width";
@@ -233,9 +237,51 @@ pub(super) struct RowPaths {
     keyframed: PathId,
     keyframe_action: PathId,
     caption: Option<PathId>,
+    pub asset: Option<AssetRow>,
+}
+
+#[derive(Debug)]
+pub(super) struct AssetRow {
+    pub panel: NodeId,
+    pub search: NodeId,
+    pub results: NodeId,
+    pub clear: NodeId,
+    pub open: PathId,
+    pub query: PathId,
+    pub rows: PathId,
+}
+
+impl AssetRow {
+    pub fn controls(&self) -> [NodeId; 4] {
+        [self.panel, self.search, self.results, self.clear]
+    }
+
+    pub fn is_open(&self, store: &DataStore) -> bool {
+        store.get(self.open) == Some(&Value::Bool(true))
+    }
+
+    pub fn close(&self, store: &mut DataStore) {
+        let _ = store.set(self.open, Value::Bool(false));
+        let _ = store.set(self.rows, Value::Null);
+    }
 }
 
 impl RowPaths {
+    pub fn publish_asset_caption(
+        &self,
+        store: &mut DataStore,
+        catalog: &AssetCatalog,
+        field: &Field,
+    ) {
+        if matches!(field.meta.kind, FieldKind::Asset { .. })
+            && let Some(caption) = self.caption
+            && let Some(reference) = store.get(field.path).and_then(Value::as_str)
+            && let Some(asset) = catalog.by_reference(reference)
+        {
+            let _ = store.set(caption, asset.name.as_str().into());
+        }
+    }
+
     pub fn publish(
         &self,
         store: &mut DataStore,
@@ -320,12 +366,38 @@ pub(super) fn row_parts(
             };
             let editor_count = channels.len().max(1);
             let asset = !row.meta.read_only && matches!(row.meta.kind, FieldKind::Asset { .. });
+            let vec3: Option<[NodeId; 3]> = find_part(tree, mount, control, "axes")
+                .and_then(|axes| tree.children(axes).try_into().ok());
             let mut editors = Vec::with_capacity(editor_count);
             let mut axis_paths = Vec::with_capacity(channels.len());
+            let mut picker = None;
             for axis in 0..editor_count {
-                let node = get(&format!("editor-{id}-{axis}"))?;
+                let node = if let Some(scrubs) = vec3 {
+                    scrubs
+                        .get(axis)
+                        .and_then(|&scrub| find_part(tree, mount, scrub, "input"))
+                        .ok_or(InspectorError::Skin)?
+                } else {
+                    get(&format!("editor-{id}-{axis}"))?
+                };
                 let editor = if asset {
-                    find_part(tree, mount, node, "picker").ok_or(InspectorError::Skin)?
+                    if let Some(panel) = find_part(tree, mount, node, "panel") {
+                        let part =
+                            |name| find_part(tree, mount, panel, name).ok_or(InspectorError::Skin);
+                        picker = Some(AssetRow {
+                            panel,
+                            search: part("search")?,
+                            results: part("results")?,
+                            clear: part("clear")?,
+                            open: path("asset_open")?,
+                            query: path("asset_query")?,
+                            rows: path("asset_rows")?,
+                        });
+                    }
+                    let editor =
+                        find_part(tree, mount, node, "picker").ok_or(InspectorError::Skin)?;
+                    tree.set_drop_target(editor, Some(DropTarget::new(ASSET_DRAG)));
+                    editor
                 } else {
                     node
                 };
@@ -360,6 +432,7 @@ pub(super) fn row_parts(
                 caption: (row.meta.read_only || asset)
                     .then(|| path("caption"))
                     .transpose()?,
+                asset: picker,
             };
             Ok((skin, field, paths))
         })
@@ -392,7 +465,20 @@ pub(super) fn selection_source(
     rows: &[Row],
     epoch: u64,
 ) -> Result<UiBlueprint, BlueprintError> {
-    let mut source = Source::default();
+    let has_template = |name| {
+        skin.declarations
+            .iter()
+            .any(|declaration| skin.template_owner(declaration).as_deref() == Some(name))
+    };
+    let mut source = Source {
+        asset_picker: has_template("AssetPickerPopover"),
+        vec3_row: has_template("Vec3Row"),
+        ..Default::default()
+    };
+    if rows.iter().any(|row| is_color(&row.meta.kind)) {
+        let transparent = source.literal(Value::Color(Color::TRANSPARENT));
+        let _ = writeln!(source.code, "state empty_swatch {transparent}");
+    }
     for row in rows {
         let id = row.id(epoch);
         let _ = writeln!(
@@ -401,6 +487,15 @@ pub(super) fn selection_source(
         );
         if row.meta.read_only || matches!(row.meta.kind, FieldKind::Asset { .. }) {
             let _ = writeln!(source.code, "state caption_{id} \"\"");
+        }
+        if source.asset_picker
+            && !row.meta.read_only
+            && matches!(row.meta.kind, FieldKind::Asset { .. })
+        {
+            let _ = writeln!(
+                source.code,
+                "state asset_open_{id} #false\nstate asset_query_{id} \"\"\nstate asset_rows_{id} #null"
+            );
         }
         for axis in 0..row.meta.kind.channels().len() {
             let _ = writeln!(source.code, "state field_{id}_{axis} #null");
@@ -456,6 +551,8 @@ pub(super) fn selection_source(
 struct Source {
     code: String,
     literals: Vec<Value>,
+    asset_picker: bool,
+    vec3_row: bool,
 }
 
 impl Source {
@@ -487,6 +584,25 @@ impl Source {
         let label = self.literal(field_label(&row.meta).as_str().into());
         let reason = self.literal(row.reason.as_str().into());
         let read_only = row.meta.read_only;
+        if self.vec3_row
+            && !read_only
+            && let FieldKind::Vec3 { drag_speed } = row.meta.kind
+        {
+            let speed = self.literal(Value::F64(f64::from(drag_speed)));
+            let precision = row.meta.precision.unwrap_or(2);
+            let step = self.literal(row.meta.step.map_or(Value::Null, Value::F64));
+            let _ = writeln!(
+                self.code,
+                r#"
+            box id=row-{id} width="100%" {{
+                use Vec3Row id=skin-{id} label={label} label_width="{{label_width}}" reason={reason} \
+                    mixed="{{mixed_{id}}}" overridden="{{overridden_{id}}}" keyframed="{{keyframed_{id}}}" \
+                    on_reset="{RESET}" on_keyframe="{{keyframe_action_{id}}}" drag_speed={speed} precision={precision} step={step} \
+                    x="{{field_{id}_0}}" y="{{field_{id}_1}}" z="{{field_{id}_2}}"
+            }}"#
+            );
+            return;
+        }
         let _ = writeln!(
             self.code,
             r#"
@@ -501,7 +617,7 @@ impl Source {
         if is_color(&row.meta.kind) {
             let _ = writeln!(
                 self.code,
-                "box width=18 height=18 flex-shrink=0 bg=\"{{field_{id}}}\""
+                "box width=18 height=18 flex-shrink=0 bg=\"{{field_{id} == null ? empty_swatch : field_{id}}}\""
             );
         }
         self.editors(row, &id);
@@ -537,12 +653,22 @@ impl Source {
             FieldKind::Asset { .. } => {
                 let label = self.literal(field_label(meta).as_str().into());
                 let path = self.literal(meta.path.as_str().into());
+                let _ = writeln!(self.code, "box id={key} width=144 {{");
+                if self.asset_picker {
+                    let _ = writeln!(
+                        self.code,
+                        r#"use AssetPickerPopover label={label} open="{{asset_open_{id}}}" query="{{asset_query_{id}}}" rows="{{asset_rows_{id}}}" can_clear="{{caption_{id} != '' || mixed_{id}}}" {{
+                            slot trigger {{"#
+                    );
+                }
                 let _ = writeln!(
                     self.code,
-                    r#"box id={key} width=144 {{
-                    use AssetReferenceField label={label} reference="{{caption_{id}}}" label_ref="{{label_ref}}" reason_ref="{{reason_ref}}" action_arg={path}
-                }}"#
+                    r#"use AssetReferenceField label={label} reference="{{caption_{id}}}" label_ref="{{label_ref}}" reason_ref="{{reason_ref}}" action_arg={path}"#
                 );
+                if self.asset_picker {
+                    self.code.push_str("}\n}\n");
+                }
+                self.code.push_str("}\n");
             }
             FieldKind::Enum(options) => {
                 let _ = writeln!(

@@ -1,7 +1,4 @@
-use super::{
-    HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, refresh_input_layout,
-    surface_input,
-};
+use super::{HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, surface_input};
 use crate::dock::SurfaceId;
 use crate::session::{HostApp, LockOwner, frame_input, window::apply_cursor_lock};
 use fret_core::input::PointerPhase;
@@ -248,7 +245,8 @@ fn resized_surface_measures_custom_height_before_routing_pointer_input() {
     let resized = SurfaceCoordinates::new([200, 100], 1.0, 1.0);
     let input = frame_input(root, resized.surface(), 0.0);
     let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
-    refresh_input_layout(&mut ui, &down, SurfaceId::ROOT, input, &mut app).unwrap();
+    ui.prepare_input_layout(SurfaceId::ROOT, &down, input, &mut app)
+        .unwrap();
     assert_eq!(surface_input(&mut ui, &down, |_| None).target, Some(button));
     let bounds = ui.tree.bounds(button).unwrap();
     assert_eq!([bounds.width, bounds.height], [100.0, 50.0]);
@@ -258,7 +256,8 @@ fn resized_surface_measures_custom_height_before_routing_pointer_input() {
         .node_mut(button)
         .and_then(|mut node| node.edit_style(|style| style.width = Length::Px(40.0)))
         .unwrap();
-    refresh_input_layout(&mut ui, &down, SurfaceId::ROOT, input, &mut app).unwrap();
+    ui.prepare_input_layout(SurfaceId::ROOT, &down, input, &mut app)
+        .unwrap();
     let response: fret_core::InputResponse = surface_input(&mut ui, &down, |_| None);
     assert!(!response.consumed);
 }

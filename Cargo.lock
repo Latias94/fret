@@ -1166,6 +1166,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-grid"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "fret-widgets",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fret-host"
 version = "0.2.0"
 dependencies = [
@@ -1177,7 +1188,9 @@ dependencies = [
  "fret-a11y",
  "fret-core",
  "fret-data",
+ "fret-grid",
  "fret-render",
+ "fret-ui-assets",
  "fret-wgpu",
  "fret-widgets",
  "gilrs",
@@ -1208,6 +1221,15 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "serde",
+]
+
+[[package]]
+name = "fret-ui-assets"
+version = "0.2.0"
+dependencies = [
+ "fret-data",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

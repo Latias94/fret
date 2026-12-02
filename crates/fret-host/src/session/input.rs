@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use fret_core::behaviors::Interaction;
-use fret_core::input::PointerPhase as Mouse;
+use fret_core::input::{PointerPhase as Mouse, ScrollPhase};
 use fret_core::{CursorIcon, InputEvent, InputResponse, KeyCode, PointerButton, PointerId};
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
@@ -84,18 +84,39 @@ impl TouchPositions {
     }
 }
 
-records! {
-    pub(super) fn refresh_input_layout(ui: &mut HostedSurface, event: &InputEvent,
-        surface: SurfaceId, input: SurfaceFrameInput, app: &mut impl HostApp) -> Result<(), HostError> {
+impl HostedSurface {
+    /// Flushes mounts and updates hit-test geometry for input that uses the current layout.
+    pub fn prepare_input_layout(
+        &mut self,
+        surface: SurfaceId,
+        event: &InputEvent,
+        input: SurfaceFrameInput,
+        app: &mut impl HostApp,
+    ) -> Result<(), HostError> {
         use InputEvent::*;
-        if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
-            | ExternalFileHover { .. } | ExternalFileDrop { .. }
-            | KeyDown { .. } | Navigate { .. }) {
-            ui.flush_mounts_with_app(surface, app)?;
-            ui.layout_with_app(surface, input, app);
+        if matches!(
+            event,
+            PointerDown { .. }
+                | PointerUp { .. }
+                | PointerMove { .. }
+                | Wheel { .. }
+                | ExternalFileHover { .. }
+                | ExternalFileDrop { .. }
+                | KeyDown { .. }
+                | Navigate { .. }
+        ) || matches!(event, TrackpadScroll {
+                phase: ScrollPhase::Started | ScrollPhase::Moved | ScrollPhase::Ended,
+                delta, ..
+            } if *delta != [0.0; 2])
+        {
+            self.flush_mounts_with_app(surface, app)?;
+            self.layout_with_app(surface, input, app);
         }
         Ok(())
     }
+}
+
+records! {
     pub(super) fn surface_input(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> InputResponse {
         if clipboard_key(ui, event, clipboard) {
             cancel_intercepted_key_chord(ui, event);
@@ -186,14 +207,8 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
             1.0,
             0.0,
         );
-        refresh_input_layout(
-            &mut ui,
-            &key("c", platform, false),
-            SurfaceId::ROOT,
-            input,
-            &mut App,
-        )
-        .unwrap();
+        ui.prepare_input_layout(SurfaceId::ROOT, &key("c", platform, false), input, &mut App)
+            .unwrap();
         assert_eq!(ui.tree.shortcut_platform(), platform);
         let reject = |_: Option<&str>| panic!("unexpected clipboard access");
         assert!(!surface_input(&mut ui, &key("c", other, false), reject).consumed);

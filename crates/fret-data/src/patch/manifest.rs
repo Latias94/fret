@@ -6,7 +6,7 @@ use super::expand::is_rest_marker;
 use super::{CompiledModule, Template, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, ManifestEntry, Parsed,
-    PropExpr, SourceSpan as Span, UiBlueprint, invalid, path_head, use_argument,
+    PropExpr, SourceSpan as Span, UiBlueprint, invalid, parameter_name, path_head, use_argument,
 };
 use crate::expr::{CompiledExpr as Expr, PathAccess};
 use crate::motion::{MarkerDependency, marker_dependencies};
@@ -249,6 +249,7 @@ impl ManifestBody {
     }
 
     fn parameter(&self, name: &str) -> Option<usize> {
+        let name = parameter_name(name);
         self.parameters
             .iter()
             .position(|parameter| parameter.name == name)

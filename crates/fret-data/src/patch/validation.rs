@@ -4,10 +4,15 @@ use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{CompiledModule, Desired, MountedNode, Template, is_flow};
+use super::{
+    CompiledModule, Desired, MountedNode, Template,
+    expand::{call_properties, is_rest_marker},
+    is_flow,
+};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintError, BlueprintNode as Node, Parsed, PropExpr,
-    SourceSpan as Span, UiBlueprint, fail, invalid, namespace_segment, path_head, use_argument,
+    SourceSpan as Span, UiBlueprint, fail, invalid, namespace_segment, parameter_name, path_head,
+    use_argument,
 };
 use crate::expr::{CompiledExpr, EvalScratch, PathAccess};
 use crate::schema::{
@@ -85,16 +90,14 @@ impl<'a> Signature<'a> {
         while let Some(node) = forwarding.pop() {
             if matches!(node.tag.as_str(), "if" | "else-if" | "else") {
                 forwarding.extend(&node.children);
-            } else if (node.tag == "use" || !is_flow(&node.tag)) && forwards_properties(node) {
+            } else if (node.tag == "use" || !is_flow(&node.tag))
+                && node.entries.iter().any(is_rest_marker)
+            {
                 signature.rest.push(node);
             }
         }
         Ok(signature)
     }
-}
-
-fn forwards_properties(node: &Node) -> bool {
-    node.args().any(|entry| entry.as_str() == Some("...rest"))
 }
 
 pub(super) fn validate_source(module: &CompiledModule, source: &UiBlueprint) -> Parsed<()> {
@@ -228,29 +231,9 @@ impl<'a> SourceValidation<'a> {
             "tokens" => return Ok(()),
             "use" => {
                 let index = self.callee(node)?;
-                let signature = &self.signatures[&index];
-                for entry in node.entries.iter() {
-                    let Some(name) = use_argument(entry) else {
-                        continue;
-                    };
-                    if let Some(expected) = signature.params.get(name) {
-                        if let Some(expected) = expected {
-                            self.check_type(entry, locals, *expected, true, || {
-                                format!("argument `{name}`")
-                            })?;
-                        }
-                    } else if !self.accepts_argument(index, name) {
-                        return fail(entry.span, format!("unknown argument `{name}`"));
-                    } else if self.check_properties {
-                        for (tag, kind) in self.forwarded_kinds(index, name) {
-                            self.check_property(
-                                tag,
-                                canonical_property(tag, name),
-                                kind,
-                                entry,
-                                locals,
-                            )?;
-                        }
+                for (_, entry, ()) in call_properties(node, (), &[], None) {
+                    if let Some(name) = use_argument(entry) {
+                        self.check_argument(index, name, entry, locals)?;
                     }
                 }
                 let scope = PartScope::default();
@@ -309,7 +292,7 @@ impl<'a> SourceValidation<'a> {
             return fail(node.span, format!("unknown element `{tag}`"));
         }
         for entry in &*node.entries {
-            if super::expand::is_rest_marker(entry) {
+            if is_rest_marker(entry) {
                 continue;
             }
             let name = canonical_property(tag, entry.field());
@@ -396,43 +379,71 @@ impl<'a> SourceValidation<'a> {
         }
     }
 
-    fn forwarded_kinds(&self, index: usize, name: &str) -> SmallVec<[(&'a str, PropType); 2]> {
-        let mut tags = SmallVec::new();
+    fn check_argument(
+        &self,
+        index: usize,
+        name: &str,
+        entry: &Entry,
+        locals: &Locals<'a>,
+    ) -> Parsed<()> {
+        let mut accepted = name == "class";
+        let parameter = parameter_name(name);
         let mut pending: SmallVec<[usize; 4]> = smallvec::smallvec![index];
         let mut seen = FxHashSet::default();
         while let Some(index) = pending.pop() {
             let signature = &self.signatures[&index];
-            if !seen.insert(index) || signature.params.contains_key(name) {
+            if !seen.insert(index) {
+                continue;
+            }
+            let declared = signature.params.get(parameter);
+            if let Some(expected) = declared {
+                accepted = true;
+                if let Some(expected) = expected {
+                    self.check_type(entry, locals, *expected, true, || {
+                        format!("argument `{name}`")
+                    })?;
+                    // The wrapper's use site checks its declared, possibly widened type.
+                    continue;
+                }
+            }
+            if signature.params.is_empty() && signature.rest.is_empty() {
+                accepted = true;
                 continue;
             }
             for node in &signature.rest {
                 if node.tag == "use" {
-                    if let Ok(callee) = self.callee(node) {
+                    if (declared.is_none()
+                        || call_properties(node, (), &[], None).any(|(name, entry, ())| {
+                            parameter_name(name) == parameter
+                                && self.module.is_parameter_reference(entry, parameter)
+                        }))
+                        && let Ok(callee) = self.callee(node)
+                    {
                         pending.push(callee);
                     }
+                } else if declared.is_some() {
+                    continue;
                 } else if let Some(kind) = property_kind(&node.tag, name, self.module.custom_tags())
                 {
-                    tags.push((node.tag.as_str(), kind));
+                    accepted = true;
+                    if self.check_properties {
+                        self.check_property(
+                            &node.tag,
+                            canonical_property(&node.tag, name),
+                            kind,
+                            entry,
+                            locals,
+                        )?;
+                    }
+                } else if self.selector_argument(node, name) {
+                    accepted = true;
                 }
             }
         }
-        tags
-    }
-
-    fn accepts_argument(&self, index: usize, name: &str) -> bool {
-        let signature = &self.signatures[&index];
-        name == "class"
-            || signature.params.contains_key(name)
-            || signature.params.is_empty() && signature.rest.is_empty()
-            || signature.rest.iter().any(|node| {
-                if node.tag == "use" {
-                    return self
-                        .callee(node)
-                        .is_ok_and(|callee| self.accepts_argument(callee, name));
-                }
-                property_kind(&node.tag, name, &self.module.custom_tags).is_some()
-                    || self.selector_argument(node, name)
-            })
+        if !accepted {
+            return fail(entry.span, format!("unknown argument `{name}`"));
+        }
+        Ok(())
     }
 
     fn selector_argument(&self, node: &Node, name: &str) -> bool {
@@ -447,8 +458,8 @@ impl<'a> SourceValidation<'a> {
         let signature = &self.signatures[&index];
         let implicit = signature.params.is_empty() && signature.rest.is_empty();
         let mut locals = Locals::new();
-        for entry in call.entries.iter() {
-            if let Some(name) = use_argument(entry)
+        for (_, entry, ()) in call_properties(call, (), &[], None) {
+            if let Some(name) = use_argument(entry).map(parameter_name)
                 && (implicit || signature.params.contains_key(name) || name == "class")
             {
                 locals.push((name, self.inferred_type(entry, caller)));
@@ -904,7 +915,7 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn static_part(&self, node: &Node, scope: &PartScope<'_>) -> Option<UiValue> {
-        if forwards_properties(node) {
+        if node.entries.iter().any(is_rest_marker) {
             return None;
         }
         node.entries

@@ -707,7 +707,8 @@ impl Widgets {
         true
     }
 
-    pub(super) fn set_tree_selection_value(
+    /// Applies a host-owned list of selected keys without emitting a selection action.
+    pub fn set_tree_selection_value(
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
@@ -746,7 +747,9 @@ impl Widgets {
         true
     }
 
-    pub(super) fn set_tree_expanded_value(
+    /// Applies a host-owned list of expanded keys without emitting an expansion action.
+    /// A model-backed outline keeps its model's expansion state when the value is null.
+    pub fn set_tree_expanded_value(
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
@@ -754,6 +757,9 @@ impl Widgets {
     ) -> bool {
         if !self.owns_tree(tree) {
             return false;
+        }
+        if *value == UiValue::Null && self.virtual_trees.contains(&root) {
+            return true;
         }
         let Some(keys) = value_keys(value) else {
             return false;

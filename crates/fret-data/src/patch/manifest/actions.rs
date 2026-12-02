@@ -5,9 +5,9 @@ use super::{
     Node, Parsed, PathId, PathSite, PropExpr, Property, SiteEntry, Span, UiBlueprint, ValueSite,
     path_head, site, token_path, use_argument,
 };
-use crate::blueprint::BlueprintManifest;
+use crate::blueprint::{BlueprintManifest, parameter_name};
 use crate::expr::{ActionResult, VectorChannel};
-use crate::patch::expand::property_winners;
+use crate::patch::expand::{argument_winners, property_winners};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
@@ -217,7 +217,14 @@ enum Arguments {
     Call(usize),
 }
 
-type ArgumentsAtCall<'a> = SmallVec<[(Context, &'a Property); 4]>;
+#[derive(Clone, Copy)]
+struct ScopedProperty<'a> {
+    scope: Context,
+    property: &'a Property,
+    binding: bool,
+}
+
+type ArgumentsAtCall<'a> = SmallVec<[ScopedProperty<'a>; 4]>;
 type Aliases<'a> = SmallVec<[(Context, &'a ValueSite); 2]>;
 
 #[derive(Clone, Copy)]
@@ -336,13 +343,16 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         let bodies = &self.program.manifest.bodies;
         let call = &bodies[caller.body].calls[index];
         let Some(callee) = call.callee else {
-            for property in &call.arguments {
+            for property in argument_winners(&call.arguments, |property| property.entry.field()) {
                 self.describe_value(caller, &property.value, false, false, out);
             }
             return;
         };
         for context in self.invoke_all(caller, index) {
-            for (scope, property) in self.arguments(context) {
+            for ScopedProperty {
+                scope, property, ..
+            } in self.arguments(context)
+            {
                 if bodies[callee].receives(property.entry.field()) {
                     self.describe_value(scope, &property.value, false, false, out);
                 }
@@ -361,23 +371,42 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         } else {
             smallvec![context]
         };
+        let body = &self.program.manifest.bodies[context.body];
         for context in contexts {
-            let inline = element
-                .properties
+            let arguments = if element.rest {
+                self.arguments(context)
+            } else {
+                SmallVec::new()
+            };
+            let inline = element.properties.iter().map(|property| ScopedProperty {
+                scope: context,
+                property,
+                binding: false,
+            });
+            let rest = arguments
                 .iter()
-                .map(|property| (context, property));
-            let rest = element.rest.then(|| self.forwarded(context));
-            let declarations = inline
-                .chain(rest.into_iter().flatten())
-                .map(|(scope, property)| {
-                    (
-                        property.entry.field(),
-                        &property.entry,
-                        (scope, &property.value),
-                    )
-                });
-            for (name, binding, _, (scope, value)) in property_winners(&element.tag, declarations) {
-                self.describe_value(scope, value, binding, name.starts_with("on-"), out);
+                .copied()
+                .filter(|argument| !body.receives(argument.property.entry.field()));
+            let declarations = inline.chain(rest).map(|argument| {
+                (
+                    argument.property.entry.field(),
+                    &argument.property.entry,
+                    argument,
+                )
+            });
+            for (name, binding, entry, declaration) in property_winners(&element.tag, declarations)
+            {
+                let binding = binding
+                    || declaration.binding
+                    || declaration.scope == context
+                        && self.passes_binding(body, &arguments, name, entry);
+                self.describe_value(
+                    declaration.scope,
+                    &declaration.property.value,
+                    binding,
+                    name.starts_with("on-"),
+                    out,
+                );
             }
         }
     }
@@ -525,14 +554,17 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         }
     }
 
-    fn forwarded(&self, context: Context) -> ArgumentsAtCall<'a> {
-        let body = &self.program.manifest.bodies[context.body];
-        if !body.forwards_rest {
-            return SmallVec::new();
-        }
-        let mut arguments = self.arguments(context);
-        arguments.retain(|(_, property)| !body.receives(property.entry.field()));
-        arguments
+    fn passes_binding(
+        &self,
+        body: &ManifestBody,
+        arguments: &[ScopedProperty<'a>],
+        name: &str,
+        entry: &Entry,
+    ) -> bool {
+        arguments.iter().any(|argument| {
+            argument.binding && parameter_name(argument.property.entry.field()) == name
+        }) && body.parameter(name).is_some()
+            && self.program.is_parameter_reference(entry, name)
     }
 
     fn arguments(&self, context: Context) -> ArgumentsAtCall<'a> {
@@ -542,34 +574,50 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         let (caller, index) = self.invocations[index];
         let body = &self.program.manifest.bodies[caller.body];
         let call = &body.calls[index];
+        let inherited = if call.rest {
+            self.arguments(caller)
+        } else {
+            SmallVec::new()
+        };
         let mut arguments = call
             .arguments
             .iter()
-            .map(|property| (caller, property))
+            .map(|property| {
+                let field = property.entry.field();
+                ScopedProperty {
+                    scope: caller,
+                    property,
+                    binding: field.starts_with("bind:")
+                        || self.passes_binding(
+                            body,
+                            &inherited,
+                            parameter_name(field),
+                            &property.entry,
+                        ),
+                }
+            })
             .collect::<ArgumentsAtCall<'a>>();
-        if call.rest {
-            let inherited = self.arguments(caller);
+        if !inherited.is_empty() {
             let class = inherited
                 .iter()
-                .rfind(|(_, property)| property.entry.field() == "class")
+                .rfind(|argument| argument.property.entry.field() == "class")
                 .copied();
             if body.forwards_rest {
                 arguments.extend(
                     inherited
                         .into_iter()
-                        .filter(|(_, property)| !body.receives(property.entry.field())),
+                        .filter(|argument| !body.receives(argument.property.entry.field())),
                 );
             }
             arguments.extend(class);
         }
-        arguments
+        argument_winners(arguments, |argument| argument.property.entry.field())
     }
 
-    fn argument(&self, context: Context, name: &str) -> Option<(Context, &'a ValueSite)> {
+    fn argument(&self, context: Context, name: &str) -> Option<ScopedProperty<'a>> {
         self.arguments(context)
             .into_iter()
-            .rfind(|(_, property)| property.entry.field() == name)
-            .map(|(caller, property)| (caller, &property.value))
+            .rfind(|argument| parameter_name(argument.property.entry.field()) == name)
     }
 
     fn concrete(&mut self, context: Context) -> SmallVec<[Context; 2]> {
@@ -714,7 +762,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
     // Reports whether this invocation leaves the name free in the declaring template.
     fn parameter(&self, context: Context, name: &str, aliases: &mut Aliases<'a>) -> bool {
         if let Some(argument) = self.argument(context, name) {
-            aliases.push(argument);
+            aliases.push((argument.scope, &argument.property.value));
             return false;
         }
         let body = &self.program.manifest.bodies[context.body];

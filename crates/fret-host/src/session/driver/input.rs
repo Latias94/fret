@@ -13,9 +13,7 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
-use super::super::input::{
-    cancel_intercepted_key_chord, ime_input, mouse_button, refresh_input_layout, surface_input,
-};
+use super::super::input::{cancel_intercepted_key_chord, ime_input, mouse_button, surface_input};
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
 use super::super::{HostApp, HostEnvironment, HostError, LockOwner, NativeKey};
@@ -267,20 +265,7 @@ impl<A: HostApp> Driver<A> {
             && window.window.is_minimized() != Some(true)
             && window.caret_clock.tick(ui, now);
         let input = window.frame_input(ui, 0.0);
-        let layout = if matches!(
-            event,
-            InputEvent::TrackpadScroll {
-                phase: ScrollPhase::Started | ScrollPhase::Moved | ScrollPhase::Ended,
-                delta,
-                ..
-            } if delta != [0.0; 2]
-        ) {
-            ui.flush_mounts_with_app(surface, &mut self.app)
-                .map(|()| ui.layout_with_app(surface, input, &mut self.app))
-        } else {
-            refresh_input_layout(ui, &event, surface, input, &mut self.app)
-        };
-        if let Err(error) = layout {
+        if let Err(error) = ui.prepare_input_layout(surface, &event, input, &mut self.app) {
             if caret_changed {
                 window.window.request_redraw();
             }

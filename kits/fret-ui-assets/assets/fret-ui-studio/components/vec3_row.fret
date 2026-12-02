@@ -7,15 +7,29 @@ style ".studio-vec3-axes" { width "100%"; min-width 0; align-items center; gap $
 export template "Vec3Row" {
     param label "Position"
     param label_width "34%"
-    param x
-    param y
-    param z
+    param value: vec3
+    param x "{value[0]}"
+    param y "{value[1]}"
+    param z "{value[2]}"
     param step #null
     param precision 2
     param drag_speed 0.01
+    param overridden #false
+    param keyframed #false
+    param read_only #false
+    param disabled #false
+    param reason ""
+    param mixed: bool = #false
+    param on_reset #null
+    param on_keyframe #null
+    param on_copy #null
+    param action_arg #null
 
     box id=vec3-row part=vector class=studio-vec3-row ...rest {
-        use "PropertyRow" id=property-row label="{label}" label_width="{label_width}" {
+        use "PropertyRow" id=property-row label="{label}" label_width="{label_width}" \
+            overridden="{overridden}" keyframed="{keyframed}" read_only="{read_only}" disabled="{disabled}" \
+            reason="{reason}" mixed="{mixed}" on_reset="{on_reset}" on_keyframe="{on_keyframe}" \
+            on_copy="{on_copy}" action_arg="{action_arg}" {
             slot control {
                 box id=axes part=axes class=studio-vec3-axes {
                     use "ScrubNumber" id=scrub-x label="X" axis=x width=0 flex-grow=1 \

@@ -1,4 +1,13 @@
-import "index.fret"
+import "components/inspector_section.fret"
+import "components/property_row.fret"
+import "components/scrub_number.fret"
+import "components/vec3_row.fret"
+import "components/tree_outliner.fret"
+import "components/asset_grid.fret"
+import "components/log_console.fret"
+import "components/dock_tab_bar.fret"
+import "components/tool_strip.fret"
+import "components/status_bar.fret"
 
 key-context Outliner {
     bind "F2" "fret-ui-studio.outliner.rename"
@@ -170,7 +179,7 @@ export template "Gallery" {
                 }
             }
         }
-        use "LogConsole" id=scene-log key-context=LogConsole label="Diagnostics" count="{gallery.log_count ?? '003'}" rows="{gallery.log}" view_height=72
+        use "LogConsole" id=scene-log key-context=LogConsole label="Diagnostics" count="{gallery.log_count ?? '003'}" rows="{gallery.log}" view_height=72 filters=#false
         use "StatusBar" id=scene-status label="Scene ready" metric="120 FPS  /  4.2 ms" tone="success"
     }
 }

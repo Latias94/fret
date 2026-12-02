@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     BlueprintEntry as Entry, BlueprintError, BlueprintNode as Node, PropExpr, SourceSpan, UiValue,
+    blueprint::parameter_name,
     value::{is_asset_path, is_system_token},
 };
 
@@ -230,7 +231,10 @@ impl<'a> ProjectAnalysis<'a> {
         for param in nodes.iter().filter(|node| node.tag == "param") {
             let supplied = scope.caller.is_some_and(|(call, caller)| {
                 call_properties(call, (), caller.forwarded, caller.caller_class).any(
-                    |(name, ..)| !matches!(name, "id" | "key") && param.name().ok() == Some(name),
+                    |(name, ..)| {
+                        !matches!(name, "id" | "key")
+                            && param.name().ok() == Some(parameter_name(name))
+                    },
                 )
             });
             if !supplied {
@@ -342,11 +346,10 @@ impl<'a> ProjectAnalysis<'a> {
                 caller_class = Some((entry, ()));
             } else if rest
                 && (matches!(name, "id" | "key")
-                    || !nodes
-                        .iter()
-                        .any(|node| node.tag == "param" && node.name().ok() == Some(name)))
+                    || !nodes.iter().any(|node| {
+                        node.tag == "param" && node.name().ok() == Some(parameter_name(name))
+                    }))
             {
-                forwarded.retain(|(earlier, ..)| *earlier != name);
                 forwarded.push((name, entry, ()));
             }
         }

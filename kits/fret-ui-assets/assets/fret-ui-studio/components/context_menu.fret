@@ -1,0 +1,135 @@
+style ".studio-menu-trigger" {
+    height $control.height
+    padding-start $space.lg
+    padding-end $space.lg
+    align-items center
+    radius $radius.sm
+}
+style ".studio-menu-trigger:hover" { bg $surface.hover; }
+style ".studio-menu-trigger:active" { bg $surface.pressed; }
+style ".studio-menu-trigger:open" { bg $accent.subtle; }
+style ".studio-menu-trigger:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+
+style ".studio-context-panel" {
+    min-width 176
+    flex-direction column
+    padding $space.xs
+    radius $radius.lg
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    shadow-color $shadow.overlay
+    shadow-blur 16
+    shadow-offset-y 4
+}
+style ".studio-context-separator" { height 1; flex-shrink 0; margin $space.xs; bg $border.subtle; }
+style ".studio-context-option" {
+    min-height $control.height
+    padding-start $space.sm
+    padding-end $space.sm
+    align-items center
+    radius $radius.sm
+    cursor pointer
+}
+style ".studio-context-option:hover" { bg $surface.hover; }
+style ".studio-context-option:active" { bg $surface.pressed; }
+style ".studio-context-option:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".studio-context-option:disabled" { bg $surface.overlay; cursor auto; }
+style ".studio-context-caption" { width "100%"; gap $space.sm; align-items center; }
+style ".studio-context-label" {
+    flex-grow 1
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.primary
+    wrap #false
+}
+style ".studio-context-shortcut" { font-family $font.mono; font-size $font.size-sm; color $text.muted; wrap #false; }
+style ".studio-context-label:disabled" { color $text.disabled; }
+style ".studio-context-shortcut:disabled" { color $text.disabled; }
+
+template "StudioMenuCaption" {
+    param item
+
+    box id=caption class=studio-context-caption pointer-filter=ignore-tree {
+        box width=16 flex-shrink=0 {
+            if "{item.icon != null}" id=has-icon {
+                icon id=icon part=icon path="{item.icon}" width=16 height=16 stroke-width=1.5 color=$text.secondary
+            }
+        }
+        text id=label part=caption class=studio-context-label value="{item.label}"
+        if "{item.checked == true}" id=is-checked {
+            icon "m5 12 4 4L19 6" id=checkmark part=indicator width=14 height=14 stroke-width=1.5 color=$accent.primary
+        }
+        if "{item.shortcut != null && item.shortcut != ''}" id=has-shortcut {
+            text id=shortcut part=shortcut class=studio-context-shortcut value="{item.shortcut}"
+        }
+    }
+}
+
+template "StudioMenuItems" {
+    param items
+    param on_select
+    param native_menu: bool = #false
+
+    for id=commands item=item in="{items}" key=id {
+        if "{item.separator == true}" id=separator-item {
+            box id=separator part=separator class=studio-context-separator role=separator
+        }
+        else-if "{native_menu && item.checked != null}" id=check-item {
+            box id=check part=check class=studio-context-option item-key="{item.id}" focusable=#true \
+                aria-label="{item.label}" disabled="{item.disabled == true}" checked="{item.checked}" on-change="{on_select}" arg="{item.id}" {
+                use "StudioMenuCaption" item="{item}"
+            }
+        }
+        else-if "{native_menu}" id=native-option {
+            box id=option part=option class=studio-context-option item-key="{item.id}" focusable=#true \
+                aria-label="{item.label}" disabled="{item.disabled == true}" on-select="{on_select}" arg="{item.id}" {
+                use "StudioMenuCaption" item="{item}"
+            }
+        }
+        else {
+            button id=option part=option class=studio-context-option aria-label="{item.label}" \
+                role="{item.checked != null ? 'menuitemcheckbox' : 'menuitem'}" checked="{item.checked}" \
+                disabled="{item.disabled == true}" on-click="{on_select}" arg="{item.id}" {
+                use "StudioMenuCaption" item="{item}"
+            }
+        }
+    }
+}
+
+export template "ContextMenu" {
+    param label "Context menu"
+    param open #false
+    param point #null
+    param anchor #null
+    param items #null
+    param on_open #null
+    param on_select #null
+    param on_dismiss #null
+
+    if "{has_slot('trigger')}" id=has-trigger {
+        menu id=context-menu part=root ...rest {
+            button id=menu-trigger part=trigger class=studio-menu-trigger aria-label="{label}" {
+                slot trigger id=slot-trigger
+            }
+            box id=context-panel part=popup class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
+                use "StudioMenuItems" items="{items}" on_select="{on_select}" native_menu=#true
+            }
+        }
+    }
+    else {
+        box id=context-menu part=root ...rest {
+            if "{has_slot('target')}" id=has-target {
+                box id=context-target part=target on-context-menu="{on_open}" {
+                    slot target id=slot-target
+                }
+            }
+            box id=context-panel part=popup class=studio-context-panel role=menu aria-label="{label}" focus-scope=#true \
+                layer=menu bind:open="{open}" anchor="{has_slot('target') ? '#context-target' : anchor}" \
+                placement="{point != null ? 'point' : 'context-menu'}" placement-point="{point}" on-dismiss="{on_dismiss}" {
+                use "StudioMenuItems" items="{items}" on_select="{on_select}"
+            }
+        }
+    }
+}

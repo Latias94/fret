@@ -113,6 +113,11 @@ accessors! {
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
         .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
 }
+
+pub(crate) fn parameter_name(argument: &str) -> &str {
+    argument.strip_prefix("bind:").unwrap_or(argument)
+}
+
 impl BlueprintNode {
     accessors! {
         pub fn prop(&self, name: &str) -> Option<&BlueprintEntry> =

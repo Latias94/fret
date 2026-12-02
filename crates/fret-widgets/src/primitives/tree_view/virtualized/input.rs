@@ -266,6 +266,14 @@ impl Widgets {
             return false;
         };
         let seat = tree.event_seat();
+        let activate = list.activate_on_click
+            || matches!(
+                source,
+                ChangeSource::Keyboard
+                    | ChangeSource::Gamepad
+                    | ChangeSource::Programmatic
+                    | ChangeSource::Agent
+            );
         let changed = list.select(
             &mut outline.selection,
             &key,
@@ -274,14 +282,7 @@ impl Widgets {
             &key,
         );
         outline.publish_virtual_selection(tree, root, source, changed);
-        if matches!(
-            source,
-            ChangeSource::Keyboard
-                | ChangeSource::Gamepad
-                | ChangeSource::Programmatic
-                | ChangeSource::Agent
-        ) && let Some(action) = outline.on_activate
-        {
+        if activate && let Some(action) = outline.on_activate {
             tree.emit_trigger(root, action, Some(key.as_str().into()), source, seat);
         }
         true

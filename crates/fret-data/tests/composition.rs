@@ -358,6 +358,101 @@ fn explicit_parameter_contract_rejects_unknown_arguments() {
 }
 
 #[test]
+fn forwarded_arguments_check_the_final_receivers_parameter_type() {
+    let source = |argument| {
+        parse_blueprint(&format!(
+            r#"
+            extern document.name string
+            template Inner {{
+                param value: float
+                text value="{{value}}" ...rest
+            }}
+            template Wrapper {{ use Inner value=1.0 ...rest; }}
+            template Main {{ if "false" {{ use Wrapper {argument}; }}; }}
+            "#
+        ))
+        .unwrap()
+    };
+    for argument in [r#"value="wrong""#, r#"bind:value="{document.name}""#] {
+        let error = source(argument).compile(&[]).unwrap_err();
+        assert!(
+            error.message.contains("requires `float`, got `string`"),
+            "{error:?}"
+        );
+    }
+    let module = source(r#"bind:value="{document.name}" value=2.0"#)
+        .compile(&[])
+        .unwrap();
+    let analysis = module.analyze();
+    assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+}
+
+#[test]
+fn same_name_rest_passthrough_checks_the_receiving_parameter_type() {
+    let source = |wrapper, argument| {
+        format!(
+            r#"
+            extern document.name string
+            extern document.number float
+            template Inner {{ param value: float; text value="{{value}}"; }}
+            template Wrapper {{ {wrapper} }}
+            template Main {{ if "false" {{ use Wrapper {argument}; }}; }}
+            "#
+        )
+    };
+    let passthrough = r#"param value; use Inner value="{value}" ...rest;"#;
+    for (wrapper, argument, expected) in [
+        (
+            passthrough,
+            r#"value="wrong""#,
+            "requires `float`, got `string`",
+        ),
+        (
+            passthrough,
+            r#"value=2 bind:value="{document.name}""#,
+            "requires `float`, got `string`",
+        ),
+        (
+            r#"param value: int; use Inner value="{value}" ...rest;"#,
+            "value=2.5",
+            "requires `int`, got `float`",
+        ),
+    ] {
+        let source = source(wrapper, argument);
+        let result = parse_blueprint(&source).unwrap().compile(&[]);
+        let Err(error) = result else {
+            panic!("expected a type error for {wrapper} with {argument}");
+        };
+        assert!(error.message.contains(expected), "{error:?}");
+        let span = error.span;
+        assert!(argument.ends_with(&source[span.start..span.start + span.len]));
+    }
+
+    for (wrapper, argument) in [
+        (passthrough, r#"bind:value="{document.name}" value=2"#),
+        (
+            r#"param value: int; use Inner value="{value}" ...rest;"#,
+            "value=2",
+        ),
+        (
+            r#"param value; use Inner value="{value}" value=1.0 ...rest;"#,
+            r#"bind:value="{document.name}""#,
+        ),
+        (
+            r#"param value; use Inner value="{value}" value="{document.number}" ...rest;"#,
+            r#"bind:value="{document.name}""#,
+        ),
+    ] {
+        let module = parse_blueprint(&source(wrapper, argument))
+            .unwrap()
+            .compile(&[])
+            .unwrap();
+        let analysis = module.analyze();
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+    }
+}
+
+#[test]
 fn an_authored_modal_traps_focus_and_dismisses_through_its_binding() {
     let source = parse_blueprint(r##"
         state open #false

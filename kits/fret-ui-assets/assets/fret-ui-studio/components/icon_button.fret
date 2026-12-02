@@ -1,0 +1,30 @@
+import "@fret-ui/icons/index.fret" as=icons
+
+export style ".studio-icon-button" {
+    width $control.height
+    height $control.height
+    flex-shrink 0
+    align-items center
+    justify-content center
+    radius $radius.sm
+    cursor pointer
+}
+export style ".studio-icon-button:hover" { bg $surface.hover; }
+export style ".studio-icon-button:active" { bg $surface.pressed; }
+export style ".studio-icon-button:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style ".studio-icon-button:disabled" { bg $surface.raised; cursor auto; }
+
+export template "IconButton" {
+    param label
+    param icon
+    param on_click #null
+    param action_arg #null
+    param disabled: bool = #false
+
+    button id=icon-button part=button class=studio-icon-button aria-label="{label}" tooltip="{label}" \
+        on-click="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
+        slot default id=slot-icon {
+            use "icons::Icon" path="{icon}" part=icon color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
+        }
+    }
+}

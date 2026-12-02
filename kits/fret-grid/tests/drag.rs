@@ -1,13 +1,16 @@
 use fret_core::{
-    InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiAction, UiTree, UiValue,
+    DragPreview, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiAction,
+    UiTree, UiValue,
     input::{DropZone, PointerPhase},
     layout::{LayoutPass, Length, Overflow, ViewportMetrics},
 };
 use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_grid::{
-    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridOptions, GridSection, GridSlot,
+    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridOptions, GridSection,
+    GridSlot, PoolChange,
 };
-use fret_render::Rect;
+use fret_render::{Color, Rect};
+use fret_widgets::asset::{AssetId, asset_drag_payload};
 
 const POINTER: PointerId = PointerId::Mouse;
 const PRIMARY: PointerButton = PointerButton::Primary;
@@ -185,6 +188,220 @@ fn adjacent_local_drop_that_keeps_order_is_not_offered() {
     let session = tree.drag_session().unwrap();
     assert!(!grid.allows_drop_from(&grid, target, session.payload(), DropZone::Before));
     assert!(grid.allows_drop_from(&grid, target, session.payload(), DropZone::After));
+}
+
+#[test]
+fn mapped_project_payload_survives_transfer_and_does_not_reorder_the_grid() {
+    let mut origin = responsive(&["tile-without-project-id", "2"]);
+    let asset = AssetId(u64::MAX);
+    origin.set_drag_payload_mapper(move |item| {
+        (item.key == "tile-without-project-id").then(|| asset_drag_payload(asset))
+    });
+    let (mut origin_tree, origin_root) = surface(&mut origin);
+    let mut target_tree = UiTree::new();
+    let target = target_tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(60.0);
+        }),
+    );
+    target_tree.set_drop_target(
+        target,
+        Some(fret_core::input::DropTarget::new(
+            asset_drag_payload(asset).kind,
+        )),
+    );
+    target_tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 60.0])));
+
+    start_drag(&mut origin_tree, origin_root, [5.0, 5.0]);
+    layout(&mut origin, &mut origin_tree, origin_root);
+    let session = origin_tree.take_drag_session().unwrap();
+    assert_eq!(session.payload(), &asset_drag_payload(asset));
+    assert!(origin.drag_item(&session).is_none());
+    target_tree
+        .resume_drag_session(target, session, [5.0, 5.0])
+        .unwrap();
+    let _ = target_tree.dispatch(
+        target,
+        PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]),
+        Default::default(),
+    );
+    let action = take_drop(&mut target_tree);
+    assert!(matches!(
+        action,
+        UiAction::DragDrop { source: None, ref payload, .. }
+            if *payload == asset_drag_payload(asset)
+    ));
+    assert_eq!(keys(&origin), ["tile-without-project-id", "2"]);
+}
+
+#[test]
+fn mapped_payload_changes_or_disabling_cancel_local_drags_during_sync() {
+    let mut grid = responsive(&["source"]);
+    let original = AssetId(41);
+    let replacement = AssetId(42);
+    grid.set_drag_payload_mapper(move |_| Some(asset_drag_payload(original)));
+    let (mut tree, root) = surface(&mut grid);
+    let source = node(&grid, "source");
+    let point = [5.0, 5.0];
+
+    start_drag(&mut tree, root, point);
+    grid.set_drag_payload_mapper(move |_| Some(asset_drag_payload(original)));
+    layout(&mut grid, &mut tree, root);
+    assert!(tree.drag_source_active(source));
+    assert_eq!(
+        tree.drag_session().unwrap().payload(),
+        &asset_drag_payload(original)
+    );
+    assert!(tree.pending_actions().is_empty());
+
+    for (retired, next) in [(original, Some(replacement)), (replacement, None)] {
+        grid.set_drag_payload_mapper(move |_| next.map(asset_drag_payload));
+        layout(&mut grid, &mut tree, root);
+        assert!(tree.drag_session().is_none());
+        assert!(!tree.drag_source_active(source));
+        assert!(tree.layers().paint_order().next().is_none());
+        assert!(
+            tree.dispatch(
+                root,
+                PointerPhase::Up(PRIMARY).at(POINTER, point),
+                Default::default()
+            )
+            .consumed
+        );
+        assert!(
+            matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::DragCancel { source: cancelled, payload, .. }]
+                if *cancelled == source && *payload == asset_drag_payload(retired))
+        );
+        if let Some(next) = next {
+            start_drag(&mut tree, root, point);
+            assert_eq!(
+                tree.drag_session().unwrap().payload(),
+                &asset_drag_payload(next)
+            );
+        }
+    }
+    for (phase, point) in [
+        (PointerPhase::Down(PRIMARY), point),
+        (PointerPhase::Move([8.0, 0.0]), [13.0, 5.0]),
+    ] {
+        let _ = tree.dispatch(root, phase.at(POINTER, point), Default::default());
+    }
+    assert!(tree.drag_session().is_none());
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(PRIMARY).at(POINTER, [13.0, 5.0]),
+        Default::default(),
+    );
+    grid.clear_drag_payload_mapper();
+    layout(&mut grid, &mut tree, root);
+    start_drag(&mut tree, root, point);
+    assert_eq!(
+        grid.drag_item(tree.drag_session().unwrap()),
+        Some(&item("source"))
+    );
+}
+
+#[test]
+fn mapped_payload_changes_and_disabling_revoke_transferred_drags() {
+    let original = AssetId(41);
+    let payload = asset_drag_payload(original);
+    for replacement in [Some(AssetId(42)), None] {
+        let mut grid = responsive(&["source"]);
+        grid.set_drag_payload_mapper(move |_| Some(asset_drag_payload(original)));
+        let (mut origin, root) = surface(&mut grid);
+        let mut receiver = UiTree::new();
+        let target = receiver.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(80.0);
+                style.height = Length::Px(60.0);
+            }),
+        );
+        receiver.set_drop_target(
+            target,
+            Some(fret_core::input::DropTarget::new(payload.kind)),
+        );
+        receiver.layout(LayoutPass::new(ViewportMetrics::new([80.0, 60.0])));
+        let point = [5.0, 5.0];
+        start_drag(&mut origin, root, point);
+        receiver
+            .resume_drag_session(target, origin.take_drag_session().unwrap(), point)
+            .unwrap();
+        let _ = receiver.dispatch(
+            target,
+            PointerPhase::Move([1.0, 0.0]).at(POINTER, point),
+            Default::default(),
+        );
+        assert_eq!(receiver.drag_over(), Some((target, DropZone::Inside)));
+
+        grid.set_drag_payload_mapper(move |_| Some(asset_drag_payload(original)));
+        layout(&mut grid, &mut origin, root);
+        assert!(receiver.drag_session().unwrap().is_live());
+
+        grid.set_drag_payload_mapper(move |_| replacement.map(asset_drag_payload));
+        layout(&mut grid, &mut origin, root);
+        assert!(!receiver.drag_session().unwrap().is_live());
+        let _ = receiver.dispatch(
+            target,
+            PointerPhase::Up(PRIMARY).at(POINTER, point),
+            Default::default(),
+        );
+        assert!(receiver.drag_session().is_none());
+        assert_eq!(receiver.drag_over(), None);
+        assert!(receiver.drain_actions().next().is_none());
+        assert!(
+            matches!(origin.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::DragCancel { source, payload: cancelled, .. }]
+                if *source == node(&grid, "source") && *cancelled == payload)
+        );
+    }
+}
+
+#[test]
+fn mapped_slot_bind_can_customize_the_preview_and_keep_it_after_a_payload_change() {
+    let mut grid = responsive(&["source"]);
+    grid.set_drag_payload_mapper(|_| Some(asset_drag_payload(AssetId(41))));
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(60.0);
+        }),
+    );
+    grid.set_viewport([80.0, 60.0]).unwrap();
+    let marker = Color::from_srgb8(20, 80, 170, 255);
+    grid.sync_nodes(&mut tree, root, &[], |tree, change| {
+        if let PoolChange::Bind { node, .. } = change {
+            let preview = DragPreview::node(
+                Some(NodeKind::Box),
+                NodeStyle::default().with(|style| style.background = marker),
+            );
+            assert!(tree.set_drag_preview(node, Some(preview)));
+        }
+    })
+    .unwrap();
+    layout(&mut grid, &mut tree, root);
+
+    for id in [AssetId(41), AssetId(42)] {
+        grid.set_drag_payload_mapper(move |_| Some(asset_drag_payload(id)));
+        layout(&mut grid, &mut tree, root);
+        start_drag(&mut tree, root, [5.0, 5.0]);
+        assert_eq!(
+            tree.drag_session().unwrap().payload(),
+            &asset_drag_payload(id)
+        );
+        let preview = tree.layers().paint_order().next().unwrap().root;
+        assert_eq!(tree.style(preview).unwrap().background, marker);
+        let _ = tree.dispatch(
+            root,
+            InputEvent::PointerCancel { id: POINTER },
+            Default::default(),
+        );
+    }
 }
 
 fn start_transfer(

@@ -87,6 +87,7 @@ def smoke(root: Path, mode: str) -> None:
         return result.stdout
 
     assert not (root / "registries").exists()
+    cargo("check", "-p", "fret-host")
     cargo("test", "-p", "fret-data", "-p", "fret-grid", "--lib")
     if mode != "fs-only":
         cargo("run", "--bin", "builtin")

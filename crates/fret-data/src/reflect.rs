@@ -108,6 +108,48 @@ impl FieldKind {
         matches!(self, Self::Asset { types } if types.is_empty() || types.iter().any(|kind| kind == asset_type))
     }
 
+    /// Checks every nonempty asset reference declared by this value's schema.
+    pub fn asset_references_match(
+        &self,
+        value: &UiValue,
+        check: &mut impl FnMut(&str, &Self) -> bool,
+    ) -> bool {
+        match (self, value) {
+            (Self::Asset { .. }, UiValue::Str(reference)) => {
+                reference.is_empty() || check(reference, self)
+            }
+            (Self::Asset { .. }, _) => false,
+            (Self::Optional(_), UiValue::Null) => true,
+            (Self::Optional(inner), value) => inner.asset_references_match(value, check),
+            (Self::List(inner), UiValue::List(values)) => values
+                .iter()
+                .all(|value| inner.asset_references_match(value, check)),
+            (Self::Map { key, value }, UiValue::Object(entries)) => {
+                let key = key.optional_payload();
+                entries.iter().all(|(name, entry)| {
+                    (!matches!(key, Self::Asset { .. }) || name.is_empty() || check(name, key))
+                        && value.asset_references_match(entry, check)
+                })
+            }
+            (Self::Record(schema), UiValue::Object(entries)) => {
+                entries.iter().all(|(path, entry)| {
+                    schema
+                        .field_kind(path)
+                        .is_none_or(|kind| kind.asset_references_match(entry, check))
+                })
+            }
+            _ => true,
+        }
+    }
+
+    fn optional_payload(&self) -> &Self {
+        let mut kind = self;
+        while let Self::Optional(inner) = kind {
+            kind = inner;
+        }
+        kind
+    }
+
     fn accepts_value(&self, value: &UiValue) -> bool {
         match (self, value) {
             (Self::Bool, UiValue::Bool(_))
@@ -135,6 +177,13 @@ impl FieldKind {
     }
 }
 
+impl UiSchema {
+    /// Looks up the declared kind of a field, collection entry, or nested field path.
+    pub fn field_kind(&self, path: &str) -> Option<&FieldKind> {
+        find_kind(self, path, path, None)
+    }
+}
+
 /// A reflected write described without mutating its target.
 #[derive(Debug, Clone, Copy)]
 pub enum ReflectedWrite<'a> {
@@ -144,13 +193,67 @@ pub enum ReflectedWrite<'a> {
     SetKeyframe(Option<&'a UiValue>),
 }
 
-impl ReflectedWrite<'_> {
+impl<'a> ReflectedWrite<'a> {
     /// Checks schema writability, value kind, and the object's own write restrictions.
     pub fn preflight(self, object: &dyn UiReflect, path: &str) -> bool {
         let schema = object.schema();
-        let Some(kind) = writable_kind(object, &schema, path, path) else {
+        let Some(kind) = find_kind(&schema, path, path, Some(object)) else {
             return false;
         };
+        self.preflight_kind(object, path, kind)
+    }
+
+    /// Checks a reflected write and validates its nonempty asset references with the caller.
+    pub fn preflight_with_assets(
+        self,
+        object: &dyn UiReflect,
+        path: &str,
+        mut check: impl FnMut(&str, &FieldKind) -> bool,
+    ) -> bool {
+        let schema = object.schema();
+        let Some(kind) = find_kind(&schema, path, path, Some(object)) else {
+            return false;
+        };
+        self.preflight_kind(object, path, kind)
+            && self
+                .payload()
+                .is_none_or(|value| kind.asset_references_match(value, &mut check))
+    }
+
+    /// Checks a writable asset field against the type resolved by the caller's live catalog.
+    /// An empty reference or absent value takes no asset type.
+    pub fn preflight_asset(
+        self,
+        object: &dyn UiReflect,
+        path: &str,
+        asset_type: Option<&str>,
+    ) -> bool {
+        let schema = object.schema();
+        let Some(kind) = find_kind(&schema, path, path, Some(object)) else {
+            return false;
+        };
+        let leaf = kind.optional_payload();
+        let compatible = match self.payload() {
+            Some(UiValue::Str(reference)) if !reference.is_empty() => {
+                asset_type.is_some_and(|asset_type| leaf.accepts_asset_type(asset_type))
+            }
+            None | Some(UiValue::Null | UiValue::Str(_)) => {
+                asset_type.is_none() && matches!(leaf, FieldKind::Asset { .. })
+            }
+            _ => false,
+        };
+        compatible && self.preflight_kind(object, path, kind)
+    }
+
+    fn payload(self) -> Option<&'a UiValue> {
+        match self {
+            Self::SetField(value) => Some(value),
+            Self::SetOverride(value) | Self::SetKeyframe(value) => value,
+            Self::RemoveOptional => None,
+        }
+    }
+
+    fn preflight_kind(self, object: &dyn UiReflect, path: &str, kind: &FieldKind) -> bool {
         let supported = match self {
             Self::SetField(value) => kind.accepts_value(value),
             Self::RemoveOptional => matches!(kind, FieldKind::Optional(_)),
@@ -167,11 +270,11 @@ impl ReflectedWrite<'_> {
     }
 }
 
-fn writable_kind<'a>(
-    object: &dyn UiReflect,
+fn find_kind<'a>(
     schema: &'a UiSchema,
     path: &str,
     remaining: &str,
+    writable: Option<&dyn UiReflect>,
 ) -> Option<&'a FieldKind> {
     let (field, tail) = schema
         .fields
@@ -181,35 +284,37 @@ fn writable_kind<'a>(
             (tail.is_empty() || tail.starts_with(['.', '['])).then_some((field, tail))
         })
         .max_by_key(|(field, _)| field.path.len())?;
-    (!field.read_only)
-        .then(|| descend_kind(object, &field.kind, path, tail))
-        .flatten()
+    if writable.is_some() && field.read_only {
+        return None;
+    }
+    descend_kind(&field.kind, path, tail, writable)
 }
 
 fn descend_kind<'a>(
-    object: &dyn UiReflect,
     kind: &'a FieldKind,
     path: &str,
     tail: &str,
+    writable: Option<&dyn UiReflect>,
 ) -> Option<&'a FieldKind> {
-    if object
-        .read_only_reason(&path[..path.len() - tail.len()])
-        .is_some()
-    {
+    if writable.is_some_and(|object| {
+        object
+            .read_only_reason(&path[..path.len() - tail.len()])
+            .is_some()
+    }) {
         return None;
     }
     if tail.is_empty() {
         return Some(kind);
     }
     match kind {
-        FieldKind::Optional(inner) => descend_kind(object, inner, path, tail),
-        FieldKind::Record(schema) => writable_kind(object, schema, path, tail.strip_prefix('.')?),
+        FieldKind::Optional(inner) => descend_kind(inner, path, tail, writable),
+        FieldKind::Record(schema) => find_kind(schema, path, tail.strip_prefix('.')?, writable),
         FieldKind::List(inner) => {
             let (index, tail) = tail.strip_prefix('[')?.split_once(']')?;
             index.parse::<usize>().ok()?;
-            descend_kind(object, inner, path, tail)
+            descend_kind(inner, path, tail, writable)
         }
-        FieldKind::Map { value, .. } => descend_kind(object, value, path, map_tail(tail)?),
+        FieldKind::Map { value, .. } => descend_kind(value, path, map_tail(tail)?, writable),
         _ => None,
     }
 }

@@ -24,6 +24,46 @@ style ".studio-console-clear" {
 style ".studio-console-clear:hover" { bg $surface.hover; color $text.primary; }
 style ".studio-console-clear:active" { bg $surface.pressed; }
 style ".studio-console-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-console-filters" {
+    min-height $control.height
+    flex-shrink 0
+    align-items center
+    gap $space.sm
+    padding $space.sm
+    border-bottom-width 1
+    border-color $border.subtle
+    bg $surface.elevated
+}
+style ".studio-console-search" {
+    width 0
+    min-width 64
+    height 24
+    flex-grow 1
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    border-width 1
+    border-color $border.default
+    bg $surface.input
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    line-height 20
+}
+style ".studio-console-filter" {
+    height 24
+    flex-shrink 0
+    align-items center
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    cursor pointer
+}
+style ".studio-console-filter:checked" { bg $accent.subtle; }
+style ".studio-console-filter:hover" { bg $surface.hover; }
+style ".studio-console-filter:active" { bg $surface.pressed; }
+style ".studio-console-filter:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-console-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-console-entry" {
     height 24
     flex-shrink 0
@@ -57,6 +97,16 @@ style ".studio-console-message" {
     text-overflow ellipsis
 }
 
+template "LogSeverityFilter" {
+    param label
+    param checked
+
+    toggle id=severity-toggle part=filter class=studio-console-filter aria-label="Show {label}" bind:checked="{checked}" ...rest {
+        text value="{label}" font-family=$font.ui font-size=$font.size-sm wrap=#false \
+            color="{$self.checked ? $text.primary : $text.muted}" pointer-filter=ignore-tree
+    }
+}
+
 export template "LogConsole" {
     param label "Output"
     param count #null
@@ -64,6 +114,13 @@ export template "LogConsole" {
     param clear_label "Clear"
     param on_clear "fret-ui-studio.console.clear"
     param view_height 120
+    param filters: bool = #true
+
+    state search: string = ""
+    state info: bool = #true
+    state warning: bool = #true
+    state error: bool = #true
+    state success: bool = #true
 
     box id=console part=console class=studio-console ...rest {
         box id=header part=header class=studio-panel-header {
@@ -80,15 +137,32 @@ export template "LogConsole" {
             }
             slot tools id=slot-tools
         }
-        scroll_view id=entries part=viewport class=studio-console-well height="{view_height}" labelled-by="#title" {
-            slot default id=slot-default {
-                for id=log-items item=entry in="{rows}" key=id {
-                    box id=entry part=entry class=studio-console-entry {
-                        text id=time part=time class=studio-console-meta value="{entry.time}"
-                        text id=level part=severity class=studio-console-level value="{entry.level_label}" \
-                            color="{entry.level == 'error' ? $status.danger : entry.level == 'warning' ? $status.warning : entry.level == 'success' ? $status.success : $status.info}" \
-                            bg="{entry.level == 'error' ? $status.danger-tint : entry.level == 'warning' ? $status.warning-tint : entry.level == 'success' ? $status.success-tint : $accent.subtle}"
-                        text id=message part=message class=studio-console-message value="{entry.message}" selectable=#true
+        if "{filters}" id=show-filters {
+            box id=filters part=filters class=studio-console-filters {
+                text_input id=search part=search class=studio-console-search aria-label="Search log messages" \
+                    placeholder="Search logs" bind:value="{search}" commit=change
+                use "LogSeverityFilter" id=info label="Info" checked="{info}"
+                use "LogSeverityFilter" id=warning label="Warnings" checked="{warning}"
+                use "LogSeverityFilter" id=error label="Errors" checked="{error}"
+                use "LogSeverityFilter" id=success label="Success" checked="{success}"
+            }
+        }
+        if "{has_slot('body')}" id=external-body {
+            slot body id=slot-body search="{search}" info="{info}" warning="{warning}" error="{error}" success="{success}"
+        }
+        else {
+            scroll_view id=entries part=viewport class=studio-console-well height="{view_height}" labelled-by="#title" {
+                slot default id=slot-default search="{search}" info="{info}" warning="{warning}" error="{error}" success="{success}" {
+                    for id=log-items item=entry in="{rows}" key=id {
+                        if "{!filters || ((entry.level == 'error' ? error : entry.level == 'warning' ? warning : entry.level == 'success' ? success : info) && contains(lower(entry.message ?? ''), lower(trim(search))))}" id=matches-filters {
+                            box id=entry part=entry class=studio-console-entry {
+                                text id=time part=time class=studio-console-meta value="{entry.time}"
+                                text id=level part=severity class=studio-console-level value="{entry.level_label}" \
+                                    color="{entry.level == 'error' ? $status.danger : entry.level == 'warning' ? $status.warning : entry.level == 'success' ? $status.success : $status.info}" \
+                                    bg="{entry.level == 'error' ? $status.danger-tint : entry.level == 'warning' ? $status.warning-tint : entry.level == 'success' ? $status.success-tint : $status.info-tint}"
+                                text id=message part=message class=studio-console-message value="{entry.message}" selectable=#true
+                            }
+                        }
                     }
                 }
             }

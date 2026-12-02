@@ -97,10 +97,11 @@ authored_tags! {
         PropSpec::new("indentation", Scalar),
         PropSpec::new("overscan", Value(ValueKind::I64)),
         PropSpec::new("drag-kind", Value(ValueKind::I64)),
+        PropSpec::new("activate-on-click", Bool),
     ], &[
         PartSpec::optional("row"), PartSpec::optional("row-group"), PartSpec::optional("children"),
         PartSpec::optional("fold"), PartSpec::optional("label"),
-        PartSpec::optional("glyph"), PartSpec::optional("selected-row"),
+        PartSpec::optional("glyph"), PartSpec::optional("selected-row"), PartSpec::optional("focus-ring"),
     ];
     "viewport" => Viewport, &[], &[];
     "slider" => Slider, &[NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP, ORIENTATION], &[
@@ -800,7 +801,8 @@ impl Widgets {
         config.on_drop = mount.event_action(root, &EventKind::Drop);
         let (selection, expanded) = (config.selection_path, config.expanded_path);
         if let Some(model) = model {
-            self.attach_virtual_tree(tree, root, config, model)?;
+            let activate_on_click = prop("activate-on-click") == Some(UiValue::Bool(true));
+            self.attach_virtual_tree(tree, root, config, model, activate_on_click)?;
         } else {
             let rows = authored_tree_rows(tree, store, mount, root, parts)?;
             self.attach_tree_view(tree, root, rows, config)?;
@@ -880,8 +882,13 @@ fn virtual_row_style(tree: &UiTree, parts: &Attachment) -> TreeRowStyle {
     let mut resolved = TreeRowStyle::default();
     resolved.row = style("row").unwrap_or(resolved.row);
     resolved.selected = style("selected-row");
+    resolved.focus_ring = style("focus-ring").and_then(|style| style.decoration);
     resolved.fold = style("fold").unwrap_or(resolved.fold);
     resolved.label = style("label").unwrap_or(resolved.label);
+    resolved.label_text = parts
+        .part("label")
+        .and_then(|id| tree.text_style(id))
+        .cloned();
     let glyph = parts.part("glyph").or_else(|| {
         tree.children(parts.part("fold")?)
             .iter()

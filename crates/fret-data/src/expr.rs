@@ -182,7 +182,8 @@ impl CompiledExpr {
             Direct(base) => Some(PathAccess::whole(*base)),
             StackOps(code) => match code.0.ops.as_slice() {
                 [Path(base), Coerce(ValueKind::F64)] => Some(PathAccess::whole(*base)),
-                [Path(base), Channel(channel)] => Some(PathAccess {
+                [Path(base), Channel(channel)]
+                | [Path(base), Channel(channel), Coerce(ValueKind::F64)] => Some(PathAccess {
                     base: *base,
                     channel: Some(*channel),
                 }),

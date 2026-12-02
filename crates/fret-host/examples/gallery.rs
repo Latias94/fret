@@ -14,8 +14,8 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, CommandContext, CommandDescriptor, InputEvent, InputResponse, UiAction,
-    UiTree, UiValue,
+    ActionId, ChangeSource, CommandContext, CommandDescriptor, EditMode, EditPhase, InputEvent,
+    InputResponse, UiAction, UiTree, UiValue,
     behaviors::KeepLifecycle,
     text::{Blob, GenericFamily},
 };
@@ -191,6 +191,10 @@ theme light color-scheme=light {
     import "@fret-ui/studio/themes/light.fret"
     import "@fret-ui/app/themes/light.fret" as=app
 }
+theme high-contrast high-contrast=#true {
+    import "@fret-ui/studio/themes/high-contrast.fret"
+    import "@fret-ui/app/themes/high-contrast.fret" as=app
+}
 
 style ".showcase-root" {
     width "100vw"
@@ -285,6 +289,10 @@ theme dark color-scheme=dark {
 theme light color-scheme=light {
     import "@fret-ui/app/themes/light.fret" as=app
     import "@fret-ui/studio/themes/light.fret" as=studio
+}
+theme high-contrast high-contrast=#true {
+    import "@fret-ui/app/themes/high-contrast.fret" as=app
+    import "@fret-ui/studio/themes/high-contrast.fret" as=studio
 }
 
 state settings_open #false
@@ -435,6 +443,7 @@ impl RegistryAssets {
         for (pkg, folder) in [
             ("@fret-ui/app", registries_dir.join("fret-ui-app")),
             ("@fret-ui/studio", registries_dir.join("fret-ui-studio")),
+            ("@fret-ui/icons", registries_dir.join("fret-ui-icons")),
         ] {
             roots.insert(pkg)?;
             collect_fret_files(&folder, &folder, pkg, &mut files)?;
@@ -672,23 +681,19 @@ fn seed_gallery_store() -> DataStore {
     set_list(
         &mut store,
         "gallery.outliner",
-        [record([
-            ("id", text("scene")),
-            ("label", text("Scene root")),
-            (
-                "children",
-                UiValue::List(
-                    [
-                        ("camera", "Camera Rig"),
-                        ("key", "Key light"),
-                        ("stage", "Stage"),
-                    ]
-                    .map(|(id, label)| record([("id", text(id)), ("label", text(label))]))
-                    .into_iter()
-                    .collect(),
-                ),
-            ),
-        ])],
+        [
+            ("scene", "Scene root", None),
+            ("camera", "Camera Rig", Some("scene")),
+            ("key", "Key light", Some("scene")),
+            ("stage", "Stage", Some("scene")),
+        ]
+        .map(|(id, label, parent)| {
+            record([
+                ("id", text(id)),
+                ("label", text(label)),
+                ("parent", parent.map_or(UiValue::Null, text)),
+            ])
+        }),
     );
     set_list(&mut store, "gallery.outliner_selection", [text("camera")]);
     set_list(&mut store, "gallery.outliner_expanded", [text("scene")]);
@@ -967,6 +972,20 @@ impl HostApp for GalleryApp {
             actions = ui.store.drain_actions(&mut ui.tree).into_iter();
             actions.next()
         }) {
+            if let UiAction::SetPath {
+                path,
+                mode: EditMode::Absolute(value),
+                phase: EditPhase::Commit,
+                ..
+            } = &action
+                && matches!(
+                    ui.store.resolve_path(*path),
+                    Some("gallery.outliner_selection" | "gallery.outliner_expanded")
+                )
+            {
+                let _ = ui.store.set(*path, value.clone());
+                continue;
+            }
             let UiAction::Trigger {
                 action: action_id,
                 payload,

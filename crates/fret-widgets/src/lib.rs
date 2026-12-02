@@ -3,6 +3,8 @@
 //! `fret-widgets` stays capped at 12 canonical primitives (`ADR-0006`); visual theming and
 //! composite widgets live in external `.fret` templates and stylesheets.
 
+pub mod asset;
+pub mod color;
 pub mod devtools;
 pub mod edit_history;
 pub mod primitives;

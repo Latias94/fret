@@ -1,0 +1,109 @@
+import "property_row.fret"
+
+style ".studio-asset-picker-panel" {
+    width 288
+    flex-direction column
+    gap $space.sm
+    padding $space.sm
+    bg $surface.elevated
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.lg
+    shadow-color $shadow.overlay
+    shadow-blur 12
+    shadow-offset-y 5
+}
+style ".studio-asset-picker-search" {
+    width 0
+    flex-grow 1
+    height 26
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.input
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.primary
+}
+style ".studio-asset-picker-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-asset-picker-clear" {
+    width 24
+    height 24
+    flex-shrink 0
+    align-items center
+    justify-content center
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.secondary
+    radius $radius.sm
+}
+style ".studio-asset-picker-clear:hover" { bg $surface.hover; color $text.primary; }
+style ".studio-asset-picker-clear:active" { bg $surface.pressed; }
+style ".studio-asset-picker-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-asset-picker-clear:disabled" { color $text.disabled; }
+style ".studio-asset-picker-label" {
+    width 0
+    flex-grow 1
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.primary
+    wrap #false
+    text-overflow ellipsis
+}
+style ".studio-asset-picker-empty" {
+    padding $space.sm
+    font-family $font.ui
+    font-size $font.size-sm
+    color $text.secondary
+}
+style ".studio-asset-picker-row" { align-items center; padding-start $space.sm; padding-end $space.sm; }
+style ".studio-asset-picker-row[part='selected-row']" { bg $accent.subtle; }
+
+export template AssetPickerPopover {
+    param open
+    param query
+    param rows #null
+    param label: string = "Asset"
+    param reference: string = ""
+    param can_clear: bool = #true
+    param on_open "fret-ui-studio.asset.choose"
+    param on_pick "fret-ui-studio.asset.pick"
+    param on_clear "fret-ui-studio.asset.clear"
+
+    box id=asset-picker part=asset-picker width="100%" ...rest {
+        box id=asset-picker-anchor part=anchor width="100%" {
+            slot trigger id=asset-picker-trigger {
+                use AssetReferenceField label="{label}" reference="{reference}" on_click="{on_open}"
+            }
+        }
+        box id=asset-picker-panel part=panel class=studio-asset-picker-panel role=dialog aria-label="Choose {label}" \
+            layer=popover anchor="#asset-picker-anchor" placement=below-start bind:open="{open}" {
+            box id=asset-picker-tools width="100%" gap=$space.sm align-items=center {
+                text_input id=asset-picker-search part=search class=studio-asset-picker-search aria-label="Search assets" \
+                    placeholder="Search assets…" bind:value="{query}" commit=change autofocus=#true
+                button id=asset-picker-clear part=clear class=studio-asset-picker-clear disabled="{!can_clear}" \
+                    label="×" aria-label="Clear {label}" on-click="{on_clear}"
+            }
+            scroll_view id=asset-picker-viewport part=viewport width="100%" height=168 focusable=#false \
+                flex-direction=column overscroll-behavior=contain {
+                if "{rows == null || len(rows) == 0}" id=asset-picker-is-empty {
+                    text "No matching assets" id=asset-picker-empty part=empty class=studio-asset-picker-empty
+                }
+                tree_view id=asset-picker-results part=results width="100%" model="{rows}" row-height=24 \
+                    overscan=1 indentation=0 selection-mode=single aria-label="Matching assets" \
+                    activate-on-click=#true on-activate="{on_pick}" {
+                    box display=none {
+                        box part=row class=studio-asset-picker-row {
+                            box part=fold width=0
+                            text part=label class=studio-asset-picker-label
+                        }
+                        box part=selected-row class=studio-asset-picker-row
+                    }
+                }
+            }
+        }
+    }
+}

@@ -22,8 +22,8 @@ use super::{
 };
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
-    SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, typed_property,
-    use_argument,
+    SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, parameter_name,
+    typed_property, use_argument,
 };
 use crate::expr::{CompiledExpr as Expr, PathAccess};
 use crate::macros::accessors;
@@ -339,6 +339,14 @@ impl CompiledModule {
     pub(crate) fn expression(&self, entry: &Entry) -> Option<&Expr> {
         let (mode, text) = Self::expression_key(entry)?;
         self.expressions.get(&(mode, text.clone(), entry.span))
+    }
+
+    pub(super) fn is_parameter_reference(&self, entry: &Entry, name: &str) -> bool {
+        self.expression(entry)
+            .and_then(Expr::path_access)
+            .is_some_and(|access| {
+                access.channel.is_none() && self.symbols.resolve(access.base) == Some(name)
+            })
     }
 
     fn effect_entry(&self, entry: &Entry) -> Result<Entry> {
@@ -752,11 +760,18 @@ pub(super) struct Scope<'a> {
     row: Option<RowScope<'a>>,
     slots: Option<(&'a Self, &'a [Node])>,
     forwarded: &'a [Forwarded<'a>],
-    caller_class: Option<(&'a Entry, &'a Self)>,
+    bound_parameters: &'a [&'a str],
+    caller_class: Option<(&'a Entry, DeclaringScope<'a>)>,
     skip_named_slots: bool,
 }
 
-type Forwarded<'a> = CallProperty<'a, &'a Scope<'a>>;
+type Forwarded<'a> = CallProperty<'a, DeclaringScope<'a>>;
+
+#[derive(Clone, Copy, Debug)]
+struct DeclaringScope<'a> {
+    scope: &'a Scope<'a>,
+    inherited_binding: bool,
+}
 
 #[derive(Default)]
 struct InstanceLocals<'a> {
@@ -786,6 +801,10 @@ enum Local<'a> {
 }
 
 impl<'a> Scope<'a> {
+    fn passes_binding(&self, program: &CompiledModule, name: &str, entry: &Entry) -> bool {
+        self.bound_parameters.contains(&name) && program.is_parameter_reference(entry, name)
+    }
+
     accessors! {
         pub(super) fn for_theme(theme: ThemeScope) -> Self = Self { theme, ..Self::default() };
         fn child(&'a self, group: SmolStr) -> Self = Self {
@@ -1259,6 +1278,7 @@ impl Expansion<'_> {
                 "if" | "else-if" | "else" => {
                     child.theme = self.theme_scope(&child, Some(node), children)?;
                     child.forwarded = scope.forwarded;
+                    child.bound_parameters = scope.bound_parameters;
                     child.caller_class = scope.caller_class;
                 }
                 "for" => {
@@ -1359,18 +1379,27 @@ impl Expansion<'_> {
         let mut arguments = SmallVec::<[Forwarded<'_>; 4]>::new();
         let mut forwarded = SmallVec::<[Forwarded<'_>; 4]>::new();
         let mut caller_class = None;
-        let properties = call_properties(call, caller, caller.forwarded, caller.caller_class);
-        for (name, entry, declaring_scope) in properties {
+        let authored = DeclaringScope {
+            scope: caller,
+            inherited_binding: false,
+        };
+        let properties = call_properties(call, authored, caller.forwarded, caller.caller_class);
+        let pass_rest = forwards_rest(call);
+        for (name, entry, mut declaring_scope) in properties {
+            let parameter = parameter_name(name);
+            if pass_rest && std::ptr::eq(caller, declaring_scope.scope) {
+                declaring_scope.inherited_binding =
+                    caller.passes_binding(self.program, parameter, entry);
+            }
             if matches!(name, "id" | "key") {
                 if rest {
                     forwarded.push((name, entry, declaring_scope));
                 }
-            } else if params().any(|param| param.name().ok() == Some(name))
+            } else if params().any(|param| param.name().ok() == Some(parameter))
                 || !explicit && !rest
                 || name == "class"
             {
-                arguments.retain(|(earlier, ..)| *earlier != name);
-                arguments.push((name, entry, declaring_scope));
+                arguments.push((parameter, entry, declaring_scope));
                 if name == "class" {
                     caller_class = Some((entry, declaring_scope));
                 }
@@ -1381,10 +1410,14 @@ impl Expansion<'_> {
             }
         }
         let mut values = SmallVec::<[_; 4]>::new();
+        let mut bound_parameters = SmallVec::<[_; 4]>::new();
         for (name, entry, declaring_scope) in arguments {
             let param = params().find(|param| param.name().ok() == Some(name));
-            let value = self.bind(declaring_scope, entry)?;
+            let value = self.bind(declaring_scope.scope, entry)?;
             values.push((name, parameter_value(param, value)));
+            if entry.field().starts_with("bind:") || declaring_scope.inherited_binding {
+                bound_parameters.push(name);
+            }
         }
         for param in params() {
             let name = param.name()?;
@@ -1426,6 +1459,7 @@ impl Expansion<'_> {
         self.expand(
             &Scope {
                 forwarded: &forwarded,
+                bound_parameters: &bound_parameters,
                 caller_class,
                 ..frame
             },
@@ -1554,6 +1588,7 @@ impl Expansion<'_> {
                         decl.require_arg(0)?,
                         spec,
                         decl.text("fallback"),
+                        false,
                     )?,
                 };
                 props.push(Property(
@@ -1582,11 +1617,19 @@ impl Expansion<'_> {
         if node.prop("anchor").is_none() && !forwarded_anchor && !program.style_anchors {
             return Ok(None);
         }
-        let props = element_declarations(node, scope, component.forwarded, component.caller_class);
+        let props = element_declarations(
+            node,
+            DeclaringScope {
+                scope,
+                inherited_binding: false,
+            },
+            component.forwarded,
+            component.caller_class,
+        );
         let anchor = if let Some((_, _, entry, declaring_scope)) =
             props.iter().find(|(name, ..)| *name == "anchor")
         {
-            self.read(declaring_scope, entry)?
+            self.read(declaring_scope.scope, entry)?
         } else if program.style_anchors {
             let mut state = NodeStyleState {
                 theme: scope.theme.clone(),
@@ -1595,12 +1638,12 @@ impl Expansion<'_> {
                 ..NodeStyleState::default()
             };
             let mut selector_props = SmallVec::<[_; 4]>::new();
-            for (name, _, entry, scope) in props {
+            for (name, _, entry, declaring_scope) in props {
                 if matches!(name, "class" | "@caller-class" | "part" | "direction")
                     || name.starts_with("class:")
                     || program.selector_attrs.contains(name)
                 {
-                    let value = self.read(scope, entry)?;
+                    let value = self.read(declaring_scope.scope, entry)?;
                     selector_props.push(Property(
                         name.into(),
                         PropertyValue::Literal(value),
@@ -1651,8 +1694,15 @@ impl Expansion<'_> {
         let text_selectable = node.text_selectable()?;
         let text_edit = node.text_edit_config()?;
         let spec = self.program.custom_tag(&node.tag);
-        let effective =
-            element_declarations(node, scope, component.forwarded, component.caller_class);
+        let effective = element_declarations(
+            node,
+            DeclaringScope {
+                scope,
+                inherited_binding: false,
+            },
+            component.forwarded,
+            component.caller_class,
+        );
         let mut style = NodeStyleState {
             theme: scope.theme.clone(),
             selector_id: selector_key(node, &effective).map(Into::into),
@@ -1667,8 +1717,9 @@ impl Expansion<'_> {
             .find(|(field, ..)| *field == "commit")
             .and_then(|(_, _, entry, _)| commit_policy(entry.as_str()?))
             .unwrap_or_default();
+        let passes_parameters = !component.bound_parameters.is_empty() && forwards_rest(node);
         let mut child_values = SmallVec::<[_; 1]>::new();
-        for (prop, binding, entry, scope) in effective {
+        for (prop, binding, entry, declaring_scope) in effective {
             if matches!(prop, "commit" | "theme" | "fallback" | "when")
                 || matches!(prop, "id" | "key") && !self.program.selector_attrs.contains(prop)
                 || text_edit.is_some() && matches!(prop, "multiline" | "primary-enter-submit")
@@ -1676,12 +1727,26 @@ impl Expansion<'_> {
             {
                 continue;
             }
+            // A root forwarding its arguments can expose a consumed parameter as a
+            // two-way property. Keep the direction of the winning caller argument.
+            let binding = binding
+                || declaring_scope.inherited_binding
+                || passes_parameters
+                    && std::ptr::eq(scope, declaring_scope.scope)
+                    && component.passes_binding(self.program, prop, entry);
             let value = if !binding
                 && let Some(effect) = Effect::inline(&self.program.source, node, prop, entry)?
             {
                 PropertyValue::Declaration(Arc::from([self.program.effect_entry(entry)?]), effect)
             } else {
-                self.property(scope, prop, entry, spec, node.text("fallback"))?
+                self.property(
+                    declaring_scope.scope,
+                    prop,
+                    entry,
+                    spec,
+                    node.text("fallback"),
+                    binding,
+                )?
             };
             if binding
                 && !matches!(prop, "id" | "key")
@@ -1879,7 +1944,7 @@ impl Expansion<'_> {
             }
             Ok(())
         };
-        fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec, fallback: Option<&str>) -> Checked<PropertyValue> = {
+        fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec, fallback: Option<&str>, binding: bool) -> Checked<PropertyValue> = {
             validate_authored_name(name, entry.span)?;
             if let Asset(reference) = &entry.value {
                 let uri = self.program.source.asset_uri(entry.span, reference)?;
@@ -1896,7 +1961,7 @@ impl Expansion<'_> {
                 value
             } else {
                 let mut expr = self.bind(scope, entry)?;
-                if entry.field().starts_with("bind:")
+                if binding
                     && let Some(PathAccess { base, channel: Some(channel) }) = expr.path_access() {
                     let id = entry.need(self.store.project_channel(base, channel), "unavailable vector binding")?;
                     expr = Expr::Direct(id);
@@ -2026,6 +2091,21 @@ pub(super) fn projected_slot<'a>(
 pub(super) type CallProperty<'a, T> = (&'a str, &'a Entry, T);
 pub(super) type PropertyWinner<'a, T> = (&'a str, bool, &'a Entry, T);
 
+// Preserve the authored field and scope of each winner. Tag-specific aliases are
+// resolved only when a forwarded argument reaches an element.
+pub(super) fn argument_winners<'a, T>(
+    declarations: impl IntoIterator<Item = T>,
+    field: impl Fn(&T) -> &'a str,
+) -> SmallVec<[T; 4]> {
+    let mut winners = SmallVec::new();
+    for declaration in declarations {
+        let name = parameter_name(field(&declaration));
+        winners.retain(|earlier| parameter_name(field(earlier)) != name);
+        winners.push(declaration);
+    }
+    winners
+}
+
 pub(super) fn call_properties<'a, T: Copy + 'a>(
     node: &'a Node,
     scope: T,
@@ -2043,7 +2123,7 @@ pub(super) fn call_properties<'a, T: Copy + 'a>(
     let class = caller_class
         .filter(|_| pass_rest)
         .map(|(entry, scope)| ("class", entry, scope));
-    own.chain(rest).chain(class)
+    argument_winners(own.chain(rest).chain(class), |(name, ..)| *name).into_iter()
 }
 
 pub(super) fn element_declarations<'a, T: Copy>(

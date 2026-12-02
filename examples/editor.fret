@@ -1,165 +1,194 @@
-tokens {
-    surface.base "#101519"
-    surface.raised "#242d34"
-    surface.elevated "#192126"
-    surface.input "#10171c"
-    text.primary "#e9eff2"
-    text.secondary "#a8b9c3"
-    text.muted "#8096a2"
-    border.default "#37454e"
-    accent.primary "#80e6cb"
-    accent.subtle "#25483f"
-    status.warning "#e7b978"
-    radius.sm 4
-    font.ui "sans-serif"
-    font.size-md 14
+import "@fret-ui/studio/index.fret"
+import "@fret-ui/icons/index.fret" as=icons
+
+// A shared palette for the editor and its independently presented dock tabs.
+import "@fret-ui/studio/themes/dark.fret"
+theme dark color-scheme=dark {
+    import "@fret-ui/studio/themes/dark.fret"
+}
+theme light color-scheme=light {
+    import "@fret-ui/studio/themes/light.fret"
+}
+theme high-contrast high-contrast=#true {
+    import "@fret-ui/studio/themes/high-contrast.fret"
 }
 
-style "text" {
-    color $text.primary
-    font-size $font.size-md
-    wrap #false
+keymap {
+    bind "Primary+Z" "editor.undo"
+    bind "Primary+Shift+Z" "editor.redo"
 }
-style ".screen" {
-    width "100vw"
-    height "100vh"
-    flex-direction "column"
-    bg $surface.base
-    padding 10
-    gap 8
-    clip-children #true
-}
+
+state editor_left_ratio 0.20
+state editor_center_ratio 0.64
+state editor_snap #false
+state editor_rename ""
+
+style "text" { color $text.primary; font-size $font.size-md; wrap #false; }
+style ".screen" { width "100vw"; height "100vh"; flex-direction column; bg $surface.base; }
 style ".toolbar" {
-    height 40
+    // Keep the 34 px interior centered on whole pixels after the bottom border.
+    height 35
     flex-shrink 0
-    align-items "center"
-    gap 8
-    padding-start 6
-    padding-end 4
+    align-items center
+    gap $space.lg
+    padding-start $space.lg
+    padding-end $space.lg
+    bg $surface.elevated
+    border-bottom-width 1
+    border-color $border.subtle
 }
-style ".title" {
-    color $accent.primary
-    font-size 20
-    font-weight 700
-}
-style ".muted" {
-    color $text.muted
-    font-size 13
-}
-style ".spacer" {
-    flex-grow 1
-    width 0
-}
+style ".spacer" { flex-grow 1; width 0; }
 style ".button" {
+    height $control.height
     bg $surface.raised
     color $text.primary
     border-width 1
     border-color $border.default
     radius $radius.sm
-    padding 6
-    padding-start 11
-    padding-end 11
-    font-size 13
+    padding-start $space.lg
+    padding-end $space.lg
+    font-size $font.size-sm
     wrap #false
+    cursor pointer
 }
-style ".button:hover" {
-    bg $accent.subtle
-}
-style ".button:focus-visible" {
-    border-color $accent.primary
-}
-style ".workspace" {
-    height 0
-    flex-grow 1
-    gap 8
-}
-style ".panel" {
-    flex-direction "column"
-    bg $surface.elevated
-    border-width 1
-    border-color $border.default
-    radius 6
-    padding 9
-    gap 6
-    clip-children #true
-}
-style ".panel-title" {
-    color $text.secondary
-    font-size 13
-    font-weight 700
-    height 23
-    flex-shrink 0
-}
-style ".fill" {
-    height 0
-    flex-grow 1
-}
-style ".list" {
-    bg $surface.input
-    clip-children #true
-}
-style ".scene-view" {
-    bg "#0c1116"
-    radius 4
-}
+style ".button:hover" { bg $surface.hover; border-color $border.strong; }
+style ".button:active" { bg $surface.pressed; }
+style ".button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".fill" { height 0; min-height 0; flex-grow 1; }
+style ".panel" { width "100%"; height "100%"; min-width 0; flex-direction column; bg $surface.raised; }
+style ".scene-view" { bg $surface.input; }
 style ".curve-layer" {
-    position "absolute"
+    position absolute
     inset-start 20
-    inset-bottom 48
+    inset-bottom 120
     width 208
     height 76
-    pointer-filter "ignore-tree"
+    pointer-filter ignore-tree
     z-index 1
 }
-style ".inspector" {
-    flex-direction "column"
+style ".tile" { width 100; height 60; flex-shrink 0; }
+style ".rename-popup" {
+    width 280
+    padding $space.xl
+    gap $space.lg
+    flex-direction column
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    radius $radius.lg
+    shadow-color $shadow.overlay
+    shadow-blur 20
+    shadow-offset-y 6
 }
+style ".rename-input" { height $control.height; padding $space.sm; bg $surface.input; border-width 1; border-color $border.default; }
+style ".rename-input:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 
+// BuiltInspector mounts the same Studio exports and palette in its own local state scope.
 template "EditorWorkspace" {
-    box class="screen" id="workspace" {
-        box class="toolbar" {
-            text class="title" value="Fret Editor"
-            box class="spacer"
-            button id="undo" class="button" label="{editor.undo_label}" on-click="editor.undo"
-            button id="visual_inspector" class="button" label="Inspect UI" on-click="editor.visual_inspector"
-            button class="button" label="Console" on-click="editor.show_console"
+    box class=screen id=workspace {
+        box class=toolbar {
+            use MenuBar id=editor-menu width=auto menus="{editor.menus}" on_select="editor.menu_command"
+            box class=spacer
+            button id=undo class=button label="{editor.undo_label}" on-click="editor.undo"
+            use IconButton id=inspect-ui label="Inspect UI" icon=$icons::icon.layers on_click="editor.visual_inspector"
+            button id=float-preview class=button label="Float Preview" on-click="editor.show_preview"
         }
-        box class="workspace" {
-            box class="panel" width=244 {
-                text class="panel-title" value="Scene Hierarchy"
-                text class="muted" value="10,000 scene nodes"
-                box id="hierarchy_list" class="fill list"
+        use SplitPanel id=workspace-split height=0 min-height=0 flex-grow=1 bind:value="{editor_left_ratio}" reset_ratio=0.20 \
+            min_first=152 min_second=520 label="Resize Outliner" {
+            slot first {
+                use TreeOutliner id=scene-objects label="Outliner" rows="{editor.hierarchy}" \
+                    selection="{editor.selection}" view_height="100%" drag_kind=1179796820 \
+                    on_select="editor.selection_change" on_drop="editor.reparent" \
+                    on_rename="editor.rename" on_delete="editor.delete" on-context-menu="editor.context" arg=outliner
             }
-            box class="panel" width=0 flex-grow=1 {
-                text class="panel-title" value="Scene Viewport"
-                viewport id="viewport" class="fill scene-view" texture="{editor.scene_texture}" interactive=#true
-                text class="muted" value="Drag to orbit · Scroll to zoom"
-                if "{editor.vectors_enabled}" {
-                    viewport id="curve_grid" class="curve-layer" texture="{editor.curve_grid}"
-                    viewport id="curve_trace" class="curve-layer" z-index=2 texture="{editor.curve_trace}"
+            slot second {
+                use SplitPanel id=detail-split height="100%" bind:value="{editor_center_ratio}" reset_ratio=0.64 \
+                    min_first=240 min_second=280 label="Resize Inspector" {
+                    slot first {
+                        box class=panel {
+                            box class=toolbar {
+                                text value="Scene Viewport"
+                                box class=spacer
+                                use IconButton id=reset-camera label="Reset camera" icon=$icons::icon.reset on_click="editor.reset_camera"
+                                use ToggleButton id=snap label="Snap orbit to 15°" icon=$icons::icon.pin checked="{editor_snap}"
+                            }
+                            viewport id=viewport class="fill scene-view" texture="{editor.scene_texture}" interactive=#true
+                            if "{editor.vectors_enabled}" {
+                                viewport id=curve_grid class=curve-layer texture="{editor.curve_grid}"
+                                viewport id=curve_trace class=curve-layer z-index=2 texture="{editor.curve_trace}"
+                            }
+                            use AssetGrid id=asset-browser tile_width=100 tile_height=60 view_height=92 \
+                                label="Assets" on-context-menu="editor.context" arg=assets {
+                                slot tools {
+                                    use Breadcrumb id=asset-path items="{editor.asset_path}" on_select="editor.asset_folder"
+                                }
+                                for item=asset in="{editor.asset_tiles}" key=id id=asset-tiles {
+                                    box class=tile id=drag-tile {
+                                        use AssetTile id=asset-tile asset_key="{asset.id}" label="{asset.label}" kind_label="{asset.kind}" \
+                                            selected="{editor.active_asset == asset.id}" on_select="editor.select_asset" \
+                                            draggable=#true drag-kind="{editor.asset_kind}" drag-handle="{asset.id}" drag-effect=link drag-preview=self
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    slot second {
+                        box class=panel {
+                            box class=toolbar {
+                                text value="Inspector"
+                                box class=spacer
+                                use ColorPickerPopover id=tint-picker open="{editor.color_open}" sv_material="{editor.sv_material}" \
+                                    label="Edit tint" on_open="editor.color_show" {
+                                    slot trigger {
+                                        button id=edit-tint class=button label="Edit tint" aria-expanded="{editor.color_open}" on-click="editor.color_show"
+                                    }
+                                }
+                            }
+                            scroll_view id=inspector_scroll class=fill {
+                                host_slot id=inspector_fields flex-direction=column width="100%" \
+                                    on-context-menu="editor.context" arg=properties
+                            }
+                        }
+                    }
                 }
             }
-            box class="panel" width=284 {
-                text class="panel-title" value="Inspector"
-                scroll_view id="inspector_fields" class="fill inspector"
-                text class="muted" value="Click to type · Drag · Ctrl/Cmd+Z"
-            }
+        }
+        use StatusBar id=editor-status label="{editor.status}" metric="{editor.selection_label}" tone=info
+        use ContextMenu id=editor-context open="{editor.context_open}" point="{editor.context_point}" \
+            items="{editor.context_items}" on_select="editor.context_command" on_dismiss="editor.context_close"
+        box id=rename_popup class=rename-popup layer=popover bind:open="{editor.rename_open}" placement=viewport-top placement-inset=72 \
+            dismiss-on-escape=#true dismiss-on-backdrop=#true on-dismiss="editor.rename_cancel" {
+            text value="Rename object"
+            text_input id=rename_input class=rename-input bind:value="{editor_rename}" autofocus=#true \
+                aria-label="Object name" commit=change on-submit="editor.rename_commit"
+            button class=button label="Rename" on-click="editor.rename_commit"
         }
     }
 }
 
 template "EditorConsole" {
-    box class="screen" id="console" {
-        box class="toolbar" {
-            text class="title" value="Log Console"
-            text class="muted" value="{editor.log_count}"
-            box class="spacer"
-            button id="row_mode" class="button" label="{editor.row_mode}" on-click="editor.row_mode"
-            button id="latest" class="button" label="Latest" on-click="editor.latest"
-            button id="append" class="button" label="Append" on-click="editor.append"
-            button id="console_window" class="button" label="{editor.window_action}" on-click="editor.window"
-            button class="button" label="Scene" on-click="editor.show_scene"
+    box class=screen id=console {
+        box class=toolbar {
+            text value="Log Console"
+            box class=spacer
+            button id=row_mode class=button label="{editor.row_mode}" on-click="editor.row_mode"
+            button id=latest class=button label="Latest" on-click="editor.latest"
+            button id=append class=button label="Append" on-click="editor.append"
+            button id=console_window class=button label="{editor.window_action}" on-click="editor.window"
+            button class=button label="Scene" on-click="editor.show_scene"
         }
-        box id="console_list" class="fill list"
+        use LogConsole id=editor-log height=0 min-height=0 flex-grow=1 label="Diagnostics" count="{editor.log_count}" view_height="100%" on_clear="editor.clear_log" {
+            slot body {
+                host_slot id=console_list width="100%" height=0 min-height=0 flex-grow=1 clip-children=#true
+            }
+        }
+    }
+}
+
+template "EditorPreview" {
+    box class=screen id=preview {
+        box class=toolbar { text value="Preview"; }
+        host_slot id=preview_fields flex-direction=column width="100%" on-context-menu="editor.context" arg=properties
+        use StatusBar id=preview-status label="{editor.preview_status}" tone=info
     }
 }

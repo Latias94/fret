@@ -11,7 +11,7 @@ use fret_data::{BlueprintError, DataStore, UiBlueprint, UiValue, ValueKind, pars
 use fret_render::{DrawList, Rect};
 use fret_widgets::{WIDGET_TAGS, WidgetKind};
 
-use super::{HostedSurface, driver::suspend_surface, input::refresh_input_layout};
+use super::{HostedSurface, driver::suspend_surface};
 use crate::hot_reload::{LiveBlueprint, ReloadOutcome};
 use crate::{HostApp, SurfaceId, UiSurfaceRuntime};
 
@@ -191,7 +191,8 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
         point: [4.0, 4.0],
         delta: [0.0, 0.0],
     };
-    refresh_input_layout(&mut ui, &pointer_move, SURFACE, input, &mut app).unwrap();
+    ui.prepare_input_layout(SURFACE, &pointer_move, input, &mut app)
+        .unwrap();
     assert_eq!(ui.tree.bounds(panel).unwrap().height, 12.0);
 
     let mut assets = MemoryAssetProvider::default();

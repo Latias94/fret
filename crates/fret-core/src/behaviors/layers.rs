@@ -30,7 +30,7 @@ records! {
         pub scrim_color: Color, pub backdrop_blur: f32,
         pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
         pub click_through_dismiss: bool,
-        /// Optional first focus target within a trapping layer.
+        /// Optional first focus target within a popover, menu, or modal.
         pub initial_focus: Option<NodeId>,
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
@@ -146,6 +146,8 @@ impl LayerStack {
             Some((entry.surface, entry.layer.position()?.1))
         };
         pub(super) fn open_layer(&self, root: NodeId) -> Option<&OpenLayer> = self.open.iter().find(|entry| entry.layer.root == root);
+        pub(super) fn return_target(&self, root: NodeId, seat: SeatId) -> Option<NodeId> =
+            self.open_layer(root)?.return_focus.iter().find(|focus| focus.seat == seat)?.target;
         pub(super) fn open_layer_mut(&mut self, root: NodeId) -> Option<&mut OpenLayer> = self.open.iter_mut().find(|entry| entry.layer.root == root);
         pub(crate) fn layer(&self, root: NodeId) -> Option<Layer> = self.open.iter().find(|entry| entry.layer.root == root).map(|entry| entry.layer);
         pub(crate) fn menu_group(&self, root: NodeId) -> Option<NodeId> = self.open.iter().find(|entry| entry.layer.root == root && entry.layer.kind == LayerKind::Menu).map(|entry| entry.menu_group);
@@ -311,7 +313,7 @@ impl UiTree {
         if trapping || layer.block_shortcuts {
             self.cancel_key_chord(surface);
         }
-        if trapping && self.is_available(id) {
+        if (trapping || layer.kind == LayerKind::Popover) && self.is_available(id) {
             for seat in seats {
                 let focused = layer
                     .initial_focus
@@ -325,14 +327,14 @@ impl UiTree {
                             )
                     })
                     .or_else(|| {
-                        (layer.kind == LayerKind::Modal)
+                        matches!(layer.kind, LayerKind::Modal | LayerKind::Popover)
                             .then(|| self.autofocus_in(surface, id, seat))
                             .flatten()
                     })
                     .is_some_and(|child| {
                         self.focus_in(surface, seat, Some(child), FocusCause::Restored)
                     });
-                if !focused {
+                if !focused && trapping {
                     self.focus_layer(surface, id, seat, |_, _| true);
                 }
             }
@@ -347,6 +349,37 @@ impl UiTree {
         }
         self.reconcile_pointer_hover(surface);
         Ok(())
+    }
+
+    /// Retries autofocus after an authored popover's newly revealed bindings have settled.
+    /// Only seats still on the opening focus are eligible.
+    pub fn settle_popover_autofocus(&mut self, root: NodeId) {
+        let Some(entry) = self.layers.open_layer(root) else {
+            return;
+        };
+        let surface = entry.surface;
+        if entry.layer.kind != LayerKind::Popover
+            || self
+                .top_interactive_overlay(surface)
+                .map(|layer| layer.root)
+                != Some(root)
+        {
+            return;
+        }
+        let seats: SmallVec<[_; 1]> = entry
+            .return_focus
+            .iter()
+            .filter_map(|focus| {
+                (self.focused_for_seat(focus.seat) == focus.target
+                    && self.focus_surface(focus.seat) == focus.surface)
+                    .then_some(focus.seat)
+            })
+            .collect();
+        for seat in seats {
+            if let Some(id) = self.autofocus_in(surface, root, seat) {
+                self.focus_in(surface, seat, Some(id), FocusCause::Restored);
+            }
+        }
     }
 
     /// Reconfigures a live layer in place, preserving its lifetime and pending dismissal.

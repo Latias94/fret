@@ -378,6 +378,77 @@ impl TreeModel {
         true
     }
 
+    /// Removes the requested subtrees and returns all removed keys in model preorder.
+    /// Missing and duplicate keys are ignored, and a selected ancestor covers its descendants.
+    /// Work is linear in the model and input sizes, with at most one visible index pass.
+    pub fn remove_many(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<RowKey> {
+        let selected: HashSet<_> = keys
+            .into_iter()
+            .filter_map(|key| {
+                self.entries
+                    .get_key_value(key.as_ref())
+                    .map(|(key, _)| key.clone())
+            })
+            .collect();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+
+        let roots: Vec<_> = self
+            .preorder(|key| !selected.contains(key))
+            .filter(|&key| selected.contains(key))
+            .cloned()
+            .collect();
+        let mut parents = HashSet::new();
+        let mut visible_changed = false;
+        let mut removed = Vec::with_capacity(selected.len());
+        let mut pending = Vec::new();
+        for key in roots {
+            let entry = &self.entries[&key];
+            parents.insert(entry.row.parent.clone());
+            visible_changed |= entry.visible.is_some();
+            pending.push(key);
+            while let Some(key) = pending.pop() {
+                let entry = self.entries.remove(&key).expect("linked model row");
+                self.expanded.remove(&key);
+                pending.extend(entry.children.into_iter().rev());
+                removed.push(key);
+            }
+        }
+        for parent in &parents {
+            let siblings = self
+                .siblings_mut(parent.as_ref())
+                .expect("linked model parent");
+            let mut siblings = std::mem::take(siblings);
+            let mut index = 0;
+            siblings.retain(|key| {
+                let Some(entry) = self.entries.get_mut(key) else {
+                    return false;
+                };
+                entry.sibling = index;
+                index += 1;
+                true
+            });
+            *self
+                .siblings_mut(parent.as_ref())
+                .expect("linked model parent") = siblings;
+        }
+        if visible_changed {
+            let mut index = 0;
+            self.visible.retain(|key| {
+                let Some(entry) = self.entries.get_mut(key) else {
+                    return false;
+                };
+                entry.visible = Some(index);
+                index += 1;
+                true
+            });
+        }
+        self.membership_revision = next_membership_revision();
+        self.changed();
+        removed
+    }
+
     pub fn set_label(&mut self, key: &str, label: impl Into<SmolStr>) -> bool {
         let Some(entry) = self.entries.get_mut(key) else {
             return false;

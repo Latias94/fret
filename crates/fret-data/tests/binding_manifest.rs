@@ -73,6 +73,86 @@ fn forwarding_keeps_the_winners_scope_and_stops_at_the_component_boundary() {
 }
 
 #[test]
+fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() {
+    let source = r#"
+        template Field {
+            param value: string = "Default"
+            text_input value="{value}" ...rest
+        }
+        template Wrapper { use Field bind:value="{old.inner}" ...rest; }
+        template Passthrough { param value; use Field value="{value}" ...rest; }
+        template Override { param value; use Field value="{value}" value="{document.fixed}" ...rest; }
+        template Main {
+            use Field bind:value="{old.direct}" value="ok"
+            use Wrapper bind:value="{old.caller}" value="ok"
+            use Wrapper value="{old.replaced}" bind:value="{document.name}" commit=enter
+            use Field value="{document.preview}"
+            use Passthrough bind:value="{document.passed}"
+            use Passthrough bind:value="{old.passed}" value="ok"
+            use Override bind:value="{document.unused}"
+        }
+    "#;
+    for manifest in manifests(source) {
+        let mut reads = names(&manifest.read_paths);
+        reads.sort_unstable();
+        assert_eq!(
+            reads,
+            [
+                "document.fixed",
+                "document.name",
+                "document.passed",
+                "document.preview",
+                "document.unused",
+            ]
+        );
+        let mut writes = names(&manifest.write_paths);
+        writes.sort_unstable();
+        assert_eq!(writes, ["document.name", "document.passed"]);
+    }
+
+    let blueprint = parse_blueprint(source).unwrap();
+    let all = blueprint
+        .clone()
+        .compile(&[])
+        .unwrap()
+        .manifest_all()
+        .unwrap();
+    for paths in [&all.read_paths, &all.write_paths] {
+        // The standalone Wrapper can use its own default, but its overridden
+        // caller arguments are never active.
+        assert!(!names(paths).iter().any(|name| {
+            matches!(
+                *name,
+                "old.direct" | "old.caller" | "old.replaced" | "old.passed"
+            )
+        }));
+    }
+
+    let namespace = MountId("mod.editor".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    for path in [
+        "document.fixed",
+        "document.name",
+        "document.passed",
+        "document.preview",
+        "document.unused",
+    ] {
+        policy.allow_read(path);
+    }
+    policy.allow_write("document.name");
+    policy.allow_write("document.passed");
+    BlueprintDraft::new(blueprint)
+        .mount(
+            &mut UiTree::new(),
+            &mut DataStore::new(),
+            "Main",
+            Some(namespace),
+            &policy,
+        )
+        .unwrap();
+}
+
+#[test]
 fn caller_slots_record_the_write_source_even_in_a_hidden_branch() {
     let source = r#"
         template Leaf { param target: string = ""; text_input bind:value="{target}"; }

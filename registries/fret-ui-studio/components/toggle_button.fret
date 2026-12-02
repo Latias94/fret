@@ -1,0 +1,22 @@
+import "icon_button.fret"
+import "@fret-ui/icons/index.fret" as=icons
+
+style ".studio-icon-button:checked" { bg $accent.subtle; }
+style ".studio-icon-button:checked:hover" { bg "{mix($accent.subtle, $surface.hover, 0.3)}"; }
+
+export template "ToggleButton" {
+    param label
+    param icon
+    param checked #false
+    param on_click #null
+    param action_arg #null
+    param disabled: bool = #false
+
+    toggle id=toggle-button part=button class=studio-icon-button aria-label="{label}" tooltip="{label}" \
+        bind:checked="{checked}" on-click="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
+        slot default id=slot-icon {
+            use "icons::Icon" path="{icon}" part=icon pointer-filter=ignore-tree \
+                color="{disabled ? $text.disabled : $self.checked == true ? $accent.primary : $text.secondary}"
+        }
+    }
+}

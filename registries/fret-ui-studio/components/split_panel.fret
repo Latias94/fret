@@ -1,0 +1,28 @@
+style ".studio-split-panel" { width "100%"; height "100%"; min-width 0; min-height 0; }
+style ".studio-split-pane" { min-width 0; min-height 0; flex-direction column; }
+style ".studio-split-divider" { bg $border.default; flex-shrink 0; hit-slop 3; }
+style ".studio-split-divider.horizontal" { width 1; }
+style ".studio-split-divider.vertical" { height 1; }
+style ".studio-split-divider:hover" { bg $accent.hover; }
+style ".studio-split-divider:active" { bg $accent.active; }
+style ".studio-split-divider:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+
+export template "SplitPanel" {
+    param ratio 0.5
+    param reset_ratio 0.5
+    param orientation "horizontal"
+    param min_first 0
+    param min_second 0
+    param label "Resize panels"
+
+    split_pane id=split-panel part=root class=studio-split-panel orientation="{orientation}" \
+        bind:value="{ratio}" reset-ratio="{reset_ratio}" min-first="{min_first}" min-second="{min_second}" ...rest {
+        box id=first part=pane class=studio-split-pane {
+            slot first id=slot-first
+        }
+        box id=divider part=divider class="studio-split-divider {orientation}" aria-label="{label}"
+        box id=second part=pane class=studio-split-pane {
+            slot second id=slot-second
+        }
+    }
+}

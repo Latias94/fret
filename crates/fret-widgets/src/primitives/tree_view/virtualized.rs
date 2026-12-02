@@ -13,8 +13,9 @@ use fret_core::{
         Position,
     },
     semantics::{SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsRole},
+    text::TextStyle,
 };
-use fret_render::Icon;
+use fret_render::{Icon, QuadDecoration};
 use smol_str::SmolStr;
 
 use super::{
@@ -54,8 +55,11 @@ impl Default for TreeVirtualOptions {
 pub struct TreeRowStyle {
     pub row: NodeStyle,
     pub selected: Option<NodeStyle>,
+    /// Ring fields applied when the row has visible focus, including when selected.
+    pub focus_ring: Option<QuadDecoration>,
     pub fold: NodeStyle,
     pub label: NodeStyle,
+    pub label_text: Option<TextStyle>,
     pub glyph: NodeStyle,
     /// An optional right-pointing disclosure icon. The outline rotates it as the branch opens.
     pub chevron: Option<Icon>,
@@ -66,6 +70,7 @@ impl Default for TreeRowStyle {
         Self {
             row: NodeStyle::default().with(|style| style.align_items = AlignItems::CENTER),
             selected: None,
+            focus_ring: None,
             fold: NodeStyle::default().with(|style| {
                 style.width = Length::Px(18.0);
                 style.height = Length::Percent(100.0);
@@ -77,8 +82,33 @@ impl Default for TreeRowStyle {
                 style.width = Length::Px(0.0);
                 style.flex_grow = 1.0;
             }),
+            label_text: None,
             glyph: NodeStyle::default(),
             chevron: None,
+        }
+    }
+}
+
+impl TreeRowStyle {
+    fn row(&self, selected: bool) -> &NodeStyle {
+        if selected {
+            self.selected.as_ref().unwrap_or(&self.row)
+        } else {
+            &self.row
+        }
+    }
+
+    fn decoration(&self, selected: bool, focused: bool) -> Option<QuadDecoration> {
+        let base = self.row(selected).decoration;
+        if let Some(ring) = self.focus_ring.filter(|_| focused) {
+            Some(QuadDecoration {
+                ring_width: ring.ring_width,
+                ring_offset: ring.ring_offset,
+                ring_color: ring.ring_color,
+                ..base.unwrap_or_default()
+            })
+        } else {
+            base
         }
     }
 }
@@ -120,7 +150,9 @@ pub(super) struct VirtualTree {
     config_changed: bool,
     rtl: bool,
     authored_model: Option<UiValue>,
+    activate_on_click: bool,
     seats: HashMap<SeatId, SeatState>,
+    focus_ring_rows: Vec<NodeId>,
     renaming: Option<RowKey>,
     pending_scroll: Option<f64>,
     handle_by_key: HashMap<RowKey, u64>,
@@ -174,7 +206,9 @@ impl Widgets {
             config_changed: true,
             rtl: is_rtl(tree, root),
             authored_model: None,
+            activate_on_click: false,
             seats: HashMap::new(),
+            focus_ring_rows: Vec::new(),
             renaming: None,
             pending_scroll: None,
             handle_by_key: HashMap::new(),
@@ -194,6 +228,7 @@ impl Widgets {
         root: NodeId,
         mut config: TreeView,
         value: UiValue,
+        activate_on_click: bool,
     ) -> Result<(), TreeError> {
         if !self.owns_tree(tree) {
             return Err(TreeError::ForeignTree);
@@ -267,6 +302,7 @@ impl Widgets {
         };
         if let Some(list) = &mut outline.virtualized {
             list.authored_model = Some(value);
+            list.activate_on_click = activate_on_click;
         }
         set_virtual_root(tree, root, &outline);
         outline.sync_virtual(tree, root, &mut self.targets);
@@ -497,6 +533,7 @@ impl Outline {
             && list.window == plan.window
             && list.pins == plan.pinned_indices
         {
+            list.sync_focus_rings(tree);
             return false;
         }
         let _ = tree.node_mut(list.content).and_then(|mut node| {
@@ -527,6 +564,7 @@ impl Outline {
                 let _ = tree
                     .node_mut(node)
                     .and_then(|mut node| node.set_key(key.0.clone()));
+                tree.set_command_entity(node, Some(key.0.as_str().into()));
                 bound.insert(node);
             }
             PoolChange::Remove { key, node } => {
@@ -602,6 +640,7 @@ impl Outline {
                 list.seats.entry(seat).or_default().active = Some(key);
             }
         }
+        list.sync_focus_rings(tree);
         list.window = plan.window;
         list.pins = plan.pinned_indices;
         list.revision = Some(list.model.revision);
@@ -712,15 +751,9 @@ impl VirtualTree {
     }
 
     fn style_row(&self, tree: &mut UiTree, row: NodeId, index: usize, selected: bool) {
-        let style = if selected {
-            self.row_style
-                .selected
-                .as_ref()
-                .unwrap_or(&self.row_style.row)
-        } else {
-            &self.row_style.row
-        };
-        let mut style = style.clone();
+        let mut style = self.row_style.row(selected).clone();
+        let focused = tree.pseudo_state(row).contains(PseudoState::FOCUS_VISIBLE);
+        style.decoration = self.row_style.decoration(selected, focused);
         style.position = Position::Absolute;
         style.inset.top = Length::Px(self.axis.prefix(index) as f32);
         style.inset.bottom = Length::Auto;
@@ -735,6 +768,42 @@ impl VirtualTree {
         let _ = tree
             .node_mut(row)
             .and_then(|mut node| node.set_style(style));
+    }
+
+    fn sync_focus_rings(&mut self, tree: &mut UiTree) {
+        if self.row_style.focus_ring.is_none() {
+            self.focus_ring_rows.clear();
+            return;
+        }
+        let update = |tree: &mut UiTree, row, focused| {
+            let selected = tree.pseudo_state(row).contains(PseudoState::SELECTED);
+            let decoration = self.row_style.decoration(selected, focused);
+            let _ = tree
+                .node_mut(row)
+                .and_then(|mut node| node.edit_style(|style| style.decoration = decoration));
+        };
+        self.focus_ring_rows.retain(|&row| {
+            if tree.parent(row) != Some(self.content) {
+                return false;
+            }
+            let focused = tree.pseudo_state(row).contains(PseudoState::FOCUS_VISIBLE);
+            if !focused {
+                update(tree, row, false);
+            }
+            focused
+        });
+        let prior_count = self.focus_ring_rows.len();
+        for (_, row) in tree.focused_seats() {
+            if tree.parent(row) == Some(self.content)
+                && tree.pseudo_state(row).contains(PseudoState::FOCUS_VISIBLE)
+                && !self.focus_ring_rows.contains(&row)
+            {
+                self.focus_ring_rows.push(row);
+            }
+        }
+        for &row in &self.focus_ring_rows[prior_count..] {
+            update(tree, row, true);
+        }
     }
 
     fn present(
@@ -920,14 +989,14 @@ fn ensure_parts(
             tree.spawn_child(row, NodeKind::Box, styles.fold.clone())
                 .ok()
         });
-    let label = branch
+    let existing_label = branch
         .parts
         .label
-        .filter(|&id| tree.parent(id) == Some(row))
-        .or_else(|| {
-            tree.spawn_child(row, NodeKind::Text(SmolStr::default()), label_style())
-                .ok()
-        });
+        .filter(|&id| tree.parent(id) == Some(row));
+    let label = existing_label.or_else(|| {
+        tree.spawn_child(row, NodeKind::Text(SmolStr::default()), label_style())
+            .ok()
+    });
     if let Some(fold) = fold {
         let old_glyph = tree.children(fold).first().copied();
         if restyle || old_glyph.is_none() {
@@ -946,13 +1015,16 @@ fn ensure_parts(
         }
         targets.insert(fold, Target::Fold(row));
     }
-    if (rebound || restyle)
+    if (rebound || restyle || existing_label.is_none())
         && let Some(label) = label
         && !tree.is_text_editing(label)
     {
-        let _ = tree
-            .node_mut(label)
-            .and_then(|mut node| node.set_style(label_style()));
+        let _ = tree.node_mut(label).and_then(|mut node| {
+            if existing_label.is_some() {
+                node.set_style(label_style())?;
+            }
+            node.set_text_style(styles.label_text.clone())
+        });
     }
     branch.parts.fold = fold;
     branch.parts.label = label;

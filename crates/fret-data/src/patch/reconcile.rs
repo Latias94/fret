@@ -1,5 +1,6 @@
 use std::sync::{Arc, Weak};
 
+use fret_core::behaviors::LayerKind;
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::{
     ActionId, ContextTag, EventKind, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId,
@@ -465,7 +466,8 @@ impl MountedBlueprint {
         self.refresh_pseudo(tree, store);
         let mut stats = store.flush_bindings(tree, derived, Some(self.token));
         let mut revealed = stats.bindings_patched != 0 && store.has_deferred_derived();
-        while self.refresh_configuration(tree, store) || revealed {
+        let mut opened_popovers = SmallVec::new();
+        while self.refresh_configuration(tree, store, &mut opened_popovers) || revealed {
             let evaluated = store.evaluate_derived(tree);
             let catch_up = store.flush_bindings(tree, evaluated, Some(self.token));
             stats.derived_evaluated += catch_up.derived_evaluated;
@@ -475,10 +477,21 @@ impl MountedBlueprint {
         }
         stats.bindings_patched += self.refresh_semantics(tree, store);
         self.refresh_pseudo(tree, store);
+        if !opened_popovers.is_empty() {
+            for root in opened_popovers {
+                tree.settle_popover_autofocus(root);
+            }
+            self.refresh_pseudo(tree, store);
+        }
         stats
     }
 
-    fn refresh_configuration(&mut self, tree: &mut UiTree, store: &mut DataStore) -> bool {
+    fn refresh_configuration(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        opened_popovers: &mut SmallVec<[NodeId; 1]>,
+    ) -> bool {
         let mut pending = std::mem::take(&mut store.mount_changes_mut(self.token).configuration);
         let rtl = tree.root_direction().is_rtl();
         if self.program.rtl_rules && self.rtl != rtl {
@@ -667,7 +680,7 @@ impl MountedBlueprint {
         layer_changes.sort_unstable();
         layer_changes.dedup();
         for id in layer_changes {
-            revealed |= self.refresh_layer(tree, store, surface, id);
+            revealed |= self.refresh_layer(tree, store, surface, id, opened_popovers);
         }
         revealed
     }
@@ -678,6 +691,7 @@ impl MountedBlueprint {
         store: &DataStore,
         surface: NodeId,
         id: NodeId,
+        opened_popovers: &mut SmallVec<[NodeId; 1]>,
     ) -> bool {
         let values = store
             .mount_changes(self.token)
@@ -735,6 +749,9 @@ impl MountedBlueprint {
             Some(LayerRequest::Open(surface, layer)) => {
                 if tree.open_layer(surface, layer).is_ok() {
                     tree.set_pseudo_state(id, PseudoState::OPEN, true);
+                    if layer.kind == LayerKind::Popover {
+                        opened_popovers.push(id);
+                    }
                 } else {
                     let _ = tree.park_layer(id);
                 }

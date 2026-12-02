@@ -1,7 +1,11 @@
+use std::{collections::HashMap, sync::Arc};
+
 use fret_core::{UiValue as Value, value::VectorChannel};
 use fret_data::{UiReflect, reflect::ReflectedWrite};
 use smol_str::SmolStr;
 use thiserror::Error;
+
+use crate::asset::{AssetCatalog, AssetId, AssetInfo};
 
 /// Stable identity within one document. An ID must never be reused for a different object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +52,13 @@ pub struct InspectorEdit {
     path: SmolStr,
     kind: SnapshotKind,
     changes: Vec<TargetChange>,
+    assets: Option<Arc<RecordedAssets>>,
+}
+
+#[derive(Debug)]
+struct RecordedAssets {
+    ids: Option<HashMap<SmolStr, AssetId>>,
+    counts: HashMap<TargetId, [usize; 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,14 +204,22 @@ impl Snapshot {
         self.matches(object, path, channel)
     }
 
-    fn preflight(&self, object: &dyn UiReflect, path: &str) -> bool {
-        let write = match self {
+    fn write(&self) -> ReflectedWrite<'_> {
+        match self {
             Self::Field(value) => ReflectedWrite::SetField(value),
             Self::Absent => ReflectedWrite::RemoveOptional,
             Self::Override(value) => ReflectedWrite::SetOverride(value.as_ref()),
             Self::Keyframe(value) => ReflectedWrite::SetKeyframe(value.as_ref()),
-        };
-        write.preflight(object, path)
+        }
+    }
+
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Self::Field(value) | Self::Override(Some(value)) | Self::Keyframe(Some(value)) => {
+                Some(value)
+            }
+            _ => None,
+        }
     }
 
     fn apply(self, object: &mut dyn UiReflect, path: &str) -> bool {
@@ -226,6 +245,61 @@ impl InspectorEdit {
                 .into_iter()
                 .map(|(id, before, after)| TargetChange { id, before, after })
                 .collect(),
+            assets: None,
+        }
+    }
+
+    pub(super) fn with_recorded_assets(
+        mut self,
+        targets: &dyn InspectTarget,
+        catalog: Option<&AssetCatalog>,
+    ) -> Self {
+        let mut ids = catalog.map(|_| HashMap::new());
+        let mut counts = HashMap::new();
+        for change in &self.changes {
+            let Some(object) = targets.resolve(change.id) else {
+                continue;
+            };
+            let schema = object.schema();
+            let Some(kind) = schema.field_kind(&self.path) else {
+                continue;
+            };
+            let mut references = [0; 2];
+            for (count, snapshot) in references.iter_mut().zip([&change.before, &change.after]) {
+                if let Some(value) = snapshot.value() {
+                    kind.asset_references_match(value, &mut |reference, _| {
+                        *count += 1;
+                        if let Some((catalog, ids)) = catalog.zip(ids.as_mut())
+                            && let Some(asset) = catalog.by_reference(reference)
+                        {
+                            ids.insert(reference.into(), asset.id);
+                        }
+                        true
+                    });
+                }
+            }
+            if references != [0, 0] {
+                counts.insert(change.id, references);
+            }
+        }
+        if !counts.is_empty() {
+            self.assets = Some(Arc::new(RecordedAssets { ids, counts }));
+        }
+        self
+    }
+
+    fn resolve_asset<'a>(
+        &self,
+        catalog: Option<&'a AssetCatalog>,
+        reference: &str,
+    ) -> Option<&'a AssetInfo> {
+        let catalog = catalog?;
+        if let Some(ids) = self.assets.as_ref().and_then(|assets| assets.ids.as_ref()) {
+            catalog
+                .get(*ids.get(reference)?)
+                .filter(|asset| asset.reference == reference)
+        } else {
+            catalog.by_reference(reference)
         }
     }
 
@@ -246,32 +320,55 @@ impl InspectorEdit {
     }
 
     /// Undoes a transaction and reports a rejected write or rollback failure.
+    /// Use [`Self::try_undo_with_assets`] to restore a nonempty asset reference.
     pub fn try_undo(
         edits: &[Self],
         targets: &mut dyn InspectTarget,
     ) -> Result<(), InspectorReplayError> {
-        Self::replay(edits, targets, false, true)
+        Self::replay(edits, targets, None, false, true)
     }
 
     /// Redoes a transaction and reports a rejected write or rollback failure.
+    /// Use [`Self::try_redo_with_assets`] to restore a nonempty asset reference.
     pub fn try_redo(
         edits: &[Self],
         targets: &mut dyn InspectTarget,
     ) -> Result<(), InspectorReplayError> {
-        Self::replay(edits, targets, true, true)
+        Self::replay(edits, targets, None, true, true)
+    }
+
+    /// Undoes a transaction after validating all restored assets against the live catalog.
+    /// Uses captured IDs when available and resolves older string references through the catalog.
+    pub fn try_undo_with_assets(
+        edits: &[Self],
+        targets: &mut dyn InspectTarget,
+        catalog: &AssetCatalog,
+    ) -> Result<(), InspectorReplayError> {
+        Self::replay(edits, targets, Some(catalog), false, true)
+    }
+
+    /// Redoes a transaction after validating all restored asset IDs against the live catalog.
+    pub fn try_redo_with_assets(
+        edits: &[Self],
+        targets: &mut dyn InspectTarget,
+        catalog: &AssetCatalog,
+    ) -> Result<(), InspectorReplayError> {
+        Self::replay(edits, targets, Some(catalog), true, true)
     }
 
     /// An editor request may be canonicalized by the setter. History records the resulting value.
     pub(super) fn apply_request(
         &self,
         targets: &mut dyn InspectTarget,
+        catalog: Option<&AssetCatalog>,
     ) -> Result<(), InspectorReplayError> {
-        Self::replay(std::slice::from_ref(self), targets, true, false)
+        Self::replay(std::slice::from_ref(self), targets, catalog, true, false)
     }
 
     fn replay(
         edits: &[Self],
         targets: &mut dyn InspectTarget,
+        catalog: Option<&AssetCatalog>,
         redo: bool,
         exact: bool,
     ) -> Result<(), InspectorReplayError> {
@@ -282,15 +379,34 @@ impl InspectorEdit {
                 .resolve(id)
                 .ok_or(InspectorReplayError::MissingTarget(id))?;
             let channel = edit.kind.channel();
-            if !change.changed(channel) {
+            let changed = change.changed(channel);
+            if !changed && edit.assets.is_none() {
                 continue;
             }
-            has_writes = true;
-            let desired = change.desired(redo);
-            let write = desired.merge_channel(object, &edit.path, channel);
-            if !write.preflight(object, &edit.path) {
+            let mut references = 0;
+            let desired = change
+                .desired(redo)
+                .merge_channel(object, &edit.path, channel);
+            let valid =
+                desired
+                    .write()
+                    .preflight_with_assets(object, &edit.path, |reference, kind| {
+                        references += 1;
+                        edit.resolve_asset(catalog, reference)
+                            .is_some_and(|asset| kind.accepts_asset_type(&asset.asset_type))
+                    });
+            // Refuse to restore recorded references when a schema change hides their asset kind.
+            let compatible = edit.assets.as_ref().is_none_or(|assets| {
+                let expected = assets
+                    .counts
+                    .get(&id)
+                    .map_or(0, |counts| counts[usize::from(redo)]);
+                references == expected
+            });
+            if !valid || !compatible {
                 return Err(edit.rejected(id));
             }
+            has_writes |= changed;
         }
         if !has_writes {
             return Ok(());

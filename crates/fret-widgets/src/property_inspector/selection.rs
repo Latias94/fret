@@ -1,3 +1,4 @@
+mod color;
 mod rows;
 
 use std::{
@@ -8,20 +9,23 @@ use std::{
 use fret_core::{
     ActionId, EditMode, EditPhase, EventKind, InputEvent, InputResponse, NodeId, PathId,
     PointerButton, PointerId, SeatId, SurfaceOrigin, TransactionId, TreeError, UiAction, UiTree,
-    input::{CursorIcon, PointerCapture},
+    input::{CursorIcon, DragPayload, DropZone, PointerCapture},
     layout::{EdgeInsets, Length},
     semantics::{SemanticsNode, SemanticsRole},
     value::VectorChannel,
 };
 use fret_data::{
-    BlueprintError, DataStore, FieldMeta, MountId, UiBlueprint, UiReflect, UiSchema,
+    BlueprintError, DataStore, FieldKind, FieldMeta, MountId, UiBlueprint, UiReflect, UiSchema,
     UiValue as Value,
-    patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{EnvironmentScope, MountOptions, MountedBlueprint, patch_blueprint},
+    reflect::ReflectedWrite,
 };
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     EditHistory, WIDGET_TAGS, Widgets,
+    asset::{ASSET_CHOOSE_ACTION, ASSET_DRAG, AssetAssignment, AssetCatalog, AssetId, AssetPicker},
+    color::Hsv,
     edit_history::{MergeMode, TransactionCoalescer},
 };
 
@@ -44,11 +48,14 @@ pub(super) struct Selection {
     epoch: u64,
     rows: Vec<Row>,
     row_paths: Vec<RowPaths>,
+    asset_controls: HashMap<NodeId, usize>,
     collections: HashMap<SmolStr, CollectionKind>,
     label_width: PathId,
     divider: NodeId,
     resize: Option<(PointerId, f64)>,
     edit: TransactionCoalescer<EditOwner, Vec<FieldState>>,
+    color_preview: Option<color::ColorPreview>,
+    color_hints: HashMap<SmolStr, HashMap<TargetId, Hsv>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,7 +69,8 @@ struct EditOwner {
 impl BuiltInspector {
     /// Mounts the fields shared by `ids` with a caller-resolved Studio `PropertyRow` skin.
     /// The blueprint must expose `PropertyRow`, `PropertyGroup`, and `AssetReferenceField`
-    /// from the official Studio component and supply its theme tokens.
+    /// from the official Studio component and supply its theme tokens. An exported
+    /// `AssetPickerPopover` adds a searchable popover to each assignable asset field.
     pub fn from_targets(
         tree: &mut UiTree,
         store: &mut DataStore,
@@ -70,6 +78,27 @@ impl BuiltInspector {
         targets: &dyn InspectTarget,
         ids: &[TargetId],
         skin: UiBlueprint,
+    ) -> Result<Self, InspectorError> {
+        Self::from_targets_with_environment(
+            tree,
+            store,
+            widgets,
+            targets,
+            ids,
+            skin,
+            EnvironmentScope::Surface,
+        )
+    }
+
+    /// Mounts a reflected selection against the same palette and metrics as its presenting surface.
+    pub fn from_targets_with_environment(
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &dyn InspectTarget,
+        ids: &[TargetId],
+        skin: UiBlueprint,
+        environment: EnvironmentScope,
     ) -> Result<Self, InspectorError> {
         if !widgets.owns_tree(tree) {
             return Err(TreeError::ForeignTree.into());
@@ -91,7 +120,7 @@ impl BuiltInspector {
                 MountOptions {
                     namespace: Some(namespace),
                     track_changes: true,
-                    ..Default::default()
+                    environment,
                 },
             )?;
         let root = mount.root();
@@ -138,15 +167,18 @@ impl BuiltInspector {
                 epoch: 0,
                 rows,
                 row_paths: Vec::new(),
+                asset_controls: HashMap::new(),
                 collections,
                 label_width,
                 divider,
                 resize: None,
                 edit: TransactionCoalescer::default(),
+                color_preview: None,
+                color_hints: HashMap::new(),
             }),
         };
         let result = inspector.attach_rows(tree, store).and_then(|()| {
-            inspector.publish_rows(tree, store, widgets, &objects)?;
+            inspector.publish_rows(tree, store, widgets, &objects, None)?;
             Ok(())
         });
         if let Err(error) = result {
@@ -154,6 +186,11 @@ impl BuiltInspector {
             return Err(error);
         }
         Ok(inspector)
+    }
+
+    /// Includes the authored skin in the presenting surface's normal widget flush.
+    pub fn skin_mount(&mut self) -> Option<&mut MountedBlueprint> {
+        Some(&mut self.selection.as_mut()?.mount)
     }
 
     /// Settles queued commits and cancels unfinished previews against the old IDs
@@ -175,7 +212,7 @@ impl BuiltInspector {
         resolve_selection(targets, ids)?;
         let (active, commits) = selection.take_completed_edits(tree, store);
         let active_result = active.into_iter().try_for_each(|action| {
-            self.handle_target_action(tree, store, widgets, targets, history, action)
+            self.handle_target_action(tree, store, widgets, targets, history, None, action)
                 .map(drop)
         });
         let cancelled = self.cancel_preview(tree, store, widgets, targets);
@@ -195,7 +232,7 @@ impl BuiltInspector {
         let mut commits = commits.into_iter();
         let result = commits.try_for_each(|action| {
             if let Some(InspectorAction::Forward(action)) =
-                self.handle_target_action(tree, store, widgets, targets, history, action)?
+                self.handle_target_action(tree, store, widgets, targets, history, None, action)?
             {
                 tree.emit_action(action);
             }
@@ -220,7 +257,7 @@ impl BuiltInspector {
         selection.rows = rows;
         selection.collections = collections;
         self.attach_rows(tree, store)?;
-        self.publish_rows(tree, store, widgets, &objects)
+        self.publish_rows(tree, store, widgets, &objects, None)
     }
 
     /// Cancels any preview, unmounts the view, and releases its local paths.
@@ -266,6 +303,11 @@ impl BuiltInspector {
             let (index, axis) = self.editors[&owner.source];
             (owner, index, axis)
         });
+        let color_path = selection
+            .color_preview
+            .as_ref()
+            .map(|preview| preview.field.clone());
+        let color_result = selection.cancel_color_preview(tree, widgets, targets);
         let result = active.map_or(Ok(()), |(owner, index, axis)| {
             selection.cancel_field(targets, &self.fields[index], owner, axis)
         });
@@ -291,7 +333,10 @@ impl BuiltInspector {
             _ => true,
         });
         selection.resize = None;
-        result
+        let published = color_path.as_deref().map_or(Ok(()), |path| {
+            self.publish_color_row(tree, store, widgets, targets, path)
+        });
+        color_result.and(result).and(published)
     }
 
     fn attach_rows(&mut self, tree: &mut UiTree, store: &DataStore) -> Result<(), InspectorError> {
@@ -312,10 +357,14 @@ impl BuiltInspector {
             self.push_field(key, row, field);
             paths.push(row_paths);
         }
-        self.selection
-            .as_mut()
-            .ok_or(InspectorError::NoSelection)?
-            .row_paths = paths;
+        let selection = self.selection.as_mut().ok_or(InspectorError::NoSelection)?;
+        selection.asset_controls = paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, paths)| Some((index, paths.asset.as_ref()?.controls())))
+            .flat_map(|(index, nodes)| nodes.into_iter().map(move |node| (node, index)))
+            .collect();
+        selection.row_paths = paths;
         Ok(())
     }
 
@@ -358,6 +407,29 @@ impl BuiltInspector {
         widgets: &mut Widgets,
         targets: &dyn InspectTarget,
     ) -> Result<(), InspectorError> {
+        self.refresh_selection(tree, store, widgets, targets, None)
+    }
+
+    /// Refreshes reflected state and resolves saved asset references to their catalog names.
+    pub fn refresh_targets_with_assets(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &dyn InspectTarget,
+        catalog: &AssetCatalog,
+    ) -> Result<(), InspectorError> {
+        self.refresh_selection(tree, store, widgets, targets, Some(catalog))
+    }
+
+    fn refresh_selection(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &dyn InspectTarget,
+        catalog: Option<&AssetCatalog>,
+    ) -> Result<(), InspectorError> {
         let selection = self.selection.as_mut().ok_or(InspectorError::NoSelection)?;
         let objects = resolve_selection(targets, &selection.ids)?;
         let (rows, collections) = selection_rows(&selection.schema, &objects);
@@ -371,7 +443,7 @@ impl BuiltInspector {
             .as_mut()
             .ok_or(InspectorError::NoSelection)?
             .collections = collections;
-        self.publish_rows(tree, store, widgets, &objects)
+        self.publish_rows(tree, store, widgets, &objects, catalog)
     }
 
     fn publish_rows(
@@ -380,6 +452,7 @@ impl BuiltInspector {
         store: &mut DataStore,
         widgets: &mut Widgets,
         objects: &[&dyn UiReflect],
+        catalog: Option<&AssetCatalog>,
     ) -> Result<(), InspectorError> {
         let selection = self.selection.as_mut().ok_or(InspectorError::NoSelection)?;
         for ((field, row), paths) in self
@@ -394,6 +467,14 @@ impl BuiltInspector {
                 continue;
             }
             field.publish_row(tree, store, widgets, row, paths, objects, None);
+            if let Some(catalog) = catalog {
+                paths.publish_asset_caption(store, catalog, field);
+                if let Some(asset) = &paths.asset
+                    && asset.is_open(store)
+                {
+                    refresh_asset_results(store, asset, &field.meta, catalog);
+                }
+            }
         }
         selection.flush(tree, store, widgets)?;
         let relative = selection.ids.len() > 1;
@@ -413,12 +494,67 @@ impl BuiltInspector {
         history: &mut EditHistory<T>,
         response: &mut InputResponse,
     ) -> Result<Vec<InspectorAction>, InspectorError> {
+        self.drain_selection_actions(tree, store, widgets, targets, history, None, response)
+    }
+
+    /// Routes document edits and the official asset picker, using the current catalog for
+    /// search and assignment. Call before routing the remaining actions through the store.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends document action routing with a catalog"
+    )]
+    pub fn drain_target_actions_with_assets<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: &AssetCatalog,
+        response: &mut InputResponse,
+    ) -> Result<Vec<InspectorAction>, InspectorError> {
+        self.drain_selection_actions(
+            tree,
+            store,
+            widgets,
+            targets,
+            history,
+            Some(catalog),
+            response,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared view and document action routing"
+    )]
+    fn drain_selection_actions<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: Option<&AssetCatalog>,
+        response: &mut InputResponse,
+    ) -> Result<Vec<InspectorAction>, InspectorError> {
         let mut routed = Vec::new();
         let mut failure = None;
         while !tree.pending_actions().is_empty() {
             let actions: Vec<_> = tree.drain_actions().collect();
             for action in actions {
-                match self.handle_target_action(tree, store, widgets, targets, history, action) {
+                let asset = catalog.map_or(Ok(None), |catalog| {
+                    self.handle_asset_action(
+                        tree, store, widgets, targets, history, catalog, &action,
+                    )
+                });
+                let result = asset.and_then(|handled| match handled {
+                    Some(changed) => Ok(changed.then_some(InspectorAction::BatchApplied(action))),
+                    None => self.handle_target_action(
+                        tree, store, widgets, targets, history, catalog, action,
+                    ),
+                });
+                match result {
                     Ok(Some(action)) => routed.push(action),
                     Ok(None) => {}
                     Err(error) => {
@@ -443,6 +579,314 @@ impl BuiltInspector {
         Ok(routed)
     }
 
+    /// Checks a proposed asset drop for both hover feedback and the release policy.
+    pub fn allows_asset_drop(
+        &self,
+        targets: &dyn InspectTarget,
+        catalog: &AssetCatalog,
+        target: NodeId,
+        payload: &DragPayload,
+        zone: DropZone,
+    ) -> bool {
+        self.asset_drop_request(target, payload, zone)
+            .and_then(|(index, assignment)| self.asset_value(targets, catalog, index, assignment))
+            .is_some()
+    }
+
+    /// Applies an asset drop to its inspector field. A transferred drop may have no local source.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "uses the view, document history and current catalog"
+    )]
+    pub fn apply_asset_drop<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: &AssetCatalog,
+        action: &UiAction,
+    ) -> Result<bool, InspectorError> {
+        let UiAction::DragDrop {
+            target,
+            payload,
+            zone,
+            surface,
+            ..
+        } = action
+        else {
+            return Ok(false);
+        };
+        if surface.tree != tree.id() || tree.kind(*target).is_none() {
+            return Ok(false);
+        }
+        let Some((index, assignment)) = self.asset_drop_request(*target, payload, *zone) else {
+            return Ok(false);
+        };
+        self.assign_asset_at(
+            tree, store, widgets, targets, history, catalog, index, assignment,
+        )
+    }
+
+    /// Assigns a live asset or clears its reference as one document transaction.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "uses the view, document history and current catalog"
+    )]
+    pub fn assign_asset<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: &AssetCatalog,
+        path: &str,
+        assignment: AssetAssignment,
+    ) -> Result<bool, InspectorError> {
+        let Some(index) = self.field_nodes.iter().position(|(key, _)| key == path) else {
+            return Ok(false);
+        };
+        self.assign_asset_at(
+            tree, store, widgets, targets, history, catalog, index, assignment,
+        )
+    }
+
+    fn asset_drop_request(
+        &self,
+        target: NodeId,
+        payload: &DragPayload,
+        zone: DropZone,
+    ) -> Option<(usize, AssetAssignment)> {
+        let &(index, _) = self.editors.get(&target)?;
+        (zone == DropZone::Inside).then_some((
+            index,
+            AssetAssignment::Set(AssetId::from_drag_payload(payload)?),
+        ))
+    }
+
+    fn asset_value(
+        &self,
+        targets: &dyn InspectTarget,
+        catalog: &AssetCatalog,
+        index: usize,
+        assignment: AssetAssignment,
+    ) -> Option<Value> {
+        let selection = self.selection.as_ref()?;
+        let field = &selection.rows[index].meta;
+        if field.read_only
+            || !matches!(field.kind, FieldKind::Asset { .. })
+            || selection.edit.owner().is_some()
+        {
+            return None;
+        }
+        let asset = match assignment {
+            AssetAssignment::Set(id) => Some(catalog.get(id)?),
+            AssetAssignment::Clear => None,
+        };
+        let value = Value::from(asset.map_or("", |asset| asset.reference.as_str()));
+        let asset_type = asset.map(|asset| asset.asset_type.as_str());
+        selection
+            .ids
+            .iter()
+            .all(|&id| {
+                targets.resolve(id).is_some_and(|object| {
+                    object.get_field(&field.path).is_some()
+                        && ReflectedWrite::SetField(&value).preflight_asset(
+                            object,
+                            &field.path,
+                            asset_type,
+                        )
+                })
+            })
+            .then_some(value)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares the typed assignment across input routes"
+    )]
+    fn assign_asset_at<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: &AssetCatalog,
+        index: usize,
+        assignment: AssetAssignment,
+    ) -> Result<bool, InspectorError> {
+        let selection = self.selection.as_ref().ok_or(InspectorError::NoSelection)?;
+        if selection.mount.tree_id() != tree.id() {
+            return Err(TreeError::ForeignTree.into());
+        }
+        let Some(value) = self.asset_value(targets, catalog, index, assignment) else {
+            return Ok(false);
+        };
+        let field = &self.fields[index];
+        let Some(before) = field_states(targets, &selection.ids, &field.meta.path) else {
+            return Ok(false);
+        };
+        let requested = before.iter().map(|state| {
+            if state.value == value {
+                state.snapshot()
+            } else {
+                Snapshot::Field(value.clone())
+            }
+        });
+        let command = field_command(field, 0, &selection.ids, &before, requested);
+        if !InspectorEdit::accepted(command.apply_request(targets, Some(catalog)))? {
+            return Ok(false);
+        }
+        let Some(after) = field_states(targets, &selection.ids, &field.meta.path) else {
+            return Ok(false);
+        };
+        let edit = field_command(
+            field,
+            0,
+            &selection.ids,
+            &before,
+            after.iter().map(FieldState::snapshot),
+        )
+        .with_recorded_assets(targets, Some(catalog));
+        let changed = edit.changed();
+        let closed = selection.row_paths[index]
+            .asset
+            .as_ref()
+            .is_some_and(|asset| {
+                if !asset.is_open(store) {
+                    return false;
+                }
+                asset.close(store);
+                true
+            });
+        record(history, &field.meta, "Set", edit);
+        if changed || closed {
+            self.refresh_targets_with_assets(tree, store, widgets, targets, catalog)?;
+        }
+        Ok(changed)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routes asset actions to the document assignment"
+    )]
+    fn handle_asset_action<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: &AssetCatalog,
+        action: &UiAction,
+    ) -> Result<Option<bool>, InspectorError> {
+        if let UiAction::DragDrop {
+            target, payload, ..
+        } = action
+            && payload.kind == ASSET_DRAG
+            && self.editors.get(target).is_some_and(|&(index, _)| {
+                matches!(self.fields[index].meta.kind, FieldKind::Asset { .. })
+            })
+        {
+            return self
+                .apply_asset_drop(tree, store, widgets, targets, history, catalog, action)
+                .map(Some);
+        }
+        let source = match action {
+            UiAction::Trigger { source, .. } | UiAction::SetPath { source, .. } => *source,
+            _ => return Ok(None),
+        };
+        let Some(selection) = &self.selection else {
+            return Ok(None);
+        };
+        let Some(index) = selection
+            .asset_controls
+            .get(&source)
+            .copied()
+            .or_else(|| self.editors.get(&source).map(|&(index, _)| index))
+        else {
+            return Ok(None);
+        };
+        let Some(asset) = &selection.row_paths[index].asset else {
+            return Ok(None);
+        };
+        let field = &self.fields[index];
+        let open = asset.is_open(store);
+        match action {
+            UiAction::SetPath { path, .. } if source == asset.search && *path == asset.query => {
+                if open {
+                    let before = store.get(asset.query).cloned();
+                    let _ = store.route_action(tree.id(), action.clone());
+                    if store.get(asset.query) != before.as_ref() {
+                        refresh_asset_results(store, asset, &field.meta, catalog);
+                    }
+                }
+            }
+            UiAction::SetPath {
+                path,
+                mode: EditMode::Absolute(Value::Bool(false)),
+                phase: EditPhase::Commit,
+                ..
+            } if source == asset.panel && *path == asset.open => asset.close(store),
+            UiAction::Trigger { action: id, .. }
+                if field.editors.first() == Some(&source)
+                    && store.action_interner().resolve(*id) == Some(ASSET_CHOOSE_ACTION)
+                    && selection.mount.event_action(source, &EventKind::Click) == Some(*id) =>
+            {
+                if open {
+                    asset.close(store);
+                } else if selection.edit.owner().is_none()
+                    && selection.ids.iter().all(|&id| {
+                        targets.resolve(id).is_some_and(|object| {
+                            object.read_only_reason(&field.meta.path).is_none()
+                        })
+                    })
+                {
+                    let _ = store.set(asset.query, "".into());
+                    refresh_asset_results(store, asset, &field.meta, catalog);
+                    let _ = store.set(asset.open, Value::Bool(true));
+                }
+            }
+            UiAction::Trigger { .. } if source == asset.results || source == asset.clear => {
+                if open
+                    && let Some(assignment) = AssetPicker::assignment(store, action)
+                    && match assignment {
+                        AssetAssignment::Set(id) => {
+                            source == asset.results
+                                && widgets
+                                    .tree_model(source)
+                                    .is_some_and(|model| model.row(&id.0.to_string()).is_some())
+                        }
+                        AssetAssignment::Clear => source == asset.clear,
+                    }
+                {
+                    let changed = self.assign_asset_at(
+                        tree, store, widgets, targets, history, catalog, index, assignment,
+                    )?;
+                    if !changed
+                        && let Some(asset) = self
+                            .selection
+                            .as_ref()
+                            .and_then(|selection| selection.row_paths[index].asset.as_ref())
+                        && asset.is_open(store)
+                    {
+                        refresh_asset_results(store, asset, &self.fields[index].meta, catalog);
+                    }
+                    return Ok(Some(changed));
+                }
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(false))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routes reflected actions with the presenting view and live asset catalog"
+    )]
     fn handle_target_action<T: From<InspectorEdit>>(
         &mut self,
         tree: &mut UiTree,
@@ -450,6 +894,7 @@ impl BuiltInspector {
         widgets: &mut Widgets,
         targets: &mut dyn InspectTarget,
         history: &mut EditHistory<T>,
+        catalog: Option<&AssetCatalog>,
         action: UiAction,
     ) -> Result<Option<InspectorAction>, InspectorError> {
         let selection = self.selection.as_mut().ok_or(InspectorError::NoSelection)?;
@@ -474,7 +919,8 @@ impl BuiltInspector {
                 return Ok(None);
             }
             let row = &selection.rows[index];
-            let Some(edit) = customization_edit(targets, &selection.ids, row, kind)? else {
+            let Some(edit) = customization_edit(targets, &selection.ids, row, kind, catalog)?
+            else {
                 return Ok(None);
             };
             let verb = if matches!(kind, SnapshotKind::Override) {
@@ -483,7 +929,7 @@ impl BuiltInspector {
                 "Keyframe"
             };
             record(history, &row.meta, verb, edit);
-            self.refresh_targets(tree, store, widgets, targets)?;
+            self.refresh_selection(tree, store, widgets, targets, catalog)?;
             return Ok(Some(InspectorAction::BatchApplied(action)));
         }
         let UiAction::SetPath {
@@ -512,12 +958,13 @@ impl BuiltInspector {
         if row.presence {
             if let (EditPhase::Commit, EditMode::Absolute(Value::Bool(present))) = (phase, mode) {
                 let name = row.meta.path.clone();
-                let edited = self.edit_collection(
+                let edited = self.edit_selection_collection(
                     tree,
                     store,
                     widgets,
                     targets,
                     history,
+                    catalog,
                     &name,
                     CollectionEdit::SetPresent(*present),
                 )?;
@@ -584,6 +1031,24 @@ impl BuiltInspector {
         path: &str,
         edit: CollectionEdit,
     ) -> Result<bool, InspectorError> {
+        self.edit_selection_collection(tree, store, widgets, targets, history, None, path, edit)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records catalog identities for routed collection edits"
+    )]
+    fn edit_selection_collection<T: From<InspectorEdit>>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        targets: &mut dyn InspectTarget,
+        history: &mut EditHistory<T>,
+        catalog: Option<&AssetCatalog>,
+        path: &str,
+        edit: CollectionEdit,
+    ) -> Result<bool, InspectorError> {
         let selection = self.selection.as_ref().ok_or(InspectorError::NoSelection)?;
         let (kind, snapshot, verb) = match edit {
             CollectionEdit::SetPresent(_) => (
@@ -613,6 +1078,7 @@ impl BuiltInspector {
         };
         let changed = command.changed();
         if changed {
+            let command = command.with_recorded_assets(targets, catalog);
             history.push_with(
                 format_smolstr!("{verb} {path}"),
                 [command.into()],
@@ -620,7 +1086,7 @@ impl BuiltInspector {
                 true,
             );
         }
-        self.refresh_targets(tree, store, widgets, targets)?;
+        self.refresh_selection(tree, store, widgets, targets, catalog)?;
         Ok(changed)
     }
 
@@ -852,7 +1318,7 @@ impl Selection {
                 }
             });
             let command = field_command(field, axis, &self.ids, &current, requested);
-            InspectorEdit::accepted(command.apply_request(targets))
+            InspectorEdit::accepted(command.apply_request(targets, None))
         });
         let Some(values) = field_states(targets, &self.ids, path) else {
             self.cancel_field(targets, field, owner, axis)?;
@@ -1018,6 +1484,20 @@ fn field_states(
         .collect()
 }
 
+fn refresh_asset_results(
+    store: &mut DataStore,
+    asset: &rows::AssetRow,
+    field: &FieldMeta,
+    catalog: &AssetCatalog,
+) {
+    let query = store
+        .get(asset.query)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let rows = AssetPicker::rows(catalog, &field.kind, query);
+    let _ = store.set(asset.rows, rows);
+}
+
 fn live_targets<'a>(targets: &'a dyn InspectTarget, ids: &[TargetId]) -> Vec<&'a dyn UiReflect> {
     ids.iter().filter_map(|&id| targets.resolve(id)).collect()
 }
@@ -1027,6 +1507,7 @@ fn customization_edit(
     ids: &[TargetId],
     row: &Row,
     kind: SnapshotKind,
+    catalog: Option<&AssetCatalog>,
 ) -> Result<Option<InspectorEdit>, InspectorReplayError> {
     if row.meta.read_only || row.presence {
         return Ok(None);
@@ -1069,11 +1550,15 @@ fn customization_edit(
             .zip(before.into_iter().zip(after))
             .map(|(id, (before, after))| (id, before, after)),
     );
-    let applied = command.changed()
-        && InspectorEdit::accepted(InspectorEdit::try_redo(
-            std::slice::from_ref(&command),
-            targets,
-        ))?;
+    if !command.changed() {
+        return Ok(None);
+    }
+    let command = command.with_recorded_assets(targets, catalog);
+    let edits = std::slice::from_ref(&command);
+    let applied = InspectorEdit::accepted(match catalog {
+        Some(catalog) => InspectorEdit::try_redo_with_assets(edits, targets, catalog),
+        None => InspectorEdit::try_redo(edits, targets),
+    })?;
     Ok(applied.then_some(command))
 }
 

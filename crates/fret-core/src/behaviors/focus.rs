@@ -478,10 +478,25 @@ impl UiTree {
             let scope = trap.unwrap_or(root);
             (scope, self.focused_in(scope, seat), trap.is_some())
         };
-        pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool = {
-            let (scope, current, trap) = self.navigation(root, SeatId::PRIMARY);
-            self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, SeatId::PRIMARY, &|id| self.can_interact_in(root, id, Interaction::Focus))) || trap
-        };
+    }
+    pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
+        let seat = SeatId::PRIMARY;
+        let (scope, mut current, trap) = self.navigation(root, seat);
+        let eligible = |id| self.can_interact_in(root, id, Interaction::Focus);
+        if !trap && let Some(popover) = self.top_popover(root, self.focused_for_seat(seat)) {
+            let inside = self.focused_in(popover, seat);
+            if let Some(next) =
+                self.tab_candidate(popover, inside, backwards, false, seat, &eligible)
+            {
+                return self.navigate_to(root, seat, Some(next));
+            }
+            current = self
+                .layers
+                .return_target(popover, seat)
+                .filter(|&id| self.is_within(id, scope));
+        }
+        let next = self.tab_candidate(scope, current, backwards, trap, seat, &eligible);
+        self.navigate_to(root, seat, next) || trap
     }
     fn nearest_focus(
         &self,

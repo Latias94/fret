@@ -295,9 +295,27 @@ impl UiTree {
         payload: Option<DragPayload>,
         owner: Option<Weak<()>>,
     ) {
-        if let Some(payload) = payload
-            .filter(|payload| payload.kind != DragKindId::EXTERNAL_FILES && self.kind(id).is_some())
+        let payload = payload.filter(|payload| {
+            payload.kind != DragKindId::EXTERNAL_FILES && self.kind(id).is_some()
+        });
+        if payload.is_none()
+            && owner.is_some()
+            && self
+                .input
+                .drag_sources
+                .get(&id)
+                .is_none_or(|source| !same_owner(&source.owner, &owner))
         {
+            return;
+        }
+        if self
+            .drag_session()
+            .and_then(|drag| self.local_drag_source(drag))
+            == Some(id)
+        {
+            self.cancel_drag();
+        }
+        if let Some(payload) = payload {
             if let Some(source) = self.input.drag_sources.get_mut(&id) {
                 source.payload = payload;
                 source.lifetime = None;
@@ -316,22 +334,6 @@ impl UiTree {
                 );
             }
         } else {
-            if owner.is_some()
-                && self
-                    .input
-                    .drag_sources
-                    .get(&id)
-                    .is_none_or(|source| !same_owner(&source.owner, &owner))
-            {
-                return;
-            }
-            if self
-                .drag_session()
-                .and_then(|drag| self.local_drag_source(drag))
-                == Some(id)
-            {
-                self.cancel_drag();
-            }
             self.input.drag_sources.remove(&id);
         }
     }

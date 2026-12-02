@@ -1,0 +1,36 @@
+import "context_menu.fret"
+
+style ".studio-menu-bar" {
+    min-height $control.height
+    align-items center
+    flex-shrink 0
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.elevated
+    border-bottom-width 1
+    border-color $border.subtle
+}
+style ".studio-menu-bar-label" {
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.primary
+    wrap #false
+    pointer-filter ignore-tree
+}
+
+export template "MenuBar" {
+    param label "Main menu"
+    param group "studio-menu-bar"
+    param menus #null
+    param on_select #null
+
+    box id=menu-bar part=menu-bar class=studio-menu-bar role=group aria-label="{label}" ...rest {
+        for id=menus item=menu in="{menus}" key=id {
+            use "ContextMenu" id=top-menu label="{menu.label}" items="{menu.items}" on_select="{on_select}" menu-group="{group}" {
+                slot trigger {
+                    text id=menu-caption class=studio-menu-bar-label value="{menu.label}"
+                }
+            }
+        }
+    }
+}

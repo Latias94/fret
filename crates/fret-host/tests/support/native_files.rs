@@ -10,7 +10,7 @@ use fret_widgets::Widgets;
 
 use super::FileDrag;
 use crate::dock::SurfaceId;
-use crate::session::input::{refresh_input_layout, surface_input};
+use crate::session::input::surface_input;
 use crate::session::{HostApp, HostedSurface, SurfaceCoordinates, frame_input};
 
 fn file_drop_surface() -> (HostedSurface, NodeId) {
@@ -55,7 +55,8 @@ fn dispatch(
     impl HostApp for App {}
 
     let input = frame_input(ui.root, metrics.surface(), 0.0);
-    refresh_input_layout(ui, &event, SurfaceId::ROOT, input, &mut App).unwrap();
+    ui.prepare_input_layout(SurfaceId::ROOT, &event, input, &mut App)
+        .unwrap();
     surface_input(ui, &event, |_| {
         panic!("a file drag must never use the clipboard")
     })

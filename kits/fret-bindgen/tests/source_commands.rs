@@ -71,5 +71,35 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
             .as_object()
             .map_or(0, |group| group.values().map(count).sum())
     }
-    assert_eq!(count(&tokens), 89);
+    assert_eq!(count(&tokens["app"]), 43);
+    let studio = tokens["studio"].as_object().unwrap();
+    let palette: usize = studio
+        .iter()
+        .filter(|(name, _)| name.as_str() != "icons")
+        .map(|(_, group)| count(group))
+        .sum();
+    assert_eq!(palette, 48);
+    let icons = count(&studio["icons"]);
+    assert!(
+        icons >= 58,
+        "expected at least 58 Studio icon tokens, got {icons}"
+    );
+    assert_eq!(studio["icons"]["icon"]["check"]["$type"], "string");
+    let icon_catalog: serde_json::Value = serde_json::from_str(&fret(&[
+        "tokens",
+        "fret-to-dtcg",
+        "@fret-ui/icons/index.fret",
+        "--builtin",
+    ]))
+    .unwrap();
+    assert_eq!(studio["icons"], icon_catalog);
+    assert_eq!(count(&tokens), 43 + 48 + icons);
+    assert_eq!(
+        tokens["studio"]["shadow"]["overlay"]["$value"]["alpha"],
+        0.6
+    );
+    assert_eq!(
+        tokens["studio"]["status"]["info-tint"]["$value"]["hex"],
+        "#253b59"
+    );
 }
