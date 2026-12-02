@@ -98,6 +98,7 @@ pub(super) fn color_attachment(
 pub(super) fn totals(stats: FrameStats) -> Gpu {
     Gpu {
         draw_calls: stats.draw_calls,
+        instance_upload_bytes: stats.instance_upload_bytes,
         uploaded_bytes: stats.instance_upload_bytes + stats.atlas_upload_bytes,
     }
 }
@@ -270,7 +271,7 @@ fn local_update(
         );
         if !edit_text {
             assert!(
-                frame_stats.draw_calls < 10,
+                (1..=2).contains(&frame_stats.draw_calls),
                 "{} draw calls",
                 frame_stats.draw_calls
             );
@@ -338,6 +339,7 @@ impl ScrollTarget {
         };
         let mut total = Gpu {
             draw_calls: 0,
+            instance_upload_bytes: 0,
             uploaded_bytes: 0,
         };
         for (state, list) in self.states.iter_mut().zip(lists) {
@@ -347,6 +349,7 @@ impl ScrollTarget {
                 .expect("prepare scrolling pane");
             let gpu = totals(stats);
             total.draw_calls += gpu.draw_calls;
+            total.instance_upload_bytes += gpu.instance_upload_bytes;
             total.uploaded_bytes += gpu.uploaded_bytes;
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());

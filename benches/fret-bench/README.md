@@ -6,15 +6,17 @@ bench lockfile. egui 0.37 requires Rust 1.95 or newer. Fret uses a native wgpu a
 interpreter for B1–B7 and rasterizes B1–B5 in software. The isolated lockfile pins the measured versions.
 
 ```bash
-python3 benches/fret-bench/run.py --samples 128 --warmup 16 --jobs 4
+python3 benches/fret-bench/run.py --framework fret --samples 128 --warmup 16 --jobs 4
 ```
 
 The command runs one executable at a time, with a fresh process for each workload. It writes
 [`RESULTS.json`](RESULTS.json) and [`RESULTS.md`](RESULTS.md) using the verbatim scope emitted by
-each executable. For a quicker smoke run:
+each executable. Sign-off requires all seven workloads, the full sample count, and GPU draws for
+Fret B1, B2, and B4. Use `--allow-skips` for exploratory comparisons with reported skips or
+CPU-only Fret B4 results. For a quicker smoke run:
 
 ```bash
-python3 benches/fret-bench/run.py --reuse --framework egui --samples 4 --output target/egui-smoke
+python3 benches/fret-bench/run.py --reuse --framework egui --allow-skips --samples 4 --output target/egui-smoke
 ```
 
 | Case | Operation |
@@ -33,9 +35,13 @@ workload process after the last sample. Compare timings with their reported phas
 
 GPU columns report the maximum per sample for Fret B1, B2, and B4 when a native adapter is available.
 Draws come from the prepared renderer batches. Upload bytes sum instance and atlas uploads and
-exclude uniforms. A dash marks an unavailable counter. Fret B1 checks zero Rust allocations
-through staging after warmup. Render-pass recording, submission and the synchronous GPU wait
-are outside that check and the timing window.
+exclude uniforms. The JSON also records instance uploads separately. A dash marks an unavailable
+counter. Fret B1 requires one or two GPU draws, at most 736,144 instance upload bytes, and zero Rust
+allocations through staging after warmup. Replay applies the same cap to total uploads when an
+older archive only records the combined counter.
+Render-pass recording, submission and the synchronous GPU wait are outside the allocation
+check and timing window. Fret B3 checks the exact visible DrawList command count and zero
+Rust allocations after warmup through CPU selector flush, layout and draw extraction.
 
 Fret B4 checks that the node pool stays fixed after the first iteration. Its timing includes
 windowing, layout, extraction, and a synchronous offscreen submit and GPU wait when available.
@@ -53,13 +59,12 @@ with incremental compilation disabled. A separate untimed build enables Cargo in
 compilation before timing an edit to the one-line revision constant in each executable's JSON output.
 B7 measures runtime authoring and UI update latency independently of the Rust build timings.
 
-The runner writes both reports from one measurement set. Replay the saved measurements to
-check that both reports regenerate byte for byte. Fresh samples reflect timing and RSS variation.
+The runner writes both reports from one measurement set. The archived cross-framework run
+includes reported skips. Replaying it adds the non-sign-off marker to both reports.
+Fresh samples reflect timing and RSS variation.
 
 ```bash
-python3 benches/fret-bench/run.py --replay benches/fret-bench/RESULTS.json --output target/fret-bench-replay
-cmp benches/fret-bench/RESULTS.json target/fret-bench-replay.json
-cmp benches/fret-bench/RESULTS.md target/fret-bench-replay.md
+python3 benches/fret-bench/run.py --allow-skips --replay benches/fret-bench/RESULTS.json --output target/fret-bench-replay
 ```
 
 B6 uses the same 333 chained diamonds and alternates seeds `1` and `0` for Fret and Slint. Each

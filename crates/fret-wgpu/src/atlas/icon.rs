@@ -45,6 +45,7 @@ impl GlyphAtlas {
         let tile = match self.icons.get(&key).copied() {
             Some(tile) => tile,
             None => {
+                self.rasterizations += 1;
                 if !self.icon_rasterizer.render(icon, size, &mut self.scratch) {
                     return Ok(None);
                 }

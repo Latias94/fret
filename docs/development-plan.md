@@ -35,7 +35,7 @@ Prompt template:
 | **`F3`** | `[DONE]` | `fret-core`, `fret-widgets`, `fret-data`, `fret-host`, `registries/fret-ui-app` | `PlacementTarget`/`PlacementSize`, entity-bound `hide_when_detached`, atomic `DismissAttempt` + modal gesture consumption, `pointer-filter`, multi-seat gamepad `nav-*`/`nav-trap`/cues/timeline markers, zero-alloc `CustomMaterial` `material-param.*` animation interpolation, viewport-pinned overlay `ScrollBar` (`ScrollArea`), `Slider` thumb focus mirror, Tooltip warm-group, `Viewport(Option<TextureId>)` 2D canvas, `MenuBar` hover-switching, read-only `TextInput` copy |
 | **`F4`** | `[DONE]` | `fret-core`, `fret-data`, `fret-host`, `kits/fret-bindgen`, `kits/fret-table`, `kits/fret-grid`, `kits/fret-ui-assets`, `tools/check_package.py` | Shared `@org/pkg` package-root table + bundle-ready zero-I/O `kits/fret-ui-assets` (`BuiltinAssetProvider` + `@fret-ui/icons`), file-scoped private styles (`export style`/`template`) + optional typed `param`/`state` + `fret check` (`--schema-json`) + W3C DTCG 2025.10 JSON <-> `.fret` converter + shared tag table, single-winner `...rest` + `(base_path, Option<channel>)` Vec channels, hierarchical instance local `state` + atomic staged `set`/`emit` with `(SeatId, SurfaceId, TransactionId)`, mount-scoped `.fret` keymaps + pre-open-context Command Registry, `L10nRequest` |
 | **`F5`** | `[DONE]` | `fret-core`, `fret-data`, `fret-widgets`, `fret-a11y`, `fret-host`, `registries/fret-ui-studio`, `crates/fret-host/examples/editor/` | Official `@fret-ui/studio` `PropertyRow` + document-owned ID-tracked `EditHistory` (`BuiltInspector`), unified 10k flat-virtualized `TreeOutliner` (model-driven hierarchy/AccessKit/drop-cycle guard + bounded pins), `ScrubNumber` polish, `ContextMenu`, `SplitPanel`, true sRGB 2D SV `ColorPickerPopover`, typed cross-window `AssetPickerPopover`, `MenuBar`, `Breadcrumb`, `IconButton`/`ToggleButton`, cold-start versioned `WorkspaceLayout`, Studio HC theme |
-| **`F6`** | `[READY]` | `registries/fret-ui-app`, `registries/fret-ui-studio`, `kits/fret-test`, `benches/fret-bench`, `crates/fret-wgpu/benches/`, `crates/fret-host/examples/{gallery.rs,live_hud/}`, `docs/` | Linear-light WCAG 3:1 light borders (`#888888`), 4-tier elevation & 8-state micro-interaction polish across full catalog + 10 pure-`.fret` staples (`SegmentedControl`, `RadioGroup`, `Combobox`, `SearchInput`, `ProgressBar`/`Spinner`, `Alert`/`EmptyState`, `Kbd`/`Tag`, `ConfirmDialog`, `PasswordInput`), real Settings draft/validation/conflict, restrained motion clock, non-bypassable `B1` (`<= 2` draws)/`B3`/`local_update_10k` (`< 0.5 ms`)/10k 120 Hz (`<= 8.33 ms`) release sign-off, real WebGPU + dual-window mixed-DPI/IME + packaged `.crate` smoke |
+| **`F6`** | `[DONE]` | `registries/fret-ui-app`, `registries/fret-ui-studio`, `kits/fret-test`, `kits/fret-grid/tests/registries/`, `benches/fret-bench`, `crates/fret-wgpu/benches/`, `crates/fret-host/examples/{gallery.rs,live_hud/}`, `docs/` | Linear-light WCAG 3:1 light borders (`#888888`), 4-tier elevation & 8-state micro-interaction polish across full catalog + 10 pure-`.fret` staples (`SegmentedControl`, `RadioGroup`, `Combobox`, `SearchInput`, `ProgressBar`/`Spinner`, `Alert`/`EmptyState`, `Kbd`/`Tag`, `ConfirmDialog`, `PasswordInput`), real Settings draft/validation/conflict, restrained motion clock, 9 named-fixture Visual QA tests (`ink` probe + deterministic work budgets), and non-bypassable release sign-off gates (`B1` 1–2 draws / `0` allocs, `B3` `0` allocs, `local_update_10k` `< 0.5 ms`, 10k 120 Hz `<= 8.33 ms`, real Chromium WebGPU Reverse-Z DPR 1/2, and 12 `.crate` packaged `builtin` + FSEvents `fs_overlay` smoke). Interactive OS titlebar drag across DPI boundaries remains a manual desktop smoke check on visible macOS/Windows monitors. |
 
 ---
 
@@ -45,9 +45,28 @@ Guided by Fret's strategic anchor — **Engine-First, Asset-Driven, Hostless For
 
 | Horizon | Target | Focus & Exit Milestones |
 | --- | --- | --- |
-| **Phase 1: Trust & Ecosystem Breakout** | `v0.3` – `v0.4` | Public human line-by-line core audit sign-off (all 7 crates, zero-`unsafe`, retiring legacy `fret-render-wgpu` naming on crates.io), official `bevy_fret` RenderNode + `bevy_reflect` bridge, dual-`wgpu`-version feature strategy, `play.fret` zero-install WebGPU interactive playground, `fret-lsp` (VS Code / Zed over `fret check`), reproducible cross-framework benchmarks (`Fret` vs `egui` with/without AccessKit vs `bevy_ui`), Lighthouse #1 (3D/Spine Asset Inspector Workbench) |
-| **Phase 2: Expressiveness & AI-Native Loop** | `v0.5` – `v0.8` | Native `.wesl` shader pipeline, Rive-inspired declarative `state-machine` animation layer, `kits/fret-canvas` (`Painter2D` over `CustomMaterial`), `vello_cpu` deterministic CI fallback + `velato` (Lottie), Visual Inspector live `DataStore` mocking + `PatchOp` writeback, `fret-mcp` (`PatchOp` sandbox + AccessKit + visual self-check loop), Lighthouse #2 (`bevy_fret` RPG HUD/3D Showcase) |
+| **Phase 1: Trust & Ecosystem Breakout** | `v0.3` – `v0.4` | Public human line-by-line core audit sign-off (all 7 crates, zero-`unsafe`, retiring legacy `fret-render-wgpu` naming on crates.io), official `bevy_fret` RenderNode + `bevy_reflect` bridge, dual-`wgpu`-version feature strategy, `play.fret` zero-install WebGPU interactive playground, `fret-lsp` (VS Code / Zed over `fret check`), reproducible cross-framework benchmarks (`Fret` vs `egui` with/without AccessKit vs `bevy_ui`), Lighthouse #1 (3D/Spine Asset Inspector Workbench), [offscreen driving and contract tooling](#offscreen-driving-and-contract-tooling) |
+| **Phase 2: Expressiveness & AI-Native Loop** | `v0.5` – `v0.8` | Native `.wesl` shader pipeline, Rive-inspired declarative `state-machine` animation layer, `kits/fret-canvas` (`Painter2D` over `CustomMaterial`), `vello_cpu` deterministic CI fallback + `velato` (Lottie), Visual Inspector live `DataStore` mocking + `PatchOp` writeback, `fret-mcp` (`PatchOp` sandbox, AccessKit, offscreen visual self-check loop, and deterministic work-count budgets), [keymap and accent tooling](#keymap-and-accent-tooling), Lighthouse #2 (`bevy_fret` RPG HUD/3D Showcase) |
 | **Phase 3: Stability & Adjacent GPU Verticals** | `v1.0+` | Frozen `.fret` KDL v2 grammar, `DrawList` ABI & 7-crate API, evaluate Linebender `subduction` OS compositor integration, audio VST (`nih-plug`) and CAD/robotics 3D workbench kits |
+
+### Offscreen driving and contract tooling
+
+Phase 1 adds an optional Agent-First Offscreen Driver Harness. `fret drive` and `.fret-test`
+share one CLI and script interface over `kits/fret-test` with zero overhead in the core.
+The driver reports input routing through `blockedBy`, `moved_target` and `clipped_target`,
+and motion through `settled` and `reasons`. Add `UiSnapshot` layout diagnostics (`zeroSize`,
+`overflow`, `truncated`, `clipped`), on-demand schema lookup through `fret docs <symbol>`, and
+`perf` budgets based on deterministic work counts. Add reverse property-effectiveness contract
+tests in `schema.rs` and fold wheel deltas onto the supported axis of one-axis scroll views.
+
+### Keymap and accent tooling
+
+Phase 2 connects `fret-mcp` to the offscreen driver for the visual self-check loop in
+[ADR-0012](./adr/0012-foundation-contracts-overlays-and-local-actions.md) and adds deterministic
+work-count budgets to the same workflow.
+Unify built-in editing and navigation shortcuts with App Command bindings in one collision
+catalog and render platform-specific chords in `Kbd`. Add automated WCAG contrast checks for
+custom accents in `fret tokens`.
 
 ---
 

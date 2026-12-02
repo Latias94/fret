@@ -259,9 +259,16 @@ impl EllipsisKey {
     }
 }
 
+struct ReshapeTrace {
+    entries: Vec<LayoutKey>,
+    limit: usize,
+    overflowed: bool,
+}
+
 struct TextShaper {
     #[cfg(test)]
     shapes: usize,
+    reshapes: Option<ReshapeTrace>,
     fonts: FontContext,
     fallbacks: fallback::FontFallbacks,
     scratch: LayoutContext<Brush>,
@@ -287,6 +294,7 @@ impl TextShaper {
             font_db_rev: 0,
             #[cfg(test)]
             shapes: 0,
+            reshapes: None,
             by_face: FxHashMap::default(),
             instances: Vec::new(),
             ellipses: FxHashMap::default(),
@@ -348,16 +356,26 @@ impl TextShaper {
         id
     }
 
+    fn record_reshape(&mut self, key: LayoutKey) {
+        #[cfg(test)]
+        {
+            self.shapes += 1;
+        }
+        if let Some(reshapes) = &mut self.reshapes {
+            if reshapes.entries.len() < reshapes.limit {
+                reshapes.entries.push(key);
+            } else {
+                reshapes.overflowed = true;
+            }
+        }
+    }
+
     fn builder<'a>(
         &'a mut self,
         text: &'a str,
         style: ResolvedTextStyle<'_>,
         scale: f32,
     ) -> RangedBuilder<'a, Brush> {
-        #[cfg(test)]
-        {
-            self.shapes += 1;
-        }
         // Parley quantizes vertical metrics. Glyph advances and pen x remain fractional
         // for the renderer's quarter-pixel x masks, including at fractional surface scales.
         let mut builder = self.font_builder(text, style, scale, true);
@@ -382,7 +400,7 @@ impl TextShaper {
         builder
     }
 
-    fn prepare_ellipsis(&mut self, entry: &mut CachedTextLayout, width: WidthKey) {
+    fn prepare_ellipsis(&mut self, key: LayoutKey, entry: &mut CachedTextLayout, width: WidthKey) {
         if entry.style.text_overflow != TextOverflow::Ellipsis || entry.ellipsis.is_some() {
             return;
         }
@@ -399,8 +417,8 @@ impl TextShaper {
         }
         let style = entry.style();
         let scale = layout.scale();
-        let key = EllipsisKey::new(style, scale);
-        if let Some(ellipsis) = self.ellipses.get(&key).and_then(Weak::upgrade) {
+        let ellipsis_key = EllipsisKey::new(style, scale);
+        if let Some(ellipsis) = self.ellipses.get(&ellipsis_key).and_then(Weak::upgrade) {
             entry.ellipsis = Some(ellipsis);
             return;
         }
@@ -408,19 +426,21 @@ impl TextShaper {
             self.ellipses.retain(|_, marker| marker.strong_count() != 0);
             self.next_ellipsis_gc = (2 * self.ellipses.len()).max(64);
         }
+        self.record_reshape(key);
         let mut ellipsis = self.builder(ELLIPSIS, style, scale).build(ELLIPSIS);
         ellipsis.break_all_lines(None);
         let ellipsis = Arc::new(ellipsis);
-        self.ellipses.insert(key, Arc::downgrade(&ellipsis));
+        self.ellipses
+            .insert(ellipsis_key, Arc::downgrade(&ellipsis));
         entry.ellipsis = Some(ellipsis);
     }
 
     fn prepare<'a>(
         &mut self,
+        key: LayoutKey,
         entry: &mut CachedTextLayout,
         content: TextContent<'_>,
-        mut style: ResolvedTextStyle<'_>,
-        scale: f32,
+        (mut style, scale): (ResolvedTextStyle<'_>, f32),
         presentation: TextPresentation,
         isolates: impl FnOnce() -> Option<&'a IsolateSpans>,
     ) -> bool {
@@ -466,6 +486,7 @@ impl TextShaper {
         {
             entry.ellipsis = None;
         }
+        self.record_reshape(key);
         if let Some(layout) = Arc::get_mut(&mut entry.layout) {
             self.build(
                 layout,
@@ -701,6 +722,27 @@ impl fmt::Debug for TextLayoutCache {
 }
 
 impl TextLayoutCache {
+    /// Records up to `capacity` Parley shapes by tree and node. Disabled by default.
+    /// Placeholder and newly shaped ellipsis runs are attributed to the requesting node.
+    pub fn track_reshapes(&mut self, capacity: usize) {
+        self.shaper.reshapes = Some(ReshapeTrace {
+            entries: Vec::with_capacity(capacity),
+            limit: capacity,
+            overflowed: false,
+        });
+    }
+
+    /// Drains the recorded shapes and reports whether the trace dropped any entries.
+    pub fn drain_reshapes(&mut self) -> (impl Iterator<Item = (TreeId, NodeId)> + '_, bool) {
+        let trace = self.shaper.reshapes.as_mut();
+        let mut overflowed = false;
+        let entries = trace.map(|trace| {
+            overflowed = std::mem::take(&mut trace.overflowed);
+            trace.entries.drain(..)
+        });
+        (entries.into_iter().flatten(), overflowed)
+    }
+
     /// Loads native fonts when the `system-fonts` Cargo feature is enabled.
     #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
     pub fn with_system_fonts() -> Self {
@@ -875,17 +917,17 @@ impl TextLayoutCache {
         let (bounds, style) = tree.text_layout_inputs(id);
         let entry = self.entries.begin(key);
         self.shaper.prepare(
+            key,
             entry,
             content,
-            style,
-            scale,
+            (style, scale),
             tree.text_presentation(id),
             || self.trees.get(&key.0)?.isolates.get(&key.1),
         );
         let width = entry.width_key(Some(bounds.width), entry.layout.scale());
         self.shaper.reflow(entry, width);
         if for_inline_boxes && entry.rich.is_some() && tree.text_edit(id).is_none() {
-            self.shaper.prepare_ellipsis(entry, width);
+            self.shaper.prepare_ellipsis(key, entry, width);
         }
         Some((self.entries.finish(key), bounds))
     }
@@ -1151,7 +1193,7 @@ impl TextLayoutCache {
         };
         let entry = entries.begin(key);
         self.shaper
-            .prepare(entry, content, style, scale, presentation, || {
+            .prepare(key, entry, content, (style, scale), presentation, || {
                 if placeholder {
                     None
                 } else {
@@ -1215,15 +1257,15 @@ impl TextLayoutCache {
             &mut self.entries
         };
         let entry = entries.begin(key);
-        let reshaped = self
-            .shaper
-            .prepare(entry, content, style, scale, presentation, || {
-                if placeholder {
-                    None
-                } else {
-                    self.trees.get(&key.0)?.isolates.get(&key.1)
-                }
-            });
+        let reshaped =
+            self.shaper
+                .prepare(key, entry, content, (style, scale), presentation, || {
+                    if placeholder {
+                        None
+                    } else {
+                        self.trees.get(&key.0)?.isolates.get(&key.1)
+                    }
+                });
         let scale = entry.layout.scale();
         let width = entry.width_key(max_width, scale);
         let preserve_text = purpose == ShapePurpose::Edit
@@ -1238,7 +1280,7 @@ impl TextLayoutCache {
             return entries.finish(key);
         }
         if !preserve_text {
-            self.shaper.prepare_ellipsis(entry, width);
+            self.shaper.prepare_ellipsis(key, entry, width);
         }
         entry.glyphs.clear();
         entry.runs.clear();

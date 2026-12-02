@@ -207,6 +207,7 @@ impl WgpuUiRenderer {
         }) {
             frame.surface = surface;
             state.last_stats.instance_upload_bytes = 0;
+            state.last_stats.atlas_rasterizations = 0;
             state.last_stats.atlas_upload_bytes = 0;
             return Ok(state.last_stats);
         }
@@ -308,6 +309,7 @@ impl WgpuUiRenderer {
         }
         pass.unresolved_font = unresolved_font.get();
         stats.instance_upload_bytes = size + clips.len() as u64;
+        stats.atlas_rasterizations = self.atlas.rasterizations;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
         self.pipelines
             .entry(target)

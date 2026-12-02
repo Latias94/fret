@@ -493,6 +493,41 @@ fn viewport_changes_refresh_retained_paint() {
 }
 
 #[test]
+fn text_reshape_tracking_is_opt_in_and_flags_truncated_samples() {
+    let source = r#"
+        template Test {
+            box {
+                text "A" id=first
+                text "B" id=second
+            }
+        }
+    "#;
+    let mut ui =
+        FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.reshaped_nodes().is_empty());
+    assert!(!ui.reshape_tracking_overflowed());
+
+    ui.track_text_reshapes(1);
+    for label in ["first", "second"] {
+        let id = ui.tree.find_by_key(ui.root(), label).unwrap();
+        assert!(
+            ui.tree
+                .node_mut(id)
+                .unwrap()
+                .apply_property("value", &"Different".into())
+        );
+    }
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.reshaped_nodes().len(), 1);
+    assert!(ui.reshape_tracking_overflowed());
+
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.reshaped_nodes().is_empty());
+    assert!(!ui.reshape_tracking_overflowed());
+}
+
+#[test]
 fn env_is_available_at_mount_and_tracks_logical_viewport_and_dpi() {
     let source = r#"
         template "Test" {

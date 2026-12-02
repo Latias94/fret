@@ -21,6 +21,7 @@ thiserror.workspace = true
 fret-bindgen = { path = "../fret-bindgen" }
 fret-table = { path = "../fret-table" }
 fret-test = { workspace = true, default-features = false, features = ["widgets"] }
+swash = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 fret-host = { path = "../../crates/fret-host", default-features = false }

@@ -131,6 +131,7 @@ pub(crate) struct GlyphAtlas {
     collect_pages: Arc<AtomicBool>,
     serial: u64,
     revision: u64,
+    pub(crate) rasterizations: u32,
     scaler: ScaleContext,
     scaler_scope: FontScope,
     scaler_epoch: u64,
@@ -163,6 +164,7 @@ impl GlyphAtlas {
             collect_pages: Arc::default(),
             serial: 0,
             revision: 0,
+            rasterizations: 0,
             scaler: ScaleContext::new(),
             scaler_scope: FontScope::new(0, 0),
             scaler_epoch: 0,
@@ -174,6 +176,7 @@ impl GlyphAtlas {
 
     pub fn begin_frame(&mut self) {
         self.serial += 1;
+        self.rasterizations = 0;
     }
 
     pub fn clear(&mut self) {
@@ -433,6 +436,7 @@ impl GlyphAtlas {
         }
         let x = f32::from(variant.subpixel_x) * 0.25 / restore_scale;
         self.scratch.clear();
+        self.rasterizations += 1;
         let rendered = render
             .offset(Vector::new(x, 0.0))
             .embolden(bold)

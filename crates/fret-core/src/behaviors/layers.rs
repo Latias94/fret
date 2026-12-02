@@ -237,9 +237,12 @@ impl UiTree {
     }
 
     /// Opens a layer and saves each affected seat's focus and input surface.
+    /// An exiting layer reopens with its entrance seeded from the interrupted exit.
     pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
         let id = layer.root;
-        if self.layers.contains(id) {
+        let reopening =
+            self.layers.contains(id) && self.pseudo_state(id).contains(PseudoState::EXITING);
+        if self.layers.contains(id) && !reopening {
             return if self.layers.surface(id) == Some(surface)
                 && self.layers.layer(id) == Some(layer)
             {
@@ -249,6 +252,9 @@ impl UiTree {
             };
         }
         let menu_group = self.validate_layer(surface, layer)?;
+        if reopening {
+            self.close_exiting_layer_for_reopen(id);
+        }
         let position = layer.position();
         if let Some(parent) = layer.parent_layer {
             let sibling = self

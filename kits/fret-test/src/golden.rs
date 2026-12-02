@@ -15,9 +15,10 @@ use std::{
     time::Duration,
 };
 
-use fret_render::MaterialId;
+use fret_render::{Color, MaterialId, Rect};
 use fret_wgpu::{
-    FrameStats, MaterialDesc, PassTargetKey, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
+    FrameStats, MaterialDesc, PassTargetKey, UiPassState, WgpuUiRenderer,
+    renderer::QUAD_SHADER_PRELUDE,
 };
 use thiserror::Error;
 
@@ -133,6 +134,7 @@ impl RgbaImage {
         &self.bytes
     }
 
+    /// Reads the stored sRGB RGBA bytes at an integer physical pixel coordinate.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         let [width, height] = self.size;
         if x >= width || y >= height {
@@ -140,6 +142,38 @@ impl RgbaImage {
         }
         let start = (y as usize * width as usize + x as usize) * 4;
         self.bytes.get(start..start + 4)?.try_into().ok()
+    }
+
+    /// Returns the tight bounds of pixels whose RGBA differs from `background` by more
+    /// than `tolerance` in any channel. Both rectangles use physical pixel coordinates.
+    /// Only pixels with centers inside the half-open search rectangle are considered.
+    pub fn ink_bounds(&self, rect: Rect, background: [u8; 4], tolerance: u8) -> Option<Rect> {
+        let [width, height] = self.size;
+        let rect = rect.intersection(Rect::new(0.0, 0.0, width as f32, height as f32))?;
+        let edge = |value: f32| (value - 0.5).ceil() as u32;
+        let mut min = [width, height];
+        let mut max = [0, 0];
+        for y in edge(rect.y)..edge(rect.y + rect.height) {
+            for x in edge(rect.x)..edge(rect.x + rect.width) {
+                let pixel = self.pixel(x, y)?;
+                if pixel
+                    .into_iter()
+                    .zip(background)
+                    .any(|(a, b)| a.abs_diff(b) > tolerance)
+                {
+                    min = [min[0].min(x), min[1].min(y)];
+                    max = [max[0].max(x + 1), max[1].max(y + 1)];
+                }
+            }
+        }
+        (min[0] < max[0] && min[1] < max[1]).then(|| {
+            Rect::new(
+                min[0] as f32,
+                min[1] as f32,
+                (max[0] - min[0]) as f32,
+                (max[1] - min[1]) as f32,
+            )
+        })
     }
 
     /// Reads an RGBA8 PNG tagged with Fret's sRGB profile or an explicit sRGB chunk.
@@ -181,18 +215,47 @@ impl RgbaImage {
     }
 }
 
+/// WCAG 2.1 contrast between two sRGB colors. Sample pixels after compositing over
+/// their intended backgrounds. Alpha is ignored in the relative luminance calculation.
+pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let luminance = |[r, g, b, a]: [u8; 4]| {
+        let color = Color::from_srgb8(r, g, b, a);
+        0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 #[derive(Debug)]
 pub struct Capture {
     pub image: RgbaImage,
     pub stats: FrameStats,
+    logical_size: [f32; 2],
 }
 
-/// Reuses one device and renderer across fixture captures.
+impl Capture {
+    /// Reads the pixel containing a point inside the captured logical viewport.
+    pub fn pixel_at_logical(&self, point: [f32; 2]) -> Option<[u8; 4]> {
+        let coordinate = |axis: usize| {
+            let extent = self.logical_size[axis];
+            let pixels = self.image.size[axis];
+            if pixels == 0 || !extent.is_finite() || !(0.0..extent).contains(&point[axis]) {
+                return None;
+            }
+            let scale = pixels as f32 / extent;
+            Some(((point[axis] * scale) as u32).min(pixels - 1))
+        };
+        self.image.pixel(coordinate(0)?, coordinate(1)?)
+    }
+}
+
+/// Reuses a device, renderer, and prepared pass state across fixture captures.
 #[derive(Debug)]
 pub struct GoldenRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: WgpuUiRenderer,
+    state: UiPassState,
 }
 
 impl GoldenRenderer {
@@ -201,10 +264,13 @@ impl GoldenRenderer {
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         let renderer = WgpuUiRenderer::new(&device, &adapter)?;
+        let mut state = renderer.create_pass_state();
+        state.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
         Ok(Self {
             device,
             queue,
             renderer,
+            state,
         })
     }
 
@@ -319,10 +385,8 @@ impl GoldenRenderer {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        let mut state = self.renderer.create_pass_state();
-        state.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
         let stats = self.renderer.prepare_with_resolver(
-            &mut state,
+            &mut self.state,
             &self.queue,
             tester.draw_list(),
             TARGET,
@@ -331,7 +395,7 @@ impl GoldenRenderer {
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.renderer.prepare_layers(
-            &mut state,
+            &mut self.state,
             &mut encoder,
             [width, height],
             fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
@@ -350,7 +414,7 @@ impl GoldenRenderer {
                 ..Default::default()
             });
             self.renderer.render_screen(
-                &state,
+                &self.state,
                 &mut fret_wgpu::UiRenderPass::new(&mut pass, [width, height]),
             )?;
         }
@@ -394,6 +458,7 @@ impl GoldenRenderer {
         Ok(Capture {
             image: RgbaImage { size, bytes },
             stats,
+            logical_size: logical,
         })
     }
 }
@@ -508,6 +573,67 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn pixel_probes_respect_scale_clipping_and_channel_tolerance() {
+        let background = [80, 80, 80, 255];
+        let mut pixels = [background; 12];
+        pixels[5] = [80, 80, 86, 255];
+        pixels[6] = [80, 80, 80, 249];
+        pixels[11] = [80, 80, 84, 255];
+        let image = RgbaImage {
+            size: [4, 3],
+            bytes: pixels.into_iter().flatten().collect(),
+        };
+        assert_eq!(
+            image.ink_bounds(Rect::new(-1.0, 0.0, 6.0, 4.0), background, 4),
+            Some(Rect::new(1.0, 1.0, 2.0, 1.0))
+        );
+        assert_eq!(
+            image.ink_bounds(Rect::new(1.6, 1.0, 0.8, 1.0), background, 0),
+            None
+        );
+        assert_eq!(
+            image.ink_bounds(Rect::new(0.0, 0.0, 4.0, 3.0), background, 6),
+            None
+        );
+        let capture = Capture {
+            image,
+            stats: FrameStats::default(),
+            logical_size: [2.0, 1.5],
+        };
+        assert_eq!(capture.pixel_at_logical([0.75, 0.75]), Some(pixels[5]));
+        assert_eq!(capture.pixel_at_logical([-0.1, 0.0]), None);
+        assert_eq!(capture.pixel_at_logical([2.0, 0.0]), None);
+        assert_eq!(capture.pixel_at_logical([f32::NAN, 0.0]), None);
+    }
+
+    #[test]
+    fn fractional_dpi_uses_each_actual_pixel_extent() {
+        let size = [126, 128]; // 101 × 102 logical pixels at 1.25×, rounded per axis.
+        let mut bytes = vec![0; (size[0] * size[1] * 4) as usize];
+        let last_pixel = [20, 40, 60, 255];
+        bytes
+            .last_chunk_mut::<4>()
+            .unwrap()
+            .copy_from_slice(&last_pixel);
+        let capture = Capture {
+            image: RgbaImage { size, bytes },
+            stats: FrameStats::default(),
+            logical_size: [101.0, 102.0],
+        };
+        assert_eq!(capture.pixel_at_logical([100.9, 101.9]), Some(last_pixel));
+        assert_eq!(capture.pixel_at_logical([101.0, 101.9]), None);
+        assert_eq!(capture.pixel_at_logical([100.9, 102.0]), None);
+    }
+
+    #[test]
+    fn contrast_uses_decoded_srgb_luminance() {
+        let white = [255; 4];
+        assert!((contrast_ratio(white, [0, 0, 0, 255]) - 21.0).abs() < 0.001);
+        assert!((contrast_ratio([136, 136, 136, 255], white) - 3.5449).abs() < 0.001);
+        assert_eq!(contrast_ratio(white, white), 1.0);
+    }
 
     #[test]
     fn encodes_an_icc_profile_and_accepts_legacy_srgb_fixtures() {

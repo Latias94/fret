@@ -14,7 +14,7 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
     paint::{PaintCache, extract_draw_list_unobserved},
-    text::{Blob, GenericFamily, TextLayoutCache},
+    text::{Blob, GenericFamily, GlyphFont, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore, SurfaceEnvironment, UiBlueprint,
@@ -108,6 +108,7 @@ pub struct FretTester {
     elapsed: Duration,
     input_time_origin: f64,
     text: TextLayoutCache,
+    reshape_sample: Option<ReshapeSample>,
     paint_cache: PaintCache,
     list: DrawList,
     observed: Arc<Mutex<CoreFrameStats>>,
@@ -115,6 +116,12 @@ pub struct FretTester {
     output: Output,
     force_extract: bool,
     framed_store_revision: u64,
+}
+
+#[derive(Debug)]
+struct ReshapeSample {
+    nodes: Vec<NodeId>,
+    overflowed: bool,
 }
 
 impl FretTester {
@@ -154,6 +161,7 @@ impl FretTester {
             elapsed: Duration::ZERO,
             input_time_origin,
             text,
+            reshape_sample: None,
             paint_cache: PaintCache::new(),
             list: DrawList::new(),
             observed,
@@ -330,6 +338,35 @@ impl FretTester {
     }
     pub fn draw_list(&self) -> &DrawList {
         &self.list
+    }
+
+    /// Resolves a font ID from the current DrawList without invalidating retained paint.
+    pub fn glyph_font(&self, font_id: u32) -> Option<&GlyphFont> {
+        self.text.font(font_id)
+    }
+
+    /// Opts into tracing Parley shapes with storage reserved for `capacity` entries per pump.
+    pub fn track_text_reshapes(&mut self, capacity: usize) {
+        self.text.track_reshapes(capacity);
+        self.reshape_sample = Some(ReshapeSample {
+            nodes: Vec::with_capacity(capacity),
+            overflowed: false,
+        });
+    }
+
+    /// Recorded shapes through the last pump, in execution order. Repeated entries indicate
+    /// repeated shaping of that node. Returns an empty slice when tracking is disabled.
+    pub fn reshaped_nodes(&self) -> &[NodeId] {
+        self.reshape_sample
+            .as_ref()
+            .map_or(&[], |sample| &sample.nodes)
+    }
+
+    /// Reports whether more shapes occurred through the last pump than the trace could store.
+    pub fn reshape_tracking_overflowed(&self) -> bool {
+        self.reshape_sample
+            .as_ref()
+            .is_some_and(|sample| sample.overflowed)
     }
 
     /// Reports whether the retained frame needs a pump before it can be presented.
@@ -578,6 +615,15 @@ impl FretTester {
         };
         self.force_extract = false;
         self.framed_store_revision = self.store.value_revision();
+        if let Some(sample) = &mut self.reshape_sample {
+            let (entries, overflowed) = self.text.drain_reshapes();
+            let tree = self.tree.id();
+            sample.nodes.clear();
+            sample
+                .nodes
+                .extend(entries.filter_map(|(owner, node)| (owner == tree).then_some(node)));
+            sample.overflowed = overflowed;
+        }
         let stats = *self.observed.lock().expect("test observer");
         Ok(Frame {
             elapsed: self.elapsed,

@@ -727,24 +727,9 @@ impl MountedBlueprint {
             self.layers.insert(id, request);
             return false;
         }
-        if was_exiting {
-            tree.cancel_exit(id);
-            if let Some(animation) = self
-                .nodes
-                .get(id)
-                .and_then(|node| node.effects.as_ref())
-                .and_then(|effects| effects.animation.as_deref())
-                .cloned()
-            {
-                tree.defer_animation(
-                    id,
-                    animation,
-                    fret_core::ChangeSource::Programmatic,
-                    fret_core::SeatId::PRIMARY,
-                );
-            }
+        if !was_exiting || !matches!(request, Some(LayerRequest::Open(..))) {
+            let _ = tree.close_layer(id);
         }
-        let _ = tree.close_layer(id);
         match request {
             Some(LayerRequest::Open(surface, layer)) => {
                 if tree.open_layer(surface, layer).is_ok() {

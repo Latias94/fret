@@ -1086,6 +1086,7 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
         .unwrap();
     assert!(first.instance_upload_bytes > 0);
     assert!(first.atlas_upload_bytes > 0);
+    assert_eq!(first.atlas_rasterizations, 1);
     let initial = pixels(&renderer, &state);
     assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
     assert_eq!(at(&initial, 28, 8), [0, 255, 0, 255]);
@@ -1098,6 +1099,7 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
         hit,
         first.with(|stats| {
             stats.instance_upload_bytes = 0;
+            stats.atlas_rasterizations = 0;
             stats.atlas_upload_bytes = 0;
         })
     );

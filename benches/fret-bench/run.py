@@ -15,6 +15,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parent
 FRAMEWORKS = ("fret", "egui", "slint", "gpui")
 WORKLOADS = tuple(f"B{i}" for i in range(1, 8))
+FRET_GPU_WORKLOADS = ("B1", "B2", "B4")
+B1_INSTANCE_UPLOAD_BUDGET = 64 * 10_000 + 48 * 2_000 + 112 + 32
 
 
 def build(source, target, framework, jobs, incremental):
@@ -34,6 +36,49 @@ def build(source, target, framework, jobs, incremental):
     return binary, seconds
 
 
+def validate_workloads(framework, results, samples, *, allow_skips=False, replay=False,
+                       expected=WORKLOADS):
+    ids = {result.get("id") for result in results}
+    if missing := set(expected) - ids:
+        raise ValueError(f"{framework}: missing workloads {', '.join(sorted(missing))}")
+    if len(results) != len(expected) or ids != set(expected):
+        raise ValueError(f"{framework}: unexpected or duplicate workloads")
+    for result in results:
+        case = result["id"]
+        if "reason" in result:
+            if not allow_skips:
+                raise ValueError(f"{framework} {case} skipped: {result['reason']}")
+            continue
+        actual_samples = result.get("samples")
+        if type(actual_samples) is not int or actual_samples != samples:
+            raise ValueError(f"{framework} {case}: expected {samples} samples, got {actual_samples}")
+        if framework != "fret":
+            continue
+        if case in ("B1", "B3"):
+            allocations = result.get("max_allocations")
+            if type(allocations) is not int or allocations != 0:
+                raise ValueError(f"{framework} {case}: expected 0 allocations, got {allocations}")
+        if case not in FRET_GPU_WORKLOADS:
+            continue
+        gpu = result.get("gpu_max")
+        if gpu is None and allow_skips:
+            continue
+        draws = gpu.get("draw_calls") if isinstance(gpu, dict) else None
+        if type(draws) is not int or draws < 1:
+            raise ValueError(f"{framework} {case}: missing or invalid GPU draw metrics (got {draws} draw calls)")
+        if case == "B1":
+            if draws > 2:
+                raise ValueError(f"{framework} {case}: expected at most 2 draw calls, got {draws} draw calls")
+            metric = "instance_upload_bytes"
+            if replay and metric not in gpu:
+                metric = "uploaded_bytes"
+            uploaded = gpu.get(metric)
+            if type(uploaded) is not int or not 0 <= uploaded <= B1_INSTANCE_UPLOAD_BUDGET:
+                raise ValueError(
+                    f"{framework} {case}: expected {metric} <= {B1_INSTANCE_UPLOAD_BUDGET}, got {uploaded}"
+                )
+
+
 def workloads(binary, framework, args):
     reports = []
     for case in WORKLOADS:
@@ -45,10 +90,9 @@ def workloads(binary, framework, args):
         report = json.loads(output.strip().splitlines()[-1])
         if report["framework"].lower() != framework or report["build_revision"] != 0:
             raise ValueError(f"{framework} {case}: unexpected benchmark executable or build revision")
-        [result] = report["workloads"]
-        if result["id"] != case or ("reason" not in result and result["samples"] != args.samples):
-            raise ValueError(f"{framework} {case}: unexpected workload or sample count")
-        reports.append(result)
+        results = report.get("workloads", [])
+        validate_workloads(framework, results, args.samples, allow_skips=args.allow_skips, expected=(case,))
+        reports.extend(results)
     return reports
 
 
@@ -83,8 +127,10 @@ def run(framework, args):
 
 def markdown(data):
     metadata = data["environment"]
-    lines = [
-        "# Fret cross-framework workload results", "",
+    lines = ["# Fret cross-framework workload results", ""]
+    if metadata.get("allow_skips"):
+        lines += ["**Exploratory run (non-sign-off). Skipped workloads are allowed.**", ""]
+    lines += [
         f"{metadata['platform']} · {metadata['cpu']} · {metadata['rustc']}", "",
         f"{metadata['samples']} samples and {metadata['warmup']} warmup frames per process. "
         f"Cargo build job limit {metadata['jobs']}. See [method and reproduction commands](README.md).",
@@ -101,11 +147,11 @@ def markdown(data):
         for result in suite["workloads"]:
             name, case = f"{framework} {data['versions'][framework]}", result["id"]
             scope = f"- {framework} {case} · {result['scope']}"
-            if reason := result.get("reason"):
+            if "reason" in result:
                 lines.append(f"| {name} | {case} | Skip | — | — | — | — | — | — |")
-                scopes.append(f"{scope}. {reason}")
+                scopes.append(f"{scope}. {result['reason']}")
                 continue
-            gpu = result["gpu_max"] or {}
+            gpu = result.get("gpu_max") or {}
             rss = result["rss_bytes"]
             memory = f"{rss / (1024 ** 2):.1f}" if rss is not None else "—"
             lines.append(
@@ -142,30 +188,58 @@ def main():
                       help="regenerate both reports from saved measurements")
     mode.add_argument("--reuse", action="store_true", help="use the existing release target and omit build timings")
     parser.add_argument("--framework", action="append", choices=FRAMEWORKS)
-    parser.add_argument("--samples", default=128, type=int)
-    parser.add_argument("--warmup", default=16, type=int)
+    parser.add_argument("--samples", type=int, help="samples per workload (default: 128, or verify the recorded count in replay)")
+    parser.add_argument("--warmup", default=16, type=int, help="live warmup frames (default: 16)")
     parser.add_argument("--jobs", default=4, type=int)
+    parser.add_argument("--allow-skips", action="store_true", help="allow reported skips for exploratory runs")
     parser.add_argument("--output", type=Path, default=ROOT / "RESULTS", help="output filename before its extension")
     args = parser.parse_args()
-    if args.replay is not None:
-        write_reports(args.output, json.loads(args.replay.read_text(encoding="utf-8")))
-        return
-    if args.samples < 1 or args.warmup < 2 or args.jobs < 1:
-        parser.error("provide positive samples/jobs and at least two warmup frames")
+    try:
+        if args.replay is not None:
+            data = json.loads(args.replay.read_text(encoding="utf-8"))
+            frameworks = data["frameworks"]
+            if missing := set(args.framework or ()) - frameworks.keys():
+                raise ValueError(f"replay is missing requested frameworks: {', '.join(sorted(missing))}")
+            if not frameworks:
+                raise ValueError("replay requires at least one framework")
+            samples = data["environment"].get("samples")
+            warmup = data["environment"].get("warmup")
+            if type(samples) is not int or samples < 1:
+                raise ValueError("replay requires a positive environment.samples count")
+            if type(warmup) is not int or warmup < 2:
+                raise ValueError("replay requires at least two environment.warmup frames")
+            if args.samples is not None and args.samples != samples:
+                raise ValueError(f"replay recorded {samples} samples, got --samples {args.samples}")
+            for framework, suite in frameworks.items():
+                validate_workloads(framework, suite.get("workloads", []), samples,
+                                   allow_skips=args.allow_skips, replay=True)
+        else:
+            if args.samples is None:
+                args.samples = 128
+            if args.samples < 1 or args.warmup < 2 or args.jobs < 1:
+                raise ValueError("provide positive samples/jobs and at least two warmup frames")
+            data = measure_suite(args)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.allow_skips:
+        data["environment"]["allow_skips"] = True
+    write_reports(args.output, data)
+
+
+def measure_suite(args):
     cpu = platform.processor()
     if platform.system() == "Darwin":
         cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     versions = {p["name"]: p["version"] for p in packages if p["name"] in FRAMEWORKS[1:]}
     versions["fret"] = next(p["version"] for p in packages if p["name"] == "fret-core")
-    data = {
+    return {
         "environment": {"platform": platform.platform(), "cpu": cpu, "samples": args.samples,
                         "warmup": args.warmup, "jobs": args.jobs,
                         "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip()},
         "versions": versions,
         "frameworks": {framework: run(framework, args) for framework in args.framework or FRAMEWORKS},
     }
-    write_reports(args.output, data)
 
 
 def write_reports(output, data):

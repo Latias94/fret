@@ -773,6 +773,7 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
     assert_eq!(tree.layer_surface(dialog), Some(root));
     assert_eq!(tree.focused(), Some(accept));
     assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.4);
     assert!(tree.tick_animations(0.25));
     tree.set_reduced_motion(true);
     assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);

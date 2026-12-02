@@ -40,6 +40,8 @@ mod component_behavior;
 mod selection;
 #[path = "registries/style_scope.rs"]
 mod style_scope;
+#[path = "registries/visual_qa.rs"]
+mod visual_qa;
 
 fn tags() -> Vec<CustomTagSpec> {
     WIDGET_TAGS

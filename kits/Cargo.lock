@@ -1067,6 +1067,7 @@ dependencies = [
  "fret-table",
  "fret-test",
  "fret-widgets",
+ "swash",
  "thiserror 2.0.21",
 ]
 

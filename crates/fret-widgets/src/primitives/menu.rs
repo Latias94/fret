@@ -1061,21 +1061,18 @@ impl Menu {
         let Some(target) = target.map(|row| row.node) else {
             return false;
         };
-        if tree.layers().contains(layer) {
-            tree.cancel_exit(layer);
-            let _ = tree.close_layer(layer);
-        }
+        let reopening = tree.layers().contains(layer);
         let Some(previous) = tree.style(layer) else {
             return false;
         };
         if !self.authored {
-            let mut style = previous.clone();
-            style.display = Display::Flex;
-            style.width = Length::Px(bounds.width);
-            style.height = Length::Auto;
-            let _ = tree
-                .node_mut(layer)
-                .and_then(|mut node| node.set_style(style));
+            let _ = tree.node_mut(layer).and_then(|mut node| {
+                node.edit_style(|style| {
+                    style.display = Display::Flex;
+                    style.width = Length::Px(bounds.width);
+                    style.height = Length::Auto;
+                })
+            });
             for row in &level.rows {
                 if !matches!(row.kind, ItemKind::Separator) {
                     let _ = tree.node_mut(row.node).and_then(|mut node| {
@@ -1113,8 +1110,13 @@ impl Menu {
             popup.block_shortcuts = true;
             popup.hide_on_close = !self.authored;
         });
-        tree.set_deferred_animation_origin(layer, source, seat);
-        if tree.open_layer(root, popup).is_err() {
+        if !reopening {
+            tree.set_deferred_animation_origin(layer, source, seat);
+        }
+        if tree
+            .with_cue_origin((source, seat), |tree| tree.open_layer(root, popup))
+            .is_err()
+        {
             let _ = tree
                 .node_mut(layer)
                 .and_then(|mut node| node.set_style(previous));

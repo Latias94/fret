@@ -85,7 +85,7 @@ impl MaterialParam {
         sample.into_iter().all(f32::is_finite).then_some(sample)
     }
 
-    fn read(self, payload: &MaterialParameters) -> Sample {
+    pub(super) fn read(self, payload: &MaterialParameters) -> Sample {
         let start = usize::from(self.offset);
         let mut value = [0.0; 4];
         for (index, component) in value.iter_mut().take(self.components.into()).enumerate() {

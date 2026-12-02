@@ -72,13 +72,13 @@ fn accept_write(ui: &mut FretTester, source: NodeId, path: PathId, expected: imp
     ui.pump(Duration::ZERO).unwrap();
 }
 
-fn bridge() -> Accessibility {
+pub(super) fn bridge() -> Accessibility {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     bridge
 }
 
-fn project(bridge: &mut Accessibility, ui: &FretTester) -> TreeUpdate {
+pub(super) fn project(bridge: &mut Accessibility, ui: &FretTester) -> TreeUpdate {
     bridge
         .update(
             &ui.tree,
@@ -93,11 +93,15 @@ fn project(bridge: &mut Accessibility, ui: &FretTester) -> TreeUpdate {
         .expect("a native update")
 }
 
-fn access_id(ui: &FretTester, id: NodeId) -> accesskit::NodeId {
+pub(super) fn access_id(ui: &FretTester, id: NodeId) -> accesskit::NodeId {
     accesskit::NodeId(ui.tree.semantics_id(id))
 }
 
-fn published<'a>(update: &'a TreeUpdate, ui: &FretTester, id: NodeId) -> &'a accesskit::Node {
+pub(super) fn published<'a>(
+    update: &'a TreeUpdate,
+    ui: &FretTester,
+    id: NodeId,
+) -> &'a accesskit::Node {
     update
         .nodes
         .iter()

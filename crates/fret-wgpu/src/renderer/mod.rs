@@ -172,6 +172,8 @@ pub struct FrameStats {
     pub batch_breaks: BatchBreakCounts,
     /// Bytes uploaded to instance storage, including shared clip and decoration records.
     pub instance_upload_bytes: u64,
+    /// Text glyph and vector icon rasterizations, including attempts producing no ink.
+    pub atlas_rasterizations: u32,
     pub atlas_upload_bytes: u64,
 }
 

@@ -2,7 +2,7 @@ use std::{fmt::Write as _, sync::Arc};
 
 use fret_bench::{
     B5_WIDTHS, B6_DIAMONDS, B6_SEEDS, Measurement, Report, ResizeProbe, measure, print_reports,
-    sample, wanted,
+    sample, wanted, warmup,
 };
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
@@ -124,10 +124,11 @@ fn selection() -> Report {
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     tree.clear_dirty();
 
+    let warmup = warmup();
     sample(
         "B3",
-        "Two visible fill updates in a 960 × 768 clipped ScrollView with 10,000 fixed-height rows; selector flush, layout and visible draw extraction",
-        |_| {
+        "Two visible fill updates in a 960 × 768 clipped ScrollView with 10,000 fixed-height rows. CPU selector flush, layout and visible DrawList extraction",
+        |frame| {
             let next = if previous == 11 { 12 } else { 11 };
             let mut counts = (0, 0);
             let measurement = measure(|| {
@@ -145,6 +146,12 @@ fn selection() -> Report {
                 list.commands().len(),
                 (VIEWPORT.1 as usize).div_ceil(ROW_HEIGHT) + 2
             );
+            if frame >= warmup {
+                assert_eq!(
+                    measurement.allocations, 0,
+                    "sampled selection update allocated"
+                );
+            }
             tree.clear_dirty();
             previous = next;
             measurement

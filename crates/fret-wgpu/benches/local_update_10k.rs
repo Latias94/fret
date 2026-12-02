@@ -4,7 +4,10 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use fret_core::layout::{
         Display, EdgeInsets, GridTrack, LayoutPass, Length, Position, ViewportMetrics,
@@ -27,6 +30,15 @@ mod native {
     const LABELS: u32 = 2_000;
     const WARMUP: usize = 24;
     const SAMPLES: usize = 128;
+
+    fn median_and_p95_ms(samples: &mut [Duration]) -> (f64, f64) {
+        samples.sort_unstable();
+        let ms = |sample: Duration| sample.as_secs_f64() * 1_000.0;
+        (
+            ms(samples[samples.len() / 2]),
+            ms(samples[(samples.len() * 95).div_ceil(100) - 1]),
+        )
+    }
 
     fn check_grid_binding_allocations() {
         let mut tree = UiTree::new();
@@ -190,6 +202,9 @@ mod native {
         let mut list = DrawList::new();
         let mut stats = FrameStats::default();
         let mut samples = Vec::with_capacity(SAMPLES);
+        let mut upload_submit_samples = Vec::with_capacity(SAMPLES);
+        let mut record_samples = Vec::with_capacity(SAMPLES);
+        let mut submit_wait_samples = Vec::with_capacity(SAMPLES);
         let mut allocated = 0;
         let mut max_draw_calls = 0;
         for frame in 0..WARMUP + SAMPLES {
@@ -262,10 +277,13 @@ mod native {
                 allocated += allocation.count_total;
                 max_draw_calls = max_draw_calls.max(stats.draw_calls);
             }
+            let upload_submit_start = Instant::now();
             let submission = queue.submit([upload_encoder.finish()]);
             upload.expect("recorded UI upload").submitted(&submission);
             belt.recall();
+            let upload_submit_elapsed = upload_submit_start.elapsed();
 
+            let record_start = Instant::now();
             let mut draw_encoder = device.create_command_encoder(&Default::default());
             {
                 let mut pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -279,13 +297,22 @@ mod native {
                     )
                     .unwrap();
             }
-            let submission = queue.submit([draw_encoder.finish()]);
+            let commands = draw_encoder.finish();
+            let record_elapsed = record_start.elapsed();
+            let submit_start = Instant::now();
+            let submission = queue.submit([commands]);
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(submission),
                     timeout: None,
                 })
                 .unwrap();
+            let submit_wait_elapsed = submit_start.elapsed();
+            if frame >= WARMUP {
+                upload_submit_samples.push(upload_submit_elapsed);
+                record_samples.push(record_elapsed);
+                submit_wait_samples.push(submit_wait_elapsed);
+            }
             assert_eq!(stats.quad_instances, SIDE * SIDE);
             assert_eq!(
                 stats.glyph_instances,
@@ -295,37 +322,47 @@ mod native {
                 assert!(stats.draw_calls <= 2, "{} GPU draw calls", stats.draw_calls);
             }
         }
-        samples.sort_unstable();
-        let median = samples[SAMPLES / 2].as_secs_f64() * 1_000.0;
-        let p95 = samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
+        let (median, p95) = median_and_p95_ms(&mut samples);
+        let (upload_median, upload_p95) = median_and_p95_ms(&mut upload_submit_samples);
+        let (record_median, record_p95) = median_and_p95_ms(&mut record_samples);
+        let (submit_median, submit_p95) = median_and_p95_ms(&mut submit_wait_samples);
         let workload = if edit_text {
             "contained text edit"
         } else {
             "paint-only edit"
         };
         println!(
-            "{} ({:?}): {} boxes + {} text nodes, {workload}, {} samples, median {:.3} ms CPU, p95 {:.3} ms CPU, {max_draw_calls} GPU draw calls (max), {allocated} Rust heap allocations",
+            "{} ({:?}): {} boxes + {} text nodes, {workload}, {} samples, CPU update through upload staging median {median:.3} ms p95 {p95:.3} ms (upload encoder creation and host clear recording excluded), upload finish + queue submit + staging bookkeeping median {upload_median:.3} ms p95 {upload_p95:.3} ms, draw encoder record + finish median {record_median:.3} ms p95 {record_p95:.3} ms, draw queue submit + GPU wait (including queued upload completion) median {submit_median:.3} ms p95 {submit_p95:.3} ms, {max_draw_calls} GPU draw calls (max), {allocated} Rust heap allocations",
             adapter.get_info().name,
             adapter.get_info().backend,
             SIDE * SIDE,
             LABELS,
-            SAMPLES,
-            median,
-            p95,
+            samples.len(),
         );
-        if !edit_text {
+        if edit_text {
+            println!(
+                "LOCAL_UPDATE_10K_DIAGNOSTIC (--text-edit; paint-only sign-off gates not applied)"
+            );
+        } else {
+            assert_eq!(samples.len(), 128, "release sign-off requires 128 samples");
+            assert!(max_draw_calls <= 2, "{max_draw_calls} GPU draw calls");
             assert_eq!(
                 allocated, 0,
                 "steady-state update through prepare allocated"
             );
             assert!(p95 < 0.5, "p95 CPU time exceeded the 0.5 ms gate");
+            println!("LOCAL_UPDATE_10K_SIGN_OFF_OK (128 samples, paint-only gates passed)");
         }
     }
 }
 
 fn main() {
-    #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(debug_assertions) {
-        native::run();
+    if cfg!(debug_assertions) {
+        println!(
+            "local_update_10k: SKIPPED (debug_assertions enabled; run `cargo bench --locked -p fret-wgpu --bench local_update_10k` for release sign-off)"
+        );
+        return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    native::run();
 }

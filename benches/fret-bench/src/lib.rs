@@ -20,6 +20,7 @@ pub fn scroll_offset(frame: usize, step: f64, limit: f64) -> f64 {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Gpu {
     pub draw_calls: u32,
+    pub instance_upload_bytes: u64,
     /// Sum of instance and atlas upload bytes reported by the renderer.
     pub uploaded_bytes: u64,
 }
@@ -131,6 +132,7 @@ where
         if let Some(gpu) = measurement.gpu {
             let max = gpu_max.get_or_insert(gpu);
             max.draw_calls = max.draw_calls.max(gpu.draw_calls);
+            max.instance_upload_bytes = max.instance_upload_bytes.max(gpu.instance_upload_bytes);
             max.uploaded_bytes = max.uploaded_bytes.max(gpu.uploaded_bytes);
         }
     }

@@ -1,15 +1,15 @@
 use fret_core::behaviors::{
     Animation, AnimationFill, AnimationIterations, Curve, FocusCause, FocusDirection,
-    FocusRecovery, FocusScope, FocusStep, KeyframeTrack, MotionProperty, NavNeighbors, NavTarget,
-    Placement, PlacementSide, RovingFocus, SelectionMode, SelectionModel, SelectionOp, SpringState,
-    TransitionSpec, compute_placement,
+    FocusRecovery, FocusScope, FocusStep, KeyframeTrack, Layer, LayerKind, MotionProperty,
+    NavNeighbors, NavTarget, Placement, PlacementSide, PlacementTarget, RovingFocus, SelectionMode,
+    SelectionModel, SelectionOp, SpringState, TransitionSpec, compute_placement,
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
-use fret_core::layout::{Display, Overflow};
+use fret_core::layout::{Display, LayoutPass, Overflow, ViewportMetrics};
 use fret_core::semantics::SemanticsNode;
 use fret_core::{
-    ActiveInputDevice, DirtyFlags, InputEvent, NavDirection, NodeId, NodeKind, NodeStyle,
-    PseudoState, Transform2d, UiTree, UiValue,
+    ActionId, ActiveInputDevice, ChangeSource, DirtyFlags, EventKind, InputEvent, NavDirection,
+    NodeId, NodeKind, NodeStyle, PseudoState, SeatId, Transform2d, UiAction, UiTree, UiValue,
 };
 use fret_render::{Color, Rect};
 
@@ -37,6 +37,147 @@ fn navigate(tree: &mut UiTree, root: NodeId, direction: NavDirection) {
         },
         Default::default(),
     );
+}
+
+fn placed_layer_with_fade(iterations: AnimationIterations) -> (UiTree, NodeId, Layer) {
+    use std::sync::Arc;
+
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let popup = tree
+        .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let layer = Layer::new(popup, LayerKind::Popover).with(|layer| {
+        layer.placement_target = Some(PlacementTarget::ViewportCenter);
+    });
+    let fade = |from: f64, to: f64| {
+        vec![
+            KeyframeTrack::new(
+                MotionProperty::Opacity,
+                vec![(0.0, from.into()), (1.0, to.into())],
+            )
+            .unwrap(),
+        ]
+    };
+    tree.park_layer(popup).unwrap();
+    tree.defer_animation(
+        popup,
+        Animation {
+            iterations,
+            tracks: fade(0.0, 1.0),
+            ..Animation::default()
+        },
+        ChangeSource::Gamepad,
+        SeatId(2),
+    );
+    tree.set_exit_animation(
+        popup,
+        Some(Arc::new(Animation {
+            tracks: fade(1.0, 0.0),
+            ..Animation::default()
+        })),
+    );
+    tree.open_layer(surface, layer).unwrap();
+    (tree, surface, layer)
+}
+
+fn place_fading_layer(tree: &mut UiTree) {
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 100.0])));
+}
+
+fn opacity(tree: &UiTree, node: NodeId) -> f32 {
+    tree.style(node).unwrap().opacity
+}
+
+fn exit_halfway(tree: &mut UiTree, popup: NodeId) {
+    assert!(tree.start_exit_for_seat(popup, ChangeSource::Gamepad, SeatId(1)));
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(opacity(tree, popup), 0.5);
+}
+
+#[test]
+fn reduced_motion_holds_the_authored_frame_of_a_resumed_infinite_entrance() {
+    let (mut tree, _, layer) = placed_layer_with_fade(AnimationIterations::Infinite);
+    exit_halfway(&mut tree, layer.root);
+    tree.cancel_exit(layer.root);
+    place_fading_layer(&mut tree);
+    assert_eq!(opacity(&tree, layer.root), 0.5);
+
+    tree.set_reduced_motion(true);
+    assert_eq!(opacity(&tree, layer.root), 0.0);
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn closing_before_reopen_placement_discards_the_exit_sample() {
+    let (mut tree, surface, layer) = placed_layer_with_fade(Animation::default().iterations);
+    place_fading_layer(&mut tree);
+    let _ = tree.tick_animations(1.0);
+    exit_halfway(&mut tree, layer.root);
+    tree.cancel_exit(layer.root);
+    assert!(tree.close_layer(layer.root));
+    let _ = tree.tick_animations(1.0);
+    assert!(!tree.layers().contains(layer.root));
+
+    tree.open_layer(surface, layer).unwrap();
+    place_fading_layer(&mut tree);
+    assert_eq!(opacity(&tree, layer.root), 0.0);
+}
+
+#[test]
+fn a_second_exit_starts_from_the_pending_or_live_entrance_sample() {
+    for after_layout in [false, true] {
+        let (mut tree, surface, layer) = placed_layer_with_fade(Animation::default().iterations);
+        place_fading_layer(&mut tree);
+        let _ = tree.tick_animations(1.0);
+        exit_halfway(&mut tree, layer.root);
+        tree.open_layer(surface, layer).unwrap();
+        let from = if after_layout {
+            place_fading_layer(&mut tree);
+            assert!(tree.tick_animations(0.25));
+            assert_eq!(opacity(&tree, layer.root), 0.625);
+            0.625
+        } else {
+            0.5
+        };
+        assert!(tree.start_exit(layer.root));
+        assert_eq!(opacity(&tree, layer.root), from);
+        assert!(tree.tick_animations(0.5));
+        assert_eq!(opacity(&tree, layer.root), from * 0.5);
+        let _ = tree.tick_animations(0.5);
+        assert!(!tree.layers().contains(layer.root));
+
+        tree.open_layer(surface, layer).unwrap();
+        place_fading_layer(&mut tree);
+        assert_eq!(opacity(&tree, layer.root), 0.0);
+    }
+}
+
+#[test]
+fn canceling_exit_keeps_a_pending_openers_seat_or_uses_the_new_openers_seat() {
+    for pending in [true, false] {
+        let (mut tree, _, layer) = placed_layer_with_fade(Animation::default().iterations);
+        if !pending {
+            place_fading_layer(&mut tree);
+            let _ = tree.tick_animations(1.0);
+        }
+        exit_halfway(&mut tree, layer.root);
+        let started = ActionId(1);
+        tree.set_event_actions(layer.root, &[(EventKind::AnimationStart, started)]);
+        let opener = (ChangeSource::Keyboard, SeatId(3));
+        tree.with_cue_origin(opener, |tree| tree.cancel_exit(layer.root));
+        tree.start_deferred_animation(layer.root);
+        let expected = if pending {
+            (ChangeSource::Gamepad, SeatId(2))
+        } else {
+            opener
+        };
+        assert!(
+            matches!(tree.drain_actions().next(), Some(UiAction::Trigger {
+            action, source_kind, seat, ..
+        }) if action == started && (source_kind, seat) == expected)
+        );
+    }
 }
 
 #[test]
