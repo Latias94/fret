@@ -354,10 +354,12 @@ fn parse_marker(
     Ok(Some((event, node.require_arg(0)?.span)))
 }
 
+type Animations = Vec<(Option<SmolStr>, Arc<Animation>)>;
+
 data_records! {
     [Clone, PartialEq] pub(crate) enum Effect {
         Cue(CueTrigger, Option<CueSpec>), Transition(MotionProperty, TransitionSpec),
-        Animation(Option<Timeline>), Exit(Option<Timeline>), Layout(Option<TransitionSpec>),
+        Animation(Option<SmolStr>, Option<Timeline>), Exit(Option<Timeline>), Layout(Option<TransitionSpec>),
     }
 }
 impl Effect {
@@ -367,7 +369,8 @@ impl Effect {
             let cue = tag.starts_with("cue-");
             let params: &[&str] = match tag {
                 "transition" => &["duration", "curve"],
-                "animation" | "exit" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential"],
+                "animation" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential", "track"],
+                "exit" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential"],
                 "layout-transition" => &["duration", "curve"],
                 _ if cue => &["haptic", "param"],
                 _ => return Ok(None),
@@ -395,8 +398,12 @@ impl Effect {
                 let spec = timing_at(node, 0)?;
                 return Ok(Some(Self::Layout((spec.duration > 0.0).then_some(spec))));
             }
-            if first.value == Literal(Null) && node.entries.len() == 1 {
-                return Ok(Some(if tag == "exit" { Self::Exit(None) } else { Self::Animation(None) }));
+            let track = node.prop("track").map(|entry| {
+                entry.need(entry.as_str().filter(|name| !name.trim().is_empty()), "expected an animation track name")
+                    .map(SmolStr::new)
+            }).transpose()?;
+            if first.value == Literal(Null) && node.entries.len() == 1 + usize::from(track.is_some()) {
+                return Ok(Some(if tag == "exit" { Self::Exit(None) } else { Self::Animation(track, None) }));
             }
             let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
             let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
@@ -418,7 +425,7 @@ impl Effect {
                 duration, delay, curve, fill, iterations, direction,
                 essential: flag(node.prop("essential"))?, tracks: Vec::new(), markers: Vec::new(),
             }, tracks)?;
-            Ok(Some(if tag == "exit" { Self::Exit(Some(timeline)) } else { Self::Animation(Some(timeline)) }))
+            Ok(Some(if tag == "exit" { Self::Exit(Some(timeline)) } else { Self::Animation(track, Some(timeline)) }))
         };
         pub(crate) fn inline(source: &UiBlueprint, node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> = match name {
             "transition" | "animation" => fail(entry.span, "motion declarations belong in style blocks"),
@@ -437,7 +444,7 @@ impl Effect {
         &self,
         read: impl FnMut(&Entry) -> std::result::Result<UiValue, E>,
     ) -> std::result::Result<Self, E> {
-        let (Self::Animation(Some(timeline)) | Self::Exit(Some(timeline))) = self else {
+        let (Self::Animation(_, Some(timeline)) | Self::Exit(Some(timeline))) = self else {
             return Ok(self.clone());
         };
         let Some(tracks) = &timeline.tokens else {
@@ -450,10 +457,9 @@ impl Effect {
             tokens: None,
             markers: timeline.markers.clone(),
         });
-        Ok(if matches!(self, Self::Exit(_)) {
-            Self::Exit(timeline)
-        } else {
-            Self::Animation(timeline)
+        Ok(match self {
+            Self::Animation(track, _) => Self::Animation(track.clone(), timeline),
+            _ => Self::Exit(timeline),
         })
     }
     fn cue(source: &UiBlueprint, node: &Node, name: &str, entry: &Entry) -> Result<Self> {
@@ -610,7 +616,8 @@ fn easing<'a>(curve: &Entry, args: impl Iterator<Item = &'a Entry>) -> Option<Cu
 data_records! {
     [Default, PartialEq] pub(crate) struct Effects {
         transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
-        cues: SmallVec<[(CueTrigger, Option<CueSpec>); 2]>, pub(crate) animation: Option<Arc<Animation>>,
+        cues: SmallVec<[(CueTrigger, Option<CueSpec>); 2]>,
+        animations: Animations, stagger: f32,
         pub(crate) exit: Option<Arc<Animation>>, pub(crate) layout: Option<TransitionSpec>,
     }
 }
@@ -628,10 +635,12 @@ impl Effects {
                     self.cues.push((*trigger, cue.clone()));
                 }
             }
-            Effect::Animation(timeline) => {
-                self.animation = timeline
-                    .as_ref()
-                    .map(|timeline| timeline.resolve_markers(intern));
+            Effect::Animation(track, timeline) => {
+                self.animations.retain(|(name, _)| name != track);
+                if let Some(timeline) = timeline {
+                    self.animations
+                        .push((track.clone(), timeline.resolve_markers(intern)));
+                }
             }
             Effect::Exit(timeline) => {
                 self.exit = timeline
@@ -642,9 +651,8 @@ impl Effects {
         }
     }
     pub(crate) fn finish(&mut self) {
-        let animation = self.animation.as_deref();
         self.transitions
-            .retain(|(prop, spec)| spec.duration > 0.0 && !animates(animation, *prop));
+            .retain(|(prop, spec)| spec.duration > 0.0 && !animates(&self.animations, *prop));
         self.transitions.sort_unstable_by_key(|(p, _)| *p);
         self.cues
             .sort_unstable_by_key(|(trigger, _)| *trigger as u8);
@@ -653,7 +661,71 @@ impl Effects {
         pub(crate) fn set_transitions(&self, tree: &mut UiTree, id: NodeId, old: &Self) -> () = {
             if self.transitions != old.transitions { tree.set_transitions(id, &self.transitions); }
         };
-        pub(crate) fn animates(&self, property: MotionProperty) -> bool = animates(self.animation.as_deref(), property);
+        pub(crate) fn animates(&self, property: MotionProperty) -> bool = animates(&self.animations, property);
+        pub(crate) fn has_animations(&self) -> bool = !self.animations.is_empty();
+        pub(crate) fn same_animations(&self, old: &Self) -> bool = self.animations == old.animations && self.stagger == old.stagger;
+    }
+
+    pub(crate) fn set_stagger(&mut self, delay: Option<&UiValue>) -> bool {
+        let next = delay
+            .filter(|_| self.has_animations())
+            .and_then(animation_delay)
+            .unwrap_or_default();
+        std::mem::replace(&mut self.stagger, next) != next
+    }
+
+    pub(crate) fn remove_replaced_animations(
+        &self,
+        tree: &mut UiTree,
+        id: NodeId,
+        old: &Self,
+        (source, seat): (fret_core::ChangeSource, fret_core::SeatId),
+    ) {
+        for (track, timeline) in &old.animations {
+            if !self
+                .animations
+                .iter()
+                .any(|(name, animation)| name == track && animation == timeline)
+            {
+                tree.set_animation_track_for_seat(id, track.as_deref(), None, source, seat);
+            }
+        }
+    }
+
+    pub(crate) fn play_animations(
+        &self,
+        tree: &mut UiTree,
+        id: NodeId,
+        old: Option<&Self>,
+        deferred: bool,
+        (source, seat): (fret_core::ChangeSource, fret_core::SeatId),
+    ) {
+        for (track, timeline) in &self.animations {
+            if old.is_some_and(|old| {
+                self.stagger == old.stagger
+                    && old
+                        .animations
+                        .iter()
+                        .any(|(name, animation)| name == track && animation == timeline)
+            }) {
+                continue;
+            }
+            let mut animation = (**timeline).clone();
+            animation.delay = (f64::from(animation.delay) + f64::from(self.stagger))
+                .clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+                as f32;
+            if deferred {
+                tree.defer_animation_track(id, track.as_deref(), animation, source, seat);
+            } else {
+                tree.set_animation_track_for_seat(
+                    id,
+                    track.as_deref(),
+                    Some(animation),
+                    source,
+                    seat,
+                );
+            }
+        }
     }
 
     pub(crate) fn set_cues(&self, tree: &mut UiTree, id: NodeId, old: &Self) {
@@ -675,7 +747,26 @@ impl Effects {
             .find_map(|(kind, cue)| (*kind == trigger).then_some(cue))
     }
 }
-accessors! {
-    fn animates(animation: Option<&Animation>, property: MotionProperty) -> bool =
-        animation.is_some_and(|animation| animation.tracks.iter().any(|track| track.property() == property));
+fn animates(animations: &[(Option<SmolStr>, Arc<Animation>)], property: MotionProperty) -> bool {
+    animations.iter().any(|(_, animation)| {
+        animation
+            .tracks
+            .iter()
+            .any(|track| track.property() == property)
+    })
+}
+
+pub(crate) fn animation_delay(value: &UiValue) -> Option<f32> {
+    let ms = match value {
+        I64(value) => *value as f64,
+        F64(value) => *value,
+        UiValue::Str(value) => match literal_string(value.trim())?? {
+            F64(ms) => ms,
+            _ => return None,
+        },
+        Null => 0.0,
+        _ => return None,
+    };
+    let seconds = (ms / 1000.0) as f32;
+    seconds.is_finite().then_some(seconds)
 }

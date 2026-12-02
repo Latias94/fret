@@ -15,6 +15,313 @@ fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBluep
 }
 
 #[test]
+fn starting_and_ending_share_one_reversible_transition() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(
+        r#"
+        state present #true
+        style ".phase" { opacity 1; transition opacity "1s"; }
+        style ".phase:starting" { opacity 0; }
+        style ".phase:ending" { opacity 0; }
+        template Main {
+            if "{present}" { box id=child class=phase; }
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let present = store
+        .find_path(&mounted.namespace().qualify("present"))
+        .unwrap();
+    let node = tree.children(mounted.root())[0];
+    let opacity = |tree: &UiTree| tree.style(node).unwrap().opacity;
+    assert!(tree.pseudo_state(node).contains(PseudoState::STARTING));
+    assert_eq!(opacity(&tree), 0.0);
+    assert!(tree.tick_animations(0.0));
+    assert!(!tree.pseudo_state(node).contains(PseudoState::STARTING));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(opacity(&tree), 0.0);
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(opacity(&tree), 0.25);
+    assert!(tree.tick_animations(0.75));
+    assert_eq!(opacity(&tree), 1.0);
+
+    assert!(store.set(present, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let ending = PseudoState::ENDING | PseudoState::EXITING;
+    assert!(tree.pseudo_state(node).contains(ending));
+    assert_eq!(opacity(&tree), 1.0);
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(opacity(&tree), 0.5);
+    assert!(store.set(present, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mounted.root()), &[node]);
+    assert!(
+        !tree
+            .pseudo_state(node)
+            .intersects(ending | PseudoState::STARTING)
+    );
+    assert_eq!(opacity(&tree), 0.5);
+    assert!(tree.tick_animations(0.25));
+    assert!((0.5..1.0).contains(&opacity(&tree)));
+    assert!(tree.tick_animations(1.0));
+    assert_eq!(opacity(&tree), 1.0);
+
+    assert!(store.set(present, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let _ = tree.tick_animations(1.0);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.kind(node).is_none());
+}
+
+#[test]
+fn named_tracks_and_stagger_use_the_reactive_row_scope() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let stagger = store.path("stagger");
+    let rows = store.path("rows");
+    assert!(store.set(stagger, 100_i64.into()));
+    assert!(store.set(rows, UiValue::List([1_i64.into(), 2_i64.into()].into())));
+    let mut mounted = mount(
+        r#"
+        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
+        keyframes slide { at 0 { translate-x 0; }; at 1 { translate-x 20; }; }
+        style ".stagger" {
+            animation fade "200ms" track=fade fill=both
+            animation slide "200ms" track=slide fill=both
+        }
+        template Main {
+            for item=row in="{rows}" item-type=int key=self {
+                box class=stagger animation-delay="{index * stagger}ms"
+            }
+            box class=stagger animation-delay="{stagger}"
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let [first, second, numeric]: [_; 3] = tree.children(mounted.root()).try_into().unwrap();
+    let opacity = |tree: &UiTree, node| tree.style(node).unwrap().opacity;
+    let translation = |tree: &UiTree, node| {
+        tree.transform(node)
+            .map_or(0.0, |transform| transform.translate[0])
+    };
+    assert!(tree.tick_animations(0.05));
+    assert_eq!(opacity(&tree, first), 0.25);
+    assert_eq!(translation(&tree, first), 5.0);
+    for delayed in [second, numeric] {
+        assert_eq!(opacity(&tree, delayed), 0.0);
+        assert_eq!(translation(&tree, delayed), 0.0);
+    }
+    assert!(tree.pause_animation(first, Some("fade")));
+    assert!(tree.tick_animations(0.1));
+    assert_eq!(opacity(&tree, first), 0.25);
+    assert!((translation(&tree, first) - 15.0).abs() < 0.001);
+    assert!((opacity(&tree, second) - 0.25).abs() < 0.001);
+    assert!((opacity(&tree, numeric) - 0.25).abs() < 0.001);
+
+    assert!(store.set(stagger, 200_i64.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(opacity(&tree, first), 0.25);
+    assert_eq!(opacity(&tree, second), 0.0);
+    assert_eq!(opacity(&tree, numeric), 0.0);
+    assert!(tree.tick_animations(0.1));
+    assert_eq!(opacity(&tree, second), 0.0);
+}
+
+#[test]
+fn clearing_the_default_animation_leaves_named_tracks_at_their_playhead() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let clear = store.path("clear");
+    assert!(store.set(clear, false.into()));
+    let mut mounted = mount(
+        r#"
+        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
+        keyframes slide { at 0 { translate-x 0; }; at 1 { translate-x 40; }; }
+        style ".moving" {
+            animation fade "1s" fill=both
+            animation slide "1s" track=slide fill=both
+        }
+        style ".moving.clear" { animation #null; }
+        template Main { box class=moving class:clear="{clear}"; }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let node = tree.children(mounted.root())[0];
+    let translate = |tree: &UiTree| tree.transform(node).unwrap().translate[0];
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(tree.style(node).unwrap().opacity, 0.25);
+    assert_eq!(translate(&tree), 10.0);
+    assert!(store.set(clear, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(node).unwrap().opacity, 1.0);
+    assert_eq!(translate(&tree), 10.0);
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(translate(&tree), 20.0);
+}
+
+#[test]
+fn popup_style_metrics_update_on_placement_and_clear_on_close() {
+    use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let open = store.path("open");
+    assert!(store.set(open, true.into()));
+    let mut mounted = mount(
+        r##"
+        style ".popup" { max-height "{--available-height ?? 500}"; }
+        template Main {
+            box id=anchor width=40 height=20
+            box class=popup layer=popover anchor="#anchor" placement=below-start width=120 height=80 \
+                max-width="{--available-width ?? 500}" bind:open="{open}"
+            box max-width="{--available-width ?? 17}"
+        }
+        "##,
+        &mut tree,
+        &mut store,
+    );
+    let [anchor, popup, sibling]: [_; 3] = tree.children(mounted.root()).try_into().unwrap();
+    let limits = |tree: &UiTree| {
+        let style = tree.style(popup).unwrap();
+        [style.max_width, style.max_height]
+    };
+    let fallback = [Length::Px(500.0); 2];
+    assert_eq!(limits(&tree), fallback);
+    let mut previous = fallback;
+    for size in [[260.0, 240.0], [210.0, 190.0]] {
+        tree.layout(LayoutPass::new(ViewportMetrics::new(size)));
+        assert!(store.has_pending_layout_feedback(&tree, mounted.root()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        let available = tree.layer_placement(popup).unwrap().available_size;
+        assert_eq!(limits(&tree), available.map(Length::Px));
+        assert_ne!(limits(&tree), previous);
+        assert_eq!(tree.style(sibling).unwrap().max_width, Length::Px(17.0));
+        previous = limits(&tree);
+    }
+
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_transform(fret_core::Transform2d {
+            translate: [0.0, 12.0],
+            ..Default::default()
+        })
+        .unwrap();
+    tree.reconcile_pointer_hover(mounted.root());
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        limits(&tree),
+        tree.layer_placement(popup)
+            .unwrap()
+            .available_size
+            .map(Length::Px)
+    );
+    assert_ne!(limits(&tree)[1], previous[1]);
+
+    assert!(store.set(open, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.layer_placement(popup).is_none());
+    assert_eq!(limits(&tree), fallback);
+}
+
+#[test]
+fn placed_popover_exposes_selector_state_and_accepts_reactive_pivots() {
+    use fret_core::behaviors::{PlacementAlign, PlacementSide};
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let origin = store.path("pivot");
+    let mut mounted = mount(
+        r##"
+        state open #false
+        style ".popup[data-side='bottom'][data-align='start'][data-popup-open]" { background "#406080"; }
+        style ".popup" { opacity 1; transition opacity "1s"; }
+        style ".popup:starting" { opacity 0; }
+        style ".popup:ending" { opacity 0; }
+        template Main {
+            button "Open" id=anchor width=20 height=20
+            box class=popup layer=popover anchor="#anchor" placement=below-start width=80 height=40 \
+                scale-x=0.5 scale-y=0.5 transform-origin="{pivot}" bind:open="{open}"
+        }
+        "##,
+        &mut tree,
+        &mut store,
+    );
+    let open = store
+        .find_path(&mounted.namespace().qualify("open"))
+        .unwrap();
+    let popup = tree.children(mounted.root())[1];
+    let layout =
+        |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    let opacity = |tree: &UiTree| tree.style(popup).unwrap().opacity;
+    layout(&mut tree);
+    let _ = tree.tick_animations(0.0);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(store.set(open, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(opacity(&tree), 0.0);
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(
+        (placed.side, placed.align),
+        (PlacementSide::Below, PlacementAlign::Start)
+    );
+    let arrow = placed.arrow.unwrap();
+    assert_eq!(arrow.edge, PlacementSide::Above);
+    assert_eq!(arrow.offset, 10.0);
+    assert!(placed.available_size[0] > placed.bounds.width);
+    assert!(placed.available_size[1] > placed.bounds.height);
+    assert_eq!(
+        tree.style(popup).unwrap().background,
+        Color::from_hex("#406080").unwrap()
+    );
+    let visual = tree.visual_bounds(popup).unwrap();
+    assert_eq!(visual.x, placed.bounds.x + arrow.offset * 0.5);
+    assert_eq!(visual.y, placed.bounds.y);
+
+    assert!(store.set(origin, "center".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.visual_bounds(popup).unwrap().y, placed.bounds.y + 10.0);
+    assert!(store.set(origin, UiValue::Null));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.visual_bounds(popup).unwrap(), visual);
+
+    assert!(tree.tick_animations(0.0));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.tick_animations(1.0));
+    assert_eq!(opacity(&tree), 1.0);
+    assert!(store.set(open, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(
+        tree.pseudo_state(popup)
+            .contains(PseudoState::ENDING | PseudoState::EXITING)
+    );
+    assert!(!tree.state_attr_matches(popup, "data-popup-open", None));
+    assert!(tree.state_attr_matches(popup, "data-side", Some("bottom")));
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(opacity(&tree), 0.5);
+    assert!(store.set(open, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(
+        !tree
+            .pseudo_state(popup)
+            .intersects(PseudoState::ENDING | PseudoState::EXITING | PseudoState::STARTING)
+    );
+    assert!(tree.state_attr_matches(popup, "data-popup-open", Some("true")));
+    assert_eq!(opacity(&tree), 0.5);
+    assert!(tree.tick_animations(0.25));
+    assert!((0.5..1.0).contains(&opacity(&tree)));
+}
+
+#[test]
 fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
     let source = r#"
         computed pad "ui.input.device == 'gamepad'"
@@ -624,10 +931,13 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
     assert_eq!(tree.children(mounted.root()), &[branch, row]);
     for id in [branch, row] {
         assert!(!tree.pseudo_state(id).contains(PseudoState::EXITING));
-        assert_eq!(tree.style(id).unwrap().opacity, 0.8);
+        assert_eq!(tree.style(id).unwrap().opacity, 0.4);
     }
     let _ = tree.tick_animations(1.0);
     assert!(store.drain_actions(&mut tree).is_empty());
+    for id in [branch, row] {
+        assert_eq!(tree.style(id).unwrap().opacity, 0.8);
+    }
 
     assert!(store.set(visible, false.into()));
     assert!(store.set(rows, empty_rows));

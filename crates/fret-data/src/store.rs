@@ -3,7 +3,7 @@
 use crate::{
     SourceSpan,
     environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
-    expr::{CompiledExpr as Expr, EvalScratch, PathAccess, VectorChannel},
+    expr::{CompiledExpr as Expr, EvalScratch, NodeMetrics, PathAccess, VectorChannel},
     i18n::Localizer,
     macros::{accessors, data_records},
     patch::{MountChanges, events::RegisteredEvents, valid_compositing_binding},
@@ -151,7 +151,7 @@ data_records! {
         layout: FxHashMap<MountToken, SparseSecondaryMap<NodeId, LayoutSample>>,
     }
     [Default] struct LayoutSample {
-        settled_revision: u64, feedback_revision: u64, metrics: [f32; 4],
+        settled_revision: u64, feedback_revision: u64, metrics: NodeMetrics, mask: u8,
         delivered: SmallVec<[(SmolStr, u8); 2]>,
     }
     [Clone, Default] struct Environment {
@@ -376,14 +376,20 @@ impl Binding {
     }
 }
 impl LayoutSample {
-    fn changed_metrics(&self, metrics: [f32; 4]) -> u8 {
-        metrics
-            .iter()
-            .zip(self.metrics)
-            .enumerate()
-            .fold(0, |mask, (index, (next, old))| {
-                mask | (u8::from(*next != old) << index)
-            })
+    fn read(&self, tree: &UiTree, node: NodeId) -> NodeMetrics {
+        NodeMetrics {
+            layout: if self.mask & NodeMetrics::LAYOUT != 0 {
+                tree.layout_metrics(node)
+            } else {
+                [0.0; 4]
+            },
+            available: if self.mask & NodeMetrics::PLACEMENT != 0 {
+                tree.layer_placement(node)
+                    .map(|placed| placed.available_size)
+            } else {
+                None
+            },
+        }
     }
 
     fn unread(&self, binding: &Binding, revision: u64, changed: u8) -> u8 {
@@ -471,17 +477,22 @@ impl Subscriptions {
         };
     }
     fn track_layout(&mut self, node: NodeId, links: &NodeSubscriptions) {
-        if links
+        let mask = links
             .bindings
             .iter()
-            .any(|&id| self.bindings[id].expr.self_metrics() != 0)
-        {
-            self.layout
+            .fold(0, |mask, &id| mask | self.bindings[id].expr.self_metrics());
+        if mask != 0 {
+            let sample = self
+                .layout
                 .entry(links.owner)
                 .or_default()
                 .entry(node)
                 .expect("live binding node")
                 .or_default();
+            if mask & !sample.mask != 0 {
+                sample.settled_revision = u64::MAX;
+            }
+            sample.mask = mask;
         } else {
             self.remove_layout(node, links.owner);
         }
@@ -513,8 +524,8 @@ impl Subscriptions {
                     continue;
                 }
                 sample.settled_revision = settled_revision;
-                let metrics = tree.layout_metrics(node);
-                let changed = sample.changed_metrics(metrics);
+                let metrics = sample.read(tree, node);
+                let changed = metrics.changes(sample.metrics);
                 sample.metrics = metrics;
                 if sample.feedback_revision != feedback_revision {
                     sample.feedback_revision = feedback_revision;
@@ -622,13 +633,16 @@ impl DataStore {
                 if sample.settled_revision == settled {
                     return false;
                 }
-                let changed = sample.changed_metrics(tree.layout_metrics(node));
+                let changed = sample.read(tree, node).changes(sample.metrics);
                 changed != 0
                     && tree.interaction_root(node) == surface
                     && nodes[node].bindings.iter().any(|&id| {
                         let binding = &subs.bindings[id];
-                        sample.unread(binding, revision, changed) != 0
-                            && binding_can_run(tree, binding, &self.mounts)
+                        let unread = sample.unread(binding, revision, changed);
+                        unread != 0
+                            && (binding_can_run(tree, binding, &self.mounts)
+                                || unread & NodeMetrics::PLACEMENT != 0
+                                    && placement_can_clear(tree, binding))
                     })
             })
         })
@@ -866,10 +880,10 @@ impl DataStore {
         pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             self.state.eval(expr, &mut self.scratch, None, max_bytes);
         pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
-            self.evaluate_node_binding(expr, (max_bytes, [0.0; 4]));
-        pub(crate) fn evaluate_node_binding(&mut self, expr: &BindingExpr, inputs: (usize, [f32; 4])) -> Result<UiValue, fmt::Error> =
+            self.evaluate_node_binding(expr, (max_bytes, NodeMetrics::default()));
+        pub(crate) fn evaluate_node_binding(&mut self, expr: &BindingExpr, inputs: (usize, NodeMetrics)) -> Result<UiValue, fmt::Error> =
             self.state.eval_binding(expr, &mut self.scratch, None, inputs);
-        pub(crate) fn layout_sample(&self, tree: TreeId, node: NodeId) -> [f32; 4] = {
+        pub(crate) fn layout_sample(&self, tree: TreeId, node: NodeId) -> NodeMetrics = {
             self.trees.get(&tree).and_then(|tree| {
                 let owner = tree.nodes.get(node)?.owner;
                 Some(tree.subs.layout.get(&owner)?.get(node)?.metrics)
@@ -911,6 +925,12 @@ impl DataStore {
         };
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
             self.accepts(path, ValueKind::from(value)) && value_is_finite(value);
+        pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
+            let slot = self.slot(path)?;
+            slot.extern_refs.map(|(contract, _)| contract.kind)
+                .or_else(|| slot.local_kind.map(|local| local.kind))
+                .or_else(|| self.public_value(path).map(ValueKind::from).filter(|kind| *kind != ValueKind::Null))
+        };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
             let valid = self.get(path).is_none_or(|v| *v == Null || ValueKind::from(v) == contract.kind);
@@ -1809,7 +1829,9 @@ impl DataStore {
                         binding.pending = None;
                         return false;
                     }
-                    if !binding_can_run(tree, binding, &self.mounts) {
+                    if !binding_can_run(tree, binding, &self.mounts)
+                        && !(binding.pending == Some(Layout) && placement_can_clear(tree, binding))
+                    {
                         return true;
                     }
                     let layout_feedback = binding.pending.take() == Some(Layout);
@@ -1818,8 +1840,8 @@ impl DataStore {
                     let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
                     let metrics = if binding.expr.self_metrics() != 0 {
                         subs.layout.get(&binding.owner).and_then(|samples| samples.get(binding.node))
-                            .map_or([0.0; 4], |sample| sample.metrics)
-                    } else { [0.0; 4] };
+                            .map_or_else(NodeMetrics::default, |sample| sample.metrics)
+                    } else { NodeMetrics::default() };
                     let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), (max_bytes, metrics)) else { return false };
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
@@ -2256,6 +2278,12 @@ impl DataStore {
     }
 }
 
+fn placement_can_clear(tree: &UiTree, binding: &Binding) -> bool {
+    binding.expr.self_metrics() & NodeMetrics::PLACEMENT != 0
+        && tree.layers().is_layer_root(binding.node)
+        && tree.layer_placement(binding.node).is_none()
+}
+
 fn binding_can_run(
     tree: &UiTree,
     binding: &Binding,
@@ -2538,7 +2566,7 @@ impl StoreState {
         fn value_slots(&self) -> ValueSlots<'_> = ValueSlots::interned(&self.interner, &self.values);
         fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             expr.evaluate_limited(self.value_slots(), self.localizer.as_deref(), scratch, previous, max_bytes);
-        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, [f32; 4])) -> Result<UiValue, fmt::Error> = match expr {
+        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, fmt::Error> = match expr {
             BindingExpr::Direct(path) => {
                 let value = value_at(self.value_slots(), *path);
                 if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }

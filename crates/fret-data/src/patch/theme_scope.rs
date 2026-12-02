@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::expand::{Expansion, Scope};
+use super::expand::{Expansion, Scope, projected_content};
 use super::{
     CompiledModule, InstanceId, Property, PropertyValue, configuration::event_property, is_flow,
 };
@@ -121,9 +121,7 @@ impl OpenerIndex {
         let mut branch = None;
         for (child, node) in nodes.iter().enumerate() {
             let tag = node.tag.as_str();
-            if matches!(tag, "param" | "state" | "on" | "tokens")
-                || skip_named_slots && tag == "slot"
-            {
+            if !projected_content(node) || skip_named_slots && node.slot_input() {
                 continue;
             }
             let previous_branch = branch.take().filter(|_| matches!(tag, "else-if" | "else"));
@@ -348,29 +346,41 @@ impl Expansion<'_> {
         });
         let theme = ThemeScope(Some(frame.clone()));
         let definition_scope = scope.with_theme(theme.clone());
-        let limit = self.program.string_limit();
         for (name, entry) in definitions {
             let expr = self.bind(&definition_scope, entry)?;
-            if limit.is_some() && expr.dependencies().next().is_some() {
-                let count = self.theme_tokens.computed.get_or_insert_with(|| {
-                    self.program
-                        .definitions
-                        .iter()
-                        .filter(|definition| definition.computed)
-                        .count()
-                });
-                *count += 1;
-                self.program
-                    .check_limit(SandboxLimit::Computed, *count, entry.span)?;
-            }
-            self.theme_tokens.pending_span.get_or_insert(entry.span);
-            self.theme_tokens.pending.insert(
-                frame.tokens[&name],
-                Some(Computed::new(expr, limit, entry.span)),
-            );
+            self.queue_scoped_computed(frame.tokens[&name], expr, entry.span)?;
         }
         self.theme_tokens.frames.insert(id, theme.clone());
         Ok(theme)
+    }
+
+    pub(super) fn queue_scoped_computed(
+        &mut self,
+        path: PathId,
+        expr: Expr,
+        span: Span,
+    ) -> Checked<()> {
+        let limit = self.program.string_limit();
+        if limit.is_some()
+            && (expr.dependencies().next().is_some()
+                || self.store.origin(path) == Some(PathOrigin::Local))
+        {
+            let count = self.theme_tokens.computed.get_or_insert_with(|| {
+                self.program
+                    .definitions
+                    .iter()
+                    .filter(|definition| definition.computed)
+                    .count()
+            });
+            *count += 1;
+            self.program
+                .check_limit(SandboxLimit::Computed, *count, span)?;
+        }
+        self.theme_tokens.pending_span.get_or_insert(span);
+        let mut computed = Computed::new(expr, limit, span);
+        computed.authored = self.store.origin(path) == Some(PathOrigin::Local);
+        self.theme_tokens.pending.insert(path, Some(computed));
+        Ok(())
     }
 
     fn intern_theme_token(

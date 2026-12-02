@@ -8,7 +8,7 @@ use super::{
     CompiledModule, Template,
     expand::{
         CallProperty, PropertyWinner, call_properties, element_declarations, forwards_rest,
-        projected_slot,
+        projected_content, projected_slot,
     },
     is_flow,
     style::Rule,
@@ -115,7 +115,8 @@ struct Scope<'a> {
     lexical: Rc<LexicalScope>,
     caller: Option<(&'a Node, &'a Self)>,
     forwarded: &'a [CallProperty<'a, ()>],
-    caller_class: Option<(&'a Entry, ())>,
+    caller_classes: &'a [(&'a Entry, ())],
+    merged: &'a [CallProperty<'a, ()>],
     toggle: bool,
 }
 
@@ -135,7 +136,8 @@ struct TemplateContext {
     index: usize,
     lexical: Rc<LexicalScope>,
     forwarded: SmallVec<[SourceSpan; 4]>,
-    caller_class: Option<SourceSpan>,
+    caller_classes: SmallVec<[SourceSpan; 2]>,
+    merged: SmallVec<[SourceSpan; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -230,12 +232,9 @@ impl<'a> ProjectAnalysis<'a> {
         let nodes = &self.module.source.declarations[index].children;
         for param in nodes.iter().filter(|node| node.tag == "param") {
             let supplied = scope.caller.is_some_and(|(call, caller)| {
-                call_properties(call, (), caller.forwarded, caller.caller_class).any(
-                    |(name, ..)| {
-                        !matches!(name, "id" | "key")
-                            && param.name().ok() == Some(parameter_name(name))
-                    },
-                )
+                call_properties(call, (), caller.forwarded, None).any(|(name, ..)| {
+                    !matches!(name, "id" | "key") && param.name().ok() == Some(parameter_name(name))
+                })
             });
             if !supplied {
                 self.check_entries(param, &scope.lexical, false);
@@ -254,7 +253,16 @@ impl<'a> ProjectAnalysis<'a> {
                     .iter()
                     .map(|(_, entry, _)| entry.span)
                     .collect(),
-                caller_class: scope.caller_class.map(|(entry, _)| entry.span),
+                caller_classes: scope
+                    .caller_classes
+                    .iter()
+                    .map(|(entry, _)| entry.span)
+                    .collect(),
+                merged: scope
+                    .merged
+                    .iter()
+                    .map(|(_, entry, _)| entry.span)
+                    .collect(),
             })
         {
             return;
@@ -264,7 +272,10 @@ impl<'a> ProjectAnalysis<'a> {
             ..scope.clone()
         };
         self.token_blocks(nodes, &scope);
-        for state in nodes.iter().filter(|node| node.tag == "state") {
+        for state in nodes
+            .iter()
+            .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
+        {
             self.check_entries(state, &scope.lexical, scope.toggle);
         }
         self.body(nodes, &scope, false);
@@ -291,6 +302,9 @@ impl<'a> ProjectAnalysis<'a> {
         skip_named_slots: bool,
         openers: &Openers<'_>,
     ) {
+        for provider in nodes.iter().filter(|node| node.tag == "provide") {
+            self.check_entries(provider, &scope.lexical, scope.toggle);
+        }
         let mut remaining = Activity::Always;
         for node in nodes.iter().filter(|node| !skip(node, skip_named_slots)) {
             let tag = node.tag.as_str();
@@ -313,13 +327,9 @@ impl<'a> ProjectAnalysis<'a> {
                 "slot" => self.slot(node, scope),
                 "if" | "else-if" | "else" | "for" => {
                     let lexical = self.lexical(&scope.lexical, Some(node), &node.children);
-                    let flow = if tag == "for" {
-                        scope.children(lexical)
-                    } else {
-                        Scope {
-                            lexical,
-                            ..scope.clone()
-                        }
+                    let flow = Scope {
+                        lexical,
+                        ..scope.clone()
                     };
                     self.token_blocks(&node.children, &flow);
                     if tag == "for" {
@@ -340,10 +350,10 @@ impl<'a> ProjectAnalysis<'a> {
         let nodes = &self.module.source.declarations[index].children;
         let rest = nodes.iter().any(forwards_rest);
         let mut forwarded = SmallVec::<[CallProperty<'_, ()>; 4]>::new();
-        let mut caller_class = None;
-        for (name, entry, ()) in call_properties(call, (), caller.forwarded, caller.caller_class) {
+        let mut caller_classes = SmallVec::<[_; 4]>::new();
+        for (name, entry, ()) in call_properties(call, (), caller.forwarded, None) {
             if name == "class" {
-                caller_class = Some((entry, ()));
+                caller_classes.push((entry, ()));
             } else if rest
                 && (matches!(name, "id" | "key")
                     || !nodes.iter().any(|node| {
@@ -353,11 +363,13 @@ impl<'a> ProjectAnalysis<'a> {
                 forwarded.push((name, entry, ()));
             }
         }
+        caller_classes.extend_from_slice(caller.caller_classes);
         let scope = Scope {
             lexical: self.lexical(&caller.lexical, Some(call), &[]),
             caller: Some((call, caller)),
             forwarded: &forwarded,
-            caller_class,
+            caller_classes: &caller_classes,
+            merged: caller.merged,
             toggle: false,
         };
         self.template(index, &scope);
@@ -365,17 +377,37 @@ impl<'a> ProjectAnalysis<'a> {
 
     fn slot(&mut self, node: &Node, scope: &Scope<'_>) {
         let projection = scope.caller.and_then(|(call, caller)| {
-            let (nodes, owner) = projected_slot(&call.children, node.name().ok()?)?;
+            let (nodes, owner) =
+                projected_slot(&call.children, node.name().ok()?, node.flag("merge-props"))?;
             Some((caller, nodes, owner))
         });
         let (caller, nodes, owner) = projection.unwrap_or((scope, &node.children, Some(node)));
-        let child = caller.children(self.lexical(&caller.lexical, owner, nodes));
+        let mut merged = SmallVec::<[_; 8]>::from_slice(scope.merged);
+        if projection.is_some() && node.flag("merge-props") {
+            merged.extend(
+                node.entries
+                    .iter()
+                    .filter_map(|entry| Some((crate::blueprint::use_argument(entry)?, entry, ()))),
+            );
+        }
+        let child = Scope {
+            caller_classes: scope.caller_classes,
+            forwarded: scope.forwarded,
+            merged: &merged,
+            ..caller.children(self.lexical(&caller.lexical, owner, nodes))
+        };
         self.token_blocks(nodes, &child);
         self.body(nodes, &child, owner.is_none());
     }
 
     fn element(&mut self, node: &Node, parent: &Scope<'_>, openers: &Openers<'_>) {
-        let properties = element_declarations(node, (), parent.forwarded, parent.caller_class);
+        let properties = element_declarations(
+            node,
+            (),
+            parent.forwarded,
+            parent.caller_classes,
+            parent.merged,
+        );
         let anchor = properties
             .iter()
             .find(|(name, ..)| *name == "anchor")
@@ -459,7 +491,7 @@ impl<'a> ProjectAnalysis<'a> {
             let slot = |name: &str| {
                 scope
                     .caller
-                    .is_some_and(|(call, _)| projected_slot(&call.children, name).is_some())
+                    .is_some_and(|(call, _)| projected_slot(&call.children, name, false).is_some())
             };
             match validation::known_value(self.module, entry, slot) {
                 Some(UiValue::Bool(true)) => Always,
@@ -634,8 +666,7 @@ impl<'a> ProjectAnalysis<'a> {
 }
 
 fn skip(node: &Node, skip_named_slots: bool) -> bool {
-    matches!(node.tag.as_str(), "param" | "state" | "on" | "tokens")
-        || skip_named_slots && node.tag == "slot"
+    !projected_content(node) || skip_named_slots && node.slot_input()
 }
 
 fn inline_tokens(nodes: &[Node]) -> impl Iterator<Item = &Node> {

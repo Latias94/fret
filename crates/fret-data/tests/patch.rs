@@ -364,8 +364,7 @@ fn changing_a_keyed_slots_name_replaces_its_projected_identity() {
             r#"
         template Card {{ slot {name} id=projection; }}
         template Main {{ use Card id=card {{
-            slot title {{ text_input id=label value=title; }}
-            slot body {{ text_input id=label value=body; }}
+            slot {name} {{ text_input id=label value={name}; }}
         }}; }}
     "#
         ))

@@ -2,7 +2,7 @@ use bitflags::bitflags;
 use fret_render::Rect;
 
 use super::{axis_overflow, finite, rect_axes};
-use crate::{DirtyFlags, NodeId, PseudoState, UiTree};
+use crate::{AttrChannel, DirtyFlags, NodeId, PseudoState, UiTree, layout::ArrowLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlacementTarget {
@@ -46,7 +46,26 @@ pub struct PlacedLayer {
     pub target: PlacementTarget,
     pub anchor_point: [f32; 2],
     pub side: PlacementSide,
+    pub align: PlacementAlign,
+    pub arrow: Option<ArrowLayout>,
+    /// Available width and height in logical pixels after accounting for the resolved side,
+    /// viewport margin, and anchor gap.
+    pub available_size: [f32; 2],
+    /// The placed border box before visual motion and transforms.
     pub bounds: Rect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayerFit {
+    surface: NodeId,
+    target: PlacementTarget,
+    anchor: Rect,
+    viewport: Rect,
+    rule: Placement,
+    side: PlacementSide,
+    rtl_alignment: bool,
+    available_size: [f32; 2],
+    pub(crate) constraints: PlacementConstraints,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,6 +100,24 @@ impl PlacementSide {
     fn before(self) -> bool {
         matches!(self, Self::Above | Self::Left)
     }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Above => Self::Below,
+            Self::Below => Self::Above,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Above => "top",
+            Self::Below => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,6 +126,32 @@ pub enum PlacementAlign {
     Start,
     Center,
     End,
+}
+
+impl PlacementAlign {
+    fn fraction(self) -> f32 {
+        match self {
+            Self::Start => 0.0,
+            Self::Center => 0.5,
+            Self::End => 1.0,
+        }
+    }
+
+    fn mirrored(self) -> Self {
+        match self {
+            Self::Start => Self::End,
+            Self::Center => Self::Center,
+            Self::End => Self::Start,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+        }
+    }
 }
 
 bitflags! {
@@ -156,27 +219,35 @@ pub fn compute_placement(
     viewport: Rect,
     placement: Placement,
 ) -> (Rect, PlacementSide) {
+    let max_size = placement.max_size(viewport);
+    let size = std::array::from_fn(|axis| {
+        finite(size[axis])
+            .max(0.0)
+            .min(max_size[axis].unwrap_or(f32::MAX))
+    });
+    let (bounds, side, _) = resolve_placement(anchor, size, viewport, placement);
+    (bounds, side)
+}
+
+fn resolve_placement(
+    anchor: Rect,
+    size: [f32; 2],
+    viewport: Rect,
+    placement: Placement,
+) -> (Rect, PlacementSide, PlacementAlign) {
     use PlacementAdjustments as A;
-    use PlacementSide::*;
-    let (axis, before, opposite) = match placement.side {
-        Above => (1, true, Below),
-        Below => (1, false, Above),
-        Left => (0, true, Right),
-        Right => (0, false, Left),
-    };
+    let axis = placement.side.axis();
     let cross = 1 - axis;
     let anchor = rect_axes(anchor).map(|[start, extent]| [finite(start), finite(extent).max(0.0)]);
     let view = placement.inner_view(viewport);
-    let max_size = placement.max_size(viewport);
-    let size: [f32; 2] = std::array::from_fn(|i| {
-        finite(size[i])
-            .max(0.0)
-            .min(max_size[i].unwrap_or(f32::MAX))
-    });
     let [start, extent] = anchor[axis];
     let gap = finite(placement.gap);
     let (near, far) = (start - size[axis] - gap, start + extent + gap);
-    let (mut at, other) = if before { (near, far) } else { (far, near) };
+    let (mut at, other) = if placement.side.before() {
+        (near, far)
+    } else {
+        (far, near)
+    };
     let (mut side, flags) = (placement.side, placement.adjustments);
     let overflow = |i, start| {
         axis_overflow(view[i], [start, size[i]])
@@ -185,18 +256,18 @@ pub fn compute_placement(
     };
     let flip = [A::FLIP_X, A::FLIP_Y];
     if flags.contains(flip[axis]) && overflow(axis, other) < overflow(axis, at) {
-        (at, side) = (other, opposite);
+        (at, side) = (other, side.opposite());
     }
     let [start, extent] = anchor[cross];
     let excess = extent - size[cross];
-    let align = match placement.align {
-        PlacementAlign::Start => 0.0,
-        PlacementAlign::Center => excess * 0.5,
-        PlacementAlign::End => excess,
-    };
-    let (mut across, mirrored) = (start + align, start + excess - align);
-    if flags.contains(flip[cross]) && overflow(cross, mirrored) < overflow(cross, across) {
-        across = mirrored;
+    let mut align = placement.align;
+    let mut across = start + excess * align.fraction();
+    if flags.contains(flip[cross]) && align != PlacementAlign::Center {
+        let mirrored = start + excess * align.mirrored().fraction();
+        if overflow(cross, mirrored) < overflow(cross, across) {
+            across = mirrored;
+            align = align.mirrored();
+        }
     }
     let slide = [A::SLIDE_X, A::SLIDE_Y];
     let [x, y] = std::array::from_fn(|i| {
@@ -208,7 +279,7 @@ pub fn compute_placement(
             wanted
         }
     });
-    (Rect::new(x, y, size[0], size[1]), side)
+    (Rect::new(x, y, size[0], size[1]), side, align)
 }
 
 impl UiTree {
@@ -255,10 +326,15 @@ impl UiTree {
     }
 
     // Select the side using the initial size once, then constrain a single final solve.
-    pub(crate) fn layer_fit(&self, root: NodeId) -> Option<(PlacedLayer, PlacementConstraints)> {
+    pub(crate) fn layer_fit(&self, root: NodeId) -> Option<LayerFit> {
         let entry = self.layers.open_layer(root)?;
-        let (target, rule) = entry.layer.position()?;
+        let (target, mut rule) = entry.layer.position()?;
         let viewport = self.placement_viewport(entry.surface)?;
+        let rtl_alignment = matches!(target, PlacementTarget::Anchor(anchor)
+            if rule.side.axis() == 1 && self.layout.direction(anchor).is_rtl());
+        if rtl_alignment {
+            rule.align = rule.align.mirrored();
+        }
         let anchor = match target {
             PlacementTarget::Anchor(anchor) => self.visual_bounds(anchor)?,
             PlacementTarget::Point([x, y]) => Rect::new(x, y, 0.0, 0.0),
@@ -275,8 +351,7 @@ impl UiTree {
                 0.0,
             ),
         };
-        let bounds = self.bounds(root)?;
-        let natural = entry.measured.unwrap_or([bounds.width, bounds.height]);
+        let natural = entry.measured?;
         let side = if matches!(
             target,
             PlacementTarget::ViewportCenter | PlacementTarget::ViewportTop(_)
@@ -286,57 +361,43 @@ impl UiTree {
             compute_placement(anchor, natural, viewport, rule).1
         };
         let inner = rule.inner_view(viewport);
-        let mut fit = PlacementConstraints::base(rule, viewport);
-        let size = entry.layer.placement_size;
         let main = side.axis();
         let cross = 1 - main;
-        let axes = rect_axes(anchor);
+        let [start, span] = inner[main];
+        let [anchor_start, anchor_span] = rect_axes(anchor)[main];
+        let available_main = match target {
+            PlacementTarget::ViewportCenter => span,
+            PlacementTarget::ViewportTop(_) => start + span - anchor_start.max(start),
+            _ if side.before() => anchor_start - start - finite(rule.gap),
+            _ => start + span - anchor_start - anchor_span - finite(rule.gap),
+        };
+        let mut available_size = inner.map(|axis| axis[1]);
+        available_size[main] = available_main.clamp(0.0, span);
+        let mut constraints = PlacementConstraints::base(rule, viewport);
+        let size = entry.layer.placement_size;
         if size.contains(PlacementSize::FIT_AVAILABLE_MAIN) {
-            let [start, span] = inner[main];
-            let [anchor_start, anchor_span] = axes[main];
-            let available = match target {
-                PlacementTarget::ViewportCenter => span,
-                PlacementTarget::ViewportTop(_) => start + span - anchor_start.max(start),
-                _ if side.before() => anchor_start - start - finite(rule.gap),
-                _ => start + span - anchor_start - anchor_span - finite(rule.gap),
-            };
-            fit.max[main] = Some(available.clamp(0.0, span));
+            constraints.max[main] = Some(available_size[main]);
         }
         if size.contains(PlacementSize::FIT_AVAILABLE_CROSS) {
-            fit.max[cross] = Some(inner[cross][1]);
+            constraints.max[cross] = Some(available_size[cross]);
         }
-        if matches!(target, PlacementTarget::Anchor(_)) {
-            if size.contains(PlacementSize::MATCH_ANCHOR_WIDTH)
-                || size.contains(PlacementSize::MIN_ANCHOR_WIDTH) && natural[0] < anchor.width
-            {
-                fit.width = Some(anchor.width);
-            }
-            if let Some(width) = &mut fit.width {
-                *width = width.min(fit.max[0].unwrap_or(f32::MAX)).max(0.0);
-            }
+        if matches!(target, PlacementTarget::Anchor(_))
+            && (size.contains(PlacementSize::MATCH_ANCHOR_WIDTH)
+                || size.contains(PlacementSize::MIN_ANCHOR_WIDTH) && natural[0] < anchor.width)
+        {
+            constraints.width = Some(anchor.width.min(constraints.max[0].unwrap_or(f32::MAX)));
         }
-        let anchor_point = if matches!(target, PlacementTarget::Anchor(_)) {
-            let mut point = [anchor.x, anchor.y];
-            point[main] += if side.before() { 0.0 } else { axes[main][1] };
-            point[cross] += axes[cross][1]
-                * match rule.align {
-                    PlacementAlign::Start => 0.0,
-                    PlacementAlign::Center => 0.5,
-                    PlacementAlign::End => 1.0,
-                };
-            point
-        } else {
-            [anchor.x, anchor.y]
-        };
-        let mut placed = PlacedLayer {
+        Some(LayerFit {
             surface: entry.surface,
             target,
-            anchor_point,
+            anchor,
+            viewport,
+            rule,
             side,
-            bounds: anchor,
-        };
-        placed.bounds = placed.place([bounds.width, bounds.height], viewport, rule);
-        Some((placed, fit))
+            rtl_alignment,
+            available_size,
+            constraints,
+        })
     }
 
     pub(crate) fn layer_needs_fit(&self, root: NodeId, constraints: PlacementConstraints) -> bool {
@@ -347,44 +408,35 @@ impl UiTree {
         })
     }
 
-    pub(crate) fn publish_layer_fit(
-        &mut self,
-        root: NodeId,
-        mut placed: PlacedLayer,
-        constraints: PlacementConstraints,
-    ) {
-        let Some(entry) = self.layers.open_layer_mut(root) else {
-            return;
-        };
-        let new = entry.placed.is_none();
-        let Some((_, rule)) = entry.layer.position() else {
-            return;
-        };
-        let Some(viewport) = self.placement_viewport(placed.surface) else {
-            return;
-        };
+    pub(crate) fn publish_layer_fit(&mut self, root: NodeId, fit: LayerFit) -> bool {
         let Some(bounds) = self.bounds(root) else {
-            return;
+            return false;
         };
-        if let PlacementTarget::Anchor(anchor) = placed.target {
-            let Some(anchor) = self.visual_bounds(anchor) else {
-                return;
-            };
-            placed.bounds = anchor;
-        }
-        placed.bounds = placed.place([bounds.width, bounds.height], viewport, rule);
         let Some(entry) = self.layers.open_layer_mut(root) else {
-            return;
+            return false;
         };
-        entry.placed = Some(placed);
-        entry.constraints = Some(constraints);
-        self.set_layer_offset(
+        let placed = fit.place([bounds.width, bounds.height]);
+        let previous = entry.placed.replace(placed);
+        entry.constraints = Some(fit.constraints);
+        self.set_layer_projection(
             root,
-            [placed.bounds.x - bounds.x, placed.bounds.y - bounds.y],
+            Some(crate::tree::LayerProjection {
+                offset: [placed.bounds.x - bounds.x, placed.bounds.y - bounds.y],
+                origin: placed.transform_origin(),
+            }),
         );
-        if new {
+        if previous.map(|placed| (placed.side, placed.align)) != Some((placed.side, placed.align)) {
+            for (key, value) in [
+                ("data-side", placed.side.name()),
+                ("data-align", placed.align.name()),
+            ] {
+                self.set_state_attr(root, AttrChannel::PLACEMENT, key, Some(value));
+            }
+        }
+        if previous.is_none() {
             self.start_deferred_animation(root);
         }
+        previous.map(|placed| placed.available_size) != Some(placed.available_size)
     }
 
     pub(crate) fn refresh_layer_placements(&mut self) {
@@ -392,12 +444,11 @@ impl UiTree {
         for index in 0..self.layers.len() {
             let (_, layer) = self.layers.entry(index);
             let root = layer.root;
-            if let Some((placed, constraints)) = self.layer_fit(root) {
-                let entry = self.layers.open_layer(root).expect("open layer");
-                if self.layer_needs_fit(root, constraints) {
+            if let Some(fit) = self.layer_fit(root) {
+                if self.layer_needs_fit(root, fit.constraints) {
                     self.mark_dirty(root, DirtyFlags::LAYOUT);
-                } else if entry.measured.is_some() {
-                    self.publish_layer_fit(root, placed, constraints);
+                } else if self.publish_layer_fit(root, fit) {
+                    self.publish_placement_metrics_change();
                 }
             }
         }
@@ -413,39 +464,90 @@ impl UiTree {
     }
 }
 
-impl PlacedLayer {
-    fn place(self, size: [f32; 2], viewport: Rect, mut rule: Placement) -> Rect {
-        if matches!(
-            self.target,
-            PlacementTarget::Anchor(_) | PlacementTarget::Point(_)
-        ) {
-            rule.side = self.side;
-            rule.adjustments.remove(if self.side.axis() == 0 {
-                PlacementAdjustments::FLIP_X
-            } else {
-                PlacementAdjustments::FLIP_Y
-            });
-            let [x, y] = self.anchor_point;
-            let anchor = if matches!(self.target, PlacementTarget::Point(_)) {
-                Rect::new(x, y, 0.0, 0.0)
-            } else {
-                self.bounds
-            };
-            return compute_placement(anchor, size, viewport, rule).0;
-        }
-        let [x, y] = self.anchor_point;
-        let top = if matches!(self.target, PlacementTarget::ViewportCenter) {
-            y - size[1] * 0.5
-        } else {
-            y
+impl LayerFit {
+    fn place(self, size: [f32; 2]) -> PlacedLayer {
+        let size = size.map(|extent| finite(extent).max(0.0));
+        let main = self.side.axis();
+        let cross = 1 - main;
+        let mut rule = self.rule;
+        let (bounds, align) = match self.target {
+            PlacementTarget::Anchor(_) | PlacementTarget::Point(_) => {
+                rule.side = self.side;
+                rule.adjustments
+                    .remove([PlacementAdjustments::FLIP_X, PlacementAdjustments::FLIP_Y][main]);
+                let (bounds, _, align) = resolve_placement(self.anchor, size, self.viewport, rule);
+                (bounds, align)
+            }
+            PlacementTarget::ViewportCenter | PlacementTarget::ViewportTop(_) => {
+                let [x, y] = [self.anchor.x, self.anchor.y];
+                let top = if matches!(self.target, PlacementTarget::ViewportCenter) {
+                    y - size[1] * 0.5
+                } else {
+                    y
+                };
+                let view = rule.inner_view(self.viewport);
+                let wanted = [x - size[0] * 0.5, top];
+                let [x, y] = std::array::from_fn(|axis| {
+                    let [start, span] = view[axis];
+                    wanted[axis].clamp(start, start + (span - size[axis]).max(0.0))
+                });
+                (Rect::new(x, y, size[0], size[1]), PlacementAlign::Center)
+            }
         };
-        let view = rule.inner_view(viewport);
-        let [left, top] = [x - size[0] * 0.5, top];
-        Rect::new(
-            left.clamp(view[0][0], view[0][0] + (view[0][1] - size[0]).max(0.0)),
-            top.clamp(view[1][0], view[1][0] + (view[1][1] - size[1]).max(0.0)),
-            size[0],
-            size[1],
-        )
+        let axes = rect_axes(self.anchor);
+        let mut anchor_point = [self.anchor.x, self.anchor.y];
+        let arrow = matches!(self.target, PlacementTarget::Anchor(_)).then(|| {
+            if !self.side.before() {
+                anchor_point[main] += axes[main][1];
+            }
+            let [start, span] = axes[cross];
+            anchor_point[cross] += span * align.fraction();
+            let [popup_start, popup_span] = rect_axes(bounds)[cross];
+            let offset = (start + span * 0.5 - popup_start).clamp(0.0, popup_span);
+            ArrowLayout {
+                offset,
+                edge: self.side.opposite(),
+            }
+        });
+        PlacedLayer {
+            surface: self.surface,
+            target: self.target,
+            anchor_point,
+            side: self.side,
+            align: if self.rtl_alignment {
+                align.mirrored()
+            } else {
+                align
+            },
+            arrow,
+            available_size: self.available_size,
+            bounds,
+        }
+    }
+}
+
+impl PlacedLayer {
+    fn transform_origin(self) -> [f32; 2] {
+        let axes = rect_axes(self.bounds);
+        let offset = if let Some(arrow) = self.arrow {
+            let axis = arrow.edge.axis();
+            let mut point = [arrow.offset; 2];
+            point[axis] = if arrow.edge.before() {
+                0.0
+            } else {
+                axes[axis][1]
+            };
+            point
+        } else {
+            std::array::from_fn(|axis| self.anchor_point[axis] - axes[axis][0])
+        };
+        std::array::from_fn(|axis| {
+            let extent = axes[axis][1];
+            if extent > 0.0 {
+                finite(offset[axis] / extent).clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        })
     }
 }

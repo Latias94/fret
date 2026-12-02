@@ -120,7 +120,7 @@ macro_rules! general_properties {
 
 general_properties! {
     Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio", "drag-handle", "drop-kinds",
-        "grid-column", "grid-row", "grid-auto-columns", "grid-auto-rows"],
+        "grid-column", "grid-row", "grid-auto-columns", "grid-auto-rows", "transform-origin"],
     Bool => [
         "aria-expanded", "aria-invalid", "autofocus", "block-shortcuts", "checked", "click-through-dismiss",
         "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape",
@@ -151,7 +151,7 @@ general_properties! {
         "padding-right", "padding-start", "padding-top", "padding-x", "padding-y", "row-gap", "width", "word-spacing",
     ],
     Scalar => [
-        "aria-valuenow", "backdrop-blur", "backdrop-saturation", "border-bottom-width", "border-end-width", "border-left-width",
+        "animation-delay", "aria-valuenow", "backdrop-blur", "backdrop-saturation", "border-bottom-width", "border-end-width", "border-left-width",
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
         "flex-shrink", "font-weight", "font-width", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
         "inset-shadow-offset-y", "inset-shadow-spread", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",

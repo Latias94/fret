@@ -93,7 +93,7 @@ impl BlueprintEntry {
                 if crate::expr::SelfMetric::parse(code.trim().trim_matches(['{', '}']).trim())
                     .is_some()
                 {
-                    return fail(self.span, "$self layout metrics are read-only");
+                    return fail(self.span, "node-local layout metrics are read-only");
                 }
                 return resolve(code)
                     .map(Expr::from_path_access)
@@ -116,7 +116,7 @@ impl BlueprintEntry {
 }
 accessors! {
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
-        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
+        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback" | "when" | "merge-props"));
 }
 
 pub(crate) fn parameter_name(argument: &str) -> &str {
@@ -135,7 +135,13 @@ impl BlueprintNode {
         pub(crate) fn key(&self) -> Option<&str> = self.authored_id().or_else(|| self.text("key").filter(|_| self.tag != "for"));
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
-        pub(crate) fn name(&self) -> Parsed<&str> = self.require_arg(0)?.require_text("expected a name");
+        pub(crate) fn name(&self) -> Parsed<&str> = match self.arg(0) {
+            None if self.tag == "slot" => Ok("default"),
+            _ => self.require_arg(0)?.require_text("expected a name"),
+        };
+        pub(crate) fn flag(&self, name: &str) -> bool = self.prop(name)
+            .is_some_and(|entry| matches!(entry.value, Literal(V::Bool(true))));
+        pub(crate) fn slot_input(&self) -> bool = self.tag == "slot" && self.has_block;
         pub(crate) fn import_uri(&self) -> Parsed<&AssetRef> = {
             let entry = self.require_arg(0)?;
             match &entry.value { Asset(uri) => Ok(uri), _ => fail(entry.span, "expected an import URI") }
@@ -372,7 +378,8 @@ fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> 
         (File | Theme | Layer, "style") | (File, "keyframes") => (&[Name], Some(Style)),
         (File | Theme | Template, "tokens") => (&[], Some(Tokens)),
         (File | Template, "state") => (&[Name, Value], None),
-        (File, "computed") => (&[Name, Code], None),
+        (File | Template, "computed") | (Template, "provide") => (&[Name, Code], None),
+        (Template, "consume") => (&[Name], None),
         (File, "keymap" | "key-context") | (Keys, "keymap" | "key-context") => (&[], Some(Keys)),
         (Template, "on") => (&[Name], Some(Handler)),
         (Handler, "set") => (&[Name, Code], None),
@@ -419,6 +426,10 @@ fn parse_node(
     let (signature, block) =
         syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
     let is_loop = scope == Template && tag == "for";
+    let event_shorthand = scope == Template
+        && tag == "on"
+        && raw.children.is_none()
+        && raw_entries.iter().all(|entry| entry.name.is_some());
     let property_tag = match scope {
         Template if !matches!(tag, "use" | "slot") => tag,
         Style => style_target,
@@ -489,7 +500,13 @@ fn parse_node(
         let asset = matches!(scope, Template | Style)
             && property_kind(property_tag, field, &[]) == Some(PropType::Asset);
         let value = parse_value(entry, field, role, coerce, asset, span)?;
-        if (tag, name) == ("extern", Some("read-only")) {
+        if matches!(
+            (tag, name),
+            ("extern", Some("read-only"))
+                | ("slot", Some("merge-props"))
+                | ("param", Some("required"))
+                | ("provide", Some("writable"))
+        ) {
             span.ensure(matches!(value, Literal(V::Bool(_))), "expected a boolean")?;
         }
         if scope == Template && name == Some("commit") && !matches!(value, Binding(_)) {
@@ -509,7 +526,10 @@ fn parse_node(
     if matches!(scope, File | Theme) && tag == "layer" && raw.children.is_some() {
         span.ensure(position == 1, "a layer block requires one name")?;
     }
-    if let Some(missing) = signature.get(position) {
+    if event_shorthand {
+        return shorthand_event(entries, span);
+    }
+    if let Some(missing) = signature.get(position).filter(|_| tag != "slot") {
         let message = match missing {
             Value if tag == "state" => "requires an initial value",
             Value => "requires a token value",
@@ -557,7 +577,62 @@ fn parse_node(
     if scope == Template {
         node.validate_host_slot()?;
     }
+    if matches!(tag, "provide" | "consume") {
+        span.ensure(
+            token_name(node.name()?)
+                && !has_block
+                && node.args().count() == signature.len()
+                && node
+                    .entries
+                    .iter()
+                    .all(|entry| match (tag, entry.name.as_deref()) {
+                        (_, None) | ("provide", Some("writable")) => true,
+                        ("consume", Some("as")) => entry.as_str().is_some_and(namespace_segment),
+                        _ => false,
+                    }),
+            "invalid lexical context declaration",
+        )?;
+    }
     Ok(node)
+}
+
+fn shorthand_event(
+    entries: SmallVec<[BlueprintEntry; 6]>,
+    span: SourceSpan,
+) -> Parsed<BlueprintNode> {
+    let mut args = Vec::new();
+    let mut event = None;
+    for mut entry in entries {
+        if entry.field() == "arg" {
+            args.push(entry);
+        } else if let Some(name) = entry.name.take().filter(|_| event.is_none()) {
+            event = Some(BlueprintEntry {
+                name: None,
+                value: Literal(V::Str(name.into())),
+                annotation: None,
+                span: entry.span,
+            });
+            args.insert(0, entry);
+        } else {
+            return fail(entry.span, "expected one event action and optional `arg`");
+        }
+    }
+    let name = need(event, span, "expected an event action")?;
+    Ok(BlueprintNode {
+        tag: "on".into(),
+        entries: Arc::from([name]),
+        children: vec![BlueprintNode {
+            tag: "emit".into(),
+            entries: args.into(),
+            children: Vec::new(),
+            span,
+            exported: false,
+            has_block: false,
+        }],
+        span,
+        exported: false,
+        has_block: true,
+    })
 }
 
 fn combine_icon_path_arguments(entries: &mut SmallVec<[BlueprintEntry; 6]>) -> Parsed<()> {

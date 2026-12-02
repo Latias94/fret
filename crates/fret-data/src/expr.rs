@@ -32,17 +32,61 @@ pub(crate) enum SelfMetric {
     Height,
     ContentWidth,
     ContentHeight,
+    AvailableWidth,
+    AvailableHeight,
 }
 
 impl SelfMetric {
+    const PLACEMENT_NAMES: [&str; 2] = ["--available-width", "--available-height"];
+
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "$self.width" => Some(Self::Width),
             "$self.height" => Some(Self::Height),
             "$self.content-width" => Some(Self::ContentWidth),
             "$self.content-height" => Some(Self::ContentHeight),
+            "--available-width" => Some(Self::AvailableWidth),
+            "--available-height" => Some(Self::AvailableHeight),
             _ => None,
         }
+    }
+
+    fn value(self, metrics: NodeMetrics) -> UiValue {
+        let extent = match self {
+            Self::AvailableWidth => metrics.available.map(|size| size[0]),
+            Self::AvailableHeight => metrics.available.map(|size| size[1]),
+            _ => Some(metrics.layout[self as usize]),
+        };
+        extent.map_or(Null, |extent| F64(f64::from(extent)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct NodeMetrics {
+    pub(crate) layout: [f32; 4],
+    pub(crate) available: Option<[f32; 2]>,
+}
+
+impl NodeMetrics {
+    pub(crate) const LAYOUT: u8 = (1 << SelfMetric::AvailableWidth as u8) - 1;
+    pub(crate) const PLACEMENT: u8 =
+        (1 << SelfMetric::AvailableWidth as u8) | (1 << SelfMetric::AvailableHeight as u8);
+
+    pub(crate) fn changes(self, previous: Self) -> u8 {
+        let layout = self
+            .layout
+            .into_iter()
+            .zip(previous.layout)
+            .enumerate()
+            .fold(0, |mask, (index, (next, old))| {
+                mask | (u8::from(next != old) << index)
+            });
+        let axis = |index| {
+            self.available.map(|size| size[index]) != previous.available.map(|size| size[index])
+        };
+        layout
+            | (u8::from(axis(0)) << SelfMetric::AvailableWidth as u8)
+            | (u8::from(axis(1)) << SelfMetric::AvailableHeight as u8)
     }
 }
 
@@ -383,6 +427,17 @@ impl CompiledExpr {
         ])
     }
 
+    pub(crate) fn class_list(expressions: SmallVec<[Self; 4]>) -> Self {
+        if expressions.iter().all(|expr| expr.constant().is_some()) {
+            return Self::literal(ops::class_list(
+                expressions.iter().filter_map(Self::constant),
+            ));
+        }
+        let mut ops: Ops = expressions.into_iter().map(Self::into_operand).collect();
+        ops.push(ClassList(ops.len()));
+        Self::stack(ops)
+    }
+
     pub(crate) fn coerce(mut self, kind: ValueKind) -> Self {
         if !matches!(kind, ValueKind::Color | ValueKind::Length | ValueKind::F64) {
             return self;
@@ -501,9 +556,9 @@ impl CompiledExpr {
     accessors! {
         pub(crate) fn evaluate_limited(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
             scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
-            self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, [0.0; 4]));
+            self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, NodeMetrics::default()));
         pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
-            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, [f32; 4])) -> Result<UiValue, fmt::Error> = {
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, fmt::Error> = {
             let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics }, None);
             if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
             let value = value?;
@@ -536,7 +591,7 @@ struct EvalInputs<'a> {
     localizer: Option<&'a dyn Localizer>,
     previous: Option<&'a UiValue>,
     max_bytes: usize,
-    metrics: [f32; 4],
+    metrics: NodeMetrics,
 }
 struct BoundedText<'a> {
     text: &'a mut String,
@@ -661,7 +716,7 @@ impl EvalScratch {
     ) -> Result<Cow<'source, UiValue>, fmt::Error> {
         Ok(match op {
             Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
-            Metric(metric) => Cow::Owned(F64(f64::from(inputs.metrics[*metric as usize]))),
+            Metric(metric) => Cow::Owned(metric.value(inputs.metrics)),
             Literal(value) => Cow::Borrowed(value),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
             _ => return Err(fmt::Error),
@@ -727,7 +782,7 @@ impl EvalScratch {
                     continue;
                 }
                 Path(path) => value_at(inputs.values, *path).clone(),
-                Metric(metric) => F64(f64::from(inputs.metrics[*metric as usize])),
+                Metric(metric) => metric.value(inputs.metrics),
                 Literal(value) => value.clone(),
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 op => {

@@ -4,7 +4,9 @@ use fret_core::behaviors::{
     PlacementAlign, PlacementSide, PlacementSize, PlacementTarget, Tooltip, compute_placement,
 };
 use fret_core::input::PointerPhase;
-use fret_core::layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
+use fret_core::layout::{
+    ArrowLayout, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics,
+};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
@@ -490,6 +492,7 @@ fn fit_flips_then_measures_at_the_anchor_width_and_available_height() {
             NodeKind::Box,
             NodeStyle::default().with(|style| {
                 style.position = Position::Absolute;
+                style.inset.start = Length::Px(180.0);
                 style.inset.top = Length::Px(92.0);
                 style.width = Length::Px(112.0);
                 style.height = Length::Px(20.0);
@@ -534,10 +537,303 @@ fn fit_flips_then_measures_at_the_anchor_width_and_available_height() {
     );
     let placed = tree.layer_placement(popup).unwrap();
     assert_eq!(placed.side, PlacementSide::Above);
-    assert_eq!(placed.bounds, Rect::new(0.0, 0.0, 112.0, 92.0));
+    assert_eq!(placed.align, PlacementAlign::Start);
+    assert_eq!(placed.anchor_point, [180.0, 92.0]);
+    assert_eq!(placed.bounds, Rect::new(180.0, 0.0, 112.0, 92.0));
+    assert_eq!(placed.available_size, [300.0, 92.0]);
+    assert_eq!(
+        placed.arrow,
+        Some(ArrowLayout {
+            offset: 56.0,
+            edge: PlacementSide::Below,
+        })
+    );
     assert_eq!(tree.visual_bounds(popup), Some(placed.bounds));
     measured_widths.dedup();
     assert_eq!(measured_widths, [Some(160.0), Some(112.0)]);
+}
+
+fn placement_fixture(
+    tree: &mut UiTree,
+    anchor: Rect,
+    popup_size: [f32; 2],
+) -> (NodeId, NodeId, NodeId) {
+    use fret_core::layout::Position;
+
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let trigger = tree
+        .spawn_child(
+            surface,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.position = Position::Absolute;
+                style.inset.start = Length::Px(anchor.x);
+                style.inset.top = Length::Px(anchor.y);
+                style.width = Length::Px(anchor.width);
+                style.height = Length::Px(anchor.height);
+            }),
+        )
+        .unwrap();
+    let popup = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(popup_size[0]);
+            style.height = Length::Px(popup_size[1]);
+        }),
+    );
+    (surface, trigger, popup)
+}
+
+#[test]
+fn anchored_rtl_start_aligns_to_the_right_edge_and_points_toward_the_anchor() {
+    let mut tree = UiTree::new();
+    tree.set_root_language(fret_core::layout::Direction::Rtl, None);
+    let (surface, anchor, popup) =
+        placement_fixture(&mut tree, Rect::new(55.0, 24.0, 36.0, 20.0), [72.0, 40.0]);
+    tree.open_layer(
+        surface,
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.placement = Some(Placement {
+                align: PlacementAlign::Start,
+                ..Placement::default()
+            });
+        }),
+    )
+    .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 150.0])));
+
+    let trigger = tree.visual_bounds(anchor).unwrap();
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(
+        placed.bounds.x + placed.bounds.width,
+        trigger.x + trigger.width
+    );
+    assert_eq!(
+        (placed.side, placed.align),
+        (PlacementSide::Below, PlacementAlign::Start)
+    );
+    assert_eq!(tree.state_attr(popup, "data-align"), Some("start"));
+    let arrow = placed.arrow.unwrap();
+    assert_eq!(arrow.edge, PlacementSide::Above);
+    assert_eq!(
+        placed.bounds.x + arrow.offset,
+        trigger.x + trigger.width / 2.0
+    );
+
+    tree.node_mut(popup)
+        .unwrap()
+        .set_transform(Transform2d {
+            scale: [0.5; 2],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        tree.world_affine(popup).unwrap().point([arrow.offset, 0.0]),
+        [trigger.x + trigger.width / 2.0, placed.bounds.y]
+    );
+}
+
+#[test]
+fn projected_arrow_and_pivot_follow_the_final_flipped_and_slid_rect() {
+    let mut tree = UiTree::new();
+    let (surface, trigger, popup) =
+        placement_fixture(&mut tree, Rect::new(178.0, 115.0, 16.0, 10.0), [60.0, 40.0]);
+    tree.open_layer(
+        surface,
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(trigger);
+            layer.placement = Some(Placement {
+                gap: 4.0,
+                margin: 8.0,
+                ..Placement::default()
+            });
+        }),
+    )
+    .unwrap();
+    assert_eq!(tree.state_attr(popup, "data-popup-open"), Some("true"));
+    assert_eq!(tree.state_attr(popup, "data-side"), None);
+
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 140.0])));
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(
+        (placed.side, placed.align),
+        (PlacementSide::Above, PlacementAlign::End)
+    );
+    assert_eq!(placed.anchor_point, [194.0, 115.0]);
+    assert_eq!(placed.bounds, Rect::new(132.0, 71.0, 60.0, 40.0));
+    assert_eq!(placed.available_size, [184.0, 103.0]);
+    assert_eq!(
+        placed.arrow,
+        Some(ArrowLayout {
+            offset: 54.0,
+            edge: PlacementSide::Below,
+        })
+    );
+    assert_eq!(tree.state_attr(popup, "data-side"), Some("top"));
+    assert_eq!(tree.state_attr(popup, "data-align"), Some("end"));
+    assert_eq!(tree.state_attr(trigger, "data-side"), None);
+
+    let scale = Transform2d {
+        scale: [0.5; 2],
+        ..Transform2d::default()
+    };
+    tree.node_mut(popup).unwrap().set_transform(scale).unwrap();
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(159.0, 91.0, 30.0, 20.0))
+    );
+    assert_eq!(
+        tree.world_affine(popup).unwrap().point([54.0, 40.0]),
+        [186.0, 111.0]
+    );
+
+    tree.node_mut(trigger)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [20.0, 0.0],
+            ..Transform2d::default()
+        })
+        .unwrap();
+    tree.reconcile_pointer_hover(surface);
+    let clamped = tree.layer_placement(popup).unwrap();
+    assert_eq!(clamped.bounds, placed.bounds);
+    assert_eq!(clamped.arrow.unwrap().offset, 60.0);
+    assert_eq!(
+        tree.visual_bounds(popup),
+        Some(Rect::new(162.0, 91.0, 30.0, 20.0))
+    );
+    assert_eq!(tree.transform(popup), Some(scale));
+}
+
+#[test]
+fn placement_channels_follow_open_exit_and_live_reconfiguration() {
+    use fret_core::AttrChannel;
+
+    let mut tree = UiTree::new();
+    let (surface, trigger, popup) =
+        placement_fixture(&mut tree, Rect::new(24.0, 32.0, 20.0, 12.0), [48.0, 32.0]);
+    let tooltip = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let popover = layer(popup, LayerKind::Popover).with(|layer| {
+        layer.anchor = Some(trigger);
+        layer.placement = Some(Placement::default());
+    });
+    let own_attrs = AttrChannel::DEFAULT;
+    tree.set_state_attr(popup, own_attrs, "data-side", Some("controller"));
+    tree.set_state_attr(popup, own_attrs, "data-popup-open", Some("controller"));
+    tree.watch_state_attrs(popup, ["data-side", "data-align", "data-popup-open"]);
+    tree.open_layer(surface, popover).unwrap();
+    tree.open_layer(
+        surface,
+        layer(tooltip, LayerKind::Tooltip).with(|layer| {
+            layer.anchor = Some(trigger);
+            layer.placement = Some(Placement::default());
+        }),
+    )
+    .unwrap();
+    let viewport = ViewportMetrics::new([200.0, 140.0]);
+    tree.layout(LayoutPass::new(viewport));
+    assert_eq!(
+        tree.drain_state_attr_changes(|_| true).collect::<Vec<_>>(),
+        [popup]
+    );
+    assert!(tree.state_attr_matches(popup, "data-side", Some("controller")));
+
+    let new_side = popover.with(|layer| {
+        layer.placement = Some(Placement {
+            side: PlacementSide::Right,
+            ..Placement::default()
+        });
+    });
+    assert!(tree.update_open_layer(surface, new_side).unwrap());
+    assert_eq!(tree.layer_placement(popup), None);
+    assert_eq!(tree.state_attr(popup, "data-side"), Some("controller"));
+    assert_eq!(tree.state_attr(popup, "data-align"), None);
+    assert_eq!(tree.state_attr(popup, "data-popup-open"), Some("true"));
+    assert_eq!(tree.state_attr(tooltip, "data-side"), Some("bottom"));
+    tree.layout(LayoutPass::new(viewport));
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(tree.state_attr(popup, "data-side"), Some("right"));
+
+    tree.set_exit_animation(popup, Some(std::sync::Arc::new(Animation::default())));
+    assert!(tree.start_exit(popup));
+    assert_eq!(
+        tree.state_attr(popup, "data-popup-open"),
+        Some("controller")
+    );
+    tree.set_state_attr(popup, own_attrs, "data-popup-open", None);
+    assert!(!tree.state_attr_matches(popup, "data-popup-open", None));
+    assert_eq!(tree.layer_placement(popup), Some(placed));
+    assert_eq!(tree.state_attr(popup, "data-side"), Some("right"));
+    assert_eq!(tree.state_attr(popup, "data-align"), Some("start"));
+    tree.cancel_exit(popup);
+    assert_eq!(tree.state_attr(popup, "data-popup-open"), Some("true"));
+    assert!(tree.start_exit(popup));
+    let _ = tree.tick_animations(1.1);
+    assert_eq!(tree.layer_placement(popup), None);
+    assert_eq!(tree.state_attr(popup, "data-side"), Some("controller"));
+    assert_eq!(tree.state_attr(popup, "data-align"), None);
+    assert_eq!(tree.state_attr(popup, "data-popup-open"), None);
+    assert_eq!(tree.state_attr(tooltip, "data-popup-open"), Some("true"));
+}
+
+#[test]
+fn authored_origins_override_the_placement_pivot_without_rewriting_motion_channels() {
+    use fret_core::UiValue;
+    use fret_core::behaviors::{KeyframeTrack, MotionProperty};
+
+    let mut tree = UiTree::new();
+    let (surface, trigger, popup) =
+        placement_fixture(&mut tree, Rect::new(80.0, 40.0, 20.0, 20.0), [80.0, 64.0]);
+    tree.open_layer(
+        surface,
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(trigger);
+            layer.placement = Some(Placement::default());
+        }),
+    )
+    .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 200.0])));
+    let scale = Transform2d {
+        scale: [0.5; 2],
+        ..Transform2d::default()
+    };
+    let visual = |tree: &UiTree| tree.visual_bounds(popup).unwrap();
+    tree.node_mut(popup).unwrap().set_transform(scale).unwrap();
+    assert_eq!(visual(&tree), Rect::new(85.0, 60.0, 40.0, 32.0));
+
+    assert!(tree.set_transform_origin_explicit(popup, true).unwrap());
+    assert_eq!(visual(&tree), Rect::new(100.0, 76.0, 40.0, 32.0));
+    assert_eq!(tree.transform(popup), Some(scale));
+    let origin_x = KeyframeTrack::new(
+        MotionProperty::OriginX,
+        vec![(0.0, UiValue::I64(0)), (1.0, UiValue::I64(1))],
+    )
+    .unwrap();
+    tree.set_animation(
+        popup,
+        Some(Animation {
+            tracks: vec![origin_x],
+            ..Animation::default()
+        }),
+    );
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(tree.transform(popup).unwrap().origin, [0.25, 0.5]);
+    assert_eq!(visual(&tree), Rect::new(90.0, 76.0, 40.0, 32.0));
+    tree.set_animation(popup, None);
+
+    assert!(tree.set_transform_origin_explicit(popup, false).unwrap());
+    assert_eq!(visual(&tree), Rect::new(85.0, 60.0, 40.0, 32.0));
+    let authored = Transform2d {
+        origin: [1.0; 2],
+        ..scale
+    };
+    tree.node_mut(popup)
+        .unwrap()
+        .set_transform(authored)
+        .unwrap();
+    assert_eq!(visual(&tree), Rect::new(120.0, 92.0, 40.0, 32.0));
+    assert_eq!(tree.transform(popup), Some(authored));
 }
 
 #[test]

@@ -148,8 +148,10 @@ impl AuthoredSites {
     pub(super) fn compile(program: &CompiledModule) -> Option<Self> {
         fn needs_sites(nodes: &[BlueprintNode]) -> bool {
             nodes.iter().any(|node| {
-                matches!(node.tag.as_str(), "state" | "tokens" | "on")
-                    || node.prop("theme").is_some()
+                matches!(
+                    node.tag.as_str(),
+                    "state" | "computed" | "provide" | "tokens" | "on"
+                ) || node.prop("theme").is_some()
                     || needs_sites(&node.children)
             })
         }

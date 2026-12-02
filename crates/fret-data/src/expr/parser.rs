@@ -155,7 +155,15 @@ impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'
             return Err("expression nesting is too deep");
         }
         let depth = depth + 1;
-        let prefix = if let Some(value) = self.number()? {
+        let placement = SelfMetric::PLACEMENT_NAMES.into_iter().find_map(|name| {
+            let tail = self.rest.strip_prefix(name)?;
+            (!tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_'))
+                .then_some((name, tail))
+        });
+        let prefix = if let Some((name, tail)) = placement {
+            self.advance(tail);
+            SelfMetric::parse(name).map(Metric)
+        } else if let Some(value) = self.number()? {
             Some(Literal(value))
         } else if let Some((_, op)) = PREFIX.iter().find(|(text, _)| self.eat(text)) {
             self.expression(ops, usize::MAX, depth)?;

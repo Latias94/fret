@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 
 use super::{
     CompiledModule, Desired, MountedNode, Template,
-    expand::{call_properties, is_rest_marker},
+    expand::{call_properties, forwards_rest, is_rest_marker, projected_content, slot_arguments},
     is_flow,
 };
 use crate::blueprint::{
@@ -24,6 +24,7 @@ use crate::{UiValue, ValueKind};
 struct DeclaredType<'a> {
     name: &'a str,
     kind: ValueKind,
+    row: Option<&'a Node>,
 }
 
 impl<'a> DeclaredType<'a> {
@@ -38,21 +39,104 @@ impl<'a> DeclaredType<'a> {
             name => ValueKind::named(name)
                 .ok_or_else(|| invalid(entry.span, format!("unknown type `{name}`")))?,
         };
-        Ok(Some(Self { name, kind }))
+        Ok(Some(Self {
+            name,
+            kind,
+            row: None,
+        }))
     }
 }
 
 type Locals<'a> = SmallVec<[(&'a str, Option<DeclaredType<'a>>); 8]>;
 
-fn add_loop_locals<'a>(locals: &mut Locals<'a>, item: &'a str) {
-    locals.push((item, None));
+fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
+    let (_, item, key) = node.loop_inputs()?;
+    let name = node
+        .prop("item-type")
+        .map(|entry| entry.require_text("expected an item type"))
+        .transpose()?;
+    let fields = || {
+        node.entries
+            .iter()
+            .filter_map(|entry| Some((entry.field().strip_prefix("field:")?, entry)))
+    };
+    let name = name.or_else(|| fields().next().map(|_| "object"));
+    let kind = name
+        .map(|name| {
+            ValueKind::named(name)
+                .ok_or_else(|| invalid(node.span, format!("unknown loop item type `{name}`")))
+        })
+        .transpose()?;
+    let mut seen = FxHashSet::default();
+    for (field, entry) in fields() {
+        if kind != Some(ValueKind::Object)
+            || !field.split('.').all(namespace_segment)
+            || !seen.insert(field)
+            || entry.as_str().and_then(ValueKind::named).is_none()
+        {
+            return fail(
+                entry.span,
+                format!("invalid or duplicate loop field `{field}`"),
+            );
+        }
+    }
+    let declared = name.zip(kind).map(|(name, kind)| DeclaredType {
+        name,
+        kind,
+        row: Some(node),
+    });
+    if let Some(row) = declared {
+        let key_kind = if key == "self" && row.kind != ValueKind::Object {
+            Some(row.kind)
+        } else {
+            loop_path_kind(node, row.kind, key)
+        };
+        if !matches!(
+            key_kind,
+            Some(
+                ValueKind::I64
+                    | ValueKind::F64
+                    | ValueKind::Str
+                    | ValueKind::Bool
+                    | ValueKind::Texture
+            )
+        ) && (row.kind != ValueKind::Object || !seen.is_empty())
+        {
+            return fail(
+                node.prop("key").map_or(node.span, |entry| entry.span),
+                format!("loop key `{key}` must name a string, integer, bool, or texture"),
+            );
+        }
+    }
+    locals.push((item, declared));
     locals.push((
         "index",
         Some(DeclaredType {
             name: "int",
             kind: ValueKind::I64,
+            row: None,
         }),
     ));
+    Ok(())
+}
+
+pub(super) fn loop_path_kind(node: &Node, kind: ValueKind, path: &str) -> Option<ValueKind> {
+    if path.is_empty() {
+        return Some(kind);
+    }
+    if kind != ValueKind::Object {
+        return None;
+    }
+    node.entries.iter().find_map(|entry| {
+        let field = entry.field().strip_prefix("field:")?;
+        if field == path {
+            return entry.as_str().and_then(ValueKind::named);
+        }
+        field
+            .strip_prefix(path)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+            .then_some(ValueKind::Object)
+    })
 }
 
 fn merge_slot_types<'a>(previous: &mut Locals<'a>, next: &Locals<'a>) {
@@ -61,7 +145,9 @@ fn merge_slot_types<'a>(previous: &mut Locals<'a>, next: &Locals<'a>) {
             .iter()
             .find(|(other, _)| other == name)
             .and_then(|(_, kind)| *kind);
-        if kind.map(|value| value.kind) != next_kind.map(|value| value.kind) {
+        if kind.map(|value| (value.kind, value.row.map(|row| row.span)))
+            != next_kind.map(|value| (value.kind, value.row.map(|row| row.span)))
+        {
             *kind = None;
         }
     }
@@ -75,6 +161,8 @@ fn merge_slot_types<'a>(previous: &mut Locals<'a>, next: &Locals<'a>) {
 #[derive(Default)]
 struct Signature<'a> {
     params: FxHashMap<&'a str, Option<DeclaredType<'a>>>,
+    required: Vec<&'a Node>,
+    slots: FxHashMap<&'a str, bool>,
     rest: SmallVec<[&'a Node; 2]>,
 }
 
@@ -85,6 +173,26 @@ impl<'a> Signature<'a> {
             signature
                 .params
                 .insert(node.name()?, DeclaredType::read(node)?);
+            if node.flag("required") {
+                signature.required.push(node);
+            }
+        }
+        let mut pending: SmallVec<_> = nodes.iter().collect::<SmallVec<[&Node; 8]>>();
+        while let Some(node) = pending.pop() {
+            if node.tag == "slot" {
+                *signature.slots.entry(node.name()?).or_default() |= node.flag("merge-props");
+            }
+            if node.tag == "use" {
+                for child in &node.children {
+                    if child.slot_input() {
+                        pending.extend(&child.children);
+                    } else {
+                        pending.push(child);
+                    }
+                }
+            } else if projected_content(node) {
+                pending.extend(&node.children);
+            }
         }
         let mut forwarding: SmallVec<[_; 8]> = nodes.iter().collect();
         while let Some(node) = forwarding.pop() {
@@ -171,13 +279,14 @@ impl<'a> SourceValidation<'a> {
     fn template(&mut self, template: &'a Node) -> Parsed<()> {
         let mut locals = Locals::new();
         let mut names = FxHashSet::default();
-        for node in template
-            .children
-            .iter()
-            .filter(|node| matches!(node.tag.as_str(), "param" | "state"))
-        {
-            let name = node.name()?;
-            if !namespace_segment(name) || !names.insert(name) {
+        for node in template.children.iter().filter(|node| {
+            matches!(
+                node.tag.as_str(),
+                "param" | "state" | "computed" | "consume"
+            )
+        }) {
+            let name = node.text("as").unwrap_or(node.name()?);
+            if !(node.tag == "consume" || namespace_segment(name)) || !names.insert(name) {
                 return fail(
                     node.span,
                     format!("invalid or duplicate template declaration `{name}`"),
@@ -194,7 +303,7 @@ impl<'a> SourceValidation<'a> {
         for node in &template.children {
             match node.tag.as_str() {
                 "param" => {}
-                "state" => self.default(node, &locals)?,
+                "state" | "computed" => self.default(node, &locals)?,
                 _ => self.visit(node, &mut locals)?,
             }
         }
@@ -227,10 +336,44 @@ impl<'a> SourceValidation<'a> {
 
     fn visit(&mut self, node: &'a Node, locals: &mut Locals<'a>) -> Parsed<()> {
         let count = locals.len();
+        if locals
+            .iter()
+            .any(|(_, kind)| kind.is_some_and(|kind| kind.row.is_some()))
+        {
+            for entry in node.entries.iter() {
+                let reads_row = self.check_loop_accesses(entry, locals)?;
+                if reads_row
+                    && !self.check_properties
+                    && !is_flow(&node.tag)
+                    && let Some(kind) =
+                        property_kind(&node.tag, entry.field(), self.module.custom_tags())
+                {
+                    self.check_property(
+                        &node.tag,
+                        canonical_property(&node.tag, entry.field()),
+                        kind,
+                        entry,
+                        locals,
+                    )?;
+                }
+                if reads_row
+                    && (entry.field() == "when" || matches!(node.tag.as_str(), "if" | "else-if"))
+                    && let Some(actual) = self.entry_kind(entry, locals)
+                    && actual != ValueKind::Bool
+                    && actual != ValueKind::Null
+                {
+                    return fail(
+                        entry.span,
+                        format!("condition expects `bool`, got `{}`", kind_name(actual)),
+                    );
+                }
+            }
+        }
         match node.tag.as_str() {
             "tokens" => return Ok(()),
             "use" => {
                 let index = self.callee(node)?;
+                self.check_call(node, index)?;
                 for (_, entry, ()) in call_properties(node, (), &[], None) {
                     if let Some(name) = use_argument(entry) {
                         self.check_argument(index, name, entry, locals)?;
@@ -242,7 +385,7 @@ impl<'a> SourceValidation<'a> {
                 }
                 let exports = self.call_slot_exports(index, node, locals, &scope)?;
                 for child in &node.children {
-                    let (slot, content) = if child.tag == "slot" {
+                    let (slot, content) = if child.slot_input() {
                         (child.name()?, child.children.as_slice())
                     } else {
                         ("default", std::slice::from_ref(child))
@@ -259,14 +402,22 @@ impl<'a> SourceValidation<'a> {
             }
             "slot" => locals.extend(self.slot_exports(node, locals)),
             "for" => {
-                let (_, item, _) = node.loop_inputs()?;
-                add_loop_locals(locals, item);
+                let (input, _, _) = node.loop_inputs()?;
+                if let Some(actual) = self.entry_kind(input, locals)
+                    && !matches!(actual, ValueKind::List | ValueKind::Null)
+                {
+                    return fail(
+                        input.span,
+                        format!("`for` requires a `list`, got `{}`", kind_name(actual)),
+                    );
+                }
+                add_loop_locals(locals, node)?;
             }
             "set" => self.validate_write(node, locals)?,
-            "param" | "state" => {
+            "param" | "state" | "computed" => {
                 return fail(node.span, "declaration must be a direct template child");
             }
-            "on" | "emit" => {}
+            "on" | "emit" | "provide" | "consume" => {}
             _ if !is_flow(&node.tag) && (self.check_properties || node.tag == "render-slot") => {
                 self.element_properties(node, locals)?
             }
@@ -279,6 +430,54 @@ impl<'a> SourceValidation<'a> {
             self.visit(child, locals)?;
         }
         locals.truncate(count);
+        Ok(())
+    }
+
+    fn check_call(&self, call: &'a Node, index: usize) -> Parsed<()> {
+        let signature = &self.signatures[&index];
+        if !forwards_rest(call) {
+            for parameter in &signature.required {
+                let name = parameter.name()?;
+                let supplied = call
+                    .entries
+                    .iter()
+                    .filter_map(use_argument)
+                    .any(|arg| parameter_name(arg) == name);
+                if !supplied {
+                    return fail(call.span, format!("missing required argument `{name}`"));
+                }
+            }
+        }
+        let mut passed = FxHashSet::default();
+        for slot in call.children.iter().filter(|node| node.slot_input()) {
+            let name = slot.name()?;
+            if !signature.slots.contains_key(name) {
+                return fail(slot.span, format!("unknown slot `{name}`"));
+            }
+            if !passed.insert(name) {
+                return fail(slot.span, format!("duplicate slot `{name}`"));
+            }
+        }
+        for (&name, &merge) in &signature.slots {
+            if merge
+                && let Some((children, input)) =
+                    super::expand::projected_slot(&call.children, name, true)
+            {
+                let span = input.map_or(call.span, |input| input.span);
+                let mut roots = children.iter().filter(|node| {
+                    projected_content(node) && !(input.is_none() && node.slot_input())
+                });
+                let root = roots.next();
+                if root.is_none_or(|node| is_flow(&node.tag) && node.tag != "use")
+                    || roots.next().is_some()
+                {
+                    return fail(
+                        span,
+                        "a `merge-props` slot requires exactly one projected element",
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -497,22 +696,36 @@ impl<'a> SourceValidation<'a> {
             };
             locals.push((name, signature.params[name].or(inferred)));
         }
-        for state in declarations.iter().filter(|node| node.tag == "state") {
+        for state in declarations
+            .iter()
+            .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
+        {
             locals.push((state.name()?, DeclaredType::read(state)?));
         }
         Ok(locals)
     }
 
     fn inferred_type(&self, entry: &Entry, locals: &Locals<'a>) -> Option<DeclaredType<'a>> {
+        if let Some(access) = self
+            .module
+            .expression(entry)
+            .and_then(CompiledExpr::path_access)
+            && access.channel.is_none()
+            && let Some(path) = self.module.symbols.resolve(access.base)
+            && let Some(known) = self.path_type(locals, entry.span.file_id, path)
+        {
+            return Some(known);
+        }
         self.entry_kind(entry, locals).map(|kind| DeclaredType {
             name: kind_name(kind),
             kind,
+            row: None,
         })
     }
 
     fn slot_exports(&self, slot: &'a Node, locals: &Locals<'a>) -> Locals<'a> {
         let mut exports = Locals::new();
-        for entry in slot.entries.iter() {
+        for entry in slot_arguments(slot) {
             if let Some(name) = use_argument(entry) {
                 exports.retain(|(earlier, _)| *earlier != name);
                 exports.push((name, self.inferred_type(entry, locals)));
@@ -559,7 +772,9 @@ impl<'a> SourceValidation<'a> {
                         let bindings =
                             self.call_slot_exports(self.callee(node)?, node, locals, scope)?;
                         for (name, bindings) in bindings {
-                            if let Some((projected, skip_named_slots)) = slot_content(node, name) {
+                            if let Some((projected, skip_named_slots)) =
+                                slot_content(node, name, false)
+                            {
                                 locals.extend(bindings);
                                 self.collect_slot_exports(
                                     projected,
@@ -576,14 +791,13 @@ impl<'a> SourceValidation<'a> {
                     }
                     continue;
                 }
-                "for" => add_loop_locals(locals, node.loop_inputs()?.1),
+                "for" => add_loop_locals(locals, node)?,
                 "slot" => {
                     let bindings = self.slot_exports(node, locals);
                     let name = node.name()?;
-                    if scope
-                        .call
-                        .is_some_and(|call| slot_content(call.node, name).is_some())
-                    {
+                    if scope.call.is_some_and(|call| {
+                        slot_content(call.node, name, node.flag("merge-props")).is_some()
+                    }) {
                         exports
                             .entry(name)
                             .and_modify(|previous| merge_slot_types(previous, &bindings))
@@ -606,6 +820,7 @@ impl<'a> SourceValidation<'a> {
         locals: &[(&str, Option<DeclaredType<'a>>)],
     ) -> Parsed<()> {
         let target = super::events::target(node)?;
+        self.check_loop_accesses(&target, locals)?;
         let Some(access) = self
             .module
             .expression(&target)
@@ -645,7 +860,17 @@ impl<'a> SourceValidation<'a> {
     ) -> Option<DeclaredType<'a>> {
         let head = path_head(path);
         if let Some((_, kind)) = locals.iter().rfind(|(name, _)| *name == head) {
-            return if head == path { *kind } else { None };
+            let kind = (*kind)?;
+            if head == path {
+                return Some(kind);
+            }
+            return loop_path_kind(kind.row?, kind.kind, &path[head.len() + 1..]).map(|kind| {
+                DeclaredType {
+                    name: kind_name(kind),
+                    kind,
+                    row: None,
+                }
+            });
         }
         let path_in_file = self.source.canonical_name(file, path);
         if let Some(state) = self.states.get(path_in_file.as_ref()) {
@@ -657,7 +882,54 @@ impl<'a> SourceValidation<'a> {
             .map(|(external, _)| DeclaredType {
                 name: kind_name(external.kind),
                 kind: external.kind,
+                row: None,
             })
+    }
+
+    fn check_loop_accesses(
+        &self,
+        entry: &Entry,
+        locals: &[(&str, Option<DeclaredType<'a>>)],
+    ) -> Parsed<bool> {
+        let Some(expr) = self.module.expression(entry) else {
+            return Ok(false);
+        };
+        let mut reads_row = false;
+        for access in expr.path_accesses() {
+            let Some(name) = self.module.symbols.resolve(access.base) else {
+                continue;
+            };
+            let head = path_head(name);
+            let Some((_, Some(declared))) = locals.iter().rfind(|(name, _)| *name == head) else {
+                continue;
+            };
+            let Some(node) = declared.row else { continue };
+            reads_row = true;
+            if head == name {
+                continue;
+            }
+            let fields = node
+                .entries
+                .iter()
+                .any(|entry| entry.field().starts_with("field:"));
+            let kind = |path| {
+                self.path_type(locals, entry.span.file_id, path)
+                    .map(|value| value.kind)
+            };
+            if kind(name).is_none()
+                && (fields || declared.kind != ValueKind::Object)
+                && !PathAccess::resolve(name, kind).is_ok_and(|access| access.channel.is_some())
+            {
+                return fail(
+                    entry.span,
+                    format!(
+                        "unknown field `{}` on loop item `{head}`",
+                        &name[head.len() + 1..]
+                    ),
+                );
+            }
+        }
+        Ok(reads_row)
     }
 
     fn entry_kind(
@@ -755,7 +1027,9 @@ impl<'a> SourceValidation<'a> {
         caller: &PartScope<'_>,
     ) -> Parsed<()> {
         if !self.module.custom_tags.iter().any(has_part_constraints)
-            || call.children.is_empty() && !self.empty_part_calls.insert(index)
+            || call.children.is_empty()
+                && caller.merged_part.is_none()
+                && !self.empty_part_calls.insert(index)
         {
             return Ok(());
         }
@@ -775,6 +1049,9 @@ impl<'a> SourceValidation<'a> {
                     if let Some((nodes, projected)) = scope.project(node)? {
                         self.validate_projected_parts(nodes, &projected)?;
                     }
+                }
+                "for" | "if" | "else-if" | "else" => {
+                    self.validate_projected_parts(&node.children, &scope.flow())?;
                 }
                 _ => {
                     self.validate_static_parts(node, scope)?;
@@ -867,7 +1144,7 @@ impl<'a> SourceValidation<'a> {
             }
             "use" => {
                 let index = self.callee(node)?;
-                let key = node.children.is_empty().then_some((
+                let key = (node.children.is_empty() && scope.merged_part.is_none()).then_some((
                     index,
                     query,
                     matches!(parent, PartParent::Controller),
@@ -889,7 +1166,7 @@ impl<'a> SourceValidation<'a> {
             }
             "for" => {
                 return Ok(
-                    if self.possible_parts(&node.children, &scope.children(), parent, query)? > 0 {
+                    if self.possible_parts(&node.children, &scope.flow(), parent, query)? > 0 {
                         query.limit
                     } else {
                         0
@@ -897,7 +1174,7 @@ impl<'a> SourceValidation<'a> {
                 );
             }
             "if" | "else-if" | "else" => {
-                return self.possible_parts(&node.children, &scope.children(), parent, query);
+                return self.possible_parts(&node.children, &scope.flow(), parent, query);
             }
             _ => {}
         }
@@ -939,7 +1216,14 @@ impl<'a> SourceValidation<'a> {
         node.entries
             .iter()
             .rfind(|entry| canonical_property(&node.tag, entry.field()) == "part")
-            .map_or(Some(UiValue::Null), |entry| self.static_value(entry, scope))
+            .map_or_else(
+                || {
+                    scope
+                        .merged_part
+                        .map_or(Some(UiValue::Null), |entry| constant(self.module, entry))
+                },
+                |entry| self.static_value(entry, scope),
+            )
     }
 
     fn condition(&self, entry: &Entry, scope: &PartScope<'_>) -> Option<bool> {
@@ -955,7 +1239,7 @@ impl<'a> SourceValidation<'a> {
             return constant(self.module, entry);
         };
         known_value(self.module, entry, |name| {
-            slot_content(call.node, name).is_some()
+            slot_content(call.node, name, false).is_some()
         })
     }
 }
@@ -972,6 +1256,7 @@ struct PartQuery {
 struct PartScope<'a> {
     call: Option<PartCall<'a>>,
     skip_named_slots: bool,
+    merged_part: Option<&'a Entry>,
 }
 
 #[derive(Clone, Copy)]
@@ -985,10 +1270,18 @@ impl<'a> PartScope<'a> {
         Self {
             call: Some(PartCall { node, caller }),
             skip_named_slots: false,
+            merged_part: caller.merged_part,
         }
     }
 
     fn children(self) -> Self {
+        Self {
+            merged_part: None,
+            ..self.flow()
+        }
+    }
+
+    fn flow(self) -> Self {
         Self {
             skip_named_slots: false,
             ..self
@@ -996,35 +1289,48 @@ impl<'a> PartScope<'a> {
     }
 
     fn skips(self, node: &Node) -> bool {
-        matches!(node.tag.as_str(), "param" | "state" | "tokens" | "on")
-            || self.skip_named_slots && node.tag == "slot"
+        !projected_content(node) || self.skip_named_slots && node.slot_input()
     }
 
     fn project(self, node: &'a Node) -> Parsed<Option<(&'a [Node], Self)>> {
         let Some(call) = self.call else {
             return Ok(None);
         };
-        Ok(Some(match slot_content(call.node, node.name()?) {
-            Some((nodes, skip_named_slots)) => (
-                nodes,
-                Self {
-                    skip_named_slots,
-                    ..*call.caller
-                },
-            ),
-            None => (&node.children, self.children()),
-        }))
+        let merged_part = if node.flag("merge-props") {
+            node.entries
+                .iter()
+                .rfind(|entry| parameter_name(entry.field()) == "part")
+        } else {
+            None
+        };
+        Ok(Some(
+            match slot_content(call.node, node.name()?, node.flag("merge-props")) {
+                Some((nodes, skip_named_slots)) => (
+                    nodes,
+                    Self {
+                        skip_named_slots,
+                        merged_part: merged_part.or(self.merged_part),
+                        ..*call.caller
+                    },
+                ),
+                None => (&node.children, self.flow()),
+            },
+        ))
     }
 }
 
-fn slot_content<'a>(call: &'a Node, name: &str) -> Option<(&'a [Node], bool)> {
-    let (nodes, owner) = super::expand::projected_slot(&call.children, name)?;
+fn slot_content<'a>(
+    call: &'a Node,
+    name: &str,
+    empty_fallback: bool,
+) -> Option<(&'a [Node], bool)> {
+    let (nodes, owner) = super::expand::projected_slot(&call.children, name, empty_fallback)?;
     Some((nodes, owner.is_none()))
 }
 
 fn has_slot_projections(nodes: &[Node], named_arguments: bool) -> bool {
     nodes.iter().any(|node| {
-        !named_arguments && node.tag == "slot"
+        node.tag == "slot" && !(named_arguments && node.slot_input())
             || has_slot_projections(&node.children, node.tag == "use")
     })
 }
@@ -1091,7 +1397,11 @@ fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> boo
             }
             Scalar => {
                 matches!(actual, K::Length | K::I64 | K::F64)
-                    || actual == K::Str && matches!(name, "font-width" | "radial-start-angle")
+                    || actual == K::Str
+                        && matches!(
+                            name,
+                            "animation-delay" | "font-width" | "radial-start-angle"
+                        )
             }
             Asset => matches!(actual, K::Str | K::Texture),
             Value(K::Length) => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),

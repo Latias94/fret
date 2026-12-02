@@ -7,7 +7,7 @@ use super::{
 };
 use crate::blueprint::{BlueprintManifest, parameter_name};
 use crate::expr::{ActionResult, VectorChannel};
-use crate::patch::expand::{argument_winners, property_winners};
+use crate::patch::expand::{argument_winners, property_winners, writable_provider};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
@@ -30,6 +30,8 @@ pub(super) struct Scopes {
     frames: Vec<Frame>,
     active: Option<usize>,
     named_content: bool,
+    inputs: Option<usize>,
+    exports: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,31 @@ struct Frame {
 enum SlotBinding {
     Projection { call: usize, name: SmolStr },
     Fallback(usize),
+    Consumers(Box<[Consumer]>),
+    Providers(Box<[Provider]>),
+}
+
+#[derive(Debug)]
+struct Consumer {
+    alias: SmolStr,
+    name: SmolStr,
+    span: Span,
+}
+
+#[derive(Debug)]
+struct Provider {
+    name: SmolStr,
+    value: ValueSite,
+    writable: bool,
+}
+
+impl Frame {
+    fn provider(&self, name: &str) -> Option<&Provider> {
+        let SlotBinding::Providers(providers) = &self.binding else {
+            return None;
+        };
+        providers.iter().rfind(|provider| provider.name == name)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +85,14 @@ pub(super) struct LexicalScope {
 }
 
 impl Scopes {
+    pub(super) fn active_frame(&self) -> Option<usize> {
+        self.active
+    }
+
+    fn export(&self, name: &str) -> Option<&Provider> {
+        self.frames[self.exports?].provider(name)
+    }
+
     fn enter(&mut self, binding: SlotBinding, locals: Range<usize>) {
         let index = self.frames.len();
         self.frames.push(Frame {
@@ -93,6 +128,75 @@ impl Scopes {
 }
 
 impl ManifestBody {
+    pub(in crate::patch) fn enter_consumers<'a>(
+        &mut self,
+        nodes: &'a [Node],
+        locals: &mut SmallVec<[&'a str; 4]>,
+        template_root: bool,
+    ) -> Parsed<bool> {
+        let start = locals.len();
+        let mut consumers = Vec::new();
+        for node in nodes.iter().filter(|node| node.tag == "consume") {
+            let name = node.name()?;
+            let alias = node.text("as").unwrap_or(name);
+            consumers.push(Consumer {
+                alias: alias.into(),
+                name: name.into(),
+                span: node.span,
+            });
+            locals.push(alias);
+        }
+        if consumers.is_empty() {
+            return Ok(false);
+        }
+        self.action_scopes.enter(
+            SlotBinding::Consumers(consumers.into()),
+            start..locals.len(),
+        );
+        if template_root {
+            self.action_scopes.inputs = self.action_scopes.active;
+        }
+        Ok(true)
+    }
+
+    pub(in crate::patch) fn enter_providers(
+        &mut self,
+        program: &CompiledModule,
+        source: &UiBlueprint,
+        nodes: &[Node],
+        locals: &[&str],
+        exported: bool,
+    ) -> Parsed<bool> {
+        let mut providers = Vec::new();
+        for node in nodes.iter().filter(|node| node.tag == "provide") {
+            let writable = node.flag("writable");
+            let value = if writable {
+                self.value(program, source, &writable_provider(node)?, locals, true)?
+            } else {
+                self.value(program, source, node.require_arg(1)?, locals, true)?
+            };
+            providers.push(Provider {
+                name: node.name()?.into(),
+                value,
+                writable,
+            });
+        }
+        if providers.is_empty() {
+            return Ok(false);
+        }
+        let frame = self.action_scopes.frames.len();
+        self.sites
+            .extend((0..providers.len()).map(|index| SiteEntry::Provider(frame, index)));
+        self.action_scopes.enter(
+            SlotBinding::Providers(providers.into()),
+            locals.len()..locals.len(),
+        );
+        if exported {
+            self.action_scopes.exports = Some(frame);
+        }
+        Ok(true)
+    }
+
     pub(super) fn action_value(
         &self,
         program: &CompiledModule,
@@ -116,7 +220,7 @@ impl ManifestBody {
                         ActionResult::Path(path) => path,
                     };
                     let name = program.symbol(path);
-                    if name != path_head(name)
+                    if name != path_head(name) && !locals.contains(&name)
                         || token_path(name)
                         || name.starts_with("@slot:")
                         || self.action_scopes.active.is_none() && !self.receives(name)
@@ -178,7 +282,7 @@ impl ManifestBody {
             return Ok(false);
         }
         let mut exports = SmallVec::new();
-        for entry in &*node.entries {
+        for entry in crate::patch::expand::slot_arguments(node) {
             if let Some(name) = use_argument(entry) {
                 exports.push((
                     name.into(),
@@ -200,6 +304,93 @@ impl ManifestBody {
     pub(in crate::patch) fn leave_action_scope(&mut self) {
         let scopes = &mut self.action_scopes;
         scopes.active = scopes.active.and_then(|index| scopes.frames[index].outer);
+    }
+}
+
+impl super::ManifestGraph {
+    pub(in crate::patch) fn check_contexts(&self, main: Option<usize>) -> Parsed<()> {
+        let incoming = self.incoming(0..self.bodies.len(), None);
+        let mut requirements = FxHashMap::default();
+        for (index, body) in self.bodies.iter().enumerate() {
+            if body.template.is_none() || Some(index) != main && incoming.contains_key(&index) {
+                continue;
+            }
+            let scopes = &body.action_scopes;
+            let inputs = scopes
+                .inputs
+                .and_then(|frame| match &scopes.frames[frame].binding {
+                    SlotBinding::Consumers(consumers) => Some(consumers.as_ref()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if let Some(consumer) = self
+                .requirements(index, &mut requirements)
+                .into_iter()
+                .find(|consumer| {
+                    Some(index) == main || !inputs.iter().any(|input| input.name == consumer.name)
+                })
+            {
+                return self.missing(consumer);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_entry_context(&self, index: usize) -> Parsed<()> {
+        self.requirements(index, &mut FxHashMap::default())
+            .first()
+            .map_or(Ok(()), |consumer| self.missing(consumer))
+    }
+
+    fn missing(&self, consumer: &Consumer) -> Parsed<()> {
+        crate::blueprint::fail(
+            consumer.span,
+            format!("no lexical provider for `{}`", consumer.name),
+        )
+    }
+
+    fn requirements<'a>(
+        &'a self,
+        index: usize,
+        cache: &mut FxHashMap<usize, Vec<&'a Consumer>>,
+    ) -> Vec<&'a Consumer> {
+        if let Some(requirements) = cache.get(&index) {
+            return requirements.clone();
+        }
+        let body = &self.bodies[index];
+        let scopes = &body.action_scopes;
+        let has_provider = |start, name| {
+            scopes.scopes(start).any(|frame| {
+                frame.provider(name).is_some()
+                    || matches!(frame.binding, SlotBinding::Projection { call, .. }
+                    if body.calls[call].callee.is_some_and(|callee| {
+                        self.bodies[callee].action_scopes.export(name).is_some()
+                    }))
+            })
+        };
+        let mut missing = Vec::new();
+        for frame in &scopes.frames {
+            if let SlotBinding::Consumers(consumers) = &frame.binding {
+                missing.extend(
+                    consumers
+                        .iter()
+                        .filter(|consumer| !has_provider(frame.outer, &consumer.name)),
+                );
+            }
+        }
+        for call in &body.calls {
+            if let Some(callee) = call.callee {
+                for consumer in self.requirements(callee, cache) {
+                    if !has_provider(call.scope, &consumer.name)
+                        && !missing.iter().any(|prior| prior.name == consumer.name)
+                    {
+                        missing.push(consumer);
+                    }
+                }
+            }
+        }
+        cache.insert(index, missing.clone());
+        missing
     }
 }
 
@@ -225,7 +416,7 @@ struct ScopedProperty<'a> {
 }
 
 type ArgumentsAtCall<'a> = SmallVec<[ScopedProperty<'a>; 4]>;
-type Aliases<'a> = SmallVec<[(Context, &'a ValueSite); 2]>;
+type Aliases<'a> = SmallVec<[(Context, &'a ValueSite, Option<VectorChannel>); 2]>;
 
 #[derive(Clone, Copy)]
 enum Origin {
@@ -296,6 +487,12 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         let context = self.context(body);
         match site {
             SiteEntry::Value(value) => self.describe_value(context, value, false, false, out),
+            SiteEntry::Provider(frame, index) => {
+                let scopes = &self.program.manifest.bodies[body].action_scopes;
+                if let SlotBinding::Providers(providers) = &scopes.frames[*frame].binding {
+                    self.describe_value(context, &providers[*index].value, false, false, out);
+                }
+            }
             SiteEntry::Default(index) => self.describe_default(context, *index, out),
             SiteEntry::Element(element) => self.describe_element(context, element, out),
             SiteEntry::Call(call) => self.describe_arguments(context, *call, out),
@@ -451,8 +648,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             }
             let channel = projected.or(path.entry.channel);
             let name = self.program.symbol(path.symbol);
-            let (origin, aliases) = self.resolve(context, name, path.scope, false);
-            let follow = name == path_head(name) && (access != Access::Read || channel.is_some());
+            let (origin, aliases) = self.resolve(context, name, path.scope, access, false);
             if let Some(origin) = origin {
                 let local = match origin {
                     Origin::Instance(span) => Some(span),
@@ -473,15 +669,15 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     out.write_paths.push(self.path_entry(path, channel, local));
                 }
             }
-            if follow
-                && !aliases.is_empty()
-                && seen.insert((context, std::ptr::from_ref(path), channel))
-            {
-                pending.extend(
-                    aliases
-                        .into_iter()
-                        .filter_map(|(scope, value)| Some((scope, value.direct()?, channel))),
-                );
+            if seen.insert((context, std::ptr::from_ref(path), channel)) {
+                pending.extend(aliases.into_iter().filter_map(|(scope, value, component)| {
+                    let channel = component.or(channel);
+                    (access != Access::Read || channel.is_some()).then_some((
+                        scope,
+                        value.direct()?,
+                        channel,
+                    ))
+                }));
             }
         }
     }
@@ -542,11 +738,11 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     }
                     Source::Lookup(path, scope) => {
                         let name = self.program.symbol(*path);
-                        let (_, aliases) = self.resolve(context, name, *scope, true);
+                        let (_, aliases) = self.resolve(context, name, *scope, Access::Read, true);
                         pending.extend(
-                            aliases
-                                .into_iter()
-                                .filter_map(|(scope, value)| Some((scope, value.action.as_ref()?))),
+                            aliases.into_iter().filter_map(|(scope, value, _)| {
+                                Some((scope, value.action.as_ref()?))
+                            }),
                         );
                     }
                 }
@@ -685,6 +881,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         context: Context,
         path: &str,
         scope: LexicalScope,
+        access: Access,
         document_defaults: bool,
     ) -> (Option<Origin>, Aliases<'a>) {
         let mut aliases = Aliases::new();
@@ -701,7 +898,11 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         {
             let shadowed = match &frame.binding {
                 SlotBinding::Fallback(slot) => {
-                    scopes.slots[*slot].resolve(context, name, &mut aliases)
+                    if path == name {
+                        scopes.slots[*slot].resolve(context, name, &mut aliases)
+                    } else {
+                        scopes.slots[*slot].contains(name)
+                    }
                 }
                 SlotBinding::Projection { call, name: slot } => {
                     let mut matched = false;
@@ -714,11 +915,39 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                             .filter(|outlet| outlet.name == *slot)
                         {
                             matched = true;
-                            all_export &= outlet.resolve(projector, name, &mut aliases);
+                            all_export &= if path == name {
+                                outlet.resolve(projector, name, &mut aliases)
+                            } else {
+                                outlet.contains(name)
+                            };
                         }
                     }
                     matched && all_export
                 }
+                SlotBinding::Consumers(consumers) => {
+                    if let Some((consumer, suffix)) = consumers
+                        .iter()
+                        .filter_map(|consumer| {
+                            let suffix = path.strip_prefix(consumer.alias.as_str())?;
+                            (suffix.is_empty() || suffix.starts_with('.'))
+                                .then_some((consumer, suffix))
+                        })
+                        .min_by_key(|(_, suffix)| suffix.len())
+                    {
+                        let channel = suffix.strip_prefix('.').and_then(VectorChannel::from_name);
+                        self.context_aliases(
+                            context,
+                            frame.outer,
+                            consumer.name.as_str(),
+                            (access, channel),
+                            &mut aliases,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SlotBinding::Providers(_) => false,
             };
             if shadowed {
                 return (None, aliases);
@@ -756,13 +985,76 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         } else {
             self.parameter(context, name, &mut aliases)
         };
+        if path != name {
+            aliases.clear();
+        }
         (free.then_some(Origin::Free), aliases)
+    }
+
+    fn context_aliases(
+        &mut self,
+        context: Context,
+        frame: Option<usize>,
+        name: &str,
+        (access, channel): (Access, Option<VectorChannel>),
+        aliases: &mut Aliases<'a>,
+    ) {
+        let mut pending: SmallVec<[_; 4]> = smallvec![(context, frame)];
+        let mut seen = FxHashSet::default();
+        let bodies = &self.program.manifest.bodies;
+        while let Some((context, start)) = pending.pop() {
+            if !seen.insert((context, start)) {
+                continue;
+            }
+            let scopes = &bodies[context.body].action_scopes;
+            let mut found = false;
+            for frame in scopes.scopes(start) {
+                if let Some(provider) = frame.provider(name) {
+                    if access == Access::Read || provider.writable {
+                        aliases.push((context, &provider.value, channel));
+                    }
+                    found = true;
+                    break;
+                }
+                if let SlotBinding::Projection { call, .. } = frame.binding
+                    && let Some(callee) = bodies[context.body].calls[call].callee
+                    && let Some(provider) = bodies[callee].action_scopes.export(name)
+                {
+                    if access == Access::Read || provider.writable {
+                        for projector in self.invoke_all(context, call) {
+                            aliases.push((projector, &provider.value, channel));
+                        }
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                match context.arguments {
+                    Arguments::Call(index) => {
+                        let (caller, call) = self.invocations[index];
+                        pending.push((caller, bodies[caller.body].calls[call].scope));
+                    }
+                    Arguments::Incoming => {
+                        pending.extend(self.incoming.get(&context.body).into_iter().flatten().map(
+                            |incoming| {
+                                (
+                                    self.context(incoming.caller),
+                                    bodies[incoming.caller].calls[incoming.index].scope,
+                                )
+                            },
+                        ))
+                    }
+                    Arguments::Defaults => {}
+                }
+            }
+        }
     }
 
     // Reports whether this invocation leaves the name free in the declaring template.
     fn parameter(&self, context: Context, name: &str, aliases: &mut Aliases<'a>) -> bool {
         if let Some(argument) = self.argument(context, name) {
-            aliases.push((argument.scope, &argument.property.value));
+            aliases.push((argument.scope, &argument.property.value, None));
             return false;
         }
         let body = &self.program.manifest.bodies[context.body];
@@ -779,6 +1071,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     ..context
                 },
                 value,
+                None,
             ));
         }
         false
@@ -786,11 +1079,15 @@ impl<'a, 'graph> Trace<'a, 'graph> {
 }
 
 impl Slot {
+    fn contains(&self, name: &str) -> bool {
+        self.exports.iter().any(|(key, _)| key == name)
+    }
+
     fn resolve<'a>(&'a self, context: Context, name: &str, aliases: &mut Aliases<'a>) -> bool {
         let Some((_, value)) = self.exports.iter().rfind(|(key, _)| key == name) else {
             return false;
         };
-        aliases.push((context, value));
+        aliases.push((context, value, None));
         true
     }
 }

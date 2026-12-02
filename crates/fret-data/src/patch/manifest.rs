@@ -37,6 +37,7 @@ pub(super) struct ManifestBody {
 #[derive(Debug)]
 enum SiteEntry {
     Value(Box<ValueSite>),
+    Provider(usize, usize),
     Default(usize),
     Element(Element),
     Call(usize),
@@ -61,6 +62,7 @@ struct Call {
     reference: ManifestEntry,
     arguments: Vec<Property>,
     rest: bool,
+    scope: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -209,7 +211,10 @@ impl ManifestBody {
                 default: None,
             });
         }
-        for node in template.iter().filter(|node| node.tag == "state") {
+        for node in template
+            .iter()
+            .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
+        {
             self.state.insert(node.name()?.into(), node.span);
         }
         self.implicit_parameters = self.parameters.is_empty() && !forwards_rest;
@@ -300,7 +305,15 @@ impl ManifestBody {
                 channel: access.channel,
                 ..site(canonical.as_ref(), span)
             },
-            scope: self.action_scopes.capture(path_head(name), locals),
+            scope: self.action_scopes.capture(
+                locals
+                    .iter()
+                    .rev()
+                    .find(|local| name == **local)
+                    .copied()
+                    .unwrap_or_else(|| path_head(name)),
+                locals,
+            ),
         })
     }
 
@@ -378,7 +391,7 @@ impl ManifestBody {
         parameter: Option<(usize, Option<&Entry>)>,
         in_template: bool,
     ) -> Parsed<()> {
-        if in_template && !is_flow(&node.tag) && !matches!(node.tag.as_str(), "param" | "state") {
+        if in_template && !is_flow(&node.tag) && super::expand::projected_content(node) {
             let rest = self.take_rest_marker(node);
             let mut properties = Vec::new();
             for entry in &*node.entries {
@@ -444,6 +457,7 @@ impl ManifestBody {
             reference,
             arguments,
             rest,
+            scope: self.action_scopes.active_frame(),
         });
         self.sites.push(SiteEntry::Call(index));
         Ok(index)
@@ -460,6 +474,13 @@ impl Template {
 }
 
 impl CompiledModule {
+    pub(super) fn check_entry_context(&self, template: &str) -> Parsed<()> {
+        if let Some(index) = self.templates.get(template).and_then(Template::index) {
+            self.manifest.check_entry_context(index)?;
+        }
+        Ok(())
+    }
+
     fn symbol(&self, path: PathId) -> &str {
         self.symbols.resolve(path).expect("compiled manifest path")
     }

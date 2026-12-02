@@ -38,10 +38,13 @@ impl Default for MarkerBudget {
 }
 
 impl MarkerBudget {
+    pub(super) fn saturated(&self) -> bool {
+        self.remaining == 0 || self.cue_blocked
+    }
+
     pub(super) fn rotate_after(&self) -> Option<NodeId> {
         // Move the first contender to the end after a saturated frame.
-        self.first
-            .filter(|_| self.remaining == 0 || self.cue_blocked)
+        self.first.filter(|_| self.saturated())
     }
 }
 
@@ -49,6 +52,7 @@ impl MarkerBudget {
 pub(super) struct MarkerCursor {
     through: f64,
     resume: Option<(f64, usize)>,
+    reversed: bool,
 }
 
 impl MarkerCursor {
@@ -61,11 +65,24 @@ impl MarkerCursor {
                 elapsed / f64::from(duration)
             },
             resume: None,
+            reversed: false,
         }
     }
 
     pub(super) fn pending(&self) -> bool {
         self.resume.is_some()
+    }
+
+    pub(super) fn reposition(&mut self, elapsed: f64, duration: f32, reversed: bool) {
+        self.through = elapsed / f64::from(duration);
+        self.resume = None;
+        self.reversed = reversed;
+    }
+
+    pub(super) fn set_direction(&mut self, elapsed: f64, duration: f32, reversed: bool) {
+        if self.reversed != reversed {
+            self.reposition(elapsed, duration, reversed);
+        }
     }
 }
 
@@ -89,23 +106,32 @@ impl Animation {
     ) {
         let before = cursor.through;
         let after = elapsed / f64::from(self.duration);
-        if self.markers.is_empty() || before >= after {
+        let reversed = cursor.reversed;
+        if self.markers.is_empty()
+            || if reversed {
+                before <= after
+            } else {
+                before >= after
+            }
+        {
             return;
         }
+        let (lower, upper) = (before.min(after), before.max(after));
         let count = match self.iterations {
             AnimationIterations::Count(count) => f64::from(count.get()),
             AnimationIterations::Infinite => f64::INFINITY,
         };
         let alternate = self.direction == AnimationDirection::Alternate;
+        let first_iteration = before.max(0.0).floor().min(count - 1.0);
         let (mut iteration, mut resume) = cursor
             .resume
             .take()
-            .map_or((before.max(0.0).floor(), None), |(iteration, index)| {
+            .map_or((first_iteration, None), |(iteration, index)| {
                 (iteration, Some(index))
             });
         let mut point = None;
         let mut emit = |first: usize, end: usize| {
-            if first == end {
+            if first >= end {
                 return first;
             }
             budget.first.get_or_insert(id);
@@ -136,17 +162,39 @@ impl Animation {
             }
             next
         };
-        while iteration <= after && iteration < count {
-            // A turnaround shares one endpoint with the preceding iteration.
-            let start = if alternate && iteration > 0.0 {
-                before.max(iteration)
-            } else {
-                before
+        while iteration >= 0.0
+            && iteration < count
+            && iteration <= upper
+            && iteration + 1.0 >= lower
+        {
+            let descending = alternate && iteration % 2.0 >= 1.0;
+            let time = |marker: &AnimationMarker| {
+                let offset = f64::from(marker.offset);
+                iteration + if descending { 1.0 - offset } else { offset }
             };
-            if alternate && iteration % 2.0 >= 1.0 {
-                let at = |marker: &AnimationMarker| iteration + (1.0 - f64::from(marker.offset));
-                let first = self.markers.partition_point(|marker| at(marker) > after);
-                let mut end = self.markers.partition_point(|marker| at(marker) > start);
+            let before_window = |marker: &AnimationMarker| {
+                let time = time(marker);
+                time < lower
+                    || !reversed && time == lower
+                    || alternate && iteration > 0.0 && time == iteration
+            };
+            let after_window = |marker: &AnimationMarker| {
+                let time = time(marker);
+                time > upper || reversed && time == upper
+            };
+            let (first, mut end) = if descending {
+                (
+                    self.markers.partition_point(after_window),
+                    self.markers
+                        .partition_point(|marker| !before_window(marker)),
+                )
+            } else {
+                (
+                    self.markers.partition_point(before_window),
+                    self.markers.partition_point(|marker| !after_window(marker)),
+                )
+            };
+            if descending != reversed {
                 if let Some(index) = resume {
                     let offset = self.markers[index].offset;
                     end = self.markers[..end].partition_point(|marker| marker.offset <= offset);
@@ -164,18 +212,13 @@ impl Animation {
                     end = group;
                 }
             } else {
-                let at = |marker: &AnimationMarker| iteration + f64::from(marker.offset);
-                let first = resume
-                    .take()
-                    .unwrap_or_else(|| self.markers.partition_point(|marker| at(marker) <= start));
-                let end = self.markers.partition_point(|marker| at(marker) <= after);
-                let next = emit(first, end);
+                let next = emit(resume.take().unwrap_or(first), end);
                 if next < end {
                     cursor.resume = Some((iteration, next));
                     return;
                 }
             }
-            let next = iteration + 1.0;
+            let next = iteration + if reversed { -1.0 } else { 1.0 };
             if next == iteration {
                 break;
             }

@@ -16,7 +16,20 @@ use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, Sour
 #[derive(Debug, PartialEq)]
 pub(super) struct Handler {
     pub event: EventKind,
-    pub ops: Vec<Operation>,
+    pub blocks: SmallVec<[Vec<Operation>; 1]>,
+}
+
+impl Handler {
+    pub(super) fn append(handlers: &mut Vec<Self>, event: EventKind, ops: Vec<Operation>) {
+        if let Some(handler) = handlers.iter_mut().find(|handler| handler.event == event) {
+            handler.blocks.push(ops);
+        } else {
+            handlers.push(Self {
+                event,
+                blocks: smallvec::smallvec![ops],
+            });
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -135,12 +148,14 @@ impl DataStore {
                 if tree.kind(event.source).is_none() || tree.semantics_id(event.source) != event.entity { continue; }
                 let Some(routes) = self.events.remove(&key) else { continue; };
                 if let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
-                    let checkpoint = self.action_interner().checkpoint();
-                    if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, handler, &event, &mut confirm) {
-                        self.publish_staged_writes(prepared.locals);
-                        output.extend(prepared.actions);
-                    } else {
-                        self.action_interner_mut().rollback(checkpoint);
+                    for block in &handler.blocks {
+                        let checkpoint = self.action_interner().checkpoint();
+                        if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, block, &event, &mut confirm) {
+                            self.publish_staged_writes(prepared.locals);
+                            output.extend(prepared.actions);
+                        } else {
+                            self.action_interner_mut().rollback(checkpoint);
+                        }
                     }
                 }
                 self.events.insert(key, routes);
@@ -161,7 +176,7 @@ impl Prepared {
         store: &mut DataStore,
         tree: &UiTree,
         program: &CompiledModule,
-        handler: &Handler,
+        block: &[Operation],
         event: &AuthoredEvent,
         confirm: &mut impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
     ) -> Checked<Self> {
@@ -175,7 +190,7 @@ impl Prepared {
             .as_ref()
             .map_or(usize::MAX, |sandbox| sandbox.policy.limits.max_string_bytes);
 
-        for op in &handler.ops {
+        for op in block {
             let mut evaluate = |expr: &CompiledExpr, span| {
                 for path in expr.dependencies() {
                     access(store, program, path, false, span)?;
@@ -265,7 +280,7 @@ impl Prepared {
                 }
             }
         }
-        handler_span(handler).ensure(
+        block_span(block).ensure(
             actions.iter().all(|action| tree.accepts_action(action)),
             "event output is unavailable",
         )?;
@@ -276,13 +291,10 @@ impl Prepared {
     }
 }
 
-fn handler_span(handler: &Handler) -> SourceSpan {
-    handler
-        .ops
-        .first()
-        .map_or(SourceSpan::default(), |op| match op {
-            Operation::Set { span, .. } | Operation::Emit { span, .. } => *span,
-        })
+fn block_span(block: &[Operation]) -> SourceSpan {
+    block.first().map_or(SourceSpan::default(), |op| match op {
+        Operation::Set { span, .. } | Operation::Emit { span, .. } => *span,
+    })
 }
 
 fn access(

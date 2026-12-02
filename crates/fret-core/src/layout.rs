@@ -22,12 +22,24 @@ use crate::text::{
     FirstLine, ResolvedTextStyle, TextLayoutCache, TextPresentation, TextStyle, TextVerticalAlign,
 };
 use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
-use crate::{SurfaceMapping, behaviors::PlacementConstraints};
+use crate::{
+    SurfaceMapping,
+    behaviors::{PlacementConstraints, PlacementSide},
+};
 
 pub use calc::{CalcId, CalcLengths};
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
 pub use taffy::geometry::Line;
 pub use taffy::style::{AlignContent, GridAutoFlow, GridPlacement, JustifyItems, JustifySelf};
+
+/// The point where an anchored popup's arrow meets its border box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArrowLayout {
+    /// Logical pixels along the edge, measured from the left or top of the popup.
+    pub offset: f32,
+    /// The popup edge facing the anchor. `Above` is the top edge and `Below` is the bottom.
+    pub edge: PlacementSide,
+}
 
 /// Resolved CSS boxes in surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1504,14 +1516,14 @@ fn layout_surface(
         if !scope.includes(&tree.layout.nodes, root) {
             continue;
         }
-        let Some((placed, constraints)) = tree.layer_fit(root) else {
+        let Some(fit) = tree.layer_fit(root) else {
             continue;
         };
-        if tree.layer_needs_fit(root, constraints) {
+        if tree.layer_needs_fit(root, fit.constraints) {
             solve_layout_root(
                 tree,
                 &mut resolved,
-                (root, Some(constraints)),
+                (root, Some(fit.constraints)),
                 metrics,
                 &mut measure,
             );
@@ -1521,7 +1533,7 @@ fn layout_surface(
             }
             tree.refresh_sticky_offsets();
         }
-        tree.publish_layer_fit(root, placed, constraints);
+        tree.publish_layer_fit(root, fit);
     }
     resolved.checkin();
     if bounds_changed {

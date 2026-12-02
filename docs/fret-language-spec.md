@@ -80,13 +80,44 @@ segment after `://`.
 
 ### Flow & Composition Directives (Inside `template`)
 - `if "{cond}" { ... }`, followed by `else-if` or `else`, picks one branch. `when="{$env.bp == 'sm'}"` guards an individual element.
-- `for item="row" in="{items}" key="meta.id" { ... }` exposes `index` and the current row. A direct list source also supports `bind:value="{row.name}"`. That write addresses the keyed row regardless of reorder.
-- `use "TemplateName" prop=val { ... }` instantiates a template. Declare `param prop "default"` in a template to specify its arguments; an element with `...rest` forwards remaining properties from the caller. The caller's `class` is merged into the component roots.
+- `for item="row" in="{items}" key="meta.id" { ... }` exposes `index` and the current row. A direct list source also supports `bind:value="{row.name}"`. That write addresses the keyed row regardless of reorder. Declare `item-type=int` for scalar items or `field:meta.id=int field:name=string` for object fields. Fret checks access and property types against those declarations even when the list is empty.
+- `use "TemplateName" prop=val { ... }` instantiates a template. Declare `param prop "default"` or `param prop required=#true`. An element with `...rest` forwards remaining caller properties. The roots accumulate and deduplicate classes from nested calls. Handlers declared on `use` append to the root's handlers, from the innermost declaration out to the caller.
+- Compound template names use dots, as in `template Dialog.Trigger { ... }`. Use `use Dialog.Trigger` locally and `use app::Dialog.Trigger` for a template exported through an import aliased as `app`.
 - Use `param disabled: bool = #false` or `state count: int = 0` to declare a type. Types include `bool`, `int`, `float`, `string`, `color`, `action`, `vec2`, `vec3`, `vec4`, `list`, and `any`. An `action` can default to `#null`. Declare `state` directly inside a template for one value per live instance. Use `MountedBlueprint::instance` to obtain a node's instance and `local_path`, `get_local`, or `set_local` to access its declarations. Keyed reorder and compatible reload retain the instance. Removing an instance retires its handles and local paths.
-- A `use` body may mix ordinary content for `slot default` and `slot footer { ... }`. A template can check `has_slot('footer')` and supply `slot cell item="{row}"` to expose `item` to the caller's projected content.
+- A `use` body may mix ordinary content for `slot default` and named content such as `slot footer { ... }`. Named inputs must match a slot in the target template. A template can check `has_slot('footer')` and supply `slot cell item="{row}"` to expose `item` to projected content.
+- `slot trigger merge-props=#true role=button class=trigger { ... }` applies its properties and handlers directly to a single projected element. The projected element keeps its tag and identity. Its properties take precedence over slot defaults, including for the sole write binding of each property. Classes accumulate and deduplicate. Projected handlers run before slot handlers. An empty slot renders its fallback body. Multiple roots and ambiguous roots such as a bare `if` or `for` are errors.
 - Classes can interpolate strings (`class="button {variant}"`) or depend on booleans (`class:is-open="{open}"`). Style selectors support attributes (`[variant='outline']`), `:rtl`, and exposed component parts (`::part(header)` matches `part="header"`).
 - Declare `layer="popover" anchor="#trigger" placement="below-start" bind:open="{is_open}"` for an anchored overlay. `layer` accepts `modal`, `popover`, `menu`, `tooltip`, and `persistent`; Escape and backdrop dismissal update the open binding when enabled.
 - Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, write bindings, and editor configuration match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
+
+#### Lexical context
+
+Use `provide "name" "{expr}"` to expose a read-only value to the lexical body. `consume "name"`
+introduces that value into expressions in the consuming body. Use `as=alias` to give it a local
+name. `writable=#true` exports the original writable path, so the consumer may use `bind:` or
+local write actions. A consumer without a provider is diagnosed at its declaration. Each nested
+provider shadows the same name within its own scope.
+
+Projected content inherits the caller's providers plus the target template's top-level providers.
+A provider inside the target's private implementation does not change the projected scope.
+Each template instance also owns its own reactive `computed` declarations.
+
+```kdl
+template Dialog.Root {
+    state open #false
+    provide "dialog.open" "{open}" writable=#true
+    computed caption "{open ? 'Close' : 'Open'}"
+    text "{caption}"
+    slot
+}
+template Dialog.Trigger {
+    consume "dialog.open" as=open
+    button "Toggle" { on click { set open "{!open}"; }; }
+}
+template Main {
+    use Dialog.Root { use Dialog.Trigger; }
+}
+```
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
 External crates register `TagSpec` descriptors with `PropSpec` and `PartSpec` entries for custom tags. Static checks and candidate mounts use the same widget descriptors as the controller. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
@@ -218,6 +249,8 @@ child of the event handler's node.
 ### Native Overlays and Focus
 
 - An overlay's `placement` can be relative to `anchor="#trigger"` (for example, `below-start`), `viewport-center`, `viewport-top` with `placement-inset`, `point` with a Vec2 `placement-point`, or `context-menu` with the point from its anchor's last context invocation. `placement-size` accepts space-separated `match-anchor-width`, `min-anchor-width`, `fit-available-main`, and `fit-available-cross`. `hide-when-detached` also tracks the opener's identity across virtual row reuse.
+- Resolved placement projects `data-side` (`top`, `bottom`, `left`, `right`) and `data-align` (`start`, `center`, `end`) for selectors. `data-popup-open="true"` clears when closing starts. Side and alignment remain available until the layer closes. `UiTree::layer_placement` exposes the arrow edge, its offset along the popup edge in logical pixels, and `[available_width, available_height]` in logical pixels. An anchored popup scales and rotates around the arrow point by default. Set `transform-origin="center"`, `transform-origin="left bottom"`, or a normalized Vec2 binding to override that pivot.
+- `--available-width` and `--available-height` are numeric, popup-local expression inputs in logical pixels. Use them in element properties or style declarations such as `max-height "{--available-height}"`. Bindings update when placement changes. Both inputs evaluate to `#null` before placement settles and after the layer closes.
 - A `layer=modal` places `scrim-color` and `backdrop-blur` behind the topmost active dialog. Escape and primary backdrop presses request dismissal. The host decides before focus or drafts change. An exiting dialog no longer owns the scrim or blocks new input. `block-shortcuts=#true` confines shortcut matching to the active layer.
 - `focus-scope=#true` groups navigation, and `focus-scope=trap` also contains sequential focus. `nav-up`, `nav-down`, `nav-left`, and `nav-right` take a scope-local `"#id"` or `block`. `nav-trap` contains automatic focus movement along `horizontal`, `vertical`, or `both`. `forward-focus="#id"` delegates focus to a descendant in the same instance.
 - `tooltip="Text"` registers a native tooltip. Pointer dwell, focus-visible without delay, and warm transfer across gaps share the surface clock.
@@ -293,7 +326,7 @@ Each argument must be a single compound selector. Combinators and nested `:not(.
 The supported pseudo-states are `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`,
 `:focus-visible-within`, `:engaged`, `:disabled`, `:drag-over`, `:checked`, `:selected`, `:invalid`,
 `:read-only`, `:indeterminate`, `:open`, `:exiting`, `:starting`, `:ending`, `:empty`,
-`:placeholder-shown`, `:dragging`, and `:resizing`. The final six are available for controllers to set.
+`:placeholder-shown`, `:dragging`, and `:resizing`. Motion drives `:starting` and `:ending`.
 
 `[data-key]` and `[data-key='value']` match authored attributes and runtime attributes supplied by
 controllers. Each runtime channel owns its own value. A selector matches any owner's matching entry,
@@ -324,9 +357,9 @@ the write target.
 - **Custom material channels** use `material-param.float.0` and `material-param.vec4.16`, with an aligned byte offset in the 64-byte payload shared with the shader. The same property name works for literal values, bindings, transitions, springs, and keyframes.
 - **Transition**: `transition bg "160ms" ease-out` or `transition opacity duration="200ms" curve=linear`
   - Supported curves: `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier x1 y1 x2 y2`, `spring response damping`, `steps count start|end`.
-- **Animation** uses a named `keyframes` block. For example, `animation pulse "1s" linear delay="80ms" iterations=2 direction=alternate fill=both`. Iterations default to one and also accept `infinite`. Direction defaults to `normal`. Keyframes accept theme tokens and interpolate colors in premultiplied linear space. `animation #null` clears the timeline.
+- **Animation** uses a named `keyframes` block. For example, `animation pulse "1s" linear delay="80ms" iterations=2 direction=alternate fill=both`. Iterations default to one and also accept `infinite`. Direction defaults to `normal`. Keyframes accept theme tokens and interpolate colors in premultiplied linear space. Use `track=pulse` and a distinct track name on a second `animation` declaration to play them concurrently. `animation #null` clears the default track, and `animation #null track=pulse` clears the named track. `animation-delay="{index * 35}ms"` or a numeric millisecond binding overrides the node's delay. `UiTree` can pause, resume, seek, or change the playback rate of a selected track using caller-clocked playback. `None` selects the default track, zero rate holds, and negative rates play backward.
 - **Fill** defaults to `none` and restores the underlying value when the timeline ends. Use `backwards` to apply the first sample during a delay, `forwards` to retain the last sample until the next update, or `both` to combine them.
-- **Exit** uses a finite timeline such as `exit fade-out "160ms" ease-in`. A departing `if` branch, keyed `for` row, or overlay stays visible and becomes inert until the animation finishes. Reopening during exit cancels it and restores the underlying style.
+- **Enter and exit** can share a resting `transition opacity "160ms"` with `:starting` and `:ending` rules setting opacity to zero. `:starting` lasts until the next animation tick. Departing `if` branches, keyed `for` rows, and overlays match `:ending` and `:exiting` while inert. They may also use a finite timeline such as `exit fade-out "160ms" ease-in`. Reopening during exit continues from the current interpolated value.
 - **Layout motion** is opt-in with `layout-transition "180ms" ease-out`. Layout solves at the destination, and a temporary transform interpolates from the previous visual bounds. Use `on-animation-start`, `on-animation-end`, `on-animation-cancel`, and `on-transition-end` for lifecycle events. Inside `keyframes`, `at 0.35 { cue "cues/ready"; emit "hud.ready"; }` queues markers when playback crosses that point.
 - **Sensory cues** use an asset URI or `#null` and optional `haptic="none|light|medium|heavy"` and numeric `param`. In addition to pointer, focus, and overlay cues, controls can configure `cue-navigate`, `cue-confirm`, `cue-cancel`, `cue-invalid`, and `cue-boundary`. `UiTree::drain_cues()` includes the originating `SeatId` and keeps cues separate from Undo.
 

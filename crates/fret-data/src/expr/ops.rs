@@ -7,6 +7,7 @@ use ExprOp::*;
 use UiValue::{Bool, F64, I64, Null, Str};
 use fret_core::layout::Length;
 use fret_render::Color;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{mem::discriminant, slice, sync::Arc};
 
@@ -31,7 +32,7 @@ macro_rules! instructions {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
-            LengthOr(bool), Coerce(ValueKind), Precision(u8), Truthy,
+            LengthOr(bool), ClassList(usize), Coerce(ValueKind), Precision(u8), Truthy,
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }
@@ -50,7 +51,7 @@ macro_rules! instructions {
                 match name { $($name => Ok(Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ Field(_) | Channel(_) | Coerce(_) | Truthy => 1, _ => 2 }
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | Truthy => 1, _ => 2 }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -113,6 +114,7 @@ instructions!(
         if *clear { Null } else { primary.clone() }
     }
     (LengthOr(_), [_, fallback]) => fallback.clone(),
+    (ClassList(_), values) => class_list(values.iter()),
     (Len, [value]) => len(value).and_then(|count| i64::try_from(count).ok()).map_or(Null, I64),
     (Lerp, [from, to, amount]) => lerp(from, to, amount).unwrap_or(Null),
     (Rgba, [red, green, blue, opacity]) => rgba(red, green, blue, opacity).map_or(Null, UiValue::Color),
@@ -167,7 +169,7 @@ impl ExprOp {
                 Some(F64)
             }
             (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | Contains, _) => Some(Bool),
-            (Lower | Trim, _) => Some(Str),
+            (Lower | Trim | ClassList(_), _) => Some(Str),
             (FilterContains, _) => Some(List),
             (Len, _) => Some(I64),
             (Rgba | Alpha | WithAlpha | Mix | Lighten | Darken, _) => Some(Color),
@@ -175,6 +177,20 @@ impl ExprOp {
             _ => None,
         }
     }
+}
+
+pub(super) fn class_list<'a>(values: impl IntoIterator<Item = &'a UiValue>) -> UiValue {
+    let mut seen = SmallVec::<[&str; 8]>::new();
+    for class in values
+        .into_iter()
+        .filter_map(UiValue::as_str)
+        .flat_map(str::split_whitespace)
+    {
+        if !seen.contains(&class) {
+            seen.push(class);
+        }
+    }
+    Str(seen.join(" ").into())
 }
 
 fn numeric_kind(operands: &[Option<ValueKind>]) -> Option<ValueKind> {

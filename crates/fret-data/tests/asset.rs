@@ -845,6 +845,52 @@ fn distinct_theme_projections_share_the_import_limit() {
 }
 
 #[test]
+fn aliased_compounds_share_their_context_and_appear_in_the_manifest() {
+    let mut provider = Provider::new([
+        (
+            "app.fret",
+            Some(
+                r#"
+                import "dialog.fret" as=app
+                template Main { use app::Dialog.Root { use app::Dialog.Trigger; }; }
+                "#,
+            ),
+        ),
+        (
+            "dialog.fret",
+            Some(
+                r#"
+                export template Dialog.Root {
+                    state width 64
+                    provide "dialog.width" "{width}"
+                    slot
+                }
+                export template Dialog.Trigger {
+                    consume "dialog.width" as=width
+                    button "Open" width="{width}"
+                }
+                "#,
+            ),
+        ),
+    ]);
+    let blueprint = ready(&mut provider, &AssetUri::new("app.fret").unwrap());
+    let manifest = blueprint.extract_manifest().unwrap();
+    for name in ["app::Dialog.Root", "app::Dialog.Trigger"] {
+        assert!(
+            manifest
+                .templates
+                .iter()
+                .any(|template| template.name == name)
+        );
+    }
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let [trigger]: [_; 1] = tree.children(mount.root()).try_into().unwrap();
+    assert_eq!(tree.style(trigger).unwrap().width, Length::Px(64.0));
+}
+
+#[test]
 fn manifest_resolves_aliased_local_reads_and_named_assets_in_source_context() {
     let panel = r##"
 extern "player.hp" int

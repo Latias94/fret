@@ -66,6 +66,7 @@ pub struct AttrChannel(u32);
 
 impl AttrChannel {
     pub const DEFAULT: Self = Self(0);
+    pub(crate) const PLACEMENT: Self = Self(1);
 }
 
 pub(crate) type StateAttrs = SmallVec<[(AttrKeyId, AttrValId, AttrChannel); 4]>;
@@ -104,7 +105,7 @@ impl UiTree {
     pub fn intern_state_attr_channel(&mut self, name: &str) -> AttrChannel {
         let channels = &mut self.state_attr_names.channels;
         channels.get(name).copied().unwrap_or_else(|| {
-            let id = AttrChannel(channels.len() as u32 + 1);
+            let id = AttrChannel(channels.len() as u32 + 2);
             channels.insert(name.into(), id);
             id
         })
@@ -183,6 +184,16 @@ impl UiTree {
             self.state_attr_dirty.insert(id);
         }
         changed
+    }
+
+    pub(crate) fn project_layer_open(&mut self, id: NodeId) {
+        let open = !self.pseudo_state(id).intersects(P::ENDING | P::EXITING);
+        self.set_state_attr(
+            id,
+            AttrChannel::PLACEMENT,
+            "data-popup-open",
+            open.then_some("true"),
+        );
     }
 
     /// Returns the most recently changed value for a key among its remaining owners.
@@ -420,6 +431,9 @@ impl UiTree {
             self.pseudo.remove(id);
         } else {
             self.pseudo.insert(id, state);
+        }
+        if changed.intersects(P::ENDING | P::EXITING) && self.layers.contains(id) {
+            self.project_layer_open(id);
         }
         self.pseudo_dirty.insert(id);
         let (source, seat) = self.cue_origin();

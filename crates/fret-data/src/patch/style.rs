@@ -23,10 +23,10 @@ use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SourceSpan, SpanCheck,
     UiBlueprint, fail, invalid, literal_string, namespace_segment,
 };
-use crate::expr::CompiledExpr as Expr;
+use crate::expr::{CompiledExpr as Expr, NodeMetrics};
 use crate::macros::{accessors, data_records};
 use crate::motion::{
-    Effect, Effects, Keyframes, TRANSFORM_PROPERTIES, authored_spatial_scalar,
+    Effect, Effects, Keyframes, TRANSFORM_PROPERTIES, animation_delay, authored_spatial_scalar,
     authored_transform_number,
 };
 use crate::schema::{edge_targets, property_kind, replacement_for};
@@ -91,7 +91,10 @@ pub(super) fn selector_state(
                 if let UiValue::Str(text) = evaluate(store) {
                     state.add_classes(&text);
                     if name == "@caller-class" {
-                        state.caller_class = Some(text);
+                        state.caller_class = Some(match state.caller_class.take() {
+                            Some(previous) => format!("{previous} {text}").into(),
+                            None => text,
+                        });
                     }
                 }
             }
@@ -171,6 +174,12 @@ impl StyleRules {
             changed |= std::mem::replace(&mut condition.matches, matches) != matches;
         }
         changed
+    }
+
+    pub(super) fn watches(&self, states: PseudoState) -> bool {
+        self.conditions
+            .iter()
+            .any(|rule| rule.selector.watched_states().intersects(states))
     }
 
     fn watch(&self, tree: &mut UiTree, id: NodeId) {
@@ -450,10 +459,10 @@ impl PropertyValue {
             Self::Bound(expr) => store.evaluate_binding(expr, limit.unwrap_or(usize::MAX)).unwrap_or(Null),
             Self::Declaration(..) => Null,
         };
-        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, inputs: (usize, [f32; 4])) -> Resolved = match self {
+        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, inputs: (usize, NodeMetrics)) -> Resolved = match self {
             Self::Literal(value) => (value.clone(), defer.then(|| Expr::literal(value.clone()).into())),
             Self::Bound(expr) => {
-                let seed = seed.filter(|_| expr.self_metrics() == 0 || inputs.1 == [0.0; 4]);
+                let seed = seed.filter(|_| expr.self_metrics() == 0 || inputs.1 == NodeMetrics::default());
                 let value = seed.unwrap_or_else(|| store.evaluate_node_binding(expr, inputs).unwrap_or(Null));
                 (value, Some(expr.clone()))
             }
@@ -668,8 +677,10 @@ pub(crate) fn valid_compositing_binding(name: &str, value: &UiValue, render_slot
     }
     match name {
         "id" if render_slot => *value == Null || render_slot_id(value).is_some(),
-        "blend-mode" | "clip-path" | "fit" | "perspective" | "rotate-x" | "rotate-y" | "skew-x"
-        | "skew-y" | "translate-z" => valid_authored_value(name, value),
+        "animation-delay" | "blend-mode" | "clip-path" | "fit" | "perspective" | "rotate-x"
+        | "rotate-y" | "skew-x" | "skew-y" | "transform-origin" | "translate-z" => {
+            valid_authored_value(name, value)
+        }
         _ => true,
     }
 }
@@ -694,6 +705,8 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
                 && matches!(value, UiValue::Length(fret_core::layout::Length::Px(px)) if px.is_finite());
     }
     match name {
+        "animation-delay" => animation_delay(value).is_some(),
+        "transform-origin" => transform_origin(value).is_some(),
         "stretch-shrink" => matches!(value.length(), Some(Length::Px(_))),
         "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
@@ -797,6 +810,18 @@ pub(super) fn patch_style_binding(
     value: &UiValue,
 ) -> Option<bool> {
     gpu::patch_binding(tree, id, props, name, value).or_else(|| match name {
+        "transform-origin" | "origin-x" | "origin-y" => Some(apply_transform_origin(
+            tree,
+            id,
+            |key| find_prop(props, key),
+            |key| {
+                if key == name {
+                    Some(value)
+                } else {
+                    find_prop(props, key)
+                }
+            },
+        )),
         "box-shadow" | "shadow-offset" | "gradient" => {
             patch_quad_shorthand(tree, id, props, name, value)
         }
@@ -806,6 +831,66 @@ pub(super) fn patch_style_binding(
                 .is_ok_and(|mut node| node.apply_property(name, &ratio))
         }),
     })
+}
+
+fn transform_origin(value: &UiValue) -> Option<[f32; 2]> {
+    if let Some(point) = value.as_vec2() {
+        return point.into_iter().all(f32::is_finite).then_some(point);
+    }
+    let mut words = value.as_str()?.split_ascii_whitespace();
+    let first = words.next()?;
+    let second = words.next().unwrap_or("center");
+    if words.next().is_some() {
+        return None;
+    }
+    let position = |word: &str, horizontal: bool| {
+        let fraction = match (word, horizontal) {
+            ("center", _) => 0.5,
+            ("left", true) | ("top", false) => 0.0,
+            ("right", true) | ("bottom", false) => 1.0,
+            _ => word.strip_suffix('%')?.parse::<f32>().ok()? / 100.0,
+        };
+        fraction.is_finite().then_some(fraction)
+    };
+    let axes =
+        |horizontal, vertical| Some([position(horizontal, true)?, position(vertical, false)?]);
+    axes(first, second).or_else(|| axes(second, first))
+}
+
+fn apply_transform_origin<'a>(
+    tree: &mut UiTree,
+    id: NodeId,
+    previous: impl Fn(&str) -> Option<&'a UiValue>,
+    current: impl Fn(&str) -> Option<&'a UiValue>,
+) -> bool {
+    let old_pair = previous("transform-origin").and_then(transform_origin);
+    let new_pair = current("transform-origin").and_then(transform_origin);
+    let mut explicit = new_pair.is_some();
+    let mut watched = old_pair.is_some() || explicit;
+    let mut changed = false;
+    for (axis, name) in ["origin-x", "origin-y"].into_iter().enumerate() {
+        let old_axis = previous(name).filter(|value| **value != Null);
+        let new_axis = current(name).filter(|value| **value != Null);
+        explicit |= new_axis.is_some();
+        watched |= old_axis.is_some() || new_axis.is_some();
+        let old = old_axis
+            .cloned()
+            .or_else(|| old_pair.map(|pair| UiValue::F64(pair[axis].into())));
+        let new = new_axis
+            .cloned()
+            .or_else(|| new_pair.map(|pair| UiValue::F64(pair[axis].into())));
+        if old != new {
+            changed |= tree
+                .node_mut(id)
+                .is_ok_and(|mut node| node.apply_property(name, new.as_ref().unwrap_or(&Null)));
+        }
+    }
+    if watched {
+        changed |= tree
+            .set_transform_origin_explicit(id, explicit)
+            .unwrap_or(false);
+    }
+    changed
 }
 
 pub(super) fn patch_quad_shorthand(
@@ -869,6 +954,7 @@ pub(super) fn refresh_node(
     seeds: &mut [Option<UiValue>],
 ) {
     node.rules.watch(tree, id);
+    tree.set_exit_transition(id, node.rules.watches(PseudoState::ENDING));
     refresh_node_with_origin(
         tree,
         store,
@@ -981,19 +1067,6 @@ fn refresh_node_with_origin(
             ordinary.push((name, prop, seed));
         }
     }
-    effects.finish();
-    let empty = Effects::default();
-    let old_effects = node.effects.as_deref().unwrap_or(&empty);
-    let animation_changed = !tree.pseudo_state(id).contains(PseudoState::EXITING)
-        && (old_effects.animation != effects.animation
-            || initialize && effects.animation.is_some());
-    let effects_changed = *old_effects != effects;
-    let transitions = if initialize { &empty } else { &effects };
-    transitions.set_transitions(tree, id, old_effects);
-    if animation_changed && old_effects.animation.is_some() {
-        tree.set_animation(id, None);
-    }
-    effects.set_cues(tree, id, old_effects);
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut values = ActiveProps::new();
     let mut proposed_part = None;
@@ -1052,6 +1125,20 @@ fn refresh_node_with_origin(
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
     values[first_quad..].rotate_left(quad_count);
     values[..non_quad_count].sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    effects.set_stagger(find_prop(&values, "animation-delay"));
+    effects.finish();
+    let empty = Effects::default();
+    let old_effects = node.effects.as_deref().unwrap_or(&empty);
+    let origin = (source_kind, seat);
+    let animation_changed = !tree.pseudo_state(id).contains(PseudoState::EXITING)
+        && (!effects.same_animations(old_effects) || initialize && effects.has_animations());
+    let effects_changed = *old_effects != effects;
+    let transitions = if initialize { &empty } else { &effects };
+    transitions.set_transitions(tree, id, old_effects);
+    if animation_changed {
+        effects.remove_replaced_animations(tree, id, old_effects, origin);
+    }
+    effects.set_cues(tree, id, old_effects);
     let is_text = matches!(kind, NodeKind::Text(_));
     let has_text = kind.text_content().is_some();
     let is_sprite = matches!(kind, NodeKind::Sprite { .. });
@@ -1116,6 +1203,9 @@ fn refresh_node_with_origin(
         }
     }
     for &(name, property) in TRANSFORM_PROPERTIES {
+        if matches!(name, "origin-x" | "origin-y") {
+            continue;
+        }
         let (old, value) = (find_prop(active.props(id), name), find_prop(&values, name));
         if old != value || animation_changed && old_effects.animates(property) {
             let _ = tree
@@ -1123,6 +1213,12 @@ fn refresh_node_with_origin(
                 .is_ok_and(|mut node| node.apply_property(name, value.unwrap_or(&Null)));
         }
     }
+    apply_transform_origin(
+        tree,
+        id,
+        |name| find_prop(active.props(id), name),
+        |name| find_prop(&values, name),
+    );
     if initialize {
         // Initialize newly mounted nodes at their authored values before enabling transitions.
         effects.set_transitions(tree, id, &empty);
@@ -1134,12 +1230,14 @@ fn refresh_node_with_origin(
         tree.set_layout_transition(id, effects.layout);
     }
     tree.set_action_string_limit(id, node.max_string_bytes);
-    if animation_changed && let Some(animation) = effects.animation.as_deref().cloned() {
-        if should_defer_animation(tree, id, &values) {
-            tree.defer_animation(id, animation, source_kind, seat);
-        } else {
-            tree.set_animation_for_seat(id, Some(animation), source_kind, seat);
-        }
+    if animation_changed {
+        effects.play_animations(
+            tree,
+            id,
+            (!initialize).then_some(old_effects),
+            should_defer_animation(tree, id, &values),
+            origin,
+        );
     }
     let changes = store.mount_changes_mut(mount);
     changes.replace(id, values, effects_changed);
@@ -1152,7 +1250,11 @@ fn refresh_node_with_origin(
     }
 }
 
-pub(super) fn should_defer_animation(tree: &UiTree, id: NodeId, values: &ActiveProps) -> bool {
+pub(super) fn should_defer_animation(
+    tree: &UiTree,
+    id: NodeId,
+    values: &[(SmolStr, UiValue)],
+) -> bool {
     let value = |name| find_prop(values, name).and_then(UiValue::as_str);
     let popup = value("part") == Some("popup");
     let layer = matches!(

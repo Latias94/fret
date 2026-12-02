@@ -498,6 +498,28 @@ fn static_widget_parts_substitute_slot_content_and_fallback() {
 }
 
 #[test]
+fn static_widget_parts_follow_merge_props_through_a_wrapper() {
+    let source = r#"
+        template Thumb { box; }
+        template SliderFrame {
+            slider {
+                box part=track { slot default merge-props=#true part=thumb { box part=thumb; }; }
+            }
+        }
+        template Main { use SliderFrame { use Thumb; }; }
+    "#;
+    parse_blueprint(source)
+        .unwrap()
+        .compile(WIDGET_TAGS)
+        .unwrap();
+    let invalid = source.replace(
+        "template Thumb { box; }",
+        "template Thumb { box part=fill; }",
+    );
+    compile_error(&invalid, "requires part `thumb`", "slider");
+}
+
+#[test]
 fn static_widget_parts_follow_reprojected_slots_and_resolved_slot_guards() {
     let source = r#"
         template Track {

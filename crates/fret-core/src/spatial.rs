@@ -276,17 +276,20 @@ impl UiTree {
 
     pub(crate) fn space_for_bounds(&self, id: NodeId, bounds: Rect) -> Option<TransformSpace> {
         let sticky = self.sticky_offset(id);
-        let offset = self.layer_offsets.get(id).copied().unwrap_or_default();
+        let projection = self.layer_projections.get(id);
+        let offset = projection.map_or([0.0; 2], |projection| projection.offset);
         let offset = [offset[0] + sticky[0], offset[1] + sticky[1]];
         let placement =
             (offset != [0.0; 2]).then(|| TransformSpace::Affine(Affine2d::translation(offset)));
-        let local = self.transform(id).map(|transform| {
-            if transform.is_affine() {
-                TransformSpace::Affine(transform.affine(bounds))
-            } else {
-                TransformSpace::Projective(transform.matrix4(bounds))
-            }
-        });
+        let local = self
+            .presentation_transform(id, projection)
+            .map(|transform| {
+                if transform.is_affine() {
+                    TransformSpace::Affine(transform.affine(bounds))
+                } else {
+                    TransformSpace::Projective(transform.matrix4(bounds))
+                }
+            });
         let local = self.motion.flips.affine(id, bounds).map_or(local, |flip| {
             let flip = TransformSpace::Affine(flip);
             Some(local.map_or(flip, |local| flip.compose(local)))

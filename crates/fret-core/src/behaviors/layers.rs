@@ -8,8 +8,8 @@ use smallvec::SmallVec;
 use super::placement::PlacementConstraints;
 use super::{FocusCause, Interaction, PlacedLayer, Placement, PlacementSize, PlacementTarget};
 use crate::{
-    ChangeSource, CommandContext, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId, PseudoState,
-    SeatId, TreeError, UiTree, UiValue, ValueEdit,
+    AttrChannel, ChangeSource, CommandContext, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId,
+    PseudoState, SeatId, TreeError, UiTree, UiValue, ValueEdit,
     layout::Display,
     lifecycle::{LayerClose, Transition},
     observe::InvalidationCause,
@@ -395,6 +395,7 @@ impl UiTree {
             stack.partition_point(|entry| entry.layer.kind.paint_rank() <= layer.kind.paint_rank());
         stack.insert(index, entry);
         self.state_parent_changed(id, state_parent);
+        self.project_layer_open(id);
         if position.is_some() {
             self.reparent_layer_layout(id, None);
             self.mark_dirty(id, DirtyFlags::LAYOUT);
@@ -507,14 +508,16 @@ impl UiTree {
         if geometry_changed {
             entry.measured = None;
             entry.constraints = None;
-            if position.is_none() {
-                entry.placed = None;
+            if entry.placed.take().is_some() {
+                self.publish_placement_metrics_change();
             }
+            self.set_state_attr(id, AttrChannel::PLACEMENT, "data-side", None);
+            self.set_state_attr(id, AttrChannel::PLACEMENT, "data-align", None);
+            self.set_layer_projection(id, None);
             if previous.is_some() != position.is_some() {
                 if position.is_some() {
                     self.reparent_layer_layout(id, None);
                 } else {
-                    self.set_layer_offset(id, [0.0; 2]);
                     if let Some(parent) = self.parent(id) {
                         self.reparent_layer_layout(id, Some(parent));
                     }
@@ -606,9 +609,14 @@ impl UiTree {
         let OpenLayer {
             layer,
             return_focus,
+            placed,
             ..
         } = self.layers.open.remove(index);
         self.layers.roots.insert(root, None);
+        if placed.is_some() {
+            self.publish_placement_metrics_change();
+        }
+        self.clear_state_attr_channel(root, AttrChannel::PLACEMENT);
         self.set_pseudo_state(root, PseudoState::OPEN, false);
         if let std::collections::hash_map::Entry::Occupied(mut roots) =
             self.layers.by_surface.entry(surface)
@@ -623,7 +631,7 @@ impl UiTree {
             .dismiss_attempts
             .retain(|attempt| attempt.root != root);
         if layer.position().is_some() {
-            self.set_layer_offset(root, [0.0; 2]);
+            self.set_layer_projection(root, None);
         } else if self.parent(root).is_some() {
             self.reparent_layer_layout(root, None);
         }

@@ -458,7 +458,8 @@ tree_columns! {
         pub(crate) state_attr_watches: SparseSecondaryMap<NodeId, crate::state::StateAttrWatch>,
         pub(crate) focus_within: SparseSecondaryMap<NodeId, crate::state::FocusWithin>,
         pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
-        pub(crate) layer_offsets: SparseSecondaryMap<NodeId, [f32; 2]>,
+        transform_origin_sources: SparseSecondaryMap<NodeId, TransformOriginSources>,
+        pub(crate) layer_projections: SparseSecondaryMap<NodeId, LayerProjection>,
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
         pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
@@ -621,7 +622,7 @@ impl UiTree {
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub(crate) fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_projections.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -1281,6 +1282,20 @@ impl UiTree {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LayerProjection {
+    pub(crate) offset: [f32; 2],
+    pub(crate) origin: [f32; 2],
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct TransformOriginSources: u8 {
+        const EXPLICIT = 1 << 0;
+        const TRANSFORM = 1 << 1;
+    }
+}
+
 fields_with_defaults! {
     /// A paint-only transform around a normalized origin within the node's layout rectangle.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1423,6 +1438,90 @@ fn texture_fit(value: &UiValue, default: TextureFit) -> Option<TextureFit> {
 }
 
 impl UiTree {
+    /// Selects the node's existing normalized `origin-x` and `origin-y` channels over an
+    /// automatic popup pivot. Use this for authored origins including an explicit center.
+    /// Clearing this flag restores automatic placement unless `NodeMut::set_transform`
+    /// provides a non-default origin. Automatic mode applies the channels' displacement
+    /// from the default center to the placement pivot.
+    pub fn set_transform_origin_explicit(
+        &mut self,
+        id: NodeId,
+        explicit: bool,
+    ) -> Result<bool, TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        Ok(self.set_transform_origin_source(id, TransformOriginSources::EXPLICIT, explicit))
+    }
+
+    fn set_transform_origin_source(
+        &mut self,
+        id: NodeId,
+        source: TransformOriginSources,
+        enabled: bool,
+    ) -> bool {
+        let previous = self
+            .transform_origin_sources
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        let mut next = previous;
+        next.set(source, enabled);
+        let changed = update_sparse(
+            &mut self.transform_origin_sources,
+            id,
+            (!next.is_empty()).then_some(next),
+        );
+        if previous.is_empty() != next.is_empty()
+            && self
+                .layer_projections
+                .get(id)
+                .is_some_and(|projection| projection.origin != Transform2d::default().origin)
+            && let Some(transform) = self.transform(id)
+        {
+            self.transform_geometry_changed(id, true, !transform.is_affine());
+        }
+        changed
+    }
+
+    pub(crate) fn presentation_transform(
+        &self,
+        id: NodeId,
+        projection: Option<&LayerProjection>,
+    ) -> Option<Transform2d> {
+        let mut transform = self.transform(id)?;
+        if let Some(projection) = projection
+            && !self.transform_origin_sources.contains_key(id)
+        {
+            let center = Transform2d::default().origin;
+            transform.origin = std::array::from_fn(|axis| {
+                projection.origin[axis] + (transform.origin[axis] - center[axis])
+            });
+        }
+        Some(transform)
+    }
+
+    pub(crate) fn set_layer_projection(&mut self, id: NodeId, projection: Option<LayerProjection>) {
+        let projection = projection.filter(|projection| {
+            projection.offset != [0.0; 2] || projection.origin != Transform2d::default().origin
+        });
+        let changed = update_sparse(&mut self.layer_projections, id, projection);
+        self.spatial_changed(id, changed);
+    }
+
+    fn transform_geometry_changed(&mut self, id: NodeId, changed: bool, projective: bool) -> bool {
+        let updated = self.spatial_changed(id, changed);
+        if updated {
+            self.refresh_sticky_offsets();
+            if projective {
+                let mut stack: SmallVec<[NodeId; 16]> = self.children(id).iter().copied().collect();
+                while let Some(child) = stack.pop() {
+                    self.mark_semantic_geometry(child);
+                    stack.extend(self.children(child).iter().copied());
+                }
+            }
+        }
+        updated
+    }
+
     accessors! {
         pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool = {
             if !transform.is_finite() { return false; }
@@ -1431,29 +1530,17 @@ impl UiTree {
                 self.clear_affine(id);
                 self.transforms.remove(id).is_some()
             } else { self.transforms.insert(id, transform) != Some(transform) };
-            let updated = self.spatial_changed(id, changed);
-            if updated {
-                self.refresh_sticky_offsets();
-            }
-            if updated && (was_projective || !transform.is_affine()) {
-                let mut stack: SmallVec<[NodeId; 16]> = self.children(id).iter().copied().collect();
-                while let Some(child) = stack.pop() {
-                    self.mark_semantic_geometry(child);
-                    stack.extend(self.children(child).iter().copied());
-                }
-            }
-            updated
-        };
-        pub(crate) fn set_layer_offset(&mut self, id: NodeId, offset: [f32; 2]) -> () = {
-            let changed = update_sparse(&mut self.layer_offsets, id, (offset != [0.0; 2]).then_some(offset));
-            self.spatial_changed(id, changed);
+            self.transform_geometry_changed(id, changed, was_projective || !transform.is_affine())
         };
         pub(crate) fn set_transform(&mut self, id: NodeId, mut transform: Transform2d) -> Result<bool, TreeError> = {
             self.kind(id).ok_or(TreeError::MissingNode)?;
             if !transform.is_finite() { return Err(TreeError::InvalidGeometry); }
+            let origin_changed = self.set_transform_origin_source(
+                id, TransformOriginSources::TRANSFORM, transform.origin != Transform2d::default().origin,
+            );
             let old = self.transform(id).unwrap_or_default();
             self.motion.retarget_transform(id, old, &mut transform);
-            Ok(self.write_transform(id, transform))
+            Ok(self.write_transform(id, transform) || origin_changed)
         };
         pub(crate) fn center(&self, id: NodeId) -> [f32; 2] = {
             let r = self.visual_bounds(id).unwrap_or_default();

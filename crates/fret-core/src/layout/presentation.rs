@@ -42,9 +42,14 @@ impl UiTree {
         self.layout.feedback_revision
     }
 
-    /// Advances for each settled layout, including layouts derived from earlier metrics.
+    /// Advances for each settled layout and for placement metric changes between layouts.
     pub fn settled_layout_revision(&self) -> u64 {
         self.layout.settled_revision
+    }
+
+    pub(crate) fn publish_placement_metrics_change(&mut self) {
+        self.layout.settled_revision = self.layout.settled_revision.wrapping_add(1);
+        self.layout.feedback_revision = self.layout.feedback_revision.wrapping_add(1);
     }
 
     /// Applies changes derived from settled layout metrics without rearming layout feedback.

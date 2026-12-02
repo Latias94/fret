@@ -230,7 +230,13 @@ impl MountChanges {
             || self.rtl_rules && prop == "direction"
             || matches!(
                 prop,
-                "part" | "class" | "@caller-class" | "material" | "tooltip" | "key-context"
+                "part"
+                    | "class"
+                    | "@caller-class"
+                    | "material"
+                    | "tooltip"
+                    | "key-context"
+                    | "animation-delay"
             )
             || prop.starts_with("class:")
             || context_slot_key(prop).is_some()
@@ -692,6 +698,18 @@ impl MountedBlueprint {
             let _ =
                 tree.set_tooltip_text(id, changes.prop(id, "tooltip").and_then(UiValue::as_str));
             let values = changes.props(id);
+            if !tree.pseudo_state(id).contains(PseudoState::EXITING)
+                && let Some(effects) = &mut node.effects
+                && effects.set_stagger(find_prop(values, "animation-delay"))
+            {
+                effects.play_animations(
+                    tree,
+                    id,
+                    None,
+                    style::should_defer_animation(tree, id, values),
+                    (fret_core::ChangeSource::Programmatic, SeatId::PRIMARY),
+                );
+            }
             if values.iter().any(|(name, _)| drag_property(name)) {
                 let next = DragConfig::read(tree, id, values, self.links.as_deref());
                 let previous = self.drag_rules.entry(id).or_default();
@@ -776,7 +794,7 @@ impl MountedBlueprint {
     fn refresh_layer(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         surface: NodeId,
         id: NodeId,
         opened_popovers: &mut SmallVec<[NodeId; 1]>,
@@ -832,6 +850,24 @@ impl MountedBlueprint {
                 };
                 if opened.is_ok() {
                     tree.set_pseudo_state(id, PseudoState::OPEN, true);
+                    let node = &mut self.nodes[id];
+                    if !was_exiting
+                        && !tree.pseudo_state(id).contains(PseudoState::STARTING)
+                        && node.rules.watches(PseudoState::STARTING)
+                    {
+                        tree.mark_starting(id);
+                        if node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
+                            refresh_node(
+                                tree,
+                                store,
+                                id,
+                                node,
+                                (self.token, &self.program),
+                                true,
+                                &mut [],
+                            );
+                        }
+                    }
                     if matches!(layer.kind, LayerKind::Popover | LayerKind::HoverCard) {
                         opened_popovers.push(id);
                     }
@@ -915,6 +951,7 @@ impl MountedBlueprint {
                     &mut [],
                 );
             }
+            tree.finish_exit_transition(id);
         }
         let attrs: SmallVec<[_; 8]> = tree
             .drain_state_attr_changes(|id| self.nodes.contains_key(*id))
@@ -1367,7 +1404,10 @@ impl MountedBlueprint {
                 }
                 id
             };
-            self.exit_paint.remove(&id);
+            let was_exiting = self.exit_paint.remove(&id);
+            if spawned && node.rules.watches(PseudoState::STARTING) {
+                tree.mark_starting(id);
+            }
             if let Some(instance) = item.instance {
                 self.node_instances.insert(id, instance);
             } else if !self.node_instances.is_empty() {
@@ -1436,7 +1476,7 @@ impl MountedBlueprint {
                     id,
                     node,
                     (self.token, program),
-                    spawned || reset,
+                    spawned || reset && !was_exiting,
                     seeds,
                 );
             }
@@ -1513,6 +1553,17 @@ impl MountedBlueprint {
             let Some(node) = self.nodes.get_mut(id) else {
                 continue;
             };
+            if id == root && node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    node,
+                    (self.token, &self.program),
+                    false,
+                    &mut [],
+                );
+            }
             self.exit_paint.insert(id);
             tree.cancel_path_edits(id);
             if let Some(previous) = self.drag_rules.remove(&id) {
@@ -1535,6 +1586,7 @@ impl MountedBlueprint {
             tree.set_event_actions(id, &node.event.actions);
             tree.set_write_bindings(id, &[]);
         }
+        tree.finish_exit_transition(root);
     }
 
     fn remove(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
@@ -1597,6 +1649,7 @@ accessors! {
         if !program.is_entry_template(template) {
             return Err(invalid(Span::default(), format!("unknown template `{template}`")).into());
         }
+        program.check_entry_context(template)?;
         if let super::EnvironmentScope::Shared(surface) = options.environment {
             tree.kind(surface).ok_or(PatchError::MissingNode(surface))?;
         }
@@ -1642,6 +1695,7 @@ accessors! {
         let sandbox = sandbox.or_else(|| mounted.sandbox().cloned());
         if let Some(sandbox) = &sandbox { sandbox.validate_source(&source)?; }
         let program = Arc::new(CompiledModule::lower(source, &mounted.program.custom_tags, sandbox)?);
+        program.check_entry_context(&mounted.template)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, &mounted.template)?; }
         let themes = mounted.next_theme_stack(&program, store, &mounted.theme_overrides);
         mounted.apply(tree, store, Some((program, writes)), themes).map(|_| ())

@@ -18,7 +18,7 @@ fn layout(tree: &mut UiTree) {
 }
 
 #[test]
-fn collapsed_popover_projects_forward_and_scales_around_its_placed_center() {
+fn collapsed_popover_projects_forward_and_honors_an_explicit_center() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, fixed(160.0, 120.0));
     let anchor = tree
@@ -33,6 +33,7 @@ fn collapsed_popover_projects_forward_and_scales_around_its_placed_center() {
         }),
     )
     .unwrap();
+    tree.set_transform_origin_explicit(popup, true).unwrap();
     tree.node_mut(popup)
         .and_then(|mut node| {
             node.set_transform(Transform2d {
