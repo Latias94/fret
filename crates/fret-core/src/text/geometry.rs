@@ -6,8 +6,8 @@ use slotmap::{SlotMap, SparseSecondaryMap};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    TextEditConfig, TextEditState, TextLayout, TextVerticalAlign, first_line_caret, logical_rect,
-    positive_or,
+    ResolvedTextStyle, TextEditConfig, TextEditState, TextLayout, TextVerticalAlign, WhiteSpace,
+    first_line_caret, logical_rect, positive_or, whitespace::WhiteSpaceMap,
 };
 use crate::{
     NodeId, UiTree,
@@ -20,6 +20,7 @@ pub(crate) struct TextPresentation {
     pub(super) mask: Option<char>,
     pub(super) single_line: bool,
     pub(super) optical_control: bool,
+    pub(super) editable: bool,
 }
 
 impl TextPresentation {
@@ -53,11 +54,32 @@ impl TextPresentation {
             optical_control: single_line
                 || own.is_some_and(|node| node.role == SemanticsRole::Button)
                     && !has_layout_children(),
+            editable: config.is_some() || edit.is_some_and(TextEditState::is_editing),
         }
     }
 
     pub(crate) fn is_masked(self) -> bool {
         self.mask.is_some()
+    }
+
+    pub(super) fn reveal_allowed(self) -> bool {
+        !self.editable && !self.is_masked()
+    }
+
+    pub(super) fn shaping_style(self, mut style: ResolvedTextStyle<'_>) -> ResolvedTextStyle<'_> {
+        style.wrap &= !self.single_line;
+        if self.editable {
+            style.wrap = style.wraps();
+            style.white_space = WhiteSpace::PreWrap;
+        }
+        style
+    }
+
+    pub(super) fn shaping_key(self) -> Self {
+        Self {
+            editable: false,
+            ..self
+        }
     }
 
     pub(crate) fn placeholder<'a>(
@@ -187,6 +209,10 @@ pub(crate) struct TextBlock {
 pub(super) enum DisplayMap {
     Mask(MaskMap),
     Isolates(super::bidi::BidiMap),
+    Collapsed {
+        spaces: WhiteSpaceMap,
+        isolates: Option<super::bidi::BidiMap>,
+    },
 }
 
 impl DisplayMap {
@@ -194,6 +220,17 @@ impl DisplayMap {
         match self {
             Self::Mask(m) => m.text(),
             Self::Isolates(m) => m.text(),
+            Self::Collapsed { spaces, isolates } => isolates
+                .as_ref()
+                .map_or_else(|| spaces.text(), |map| map.text()),
+        }
+    }
+
+    pub(super) fn base_direction(&self) -> Option<parley::BaseDirection> {
+        match self {
+            Self::Isolates(map) => Some(map.base_direction()),
+            Self::Collapsed { isolates, .. } => isolates.as_ref().map(|map| map.base_direction()),
+            Self::Mask(_) => None,
         }
     }
 
@@ -201,6 +238,9 @@ impl DisplayMap {
         match self {
             Self::Mask(m) => m.estimated_bytes(),
             Self::Isolates(m) => m.estimated_bytes(),
+            Self::Collapsed { spaces, isolates } => {
+                spaces.estimated_bytes() + isolates.as_ref().map_or(0, |map| map.estimated_bytes())
+            }
         }
     }
 
@@ -208,13 +248,33 @@ impl DisplayMap {
         match self {
             Self::Mask(m) => m.map(source, 0),
             Self::Isolates(m) => m.display_byte(source, affinity),
+            Self::Collapsed { spaces, isolates } => {
+                let source = spaces.display_byte(source);
+                isolates
+                    .as_ref()
+                    .map_or(source, |map| map.display_byte(source, affinity))
+            }
         }
     }
 
     pub(super) fn source_byte(&self, display: usize) -> usize {
+        self.source_boundary(display, Affinity::Downstream)
+    }
+
+    pub(super) fn source_end(&self, display: usize) -> usize {
+        self.source_boundary(display, Affinity::Upstream)
+    }
+
+    fn source_boundary(&self, display: usize, affinity: Affinity) -> usize {
         match self {
             Self::Mask(m) => m.map(display, 1),
             Self::Isolates(m) => m.source_byte(display),
+            Self::Collapsed { spaces, isolates } => spaces.source_byte(
+                isolates
+                    .as_ref()
+                    .map_or(display, |map| map.source_byte(display)),
+                affinity,
+            ),
         }
     }
 

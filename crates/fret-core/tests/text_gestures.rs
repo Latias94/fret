@@ -259,6 +259,93 @@ fn has_mark(tree: &UiTree, root: NodeId, text: &mut TextLayoutCache, alpha: f32)
 }
 
 #[test]
+fn focus_selection_applies_on_first_click_and_can_remain_painted_after_blur() {
+    let defaults = TextEditConfig::default();
+    assert!(!defaults.select_all_on_focus);
+    assert!(defaults.deselect_on_focus_loss);
+    assert_eq!(defaults.max_length, None);
+    assert!(!defaults.middle_mouse_paste);
+    assert_eq!(defaults.caret_blink_interval_ms, Some(530));
+    for deselect in [true, false] {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "ABC");
+        tree.set_focus(None);
+        tree.set_text_input(
+            id,
+            Some(defaults.with(|config| {
+                config.select_all_on_focus = true;
+                config.deselect_on_focus_loss = deselect;
+            })),
+        );
+        let mut cache = view(&mut tree);
+        let point = at(&tree, id, 1, &mut cache);
+        click(&mut tree, id, point);
+        assert_eq!(tree.copy_selection(id), Some("ABC"));
+        assert!(has_mark(&tree, id, &mut cache, 0.25));
+        tree.set_focus(None);
+        assert_eq!(
+            tree.selected_range_utf16(id),
+            Some(Utf16Range::new(if deselect { 3 } else { 0 }, 3))
+        );
+        assert_eq!(has_mark(&tree, id, &mut cache, 0.12), !deselect);
+        assert!(!has_mark(&tree, id, &mut cache, 1.0));
+        assert!(tree.caret_redraw_after(id).is_none());
+    }
+}
+
+#[test]
+fn custom_caret_intervals_respect_solid_none_and_zero() {
+    for interval in [None, Some(0), Some(125)] {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "ABC");
+        tree.set_text_input(
+            id,
+            Some(
+                TextEditConfig::default().with(|config| config.caret_blink_interval_ms = interval),
+            ),
+        );
+        let mut cache = view(&mut tree);
+        assert!(has_mark(&tree, id, &mut cache, 1.0));
+        let blinks = interval == Some(125);
+        assert_eq!(tree.caret_redraw_after(id), blinks.then_some(0.125));
+        assert_eq!(tree.tick_caret(0.125), blinks);
+        assert_eq!(has_mark(&tree, id, &mut cache, 1.0), !blinks);
+    }
+}
+
+#[test]
+fn middle_button_paste_requires_opt_in_and_the_same_editor() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "AB");
+    let mut cache = view(&mut tree);
+    let point = at(&tree, id, 1, &mut cache);
+    let pointer = |tree: &mut UiTree, phase: PointerPhase| {
+        tree.dispatch(id, phase.at(PointerId::Mouse, point), Default::default())
+    };
+    let down = PointerPhase::Down(PointerButton::Middle);
+    let up = PointerPhase::Up(PointerButton::Middle);
+    assert_eq!(pointer(&mut tree, down).primary_paste, None);
+    let _ = pointer(&mut tree, up);
+    tree.set_text_input(
+        id,
+        Some(TextEditConfig::default().with(|config| {
+            config.middle_mouse_paste = true;
+            config.max_length = Some(3);
+        })),
+    );
+    cache.refresh_editor(&mut tree, id, id).unwrap();
+    let request = pointer(&mut tree, down);
+    assert!(request.consumed);
+    assert_eq!(request.primary_paste, Some(id));
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(1, 1)));
+    assert!(tree.paste_primary_selection(id, id, "😀X"));
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "A😀B");
+    let _ = pointer(&mut tree, up);
+    tree.set_focus(None);
+    assert!(!tree.paste_primary_selection(id, id, "stale"));
+}
+
+#[test]
 fn os_blur_keeps_the_session_and_paints_an_inactive_selection() {
     let mut tree = UiTree::new();
     let root = field(&mut tree, "before");

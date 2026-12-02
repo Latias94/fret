@@ -25,7 +25,7 @@ fn stacked_outer_shadows_and_one_logical_pixel_inset_bevels_are_sharp_at_each_dp
             scale_factor,
         };
         list.clear();
-        let decoration = list.push_decoration(QuadDecoration {
+        let decoration = list.push_decoration(&QuadDecoration {
             background_clip: BackgroundClip::PaddingBox,
             shadows: [
                 BoxShadow {
@@ -106,7 +106,7 @@ fn background_clip_keeps_dashes_on_the_fill_and_solids_can_use_either_box() {
         (46.0, BackgroundClip::PaddingBox, BorderStyle::Solid),
         (88.0, BackgroundClip::PaddingBox, BorderStyle::Dashed),
     ] {
-        let decoration = list.push_decoration(QuadDecoration {
+        let decoration = list.push_decoration(&QuadDecoration {
             background_clip,
             border_style,
             ..Default::default()
@@ -206,7 +206,7 @@ fn gradient_kinds_and_color_spaces_use_all_stop_words_and_premultiply_alpha() {
                 },
             ),
         ] {
-            let decoration = list.push_decoration(QuadDecoration {
+            let decoration = list.push_decoration(&QuadDecoration {
                 gradient: Some(gradient),
                 ..Default::default()
             });
@@ -267,7 +267,7 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
     let panel = Rect::new(84.0, 27.0, 10.0, 22.0);
     list.push(DrawCmd::PushClip(ClipShape::rect(panel)));
     list.push(DrawCmd::PushClip(ClipShape::new(panel, Corners::all(2.0))));
-    let decoration = list.push_decoration(QuadDecoration {
+    let decoration = list.push_decoration(&QuadDecoration {
         ring_width: 2.25,
         ring_offset: 1.0,
         ring_color: BLUE,
@@ -378,7 +378,7 @@ fn abutting_ring_keeps_edge_coverage_without_a_shadow_contact_band() {
             },
         ),
     ] {
-        let decoration = list.push_decoration(decoration);
+        let decoration = list.push_decoration(&decoration);
         list.push_quad(
             Rect::new(x, 16.0, 16.0, 16.0),
             GREEN,
@@ -421,7 +421,7 @@ fn blurred_outer_shadows_scale_with_alpha_and_vanish_for_a_collapsed_caster() {
         (80.0, 0.5, -7.99),
         (112.0, 0.5, -8.01),
     ] {
-        let decoration = list.push_decoration(QuadDecoration {
+        let decoration = list.push_decoration(&QuadDecoration {
             shadows: [BoxShadow {
                 blur: 2.0,
                 spread,
@@ -470,7 +470,7 @@ fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (x, ring_width, ring_color) in [(16.0, 0.0, BLUE), (48.0, 4.0, BLUE.modulate_alpha(0.0))] {
-        let decoration = list.push_decoration(QuadDecoration {
+        let decoration = list.push_decoration(&QuadDecoration {
             ring_width,
             ring_offset: 2.0,
             ring_color,
@@ -516,7 +516,7 @@ fn offset_shadow_preserves_its_tint_and_the_last_clipped_pixel_without_contact()
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let shadow = |list: &mut DrawList, bounds, offset, blur, spread, inset| {
-        let decoration = list.push_decoration(QuadDecoration {
+        let decoration = list.push_decoration(&QuadDecoration {
             shadows: [BoxShadow {
                 offset,
                 blur,
@@ -601,7 +601,7 @@ fn inset_shadow_only_tints_the_covered_interior_of_a_translucent_border() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
-    let decoration = list.push_decoration(QuadDecoration {
+    let decoration = list.push_decoration(&QuadDecoration {
         background_clip: BackgroundClip::PaddingBox,
         shadows: [BoxShadow {
             offset: [16.0, 0.0],

@@ -1,5 +1,165 @@
 //! Target UI surface modes (`ScreenOverlay`, `Offscreen`, `WorldSpace3D`).
 
+use crate::Rect;
+
+/// The shared mapping between a logical canvas and its physical attachment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceMapping {
+    attachment: [f32; 2],
+    content: Rect,
+    logical_safe_insets: [f32; 4],
+    dpi: f32,
+    scale: f32,
+}
+
+impl SurfaceMapping {
+    /// Maps a physical content rectangle into a uniform logical coordinate space.
+    ///
+    /// Safe insets are measured from the attachment edges in left, right, top, bottom order.
+    pub fn new(
+        attachment: [f32; 2],
+        content: Rect,
+        dpi: f32,
+        scale: f32,
+        physical_safe_insets: [f32; 4],
+    ) -> Self {
+        let extent = |value: f32| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let valid_scale = |value: f32| {
+            if value.is_finite() && value > f32::MIN_POSITIVE && value.recip().is_finite() {
+                value
+            } else {
+                1.0
+            }
+        };
+        let attachment = attachment.map(extent);
+        let [outer_w, outer_h] = attachment;
+        let x = extent(content.x).min(outer_w);
+        let y = extent(content.y).min(outer_h);
+        let width = extent(content.width).min(outer_w - x);
+        let height = extent(content.height).min(outer_h - y);
+        let scale = valid_scale(scale);
+        let inset = |edge, bar: f32, span: f32| (extent(edge) - bar).clamp(0.0, span) / scale;
+        let [left, right, top, bottom] = physical_safe_insets;
+        Self {
+            attachment,
+            content: Rect::new(x, y, width, height),
+            logical_safe_insets: [
+                inset(left, x, width),
+                inset(right, outer_w - width - x, width),
+                inset(top, y, height),
+                inset(bottom, outer_h - height - y, height),
+            ],
+            dpi: valid_scale(dpi),
+            scale,
+        }
+    }
+
+    pub fn logical_size(self) -> [f32; 2] {
+        [
+            self.content.width / self.scale,
+            self.content.height / self.scale,
+        ]
+    }
+
+    pub fn contains_logical_point(self, point: [f32; 2]) -> bool {
+        self.logical_size()
+            .into_iter()
+            .zip(point)
+            .all(|(extent, coordinate)| (0.0..extent).contains(&coordinate))
+    }
+
+    /// Returns the safe insets in logical pixels in left, right, top, bottom order.
+    pub fn logical_safe_insets(self) -> [f32; 4] {
+        self.logical_safe_insets
+    }
+
+    pub fn physical_content_rect(self) -> Rect {
+        self.content
+    }
+
+    pub fn dpi(self) -> f32 {
+        self.dpi
+    }
+
+    pub fn scale(self) -> f32 {
+        self.scale
+    }
+
+    /// Maps an unrestricted position, including captured gestures outside the content.
+    pub fn logical_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [
+            (x - self.content.x) / self.scale,
+            (y - self.content.y) / self.scale,
+        ]
+    }
+
+    /// Maps a fresh hit. The far edges are exclusive, matching a physical viewport.
+    pub fn hit_point(self, point: [f32; 2]) -> Option<[f32; 2]> {
+        let [x, y] = point;
+        let Rect {
+            x: left,
+            y: top,
+            width,
+            height,
+        } = self.content;
+        ((left..left + width).contains(&x) && (top..top + height).contains(&y))
+            .then(|| self.logical_point(point))
+    }
+
+    pub fn physical_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [
+            x * self.scale + self.content.x,
+            y * self.scale + self.content.y,
+        ]
+    }
+
+    pub fn physical_rect(self, rect: Rect) -> Rect {
+        let [x, y] = self.physical_point([rect.x, rect.y]);
+        Rect::new(x, y, rect.width * self.scale, rect.height * self.scale)
+    }
+
+    /// The render surface covers the attachment. The draw stream carries the content offset
+    /// and clip so isolated layers and backdrop captures use the same physical coordinates.
+    pub fn render_surface(self) -> UiSurface {
+        let [width, height] = self.attachment.map(|extent| extent / self.scale);
+        UiSurface::ScreenOverlay {
+            width,
+            height,
+            scale_factor: self.scale,
+        }
+    }
+
+    pub fn has_letterbox(self) -> bool {
+        self.attachment != [self.content.width, self.content.height]
+    }
+
+    /// The logical content clip, quantized by physical pixel centers before renderer snapping.
+    pub fn letterbox_clip(self) -> Option<Rect> {
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = self.content;
+        if !self.has_letterbox() {
+            return None;
+        }
+        let edge = |pixel: f32| (pixel - 0.5).ceil();
+        let start = self.logical_point([edge(x), edge(y)]);
+        let size = [
+            (edge(x + width) - edge(x)) / self.scale,
+            (edge(y + height) - edge(y)) / self.scale,
+        ];
+        Some(Rect::new(start[0], start[1], size[0], size[1]))
+    }
+}
+
 /// Target surface contract supporting screen overlays, offscreen textures, and 3D world-space UI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiSurface {
@@ -63,7 +223,28 @@ impl UiSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::UiSurface;
+    use super::{Rect, SurfaceMapping, UiSurface};
+
+    #[test]
+    fn logical_content_geometry_and_render_attachment_share_one_mapping() {
+        let mapping = SurfaceMapping::new(
+            [100.0, 80.0],
+            Rect::new(10.0, 3.0, 80.0, 74.0),
+            1.0,
+            2.0,
+            [18.0, 8.0, 17.0, 12.0],
+        );
+        assert_eq!(mapping.logical_size(), [40.0, 37.0]);
+        assert_eq!(mapping.logical_safe_insets(), [4.0, 0.0, 7.0, 4.5]);
+        assert_eq!(mapping.hit_point([90.0, 40.0]), None);
+        assert_eq!(mapping.hit_point([30.0, 23.0]), Some([10.0; 2]));
+        assert_eq!(mapping.physical_point([10.0; 2]), [30.0, 23.0]);
+        assert_eq!(
+            mapping.letterbox_clip(),
+            Some(Rect::new(0.0, 0.0, 40.0, 37.0))
+        );
+        assert_eq!(mapping.render_surface().logical_size(), (50.0, 40.0));
+    }
 
     #[test]
     fn world_raster_scale_is_bounded_and_quantized() {

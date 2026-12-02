@@ -1,6 +1,7 @@
 use super::*;
 use fret_render::{
-    BlendMode, Gradient, GradientColorSpace, GradientStop, Icon, IconPath, IconStyle, Isolation,
+    BlendMode, ColorMatrix, Gradient, GradientColorSpace, GradientStop, Icon, IconPath, IconStyle,
+    Isolation,
 };
 use fret_wgpu::BackdropSource;
 
@@ -9,6 +10,7 @@ fn group(list: &mut DrawList, opacity: f32, blend_mode: BlendMode, bounds: Rect)
         opacity,
         blend_mode,
         bounds,
+        color_matrix: None,
     });
 }
 
@@ -18,6 +20,7 @@ fn blur(bounds: Rect, radius: f32, opacity: f32) -> DrawCmd {
         corners: Corners::default(),
         radius,
         opacity,
+        saturation: 1.0,
     }
 }
 
@@ -53,6 +56,145 @@ fn close_pixel(actual: [u8; 4], expected: [u8; 4]) {
             .all(|(a, b)| a.abs_diff(b) <= 2),
         "pixel {actual:?} differs from {expected:?}"
     );
+}
+
+#[test]
+fn color_matrix_filters_the_composited_group_before_opacity_and_blending() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let color_matrix = list.push_color_matrix(ColorMatrix {
+        rows: [
+            [0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0, 0.0, 0.25],
+            [0.0; 5],
+            [0.0, 0.0, 0.0, 0.5, 0.125],
+        ],
+    });
+    let clipped = Rect::new(8.0, 8.0, 32.0, 16.0);
+    list.push(DrawCmd::PushClip(ClipShape::new(
+        clipped,
+        Corners::all(8.0),
+    )));
+    list.push(DrawCmd::PushLayer {
+        opacity: 0.5,
+        blend_mode: BlendMode::SrcOver,
+        bounds: clipped,
+        color_matrix: Some(color_matrix),
+    });
+    list.push(quad(
+        Rect::new(8.0, 8.0, 24.0, 16.0),
+        RED.modulate_alpha(0.5),
+    ));
+    list.push(quad(
+        Rect::new(16.0, 8.0, 24.0, 16.0),
+        BLUE.modulate_alpha(0.5),
+    ));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopClip);
+    let multiply = Rect::new(48.0, 8.0, 16.0, 16.0);
+    list.push(quad(multiply, Color::from_linear(0.5, 0.5, 0.5, 1.0)));
+    let color_matrix = list.push_color_matrix(ColorMatrix {
+        rows: [
+            [0.0; 5],
+            [1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0; 5],
+            ColorMatrix::IDENTITY.rows[3],
+        ],
+    });
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Multiply,
+        bounds: multiply,
+        color_matrix: Some(color_matrix),
+    });
+    list.push(quad(multiply, RED));
+    list.push(DrawCmd::PopLayer);
+
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    close_pixel(at(&pixels, 12, 16), [0, 36, 0, 48]);
+    close_pixel(at(&pixels, 24, 16), [43, 27, 0, 64]);
+    close_pixel(at(&pixels, 36, 16), [48, 12, 0, 48]);
+    close_pixel(at(&pixels, 56, 16), [0, 128, 0, 255]);
+    assert_eq!(at(&pixels, 8, 8), [0; 4]);
+    assert_eq!(at(&pixels, 42, 16), [0; 4]);
+}
+
+#[test]
+fn nested_filtered_scene_layers_preserve_the_underlay_and_its_padding() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let bounds = Rect::new(24.0, 24.0, 32.0, 32.0);
+    list.push(quad(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32), BLUE));
+    let outer = list.push_color_matrix(ColorMatrix {
+        rows: [
+            [0.0; 5],
+            [1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0; 5],
+            ColorMatrix::IDENTITY.rows[3],
+        ],
+    });
+    let inner = list.push_color_matrix(ColorMatrix {
+        rows: [
+            [0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0; 5],
+            [0.0; 5],
+            [0.0, 0.0, 0.0, 0.5, 0.0],
+        ],
+    });
+    for color_matrix in [outer, inner] {
+        list.push(DrawCmd::PushLayer {
+            opacity: 0.5,
+            blend_mode: BlendMode::SrcOver,
+            bounds,
+            color_matrix: Some(color_matrix),
+        });
+    }
+    list.push(blur(bounds, 4.0, 0.5));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopLayer);
+
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    close_pixel(at(&pixels, 40, 40), [0, 16, 239, 255]);
+    assert_eq!(at(&pixels, 21, 40), [0, 0, 255, 255]);
+}
+
+#[test]
+fn backdrop_saturation_preserves_alpha_on_single_and_multi_sample_targets() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let bounds = Rect::new(24.0, 24.0, 32.0, 32.0);
+    list.push(quad(
+        Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32),
+        RED.modulate_alpha(0.5),
+    ));
+    list.push(DrawCmd::BackdropBlur {
+        bounds,
+        corners: Corners::default(),
+        radius: 4.0,
+        opacity: 0.5,
+        saturation: 0.0,
+    });
+    for count in [1, 4] {
+        let target = TARGET.with_sample_count(count, &renderer).unwrap();
+        renderer
+            .prepare(&mut state, &queue, &list, target, SURFACE)
+            .unwrap();
+        let pixels = read_layers(&device, &queue, &renderer, &mut state, target);
+        close_pixel(at(&pixels, 40, 40), [77, 14, 14, 128]);
+        close_pixel(at(&pixels, 16, 40), [128, 0, 0, 128]);
+    }
 }
 
 #[test]
@@ -1144,6 +1286,7 @@ fn skipped_inactive_mask_backdrop_does_not_misindex_root_backdrop() {
         corners: Corners::default(),
         radius: 4.0,
         opacity: 1.0,
+        saturation: 1.0,
     });
     list.push(DrawCmd::PopLayer);
     list.push(DrawCmd::PopLayer);
@@ -1154,6 +1297,7 @@ fn skipped_inactive_mask_backdrop_does_not_misindex_root_backdrop() {
         corners: Corners::default(),
         radius: 6.0,
         opacity: 1.0,
+        saturation: 1.0,
     });
     let _ = full;
 
@@ -1187,6 +1331,7 @@ fn dst_in_mask_inside_backdrop_layer_preserves_opaque_parent_scene() {
         corners: Corners::default(),
         radius: 4.0,
         opacity: 1.0,
+        saturation: 1.0,
     });
     list.push(quad(card_zero, RED));
     group(&mut list, 1.0, BlendMode::DstIn, card_zero);
@@ -1202,10 +1347,22 @@ fn dst_in_mask_inside_backdrop_layer_preserves_opaque_parent_scene() {
         corners: Corners::default(),
         radius: 4.0,
         opacity: 1.0,
+        saturation: 1.0,
     });
     list.push(quad(card_half, RED));
-    group(&mut list, 1.0, BlendMode::DstIn, card_half);
-    list.push(quad(Rect::new(68.0, 16.0, 20.0, 36.0), Color::WHITE));
+    let mut matrix = ColorMatrix::IDENTITY;
+    matrix.rows[3][3] = 2.0;
+    let mask = list.push_color_matrix(matrix);
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::DstIn,
+        bounds: card_half,
+        color_matrix: Some(mask),
+    });
+    list.push(quad(
+        Rect::new(68.0, 16.0, 20.0, 36.0),
+        Color::WHITE.modulate_alpha(0.5),
+    ));
     list.push(DrawCmd::PopLayer);
     list.push(DrawCmd::PopLayer);
 
@@ -1216,4 +1373,90 @@ fn dst_in_mask_inside_backdrop_layer_preserves_opaque_parent_scene() {
     assert_eq!(at(&pixels, 34, 34), [0, 0, 255, 255]);
     assert_eq!(at(&pixels, 76, 34), [255, 0, 0, 255]);
     assert_eq!(at(&pixels, 98, 34), [0, 0, 255, 255]);
+}
+
+#[test]
+fn software_srgb_color_matrix_scene_layer_preserves_backdrop_brightness() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let rect = Rect::new(16.0, 16.0, 48.0, 48.0);
+    // Opaque black background under a scene-backed ColorMatrix layer with 50% backdrop coverage.
+    list.push(quad(
+        Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32),
+        Color::BLACK,
+    ));
+    let grayscale = list.push_color_matrix(ColorMatrix::grayscale(1.0));
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::SrcOver,
+        bounds: rect,
+        color_matrix: Some(grayscale),
+    });
+    list.push(blur(rect, 2.0, 0.5));
+    list.push(quad(rect, Color::from_linear(0.5, 0.5, 0.5, 0.5)));
+    list.push(DrawCmd::PopLayer);
+
+    for (format, transfer) in [
+        (wgpu::TextureFormat::Rgba8Unorm, ColorTransfer::Srgb),
+        (wgpu::TextureFormat::Rgba8UnormSrgb, ColorTransfer::Linear),
+    ] {
+        state.set_target_encoding(transfer);
+        let target = PassTargetKey::new(format);
+        renderer
+            .prepare(&mut state, &queue, &list, target, SURFACE)
+            .unwrap();
+        let pixels = read_layers(&device, &queue, &renderer, &mut state, target);
+        // Linear 0.25 encoded to sRGB is ~0.537 -> 137/255 on both software and hardware sRGB.
+        close_pixel(at(&pixels, 40, 40), [137, 137, 137, 255]);
+        assert_eq!(at(&pixels, 4, 4), [0, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn color_matrix_with_alpha_bias_stays_clipped_to_nodes_own_clip_path() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32))
+        .unwrap();
+    let bounds = Rect::new(16.0, 16.0, 64.0, 64.0);
+    let triangle = fret_core::ClipPath::polygon(&[
+        [Length::Percent(0.0), Length::Percent(0.0)],
+        [Length::Percent(100.0), Length::Percent(0.0)],
+        [Length::Percent(0.0), Length::Percent(100.0)],
+    ])
+    .unwrap();
+    let node = spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::Box,
+        bounds,
+        NodeStyle::default().with(|style| {
+            style.background = RED;
+            style.clip_path = Some(triangle);
+        }),
+    );
+    let mut matrix = ColorMatrix::IDENTITY;
+    matrix.rows[1][4] = 1.0;
+    matrix.rows[3][4] = 0.5;
+    tree.set_color_matrix(node, Some(matrix)).unwrap();
+
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    // Inside the top-left triangle: red background + green bias -> yellow.
+    close_pixel(at(&pixels, 24, 24), [255, 255, 0, 255]);
+    // Inside the bounding box but strictly outside the node's triangle clip-path: zero leak.
+    assert_eq!(at(&pixels, 70, 70), [0, 0, 0, 0]);
 }

@@ -1,16 +1,81 @@
 //! CPU sprite UV mapping and compact alpha hit tests.
 
-use crate::{NineSliceInsets, Rect, TextureFit, UvRect};
+use std::f32::consts::TAU;
+
+use crate::{Rect, TextureFit, TexturePaint, UvRect};
 
 const SLICE_EPSILON: f32 = 0.00001;
+
+/// How an axis of the middle slice fits its destination extent.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AxisStretchMode {
+    #[default]
+    Stretch,
+    /// Repeat using the natural size in logical pixels, cropping the last tile.
+    Tile,
+    /// Fit the nearest whole number of tiles to the destination.
+    TileFit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct NineSliceStyle {
+    pub horizontal_stretch: AxisStretchMode,
+    pub vertical_stretch: AxisStretchMode,
+    pub omit_center: bool,
+}
+
+/// A sweep in the fitted sprite's normalized coordinate space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteRadialFill {
+    /// Visible fraction of a full turn, from zero (empty) to one (full).
+    pub amount: f32,
+    /// Radians clockwise from the top (negative Y).
+    pub start_angle: f32,
+    pub clockwise: bool,
+}
+
+impl SpriteRadialFill {
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let start_angle = if self.start_angle.is_finite() {
+            self.start_angle.rem_euclid(TAU)
+        } else {
+            0.0
+        };
+        Self {
+            amount: if self.amount.is_nan() {
+                0.0
+            } else {
+                self.amount.clamp(0.0, 1.0)
+            },
+            start_angle,
+            ..self
+        }
+    }
+
+    fn contains(self, [x, y]: [f32; 2]) -> bool {
+        let fill = self.sanitized();
+        if fill.amount <= 0.0 {
+            return false;
+        }
+        if fill.amount >= 1.0 || [x, y] == [0.5; 2] {
+            return true;
+        }
+        let angle = (x - 0.5).atan2(0.5 - y);
+        let direction = if fill.clockwise { 1.0 } else { -1.0 };
+        let turns = direction * (angle - fill.start_angle) / TAU;
+        turns - turns.floor() <= fill.amount
+    }
+}
 
 /// Maps a local point to the sampled atlas UV using the sprite shader's fit and slice math.
 ///
 /// Supply the destination bounds after any snapping, the texture view extent in texels, and
-/// the nine-slice insets paired with the effective inset scale. `mirror_rtl` reverses U and
+/// the texture paint with its effective inset scale. `mirror_rtl` reverses U and
 /// swaps the left/right insets, matching sprite extraction. Reversed UV axes are otherwise
 /// sampled as supplied. Full and tiled axes leave addressing to the sampler. Returns `None`
-/// outside the destination or in `Contain` letterboxing.
+/// for letterboxing, omitted centers, and points outside the sprite or its radial sweep.
 #[must_use]
 pub fn map_sprite_local_to_uv(
     point: [f32; 2],
@@ -18,7 +83,7 @@ pub fn map_sprite_local_to_uv(
     mut uv: UvRect,
     fit: TextureFit,
     atlas_size: [f32; 2],
-    nine_slice: Option<(NineSliceInsets, f32)>,
+    paint: TexturePaint,
     mirror_rtl: bool,
 ) -> Option<[f32; 2]> {
     let mut size = [bounds.width, bounds.height];
@@ -71,27 +136,36 @@ pub fn map_sprite_local_to_uv(
         size = fitted;
     }
 
-    if let Some((insets, inset_scale)) = nine_slice {
-        let mut insets = NineSliceInsets {
-            inset_scale,
-            ..insets
-        }
-        .sanitized();
+    if paint.radial_fill.is_some_and(|fill| !fill.contains(unit)) {
+        return None;
+    }
+    if paint.nine_slice.is_some() || paint.nine_slice_style != NineSliceStyle::default() {
+        let mut insets = paint.nine_slice.unwrap_or_default().sanitized();
         if mirror_rtl {
             std::mem::swap(&mut insets.left, &mut insets.right);
         }
-        if insets.to_array() != [0.0; 4] {
-            let axes = [[insets.left, insets.right], [insets.top, insets.bottom]];
-            unit = std::array::from_fn(|axis| {
-                slice_axis(
+        let options = paint.nine_slice_style;
+        let axes = [[insets.left, insets.right], [insets.top, insets.bottom]];
+        let modes = [options.horizontal_stretch, options.vertical_stretch];
+        let sliced: [(f32, bool); 2] = std::array::from_fn(|axis| {
+            if axes[axis] == [0.0; 2] && modes[axis] == AxisStretchMode::Stretch {
+                (unit[axis], true)
+            } else {
+                let (source, center) = slice_axis(
                     unit[axis],
                     size[axis],
                     image_size[axis],
                     axes[axis],
                     insets.inset_scale,
-                ) / image_size[axis].max(SLICE_EPSILON)
-            });
+                    modes[axis],
+                );
+                (source / image_size[axis].max(SLICE_EPSILON), center)
+            }
+        });
+        if options.omit_center && sliced.into_iter().all(|(_, center)| center) {
+            return None;
         }
+        unit = sliced.map(|(unit, _)| unit);
     }
 
     let start = [uv.u0, uv.v0];
@@ -104,24 +178,50 @@ pub fn map_sprite_local_to_uv(
     sample.into_iter().all(f32::is_finite).then_some(sample)
 }
 
-fn slice_axis(unit: f32, dst_size: f32, src_size: f32, borders: [f32; 2], scale: f32) -> f32 {
+fn slice_axis(
+    unit: f32,
+    dst_size: f32,
+    src_size: f32,
+    borders: [f32; 2],
+    scale: f32,
+    mode: AxisStretchMode,
+) -> (f32, bool) {
     let largest = borders[0].max(borders[1]);
-    if largest == 0.0 {
-        return unit * src_size;
-    }
-    let weights = borders.map(|border| border / largest);
-    let total = weights[0] + weights[1];
-    let dst = weights.map(|weight| weight * (largest / scale).min(dst_size / total));
-    let src = weights.map(|weight| weight * largest.min(src_size / total));
+    let (dst, src) = if largest > 0.0 {
+        let weights = borders.map(|border| border / largest);
+        let total = weights[0] + weights[1];
+        (
+            weights.map(|weight| weight * (largest / scale).min(dst_size / total)),
+            weights.map(|weight| weight * largest.min(src_size / total)),
+        )
+    } else {
+        ([0.0; 2], [0.0; 2])
+    };
     let point = unit * dst_size;
     if point < dst[0] && dst[0] > 0.0 {
-        return point / dst[0] * src[0];
+        return (point / dst[0] * src[0], false);
     }
     if point > dst_size - dst[1] {
-        return src_size - (dst_size - point) / dst[1].max(SLICE_EPSILON) * src[1];
+        return (
+            src_size - (dst_size - point) / dst[1].max(SLICE_EPSILON) * src[1],
+            false,
+        );
     }
-    let center = (dst_size - dst[0] - dst[1]).max(SLICE_EPSILON);
-    src[0] + (point - dst[0]) / center * (src_size - src[0] - src[1])
+    let dst_center = (dst_size - dst[0] - dst[1]).max(SLICE_EPSILON);
+    let src_center = src_size - src[0] - src[1];
+    if mode == AxisStretchMode::Stretch || src_center <= SLICE_EPSILON {
+        return (src[0] + (point - dst[0]) / dst_center * src_center, true);
+    }
+    let natural = (src_center / scale).max(SLICE_EPSILON);
+    let repeats = dst_center / natural;
+    let phase = if mode == AxisStretchMode::Tile {
+        (point - dst[0]) / natural
+    } else {
+        (point - dst[0]) / dst_center * (repeats + 0.5).floor().max(1.0)
+    };
+    let inset = 0.5_f32.min(src_center * 0.5);
+    let texel = ((phase - phase.floor()) * src_center).clamp(inset, src_center - inset);
+    (src[0] + texel, true)
 }
 
 fn atlas_coord(coord: f32, lo: f32, hi: f32, size: f32) -> f32 {
@@ -214,6 +314,17 @@ impl AlphaHitMask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NineSliceInsets;
+
+    fn slice(insets: NineSliceInsets, inset_scale: f32) -> TexturePaint {
+        TexturePaint {
+            nine_slice: Some(NineSliceInsets {
+                inset_scale,
+                ..insets
+            }),
+            ..Default::default()
+        }
+    }
 
     fn assert_uv(actual: Option<[f32; 2]>, expected: [f32; 2]) {
         let actual = actual.expect("visible sprite point");
@@ -231,8 +342,17 @@ mod tests {
             v1: 0.5,
         };
         let bounds = Rect::new(10.0, 20.0, 8.0, 8.0);
-        let map =
-            |point, fit| map_sprite_local_to_uv(point, bounds, uv, fit, [16.0, 8.0], None, false);
+        let map = |point, fit| {
+            map_sprite_local_to_uv(
+                point,
+                bounds,
+                uv,
+                fit,
+                [16.0, 8.0],
+                TexturePaint::default(),
+                false,
+            )
+        };
         assert_uv(map([14.0, 24.0], TextureFit::Fill), [0.5, 0.375]);
         assert_eq!(map([14.0, 22.99], TextureFit::Contain), None);
         assert_uv(map([10.0, 23.0], TextureFit::Contain), [0.28125, 0.3125]);
@@ -250,7 +370,7 @@ mod tests {
                 uv,
                 TextureFit::Cover,
                 [16.0, 8.0],
-                Some((insets, 1.0)),
+                slice(insets, 1.0),
                 false,
             ),
             [0.25 + (2.0 + 10.0 / 28.0 * 4.0) / 16.0, 0.375],
@@ -261,7 +381,15 @@ mod tests {
     fn atlas_clamps_partial_axes_but_preserves_full_reversed_and_tiled_axes() {
         let bounds = Rect::new(0.0, 0.0, 8.0, 8.0);
         let map = |point, uv| {
-            map_sprite_local_to_uv(point, bounds, uv, TextureFit::Fill, [8.0; 2], None, false)
+            map_sprite_local_to_uv(
+                point,
+                bounds,
+                uv,
+                TextureFit::Fill,
+                [8.0; 2],
+                TexturePaint::default(),
+                false,
+            )
         };
         let uv = UvRect {
             u0: 0.25,
@@ -299,7 +427,7 @@ mod tests {
                 uv,
                 TextureFit::Fill,
                 [20.0, 16.0],
-                Some((insets, 2.0)),
+                slice(insets, 2.0),
                 mirror_rtl,
             )
         };
@@ -373,7 +501,7 @@ mod tests {
                 UvRect::FULL,
                 TextureFit::Fill,
                 [8.0; 2],
-                Some((insets, f32::NAN)),
+                slice(insets, f32::NAN),
                 false,
             )
         };
@@ -386,7 +514,15 @@ mod tests {
     fn invalid_sprite_geometry_misses_but_zero_uv_extent_uses_the_shader_fallback() {
         let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
         let map = |bounds, point, uv, size| {
-            map_sprite_local_to_uv(point, bounds, uv, TextureFit::Contain, size, None, false)
+            map_sprite_local_to_uv(
+                point,
+                bounds,
+                uv,
+                TextureFit::Contain,
+                size,
+                TexturePaint::default(),
+                false,
+            )
         };
         assert_eq!(map(bounds, [0.0; 2], UvRect::FULL, [0.0, 4.0]), None);
         assert_eq!(map(bounds, [f32::NAN, 0.0], UvRect::FULL, [4.0; 2]), None);
@@ -416,6 +552,79 @@ mod tests {
             ),
             [0.5, 0.5],
         );
+    }
+
+    #[test]
+    fn nine_slice_repeats_fit_or_crop_and_never_sample_neighboring_slices() {
+        let sample = |point, mode, omit_center| {
+            let mut paint = slice(NineSliceInsets::all(1.0), 1.0);
+            paint.nine_slice_style = NineSliceStyle {
+                horizontal_stretch: mode,
+                vertical_stretch: AxisStretchMode::Tile,
+                omit_center,
+            };
+            map_sprite_local_to_uv(
+                point,
+                Rect::new(0.0, 0.0, 18.0, 12.0),
+                UvRect::FULL,
+                TextureFit::Fill,
+                [8.0; 2],
+                paint,
+                false,
+            )
+        };
+        assert_uv(
+            sample([7.5, 8.0], AxisStretchMode::Tile, false),
+            [0.1875, 0.25],
+        );
+        assert_uv(
+            sample([7.5, 8.0], AxisStretchMode::TileFit, false),
+            [0.2890625, 0.25],
+        );
+        assert_uv(
+            sample([7.0, 1.0], AxisStretchMode::Tile, false),
+            [0.1875; 2],
+        );
+        assert_eq!(sample([8.0, 8.0], AxisStretchMode::Tile, true), None);
+        assert_uv(
+            sample([0.5, 8.0], AxisStretchMode::Tile, true),
+            [0.0625, 0.25],
+        );
+    }
+
+    #[test]
+    fn radial_fill_includes_sweep_boundaries_in_both_directions() {
+        let visible = |point, amount, start_angle, clockwise| {
+            map_sprite_local_to_uv(
+                point,
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                UvRect::FULL,
+                TextureFit::Fill,
+                [8.0; 2],
+                TexturePaint {
+                    radial_fill: Some(SpriteRadialFill {
+                        amount,
+                        start_angle,
+                        clockwise,
+                    }),
+                    ..Default::default()
+                },
+                false,
+            )
+            .is_some()
+        };
+        let [top, right, bottom, left, center] =
+            [[5.0, 1.0], [9.0, 5.0], [5.0, 9.0], [1.0, 5.0], [5.0; 2]];
+        assert!(visible(top, 0.25, 0.0, true));
+        assert!(visible(right, 0.25, 0.0, true));
+        assert!(!visible(left, 0.25, 0.0, true));
+        assert!(visible(left, 0.25, 0.0, false));
+        assert!(!visible(right, 0.25, 0.0, false));
+        assert!(visible(bottom, 0.5, 0.0, false));
+        assert!(visible(top, 0.25, std::f32::consts::FRAC_PI_2, false));
+        assert!(!visible(center, 0.0, 0.0, true));
+        assert!(visible(center, 0.001, 0.0, true));
+        assert!(visible(left, 1.0, 0.0, true));
     }
 
     #[test]
@@ -469,7 +678,7 @@ mod tests {
                 uv,
                 TextureFit::Fill,
                 mask.size().map(|extent| extent as f32),
-                None,
+                TexturePaint::default(),
                 false,
             )
             .is_some_and(|uv| mask.hit_uv(uv))

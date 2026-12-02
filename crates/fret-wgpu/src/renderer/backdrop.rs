@@ -39,10 +39,11 @@ pub(super) struct BackdropDraw {
     pub(super) sample_bounds: Bounds,
     sigma: f32,
     reductions: u32,
+    saturation: f32,
 }
 
 impl BackdropDraw {
-    pub(super) fn new(bounds: Bounds, radius: f32, scale: f32) -> Self {
+    pub(super) fn new(bounds: Bounds, radius: f32, scale: f32, saturation: f32) -> Self {
         let mut sigma = (0.5 * radius * scale).clamp(0.35, 256.0);
         let mut reductions = 0;
         while sigma > 4.0 {
@@ -57,6 +58,11 @@ impl BackdropDraw {
             },
             sigma,
             reductions,
+            saturation: if saturation.is_finite() {
+                saturation.max(0.0)
+            } else {
+                1.0
+            },
         }
     }
 
@@ -82,6 +88,7 @@ impl BackdropDraw {
             decode_srgb: target.encoding() == 2,
             sigma: self.sigma,
             reductions: self.reductions,
+            saturation: self.saturation,
         }
     }
 }
@@ -94,7 +101,7 @@ fn fractional_offscreen_bounds_keep_their_subpixel_backdrop_padding() {
         max: [46.25, 30.25],
     };
     let scale = 1.5;
-    let draw = BackdropDraw::new(visible, 4.0, scale);
+    let draw = BackdropDraw::new(visible, 4.0, scale, 1.0);
     assert_eq!((draw.sigma, draw.reductions), (3.0, 0));
     for axis in 0..2 {
         let before = (visible.min[axis] - draw.sample_bounds.min[axis]) * scale;
@@ -111,7 +118,7 @@ struct FilterParams {
     decode_srgb: u32,
     white: f32,
     sigma: f32,
-    padding: f32,
+    saturation: f32,
     extent: [u32; 2],
 }
 
@@ -119,6 +126,7 @@ impl Default for FilterParams {
     fn default() -> Self {
         Self {
             white: 1.0,
+            saturation: 1.0,
             ..Self::zeroed()
         }
     }
@@ -131,6 +139,7 @@ struct CaptureKey {
     decode_srgb: bool,
     sigma: f32,
     reductions: u32,
+    saturation: f32,
 }
 
 #[derive(Debug)]
@@ -295,6 +304,7 @@ impl Capture {
                 offset: key.region.origin.map(|value| value as f32),
                 step: [(1 << key.reductions) as f32; 2],
                 decode_srgb: u32::from(key.decode_srgb),
+                saturation: key.saturation,
                 extent: key.region.size,
                 ..FilterParams::default()
             },
@@ -380,14 +390,11 @@ impl BackdropState {
         for (index, batch) in prefix {
             match batch.key.pipeline {
                 Pipeline::Layer(id) => {
-                    let mode = geometry.layers.draws[id as usize].blend_mode;
-                    if mode != BlendMode::SrcOver {
-                        renderer
-                            .layer_pipelines
-                            .entry((key, mode))
-                            .or_insert_with(|| {
-                                renderer.shaders.layer_blend(&renderer.device, key, mode)
-                            });
+                    let layer = &geometry.layers.draws[id as usize];
+                    if !layer.uses_parent_scene()
+                        && (layer.blend_mode != BlendMode::SrcOver || layer.is_filtered())
+                    {
+                        renderer.ensure_layer_blend(key, layer.blend_mode, layer.is_filtered());
                     }
                 }
                 Pipeline::Custom(id) => {
@@ -540,8 +547,9 @@ pub(super) struct BackdropPipelines {
     gaussian: wgpu::RenderPipeline,
     composite: FxHashMap<PassTargetKey, LayerBlendPipelines>,
     coverage: Option<wgpu::RenderPipeline>,
-    scene_dst_in: Option<LayerBlendPipelines>,
-    scene_layer: FxHashMap<PassTargetKey, LayerBlendPipelines>,
+    pub(super) filtered_scene_coverage: Option<wgpu::RenderPipeline>,
+    scene_dst_in: [Option<LayerBlendPipelines>; 2],
+    scene_layer: FxHashMap<(PassTargetKey, bool), LayerBlendPipelines>,
 }
 
 impl BackdropPipelines {
@@ -603,7 +611,7 @@ impl BackdropPipelines {
                 "Fret backdrop filter",
                 PassTargetKey::new(FILTER_FORMAT),
                 "vs_filter",
-                (entry, None),
+                (entry, None, false),
             )
         };
         let (copy, reduce, gaussian) = (
@@ -620,14 +628,15 @@ impl BackdropPipelines {
             gaussian,
             composite: FxHashMap::default(),
             coverage: None,
-            scene_dst_in: None,
+            filtered_scene_coverage: None,
+            scene_dst_in: [None, None],
             scene_layer: FxHashMap::default(),
         }
     }
 
     pub(super) fn retain_targets(&mut self, mut retain: impl FnMut(&PassTargetKey) -> bool) {
         self.composite.retain(|key, _| retain(key));
-        self.scene_layer.retain(|key, _| retain(key));
+        self.scene_layer.retain(|(key, _), _| retain(key));
     }
 
     pub(super) fn composite(&self, target: PassTargetKey) -> &LayerBlendPipelines {
@@ -638,14 +647,18 @@ impl BackdropPipelines {
         self.coverage.as_ref().expect("backdrop coverage pipeline")
     }
 
-    pub(super) fn scene_dst_in(&self) -> &LayerBlendPipelines {
-        self.scene_dst_in
+    pub(super) fn scene_dst_in(&self, filtered: bool) -> &LayerBlendPipelines {
+        self.scene_dst_in[usize::from(filtered)]
             .as_ref()
             .expect("scene-backed DstIn pipeline")
     }
 
-    pub(super) fn scene_layer(&self, target: PassTargetKey) -> &LayerBlendPipelines {
-        &self.scene_layer[&target]
+    pub(super) fn scene_layer(
+        &self,
+        target: PassTargetKey,
+        filtered: bool,
+    ) -> &LayerBlendPipelines {
+        &self.scene_layer[&(target, filtered)]
     }
 }
 
@@ -654,7 +667,9 @@ impl WgpuUiRenderer {
         &mut self,
         target: PassTargetKey,
         captures_in_layer: bool,
-        has_scene_layers: bool,
+        scene_layers: [bool; 2],
+        scene_masks: [bool; 2],
+        filtered_scene_coverage: bool,
     ) {
         if self.backdrop_pipelines.is_none() {
             self.backdrop_pipelines = Some(Box::new(BackdropPipelines::new(self)));
@@ -664,7 +679,7 @@ impl WgpuUiRenderer {
             .backdrop_pipelines
             .as_mut()
             .expect("allocated backdrop pipelines");
-        if has_scene_layers && pipelines.coverage.is_none() {
+        if scene_layers.contains(&true) && pipelines.coverage.is_none() {
             let isolated = layer_target.expect("isolated backdrop target");
             let layout = self
                 .device
@@ -683,8 +698,42 @@ impl WgpuUiRenderer {
                 (
                     "fs_backdrop_coverage",
                     Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    false,
                 ),
             ));
+        }
+        let scene_layout = || {
+            self.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Fret scene-backed layer layout"),
+                    bind_group_layouts: &[
+                        Some(&self.frame_layout),
+                        Some(&pipelines.scene_textures),
+                    ],
+                    immediate_size: 0,
+                })
+        };
+        if filtered_scene_coverage && pipelines.filtered_scene_coverage.is_none() {
+            pipelines.filtered_scene_coverage = Some(pipeline(
+                &self.device,
+                &scene_layout(),
+                self.shaders.external_shader(),
+                "Fret scene-backed filtered layer coverage",
+                layer_target.expect("isolated backdrop target"),
+                "vs_main",
+                (
+                    "fs_scene_mask",
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    true,
+                ),
+            ));
+        }
+        for (variant, needed) in scene_masks.into_iter().enumerate() {
+            if !needed || pipelines.scene_dst_in[variant].is_some() {
+                continue;
+            }
+            let isolated = layer_target.expect("isolated mask target");
+            let filtered = variant != 0;
             let mask_layout = self
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -705,7 +754,7 @@ impl WgpuUiRenderer {
                 dst_factor: wgpu::BlendFactor::One,
                 operation: wgpu::BlendOperation::Add,
             };
-            pipelines.scene_dst_in = Some(LayerBlendPipelines {
+            pipelines.scene_dst_in[variant] = Some(LayerBlendPipelines {
                 first: pipeline(
                     &self.device,
                     &mask_layout,
@@ -719,6 +768,7 @@ impl WgpuUiRenderer {
                             color: dst_in,
                             alpha: dst_in,
                         }),
+                        filtered,
                     ),
                 ),
                 second: Some(pipeline(
@@ -734,13 +784,14 @@ impl WgpuUiRenderer {
                             color: additive,
                             alpha: additive,
                         }),
+                        filtered,
                     ),
                 )),
             });
         }
         for key in [target, target.backdrop_prefix()]
             .into_iter()
-            .chain(layer_target.filter(|_| captures_in_layer))
+            .chain(layer_target.filter(|_| captures_in_layer || scene_layers.contains(&true)))
         {
             pipelines.composite.entry(key).or_insert_with(|| {
                 let layout = self
@@ -758,7 +809,7 @@ impl WgpuUiRenderer {
                         "Fret backdrop replacement",
                         key,
                         "vs_main",
-                        (fragment, blend),
+                        (fragment, blend, false),
                     )
                 };
                 if key.sample_count() == 1 {
@@ -793,20 +844,18 @@ impl WgpuUiRenderer {
                     }
                 }
             });
-            if has_scene_layers {
-                pipelines.scene_layer.entry(key).or_insert_with(|| {
-                    let layout =
-                        self.device
-                            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("Fret scene-backed layer layout"),
-                                bind_group_layouts: &[
-                                    Some(&self.frame_layout),
-                                    Some(&pipelines.scene_textures),
-                                ],
-                                immediate_size: 0,
-                            });
-                    self.shaders.scene_layer(&self.device, &layout, key)
-                });
+            for (variant, needed) in scene_layers.into_iter().enumerate() {
+                if !needed {
+                    continue;
+                }
+                let filtered = variant != 0;
+                pipelines
+                    .scene_layer
+                    .entry((key, filtered))
+                    .or_insert_with(|| {
+                        self.shaders
+                            .scene_layer(&self.device, &scene_layout(), key, filtered)
+                    });
             }
         }
     }

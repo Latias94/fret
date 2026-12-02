@@ -78,8 +78,7 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
         let revision = store.value_revision();
         store.set_surface_environment(&tree, root, environment);
         assert_eq!(store.value_revision(), revision);
-        let input =
-            SurfaceFrameInput::new(root, mapping.viewport(), dpi, 0.0).with_mapping(mapping);
+        let input = SurfaceFrameInput::new(root, mapping.into(), dpi, 0.0).with_mapping(mapping);
         input.layout(&mut tree, &mut text);
     }
     two.flush(&mut tree, &mut store).unwrap();
@@ -88,8 +87,8 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
         let mapping = tree.surface_mapping(root).unwrap();
         let width = extent[0] / dpi;
         let top = inset / dpi;
-        assert_eq!(mapping.viewport().size[0], width);
-        SurfaceFrameInput::new(root, mapping.viewport(), dpi, 0.0)
+        assert_eq!(mapping.logical_size()[0], width);
+        SurfaceFrameInput::new(root, mapping.into(), dpi, 0.0)
             .with_mapping(mapping)
             .layout(&mut tree, &mut text);
         let children = tree.children(root);
@@ -518,7 +517,7 @@ fn laid_out_surfaces_snap_their_clip_edges_independently() {
             UiScaleSnap::Continuous,
             Default::default(),
         );
-        SurfaceFrameInput::new(root, mapping.viewport(), scale, 0.0)
+        SurfaceFrameInput::new(root, mapping.into(), scale, 0.0)
             .with_mapping(mapping)
             .layout(tree, text);
         (root, child)

@@ -12,7 +12,7 @@ use crate::{
     expr::{CompiledExpr as Expr, PathAccess, PathAccessError, VectorChannel},
     macros::{accessors, data_records},
     patch::extract_manifest,
-    schema::{PropSchema, PropType, edge_group, edges},
+    schema::{PropSchema, PropType, edge_group, edges, property_kind},
     value::{PathId, PathOrigin, UiValue, is_asset_path, is_system_token, token_path},
 };
 use PropExpr::*;
@@ -232,7 +232,7 @@ pub(crate) fn parse_blueprint_document(
     for error in errors {
         context.report(invalid(context.span(&error.span), error.message), None);
     }
-    let declarations = context.nodes(&nodes, File);
+    let declarations = context.nodes(&nodes, File, "");
     if context.diagnostics.is_empty() {
         Ok(UiBlueprint {
             declarations,
@@ -279,10 +279,15 @@ impl ParseContext<'_> {
         source_span(self.file_id, range.start, range.len())
     }
 
-    fn nodes(&mut self, nodes: &[RawNode<'_>], scope: Scope) -> Vec<BlueprintNode> {
+    fn nodes(
+        &mut self,
+        nodes: &[RawNode<'_>],
+        scope: Scope,
+        style_target: &str,
+    ) -> Vec<BlueprintNode> {
         nodes
             .iter()
-            .filter_map(|node| match parse_node(self, node, scope) {
+            .filter_map(|node| match parse_node(self, node, scope, style_target) {
                 Ok(node) => Some(node),
                 Err(error) => {
                     let suggestion = (scope == File && syntax(scope, &node.name).is_none())
@@ -379,6 +384,7 @@ fn parse_node(
     context: &mut ParseContext<'_>,
     raw: &RawNode<'_>,
     scope: Scope,
+    style_target: &str,
 ) -> Parsed<BlueprintNode> {
     let span = context.span(&raw.span);
     let exported = raw.name == "export";
@@ -406,6 +412,11 @@ fn parse_node(
     let (signature, block) =
         syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
     let is_loop = scope == Template && tag == "for";
+    let property_tag = match scope {
+        Template if !matches!(tag, "use" | "slot") => tag,
+        Style => style_target,
+        _ => "",
+    };
     let motion = scope == Style
         && matches!(
             tag,
@@ -467,7 +478,9 @@ fn parse_node(
                     || signature == [Value] && name.is_none()
             }
         };
-        let value = parse_value(entry, field, role, coerce, span)?;
+        let asset = matches!(scope, Template | Style)
+            && property_kind(property_tag, field, &[]) == Some(PropType::Asset);
+        let value = parse_value(entry, field, role, coerce, asset, span)?;
         if (tag, name) == ("extern", Some("read-only")) {
             span.ensure(matches!(value, Literal(V::Bool(_))), "expected a boolean")?;
         }
@@ -499,13 +512,24 @@ fn parse_node(
         "requires a child block",
     )?;
     let child_scope = block.unwrap_or(if scope == Template { Template } else { Style });
+    let child_style_target = if matches!(scope, File | Theme) && tag == "style" {
+        entries
+            .iter()
+            .find(|entry| entry.name.is_none())
+            .and_then(BlueprintEntry::as_str)
+            .and_then(|selector| selector.split(['.', '#', ':', '[']).next())
+            .filter(|&target| target != "*")
+            .unwrap_or_default()
+    } else {
+        style_target
+    };
+    let children = raw.children.as_deref().map_or_else(Vec::new, |nodes| {
+        context.nodes(nodes, child_scope, child_style_target)
+    });
     let node = BlueprintNode {
         tag: tag.into(),
         entries: entries.into_iter().collect(),
-        children: raw
-            .children
-            .as_deref()
-            .map_or_else(Vec::new, |nodes| context.nodes(nodes, child_scope)),
+        children,
         span,
         exported,
     };
@@ -568,7 +592,7 @@ accessors! {
     fn parse_asset(text: &str, span: SourceSpan) -> Parsed<PropExpr> =
         AssetRef::new(text).map(Asset).map_err(|error| invalid(span, error.to_string()));
     fn token_name(text: &str) -> bool = text.split("::").flat_map(|part| part.split('.')).all(namespace_segment);
-    fn parse_value(entry: &RawEntry<'_>, field: &str, role: Input, typed: bool, span: SourceSpan) -> Parsed<PropExpr> = {
+    fn parse_value(entry: &RawEntry<'_>, field: &str, role: Input, typed: bool, asset: bool, span: SourceSpan) -> Parsed<PropExpr> = {
         let raw = &entry.value.kind;
         let string = match raw { RawKind::String(text) => Some(text.as_ref()), _ => None };
         let is_quoted = entry.value.quoted;
@@ -615,7 +639,7 @@ accessors! {
                 return Ok(Token(text.as_ref().into()));
             }
             (Value, RawKind::String(text)) if text.contains(['{', '}']) => return Ok(Binding(text.as_ref().into())),
-            (Value, RawKind::String(text)) if PropSchema::lookup("", field).kind == PropType::Asset => return parse_asset(text, span),
+            (Value, RawKind::String(text)) if asset => return parse_asset(text, span),
             (Value, RawKind::String(text)) => match typed.then(|| literal_string(text)).flatten() {
                 Some(Some(value)) if is_quoted => value,
                 Some(_) => return fail(span, "expected a quoted hex color or unit"),

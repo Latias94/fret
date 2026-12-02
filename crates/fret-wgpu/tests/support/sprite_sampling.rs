@@ -1,5 +1,7 @@
 use fret_render::{
-    Color, DrawCmd, DrawList, NineSliceInsets, Rect, TextureFit, TextureId, UiSurface, UvRect,
+    AxisStretchMode, Color, DrawCmd, DrawList, NineSliceInsets, NineSliceStyle, Rect,
+    SpriteRadialFill, TextureFit, TextureId, TexturePaint, UiSurface, UvRect,
+    map_sprite_local_to_uv,
 };
 use fret_wgpu::{TextureSamplerDesc, UiPassState, WgpuUiRenderer, ortho_projection};
 
@@ -242,8 +244,8 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
         uv,
         Color::WHITE,
         fret_render::TexturePaint {
-            corners: Default::default(),
             nine_slice,
+            ..Default::default()
         },
     );
 
@@ -393,8 +395,8 @@ fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
             UvRect::FULL,
             Color::WHITE,
             fret_render::TexturePaint {
-                corners: Default::default(),
                 nine_slice: Some(nine_slice),
+                ..Default::default()
             },
         );
     }
@@ -417,6 +419,135 @@ fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
     // The edges consume the source while leaving the destination center stretched.
     assert_eq!(at(&pixels, 11, 44), GREEN);
     assert_eq!(at(&pixels, 20, 44), GREEN);
+}
+
+#[test]
+fn sprite_tiles_and_radial_sweeps_match_cpu_uv_mapping() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let atlas = texture(
+        &device,
+        8,
+        8,
+        FORMAT,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let texels: [[u8; 4]; 64] =
+        std::array::from_fn(|index| [(index % 8) as u8 * 32, (index / 8) as u8 * 32, 128, 255]);
+    put(&queue, &atlas, bytemuck::cast_slice(&texels));
+    let id = TextureId(1);
+    renderer.register_external_texture(
+        id,
+        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+    );
+    let uv = UvRect {
+        u0: 0.125,
+        v0: 0.125,
+        u1: 0.875,
+        v1: 0.875,
+    };
+    let nine_slice = Some(NineSliceInsets {
+        left: 1.0,
+        right: 2.0,
+        top: 2.0,
+        bottom: 1.0,
+        inset_scale: 1.0,
+    });
+    let mut cases = Vec::new();
+    use AxisStretchMode::{Stretch, Tile, TileFit};
+    for (index, (horizontal_stretch, vertical_stretch, omit_center, nine_slice)) in [
+        (Tile, TileFit, false, nine_slice),
+        (TileFit, Tile, false, nine_slice),
+        (Tile, Stretch, true, nine_slice),
+        (Tile, TileFit, false, None),
+        (Stretch, Stretch, true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let height = if nine_slice.is_some() { 19.0 } else { 20.0 };
+        cases.push((
+            Rect::new(4.0 + index as f32 * 24.0, 4.0, 17.0, height),
+            uv,
+            TextureFit::Fill,
+            TexturePaint {
+                nine_slice,
+                nine_slice_style: NineSliceStyle {
+                    horizontal_stretch,
+                    vertical_stretch,
+                    omit_center,
+                },
+                ..Default::default()
+            },
+        ));
+    }
+    let wide = UvRect {
+        v0: 0.25,
+        v1: 0.625,
+        ..uv
+    };
+    for (index, (fit, amount, clockwise)) in [
+        (TextureFit::Contain, 0.32, true),
+        (TextureFit::Cover, 0.32, false),
+        (TextureFit::Contain, 0.0, true),
+        (TextureFit::Contain, 1.0, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cases.push((
+            Rect::new(4.0 + index as f32 * 24.0, 32.0, 20.0, 20.0),
+            wide,
+            fit,
+            TexturePaint {
+                radial_fill: Some(SpriteRadialFill {
+                    amount,
+                    start_angle: -0.63,
+                    clockwise,
+                }),
+                ..Default::default()
+            },
+        ));
+    }
+    let mut list = DrawList::new();
+    for &(bounds, uv, fit, paint) in &cases {
+        list.push_fitted_sprite(bounds, id, uv, Color::WHITE, paint, fit);
+    }
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(
+        (stats.sprite_instances as usize, stats.draw_calls),
+        (cases.len(), 1)
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    for (bounds, uv, fit, paint) in cases {
+        for row in bounds.y as u32..(bounds.y + bounds.height) as u32 {
+            for column in bounds.x as u32..(bounds.x + bounds.width) as u32 {
+                let point = [column as f32 + 0.5, row as f32 + 0.5];
+                let expected = map_sprite_local_to_uv(
+                    point, bounds, uv, fit, [8.0; 2], paint, false,
+                )
+                .map_or([0; 4], |sample| {
+                    let [x, y] = sample.map(|coord| ((coord * 8.0) as usize).min(7));
+                    texels[y * 8 + x]
+                });
+                assert_eq!(
+                    at(&pixels, column, row),
+                    expected,
+                    "pixel ({column}, {row})"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -551,4 +682,102 @@ fn tiled_texture(device: &wgpu::Device, queue: &wgpu::Queue, mip: [u8; 4]) -> wg
         },
     );
     texture
+}
+
+#[test]
+fn nine_slice_tile_border_seam_keeps_mip0_without_dpdx_spike() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("NineSlice tile seam mip fixture"),
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mip0: [[u8; 4]; 32 * 32] = std::array::from_fn(|index| {
+        let (x, y) = (index % 32, index / 32);
+        if x == 0 || x == 31 || y == 0 || y == 31 {
+            GREEN
+        } else {
+            BLUE
+        }
+    });
+    put(&queue, &texture, bytemuck::cast_slice(&mip0));
+    for level in 1..4u32 {
+        let side = 32 >> level;
+        let fill = vec![RED; (side * side) as usize];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                mip_level: level,
+                ..texture.as_image_copy()
+            },
+            bytemuck::cast_slice(&fill),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    let id = TextureId(3);
+    let sampler = TextureSamplerDesc {
+        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    };
+    renderer.register_external_texture(id, texture_desc(&texture).with(|d| d.sampler = sampler));
+
+    let mut list = DrawList::new();
+    // 34x34 with 1px borders leaves a 32px center tiling a 30px center (2px truncated wrap right
+    // next to the 1px right/bottom borders, straddling a 2x2 fragment quad).
+    list.push_fitted_sprite(
+        Rect::new(4.0, 4.0, 34.0, 34.0),
+        id,
+        UvRect::FULL,
+        Color::WHITE,
+        TexturePaint {
+            nine_slice: Some(NineSliceInsets::all(1.0)),
+            nine_slice_style: NineSliceStyle {
+                horizontal_stretch: AxisStretchMode::Tile,
+                vertical_stretch: AxisStretchMode::Tile,
+                omit_center: false,
+            },
+            ..Default::default()
+        },
+        TextureFit::Fill,
+    );
+
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    // All 1px borders must stay crisp mip-0 GREEN (zero red bleed from coarse mips).
+    assert_eq!(at(&pixels, 4, 20), GREEN);
+    assert_eq!(at(&pixels, 37, 20), GREEN);
+    assert_eq!(at(&pixels, 20, 4), GREEN);
+    assert_eq!(at(&pixels, 20, 37), GREEN);
+    assert_eq!(at(&pixels, 20, 20), BLUE);
 }

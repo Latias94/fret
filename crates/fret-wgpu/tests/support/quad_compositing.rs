@@ -139,7 +139,7 @@ fn translucent_quad_decorations_composite_before_opacity() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
-    let decoration = list.push_decoration(QuadDecoration {
+    let decoration = list.push_decoration(&QuadDecoration {
         background_clip: BackgroundClip::PaddingBox,
         ring_color: BLUE.modulate_alpha(0.5),
         ring_width: 2.0,
@@ -217,6 +217,7 @@ fn offscreen_backdrop_samples_the_previous_scene_at_fractional_scale_and_transla
         corners: Corners::all(10.0 / scale),
         radius: 8.0 / scale,
         opacity: 1.0,
+        saturation: 1.0,
     });
     list.push(DrawCmd::PopTransform);
     list.push(quad(

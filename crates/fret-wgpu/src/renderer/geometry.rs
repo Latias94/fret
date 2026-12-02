@@ -159,6 +159,7 @@ impl WgpuUiRenderer {
                     corners,
                     radius,
                     opacity,
+                    saturation,
                 } => {
                     if !world_space && radius.is_finite() && radius > 0.0 && opacity > 0.0 {
                         if let Some(snap) = snap {
@@ -169,7 +170,7 @@ impl WgpuUiRenderer {
                         if let Some(visible) =
                             geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                         {
-                            let draw = BackdropDraw::new(visible, radius, scale);
+                            let draw = BackdropDraw::new(visible, radius, scale, saturation);
                             let key = BatchKey::quad(
                                 Pipeline::Backdrop(geometry.backdrops.len() as u32),
                                 transform,
@@ -230,16 +231,12 @@ impl WgpuUiRenderer {
                         bounds,
                         clip,
                         |geometry, clip| {
-                            let mut image = ImageInstance::new(bounds, tint, uv, clip, flags);
-                            if sprite && let Some(insets) = paint.nine_slice {
-                                let insets = insets.sanitized();
-                                let widths = [insets.left, insets.right, insets.top, insets.bottom];
-                                if widths != [0.0; 4] {
-                                    image.meta[2] = geometry.instances.extra(&widths);
-                                    image.meta[3] = insets.inset_scale.to_bits();
-                                }
+                            let image = ImageInstance::new(bounds, tint, uv, clip, flags);
+                            if sprite {
+                                image.with_sprite_paint(paint, &mut geometry.instances)
+                            } else {
+                                image
                             }
-                            image
                         },
                     );
                     if sprite {
@@ -481,8 +478,9 @@ impl WgpuUiRenderer {
                     opacity,
                     blend_mode,
                     bounds,
+                    color_matrix,
                 } => {
-                    geometry.push_layer(opacity, blend_mode, bounds, clip, transform);
+                    geometry.push_layer(opacity, blend_mode, bounds, clip, transform, color_matrix);
                 }
                 DrawCmd::PopLayer => {
                     geometry.pop_layer()?;
@@ -500,11 +498,12 @@ impl WgpuUiRenderer {
             return Err(RenderError::UnbalancedDrawList);
         }
         geometry.finalize_layers(
+            list,
             scale,
             pass.pixel_extent,
             pass.max_texture_dimension,
             previous_layers,
-        );
+        )?;
         Ok(stats)
     }
 
@@ -735,7 +734,7 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
         let clip = ClipState::new(Bounds::from_rect(rect));
         let mut geometry = Geometry::default();
-        geometry.push_layer(0.0, BlendMode::SrcOver, rect, clip, 0);
+        geometry.push_layer(0.0, BlendMode::SrcOver, rect, clip, 0, None);
         assert!(matches!(
             geometry.push_render_slot(4, rect, clip, 0, false),
             Err(RenderError::RenderSlotInIsolatedLayer)

@@ -101,19 +101,25 @@ pub struct GradientStop {
     pub offset: f32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Gradient {
+/// An authored gradient with owned stops.
+pub type Gradient = GradientData<SmallVec<[GradientStop; 4]>>;
+
+/// A gradient borrowing the frame's contiguous stop storage.
+pub type GradientView<'a> = GradientData<&'a [GradientStop]>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientData<Stops> {
     Linear {
         /// Angle in radians, measured from positive X towards positive Y.
         angle: f32,
-        stops: SmallVec<[GradientStop; 4]>,
+        stops: Stops,
         color_space: GradientColorSpace,
     },
     Radial {
         /// Center and radii in normalized quad coordinates.
         center: [f32; 2],
         radius: [f32; 2],
-        stops: SmallVec<[GradientStop; 4]>,
+        stops: Stops,
         color_space: GradientColorSpace,
     },
     Conic {
@@ -121,25 +127,66 @@ pub enum Gradient {
         center: [f32; 2],
         /// Start angle in radians, measured from positive X towards positive Y.
         start_angle: f32,
-        stops: SmallVec<[GradientStop; 4]>,
+        stops: Stops,
         color_space: GradientColorSpace,
     },
 }
 
-impl Gradient {
+impl<Stops: AsRef<[GradientStop]>> GradientData<Stops> {
     pub fn stops(&self) -> &[GradientStop] {
         match self {
             Self::Linear { stops, .. } | Self::Radial { stops, .. } | Self::Conic { stops, .. } => {
-                stops
+                stops.as_ref()
             }
         }
     }
+}
 
+impl<Stops> GradientData<Stops> {
     pub fn color_space(&self) -> GradientColorSpace {
         match *self {
             Self::Linear { color_space, .. }
             | Self::Radial { color_space, .. }
             | Self::Conic { color_space, .. } => color_space,
+        }
+    }
+
+    pub(crate) fn map_stops<'a, Mapped>(
+        &'a self,
+        map: impl FnOnce(&'a Stops) -> Mapped,
+    ) -> GradientData<Mapped> {
+        match *self {
+            Self::Linear {
+                angle,
+                ref stops,
+                color_space,
+            } => GradientData::Linear {
+                angle,
+                stops: map(stops),
+                color_space,
+            },
+            Self::Radial {
+                center,
+                radius,
+                ref stops,
+                color_space,
+            } => GradientData::Radial {
+                center,
+                radius,
+                stops: map(stops),
+                color_space,
+            },
+            Self::Conic {
+                center,
+                start_angle,
+                ref stops,
+                color_space,
+            } => GradientData::Conic {
+                center,
+                start_angle,
+                stops: map(stops),
+                color_space,
+            },
         }
     }
 }
@@ -158,4 +205,33 @@ pub struct QuadDecoration {
     pub gradient: Option<Gradient>,
     pub border_style: BorderStyle,
     pub background_clip: BackgroundClip,
+}
+
+/// Additional quad paint borrowing flat frame-local storage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadDecorationView<'a> {
+    pub ring_width: f32,
+    pub ring_offset: f32,
+    pub ring_color: Color,
+    pub shadows: &'a [BoxShadow],
+    pub gradient: Option<GradientView<'a>>,
+    pub border_style: BorderStyle,
+    pub background_clip: BackgroundClip,
+}
+
+impl QuadDecoration {
+    pub fn as_view(&self) -> QuadDecorationView<'_> {
+        QuadDecorationView {
+            ring_width: self.ring_width,
+            ring_offset: self.ring_offset,
+            ring_color: self.ring_color,
+            shadows: &self.shadows,
+            gradient: self
+                .gradient
+                .as_ref()
+                .map(|gradient| gradient.map_stops(SmallVec::as_slice)),
+            border_style: self.border_style,
+            background_clip: self.background_clip,
+        }
+    }
 }

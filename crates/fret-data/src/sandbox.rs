@@ -3,6 +3,7 @@
 use crate::{
     BlueprintEntry, BlueprintError, BlueprintNode as Node, DataStore, MountId, PathOrigin,
     PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
+    asset::{AssetUri, binding_uri, valid_scheme},
     blueprint::{invalid, namespace_segment},
     macros::{accessors, data_records},
     patch::{
@@ -35,13 +36,13 @@ data_records! {
     }
     /// An action the host can dispatch after obtaining any required confirmation.
     [Clone, Default] pub struct ActionPermission { pub confirmation: Option<SmolStr>, }
-    /// Capabilities apply to a single mount and use exact, fully qualified names.
+    /// Capabilities apply to a single mount.
     [Clone, Default] pub struct SandboxPolicy {
         pub limits: SandboxLimits, pub allowed_tags: SandboxTags, allowed_namespaces: FxHashSet<MountId>,
         readable_host_paths: FxHashSet<SmolStr>, writable_host_paths: FxHashSet<SmolStr>,
         allowed_actions: FxHashMap<SmolStr, ActionPermission>,
-        /// Canonical, provider-relative URIs granted to this mount.
-        allowed_assets: FxHashSet<SmolStr>, trusted: bool,
+        /// Canonical local and package-qualified assets granted to this mount.
+        allowed_assets: FxHashSet<SmolStr>, allowed_schemes: FxHashSet<SmolStr>, trusted: bool,
     }
     [Clone, PartialEq, Eq] pub enum NodeAddress { Template(SmolStr), Key(SmolStr), SourceSpan(Span), }
     #[non_exhaustive]
@@ -175,9 +176,23 @@ impl SandboxPolicy {
         self
     }
 
-    /// Grants an exact canonical URI for import loading and asset references.
+    /// Grants an exact canonical local or package-qualified asset URI.
     pub fn allow_asset(&mut self, uri: impl Into<SmolStr>) -> &mut Self {
-        self.allowed_assets.insert(uri.into());
+        let uri = uri.into();
+        if AssetUri::new(&uri).is_ok_and(|canonical| {
+            canonical.scheme().is_none() && canonical.as_str() == uri.as_str()
+        }) {
+            self.allowed_assets.insert(uri);
+        }
+        self
+    }
+
+    /// Grants canonical asset URIs under a bare lowercase scheme such as `asset`.
+    pub fn allow_scheme(&mut self, scheme: impl Into<SmolStr>) -> &mut Self {
+        let scheme = scheme.into();
+        if valid_scheme(&scheme) {
+            self.allowed_schemes.insert(scheme);
+        }
         self
     }
 
@@ -187,6 +202,22 @@ impl SandboxPolicy {
         }
         self.limits
             .check(SandboxLimit::StringBytes, uri.len(), span)?;
+        if let Ok(canonical) = AssetUri::new(uri)
+            && canonical.as_str() == uri
+            && let Some(scheme) = canonical.scheme()
+        {
+            return self
+                .allowed_schemes
+                .contains(scheme)
+                .then_some(())
+                .ok_or_else(|| {
+                    issue(
+                        ValidationKind::Asset,
+                        span,
+                        format!("asset scheme `{scheme}` is not allowed for `{uri}`"),
+                    )
+                });
+        }
         self.allowed_assets
             .contains(uri)
             .then_some(())
@@ -222,6 +253,8 @@ impl Sandbox {
             .retain(|path| policy.writable_host_paths.contains(path));
         next.allowed_assets
             .retain(|path| policy.allowed_assets.contains(path));
+        next.allowed_schemes
+            .retain(|scheme| policy.allowed_schemes.contains(scheme));
         next.allowed_actions.retain(|action, current| {
             let Some(grant) = policy.allowed_actions.get(action) else {
                 return false;
@@ -275,7 +308,7 @@ impl Sandbox {
                     && (!write || self.policy.writable_host_paths.contains(name)),
                 Local => self.namespace.contains(name),
                 Token => !write && (self.namespace.contains(name) || is_system_token(name)),
-                Asset => !write && name.strip_prefix("$asset::").is_some_and(|uri| self.policy.allowed_assets.contains(uri)),
+                Asset => !write && binding_uri(name).is_some_and(|uri| self.policy.check_asset(uri, span).is_ok()),
             };
             let kind = if write { ValidationKind::WritePath } else { ValidationKind::ReadPath };
             (visible && allowed).then_some(()).ok_or_else(|| issue(kind, span, format!("path `{name}` is not accessible")))

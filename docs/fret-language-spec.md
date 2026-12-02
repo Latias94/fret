@@ -49,6 +49,9 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 Register `@kit` or `@org/pkg` roots with `PackageRoots` and resolve assets against that table. An
 import is resolved from its declaring file, with `..` confined to the current package. Registering a
 scope and a nested package under that same scope is an error.
+Providers can opt in to lowercase `scheme://path` references such as `asset://sprites/hero.png`
+or `rt://preview`. A relative reference from a scheme-qualified file stays under the first path
+segment after `://`.
 
 ---
 
@@ -64,10 +67,13 @@ scope and a nested package under that same scope is an error.
   - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.
   - Enter inserts a newline in multiline mode. Set `primary-enter-submit=#true` on the editor to submit with Command+Enter on macOS or Control+Enter on other platforms. With `bind:value` and `commit="enter"`, this shortcut commits the draft.
   - Both options take KDL boolean literals on the element.
+  - `select-all-on-focus=#true` selects the draft once when the editor gains focus. `deselect-on-focus-loss=#false` keeps the highlight on blur. `max-length` limits typed, pasted, and IME-committed text by Unicode scalar count. `caret-blink-ms` sets the half-period in milliseconds, defaults to `530`, and accepts `0` or `#null` for a solid caret. `middle-mouse-paste=#true` requests paste from the host's primary selection. `ime-purpose` accepts `normal`, `password`, `number`, `decimal`, `email`, `url`, `phone`, or `search`.
 - **Authored Controls**: Register `fret_widgets::WIDGET_TAGS` at compile time and mount with `MountOptions::track_changes`. `UiSurfaceRuntime` or `HostedSurface` attaches controllers before layout; the template owns the nodes and styles.
 - **Media & Engine Seams**:
   - `sprite` and `nine_slice` sample `texture` at the supplied `uv`. `fit` defaults to `fill`. `contain` centers the entire region, and `cover` crops the centered region to the destination. `nine-slice` supplies left, right, top, and bottom insets in source texels. `inset-scale` sets the number of source texels per logical pixel and defaults to `1`.
+  - `nine-slice-x` and `nine-slice-y` control the middle slice on each axis with `stretch`, `tile`, or `tile-fit`. `tile-fit` sizes the tiles to fit the nearest whole count. `omit-center=#true` skips the middle cell. `radial-fill` reveals a fraction of a turn from `0` to `1`. `radial-start-angle` uses radians or a string such as `"90deg"`, measured clockwise from the top. `radial-clockwise=#false` reverses the sweep.
   - `viewport` shows a zero-copy external texture. It accepts `texture`, `uv`, `interactive`, and `fit` (`contain` by default, or `cover` and `fill`). The host supplies the sampled region's size for aspect fitting and hit mapping.
+  - When a texture asset on a sprite or viewport is loading or has failed, a ready `fallback-texture` takes precedence over `fallback-color`.
   - `render-slot id=7` inserts a caller draw at that point in the UI paint order. The integer ID selects the callback's content. Put slots outside isolated opacity and blend layers, or use `viewport` to display a separately rendered texture inside those layers.
   - `custom`: `material="hud_glow.wgsl"` (or `"@pkg/mat"`), supports custom WGSL & vertex-pulled particles
 
@@ -217,6 +223,7 @@ point.
 | --- | --- | --- |
 | `bg` | `background` | All nodes |
 | `color` | `text-color` | All nodes |
+| `color-matrix` | `filter` | All nodes |
 | `align` | `align-items` | All nodes |
 | `atlas` | `texture` | `sprite`, `nine_slice`, `viewport` |
 | `text`, `label` | `value` | `text`, `button`, `text_input` / `text-input`, `text_area` / `text-area` |
@@ -231,13 +238,16 @@ point.
 - **Quad decoration** supports `border-style` (`solid|dashed`) and `background-clip` (`border-box|padding-box`). The default `border-box` places the border over the fill. `padding-box` keeps the fill inside a solid border. Dashed borders always use `border-box` so their gaps still show the fill. `ring-color`, `ring-width`, and `ring-offset` paint a focus ring around a visible quad.
 - **Shadows** use `box-shadow` with `"[inset] <x> <y> [blur] [spread] <color>"` entries separated by commas. Up to eight entries paint in declaration order. `none` clears the stack. Lengths are logical pixels and may use a `px` suffix. Blur cannot be negative. Zero blur produces a sharp edge. The `shadow-*` properties edit the first outer entry, and `inset-shadow-*` properties edit the first inset entry. This lets a theme set a bevel with `inset-shadow-offset-y 1` and `inset-shadow-color $rim.highlight`.
 - **Gradients** use `gradient` with `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, or `none`. A leading `in linear`, `in srgb`, or `in oklab` selects the interpolation space. Linear gradients accept an optional angle. Radial gradients accept `at <x> <y>`. Conic gradients accept `from <angle>` and `at <x> <y>`. Separate these headers from the stops with commas. Angles measure clockwise from positive X and accept `deg`, `rad`, or `turn`. Unitless angles are radians. Centers default to `0.5 0.5` and accept normalized numbers or percentages. Supply two to eight hex, `rgb(...)`, or `transparent` stops. Offsets accept `0..1` or `0%..100%`, and omitted offsets are evenly spaced between their neighbors. `gradient-start`, `gradient-end`, and `gradient-angle` provide a two-stop linear fill.
-- **Backdrop blur** takes a radius in logical pixels and samples earlier paint under any visible node on a screen overlay or offscreen texture. A declarative modal applies its radius once to the full backdrop.
+- **Backdrop blur** takes a radius in logical pixels and samples earlier paint under any visible node on a screen overlay or offscreen texture. A declarative modal applies its radius once to the full backdrop. `backdrop-saturation` defaults to `1` and uses `0` for a grayscale blur.
 - **Isolated compositing** uses `isolate-layer=#true` or a non-default `blend-mode`. Modes include `src-over`, `multiply`, `screen`, `additive`, `darken`, `lighten`, `subtract`, and `dst-in`. To mask a subtree, isolate a parent, paint its content first, then place a `blend-mode=dst-in` child last. The mask can be an icon, a gradient, or a texture. Its alpha keeps or removes the earlier content without painting the mask's color. A faded node also isolates when its paint overlaps its contents, applying group opacity once.
+- **Color filters** compose `grayscale`, `saturate`, `brightness`, `contrast`, `hue-rotate`, and `sepia` in authored order. For example, `filter "grayscale(1) brightness(1.2)"` filters the isolated subtree. Use `none` to clear the filter.
 - **Initial overlay focus** uses `autofocus=#true` on a descendant. A modal or popover picks the first available candidate in tree order when it opens. An available `Layer::initial_focus` supplied by the host takes precedence. A popover without an initial target leaves focus where it was.
-- **Typography (`parley 0.13`)** includes `font-family`, `font-size`, `font-weight`, `font-style` (`normal`, `italic`, `oblique`, or `"oblique 12deg"`), `text-overflow` (`clip|ellipsis`), `max-lines`, `text-align`, `vertical-align` (`top|center|bottom`), `text-direction` (`auto|inherit|ltr|rtl`), and `locale` (BCP-47, for example `"he-IL"` or `"zh-Hans"`). `line-height 20` uses logical pixels and `(x)1.4` or `"1.4x"` multiplies the font's line height. `letter-spacing` accepts `normal` and signed logical pixels. `font-features "tnum, ss01, liga=0"` accepts comma-separated OpenType tags with optional unsigned values. An explicit `tnum` value overrides `font-variant-numeric "tabular"`. `font-variations "wght 550, wdth 90"` sets available variable-font axes.
+- **Typography (`parley 0.13`)** includes `font-family`, `font-size`, `font-weight`, `font-style` (`normal`, `italic`, `oblique`, or `"oblique 12deg"`), `text-overflow` (`clip|ellipsis|middle-ellipsis`), `max-lines`, `text-align`, `vertical-align` (`top|center|bottom`), `text-direction` (`auto|inherit|ltr|rtl`), and `locale` (BCP-47, for example `"he-IL"` or `"zh-Hans"`). `line-height 20` uses logical pixels and `(x)1.4` or `"1.4x"` multiplies the font's line height. `letter-spacing` accepts `normal` and signed logical pixels. `font-features "tnum, ss01, liga=0"` accepts comma-separated OpenType tags with optional unsigned values. An explicit `tnum` value overrides `font-variant-numeric "tabular"`. `font-variations "wght 550, wdth 90"` sets available variable-font axes.
+- **Text wrapping** uses `overflow-wrap` (`normal|anywhere|break-word`), `word-break` (`normal|break-all|keep-all`), and `white-space` (`normal|nowrap|pre|pre-wrap|pre-line`). `word-spacing` uses logical pixels. `font-width` accepts a ratio such as `0.75` or a percentage string such as `"75%"`.
+- **Text reveal and effects** count extended grapheme clusters with `visible-chars` or use `visible-ratio` from `0` to `1`. `visible-chars-mode` defaults to `after-shaping` to keep line breaks stable. `before-shaping` lays out only the revealed prefix. `text-effect` accepts `wave`, `shake`, `pulse`, `fade`, `rainbow`, and `jitter`, with numeric arguments as in `text-effect "wave(4, 0.5, 6)"`. Reduced motion restores the neutral appearance.
 - **Optical text bounds** use `text-box-trim "auto"` by default. Single-line text inputs and leaf buttons trim from their cap top to the alphabetic baseline. Ordinary and multiline text keep their line boxes. Use `none` to opt out, `cap-alphabetic` to trim explicitly on any text node, or `cap-baseline` to keep the space below the final baseline. Trimming adjusts layout and the shared text origin. It does not remove ascender or descender ink.
 - **Text paint** supports `text-shadow-offset-x`, `text-shadow-offset-y`, and `text-shadow-color` for a hard offset shadow. `text-stroke-width` and `text-stroke-color` draw an outline behind the fill. `text-decoration` accepts `none` or a space-separated combination of `underline`, `line-through`, and `overline`. `text-decoration-color` defaults to the text color and `text-decoration-thickness` defaults to font metrics. `text-underline-offset` sets the baseline distance below for underline and above for line-through when specified. Overline follows the line ascenders. Distances use logical pixels and effect colors accept theme tokens.
-- **Text input and semantics** expose `placeholder`, `secret`, `test-id`, `aria-expanded` and `aria-live`. `secret` masks the visual value. Configure the backing host path as secret to enforce data privacy.
+- **Text input and semantics** expose `placeholder`, `secret`, `test-id`, `aria-expanded` and `aria-live`. `caret-color`, `selection-color`, and `placeholder-color` accept theme tokens. `secret` masks the visual value. Configure the backing host path as secret to enforce data privacy.
 
 ### Selectors & Pseudo-States
 
@@ -312,8 +322,8 @@ Fret prepares opener paths through ordinary containers and conditional branches 
 
 Untrusted `.fret` files (game mods, plugins, AI streaming `PatchOp`s) run under `SandboxPolicy` + `SandboxLimits`:
 - Sandbox mounts accept only the granted primitive categories. `host_slot` is disallowed.
-- Raw `UiValue::Texture(_)` literals are rejected; textures must come from allowlisted `readable_host_paths` or `allowed_assets`.
+- Textures come from allowlisted host paths, exact `allow_asset` grants, or schemes granted through `allow_scheme`.
 - Limits cover expanded edge shorthand bindings and operations as well as authored entries. Reactive inline token definitions count toward the computed path limit.
 - Every `Format`/`Localize`/`state` output enforces `max_string_bytes` before allocation.
-- `AssetUri`s use `@<pkg>/<rel-path>` or relative paths and reject `:` / path traversal.
+- `AssetUri` accepts relative, package-qualified, and scheme-qualified paths. Canonical paths exclude control characters and traversal segments.
 - `BlueprintDraft::apply` validates into a shadow copy first — any syntax, limit, or policy failure rolls back atomically without touching the live UI.

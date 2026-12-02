@@ -251,7 +251,7 @@ fn locked_motion(
     (owner != LockOwner::None).then(|| {
         let point = cursor.map_or_else(
             || {
-                let [width, height] = coordinates.mapping().viewport().size;
+                let [width, height] = coordinates.mapping().logical_size();
                 [width * 0.5, height * 0.5]
             },
             |cursor| coordinates.logical([cursor.x, cursor.y]),
@@ -830,6 +830,11 @@ impl<A: HostApp> Driver<A> {
             Some(text) => host.clipboard.set_text(text).ok().map(|()| String::new()),
             None => host.clipboard.get_text().ok(),
         });
+        if let Some(editor) = response.primary_paste
+            && let Ok(text) = host.clipboard.get_primary_text()
+        {
+            let _ = ui.tree.paste_primary_selection(ui.root, editor, &text);
+        }
         if let Some(drag) = ui
             .tree
             .drag_session()
@@ -1151,7 +1156,7 @@ impl<A: HostApp> Driver<A> {
                 let point = match cursor {
                     Some(cursor) => window.point(cursor),
                     None => self.session.file_pointer(id).or_else(|| {
-                        let [width, height] = coordinates.mapping().viewport().size;
+                        let [width, height] = coordinates.mapping().logical_size();
                         Some([width * 0.5, height * 0.5])
                     }),
                 };

@@ -1088,7 +1088,10 @@ fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> boo
                     || actual == K::Length
                         && matches!(name, "perspective" | "rotation" | "translate-z")
             }
-            Scalar => matches!(actual, K::Length | K::I64 | K::F64),
+            Scalar => {
+                matches!(actual, K::Length | K::I64 | K::F64)
+                    || actual == K::Str && matches!(name, "font-width" | "radial-start-angle")
+            }
             Asset => matches!(actual, K::Str | K::Texture),
             Value(K::Length) => matches!(actual, K::Length | K::I64 | K::F64 | K::Str),
             Value(kind) => kind == actual || matches!((kind, actual), (K::F64, K::I64)),

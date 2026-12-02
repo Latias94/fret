@@ -53,7 +53,7 @@ struct PaintOrder {
 #[derive(Debug)]
 struct PaintScope {
     end: usize,
-    pops: [bool; 5],
+    pops: [bool; 6],
     parent: PaintContext,
     overlay: Option<PaintOverlayContext>,
 }
@@ -268,19 +268,21 @@ fn extract(
     footprints.clear();
     let root_font_size = tree.layout_font_size(root);
     let plain_snap = tree.clip_snap(root, Affine2d::IDENTITY);
-    let mapped_clip = mapping.filter(|map| map.has_letterbox()).map(|map| {
+    let mapped_clip = mapping.and_then(|map| {
+        let letterbox = map.letterbox_clip()?;
         let physical = map.physical_content_rect();
         out.push_transform(
             Affine2d::translation([physical.x / map.scale(), physical.y / map.scale()]).matrix(),
         );
-        let shape = ClipBox::rect(map.letterbox_clip());
+        let shape = ClipBox::rect(letterbox);
         out.push(PushClip(ClipShape::Box(shape)));
-        shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY)
+        Some(shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY))
     });
     let has_transforms = tree.has_visual_transforms();
     let plain_geometry = !has_transforms && overlay.is_none() && preview.is_none();
     let styles = &tree.styles;
     let has_clip_paths = !styles.clip_paths.is_empty();
+    let has_color_matrices = !tree.color_matrices.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
         && styles.border_inline_widths.is_empty()
         && styles.paint_borders.is_empty()
@@ -300,12 +302,19 @@ fn extract(
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
-            if scope.pops == [false; 5] && scope.overlay.is_none() {
+            if scope.pops == [false; 6] && scope.overlay.is_none() {
                 continue;
             }
-            let mut pops = [PopTransform, PopClip, PopClip, PopLayer, PopTransform]
-                .into_iter()
-                .zip(scope.pops);
+            let mut pops = [
+                PopTransform,
+                PopClip,
+                PopClip,
+                PopLayer,
+                PopClip,
+                PopTransform,
+            ]
+            .into_iter()
+            .zip(scope.pops);
             if let Some(context) = scope.overlay
                 && let Some(overlay) = overlay.as_deref_mut()
             {
@@ -323,7 +332,7 @@ fn extract(
                 out.push_transform(world.matrix());
                 scopes.push(PaintScope {
                     end: nodes.len(),
-                    pops: [true, false, false, false, false],
+                    pops: [true, false, false, false, false, false],
                     parent: ctx,
                     overlay: None,
                 });
@@ -353,6 +362,7 @@ fn extract(
                     corners: Default::default(),
                     radius: layer.backdrop_blur,
                     opacity: 1.0,
+                    saturation: tree.backdrop_saturation(id),
                 });
             }
             if layer.scrim_color.a > 0.0 {
@@ -377,6 +387,7 @@ fn extract(
         let clips = node.has_children && flags.clip_axes() != [false; 2];
         let path = has_clip_paths.then(|| styles.clip_paths.get(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
+        let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
         if plain_geometry
             && !clips
             && path.is_none()
@@ -384,11 +395,12 @@ fn extract(
             && opacity == 1.0
             && flags.isolation == Isolation::Auto
             && flags.blend_mode == BlendMode::SrcOver
+            && color_matrix.is_none()
         {
             if index < end && layout_origin != ctx.layout_origin {
                 scopes.push(PaintScope {
                     end,
-                    pops: [false; 5],
+                    pops: [false; 6],
                     parent: ctx,
                     overlay: None,
                 });
@@ -442,7 +454,7 @@ fn extract(
             }
             continue;
         }
-        let polygon = path.and_then(|path| path.resolve(bounds));
+        let mut polygon = path.and_then(|path| path.resolve(bounds));
         let invalid_path = path.is_some() && polygon.is_none();
         if invalid_path && flags.blend_mode != BlendMode::DstIn {
             index = end;
@@ -490,6 +502,7 @@ fn extract(
         });
         let isolated = flags.isolation == Isolation::Isolate
             || flags.blend_mode != BlendMode::SrcOver
+            || color_matrix.is_some()
             || opacity < 1.0
                 && (paints_overlay
                     || footprints.overlap(
@@ -504,14 +517,24 @@ fn extract(
         if let Some(local) = local {
             out.push_transform(local.matrix());
         }
+        let outer_path = polygon.is_some() && flags.blend_mode != BlendMode::DstIn;
+        let inner_path = polygon.is_some() && flags.blend_mode == BlendMode::DstIn;
+        if outer_path && let Some(polygon) = polygon.take() {
+            out.push_clip_polygon(polygon);
+        }
         let opacity = if isolated {
+            let color_matrix = color_matrix.map(|matrix| out.push_color_matrix(*matrix));
             out.push(PushLayer {
                 opacity,
                 blend_mode: flags.blend_mode,
                 bounds,
+                color_matrix,
             });
             if opacity == 0.0 || invalid_path {
                 out.push(PopLayer);
+                if outer_path {
+                    out.push(PopClip);
+                }
                 if local.is_some() {
                     out.push(PopTransform);
                 }
@@ -522,8 +545,7 @@ fn extract(
         } else {
             opacity
         };
-        let clips_path = polygon.is_some();
-        if let Some(polygon) = polygon {
+        if inner_path && let Some(polygon) = polygon {
             out.push_clip_polygon(polygon);
         }
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
@@ -593,12 +615,13 @@ fn extract(
         let pops = [
             scroll.is_some(),
             child_clip.is_some(),
-            clips_path,
+            inner_path,
             isolated,
+            outer_path,
             local.is_some(),
         ];
         if paints_overlay
-            || pops != [false; 5]
+            || pops != [false; 6]
             || (branch && (layout_origin != ctx.layout_origin || opacity != ctx.opacity))
         {
             scopes.push(PaintScope {
@@ -740,12 +763,11 @@ fn paint_node(
             corners: style.visual.corners,
             radius: style.backdrop_blur,
             opacity,
+            saturation: tree.backdrop_saturation(id),
         });
     }
     if visible && paints_quad(style) {
-        let decoration = style
-            .decoration
-            .map(|data| out.push_decoration(data.clone()));
+        let decoration = style.decoration.map(|data| out.push_decoration(data));
         out.push_quad(
             bounds,
             style.visual.background,
@@ -759,6 +781,25 @@ fn paint_node(
         );
     }
     let tint = || style.visual.tint.modulate_alpha(opacity);
+    let paint_fallback = |out: &mut DrawList| {
+        if visible
+            && let Some(fill) = tree
+                .texture_resource(id)
+                .and_then(|resource| resource.fallback_color)
+            && fill.a > 0.0
+        {
+            out.push_quad(
+                bounds,
+                fill,
+                BorderWidths::default(),
+                opacity,
+                QuadPaint {
+                    corners: style.visual.corners,
+                    ..Default::default()
+                },
+            );
+        }
+    };
     let kind = &tree.kinds[id];
     if let Some(content) = kind.text_content() {
         text_cache.paint(
@@ -795,13 +836,18 @@ fn paint_node(
             texture,
             mut uv,
             mut nine_slice,
-        } if texture.0 != 0 => {
+        } => {
+            let Some(texture) = tree.texture_for_paint(id, Some(texture)) else {
+                paint_fallback(out);
+                return;
+            };
             if mirror_rtl(tree, id) {
                 std::mem::swap(&mut uv.u0, &mut uv.u1);
                 if let Some(insets) = &mut nine_slice {
                     std::mem::swap(&mut insets.left, &mut insets.right);
                 }
             }
+            let nine_slice_style = tree.nine_slice_style(id);
             out.push_fitted_sprite(
                 bounds,
                 texture,
@@ -809,18 +855,22 @@ fn paint_node(
                 tint(),
                 TexturePaint {
                     corners: style.visual.corners,
-                    nine_slice: nine_slice.filter(|insets| insets.to_array() != [0.0; 4]),
+                    nine_slice: nine_slice.filter(|insets| {
+                        insets.to_array() != [0.0; 4] || nine_slice_style != Default::default()
+                    }),
+                    nine_slice_style,
+                    radial_fill: tree.sprite_radial_fill(id),
                 },
                 tree.sprite_fit(id),
             );
         }
-        NodeKind::Viewport {
-            texture: Some(texture),
-            uv,
-            ..
-        } if texture.0 != 0 => {
-            if let Some((visible, uv)) = tree.viewport_paint_geometry(id, bounds, uv) {
-                out.push_external_texture(visible, texture, uv, tint(), style.visual.corners);
+        NodeKind::Viewport { texture, uv, .. } => {
+            if let Some(texture) = tree.texture_for_paint(id, texture) {
+                if let Some((visible, uv)) = tree.viewport_paint_geometry(id, bounds, uv) {
+                    out.push_external_texture(visible, texture, uv, tint(), style.visual.corners);
+                }
+            } else {
+                paint_fallback(out);
             }
         }
         NodeKind::RenderSlot { id } if visible => out.push(DrawCmd::RenderSlot { id, bounds }),
@@ -834,10 +884,7 @@ fn paint_node(
                 .map_or(&[][..], |p| &p.bytes[..usize::from(p.len)]);
             out.push_material(bounds, material, payload, opacity, vertex_count);
         }
-        NodeKind::Sprite { .. }
-        | NodeKind::Viewport { .. }
-        | NodeKind::RenderSlot { .. }
-        | NodeKind::Custom { .. } => {}
+        NodeKind::RenderSlot { .. } | NodeKind::Custom { .. } => {}
     }
 }
 

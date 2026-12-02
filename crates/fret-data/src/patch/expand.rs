@@ -12,14 +12,16 @@ use super::instances::{Definition, InstanceId, InstanceKey, Instances};
 use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
-    Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, text_input_multiline,
-    valid_authored_value, validate_authored_name, validate_render_slot_id,
+    Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, valid_authored_value,
+    validate_authored_name, validate_render_slot_id,
 };
+use super::text_config;
 use super::theme_scope::{ThemeLinks, ThemeScope, ThemeTokens, inline_token};
 use super::{
     CompiledModule, CustomTagSpec, Desired, ExprMode, Identity, MountedNode, NodeStyleState,
     Property, PropertyValue, Template, WriteBindings, canonical_property, is_flow,
 };
+use crate::asset::binding_path;
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
     SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, parameter_name,
@@ -84,24 +86,7 @@ impl Node {
     }
 
     fn text_edit_config(&self) -> Result<Option<TextEditConfig>> {
-        let Some(multiline) = text_input_multiline(&self.tag) else {
-            return Ok(None);
-        };
-        let mut config = TextEditConfig::default().with(|config| config.multiline = multiline);
-        for entry in self.entries.iter() {
-            let (name, bound) = prop_name(&self.tag, entry.field());
-            let option = match name {
-                "multiline" => &mut config.multiline,
-                "primary-enter-submit" => &mut config.submit_on_primary_enter,
-                "clear-on-escape" => &mut config.clear_on_escape,
-                _ => continue,
-            };
-            match (bound, &entry.value) {
-                (false, Literal(Bool(value))) => *option = *value,
-                _ => return fail(entry.span, format!("`{name}` requires a literal boolean")),
-            }
-        }
-        Ok(Some(config))
+        text_config::read(self)
     }
 }
 
@@ -1730,11 +1715,7 @@ impl Expansion<'_> {
             if matches!(prop, "commit" | "theme" | "fallback" | "when")
                 || (prop == "key" || prop == "id" && node.tag != "render-slot")
                     && !self.program.selector_attrs.contains(prop)
-                || text_edit.is_some()
-                    && matches!(
-                        prop,
-                        "multiline" | "primary-enter-submit" | "clear-on-escape"
-                    )
+                || text_edit.is_some() && text_config::is_option(prop)
                 || node.tag == "text" && prop == "selectable"
             {
                 continue;
@@ -1960,10 +1941,10 @@ impl Expansion<'_> {
             validate_authored_name(name, entry.span)?;
             if let Asset(reference) = &entry.value {
                 let uri = self.program.source.asset_uri(entry.span, reference)?;
-                if matches!(name, "texture" | "material") {
+                if matches!(name, "texture" | "fallback-texture" | "material") {
                     self.program.check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
                     self.count_binding(entry.span)?;
-                    let path = self.program.intern(self.store, None, &format_smolstr!("$asset::{uri}"), PathOrigin::Asset, entry.span)?;
+                    let path = self.program.intern(self.store, None, &binding_path(&uri), PathOrigin::Asset, entry.span)?;
                     return Ok(PropertyValue::Bound(BindingExpr::Direct(path)));
                 }
                 return Ok(PropertyValue::Literal(UiValue::Str(uri.as_str().into())));

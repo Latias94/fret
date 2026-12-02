@@ -247,7 +247,7 @@ fn deselected_outliner_row_paints_its_keyboard_focus_ring() {
     assert!(ui.draw.commands().iter().any(|command| matches!(command,
         DrawCmd::SdfQuad { bounds: quad, paint: Some(paint), .. }
             if *quad == bounds && ui.draw.quad_paint(*paint)
-                .and_then(|paint| ui.draw.decoration(paint.decoration?)) == Some(&expected)
+                .and_then(|paint| ui.draw.decoration(paint.decoration?)) == Some(expected.as_view())
     )));
 
     ui.key(KeyCode::Arrow(NavDirection::Down), Modifiers::default());

@@ -4,7 +4,6 @@ use super::{Modifiers, PointerId, Press, take_by};
 use crate::{DirtyFlags, NodeId, SeatId, UiTree, behaviors::Interaction};
 
 const CLICK_WINDOW: f64 = 0.5;
-const BLINK_HALF_PERIOD: f32 = 0.53;
 
 #[derive(Debug, Default)]
 pub(super) struct GestureClock {
@@ -159,12 +158,15 @@ impl UiTree {
         let Some((root, id)) = self.blink_target() else {
             return false;
         };
-        if !self.window_has_focus(root) || self.reduced_motion() {
+        let Some(half_period) = self.caret_half_period(id) else {
+            return false;
+        };
+        if !self.window_has_focus(root) {
             return false;
         }
         let before = self.caret_is_visible(root, id);
         let elapsed = &mut self.input.gestures.blink_elapsed;
-        *elapsed = (*elapsed + dt % (2.0 * BLINK_HALF_PERIOD)) % (2.0 * BLINK_HALF_PERIOD);
+        *elapsed = (*elapsed + dt % (2.0 * half_period)) % (2.0 * half_period);
         let changed = self.caret_is_visible(root, id) != before;
         if changed {
             self.mark_dirty(id, DirtyFlags::PAINT);
@@ -174,23 +176,39 @@ impl UiTree {
 
     /// Returns the delay until the next caret blink for a host's on-demand redraw scheduler.
     pub fn caret_redraw_after(&self, root: NodeId) -> Option<f32> {
-        let (surface, _) = self.blink_target()?;
-        (surface == root && self.window_has_focus(root) && !self.reduced_motion())
-            .then(|| BLINK_HALF_PERIOD - self.input.gestures.blink_elapsed % BLINK_HALF_PERIOD)
+        let (surface, id) = self.blink_target()?;
+        let half_period = self.caret_half_period(id)?;
+        (surface == root && self.window_has_focus(root))
+            .then(|| half_period - self.input.gestures.blink_elapsed % half_period)
     }
 
     pub(crate) fn reset_caret_blink(&mut self, id: NodeId) {
-        if self.focused() == Some(id)
-            && std::mem::take(&mut self.input.gestures.blink_elapsed) >= BLINK_HALF_PERIOD
-        {
-            self.mark_dirty(id, DirtyFlags::PAINT);
+        if self.focused() == Some(id) {
+            let elapsed = std::mem::take(&mut self.input.gestures.blink_elapsed);
+            if elapsed != 0.0 {
+                self.mark_dirty(id, DirtyFlags::PAINT);
+            }
         }
     }
 
     pub(crate) fn caret_is_visible(&self, root: NodeId, id: NodeId) -> bool {
         self.window_has_focus(root)
-            && (self.reduced_motion() || self.input.gestures.blink_elapsed < BLINK_HALF_PERIOD)
-            && self.blink_target().is_some_and(|(_, target)| target == id)
+            && self.blink_target() == Some((root, id))
+            && self
+                .caret_half_period(id)
+                .is_none_or(|half_period| self.input.gestures.blink_elapsed < half_period)
+    }
+
+    fn caret_half_period(&self, id: NodeId) -> Option<f32> {
+        if self.reduced_motion() {
+            return None;
+        }
+        let millis = self
+            .text_edit(id)?
+            .config()
+            .unwrap_or_default()
+            .caret_blink_interval_ms?;
+        (millis != 0).then_some(millis as f32 / 1000.0)
     }
 
     fn blink_target(&self) -> Option<(NodeId, NodeId)> {

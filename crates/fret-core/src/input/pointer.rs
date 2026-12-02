@@ -706,7 +706,19 @@ impl UiTree {
             response.viewport_hit = (bounds.contains(x, y) && rect.contains(x, y))
                 .then_some((viewport, [x - rect.x, y - rect.y]));
         }
+        if id == PointerId::Mouse
+            && matches!(phase, Down(PointerButton::Middle))
+            && stored.is_none()
+            && viewport_owner.is_none()
+            && self.prepare_primary_paste(root, target, point)
+        {
+            self.suppress(id, PointerButton::Middle);
+            response.primary_paste = Some(target);
+            response.consumed = true;
+            return response;
+        }
         if matches!(phase, Down(PointerButton::Primary)) {
+            let old_focus = self.focused();
             let focus = viewport_owner.or_else(|| {
                 path.iter().copied().find(|&id| {
                     self.accepts_focus(id)
@@ -752,8 +764,11 @@ impl UiTree {
                     id,
                     focus.unwrap_or(target),
                     point,
-                    press.count,
-                    self.input_modifiers().shift,
+                    (
+                        press.count,
+                        self.input_modifiers().shift,
+                        old_focus != self.focused(),
+                    ),
                 );
             }
         }

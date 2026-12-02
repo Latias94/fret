@@ -528,7 +528,7 @@ fn rotated_inner_scroller_claims_a_mapped_touch_before_its_horizontal_parent() {
         Default::default(),
     );
     tree.layout(
-        LayoutPass::new(mapping.viewport())
+        LayoutPass::new(mapping.into())
             .for_root(root, RootSizing::Surface)
             .with_mapping(mapping),
     );

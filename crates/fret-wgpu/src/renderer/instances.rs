@@ -1,7 +1,9 @@
 //! Compact storage records gathered in batch order into one GPU instance stream.
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use fret_render::{Color, Rect, UvRect};
+use fret_render::{
+    Color, ColorMatrix, NineSliceStyle, Rect, SpriteRadialFill, TexturePaint, UvRect,
+};
 
 use crate::batch::{Batch, Pipeline};
 
@@ -41,7 +43,7 @@ pub(crate) struct ImageInstance {
     pub bounds: Rect,
     pub tint: [f32; 4],
     pub uv: [f32; 4],
-    // Clip, alpha/transfer flags, sprite insets, and inset scale.
+    // Clip, flags, and optional primitive-specific payload.
     pub meta: Word,
 }
 
@@ -56,6 +58,37 @@ impl ImageInstance {
             uv: [uv.u0, uv.v0, uv.u1, uv.v1],
             meta: [clip, flags, 0, 0],
         }
+    }
+
+    pub(super) fn with_sprite_paint(
+        mut self,
+        paint: TexturePaint,
+        instances: &mut Instances,
+    ) -> Self {
+        let style = paint.nine_slice_style;
+        let insets = paint.nine_slice.unwrap_or_default().sanitized();
+        let widths = insets.to_array();
+        if widths != [0.0; 4] || style != NineSliceStyle::default() {
+            self.meta[1] |= (style.horizontal_stretch as u32) << 5
+                | (style.vertical_stretch as u32) << 7
+                | u32::from(style.omit_center) << 9;
+            self.meta[2] = instances.extra(&widths);
+            self.meta[3] = insets.inset_scale.to_bits();
+        }
+        if let Some(fill) = paint
+            .radial_fill
+            .map(SpriteRadialFill::sanitized)
+            .filter(|fill| fill.amount < 1.0)
+        {
+            self.meta[1] |= 1 << 10;
+            self.meta[3] = instances.extra(&[
+                insets.inset_scale,
+                fill.amount,
+                fill.start_angle,
+                if fill.clockwise { 1.0 } else { -1.0 },
+            ]);
+        }
+        self
     }
 }
 
@@ -144,6 +177,15 @@ impl Instances {
 
     pub fn set_image_uv(&mut self, index: usize, uv: UvRect) {
         self.words[self.offsets[index] as usize + 2] = bytemuck::cast(uv);
+    }
+
+    pub(super) fn set_layer_filter(&mut self, index: usize, matrix: &ColorMatrix, clip: u32) {
+        let [red, green, blue, alpha] = matrix.rows.map(|[r, g, b, a, _]| [r, g, b, a]);
+        let bias = matrix.rows.map(|row| row[4]);
+        let record = self.extra(&[red, green, blue, alpha, bias]);
+        let refs = &mut self.words[self.offsets[index] as usize + 3];
+        refs[2] = record;
+        refs[3] = clip;
     }
 
     pub fn extra(&mut self, record: &impl Pod) -> u32 {

@@ -320,8 +320,14 @@ impl ImeCache {
             return;
         };
         let purpose = match query.purpose {
-            ImePurpose::Normal => WinitIme::Normal,
             ImePurpose::Password => WinitIme::Password,
+            ImePurpose::Normal
+            | ImePurpose::Number
+            | ImePurpose::Decimal
+            | ImePurpose::Email
+            | ImePurpose::Url
+            | ImePurpose::Phone
+            | ImePurpose::Search => WinitIme::Normal,
         };
         if self.last_ime_purpose != purpose {
             send(ImeUpdate::Purpose(purpose));

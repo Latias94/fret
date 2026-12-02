@@ -6,10 +6,13 @@ use fret_core::layout::{
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
-use fret_core::{DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, UiTree, UiValue};
+use fret_core::{
+    DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, ResourceStatus, TextureResolution,
+    TextureResource, UiTree, UiValue,
+};
 use fret_render::{
-    BoxShadow, ClipShape, Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets,
-    QuadDecoration, QuadPaintId, Rect, TextureId, UvRect,
+    BoxShadow, ClipShape, Color, ColorMatrix, DrawCmd, DrawList, GlyphRunSource, MaterialId,
+    NineSliceInsets, QuadDecoration, QuadPaintId, Rect, TextureId, UvRect,
 };
 
 #[path = "paint/isolation.rs"]
@@ -19,7 +22,7 @@ fn quad_shadows(list: &DrawList, paint: QuadPaintId) -> &[BoxShadow] {
     list.quad_paint(paint)
         .and_then(|paint| paint.decoration)
         .and_then(|id| list.decoration(id))
-        .map_or(&[], |decoration| decoration.shadows.as_slice())
+        .map_or(&[], |decoration| decoration.shadows)
 }
 
 fn ahem() -> TextLayoutCache {
@@ -31,6 +34,175 @@ fn ahem() -> TextLayoutCache {
         families.into_iter().map(|(id, _)| id),
     );
     cache
+}
+
+#[test]
+fn decorated_frame_reuses_shadow_and_stop_storage_without_allocating() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.decoration = Some(QuadDecoration {
+                shadows: (0..5)
+                    .map(|index| BoxShadow {
+                        blur: index as f32,
+                        color: Color::BLACK,
+                        ..BoxShadow::default()
+                    })
+                    .collect(),
+                gradient: Some(fret_render::Gradient::Linear {
+                    angle: 0.0,
+                    stops: (0..6)
+                        .map(|index| fret_render::GradientStop {
+                            color: Color::WHITE,
+                            offset: index as f32 / 5.0,
+                        })
+                        .collect(),
+                    color_space: Default::default(),
+                }),
+                ..QuadDecoration::default()
+            });
+        }),
+    );
+    tree.node_mut(node)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 120.0, 60.0))
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut frame = || extract_draw_list(&tree, node, &mut text, &mut cache, 1.0, &mut list);
+    frame();
+    frame();
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..8 {
+            frame();
+        }
+    });
+    assert_eq!(allocations.count_total, 0, "{allocations:?}");
+    let [
+        DrawCmd::SdfQuad {
+            paint: Some(paint), ..
+        },
+    ] = list.commands()
+    else {
+        panic!("expected a decorated quad");
+    };
+    let decoration = list
+        .decoration(list.quad_paint(*paint).unwrap().decoration.unwrap())
+        .unwrap();
+    assert_eq!(decoration.shadows.len(), 5);
+    assert_eq!(decoration.gradient.as_ref().unwrap().stops().len(), 6);
+}
+
+#[test]
+fn matrix_isolation_and_backdrop_saturation_remain_separate_paint_operations() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.background = Color::WHITE;
+            style.backdrop_blur = 2.0;
+        }),
+    );
+    tree.node_mut(node)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 40.0, 30.0))
+        .unwrap();
+    tree.set_backdrop_saturation(node, 0.0).unwrap();
+    let matrix = ColorMatrix::grayscale(1.0);
+    tree.set_color_matrix(node, Some(matrix)).unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, node, &mut text, &mut cache, 1.0, &mut list);
+    let [
+        DrawCmd::PushLayer {
+            color_matrix: Some(filter),
+            ..
+        },
+        DrawCmd::BackdropBlur {
+            saturation: 0.0, ..
+        },
+        DrawCmd::SdfQuad { .. },
+        DrawCmd::PopLayer,
+    ] = list.commands()
+    else {
+        panic!(
+            "unexpected filter and backdrop commands: {:?}",
+            list.commands()
+        );
+    };
+    assert_eq!(list.color_matrix(*filter), Some(&matrix));
+
+    tree.set_color_matrix(node, Some(ColorMatrix::IDENTITY))
+        .unwrap();
+    tree.set_backdrop_saturation(node, 1.0).unwrap();
+    extract_draw_list(&tree, node, &mut text, &mut cache, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::BackdropBlur {
+                saturation: 1.0,
+                ..
+            },
+            DrawCmd::SdfQuad { .. }
+        ]
+    ));
+}
+
+#[test]
+fn unresolved_textures_paint_fallbacks_and_do_not_emit_missing_handles() {
+    for kind in [
+        NodeKind::Sprite {
+            texture: TextureId(0),
+            uv: UvRect::FULL,
+            nine_slice: None,
+        },
+        NodeKind::viewport(None, UvRect::FULL, false),
+    ] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(kind, NodeStyle::default());
+        tree.node_mut(node)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 40.0, 30.0))
+            .unwrap();
+        let mut text = TextLayoutCache::new();
+        let mut cache = PaintCache::new();
+        let mut list = DrawList::new();
+        for (resource, status, expected) in [
+            (TextureResolution::Loading, ResourceStatus::Loading, None),
+            (
+                TextureResolution::Ready(TextureId(1)),
+                ResourceStatus::Ready,
+                Some(TextureId(1)),
+            ),
+            (TextureResolution::Error, ResourceStatus::Error, None),
+        ] {
+            tree.set_texture_resource(
+                node,
+                TextureResource {
+                    resolution: Some(resource),
+                    fallback_color: Some(Color::WHITE),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            extract_draw_list(&tree, node, &mut text, &mut cache, 1.0, &mut list);
+            assert_eq!(tree.resource_status(node), Some(status));
+            match list.commands() {
+                [DrawCmd::Sprite { texture, .. } | DrawCmd::ExternalTexture { texture, .. }] => {
+                    assert_eq!(Some(*texture), expected);
+                }
+                [
+                    DrawCmd::SdfQuad {
+                        fill: Color::WHITE, ..
+                    },
+                ] => assert_eq!(None, expected),
+                actual => panic!("unexpected fallback draw commands: {actual:?}"),
+            }
+        }
+    }
 }
 
 #[test]

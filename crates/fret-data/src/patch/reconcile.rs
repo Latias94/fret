@@ -13,19 +13,18 @@ use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::{
     DragConfig, EventConfig, FocusConfig, LayerRequest, drag_property, event_property,
-    focus_property, layer_property,
+    focus_property, layer_property, patch_texture_resource_binding, sync_texture_resource,
 };
 use super::expand::{Expansion, Scope};
 use super::instances::{InstanceId, Instances};
 use super::semantics::{self, LinkIndex, SemanticProperty};
-use super::style::{
-    find_prop, kind, patch_quad_shorthand, refresh_node, refresh_node_for_input, selector_state,
-};
+use super::style::{self, find_prop, kind, patch_style_binding, selector_state};
 use super::theme_scope::ThemeScope;
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
     Property, PropertyValue, ThemeStack, canonical_property,
 };
+use crate::asset::{ResourceStatus, binding_uri, texture_resolution};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode, Parsed as Result, SourceSpan as Span, SpanCheck,
     UiBlueprint, invalid,
@@ -54,8 +53,23 @@ impl From<PatchError> for ValidationIssue {
         }
     }
 }
-use crate::store::{DataStore, DroppedMounts, FlushStats, MountToken, StoreId, next_id};
-use crate::value::{MountId, PathId, UiValue};
+use crate::store::{
+    BindingExpr, DataStore, DroppedMounts, FlushStats, MountToken, StoreId, next_id,
+};
+use crate::value::{MountId, PathId, PathOrigin, UiValue};
+
+fn refresh_node(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    id: NodeId,
+    node: &mut MountedNode,
+    mount: (MountToken, &CompiledModule),
+    initialize: bool,
+    seeds: &mut [Option<UiValue>],
+) {
+    style::refresh_node(tree, store, id, node, mount, initialize, seeds);
+    sync_texture_resource(tree, store, id, node, mount.0);
+}
 
 data_records! {
     [PartialEq, Eq] enum Change { Spawned, Properties, Removed, }
@@ -88,6 +102,13 @@ impl MountedNode {
         };
         pub(super) fn properties(&self) -> impl Iterator<Item = (usize, &Property)> = self.cascade()
             .enumerate().filter(|(_, Property(_, _, states, _))| self.style.pseudo.contains(*states));
+        pub(super) fn asset_binding(&self, store: &DataStore, property: &str) -> Option<PathId> = {
+            let prop = canonical_property(&self.tag, property);
+            let Property(_, PropertyValue::Bound(BindingExpr::Direct(path)), _, _) =
+                self.cascade().rfind(|Property(name, _, states, _)| name == prop && self.style.pseudo.contains(*states))?
+            else { return None; };
+            (store.origin(*path) == Some(PathOrigin::Asset)).then_some(*path)
+        };
         pub(super) fn sync_pseudo(&mut self, actual: PseudoState) -> bool = {
             let state = self.forced.unwrap_or(actual);
             let previous = std::mem::replace(&mut self.style.pseudo, state);
@@ -124,17 +145,17 @@ impl MountChanges {
     pub(super) fn queue_configuration(&mut self, id: NodeId) {
         self.configuration.insert(id);
     }
-    pub(crate) fn patch_quad_shorthand(
+    pub(crate) fn patch_style_binding(
         &self,
         tree: &mut UiTree,
         id: NodeId,
         prop: &str,
         value: &UiValue,
     ) -> Option<bool> {
-        if !matches!(prop, "box-shadow" | "shadow-offset" | "gradient") {
-            return None;
+        if let Some(changed) = patch_texture_resource_binding(tree, id, prop, value) {
+            return Some(changed);
         }
-        patch_quad_shorthand(tree, id, self.props(id), prop, value)
+        patch_style_binding(tree, id, self.props(id), prop, value)
     }
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
         self.changed(id);
@@ -341,6 +362,18 @@ impl MountedBlueprint {
                 "row-gap" | "column-gap" => changes.prop(id, "gap"),
                 _ => None,
             }).cloned()
+        };
+        /// Returns the canonical asset URI for the winning declaration, if it has an asset binding.
+        pub fn asset_uri<'a>(&self, store: &'a DataStore, id: NodeId, property: &str) -> Option<&'a str> = {
+            self.ensure_mounted(store).ok()?;
+            let path = self.nodes.get(id)?.asset_binding(store, property)?;
+            binding_uri(store.resolve_path(path)?)
+        };
+        /// Returns the last published status of a declared texture, even while the node is hidden.
+        pub fn resource_status(&self, store: &DataStore, id: NodeId) -> Option<ResourceStatus> = {
+            self.ensure_mounted(store).ok()?;
+            let path = self.nodes.get(id)?.asset_binding(store, "texture")?;
+            Some(texture_resolution(store.public_value(path)).status())
         };
         /// Returns applicable motion or cue declarations in ascending cascade order.
         pub fn style_declarations(&self, id: NodeId, name: &str) -> impl Iterator<Item = &[Entry]> =
@@ -803,7 +836,7 @@ impl MountedBlueprint {
             for change in transitions {
                 if self.nodes[id].sync_pseudo(change.state) {
                     tree.with_cue_origin(change.origin, |tree| {
-                        refresh_node_for_input(
+                        style::refresh_node_for_input(
                             tree,
                             store,
                             id,
@@ -811,6 +844,7 @@ impl MountedBlueprint {
                             (self.token, &self.program),
                             change.origin,
                         );
+                        sync_texture_resource(tree, store, id, &self.nodes[id], self.token);
                         let changes = store.mount_changes_mut(self.token);
                         if let Some(fields) = changes.semantics.remove(&id) {
                             self.apply_semantics(tree, id, &fields, changes);

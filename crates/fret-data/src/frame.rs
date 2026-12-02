@@ -52,7 +52,7 @@ impl SurfaceFrameInput {
     #[must_use]
     pub fn with_mapping(mut self, mapping: SurfaceMapping) -> Self {
         let root_font_size = self.viewport.root_font_size;
-        self.viewport = mapping.viewport();
+        self.viewport = mapping.into();
         self.viewport.root_font_size = root_font_size;
         self.surface = mapping.render_surface();
         self.mapping = Some(mapping);

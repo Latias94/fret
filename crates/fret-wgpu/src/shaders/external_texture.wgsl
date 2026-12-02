@@ -8,7 +8,7 @@ struct FilterParams {
     decode_srgb: u32,
     white: f32,
     sigma: f32,
-    _padding: f32,
+    saturation: f32,
     extent: vec2<u32>,
 }
 @group(1) @binding(3) var<uniform> blur_params: FilterParams;
@@ -80,7 +80,10 @@ fn filtered_backdrop(pixel: vec2<f32>) -> vec4<f32> {
     let stride = blur_params.step.x;
     let sample_pixel = clamp(pixel / stride, vec2<f32>(0.5), ceil(vec2<f32>(blur_params.extent) / stride) - 0.5);
     let uv = sample_pixel / vec2<f32>(textureDimensions(filtered_image));
-    return textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
+    let color = textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
+    if blur_params.saturation == 1.0 { return color; }
+    let luma = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return vec4<f32>(mix(vec3<f32>(luma), color.rgb, blur_params.saturation), color.a);
 }
 
 fn backdrop_target_color(color: vec4<f32>) -> vec4<f32> {
@@ -106,6 +109,23 @@ fn fs_backdrop_source(input: FretVertex) -> @location(0) vec4<f32> {
 }
 
 const FRET_LAYER_IMAGE: u32 = 4u;
+override FRET_COLOR_MATRIX: bool = false;
+
+fn apply_color_matrix(color: vec4<f32>, handle: u32, clip: f32) -> vec4<f32> {
+    let base = fret_aux_record(handle);
+    var straight = vec4<f32>(0.0);
+    if color.a > 0.0 {
+        straight = vec4<f32>(color.rgb / color.a, color.a);
+    }
+    let mapped = vec4<f32>(dot(fret_float_word(base), straight),
+                           dot(fret_float_word(base + 1u), straight),
+                           dot(fret_float_word(base + 2u), straight),
+                           dot(fret_float_word(base + 3u), straight))
+                 + fret_float_word(base + 4u);
+    let alpha = clamp(mapped.a, 0.0, 1.0);
+    let clipped_alpha = min(mix(min(max(color.a, 0.0), alpha), alpha, clip), clip);
+    return fret_premultiply(vec4<f32>(mapped.rgb, clipped_alpha));
+}
 
 fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
     let rect = fret_float_word(input.instance + 2u);
@@ -127,10 +147,18 @@ fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
 fn external_color(input: FretVertex) -> vec4<f32> {
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let texel = external_sample(input, refs.y);
+    let texel = layer_sample(input, refs);
     let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 { discard; }
     return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
+}
+
+fn layer_sample(input: FretVertex, refs: vec4<u32>) -> vec4<f32> {
+    let texel = external_sample(input, refs.y);
+    if FRET_COLOR_MATRIX {
+        return apply_color_matrix(texel, refs.z, fret_clip_coverage(input, refs.w));
+    }
+    return texel;
 }
 
 @fragment
@@ -149,7 +177,7 @@ fn fs_darken(input: FretVertex) -> @location(0) vec4<f32> {
 fn fs_dst_in(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let alpha = external_sample(input, refs.y).a * fret_float_word(word + 1u).a;
+    let alpha = layer_sample(input, refs).a * fret_float_word(word + 1u).a;
     let clip = fret_clip_coverage(input, refs.x);
     if clip == 0.0 { discard; }
     return vec4<f32>(0.0, 0.0, 0.0, min(1.0, 1.0 - clip + alpha));
@@ -159,7 +187,7 @@ fn fs_dst_in(input: FretVertex) -> @location(0) vec4<f32> {
 fn fs_scene_dst_in_underlay(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let alpha = external_sample(input, refs.y).a * fret_float_word(word + 1u).a;
+    let alpha = layer_sample(input, refs).a * fret_float_word(word + 1u).a;
     let clip = fret_clip_coverage(input, refs.x);
     if clip == 0.0 { discard; }
     let keep = min(1.0, 1.0 - clip + alpha);
@@ -174,7 +202,7 @@ fn layer_mask(input: FretVertex) -> vec4<f32> {
     // Layer textures store premultiplied linear color at SDR white = 1.
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let source = external_sample(input, refs.y) * (fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a);
+    let source = layer_sample(input, refs) * (fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a);
     return vec4<f32>(clamp(source.rgb, vec3<f32>(0.0), vec3<f32>(source.a)), source.a);
 }
 
@@ -194,24 +222,48 @@ struct SceneLayerPaint {
     coverage: f32,
 }
 
+fn scene_keep(underlay: vec4<f32>, final_color: vec4<f32>, coverage: f32) -> f32 {
+    // A destination-dependent draw can attenuate RGB without reducing alpha.
+    let ratio = select(vec4<f32>(1.0), final_color / max(underlay, vec4<f32>(1e-20)),
+                       underlay > vec4<f32>(0.0));
+    return clamp(min(1.0 - coverage, min(min(ratio.x, ratio.y), min(ratio.z, ratio.w))), 0.0, 1.0);
+}
+
 fn scene_layer_paint(input: FretVertex) -> SceneLayerPaint {
     let word = input.instance;
-    let clip = fret_clip_coverage(input, fret_instances[word + 3u].x);
-    if clip == 0.0 { discard; }
+    let refs = fret_instances[word + 3u];
+    let clip = fret_clip_coverage(input, select(refs.x, refs.w, FRET_COLOR_MATRIX));
+    if !FRET_COLOR_MATRIX && clip == 0.0 { discard; }
     let rect = fret_float_word(word + 2u);
     let size = vec2<f32>(textureDimensions(image));
     let last_pixel = max(vec2<i32>(round(rect.zw * size)) - 1, vec2<i32>(0));
     let pixel = clamp(vec2<i32>(mix(rect.xy, rect.zw, input.unit) * size), vec2<i32>(0), last_pixel);
     let coverage = clamp(textureLoad(filtered_image, pixel, 0).a, 0.0, 1.0);
-    let underlay = fret_target_color(textureLoad(scene_underlay, pixel, 0));
-    let final_color = fret_target_color(textureLoad(image, pixel, 0));
+    let linear_underlay = textureLoad(scene_underlay, pixel, 0);
+    let linear_final = textureLoad(image, pixel, 0);
+    let opacity = fret_float_word(word + 1u).a;
+    if FRET_COLOR_MATRIX {
+        let keep = scene_keep(linear_underlay, linear_final, coverage);
+        let isolated = linear_final - linear_underlay * keep;
+        let mapped = apply_color_matrix(isolated, refs.z, clip);
+        if coverage == 0.0 && all(linear_final == linear_underlay) && all(mapped == vec4<f32>(0.0)) {
+            discard;
+        }
+        let max_keep = select(1.0, (1.0 - mapped.a) / linear_underlay.a, linear_underlay.a > 0.0);
+        let filtered_keep = clamp(keep + isolated.a - mapped.a, 0.0, min(1.0, max_keep));
+        let linear_result = linear_underlay * filtered_keep + mapped;
+        let underlay = fret_target_color(linear_underlay);
+        let final_color = fret_target_color(linear_result);
+        let target_keep = scene_keep(underlay, final_color, 1.0 - filtered_keep);
+        return SceneLayerPaint((final_color - underlay * target_keep) * opacity,
+                               (1.0 - target_keep) * opacity);
+    }
+    let underlay = fret_target_color(linear_underlay);
+    let final_color = fret_target_color(linear_final);
     if coverage == 0.0 && all(final_color == underlay) { discard; }
-    // Remove the part of the captured scene that the main attachment still supplies.
-    // A destination-dependent material may attenuate RGB while leaving alpha intact.
-    let ratio = select(vec4<f32>(1.0), final_color / max(underlay, vec4<f32>(1e-20)), underlay > vec4<f32>(0.0));
-    let keep = clamp(min(1.0 - coverage, min(min(ratio.x, ratio.y), min(ratio.z, ratio.w))), 0.0, 1.0);
-    let opacity = clip * fret_float_word(word + 1u).a;
-    return SceneLayerPaint((final_color - underlay * keep) * opacity, (1.0 - keep) * opacity);
+    let keep = scene_keep(underlay, final_color, coverage);
+    let weight = clip * opacity;
+    return SceneLayerPaint((final_color - underlay * keep) * weight, (1.0 - keep) * weight);
 }
 
 @fragment

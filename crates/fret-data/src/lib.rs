@@ -17,6 +17,7 @@ pub mod sandbox;
 pub mod schema;
 pub mod store;
 pub mod value;
+pub use asset::{ResourceStatus, TextureResolution};
 pub use blueprint::{
     BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSnapshot,
     SourceSpan, SourceStore, UiBlueprint, parse_blueprint,

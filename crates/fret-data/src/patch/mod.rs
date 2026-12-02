@@ -14,6 +14,7 @@ mod manifest;
 mod reconcile;
 mod semantics;
 mod style;
+mod text_config;
 mod theme_scope;
 mod validation;
 

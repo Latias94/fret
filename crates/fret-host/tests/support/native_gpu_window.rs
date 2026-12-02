@@ -208,7 +208,7 @@ fn mapped_hud_draws_inside_the_same_letterbox_used_by_input() {
             Default::default(),
         );
         tree.layout(
-            LayoutPass::new(mapping.viewport())
+            LayoutPass::new(mapping.into())
                 .for_root(root, RootSizing::Surface)
                 .with_mapping(mapping),
         );

@@ -1,7 +1,10 @@
+mod gpu;
+mod text_effect;
+
 use std::{hash::BuildHasher, sync::Arc};
 
 use fret_core::behaviors::MaterialParam;
-use fret_core::layout::{InlineEdgePrecedence, Overflow};
+use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiTree};
 use fret_render::{TextureFit, UvRect};
@@ -650,6 +653,9 @@ fn render_slot_id(value: &UiValue) -> Option<u32> {
 }
 
 pub(crate) fn valid_compositing_binding(name: &str, value: &UiValue, render_slot: bool) -> bool {
+    if let Some(valid) = gpu::valid(name, value).or_else(|| valid_w2b_typography(name, value)) {
+        return valid;
+    }
     match name {
         "id" if render_slot => *value == Null || render_slot_id(value).is_some(),
         "blend-mode" | "clip-path" | "fit" | "perspective" | "rotate-x" | "rotate-y" | "skew-x"
@@ -664,6 +670,12 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     }
     if *value == Null {
         return true;
+    }
+    if let Some(valid) = gpu::valid(name, value)
+        .or_else(|| valid_w2b_typography(name, value))
+        .or_else(|| super::text_config::valid(name, value))
+    {
+        return valid;
     }
     if let Some(property) = authored_spatial_scalar(name) {
         return authored_transform_number(property, value).is_some()
@@ -701,6 +713,51 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     }
 }
 
+fn valid_w2b_typography(name: &str, value: &UiValue) -> Option<bool> {
+    if name == "text-effect" {
+        return Some(text_effect::parse(value).is_some());
+    }
+    matches!(
+        name,
+        "overflow-wrap"
+            | "word-break"
+            | "white-space"
+            | "word-spacing"
+            | "font-width"
+            | "text-overflow"
+            | "visible-chars"
+            | "visible-ratio"
+            | "visible-chars-mode"
+            | "caret-color"
+            | "selection-color"
+            | "placeholder-color"
+    )
+    .then(|| *value == Null || apply_text_property(&mut TextStyle::default(), name, value))
+}
+
+fn font_width_ratio(name: &str, value: &UiValue) -> Option<UiValue> {
+    match (name, value) {
+        ("font-width", UiValue::Length(Length::Percent(percent))) => {
+            Some(UiValue::F64(f64::from(*percent) / 100.0))
+        }
+        _ => None,
+    }
+}
+
+fn apply_text_property(style: &mut TextStyle, name: &str, value: &UiValue) -> bool {
+    if name == "text-effect" {
+        let Some(effect) = text_effect::parse(value) else {
+            return false;
+        };
+        style.text_effect = effect;
+        return true;
+    }
+    style.apply_property(
+        name,
+        font_width_ratio(name, value).as_ref().unwrap_or(value),
+    )
+}
+
 fn quad_shorthand_overrides(name: &str, previous: &str) -> bool {
     match name {
         "box-shadow" => previous.starts_with("shadow-") || previous.starts_with("inset-shadow-"),
@@ -718,6 +775,25 @@ fn overlapping_quad_property(name: &str) -> bool {
         || name.starts_with("shadow-")
         || name.starts_with("inset-shadow-")
         || name.starts_with("gradient-")
+}
+
+pub(super) fn patch_style_binding(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    name: &str,
+    value: &UiValue,
+) -> Option<bool> {
+    gpu::patch_binding(tree, id, props, name, value).or_else(|| match name {
+        "box-shadow" | "shadow-offset" | "gradient" => {
+            patch_quad_shorthand(tree, id, props, name, value)
+        }
+        "text-effect" => Some(text_effect::patch(tree, id, value)),
+        _ => font_width_ratio(name, value).map(|ratio| {
+            tree.node_mut(id)
+                .is_ok_and(|mut node| node.apply_property(name, &ratio))
+        }),
+    })
 }
 
 pub(super) fn patch_quad_shorthand(
@@ -946,7 +1022,7 @@ fn refresh_node_with_origin(
         }
         let _ = kind.apply_property(name, &value);
         let _ = style.apply_property(name, &value);
-        let _ = text.apply_property(name, &value);
+        let _ = apply_text_property(&mut text, name, &value);
         if let Some(expr) = expr {
             bindings.push((name.into(), expr, Some(value.clone())));
         }
@@ -965,6 +1041,7 @@ fn refresh_node_with_origin(
     let is_text = matches!(kind, NodeKind::Text(_));
     let has_text = kind.text_content().is_some();
     let is_sprite = matches!(kind, NodeKind::Sprite { .. });
+    let was_sprite = matches!(tree.kind(id), Some(NodeKind::Sprite { .. }));
     if editing && !is_text {
         let _ = tree.cancel_text_editing(id);
     }
@@ -988,6 +1065,7 @@ fn refresh_node_with_origin(
         tree.set_text_selectable(id, node.text_selectable);
     }
     let active = store.mount_changes(mount).expect("active mount");
+    gpu::refresh(tree, id, active.props(id), &values, was_sprite);
     {
         let previous = active.props(id);
         let mut target = tree.node_mut(id).expect("mounted node");

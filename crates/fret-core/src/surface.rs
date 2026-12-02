@@ -1,8 +1,8 @@
 //! Coordinate mapping for a presented screen surface.
 
-use fret_render::{Rect, UiSurface};
+use fret_render::{Rect, SurfaceMapping};
 
-use crate::layout::{Edges, ViewportMetrics};
+use crate::layout::Edges;
 
 /// Chooses the logical canvas and its uniform scale inside a physical attachment.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -25,16 +25,6 @@ pub enum UiScaleSnap {
     Continuous,
     /// Quantize to whole physical pixels per logical pixel when the scale is at least one.
     Integer,
-}
-
-/// The shared mapping for layout, paint, native geometry and pointer input.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SurfaceMapping {
-    attachment: [f32; 2],
-    content: Rect,
-    viewport: ViewportMetrics,
-    dpi: f32,
-    scale: f32,
 }
 
 impl UiScalePolicy {
@@ -95,105 +85,18 @@ impl UiScalePolicy {
         let center = |bar_space: f32| (bar_space * 0.5).round().min(bar_space.floor());
         let x = center(outer_w - width);
         let y = center(outer_h - height);
-        let mut viewport = ViewportMetrics::new([width / scale, height / scale]);
-        let inset = |edge, bar: f32, span: f32| (extent(edge) - bar).clamp(0.0, span) / scale;
-        viewport.safe_area = Edges {
-            left: inset(safe_insets.left, x, width),
-            right: inset(safe_insets.right, outer_w - width - x, width),
-            top: inset(safe_insets.top, y, height),
-            bottom: inset(safe_insets.bottom, outer_h - height - y, height),
-        };
-        SurfaceMapping {
+        SurfaceMapping::new(
             attachment,
-            content: Rect::new(x, y, width, height),
-            viewport,
+            Rect::new(x, y, width, height),
             dpi,
             scale,
-        }
-    }
-}
-
-impl SurfaceMapping {
-    pub fn viewport(self) -> ViewportMetrics {
-        self.viewport
-    }
-
-    pub fn physical_content_rect(self) -> Rect {
-        self.content
-    }
-
-    pub fn dpi(self) -> f32 {
-        self.dpi
-    }
-
-    pub fn scale(self) -> f32 {
-        self.scale
-    }
-
-    /// Maps an unrestricted position, including captured gestures outside the content.
-    pub fn logical_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
-        [
-            (x - self.content.x) / self.scale,
-            (y - self.content.y) / self.scale,
-        ]
-    }
-
-    /// Maps a fresh hit. The far edges are exclusive, matching a physical viewport.
-    pub fn hit_point(self, point: [f32; 2]) -> Option<[f32; 2]> {
-        let [x, y] = point;
-        let Rect {
-            x: left,
-            y: top,
-            width,
-            height,
-        } = self.content;
-        ((left..left + width).contains(&x) && (top..top + height).contains(&y))
-            .then(|| self.logical_point(point))
-    }
-
-    pub fn physical_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
-        [
-            x * self.scale + self.content.x,
-            y * self.scale + self.content.y,
-        ]
-    }
-
-    pub fn physical_rect(self, rect: Rect) -> Rect {
-        let [x, y] = self.physical_point([rect.x, rect.y]);
-        Rect::new(x, y, rect.width * self.scale, rect.height * self.scale)
-    }
-
-    /// The render surface covers the attachment. The draw stream carries the content offset
-    /// and clip so isolated layers and backdrop captures use the same physical coordinates.
-    pub fn render_surface(self) -> UiSurface {
-        let [width, height] = self.attachment.map(|extent| extent / self.scale);
-        UiSurface::ScreenOverlay {
-            width,
-            height,
-            scale_factor: self.scale,
-        }
-    }
-
-    pub(crate) fn has_letterbox(self) -> bool {
-        self.attachment != [self.content.width, self.content.height]
-    }
-
-    pub(crate) fn letterbox_clip(self) -> Rect {
-        let Rect {
-            x,
-            y,
-            width,
-            height,
-        } = self.content;
-        // A pixel belongs to the content when its center lies in [start, end).
-        // Quantize the clip before the renderer's usual nearest-edge snapping.
-        let edge = |pixel: f32| (pixel - 0.5).ceil();
-        let start = self.logical_point([edge(x), edge(y)]);
-        let size = [
-            (edge(x + width) - edge(x)) / self.scale,
-            (edge(y + height) - edge(y)) / self.scale,
-        ];
-        Rect::new(start[0], start[1], size[0], size[1])
+            [
+                safe_insets.left,
+                safe_insets.right,
+                safe_insets.top,
+                safe_insets.bottom,
+            ],
+        )
     }
 }
 
@@ -243,8 +146,8 @@ mod tests {
                 assert_eq!(mapping.dpi(), 1.0);
                 assert!(mapping.scale().is_finite() && mapping.scale() > 0.0);
                 let rect = mapping.physical_content_rect();
-                assert!(mapping.viewport().size.into_iter().all(f32::is_finite));
-                assert_eq!(mapping.viewport().safe_area.top, 0.0);
+                assert!(mapping.logical_size().into_iter().all(f32::is_finite));
+                assert_eq!(mapping.logical_safe_insets()[2], 0.0);
                 let origin = [rect.x, rect.y];
                 assert_eq!(mapping.logical_point(origin), [0.0; 2]);
                 assert_eq!(mapping.physical_point([0.0; 2]), origin);
@@ -279,7 +182,7 @@ mod tests {
             mapping.physical_content_rect(),
             Rect::new(80.0, 120.0, 640.0, 360.0)
         );
-        assert_eq!(mapping.viewport().safe_area.top, 3.0);
+        assert_eq!(mapping.logical_safe_insets()[2], 3.0);
         assert_eq!(mapping.hit_point([720.0, 360.0]), None);
     }
 

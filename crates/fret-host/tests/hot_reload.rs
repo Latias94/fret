@@ -8,7 +8,10 @@ mod native {
 
     use fret_core::{InputEvent, NodeKind, NodeStyle, UiTree, layout::ViewportMetrics};
     use fret_data::DataStore;
-    use fret_data::asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint};
+    use fret_data::asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, MemoryAssetProvider,
+        load_blueprint,
+    };
     use fret_data::{frame::SurfaceFrameInput, patch::mount_blueprint};
     use fret_host::{
         hot_reload::{FsAssetProvider, LiveBlueprint, ReloadError, ReloadOutcome},
@@ -52,6 +55,57 @@ mod native {
         };
         assert_eq!(bytes.as_ref(), expected, "{uri}");
         rev
+    }
+
+    #[test]
+    fn reload_forwards_provider_schemes_for_sources_and_relative_imports() {
+        let root_uri = AssetUri::new("catalog://ui/main.fret").unwrap();
+        let labels = AssetUri::new("catalog://ui/parts/labels.fret").unwrap();
+        let mut assets = MemoryAssetProvider::default();
+        assets
+            .insert(
+                root_uri.as_str(),
+                AssetBytes::Static(
+                    br#"
+                import "parts/labels.fret" as=labels
+                template Main { use "labels::Status"; }
+            "#,
+                ),
+            )
+            .unwrap();
+        assets
+            .insert(
+                labels.as_str(),
+                AssetBytes::Static(br#"export template Status { text "Before" id=status; }"#),
+            )
+            .unwrap();
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
+            panic!("expected a mounted source");
+        };
+        let mut watcher = LiveBlueprint::new(root_uri, &blueprint);
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+        let root = mount.root();
+        let status = tree.children(root)[0];
+        assets
+            .insert(
+                labels.as_str(),
+                AssetBytes::Static(br#"export template Status { text "After" id=status; }"#),
+            )
+            .unwrap();
+
+        assert!(watcher.watches(&labels));
+        assert_eq!(
+            watcher
+                .reload(&mut assets, &mut tree, root, &mut store, &mut mount)
+                .unwrap(),
+            ReloadOutcome::Applied
+        );
+        assert_eq!(tree.children(root), [status]);
+        assert!(
+            matches!(tree.kind(status), Some(NodeKind::Text(text)) if text.as_str() == "After")
+        );
     }
 
     #[test]
@@ -130,7 +184,6 @@ mod native {
 
     #[test]
     fn imported_chinese_errors_repaint_and_clear_the_banner_without_resetting_the_mount() {
-        use fret_data::asset::AssetBytes;
         use std::{collections::HashMap, sync::Arc};
 
         #[derive(Default)]

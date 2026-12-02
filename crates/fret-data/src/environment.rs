@@ -56,7 +56,7 @@ impl SurfaceEnvironment {
     }
 
     pub fn for_mapping(mapping: SurfaceMapping) -> Self {
-        Self::new(mapping.viewport(), mapping.dpi(), mapping.scale())
+        Self::new(mapping.into(), mapping.dpi(), mapping.scale())
     }
 
     pub(crate) fn metrics(self) -> [UiValue; METRIC_COUNT] {

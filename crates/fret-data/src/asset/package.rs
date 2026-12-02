@@ -7,7 +7,7 @@ use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
 use super::{
-    AssetRef, AssetUri, InvalidAssetUri, forbidden_path_char, normalize_path, portable_segment,
+    AssetRef, AssetUri, InvalidAssetUri, forbidden_path_char, normalize_uri, portable_segment,
 };
 
 /// Logical package roots shared by all asset consumers of a provider.
@@ -54,7 +54,7 @@ impl PackageRoots {
 
     /// Normalizes an asset name and determines its package and package-relative path.
     pub fn resolve(&self, uri: &str) -> Result<AssetUri, InvalidAssetUri> {
-        self.resolve_normalized(normalize_path(uri, false)?)
+        self.resolve_normalized(normalize_uri(uri, false)?)
     }
 
     /// Resolves a reference from its declaring file using this table's package boundaries.
@@ -63,7 +63,7 @@ impl PackageRoots {
         base: &AssetUri,
         reference: &AssetRef,
     ) -> Result<AssetUri, InvalidAssetUri> {
-        if reference.as_str().starts_with('@') {
+        if reference.is_rooted() {
             return self.resolve_normalized(reference.0.clone());
         }
         self.canonicalize(base)?.resolve(reference)

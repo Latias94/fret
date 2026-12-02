@@ -2218,7 +2218,7 @@ fn mapped_native_and_grafted_envelopes_use_content_scale_and_origin() {
         let mut tree = UiTree::new();
         let root = spawn_box(&mut tree);
         tree.layout(
-            LayoutPass::new(mapping.viewport())
+            LayoutPass::new(mapping.into())
                 .with_mapping(mapping)
                 .for_root(root, Default::default()),
         );

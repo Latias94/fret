@@ -191,7 +191,9 @@ pub enum RenderError {
     InvalidAttachmentExtent,
     #[error("color format {0:?} does not support premultiplied blending on this device")]
     UnsupportedColorFormat(wgpu::TextureFormat),
-    #[error("sample count {0} is unavailable for the pass attachments (Fret supports 1 and 4)")]
+    #[error(
+        "sample count {0} is unavailable for the pass attachments (Fret supports 1, 2, 4, and 8)"
+    )]
     UnsupportedSampleCount(u32),
     #[error("unsupported depth/stencil format or options")]
     InvalidDepthStencil,
@@ -422,7 +424,7 @@ pub struct WgpuUiRenderer {
     samplers: FxHashMap<TextureSamplerDesc, wgpu::Sampler>,
     shaders: BuiltinShaders,
     pipelines: FxHashMap<PassTargetKey, PipelineSet>,
-    layer_pipelines: FxHashMap<(PassTargetKey, BlendMode), LayerBlendPipelines>,
+    layer_pipelines: FxHashMap<(PassTargetKey, BlendMode, bool), LayerBlendPipelines>,
     backdrop_pipelines: Option<Box<BackdropPipelines>>,
     textures: FxHashMap<TextureId, Arc<TextureSlot>>,
     material_names: FxHashMap<Box<str>, MaterialId>,

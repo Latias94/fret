@@ -1,9 +1,11 @@
 //! Built-in pipeline creation and layer blend states.
 
-use super::{PassTargetKey, primitive_shader::PRIMITIVE_SHADER_PRELUDE};
+use super::{PassTargetKey, WgpuUiRenderer, primitive_shader::PRIMITIVE_SHADER_PRELUDE};
 use fret_render::{BlendMode, FRAME_SHADER_PRELUDE};
 
 pub(super) type PipelineSet = [wgpu::RenderPipeline; 4];
+
+const COLOR_MATRIX_CONSTANTS: &[(&str, f64)] = &[("FRET_COLOR_MATRIX", 1.0)];
 
 #[derive(Debug)]
 pub(super) struct LayerBlendPipelines {
@@ -27,6 +29,10 @@ impl BuiltinShaders {
         ),
     ];
 
+    fn source(wgsl: &str) -> String {
+        format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{wgsl}")
+    }
+
     pub(super) fn new(
         device: &wgpu::Device,
         frame: &wgpu::BindGroupLayout,
@@ -37,9 +43,7 @@ impl BuiltinShaders {
             let (label, source) = Self::SOURCES[index];
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(
-                    format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{source}").into(),
-                ),
+                source: wgpu::ShaderSource::Wgsl(Self::source(source).into()),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -64,6 +68,7 @@ impl BuiltinShaders {
                 (
                     "fs_main",
                     Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    false,
                 ),
             )
         })
@@ -78,6 +83,7 @@ impl BuiltinShaders {
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         target: PassTargetKey,
+        filtered: bool,
     ) -> LayerBlendPipelines {
         let (module, _) = &self.shaders[3];
         let create = |key, entry, src_factor, dst_factor| {
@@ -99,6 +105,7 @@ impl BuiltinShaders {
                         color: weight,
                         alpha: weight,
                     }),
+                    filtered,
                 ),
             )
         };
@@ -123,6 +130,7 @@ impl BuiltinShaders {
         device: &wgpu::Device,
         target: PassTargetKey,
         mode: BlendMode,
+        filtered: bool,
     ) -> LayerBlendPipelines {
         use wgpu::{BlendComponent, BlendFactor as F, BlendOperation, BlendState};
         let blend = |src_factor, dst_factor| BlendComponent {
@@ -139,12 +147,21 @@ impl BuiltinShaders {
                 label,
                 key,
                 "vs_main",
-                (entry, Some(BlendState { color, alpha })),
+                (entry, Some(BlendState { color, alpha }), filtered),
             )
         };
         let over_alpha = blend(F::One, F::OneMinusSrcAlpha);
         let (first, second) = match mode {
-            BlendMode::SrcOver => unreachable!("SrcOver uses the external texture pipeline"),
+            BlendMode::SrcOver => (
+                create(
+                    target,
+                    "Fret filtered layer",
+                    "fs_main",
+                    over_alpha,
+                    over_alpha,
+                ),
+                None,
+            ),
             BlendMode::Screen => (
                 create(
                     target.with_read_only_depth_stencil(),
@@ -215,6 +232,22 @@ impl BuiltinShaders {
     }
 }
 
+impl WgpuUiRenderer {
+    pub(super) fn ensure_layer_blend(
+        &mut self,
+        target: PassTargetKey,
+        mode: BlendMode,
+        filtered: bool,
+    ) {
+        self.layer_pipelines
+            .entry((target, mode, filtered))
+            .or_insert_with(|| {
+                self.shaders
+                    .layer_blend(&self.device, target, mode, filtered)
+            });
+    }
+}
+
 fn fixed_layer_blend(mode: BlendMode) -> Option<wgpu::BlendState> {
     use wgpu::{BlendComponent, BlendFactor as Factor, BlendOperation as Operation};
 
@@ -282,6 +315,8 @@ fn w2a_layer_blends_match_fixed_function_contract() {
 #[test]
 fn shaders_validate_with_default_naga_capabilities() {
     use wgpu::naga::{
+        ShaderStage,
+        back::pipeline_constants::process_overrides,
         front::wgsl,
         valid::{Capabilities, ValidationFlags, Validator},
     };
@@ -289,9 +324,10 @@ fn shaders_validate_with_default_naga_capabilities() {
     let validate = |name: &str, source: &str| {
         let module = wgsl::parse_str(source)
             .unwrap_or_else(|err| panic!("{name}\n{}", err.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::default())
+        let info = Validator::new(ValidationFlags::all(), Capabilities::default())
             .validate(&module)
             .unwrap_or_else(|err| panic!("{name}\n{}", err.emit_to_string(source)));
+        (module, info)
     };
     validate(
         "QUAD_SHADER_PRELUDE",
@@ -311,11 +347,40 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
 "
         ),
     );
-    for (name, source) in BuiltinShaders::SOURCES {
-        validate(
-            name,
-            &format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{source}"),
-        );
+    for (index, (name, source)) in BuiltinShaders::SOURCES.into_iter().enumerate() {
+        let (module, info) = validate(name, &BuiltinShaders::source(source));
+        if index == 3 {
+            let constants = COLOR_MATRIX_CONSTANTS
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value))
+                .collect();
+            for entry in [
+                "fs_main",
+                "fs_darken",
+                "fs_dst_in",
+                "fs_scene_dst_in_underlay",
+                "fs_scene_mask",
+                "fs_scene_source",
+                "fs_screen_mask",
+                "fs_multiply_mask",
+            ] {
+                assert!(
+                    module
+                        .entry_points
+                        .iter()
+                        .any(|point| point.stage == ShaderStage::Fragment && point.name == entry)
+                );
+                for constants in [&Default::default(), &constants] {
+                    process_overrides(
+                        &module,
+                        &info,
+                        Some((ShaderStage::Fragment, entry)),
+                        constants,
+                    )
+                    .unwrap_or_else(|err| panic!("{name} {entry}: {err}"));
+                }
+            }
+        }
     }
     validate(
         "Fret Vello resolve",
@@ -330,7 +395,7 @@ pub(super) fn pipeline(
     label: &str,
     target: PassTargetKey,
     vertex_entry: &str,
-    (fragment_entry, blend): (&str, Option<wgpu::BlendState>),
+    (fragment_entry, blend, filtered): (&str, Option<wgpu::BlendState>, bool),
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -354,7 +419,14 @@ pub(super) fn pipeline(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: if filtered {
+                    COLOR_MATRIX_CONSTANTS
+                } else {
+                    &[]
+                },
+                ..Default::default()
+            },
             targets: &[Some(wgpu::ColorTargetState {
                 format: target.color_format(),
                 blend,

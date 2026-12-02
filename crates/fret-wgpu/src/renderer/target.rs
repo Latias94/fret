@@ -1,6 +1,9 @@
 //! Validated attachment keys and feature checks for the actual adapter and device.
 
-use wgpu::{CompareFunction, DepthBiasState, Face, StencilFaceState, StencilState, TextureFormat};
+use wgpu::{
+    CompareFunction, DepthBiasState, Face, StencilFaceState, StencilState, TextureFormat,
+    TextureFormatFeatureFlags as FormatFlags,
+};
 
 use super::{RenderError, WgpuUiRenderer};
 
@@ -131,11 +134,14 @@ impl PassTargetKey {
         self
     }
 
-    pub const fn with_sample_count(mut self, count: u32) -> Result<Self, RenderError> {
-        if !matches!(count, 1 | 4) {
-            return Err(RenderError::UnsupportedSampleCount(count));
-        }
+    /// Selects 1, 2, 4, or 8 samples and validates the current attachments against `renderer`.
+    pub fn with_sample_count(
+        mut self,
+        count: u32,
+        renderer: &WgpuUiRenderer,
+    ) -> Result<Self, RenderError> {
         self.samples = count;
+        renderer.validate_target(self)?;
         Ok(self)
     }
 
@@ -186,6 +192,7 @@ impl PassTargetKey {
 #[non_exhaustive]
 pub struct RendererCapabilities {
     pub storage_buffers: bool,
+    pub anisotropic_filtering: bool,
     /// Blendable, filterable half-float color attachments.
     pub rgba16float: bool,
     /// A blendable, filterable isolation attachment, with sRGB fallback.
@@ -222,6 +229,9 @@ impl RendererCapabilities {
         };
         Self {
             storage_buffers,
+            anisotropic_filtering: downlevel
+                .flags
+                .contains(DownlevelFlags::ANISOTROPIC_FILTERING),
             rgba16float,
             isolated_layer_format,
             backdrop: storage_buffers && rgba16float,
@@ -235,21 +245,58 @@ fn enabled_format_features(
     format: TextureFormat,
 ) -> wgpu::TextureFormatFeatures {
     let enabled = device.features();
+    let supported = adapter.get_texture_format_features(format);
+    restrict_format_features(
+        format,
+        supported,
+        enabled,
+        adapter.get_downlevel_capabilities().flags,
+    )
+}
+
+fn restrict_format_features(
+    format: TextureFormat,
+    mut supported: wgpu::TextureFormatFeatures,
+    enabled: wgpu::Features,
+    downlevel: wgpu::DownlevelFlags,
+) -> wgpu::TextureFormatFeatures {
+    use wgpu::{DownlevelFlags, Features, TextureFormatFeatureFlags as Flags};
+
     if !enabled.contains(format.required_features()) {
         return wgpu::TextureFormatFeatures {
             allowed_usages: wgpu::TextureUsages::empty(),
-            flags: wgpu::TextureFormatFeatureFlags::empty(),
+            flags: Flags::empty(),
         };
     }
-    let supported = adapter.get_texture_format_features(format);
-    if enabled.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
-        supported
+    if !enabled.contains(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        && downlevel.contains(DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
+    {
+        let guaranteed = format.guaranteed_format_features(enabled);
+        supported.allowed_usages &= guaranteed.allowed_usages;
+        supported.flags &= guaranteed.flags;
+    }
+    if matches!(
+        format,
+        TextureFormat::R32Float | TextureFormat::Rg32Float | TextureFormat::Rgba32Float
+    ) && !enabled.contains(Features::FLOAT32_FILTERABLE)
+    {
+        supported.flags.remove(Flags::FILTERABLE);
+    }
+    supported
+}
+
+fn validate_sample_count(
+    count: u32,
+    color: FormatFlags,
+    depth: Option<FormatFlags>,
+) -> Result<(), RenderError> {
+    if matches!(count, 1 | 2 | 4 | 8)
+        && color.sample_count_supported(count)
+        && depth.is_none_or(|flags| flags.sample_count_supported(count))
+    {
+        Ok(())
     } else {
-        let enabled = format.guaranteed_format_features(enabled);
-        wgpu::TextureFormatFeatures {
-            allowed_usages: enabled.allowed_usages & supported.allowed_usages,
-            flags: enabled.flags & supported.flags,
-        }
+        Err(RenderError::UnsupportedSampleCount(count))
     }
 }
 
@@ -301,10 +348,7 @@ impl WgpuUiRenderer {
         {
             return Err(RenderError::UnsupportedColorFormat(target.color_format()));
         }
-        if !color.flags.sample_count_supported(target.sample_count()) {
-            return Err(RenderError::UnsupportedSampleCount(target.sample_count()));
-        }
-        if let Some(depth) = target.depth_stencil() {
+        let depth_flags = if let Some(depth) = target.depth_stencil() {
             let features = self.format_features(depth.format);
             if !depth.format.is_depth_stencil_format()
                 || !features.allowed_usages.contains(Usage::RENDER_ATTACHMENT)
@@ -321,10 +365,69 @@ impl WgpuUiRenderer {
             {
                 return Err(RenderError::InvalidDepthStencil);
             }
-            if !features.flags.sample_count_supported(target.sample_count()) {
-                return Err(RenderError::UnsupportedSampleCount(target.sample_count()));
+            Some(features.flags)
+        } else {
+            None
+        };
+        validate_sample_count(target.sample_count(), color.flags, depth_flags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::{DownlevelFlags, Features, TextureFormatFeatureFlags as Flags, TextureUsages};
+
+    #[test]
+    fn sample_count_matches_every_attachment_and_rejects_out_of_contract_counts() {
+        let both = Flags::MULTISAMPLE_X2 | Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_X8;
+        for (count, flag) in [
+            (2, Flags::MULTISAMPLE_X2),
+            (4, Flags::MULTISAMPLE_X4),
+            (8, Flags::MULTISAMPLE_X8),
+        ] {
+            assert!(validate_sample_count(count, flag, None).is_ok());
+            assert!(validate_sample_count(count, both, Some(flag)).is_ok());
+            for (color, depth) in [(both - flag, Some(flag)), (flag, Some(both - flag))] {
+                assert!(matches!(
+                    validate_sample_count(count, color, depth),
+                    Err(RenderError::UnsupportedSampleCount(value)) if value == count
+                ));
             }
         }
-        Ok(())
+        assert!(validate_sample_count(1, Flags::empty(), Some(Flags::empty())).is_ok());
+        for count in [0, 3, 16, u32::MAX] {
+            assert!(matches!(
+                validate_sample_count(count, Flags::all(), Some(Flags::all())),
+                Err(RenderError::UnsupportedSampleCount(value)) if value == count
+            ));
+        }
+    }
+
+    #[test]
+    fn sample_counts_require_hardware_support_and_device_enablement() {
+        let hardware = wgpu::TextureFormatFeatures {
+            allowed_usages: TextureUsages::RENDER_ATTACHMENT,
+            flags: Flags::MULTISAMPLE_X2 | Flags::MULTISAMPLE_X8,
+        };
+        let webgpu = DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT;
+        let native = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        for format in [TextureFormat::Rgba8Unorm, TextureFormat::Depth32Float] {
+            for (enabled, downlevel, expected) in [
+                (Features::empty(), webgpu, &[1][..]),
+                (native, webgpu, &[1, 2, 8][..]),
+                (Features::empty(), DownlevelFlags::empty(), &[1, 2, 8][..]),
+            ] {
+                let features = restrict_format_features(format, hardware, enabled, downlevel);
+                assert_eq!(features.flags.supported_sample_counts(), expected);
+            }
+        }
+        let unsupported_format = restrict_format_features(
+            TextureFormat::Depth32FloatStencil8,
+            hardware,
+            native,
+            webgpu,
+        );
+        assert!(unsupported_format.allowed_usages.is_empty());
     }
 }

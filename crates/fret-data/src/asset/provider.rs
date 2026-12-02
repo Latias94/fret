@@ -44,6 +44,10 @@ impl AssetProvider for MemoryAssetProvider {
         &self.roots
     }
 
+    fn supports_scheme(&self, _scheme: &str) -> bool {
+        true
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         match self.roots.resolve(uri) {
             Ok(uri) => match self.assets.get(&uri) {
@@ -201,15 +205,21 @@ impl<A: AssetProvider, B: AssetProvider> CompositeAssetProvider<A, B> {
 }
 
 fn compatible(provider: &dyn AssetProvider, uri: &AssetUri) -> bool {
-    provider
-        .package_roots()
-        .canonicalize(uri)
-        .is_ok_and(|candidate| candidate == *uri)
+    uri.scheme()
+        .is_none_or(|scheme| provider.supports_scheme(scheme))
+        && provider
+            .package_roots()
+            .canonicalize(uri)
+            .is_ok_and(|candidate| candidate == *uri)
 }
 
 impl<A: AssetProvider, B: AssetProvider> AssetProvider for CompositeAssetProvider<A, B> {
     fn package_roots(&self) -> &PackageRoots {
         &self.roots
+    }
+
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.primary.supports_scheme(scheme) || self.fallback.supports_scheme(scheme)
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {
@@ -225,7 +235,7 @@ impl<A: AssetProvider, B: AssetProvider> AssetProvider for CompositeAssetProvide
             Layer::Fallback => &mut self.fallback,
         };
         if !compatible(provider, &uri) {
-            return AssetStatus::Error("asset owner's package roots changed".into());
+            return AssetStatus::Error("asset owner's scheme or package support changed".into());
         }
         owner.publish(provider.fetch(uri.as_str()), &self.revision)
     }

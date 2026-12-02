@@ -1675,7 +1675,7 @@ impl DataStore {
                         return false;
                     }
                     let patched = mount.as_deref()
-                        .and_then(|mount| mount.changes.patch_quad_shorthand(tree, binding.node, &binding.prop, &value))
+                        .and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value))
                         .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));
                     stats.bindings_patched += usize::from(patched);
                     if patched && introduces_material { promoted.push((binding.node, binding.owner)); }

@@ -11,6 +11,7 @@ mod lifecycle;
 pub mod observe;
 pub mod paint;
 mod removals;
+mod resource;
 pub mod semantics;
 mod spatial;
 mod state;
@@ -20,6 +21,7 @@ pub mod tree;
 pub mod value;
 
 pub use eligibility::NodeEligibility;
+pub use fret_render::SurfaceMapping;
 pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, AuthoredEvent, CaptureIntercept, CaptureRule,
     ChangeSource, CommandContext, CommandDescriptor, CommandRegistry, CommitPolicy, ContextTag,
@@ -32,7 +34,8 @@ pub use input::{
     WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
-pub use surface::{SurfaceMapping, UiScalePolicy, UiScaleSnap};
+pub use resource::{ResourceStatus, TextureResolution, TextureResource};
+pub use surface::{UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
     ClipPath, DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter, PseudoChange,

@@ -298,6 +298,7 @@ fn world_glyph_rgss_averages_the_footprint_inside_the_padded_atlas_tile() {
         bounds: stripe_bounds,
         opacity: 1.0,
         blend_mode: fret_render::BlendMode::SrcOver,
+        color_matrix: None,
     });
     isolated.push_icon(&stripe, stripe_bounds, super::RED);
     isolated.push(DrawCmd::PopLayer);

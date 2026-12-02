@@ -7,11 +7,14 @@ use std::{
 };
 
 use crate::{
-    BlendMode, ClipContour, ClipPolygon, ClipShape, Gradient, Icon, PixelSnap, QuadDecoration,
+    BackgroundClip, BlendMode, BorderStyle, BoxShadow, ClipContour, ClipPolygon, ClipShape,
+    ColorMatrix, GradientStop, GradientView, Icon, NineSliceStyle, PixelSnap, QuadDecoration,
+    QuadDecorationView, SpriteRadialFill,
     types::{
         BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
         TextureFit, TextureId, UvRect,
     },
+    visual::GradientData,
 };
 
 static DRAW_LIST_IDS: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +58,41 @@ pub enum GlyphRunSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuadDecorationId(NonZeroU32);
 
+/// Frame-local reference to a layer filter in the same [`DrawList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorMatrixId(NonZeroU32);
+
+#[derive(Debug, Clone, Copy)]
+struct SideRange {
+    start: u32,
+    count: u32,
+}
+
+impl SideRange {
+    fn append<T: Copy>(table: &mut Vec<T>, items: &[T]) -> Self {
+        let start = u32::try_from(table.len()).expect("draw list side table exhausted");
+        let count = u32::try_from(items.len()).expect("draw list side table exhausted");
+        table.extend_from_slice(items);
+        Self { start, count }
+    }
+
+    fn get<T>(self, table: &[T]) -> &[T] {
+        let start = self.start as usize;
+        &table[start..start + self.count as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuadDecorationRecord {
+    ring_width: f32,
+    ring_offset: f32,
+    ring_color: Color,
+    shadows: SideRange,
+    gradient: Option<GradientData<SideRange>>,
+    border_style: BorderStyle,
+    background_clip: BackgroundClip,
+}
+
 /// Additional paint for quads that use borders, rounded corners, shadows, or decorations.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct QuadPaint {
@@ -72,6 +110,8 @@ pub struct TexturePaint {
     pub corners: Corners,
     /// Source texel insets. Divide by `inset_scale` for destination logical borders.
     pub nine_slice: Option<NineSliceInsets>,
+    pub nine_slice_style: NineSliceStyle,
+    pub radial_fill: Option<SpriteRadialFill>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +198,8 @@ pub enum DrawCmd {
         radius: f32,
         /// Fraction of the captured backdrop replaced by the blur.
         opacity: f32,
+        /// Linear RGB saturation of the blurred backdrop. One leaves the color unchanged.
+        saturation: f32,
     },
     /// Pop the most recent clip shape.
     PopClip,
@@ -171,6 +213,7 @@ pub enum DrawCmd {
         opacity: f32,
         blend_mode: BlendMode,
         bounds: Rect,
+        color_matrix: Option<ColorMatrixId>,
     },
     /// Composite the most recent isolated layer once, in paint order.
     PopLayer,
@@ -188,7 +231,10 @@ pub struct DrawList {
     commands: Vec<DrawCmd>,
     glyphs: Vec<PositionedGlyph>,
     icons: Vec<Icon>,
-    decorations: Vec<QuadDecoration>,
+    decorations: Vec<QuadDecorationRecord>,
+    box_shadows: Vec<BoxShadow>,
+    gradient_stops: Vec<GradientStop>,
+    color_matrices: Vec<ColorMatrix>,
     quad_paint: Vec<QuadPaint>,
     texture_paint: Vec<TexturePaintRecord>,
     clip_polygons: Vec<ClipPolygon>,
@@ -236,6 +282,9 @@ impl Clone for DrawList {
             glyphs: self.glyphs.clone(),
             icons: self.icons.clone(),
             decorations: self.decorations.clone(),
+            box_shadows: self.box_shadows.clone(),
+            gradient_stops: self.gradient_stops.clone(),
+            color_matrices: self.color_matrices.clone(),
             quad_paint: self.quad_paint.clone(),
             texture_paint: self.texture_paint.clone(),
             clip_polygons: self.clip_polygons.clone(),
@@ -259,6 +308,9 @@ impl DrawList {
             glyphs: Vec::with_capacity(glyphs),
             icons: Vec::new(),
             decorations: Vec::new(),
+            box_shadows: Vec::new(),
+            gradient_stops: Vec::new(),
+            color_matrices: Vec::new(),
             quad_paint: Vec::new(),
             texture_paint: Vec::new(),
             clip_polygons: Vec::new(),
@@ -288,15 +340,51 @@ impl DrawList {
     }
 
     /// Returns additional paint data for a decorated quad in this frame.
-    pub fn decoration(&self, id: QuadDecorationId) -> Option<&QuadDecoration> {
-        self.decorations.get(id.0.get() as usize - 1)
+    pub fn decoration(&self, id: QuadDecorationId) -> Option<QuadDecorationView<'_>> {
+        let record = self.decorations.get(id.0.get() as usize - 1)?;
+        Some(QuadDecorationView {
+            ring_width: record.ring_width,
+            ring_offset: record.ring_offset,
+            ring_color: record.ring_color,
+            shadows: record.shadows.get(&self.box_shadows),
+            gradient: record
+                .gradient
+                .as_ref()
+                .map(|gradient| gradient.map_stops(|range| range.get(&self.gradient_stops))),
+            border_style: record.border_style,
+            background_clip: record.background_clip,
+        })
     }
 
     /// Stores optional paint data outside the flat commands, retaining capacity between frames.
-    pub fn push_decoration(&mut self, decoration: QuadDecoration) -> QuadDecorationId {
-        let id = push_side_record(&mut self.decorations, decoration);
+    pub fn push_decoration(&mut self, decoration: &QuadDecoration) -> QuadDecorationId {
+        let view = decoration.as_view();
+        let record = QuadDecorationRecord {
+            ring_width: view.ring_width,
+            ring_offset: view.ring_offset,
+            ring_color: view.ring_color,
+            shadows: SideRange::append(&mut self.box_shadows, view.shadows),
+            gradient: view.gradient.map(|gradient| {
+                gradient.map_stops(|stops| SideRange::append(&mut self.gradient_stops, stops))
+            }),
+            border_style: view.border_style,
+            background_clip: view.background_clip,
+        };
+        let id = push_side_record(&mut self.decorations, record);
         self.bump_revision();
         QuadDecorationId(id)
+    }
+
+    /// Returns the filter referenced by an isolated layer.
+    pub fn color_matrix(&self, id: ColorMatrixId) -> Option<&ColorMatrix> {
+        self.color_matrices.get(id.0.get() as usize - 1)
+    }
+
+    /// Stores a filter outside the compact command stream.
+    pub fn push_color_matrix(&mut self, matrix: ColorMatrix) -> ColorMatrixId {
+        let id = push_side_record(&mut self.color_matrices, matrix);
+        self.bump_revision();
+        ColorMatrixId(id)
     }
 
     pub fn quad_paint(&self, id: QuadPaintId) -> Option<&QuadPaint> {
@@ -418,7 +506,7 @@ impl DrawList {
         let paint = self.store_texture_paint(
             TexturePaint {
                 corners,
-                nine_slice: None,
+                ..Default::default()
             },
             TextureFit::Fill,
         );
@@ -544,6 +632,9 @@ impl DrawList {
         self.glyphs.clear();
         self.icons.clear();
         self.decorations.clear();
+        self.box_shadows.clear();
+        self.gradient_stops.clear();
+        self.color_matrices.clear();
         self.quad_paint.clear();
         self.texture_paint.clear();
         self.clip_polygons.clear();
@@ -608,6 +699,13 @@ impl DrawList {
                         if let Some(insets) = paint.nine_slice {
                             hash.write(bytemuck::bytes_of(&insets));
                         }
+                        paint.nine_slice_style.hash(&mut hash);
+                        paint.radial_fill.is_some().hash(&mut hash);
+                        if let Some(fill) = paint.radial_fill {
+                            fill.amount.to_bits().hash(&mut hash);
+                            fill.start_angle.to_bits().hash(&mut hash);
+                            fill.clockwise.hash(&mut hash);
+                        }
                     }
                 }
                 DrawCmd::GlyphRun {
@@ -669,20 +767,27 @@ impl DrawList {
                     corners,
                     radius,
                     opacity,
+                    saturation,
                 } => {
                     hash.write(bytemuck::bytes_of(bounds));
                     hash.write(bytemuck::bytes_of(corners));
                     radius.to_bits().hash(&mut hash);
                     opacity.to_bits().hash(&mut hash);
+                    saturation.to_bits().hash(&mut hash);
                 }
                 DrawCmd::PushLayer {
                     opacity,
                     blend_mode,
                     bounds,
+                    color_matrix,
                 } => {
                     opacity.to_bits().hash(&mut hash);
                     blend_mode.hash(&mut hash);
                     hash.write(bytemuck::bytes_of(bounds));
+                    color_matrix.is_some().hash(&mut hash);
+                    if let Some(matrix) = color_matrix.and_then(|id| self.color_matrix(id)) {
+                        hash.write(bytemuck::bytes_of(&matrix.rows));
+                    }
                 }
                 DrawCmd::RenderSlot { id, bounds } => {
                     id.hash(&mut hash);
@@ -817,14 +922,14 @@ impl DrawList {
     }
 }
 
-fn hash_decoration(hash: &mut DefaultHasher, decoration: &QuadDecoration) {
+fn hash_decoration(hash: &mut DefaultHasher, decoration: QuadDecorationView<'_>) {
     hash.write(bytemuck::bytes_of(&decoration.ring_color));
     decoration.ring_width.to_bits().hash(hash);
     decoration.ring_offset.to_bits().hash(hash);
     decoration.border_style.hash(hash);
     decoration.background_clip.hash(hash);
     decoration.shadows.len().hash(hash);
-    for shadow in &decoration.shadows {
+    for shadow in decoration.shadows {
         hash.write(bytemuck::cast_slice(&shadow.offset));
         shadow.blur.to_bits().hash(hash);
         shadow.spread.to_bits().hash(hash);
@@ -835,12 +940,12 @@ fn hash_decoration(hash: &mut DefaultHasher, decoration: &QuadDecoration) {
     if let Some(gradient) = &decoration.gradient {
         std::mem::discriminant(gradient).hash(hash);
         match gradient {
-            Gradient::Linear { angle, .. } => angle.to_bits().hash(hash),
-            Gradient::Radial { center, radius, .. } => {
+            GradientView::Linear { angle, .. } => angle.to_bits().hash(hash),
+            GradientView::Radial { center, radius, .. } => {
                 hash.write(bytemuck::cast_slice(center));
                 hash.write(bytemuck::cast_slice(radius));
             }
-            Gradient::Conic {
+            GradientView::Conic {
                 center,
                 start_angle,
                 ..
@@ -874,7 +979,7 @@ fn hash_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackgroundClip, BoxShadow, GradientColorSpace, GradientStop, types::GlyphKey};
+    use crate::{Gradient, GradientColorSpace, types::GlyphKey};
 
     #[test]
     fn polygon_clips_resolve_cloned_and_clear_reuses_their_table() {
@@ -969,6 +1074,7 @@ mod tests {
                 opacity: 0.75,
                 blend_mode,
                 bounds: Rect::new(0.0, 0.0, 4.0, 4.0),
+                color_matrix: None,
             });
             list.push(DrawCmd::PopLayer);
             assert!(list.is_balanced());
@@ -1057,12 +1163,12 @@ mod tests {
             }),
             ..QuadDecoration::default()
         };
-        let id = list.push_decoration(decoration.clone());
+        let id = list.push_decoration(&decoration);
         quad(&mut list, id);
         let old = list.clone();
         list.clear();
         assert_eq!(list.decoration(id), None);
-        assert_eq!(old.decoration(id), Some(&decoration));
+        assert_eq!(old.decoration(id), Some(decoration.as_view()));
 
         let mut reordered = decoration.clone();
         reordered.shadows.swap(0, 1);
@@ -1078,12 +1184,56 @@ mod tests {
         };
         for variant in [reordered, outer, gradient, padding_box] {
             list.clear();
-            let now = list.push_decoration(variant);
+            let now = list.push_decoration(&variant);
             assert_eq!(id, now);
             quad(&mut list, now);
             assert_eq!(old.commands(), list.commands());
             assert_ne!(old.fingerprint(), list.fingerprint());
         }
+    }
+
+    #[test]
+    fn frame_reuses_flat_decoration_ranges_and_matrix_ids() {
+        let decoration = QuadDecoration {
+            shadows: (0..5).map(|_| BoxShadow::default()).collect(),
+            gradient: Some(Gradient::Linear {
+                angle: 0.0,
+                stops: (0..6)
+                    .map(|offset| GradientStop {
+                        offset: offset as f32 / 5.0,
+                        color: Color::WHITE,
+                    })
+                    .collect(),
+                color_space: GradientColorSpace::Linear,
+            }),
+            ..Default::default()
+        };
+        let mut list = DrawList::new();
+        let first = list.push_decoration(&decoration);
+        let next = list.push_decoration(&decoration);
+        let matrix = ColorMatrix::brightness(1.2);
+        let filter = list.push_color_matrix(matrix);
+        let capacities = |list: &DrawList| {
+            [
+                list.decorations.capacity(),
+                list.box_shadows.capacity(),
+                list.gradient_stops.capacity(),
+                list.color_matrices.capacity(),
+            ]
+        };
+        let warmed = capacities(&list);
+        let view = list.decoration(next).unwrap();
+        assert!(std::ptr::eq(view.shadows, &list.box_shadows[5..10]));
+        let gradient = view.gradient.unwrap();
+        assert!(std::ptr::eq(gradient.stops(), &list.gradient_stops[6..12]));
+        list.clear();
+        assert_eq!(list.decoration(first), None);
+        assert_eq!(list.color_matrix(filter), None);
+        assert_eq!(list.push_decoration(&decoration), first);
+        assert_eq!(list.push_decoration(&decoration), next);
+        assert_eq!(list.push_color_matrix(matrix), filter);
+        assert_eq!(list.color_matrix(filter), Some(&matrix));
+        assert_eq!(capacities(&list), warmed);
     }
 
     #[test]

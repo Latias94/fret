@@ -3,6 +3,7 @@ use std::{
     num::NonZeroU32,
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
+    time::Duration,
 };
 
 use fret_render::{BoxShadow, Color, QuadDecoration};
@@ -91,6 +92,7 @@ records! {
     pub(crate) struct MotionState {
         reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId>,
         marker_after: Option<NodeId>,
+        pub(crate) text_effect_time: Duration,
         pub(crate) flips: flip::LayoutTransitions,
     }
 }
@@ -791,11 +793,14 @@ impl NodeMotion {
 impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
+        /// Elapsed seconds sampled by text effects. Time advances while visible effects are active.
+        pub fn text_effect_time(&self) -> f32 = self.motion.text_effect_time.as_secs_f32();
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
         pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
             || self.has_submenu_hover_work()
             || self.keymap_needs_frame()
+            || self.has_text_effect_work()
             || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
             || self.motion.flips.running() || self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
@@ -806,6 +811,7 @@ impl UiTree {
             if update(&mut self.motion.reduced, reduced) {
                 self.motion.preference_revision = crate::tree::next_identity();
                 if let Some(id) = self.focused() { self.reset_caret_blink(id); }
+                self.invalidate_visible_text_effects(false);
                 let _ = self.tick_animations(0.0);
             }
         };
@@ -1338,7 +1344,24 @@ impl UiTree {
             self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
         }
         self.reconcile_active_pointer_hover();
-        busy | self.tick_all_tooltips(dt) | self.tick_keymap(dt)
+        busy | self.tick_all_tooltips(dt) | self.tick_keymap(dt) | self.tick_text_effects(dt)
+    }
+
+    fn tick_text_effects(&mut self, delta_seconds: f32) -> bool {
+        if self.reduced_motion() || self.text_effect_nodes.is_empty() {
+            return false;
+        }
+        let Ok(delta) = Duration::try_from_secs_f32(delta_seconds) else {
+            return self.has_text_effect_work();
+        };
+        if delta.is_zero() {
+            return self.has_text_effect_work();
+        }
+        if !self.invalidate_visible_text_effects(true) {
+            return false;
+        }
+        self.motion.text_effect_time = self.motion.text_effect_time.saturating_add(delta);
+        true
     }
     fn apply_motion(
         &mut self,

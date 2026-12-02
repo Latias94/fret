@@ -168,13 +168,26 @@ pub(crate) fn texture_binding(
 /// Addressing and filtering for a registered 2D texture view.
 /// Defaults to clamp-to-edge and nearest filtering. `ClampToBorder` requires the
 /// corresponding optional wgpu device feature.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureSamplerDesc {
     pub address_mode_u: wgpu::AddressMode,
     pub address_mode_v: wgpu::AddressMode,
     pub mag_filter: wgpu::FilterMode,
     pub min_filter: wgpu::FilterMode,
     pub mipmap_filter: wgpu::MipmapFilterMode,
+    /// Values above one require linear minification, magnification, and mip filtering.
+    /// Requests are clamped to `1..=16` and fall back to one when unsupported.
+    pub anisotropy_clamp: u16,
+}
+
+impl Default for TextureSamplerDesc {
+    fn default() -> Self {
+        Self {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Self::LINEAR
+        }
+    }
 }
 
 impl TextureSamplerDesc {
@@ -185,7 +198,21 @@ impl TextureSamplerDesc {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        anisotropy_clamp: 1,
     };
+
+    pub(super) fn normalized(mut self, anisotropic_filtering: bool) -> Self {
+        self.anisotropy_clamp = if anisotropic_filtering
+            && self.mag_filter == wgpu::FilterMode::Linear
+            && self.min_filter == wgpu::FilterMode::Linear
+            && self.mipmap_filter == wgpu::MipmapFilterMode::Linear
+        {
+            self.anisotropy_clamp.clamp(1, 16)
+        } else {
+            1
+        };
+        self
+    }
 
     pub(super) fn create(self, device: &wgpu::Device) -> wgpu::Sampler {
         device.create_sampler(&wgpu::SamplerDescriptor {
@@ -195,8 +222,57 @@ impl TextureSamplerDesc {
             mag_filter: self.mag_filter,
             min_filter: self.min_filter,
             mipmap_filter: self.mipmap_filter,
+            anisotropy_clamp: self.anisotropy_clamp,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::TextureSamplerDesc;
+
+    #[test]
+    fn anisotropy_is_clamped_without_changing_filters() {
+        let trilinear = TextureSamplerDesc {
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..TextureSamplerDesc::LINEAR
+        };
+        for (requested, expected) in [(0, 1), (1, 1), (8, 8), (u16::MAX, 16)] {
+            let sampler = TextureSamplerDesc {
+                anisotropy_clamp: requested,
+                ..trilinear
+            };
+            assert_eq!(
+                sampler.normalized(true),
+                TextureSamplerDesc {
+                    anisotropy_clamp: expected,
+                    ..trilinear
+                }
+            );
+            assert_eq!(sampler.normalized(false), trilinear);
+        }
+        assert_eq!(TextureSamplerDesc::default().anisotropy_clamp, 1);
+        for sampler in [
+            TextureSamplerDesc::LINEAR,
+            TextureSamplerDesc {
+                min_filter: wgpu::FilterMode::Nearest,
+                ..trilinear
+            },
+            TextureSamplerDesc {
+                mag_filter: wgpu::FilterMode::Nearest,
+                ..trilinear
+            },
+        ] {
+            assert_eq!(
+                TextureSamplerDesc {
+                    anisotropy_clamp: 8,
+                    ..sampler
+                }
+                .normalized(true),
+                sampler
+            );
+        }
     }
 }
 

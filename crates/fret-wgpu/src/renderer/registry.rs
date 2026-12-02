@@ -24,10 +24,13 @@ impl WgpuUiRenderer {
     }
 
     pub(super) fn create_texture_binding(&mut self, desc: ExternalTextureDesc) -> TextureBinding {
+        let sampler = desc
+            .sampler
+            .normalized(self.capabilities.anisotropic_filtering);
         let sampler = self
             .samplers
-            .entry(desc.sampler)
-            .or_insert_with(|| desc.sampler.create(&self.device));
+            .entry(sampler)
+            .or_insert_with(|| sampler.create(&self.device));
         TextureBinding {
             group: texture_binding(&self.device, &self.textures_layout, sampler, &desc.view),
             owner: desc.owner,
@@ -163,7 +166,7 @@ impl WgpuUiRenderer {
         self.pipelines
             .retain(|key, _| self.pipeline_owners.contains_key(key));
         self.layer_pipelines
-            .retain(|(key, _), _| self.pipeline_owners.contains_key(key));
+            .retain(|(key, _, _), _| self.pipeline_owners.contains_key(key));
         if let Some(backdrop) = &mut self.backdrop_pipelines {
             backdrop.retain_targets(|key| self.pipeline_owners.contains_key(key));
         }

@@ -129,13 +129,7 @@ impl UiTree {
                         .is_some_and(|hover| hover.layer == menu && hover.is_active())
             })
             || self.surface_mapping(surface).is_some_and(|mapping| {
-                mapping.has_letterbox()
-                    && !mapping
-                        .viewport()
-                        .size
-                        .into_iter()
-                        .zip(point)
-                        .all(|(extent, coord)| (0.0..extent).contains(&coord))
+                mapping.has_letterbox() && !mapping.contains_logical_point(point)
             })
         {
             return None;

@@ -428,7 +428,7 @@ fn template_lengths_and_live_aspect_ratio_reset_use_the_same_style_contract() {
 #[test]
 fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     use fret_core::paint::{PaintCache, extract_draw_list};
-    use fret_render::{BackgroundClip, BorderStyle, Color, DrawCmd, DrawList, Gradient};
+    use fret_render::{BackgroundClip, BorderStyle, Color, DrawCmd, DrawList};
     let source = parse_blueprint(
         r##"
         style ".field" {
@@ -482,7 +482,7 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     assert_eq!(decoration.border_style, BorderStyle::Dashed);
     assert_eq!(decoration.background_clip, BackgroundClip::PaddingBox);
     assert_eq!(decoration.ring_width, 0.0);
-    let [outer, inset] = decoration.shadows.as_slice() else {
+    let [outer, inset] = decoration.shadows else {
         panic!("expected two shadows")
     };
     assert_eq!(
@@ -495,7 +495,7 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     );
     assert_eq!(inset.color, Color::from_srgb8(255, 255, 255, 64));
     assert!(
-        matches!(&decoration.gradient, Some(Gradient::Linear { angle, stops, .. })
+        matches!(&decoration.gradient, Some(fret_render::GradientView::Linear { angle, stops, .. })
         if *angle == 1.5 && stops[1].color == Color::from_srgb8(64, 64, 64, 255))
     );
     tree.set_pseudo_state(id, PseudoState::INVALID, true);

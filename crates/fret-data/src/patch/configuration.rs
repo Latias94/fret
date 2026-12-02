@@ -6,17 +6,84 @@ use fret_core::behaviors::{
 };
 use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
-use fret_core::{ActionId, EventKind, NodeId, UiTree};
+use fret_core::{ActionId, EventKind, NodeId, NodeKind, TextureResource, UiTree};
 use fret_render::Color;
 use smol_str::SmolStr;
 
 use super::reconcile::ActiveProps;
 use super::semantics::LinkIndex;
 use super::style::find_prop;
-use super::{CompiledModule, EventActions, Property};
+use super::{CompiledModule, EventActions, MountedNode, Property};
+use crate::asset::{texture_id, texture_resolution};
 use crate::blueprint::{SourceSpan, SpanCheck, invalid};
 use crate::sandbox::Checked;
+use crate::store::MountToken;
 use crate::{DataStore, UiValue};
+
+pub(super) fn sync_texture_resource(
+    tree: &mut UiTree,
+    store: &DataStore,
+    id: NodeId,
+    node: &MountedNode,
+    mount: MountToken,
+) {
+    if !matches!(
+        tree.kind(id),
+        Some(NodeKind::Sprite { .. } | NodeKind::Viewport { .. })
+    ) {
+        return;
+    }
+    let Some(changes) = store.mount_changes(mount) else {
+        return;
+    };
+    let resolution = node
+        .asset_binding(store, "texture")
+        .map(|_| texture_resolution(changes.prop(id, "texture")));
+    let resource = TextureResource {
+        resolution,
+        fallback_texture: changes.prop(id, "fallback-texture").and_then(texture_id),
+        fallback_color: changes.prop(id, "fallback-color").and_then(resource_color),
+    };
+    let _ = tree.set_texture_resource(id, resource);
+}
+
+pub(super) fn patch_texture_resource_binding(
+    tree: &mut UiTree,
+    id: NodeId,
+    name: &str,
+    value: &UiValue,
+) -> Option<bool> {
+    if !matches!(name, "texture" | "fallback-texture" | "fallback-color")
+        || !matches!(
+            tree.kind(id),
+            Some(NodeKind::Sprite { .. } | NodeKind::Viewport { .. })
+        )
+    {
+        return None;
+    }
+    let mut resource = tree.texture_resource(id).copied().unwrap_or_default();
+    match name {
+        "texture" if resource.resolution.is_some() => {
+            resource.resolution = Some(texture_resolution(Some(value)));
+        }
+        "fallback-texture" => resource.fallback_texture = texture_id(value),
+        "fallback-color" => resource.fallback_color = resource_color(value),
+        _ => return None,
+    }
+    let kind_changed = name == "texture"
+        && tree
+            .node_mut(id)
+            .is_ok_and(|mut node| node.apply_property(name, value));
+    let resource_changed = tree.set_texture_resource(id, resource).unwrap_or(false);
+    Some(kind_changed || resource_changed)
+}
+
+fn resource_color(value: &UiValue) -> Option<Color> {
+    match *value {
+        UiValue::Color(color) => Some(color),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct EventConfig {

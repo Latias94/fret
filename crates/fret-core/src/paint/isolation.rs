@@ -204,6 +204,17 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) ->
         None
     };
     // Text uses its layout box. The renderer accounts for rasterized glyph extents.
+    let texture = |direct, rect| {
+        if tree.texture_for_paint(id, direct).is_some() {
+            (style.visual.tint.a > 0.0).then_some(rect).flatten()
+        } else {
+            tree.texture_resource(id)
+                .and_then(|resource| resource.fallback_color)
+                .filter(|color| color.a > 0.0)
+                .map(|_| bounds)
+        }
+        .and_then(|rect| project(snap(rect)))
+    };
     let content = match &tree.kinds[id] {
         NodeKind::Text(text)
             if style.visual.text_color.a > 0.0
@@ -215,13 +226,10 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) ->
         NodeKind::Icon(icon) if !icon.paths().is_empty() && style.visual.text_color.a > 0.0 => {
             icon_paint_bounds(tree, id, icon, world)
         }
-        NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => project(snap(bounds)),
+        NodeKind::Sprite { texture: id, .. } => texture(Some(*id), Some(bounds)),
         NodeKind::Viewport {
-            texture: Some(texture),
-            ..
-        } if texture.0 != 0 && style.visual.tint.a > 0.0 => tree
-            .viewport_paint_rect(id, bounds)
-            .and_then(|rect| project(snap(rect))),
+            texture: direct, ..
+        } => texture(*direct, tree.viewport_paint_rect(id, bounds)),
         NodeKind::RenderSlot { .. } => project(bounds),
         NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => project(bounds),
         _ => None,

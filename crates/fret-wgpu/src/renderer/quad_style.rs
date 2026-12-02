@@ -1,6 +1,6 @@
 use fret_render::{
-    BackgroundClip, BorderStyle, BorderWidths, BoxShadow, Color, Corners, Gradient,
-    GradientColorSpace, GradientStop, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecoration, Rect,
+    BackgroundClip, BorderStyle, BorderWidths, BoxShadow, Color, Corners, GradientColorSpace,
+    GradientStop, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecorationView, Rect,
 };
 
 use super::instances::{QuadContour, Word, unit_opacity};
@@ -96,7 +96,7 @@ pub(super) fn pack_quad_style(
     border_width: BorderWidths,
     corners: Corners,
     opacity: f32,
-    decoration: Option<(&QuadDecoration, bool, Option<f32>)>,
+    decoration: Option<(QuadDecorationView<'_>, bool, Option<f32>)>,
     projected: bool,
 ) -> PackedQuadStyle<'_> {
     let opacity = unit_opacity(opacity);
@@ -147,7 +147,6 @@ pub(super) fn pack_quad_style(
                 * PADDING_BOX_CLIP_FLAG);
         let gradient = decoration
             .gradient
-            .as_ref()
             .filter(|gradient| !gradient.stops().is_empty());
         if features != 0 || ring_width > 0.0 || !shadows.is_empty() || gradient.is_some() {
             extra = Some(PackedDecoration {
@@ -183,7 +182,7 @@ pub(super) struct PackedDecoration<'a> {
     ring_offset: f32,
     features: u32,
     shadows: &'a [BoxShadow],
-    gradient: Option<&'a Gradient>,
+    gradient: Option<GradientView<'a>>,
 }
 
 impl PackedDecoration<'_> {
@@ -221,7 +220,7 @@ impl PackedDecoration<'_> {
     }
 }
 
-fn write_gradient(words: &mut Vec<Word>, gradient: &Gradient) -> u32 {
+fn write_gradient(words: &mut Vec<Word>, gradient: GradientView<'_>) -> u32 {
     let center_coord = |value: f32| {
         if value.is_finite() {
             finite_length(value)
@@ -229,12 +228,12 @@ fn write_gradient(words: &mut Vec<Word>, gradient: &Gradient) -> u32 {
             0.5
         }
     };
-    let (kind, params) = match *gradient {
-        Gradient::Linear { angle, .. } => {
+    let (kind, params) = match gradient {
+        GradientView::Linear { angle, .. } => {
             let (sin, cos) = finite_length(angle).sin_cos();
             (1, [cos, sin, 0.0, 0.0])
         }
-        Gradient::Radial { center, radius, .. } => {
+        GradientView::Radial { center, radius, .. } => {
             let [cx, cy] = center.map(center_coord);
             let [rx, ry] = radius.map(|value| {
                 if value.is_finite() {
@@ -245,7 +244,7 @@ fn write_gradient(words: &mut Vec<Word>, gradient: &Gradient) -> u32 {
             });
             (2, [cx, cy, rx, ry])
         }
-        Gradient::Conic {
+        GradientView::Conic {
             center,
             start_angle,
             ..
@@ -343,6 +342,7 @@ fn premultiplied(color: Color) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fret_render::{Gradient, QuadDecoration};
 
     fn words_for(decoration: &QuadDecoration) -> Vec<Word> {
         let mut words = Vec::new();
@@ -351,7 +351,7 @@ mod tests {
             BorderWidths::all(2.0),
             Corners::default(),
             1.0,
-            Some((decoration, true, None)),
+            Some((decoration.as_view(), true, None)),
             false,
         )
         .decoration
@@ -488,7 +488,7 @@ mod tests {
                 BorderWidths::default(),
                 Corners::default(),
                 1.0,
-                Some((decoration, true, None)),
+                Some((decoration.as_view(), true, None)),
                 false,
             )
         }
@@ -520,7 +520,7 @@ mod tests {
                 BorderWidths::default(),
                 Corners::default(),
                 1.0,
-                Some((&decoration, true, scale)),
+                Some((decoration.as_view(), true, scale)),
                 false,
             );
             let ring = style.has_ring();

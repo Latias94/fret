@@ -3,17 +3,22 @@
 mod bidi;
 mod cache;
 mod edit;
+mod effect;
 mod geometry;
 mod gestures;
 mod history;
 mod ime;
+mod reveal;
 mod semantics;
 mod style;
 mod typography;
+mod whitespace;
 
 pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
+pub use effect::TextEffect;
 pub use geometry::Caret;
 pub use ime::{ImePurpose, ImeQuery, Utf16Range};
+pub use reveal::VisibleCharsMode;
 pub use semantics::SemanticTextRun;
 pub use style::{
     FontFeatureSettings, FontVariationSettings, TextDecoration, TextDecorationLine, TextShadow,
@@ -36,9 +41,9 @@ use gestures::SelectionGesture;
 pub use parley::fontique::Blob;
 pub use parley::{
     Affinity, Alignment, FontData, FontStyle, FontWeight, GenericFamily, InlineBox, InlineBoxKind,
-    LineHeight, VerticalAlign,
+    LineHeight, OverflowWrap, VerticalAlign, WordBreak,
 };
-pub use typography::TextOverflow;
+pub use typography::{TextOverflow, WhiteSpace};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FirstLine {
@@ -58,6 +63,8 @@ records! {
     pub struct TextSpan {
         pub range: Range<usize>, pub color: Option<Color>, pub weight: Option<FontWeight>, pub size: Option<f32>,
         pub underline: bool, pub strikethrough: bool, pub overline: bool, pub decoration_color: Option<Color>,
+        pub font_family: Option<SmolStr>, pub font_style: Option<FontStyle>,
+        pub background_color: Option<Color>, pub link_id: Option<SmolStr>,
     }
     #[derive(Clone, Default, PartialEq)]
     /// In-flow inline boxes occupy a U+FFFC at their UTF-8 byte index.
@@ -98,6 +105,7 @@ struct Brush {
     color: Option<Color>,
     overline: bool,
     decoration_color: Option<Color>,
+    background_color: Option<Color>,
 }
 
 impl Brush {
@@ -178,10 +186,17 @@ text_styles! {
         },
     font_weight: FontWeight = FontWeight::NORMAL; "font-weight" => FontWeight::new(value.pixel_scalar()?),
     font_style: FontStyle = FontStyle::Normal; "font-style" => style::font_style(value)?,
+    /// Width ratio, where 1.0 is normal.
+    font_width: f32 = 1.0; "font-width" => typography::font_width(value)?,
     /// Native font metrics by default. A numeric property specifies logical pixels.
     line_height: LineHeight = LineHeight::NORMAL; "line-height" => typography::line_height(value)?,
     /// Extra space between characters, in logical pixels. Negative values tighten spacing.
     letter_spacing: f32 = 0.0; "letter-spacing" => match value.as_str() {
+        Some("normal") => 0.0,
+        _ => value.pixel_scalar()?,
+    },
+    /// Extra space between words, in logical pixels.
+    word_spacing: f32 = 0.0; "word-spacing" => match value.as_str() {
         Some("normal") => 0.0,
         _ => value.pixel_scalar()?,
     },
@@ -202,7 +217,23 @@ text_styles! {
     stroke: Option<TextStroke> = None,
     decoration: TextDecoration = TextDecoration::default(),
     text_overflow: TextOverflow = TextOverflow::Clip; "text-overflow" =>
-        parse_enum!(value, TextOverflow, "clip" => Clip, "ellipsis" => Ellipsis),
+        parse_enum!(value, TextOverflow, "clip" => Clip, "ellipsis" => Ellipsis, "middle-ellipsis" => MiddleEllipsis),
+    overflow_wrap: OverflowWrap = OverflowWrap::Normal; "overflow-wrap" =>
+        parse_enum!(value, OverflowWrap, "normal" => Normal, "anywhere" => Anywhere, "break-word" => BreakWord),
+    word_break: WordBreak = WordBreak::Normal; "word-break" =>
+        parse_enum!(value, WordBreak, "normal" => Normal, "break-all" => BreakAll, "keep-all" => KeepAll),
+    white_space: WhiteSpace = WhiteSpace::PreWrap; "white-space" =>
+        parse_enum!(value, WhiteSpace, "normal" => Normal, "nowrap" => NoWrap, "pre" => Pre, "pre-wrap" => PreWrap, "pre-line" => PreLine),
+    caret_color: Option<Color> = None; "caret-color" => Some(value.as_color()?),
+    selection_color: Option<Color> = None; "selection-color" => Some(value.as_color()?),
+    placeholder_color: Option<Color> = None; "placeholder-color" => Some(value.as_color()?),
+    visible_chars: Option<u32> = None; "visible-chars" => reveal::visible_chars(value)?,
+    visible_ratio: Option<f32> = None; "visible-ratio" =>
+        Some(value.pixel_scalar().filter(|ratio| (0.0..=1.0).contains(ratio))?),
+    visible_chars_mode: VisibleCharsMode = VisibleCharsMode::AfterShaping; "visible-chars-mode" =>
+        parse_enum!(value, VisibleCharsMode, "after-shaping" => AfterShaping, "before-shaping" => BeforeShaping),
+    /// Paint-only glyph motion or coloring driven by `UiTree::tick_animations`.
+    text_effect: Option<TextEffect> = None,
     /// Limits measured height and display lines. Editable and selectable text can scroll through
     /// the full layout, which also supplies accessibility text.
     max_lines: Option<NonZeroU32> = None; "max-lines" => typography::max_lines(value)?,
@@ -228,6 +259,11 @@ impl TextStyle {
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool =
             self.update_property(name, value).is_some();
         pub(crate) fn defaulted(style: Option<&Self>) -> &Self = style.unwrap_or(&DEFAULT_TEXT_STYLE);
+    }
+
+    pub(crate) fn layout_equivalent(&self, other: &Self) -> bool {
+        self.font_size == other.font_size
+            && self.resolved(0.0).for_measurement() == other.resolved(0.0).for_measurement()
     }
 
     /// Resolves shaping inputs against the layout direction, root locale, and root font size.
@@ -256,13 +292,44 @@ impl TextStyle {
 }
 
 impl ResolvedTextStyle<'_> {
+    fn wraps(self) -> bool {
+        self.wrap && self.white_space.wraps()
+    }
+
     fn normalized(mut self, scale: f32) -> (Self, f32) {
         self.font_size = positive_or(self.font_size, 0.0);
+        self.font_width = positive_or(self.font_width, 1.0);
         self.line_height = typography::normalize_line_height(self.line_height);
         if !self.letter_spacing.is_finite() {
             self.letter_spacing = 0.0;
         }
+        if !self.word_spacing.is_finite() {
+            self.word_spacing = 0.0;
+        }
+        self = self.for_measurement();
+        self.visible_chars = None;
+        self.visible_ratio = None;
+        self.visible_chars_mode = VisibleCharsMode::AfterShaping;
         (self, positive_or(scale, 1.0))
+    }
+
+    fn for_measurement(mut self) -> Self {
+        self.caret_color = None;
+        self.selection_color = None;
+        self.placeholder_color = None;
+        self.text_effect = None;
+        if self.visible_chars_mode == VisibleCharsMode::AfterShaping {
+            self.visible_chars = None;
+            self.visible_ratio = None;
+        }
+        if self.visible_chars.is_none() && self.visible_ratio.is_none() {
+            self.visible_chars_mode = VisibleCharsMode::AfterShaping;
+        }
+        self
+    }
+
+    fn reveal_limit(self, text: &str) -> Option<usize> {
+        reveal::byte_limit(text, self.visible_chars, self.visible_ratio)
     }
 }
 
@@ -275,6 +342,14 @@ records! {
         pub submit_on_primary_enter: bool,
         pub clear_on_escape: bool,
         pub mask: char,
+        pub select_all_on_focus: bool,
+        pub deselect_on_focus_loss: bool,
+        /// Maximum number of Unicode scalar values after a user replacement.
+        pub max_length: Option<usize>,
+        pub middle_mouse_paste: bool,
+        /// Time between caret visibility changes. `None` or zero keeps the caret solid.
+        pub caret_blink_interval_ms: Option<u32>,
+        pub ime_purpose: ImePurpose,
     }
     #[derive()]
     struct Composition { marked: Range<usize>, replaced: String, selection: history::EditSelection }
@@ -296,6 +371,12 @@ impl Default for TextEditConfig {
             submit_on_primary_enter: false,
             clear_on_escape: false,
             mask: '●',
+            select_all_on_focus: false,
+            deselect_on_focus_loss: true,
+            max_length: None,
+            middle_mouse_paste: false,
+            caret_blink_interval_ms: Some(530),
+            ime_purpose: ImePurpose::Normal,
         }
     }
 }

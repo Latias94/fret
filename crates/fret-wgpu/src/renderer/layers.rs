@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use fret_render::{BlendMode, Color as UiColor, ColorTransfer, Rect, UvRect};
+use fret_render::{
+    BlendMode, Color as UiColor, ColorMatrix, ColorMatrixId, ColorTransfer, DrawList, Rect, UvRect,
+};
 use wgpu::{Color, LoadOp, TextureUsages as Usage};
 
 use super::instances::{ImageInstance, unit_opacity};
@@ -142,12 +144,13 @@ pub(super) struct LayerDraw {
     end_instance: usize,
     bounds: Option<Bounds>,
     has_content: bool,
-    mask_clip: Option<u32>,
+    composite_clip: Option<u32>,
     pub(super) opacity: f32,
     backing: Option<wgpu::Extent3d>,
     has_backdrop: bool,
     needs_parent_scene: bool,
     pub(super) blend_mode: BlendMode,
+    color_matrix: Option<ColorMatrixId>,
     pub(super) pixels: Option<PixelRegion>,
     pub(super) batches: Range<usize>,
 }
@@ -155,6 +158,10 @@ pub(super) struct LayerDraw {
 impl LayerDraw {
     pub(super) fn uses_parent_scene(&self) -> bool {
         self.needs_parent_scene
+    }
+
+    pub(super) fn is_filtered(&self) -> bool {
+        self.color_matrix.is_some()
     }
 }
 
@@ -244,7 +251,7 @@ mod geometry_tests {
         for is_empty in [false, true] {
             let mut geometry = Geometry::default();
             geometry.transforms.push(IDENTITY);
-            geometry.push_layer(1.0, BlendMode::SrcOver, hint, root, 0);
+            geometry.push_layer(1.0, BlendMode::SrcOver, hint, root, 0, None);
             geometry.emit_pending_layer_composites();
             geometry.layers.include(Bounds::from_rect(hint));
             geometry.push_layer(
@@ -253,6 +260,7 @@ mod geometry_tests {
                 mask_hint,
                 root,
                 0,
+                None,
             );
             if !is_empty {
                 geometry.emit_pending_layer_composites();
@@ -263,7 +271,9 @@ mod geometry_tests {
                 .layers
                 .include(Bounds::from_rect(Rect::new(30.0, 30.0, 4.0, 4.0)));
             geometry.pop_layer().unwrap();
-            geometry.finalize_layers(1.0, [100; 2], 100, None);
+            geometry
+                .finalize_layers(&DrawList::default(), 1.0, [100; 2], 100, None)
+                .unwrap();
             let mask = &geometry.layers.draws[1];
             assert_eq!(geometry.layers.draws[0].pixels, Some(parent_pixels));
             assert_eq!(mask.pixels, Some(parent_pixels));
@@ -288,9 +298,12 @@ mod geometry_tests {
             Rect::new(10.0, 10.0, 30.0, 15.0),
             clip,
             0,
+            None,
         );
         geometry.pop_layer().unwrap();
-        geometry.finalize_layers(1.0, [100; 2], 100, None);
+        geometry
+            .finalize_layers(&DrawList::default(), 1.0, [100; 2], 100, None)
+            .unwrap();
         assert_eq!(
             geometry.layers.draws[0].pixels,
             Some(PixelRegion {
@@ -314,9 +327,12 @@ mod geometry_tests {
             Rect::new(101.0, 5.0, 20.0, 16.0),
             root,
             1,
+            None,
         );
         geometry.pop_layer().unwrap();
-        geometry.finalize_layers(1.0, [128; 2], 128, None);
+        geometry
+            .finalize_layers(&DrawList::default(), 1.0, [128; 2], 128, None)
+            .unwrap();
         assert_eq!(geometry.layers.active_count, 0);
         assert_eq!(geometry.layers.draws[0].pixels, None);
     }
@@ -327,13 +343,15 @@ mod geometry_tests {
         geometry.transforms.push(IDENTITY);
         let bounds = Rect::new(10.0, 10.0, 20.0, 20.0);
         let clip = ClipState::new(Bounds::from_rect(bounds));
-        geometry.push_layer(1.0, BlendMode::SrcOver, bounds, clip, 0);
-        geometry.push_layer(1.0, BlendMode::DstIn, bounds, clip, 0);
+        geometry.push_layer(1.0, BlendMode::SrcOver, bounds, clip, 0, None);
+        geometry.push_layer(1.0, BlendMode::DstIn, bounds, clip, 0, None);
         geometry.emit_pending_layer_composites();
         geometry.layers.include_backdrop(clip.rect);
         geometry.pop_layer().unwrap();
         geometry.pop_layer().unwrap();
-        geometry.finalize_layers(1.0, [100; 2], 100, None);
+        geometry
+            .finalize_layers(&DrawList::default(), 1.0, [100; 2], 100, None)
+            .unwrap();
         assert_eq!(geometry.layers.active_count, 0);
         assert!(
             geometry
@@ -353,6 +371,7 @@ impl Geometry {
         bounds: Rect,
         clip: ClipState,
         transform: usize,
+        color_matrix: Option<ColorMatrixId>,
     ) {
         let depths = [self.clips.len(), self.transform_stack.len()];
         let opacity = unit_opacity(opacity);
@@ -370,13 +389,15 @@ impl Geometry {
             end_instance: 0,
             bounds,
             has_content: false,
-            mask_clip: (blend_mode == BlendMode::DstIn && !clip.rect.is_empty())
-                .then_some(clip.chain),
+            composite_clip: ((blend_mode == BlendMode::DstIn || color_matrix.is_some())
+                && !clip.rect.is_empty())
+            .then_some(clip.chain),
             opacity,
             backing: None,
             has_backdrop: false,
             needs_parent_scene: false,
             blend_mode,
+            color_matrix,
             pixels: None,
             batches: 0..0,
         });
@@ -390,9 +411,14 @@ impl Geometry {
         let bounds = Rect::default();
         // Emit each enclosing barrier before the first drawable in its layer.
         for index in start..self.layers.count() {
-            let clip = self.layers.draws[index]
-                .mask_clip
-                .map_or(0, |chain| self.materialize_clip(chain));
+            let layer = &self.layers.draws[index];
+            let clip = if layer.blend_mode == BlendMode::DstIn {
+                layer
+                    .composite_clip
+                    .map_or(0, |chain| self.materialize_clip(chain))
+            } else {
+                0
+            };
             let layer = &mut self.layers.draws[index];
             layer.instance = self.instances.len();
             let mut key = BatchKey::quad(Pipeline::Layer(index as u32), 0);
@@ -452,15 +478,16 @@ impl Geometry {
 
     pub(super) fn finalize_layers(
         &mut self,
+        list: &DrawList,
         scale: f32,
         extent: [u32; 2],
         max_dimension: u32,
         previous: Option<&LayerState>,
-    ) {
+    ) -> Result<(), RenderError> {
         for index in 0..self.layers.count() {
             let layer = &self.layers.draws[index];
             let is_mask = layer.blend_mode == BlendMode::DstIn;
-            if is_mask && layer.mask_clip.is_none() {
+            if is_mask && layer.composite_clip.is_none() {
                 continue;
             }
             let pixels = match layer.parent.checked_sub(1) {
@@ -491,7 +518,23 @@ impl Geometry {
                     ..UvRect::FULL
                 },
             );
+            if let Some(id) = layer.color_matrix {
+                let matrix = list
+                    .color_matrix(id)
+                    .ok_or(RenderError::InvalidDrawPayload)?;
+                if *matrix == ColorMatrix::IDENTITY {
+                    layer.color_matrix = None;
+                } else {
+                    let instance = layer.instance;
+                    let clip = layer
+                        .composite_clip
+                        .filter(|_| !is_mask)
+                        .map_or(0, |chain| self.materialize_clip(chain));
+                    self.instances.set_layer_filter(instance, matrix, clip);
+                }
+            }
         }
+        Ok(())
     }
 }
 

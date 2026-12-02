@@ -136,6 +136,7 @@ fn blur(bounds: Rect, radius: f32) -> DrawCmd {
         corners: Corners::default(),
         radius,
         opacity: 0.5,
+        saturation: 1.0,
     }
 }
 
@@ -144,6 +145,7 @@ fn push_layer(list: &mut DrawList, bounds: Rect) {
         opacity: 1.0,
         blend_mode: BlendMode::SrcOver,
         bounds,
+        color_matrix: None,
     });
 }
 
@@ -195,6 +197,7 @@ fn only_root_scene_readers_allocate_a_full_attachment() {
         opacity: 1.0,
         blend_mode: BlendMode::Multiply,
         bounds,
+        color_matrix: None,
     });
     list.push_quad(
         bounds,
@@ -415,12 +418,14 @@ fn moving_glass_reuses_all_capture_textures_and_seed_bindings() {
             opacity: 0.8,
             blend_mode: BlendMode::SrcOver,
             bounds,
+            color_matrix: None,
         });
         list.push(DrawCmd::BackdropBlur {
             bounds,
             corners: Corners::all(4.0),
             radius: 3.0,
             opacity: 1.0,
+            saturation: 1.0,
         });
         list.push(DrawCmd::PopLayer);
         prepare(&mut renderer, &mut state, &queue, &list, SIZE);

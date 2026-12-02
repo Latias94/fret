@@ -29,9 +29,9 @@ impl Utf16Range {
 }
 
 records! {
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     /// Host input method purpose for the focused editor.
-    pub enum ImePurpose { Normal, Password }
+    pub enum ImePurpose { #[default] Normal, Password, Number, Decimal, Email, Url, Phone, Search }
     #[derive(Clone, PartialEq)]
     /// Host IME state with a candidate area in surface-local logical pixels.
     pub struct ImeQuery {
@@ -109,11 +109,16 @@ impl UiTree {
         if sanitized.is_empty() {
             return self.clear_preedit(root, id, true);
         }
-        let text = sanitized.as_ref();
+        let span = edit.marked_range().unwrap_or_else(|| edit.selection());
+        let text = edit.limit_replacement(&span, &sanitized);
+        if text.is_empty() {
+            self.clear_preedit(root, id, true);
+            return true;
+        }
         edit.pending_ime_commit = false;
         let mut mark = edit.composition.take().unwrap_or_else(|| {
             edit.history.stop_coalescing();
-            let marked = edit.selection();
+            let marked = span;
             let replaced = edit.draft[marked.clone()].to_owned();
             Composition {
                 marked,
@@ -125,7 +130,10 @@ impl UiTree {
         edit.replace(mark.marked, text);
         mark.marked = start..start + text.len();
         if let Some(range) = selected {
-            edit.selection = [start + range.start, start + range.end];
+            edit.selection = [
+                start + range.start.min(text.len()),
+                start + range.end.min(text.len()),
+            ];
         }
         edit.composition = Some(mark);
         self.sync_text_draft(id);
@@ -203,7 +211,8 @@ impl UiTree {
                 || Rect::new(area.x, area.y, 0.0, 0.0),
                 |clip| clip_cursor_area(area, clip),
             );
-            let purpose = if self.secret_text(node) { ImePurpose::Password } else { ImePurpose::Normal };
+            let purpose = if self.secret_text(node) { ImePurpose::Password }
+                else { edit.config().map_or(ImePurpose::Normal, |config| config.ime_purpose) };
             Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })
         };
         pub fn selected_range_utf16(&self, id: NodeId) -> Option<Utf16Range> = {

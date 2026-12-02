@@ -280,7 +280,7 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
         .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
-        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver, .. },
         DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 1.0, .. },
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::SdfQuad { fill, opacity: 0.75, .. },
@@ -335,7 +335,7 @@ fn a_wide_branch_isolates_only_when_rows_overlap_under_inherited_opacity() {
         .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
-        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver, .. },
         children @ ..,
         DrawCmd::PopLayer,
     ] if *bounds == panel && children.len() == 12
@@ -522,9 +522,9 @@ fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
     assert!(list.is_balanced());
     assert!(matches!(list.commands(), [
         DrawCmd::PushTransform(transform),
-        DrawCmd::PushLayer { bounds: outer_hint, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::PushLayer { bounds: outer_hint, opacity: 0.5, blend_mode: BlendMode::SrcOver, .. },
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
-        DrawCmd::PushLayer { bounds: inner_hint, opacity: 0.25, blend_mode: BlendMode::Screen },
+        DrawCmd::PushLayer { bounds: inner_hint, opacity: 0.25, blend_mode: BlendMode::Screen, .. },
         DrawCmd::CustomMaterial { material: MaterialId(7), opacity: 1.0, .. },
         DrawCmd::PopLayer,
         DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 0.5, .. },
@@ -612,7 +612,7 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { opacity: 1.0, blend_mode: BlendMode::SrcOver, .. },
         DrawCmd::PushClip(_), DrawCmd::PushTransform(scroll),
-        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver, .. },
         DrawCmd::SdfQuad { paint: Some(paint), opacity: 1.0, .. }, DrawCmd::PopLayer,
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::PopTransform, DrawCmd::PopClip, DrawCmd::PopLayer,

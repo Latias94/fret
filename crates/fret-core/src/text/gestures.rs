@@ -17,6 +17,7 @@ pub(super) struct SelectionGesture {
     span: [Caret; 2],
     unit: SelectionUnit,
     pointer: PointerId,
+    pending_press: Option<[f32; 2]>,
     outside_point: Option<[f32; 2]>,
 }
 
@@ -78,8 +79,7 @@ impl UiTree {
         pointer: PointerId,
         id: NodeId,
         point: [f32; 2],
-        count: u8,
-        extend: bool,
+        (count, extend, focused_now): (u8, bool, bool),
     ) {
         let Some(edit) = self.pointer_selection_edit(root, id) else {
             return;
@@ -100,13 +100,22 @@ impl UiTree {
         if extend && (edit.is_editing() || edit.selection_gesture.is_some()) {
             span[0] = previous[0];
         }
+        let preserve = focused_now
+            && count == 1
+            && !extend
+            && edit
+                .config()
+                .is_some_and(|config| config.select_all_on_focus);
         self.text_edits[id].selection_gesture = Some(SelectionGesture {
             span,
             unit,
             pointer,
+            pending_press: preserve.then_some(point),
             outside_point: None,
         });
-        self.set_visual_selection(id, span, None);
+        if !preserve {
+            self.set_visual_selection(id, span, None);
+        }
     }
 
     pub(crate) fn extend_text_selection(
@@ -125,6 +134,13 @@ impl UiTree {
         else {
             return;
         };
+        if let Some(start) = gesture.pending_press.take() {
+            let dx = point[0] - start[0];
+            let dy = point[1] - start[1];
+            if dx * dx + dy * dy < self.gesture_slop(pointer).powi(2) {
+                return;
+            }
+        }
         let edge = edit.config().and_then(|_| self.selection_edge(id, point));
         gesture.outside_point = edge.map(|_| point);
         self.text_edits[id].selection_gesture = Some(gesture);
@@ -232,6 +248,37 @@ impl UiTree {
             return None;
         }
         self.selection_edit(id).filter(|edit| !edit.composing())
+    }
+
+    pub(crate) fn prepare_primary_paste(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        point: [f32; 2],
+    ) -> bool {
+        use crate::behaviors::{FocusCause, Interaction};
+
+        if !self.window_has_focus(root)
+            || !self.can_interact_in(root, id, Interaction::Edit)
+            || !self.text_edit(id).is_some_and(|edit| {
+                !edit.composing()
+                    && edit
+                        .config()
+                        .is_some_and(|config| config.middle_mouse_paste)
+            })
+            || !self.focus_in(root, SeatId::PRIMARY, Some(id), FocusCause::Pointer)
+            || self.focused() != Some(id)
+            || !self.is_text_editing(id)
+        {
+            return false;
+        }
+        if let Some(caret) = self
+            .text_edit(id)
+            .and_then(|edit| self.text_caret_at(id, edit, point))
+        {
+            self.set_visual_selection(id, [caret; 2], None);
+        }
+        true
     }
 
     fn selection_span_at(

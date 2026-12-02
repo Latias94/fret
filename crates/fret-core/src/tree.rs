@@ -10,8 +10,9 @@ use std::{
 
 use bitflags::bitflags;
 use fret_render::{
-    Affine2d, Color, Corners, Icon, MaterialId, NineSliceInsets, Rect, StrokeLineCap,
-    StrokeLineJoin, TextureFit, TextureId, UvRect, map_sprite_local_to_uv,
+    Affine2d, Color, ColorMatrix, Corners, Icon, MaterialId, NineSliceInsets, NineSliceStyle, Rect,
+    SpriteRadialFill, StrokeLineCap, StrokeLineJoin, TextureFit, TextureId, TexturePaint, UvRect,
+    map_sprite_local_to_uv,
 };
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
@@ -29,7 +30,7 @@ use crate::semantics::{A11yChange, A11yChanges, SemanticsNode};
 pub use crate::state::{PseudoChange, PseudoState};
 use crate::{
     spatial::{SpatialCache, multiply_matrices},
-    text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign},
+    text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign, VisibleCharsMode},
     value::{UiValue, update, update_str},
 };
 
@@ -363,7 +364,9 @@ records! {
         #[error("children must be a permutation of the existing child list")] InvalidChildOrder,
         #[error("material parameters exceed 64 bytes")] MaterialParametersTooLarge,
         #[error("node does not use a custom material")] NotCustomMaterial,
+        #[error("node is not a sprite")] NotSprite,
         #[error("node is not a viewport")] NotViewport,
+        #[error("color matrix coefficients must be finite")] InvalidColorMatrix,
         #[error("node geometry must be finite and viewport extents must be positive")] InvalidGeometry,
         #[error("text is composing")] TextComposing,
     }
@@ -445,10 +448,15 @@ tree_columns! {
         pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
         sprite_fits: SparseSecondaryMap<NodeId, TextureFit> => sprite_fit -> TextureFit [copied, unwrap_or_default],
+        nine_slice_styles: SparseSecondaryMap<NodeId, NineSliceStyle> => nine_slice_style -> NineSliceStyle [copied, unwrap_or_default],
+        sprite_radial_fills: SparseSecondaryMap<NodeId, SpriteRadialFill> => sprite_radial_fill -> Option<SpriteRadialFill> [copied],
+        pub(crate) color_matrices: SparseSecondaryMap<NodeId, ColorMatrix> => color_matrix -> Option<&ColorMatrix>,
+        backdrop_saturations: SparseSecondaryMap<NodeId, f32>,
+        pub(crate) texture_resources: SparseSecondaryMap<NodeId, crate::TextureResource>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
-    sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, anim_frame_requests, }
+    sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
@@ -606,7 +614,13 @@ impl UiTree {
         /// Overrides the default shaping properties for a text node.
         pub(crate) fn set_text_style(&mut self, id: NodeId, style: Option<TextStyle>) -> Result<(), TreeError> = {
             self.kind(id).ok_or(TreeError::MissingNode)?;
-            if update_sparse(&mut self.text_styles, id, style) { self.mark_dirty(id, TEXT_LAYOUT | Dirty::A11Y); }
+            let needs_layout = !TextStyle::defaulted(self.text_styles.get(id))
+                .layout_equivalent(TextStyle::defaulted(style.as_ref()));
+            let has_effect = style.as_ref().is_some_and(|style| style.text_effect.is_some());
+            if update_sparse(&mut self.text_styles, id, style) {
+                self.track_text_effect(id, has_effect);
+                self.mark_dirty(id, if needs_layout { TEXT_LAYOUT | Dirty::A11Y } else { Dirty::PAINT });
+            }
             Ok(())
         };
         /// Updates the inline payload used when extracting a custom material.
@@ -964,6 +978,11 @@ impl UiTree {
             let is_viewport = matches!(kind, NodeKind::Viewport { .. });
             if was_sprite && !is_sprite {
                 self.sprite_fits.remove(id);
+                self.nine_slice_styles.remove(id);
+                self.sprite_radial_fills.remove(id);
+            }
+            if was_sprite != is_sprite || was_viewport != is_viewport {
+                self.texture_resources.remove(id);
             }
             if let Some(state) = self.text_edits.get_mut(id) {
                 match kind {
@@ -1145,15 +1164,43 @@ impl UiTree {
         let mut default = None;
         let stored = self.text_styles.get_mut(id);
         let style = stored.unwrap_or_else(|| default.insert(TextStyle::default()));
+        let shapes_reveal = |style: &TextStyle| {
+            style.visible_chars_mode == VisibleCharsMode::BeforeShaping
+                && (style.visible_chars.is_some() || style.visible_ratio.is_some())
+        };
+        let old_reveal_shapes = shapes_reveal(style);
         if style.update_property(prop, value) != Some(true) {
             return false;
         }
+        let flags = match prop {
+            "caret-color" | "selection-color" | "placeholder-color" | "text-effect" => Dirty::PAINT,
+            "visible-chars" | "visible-ratio" | "visible-chars-mode"
+                if !old_reveal_shapes && !shapes_reveal(style) =>
+            {
+                Dirty::PAINT
+            }
+            "visible-chars" | "visible-ratio" | "visible-chars-mode" => TEXT_LAYOUT | Dirty::A11Y,
+            _ => TEXT_LAYOUT,
+        };
+        let has_effect = style.text_effect.is_some();
         if let Some(style) = default {
             self.text_styles.insert(id, style);
         }
-        self.mark_dirty(id, TEXT_LAYOUT);
+        if prop == "text-effect" {
+            self.track_text_effect(id, has_effect);
+        }
+        self.mark_dirty(id, flags);
         true
     }
+
+    fn track_text_effect(&mut self, id: NodeId, has_effect: bool) {
+        if has_effect {
+            self.text_effect_nodes.insert(id);
+        } else if !self.text_effect_nodes.is_empty() {
+            self.text_effect_nodes.remove(&id);
+        }
+    }
+
     fn style_changed(
         &mut self,
         id: NodeId,
@@ -1471,9 +1518,7 @@ impl UiTree {
         else {
             return None;
         };
-        if texture.0 == 0 {
-            return None;
-        }
+        self.texture_for_paint(id, Some(*texture))?;
         let bounds = self.local_bounds(id)?;
         let bounds = self.texture_hit_rect(id, Rect::new(0.0, 0.0, bounds.width, bounds.height));
         map_sprite_local_to_uv(
@@ -1482,7 +1527,17 @@ impl UiTree {
             *uv,
             self.sprite_fit(id),
             texture_size,
-            nine_slice.or_else(|| retained.map(|insets| (insets, insets.inset_scale))),
+            TexturePaint {
+                nine_slice: nine_slice
+                    .map(|(insets, inset_scale)| NineSliceInsets {
+                        inset_scale,
+                        ..insets
+                    })
+                    .or(*retained),
+                nine_slice_style: self.nine_slice_style(id),
+                radial_fill: self.sprite_radial_fill(id),
+                ..Default::default()
+            },
             crate::paint::mirror_rtl(self, id),
         )
     }
@@ -1491,6 +1546,17 @@ impl UiTree {
         self.world_space(id)
             .and_then(|world| self.space_snap(id, world))
             .map_or(bounds, |snap| snap.rect(bounds))
+    }
+
+    pub(crate) fn texture_for_paint(
+        &self,
+        id: NodeId,
+        direct: Option<TextureId>,
+    ) -> Option<TextureId> {
+        match self.texture_resource(id) {
+            Some(resource) => resource.effective_texture(direct),
+            None => direct.filter(|texture| texture.0 != 0),
+        }
     }
 
     /// Changes a sprite's fit mode. Returns whether its paint changed.
@@ -1508,6 +1574,94 @@ impl UiTree {
             self.mark_dirty(id, PAINT_HIT);
         }
         changed
+    }
+
+    /// Sets the middle-slice sampling modes without changing the authored insets.
+    pub fn set_nine_slice_style(
+        &mut self,
+        id: NodeId,
+        style: NineSliceStyle,
+    ) -> Result<(), TreeError> {
+        if !matches!(
+            self.kind(id).ok_or(TreeError::MissingNode)?,
+            NodeKind::Sprite { .. }
+        ) {
+            return Err(TreeError::NotSprite);
+        }
+        if update_sparse(
+            &mut self.nine_slice_styles,
+            id,
+            (style != NineSliceStyle::default()).then_some(style),
+        ) {
+            self.mark_dirty(id, PAINT_HIT);
+        }
+        Ok(())
+    }
+
+    /// Sets the visible sweep for sprite painting and alpha hit testing.
+    pub fn set_sprite_radial_fill(
+        &mut self,
+        id: NodeId,
+        fill: Option<SpriteRadialFill>,
+    ) -> Result<(), TreeError> {
+        if !matches!(
+            self.kind(id).ok_or(TreeError::MissingNode)?,
+            NodeKind::Sprite { .. }
+        ) {
+            return Err(TreeError::NotSprite);
+        }
+        let fill = fill
+            .map(SpriteRadialFill::sanitized)
+            .filter(|fill| fill.amount < 1.0);
+        if update_sparse(&mut self.sprite_radial_fills, id, fill) {
+            self.mark_dirty(id, PAINT_HIT);
+        }
+        Ok(())
+    }
+
+    /// Filters the node's composited subtree in linear RGBA. Identity needs no isolated layer.
+    pub fn set_color_matrix(
+        &mut self,
+        id: NodeId,
+        matrix: Option<ColorMatrix>,
+    ) -> Result<(), TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        if matrix.is_some_and(|matrix| !matrix.rows.iter().flatten().all(|value| value.is_finite()))
+        {
+            return Err(TreeError::InvalidColorMatrix);
+        }
+        let matrix = matrix.filter(|matrix| *matrix != ColorMatrix::IDENTITY);
+        if update_sparse(&mut self.color_matrices, id, matrix) {
+            self.mark_dirty(id, Dirty::PAINT);
+        }
+        Ok(())
+    }
+
+    /// Saturation of the blurred backdrop. One leaves its color unchanged.
+    pub fn backdrop_saturation(&self, id: NodeId) -> f32 {
+        self.backdrop_saturations.get(id).copied().unwrap_or(1.0)
+    }
+
+    /// Sets the saturation to apply to this node's backdrop blur.
+    pub fn set_backdrop_saturation(
+        &mut self,
+        id: NodeId,
+        saturation: f32,
+    ) -> Result<(), TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        let saturation = if saturation.is_finite() {
+            saturation.max(0.0)
+        } else {
+            1.0
+        };
+        if update_sparse(
+            &mut self.backdrop_saturations,
+            id,
+            (saturation != 1.0).then_some(saturation),
+        ) {
+            self.mark_dirty(id, Dirty::PAINT);
+        }
+        Ok(())
     }
 
     pub(crate) fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {

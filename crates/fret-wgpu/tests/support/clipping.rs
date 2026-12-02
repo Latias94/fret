@@ -251,7 +251,7 @@ fn translated_and_deeply_inset_padding_clips_share_the_painted_contour() {
         }
         if !single_axis {
             let mut quad = DrawList::new();
-            let decoration = quad.push_decoration(fret_render::QuadDecoration {
+            let decoration = quad.push_decoration(&fret_render::QuadDecoration {
                 background_clip: fret_render::BackgroundClip::PaddingBox,
                 ..Default::default()
             });
@@ -486,7 +486,7 @@ fn rounded_padding_clip_matches_the_painted_inner_edge_alpha() {
     let bounds = Rect::new(8.0, 8.0, 24.0, 24.0);
     let corners = Corners::all(2.0);
     let border = BorderWidths::all(1.0);
-    let decoration = list.push_decoration(fret_render::QuadDecoration {
+    let decoration = list.push_decoration(&fret_render::QuadDecoration {
         background_clip: fret_render::BackgroundClip::PaddingBox,
         ..Default::default()
     });
@@ -651,7 +651,7 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
                 GREEN,
                 fret_render::TexturePaint {
                     corners,
-                    nine_slice: None,
+                    ..Default::default()
                 },
             );
         }
@@ -920,7 +920,7 @@ fn rounded_sprite_and_external_texture_corners_intersect_parent_clips() {
                 tint,
                 fret_render::TexturePaint {
                     corners,
-                    nine_slice: None,
+                    ..Default::default()
                 },
             );
         }

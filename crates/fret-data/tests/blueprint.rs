@@ -90,6 +90,7 @@ template Card { text "{title}" caption=(t)"hud.title"; }
 template Hud {
 for item=row in="{rows}" key=id { use Card title="{row.name} ({hp})"; }
 input bind:value="{name}" on-edit=rename texture="100vw"
+sprite texture="asset://sprites/hero.png"
 }
 "#;
     let ui = parse_blueprint(source).unwrap();
@@ -103,7 +104,8 @@ input bind:value="{name}" on-edit=rename texture="100vw"
     let text = source[span.start..span.start + span.len].trim();
     assert_eq!(text, r#"bind:value="{name}""#);
     assert_eq!(manifest.actions[0].name, "rename");
-    assert_eq!(manifest.assets[0].name, "100vw");
+    assert_eq!(manifest.assets.len(), 1);
+    assert_eq!(manifest.assets[0].name, "asset://sprites/hero.png");
 }
 
 #[test]

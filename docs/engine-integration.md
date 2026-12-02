@@ -16,9 +16,10 @@ This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, 
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
 per surface and retain the `UiPassState` for each concurrently prepared target. Target pipeline
 selection uses `PassTargetKey::new(color_format)`. Add `.with_depth_format(depth_format)` for a
-depth attachment and use `.with_sample_count(sample_count)?` to match the sample count before
-resolve. The depth comparison defaults to `LessEqual`. For Reverse-Z world panels, chain
-`.with_depth_compare(wgpu::CompareFunction::GreaterEqual)` after setting the depth format.
+depth attachment and call `.with_sample_count(sample_count, &renderer)?` after setting the
+attachment formats. The renderer validates 1×, 2×, 4×, or 8× sampling against the enabled color
+and depth format capabilities. The depth comparison defaults to `LessEqual`. For Reverse-Z world
+panels, chain `.with_depth_compare(wgpu::CompareFunction::GreaterEqual)` after setting the depth format.
 [Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
 
 ## The four-stage frame loop
@@ -42,10 +43,11 @@ tracker. Dispatch shortcuts and editing commands before offering native printabl
 `TextCommit` from the window system carries committed IME text. On adapters with separate key
 and text events, avoid generating a second commit for active preedit. The native host uses
 `InputResponse::accepts_text` for this decision. Query `UiTree::ime_query(root, &mut text)` after layout to
-publish OS IME enablement, `ImePurpose` (`Normal` / `Password`), and logical candidate rectangle,
+publish OS IME enablement, `ImePurpose`, and the logical candidate rectangle,
 and pass the same surface root to `copy_selection`, `cut_selection`, and `paste_text`. These
 helpers enforce active modal and focus scopes, read-only edits, secret redaction, and preedit
-guards. For CJK/SEA dictionary
+guards. IME purpose covers normal, password, number, decimal, email, URL, phone, and search input.
+The native `winit` adapter maps the extra input hints to its normal purpose. For CJK/SEA dictionary
 segmentation, enable the opt-in `complex-scripts` feature on `fret-core` (or `fret-host`).
 [Host adapter](../crates/fret-host/src/session/mod.rs)
 
@@ -335,6 +337,12 @@ Use `<pkg>.<action>` for actions and `@<pkg>/<name>` for material registrations.
 a registry asset or own a copied `.fret` template. Both use the same 36 semantic slots in
 `PathOrigin::Token`. Use separate aliases and per-surface `$env` when mounting both
 registries in one window. See the [registry guide](../registries/README.md).
+
+Implement `AssetProvider::supports_scheme` to opt in to a URI scheme. For a mounted sprite or
+viewport, `MountedBlueprint::asset_uri` returns the winning declared texture reference. The host
+can poll the provider, load the bytes, and register the resulting texture before publishing
+`TextureResolution::Ready(id)` through `DataStore::set_texture_resolution`. Publish `Loading` or
+`Error` to display the authored fallback. The regular mounted frame flush applies the result.
 
 | Family | Slots |
 | --- | --- |

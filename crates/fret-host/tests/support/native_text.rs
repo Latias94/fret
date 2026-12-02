@@ -212,7 +212,7 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
         assert_eq!(dock.window(surface), Some(destination));
         assert!(ui.tree.ime_query(node, &mut ui.text).is_none());
         let mapping = coordinates[to].mapping();
-        let input = SurfaceFrameInput::new(node, mapping.viewport(), mapping.scale(), 0.0)
+        let input = SurfaceFrameInput::new(node, mapping.into(), mapping.scale(), 0.0)
             .with_mapping(mapping);
         ui.layout_with_app(surface, input, &mut App);
         dispatch(&mut ui, InputEvent::WindowFocus(true));

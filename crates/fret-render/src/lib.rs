@@ -5,6 +5,7 @@
 
 mod batching;
 mod clip;
+mod color_matrix;
 pub mod draw_list;
 mod font;
 mod homography;
@@ -19,17 +20,20 @@ pub use batching::{BatchBreakCounts, BatchBreakReason};
 pub use clip::{
     ClipBox, ClipContour, ClipPolygon, ClipShape, MAX_CLIP_POLYGON_VERTICES, PixelSnap,
 };
+pub use color_matrix::ColorMatrix;
 pub use draw_list::{
-    ClipPolygonId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, MaterialPayload,
-    QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint, TexturePaintId, TransformId,
-    next_font_namespace,
+    ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource,
+    MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint, TexturePaintId,
+    TransformId, next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
 pub use homography::Homography2d;
 pub use icon::{Icon, IconId, IconPath, IconStyle, StrokeLineCap, StrokeLineJoin};
 pub use quad_shader::{FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE};
-pub use sprite::{AlphaHitMask, map_sprite_local_to_uv};
-pub use surface::UiSurface;
+pub use sprite::{
+    AlphaHitMask, AxisStretchMode, NineSliceStyle, SpriteRadialFill, map_sprite_local_to_uv,
+};
+pub use surface::{SurfaceMapping, UiSurface};
 pub use types::{
     Affine2d, AlphaMode, BorderWidths, Color, ColorTransfer, Corners, GlyphKey, MaterialId,
     NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, UvRect,
@@ -37,5 +41,6 @@ pub use types::{
 
 pub use visual::{
     BackgroundClip, BlendMode, BorderStyle, BoxShadow, Gradient, GradientColorSpace, GradientStop,
-    Isolation, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecoration,
+    GradientView, Isolation, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecoration,
+    QuadDecorationView,
 };

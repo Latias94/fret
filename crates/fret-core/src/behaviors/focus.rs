@@ -396,6 +396,9 @@ impl UiTree {
                 }
                 if primary && (changed || cause == FocusCause::Pointer) {
                     tree.focus_text(root, id);
+                    if changed {
+                        tree.select_text_on_focus(id);
+                    }
                 }
                 if (changed || cause == FocusCause::Navigated)
                     && let Some(bounds) = tree.bounds(id)

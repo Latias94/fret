@@ -1,7 +1,7 @@
 # Plan 01: Render Zero-Alloc Streams, Filters, Sprite/NineSlice, Parley Typography & Pluggable Resource URIs
 
 - **Priority**: P0 (Foundation Spine 1/4 — Serial)
-- **Status**: In Progress
+- **Status**: Done
 - **Owning ADRs**: [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md)
 - **Crates**: `fret-render`, `fret-wgpu`, `fret-core` (`text/`, `paint.rs`, `surface`), `fret-data` (`asset.rs`, `blueprint.rs`, `schema.rs`, `sandbox.rs`, `patch/style.rs`)
 

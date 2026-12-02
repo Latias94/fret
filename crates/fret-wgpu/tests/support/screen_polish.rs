@@ -54,7 +54,7 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
             Rect::new(80.0 / scale_factor, 22.6 / scale_factor, 8.0, 0.7),
             Color::WHITE,
         ));
-        let gradient = commands.push_decoration(QuadDecoration {
+        let gradient = commands.push_decoration(&QuadDecoration {
             gradient: Some(Gradient::Linear {
                 angle: 0.0,
                 stops: [
@@ -164,7 +164,7 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
             GREEN,
             fret_render::TexturePaint {
                 corners,
-                nine_slice: None,
+                ..Default::default()
             },
         );
         list.push_external_texture(
@@ -190,6 +190,7 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
             corners,
             radius: 5.0,
             opacity: 1.0,
+            saturation: 1.0,
         });
         list.push(DrawCmd::PopClip);
         renderer
@@ -260,6 +261,7 @@ fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
         corners: Corners::all(12.0),
         radius: 5.0,
         opacity: 1.0,
+        saturation: 1.0,
     });
     list.push(quad(Rect::new(64.0, 70.0, 8.0, 10.0), GREEN));
     renderer
@@ -356,6 +358,7 @@ fn disabled_screen_glass_encodes_no_captures_copies_or_filters() {
             corners: Corners::default(),
             radius,
             opacity,
+            saturation: 1.0,
         });
         let stats = renderer
             .prepare(&mut state, &queue, &list, TARGET, surface)
@@ -504,7 +507,7 @@ fn msaa_depth_hud_glass_reads_resolved_world_and_earlier_hud_before_a_crisp_mark
         ),
     ] {
         let key = WORLD_TARGET
-            .with_sample_count(4)
+            .with_sample_count(4, &renderer)
             .unwrap()
             .with_depth_compare(compare);
         let world_key = key.with_depth_write(true);
@@ -553,6 +556,7 @@ fn msaa_depth_hud_glass_reads_resolved_world_and_earlier_hud_before_a_crisp_mark
             bounds: band,
             opacity: 1.0,
             blend_mode: fret_render::BlendMode::Screen,
+            color_matrix: None,
         });
         hud.push(quad(band, RED));
         hud.push(DrawCmd::PopLayer);
@@ -561,18 +565,21 @@ fn msaa_depth_hud_glass_reads_resolved_world_and_earlier_hud_before_a_crisp_mark
             corners: Corners::default(),
             radius: 6.0,
             opacity: 0.5,
+            saturation: 1.0,
         });
         let glass = Rect::new(24.0, 32.0, 80.0, 56.0);
         hud.push(DrawCmd::PushLayer {
             bounds: glass,
             opacity: 1.0,
             blend_mode: fret_render::BlendMode::SrcOver,
+            color_matrix: None,
         });
         hud.push(DrawCmd::BackdropBlur {
             bounds: glass,
             corners: Corners::default(),
             radius: 6.0,
             opacity: 1.0,
+            saturation: 1.0,
         });
         hud.push(quad(Rect::new(108.0, 44.0, 2.0, 5.0), GREEN));
         hud.push(quad(

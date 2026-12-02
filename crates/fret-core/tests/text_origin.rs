@@ -131,7 +131,7 @@ fn mapped_paint_uses_layout_raster_scale_when_given_raw_dpi() {
         let mut cache = TextLayoutCache::new();
         cache.register_font_bytes(font_test_data::AHEM);
         tree.layout(
-            LayoutPass::new(mapping.viewport())
+            LayoutPass::new(mapping.into())
                 .with_mapping(mapping)
                 .with_text(&mut cache, dpi),
         );

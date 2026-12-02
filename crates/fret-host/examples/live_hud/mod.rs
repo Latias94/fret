@@ -99,6 +99,10 @@ impl AssetProvider for WatchAttempt<'_> {
         self.assets.package_roots()
     }
 
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.assets.supports_scheme(scheme)
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         if let Ok(uri) = self.package_roots().resolve(uri) {
             self.uris.insert(uri);

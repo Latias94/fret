@@ -1,13 +1,13 @@
 use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
-use fret_core::text::{TextEditConfig, TextLayoutCache};
+use fret_core::text::{TextEditConfig, TextLayoutCache, TextStyle};
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, EditPhase, InputEvent, KeyBinding, KeyChord, KeyCode,
-    KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle, PathId, ShortcutPlatform,
-    UiAction, UiTree, Utf16Range, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, EditPhase, ImePurpose, InputEvent, KeyBinding, KeyChord,
+    KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, NodeStyle, PathId,
+    ShortcutPlatform, UiAction, UiTree, Utf16Range, WriteBinding,
 };
-use fret_render::{DrawCmd, DrawList, Rect};
+use fret_render::{Color, DrawCmd, DrawList, Rect};
 
 fn editor(tree: &mut UiTree, value: &str, multiline: bool, width: f32, height: f32) -> NodeId {
     let id = tree.spawn(
@@ -48,6 +48,143 @@ fn caret(tree: &UiTree, id: NodeId, text: &mut TextLayoutCache) -> Rect {
     let byte = tree.text_edit(id).unwrap().caret_utf16();
     tree.bounds_for_range_utf16(id, Utf16Range::new(byte, byte), text)
         .unwrap()
+}
+
+#[test]
+fn length_limit_counts_scalars_after_selection_replacement_on_all_input_paths() {
+    let mut tree = UiTree::new();
+    let id = editor(&mut tree, "a", false, 180.0, 30.0);
+    tree.set_text_input(
+        id,
+        Some(TextEditConfig::default().with(|config| config.max_length = Some(3))),
+    );
+    let commit = |tree: &mut UiTree, value: &str| {
+        assert!(
+            tree.dispatch(id, InputEvent::TextCommit(value.into()), Default::default())
+                .consumed
+        );
+    };
+    let expect = |tree: &UiTree, value| {
+        let draft = tree.text_edit(id).unwrap().draft();
+        assert_eq!(draft, value);
+        assert_eq!(draft.chars().count(), 3);
+    };
+    commit(&mut tree, "💖e\u{301}");
+    expect(&tree, "a💖e");
+    assert!(tree.paste_text(id, "Z", ChangeSource::Keyboard));
+    expect(&tree, "a💖e");
+
+    assert!(tree.set_text_selection_utf16(id, [1, 4]));
+    assert!(tree.paste_text(id, "æ😊🤔", ChangeSource::Keyboard));
+    expect(&tree, "aæ😊");
+
+    assert!(tree.set_text_selection_utf16(id, [1, 4]));
+    assert!(
+        tree.dispatch(
+            id,
+            InputEvent::ImePreedit {
+                text: "\n中😀界".into(),
+                selection_utf16: Some(Utf16Range::new(4, 5)),
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    expect(&tree, "a中😀");
+    assert_eq!(tree.marked_range_utf16(id), Some(Utf16Range::new(1, 4)));
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(4, 4)));
+    commit(&mut tree, "\n文💡界");
+    expect(&tree, "a文💡");
+    assert_eq!(tree.marked_range_utf16(id), None);
+    assert!(tree.replace_text_in_range_utf16(
+        id,
+        id,
+        Utf16Range::new(1, 4),
+        "日本語",
+        ChangeSource::Keyboard
+    ));
+    expect(&tree, "a日本");
+}
+
+#[test]
+fn focused_editors_publish_each_ime_purpose_and_secret_takes_precedence() {
+    let mut tree = UiTree::new();
+    let id = editor(&mut tree, "AB", false, 120.0, 30.0);
+    let mut cache = TextLayoutCache::new();
+    assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut cache);
+    for purpose in [
+        ImePurpose::Normal,
+        ImePurpose::Number,
+        ImePurpose::Decimal,
+        ImePurpose::Email,
+        ImePurpose::Url,
+        ImePurpose::Phone,
+        ImePurpose::Search,
+    ] {
+        tree.set_text_input(
+            id,
+            Some(TextEditConfig::default().with(|config| config.ime_purpose = purpose)),
+        );
+        assert_eq!(tree.ime_query(id, &mut cache).unwrap().purpose, purpose);
+    }
+    tree.node_mut(id)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+        ))
+        .unwrap();
+    assert_eq!(
+        tree.ime_query(id, &mut cache).unwrap().purpose,
+        ImePurpose::Password
+    );
+}
+
+#[test]
+fn editor_colors_reach_caret_selection_and_placeholder_paint() {
+    let mut tree = UiTree::new();
+    let id = editor(&mut tree, "", false, 120.0, 30.0);
+    let caret = Color::from_srgb8(230, 40, 80, 255);
+    let selection = Color::from_srgb8(20, 180, 75, 150);
+    let placeholder = Color::from_srgb8(30, 100, 195, 215);
+    tree.node_mut(id)
+        .unwrap()
+        .set_text_style(Some(TextStyle::default().with(|style| {
+            style.caret_color = Some(caret);
+            style.selection_color = Some(selection);
+            style.placeholder_color = Some(placeholder);
+        })))
+        .unwrap();
+    assert!(tree.set_text_placeholder(id, Some("hint".into())));
+    let mut cache = TextLayoutCache::new();
+    assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut cache);
+    let mut paint = PaintCache::new();
+    let mut out = DrawList::new();
+    extract_draw_list(&tree, id, &mut cache, &mut paint, 1.0, &mut out);
+    assert!(out.commands().iter().any(
+        |command| matches!(command, DrawCmd::GlyphRun { color, .. } if *color == placeholder)
+    ));
+    assert!(
+        out.commands()
+            .iter()
+            .any(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == caret))
+    );
+
+    assert!(tree.paste_text(id, "text", ChangeSource::Keyboard));
+    assert!(tree.set_text_selection_utf16(id, [0, 2]));
+    solve(&mut tree, &mut cache);
+    extract_draw_list(&tree, id, &mut cache, &mut paint, 1.0, &mut out);
+    assert!(
+        out.commands()
+            .iter()
+            .any(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == selection))
+    );
+    assert!(
+        !out.commands()
+            .iter()
+            .any(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == caret))
+    );
 }
 
 #[test]

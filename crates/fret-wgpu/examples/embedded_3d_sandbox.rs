@@ -1273,6 +1273,7 @@ impl Sandbox {
                     corners: Corners::all(5.0),
                     radius: 64.0,
                     opacity: 1.0,
+                    saturation: 1.0,
                 });
         }
         let overlay = self

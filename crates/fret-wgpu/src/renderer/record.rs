@@ -400,12 +400,13 @@ impl WgpuUiRenderer {
                 if layer.pixels.is_none() {
                     continue;
                 }
+                let filtered = layer.is_filtered();
                 if !target.coverage_only && layer.uses_parent_scene() {
                     layer_blend = Some(
                         self.backdrop_pipelines
                             .as_ref()
                             .expect("backdrop pipelines")
-                            .scene_layer(target.key),
+                            .scene_layer(target.key, filtered),
                     );
                 } else if target.scene_underlay
                     && !target.coverage_only
@@ -415,12 +416,18 @@ impl WgpuUiRenderer {
                         self.backdrop_pipelines
                             .as_ref()
                             .expect("backdrop pipelines")
-                            .scene_dst_in(),
+                            .scene_dst_in(filtered),
                     );
-                } else if layer.blend_mode == BlendMode::DstIn
-                    || !target.coverage_only && layer.blend_mode != BlendMode::SrcOver
-                {
-                    layer_blend = Some(&self.layer_pipelines[&(target.key, layer.blend_mode)]);
+                } else {
+                    let mode = if target.coverage_only && layer.blend_mode != BlendMode::DstIn {
+                        BlendMode::SrcOver
+                    } else {
+                        layer.blend_mode
+                    };
+                    let filtered = filtered && !(target.coverage_only && layer.uses_parent_scene());
+                    if mode != BlendMode::SrcOver || filtered {
+                        layer_blend = Some(&self.layer_pipelines[&(target.key, mode, filtered)]);
+                    }
                 }
             }
             let BatchKey {
@@ -508,26 +515,37 @@ impl WgpuUiRenderer {
                         }
                     }
                     BatchResources::Layer(id) => {
+                        let draw = &state.geometry.layers.draws[*id];
                         let layer = state.layers.as_ref().expect("layer state").textures[*id]
                             .as_ref()
                             .expect("prepared layer texture");
-                        pass.set_pipeline(layer_blend.map_or(&pipelines[3], |blend| &blend.first));
-                        let binding = if target.coverage_only {
-                            layer
-                                .coverage
+                        if target.coverage_only && draw.uses_parent_scene() && draw.is_filtered() {
+                            let coverage_pipeline = self
+                                .backdrop_pipelines
                                 .as_ref()
-                                .map_or(&layer.binding, |mask| &mask.binding)
-                        } else if target.scene_underlay
-                            && state.geometry.layers.draws[*id].blend_mode == BlendMode::DstIn
-                        {
-                            layer
-                                .scene_mask_binding
-                                .as_ref()
-                                .expect("scene-backed DstIn binding")
+                                .and_then(|pipelines| pipelines.filtered_scene_coverage.as_ref())
+                                .expect("filtered scene coverage pipeline");
+                            pass.set_pipeline(coverage_pipeline);
+                            pass.set_bind_group(1, &layer.binding, &[]);
                         } else {
-                            &layer.binding
-                        };
-                        pass.set_bind_group(1, binding, &[]);
+                            pass.set_pipeline(
+                                layer_blend.map_or(&pipelines[3], |blend| &blend.first),
+                            );
+                            let binding = if target.coverage_only {
+                                layer
+                                    .coverage
+                                    .as_ref()
+                                    .map_or(&layer.binding, |mask| &mask.binding)
+                            } else if target.scene_underlay && draw.blend_mode == BlendMode::DstIn {
+                                layer
+                                    .scene_mask_binding
+                                    .as_ref()
+                                    .expect("scene-backed DstIn binding")
+                            } else {
+                                &layer.binding
+                            };
+                            pass.set_bind_group(1, binding, &[]);
+                        }
                     }
                     BatchResources::Custom(material) => {
                         let material = if !target.is_layer && target.key != frame.signature.target {

@@ -139,7 +139,7 @@ fn rectangular_icon_and_focus_ring_snap_at_fractional_dpi() {
     ))));
     list.push_icon(&icon, bounds.translated([40.0, 0.0]), Color::WHITE);
     list.push(DrawCmd::PopClip);
-    let decoration = list.push_decoration(fret_render::QuadDecoration {
+    let decoration = list.push_decoration(&fret_render::QuadDecoration {
         ring_width: 1.6,
         ring_offset: 0.8,
         ring_color: super::BLUE,

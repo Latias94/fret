@@ -181,6 +181,8 @@ records! {
         pub accepts_text: bool,
         pub target: Option<NodeId>, pub viewport_hit: Option<(NodeId, [f32; 2])>,
         pub pointer_lock: Option<bool>,
+        /// An opted-in editor requested paste from the host's primary selection.
+        pub primary_paste: Option<NodeId>,
     }
     #[derive(Clone, PartialEq, Copy, Eq)]
     pub struct PointerCapture {

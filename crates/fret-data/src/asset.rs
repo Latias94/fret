@@ -2,9 +2,12 @@
 
 mod package;
 mod provider;
+mod resource;
 
 pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
+pub use resource::{ResourceStatus, TextureResolution};
+pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolution};
 
 use crate::SandboxPolicy;
 use crate::blueprint::{
@@ -39,11 +42,22 @@ data_records! {
     }
 }
 
+impl AssetStatus {
+    /// Reports the provider read lifecycle. `Ready` means the asset bytes are available.
+    pub const fn resource_status(&self) -> ResourceStatus {
+        match self {
+            Self::Ready { .. } => ResourceStatus::Ready,
+            Self::Pending => ResourceStatus::Loading,
+            Self::NotFound | Self::Error(_) => ResourceStatus::Error,
+        }
+    }
+}
+
 /// A document's logical asset reference, not yet resolved against its directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AssetRef(SmolStr);
 
-/// A normalized asset path and its resolved package boundary, when package-qualified.
+/// A normalized local, package-qualified, or scheme-qualified asset name.
 /// With the `atlas` feature, serde encodes it as `(package_id, rel_path)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetUri {
@@ -52,17 +66,23 @@ pub struct AssetUri {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("expected a portable asset path or `@package/path` that stays within its root")]
+#[error(
+    "expected a portable asset path, `@package/path`, or `scheme://path` that stays within its root"
+)]
 pub struct InvalidAssetUri;
 
 impl AssetRef {
     /// Normalizes separators and `.` segments without resolving relative `..` segments.
     pub fn new(reference: &str) -> Result<Self, InvalidAssetUri> {
-        normalize_path(reference, true).map(Self)
+        normalize_uri(reference, true).map(Self)
     }
 
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    fn is_rooted(&self) -> bool {
+        self.0.starts_with('@') || self.0.contains("://")
     }
 }
 
@@ -73,7 +93,7 @@ impl From<AssetUri> for AssetRef {
 }
 
 impl AssetUri {
-    /// Normalizes a root-relative or package-qualified path with no `..` segments.
+    /// Normalizes a root-relative, package-qualified, or scheme-qualified path with no `..`.
     /// Use [`PackageRoots::resolve`] when resolving a path in a registered scope.
     pub fn new(uri: &str) -> Result<Self, InvalidAssetUri> {
         EMPTY_PACKAGE_ROOTS.resolve(uri)
@@ -83,19 +103,33 @@ impl AssetUri {
         self.path.as_str()
     }
 
+    pub fn scheme(&self) -> Option<&str> {
+        self.as_str().split_once("://").map(|(scheme, _)| scheme)
+    }
+
+    /// The canonical path after the scheme separator, including its scope segment.
+    pub fn scheme_path(&self) -> Option<&str> {
+        self.as_str().split_once("://").map(|(_, path)| path)
+    }
+
     pub fn package_id(&self) -> Option<&str> {
         (self.package_end != 0).then(|| &self.path[..self.package_end])
     }
 
+    /// Removes the package prefix if present. A scheme-qualified URI stays intact.
     pub fn rel_path(&self) -> &str {
         self.package_id()
             .map_or(self.as_str(), |package| &self.path[package.len() + 1..])
     }
 
-    /// Resolves from this asset's directory without crossing the logical or package root.
+    /// Resolves from this asset's directory without crossing its root. For a scheme URI,
+    /// the first segment after `://` is the root for relative references.
     /// Use [`PackageRoots::resolve_ref`] for references that select a different scoped package.
     pub fn resolve(&self, reference: &AssetRef) -> Result<Self, InvalidAssetUri> {
         let target = reference.as_str();
+        if target.contains("://") {
+            return Self::new(target);
+        }
         if target.starts_with('@') {
             if let Some(package) = self.package_id()
                 && let Some(suffix) = target.strip_prefix(package)
@@ -112,14 +146,25 @@ impl AssetUri {
             }
             return Self::new(target);
         }
-        let directory = self.rel_path().rsplit_once('/').map(|(dir, _)| dir);
+        let (scheme, base) = self.as_str().split_once("://").map_or_else(
+            || (None, self.rel_path()),
+            |(scheme, path)| (Some(scheme), path),
+        );
+        let directory = base
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .or_else(|| scheme.map(|_| base));
         let mut segments: Vec<_> = directory
             .into_iter()
             .flat_map(|dir| dir.split('/'))
             .collect();
+        let root_depth = usize::from(scheme.is_some());
         for part in target.split('/') {
             if part == ".." {
-                segments.pop().ok_or(InvalidAssetUri)?;
+                if segments.len() == root_depth {
+                    return Err(InvalidAssetUri);
+                }
+                segments.pop();
             } else {
                 segments.push(part);
             }
@@ -128,15 +173,35 @@ impl AssetUri {
             return Err(InvalidAssetUri);
         }
         let relative = segments.join("/");
-        let path = self.package_id().map_or_else(
-            || SmolStr::new(&relative),
-            |package| format_smolstr!("{package}/{relative}"),
-        );
+        let path = match (scheme, self.package_id()) {
+            (Some(scheme), _) => format_smolstr!("{scheme}://{relative}"),
+            (_, Some(package)) => format_smolstr!("{package}/{relative}"),
+            _ => relative.into(),
+        };
         Ok(Self {
             path,
             package_end: self.package_end,
         })
     }
+}
+
+fn normalize_uri(uri: &str, relative_parent: bool) -> Result<SmolStr, InvalidAssetUri> {
+    let Some((scheme, path)) = uri.split_once("://") else {
+        return normalize_path(uri, relative_parent);
+    };
+    if !valid_scheme(scheme) || path.starts_with('@') {
+        return Err(InvalidAssetUri);
+    }
+    let path = normalize_path(path, false)?;
+    Ok(format_smolstr!("{scheme}://{path}"))
+}
+
+pub(crate) fn valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'+' | b'.' | b'-')
+        })
 }
 
 fn normalize_path(path: &str, relative_parent: bool) -> Result<SmolStr, InvalidAssetUri> {
@@ -240,6 +305,12 @@ pub trait AssetProvider {
         &EMPTY_PACKAGE_ROOTS
     }
 
+    /// Opts in to a scheme before Fret sends its canonical URIs to this provider.
+    /// Local and package-qualified assets do not require scheme support.
+    fn supports_scheme(&self, _scheme: &str) -> bool {
+        false
+    }
+
     /// A canonical URI and ready revision identify immutable bytes for this provider's lifetime,
     /// including across [`Self::release`] and reuse of the URI.
     fn fetch(&mut self, uri: &str) -> AssetStatus;
@@ -247,6 +318,20 @@ pub trait AssetProvider {
 
     /// Releases a canonical URI after its last consumer drops it.
     fn release(&mut self, _uri: &AssetUri) {}
+}
+
+/// Polls an asset through the caller's provider without dispatching unsupported schemes.
+pub fn poll_asset(provider: &mut dyn AssetProvider, uri: &AssetUri) -> AssetStatus {
+    let uri = match provider.package_roots().canonicalize(uri) {
+        Ok(uri) => uri,
+        Err(error) => return AssetStatus::Error(error.to_string().into()),
+    };
+    if let Some(scheme) = uri.scheme()
+        && !provider.supports_scheme(scheme)
+    {
+        return AssetStatus::Error(format_smolstr!("unsupported asset scheme `{scheme}`"));
+    }
+    provider.fetch(uri.as_str())
 }
 
 /// Loads a blueprint or reports pending URIs and the source projections read so far.
@@ -374,7 +459,7 @@ impl Document {
         file_id: u32,
         span: SourceSpan,
     ) -> Result<Option<Self>, BlueprintError> {
-        let (bytes, rev) = match provider.fetch(uri.as_str()) {
+        let (bytes, rev) = match poll_asset(provider, uri) {
             AssetStatus::Ready { bytes, rev } => (bytes, rev),
             AssetStatus::Pending => return Ok(None),
             AssetStatus::NotFound => return Err(invalid(span, format!("asset `{uri}` not found"))),

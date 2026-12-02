@@ -365,7 +365,7 @@ impl UiTree {
     ) -> Option<Rect> {
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
         if let Some(map) = self.surface_mapping(id).filter(|map| map.has_letterbox()) {
-            let [width, height] = map.viewport().size;
+            let [width, height] = map.logical_size();
             clip = clip.intersection(Rect::new(0.0, 0.0, width, height))?;
         }
         let mut origin = None;

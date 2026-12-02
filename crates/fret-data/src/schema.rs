@@ -128,17 +128,17 @@ general_properties! {
         "secret", "selected", "stop-propagation", "wrap", "when", "closable", "expanded",
     ],
     Text => [
-        "anchor", "aria-label", "box-shadow", "class", "clear-text", "clip-path", "cursor", "described-by", "drag-preview", "fallback", "font-family",
+        "anchor", "aria-label", "box-shadow", "class", "clear-text", "clip-path", "cursor", "described-by", "drag-preview", "fallback", "filter", "font-family",
         "font-features", "font-style", "font-variations",
         "forward-focus", "gradient", "grid-template-columns", "grid-template-rows", "id", "item-key", "key", "key-context",
         "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up",
         "on-drag-start", "on-drag-end", "on-drag-cancel", "on-drop", "part",
-        "placement", "placement-size", "placeholder", "role", "test-id", "text-decoration", "theme", "tooltip", "value",
+        "placement", "placement-size", "placeholder", "role", "test-id", "text-decoration", "text-effect", "theme", "tooltip", "value",
     ],
     Color => [
-        "background", "border-color", "gradient-end", "gradient-start", "inset-shadow-color", "ring-color",
-        "scrim-color", "shadow-color", "text-color", "text-decoration-color", "text-shadow-color",
-        "text-stroke-color", "tint",
+        "background", "border-color", "caret-color", "gradient-end", "gradient-start", "inset-shadow-color",
+        "placeholder-color", "ring-color", "scrim-color", "selection-color", "shadow-color", "text-color",
+        "text-decoration-color", "text-shadow-color", "text-stroke-color", "tint",
     ],
     Length => [
         "column-gap", "font-size", "gap", "height", "hit-slop", "inset", "inset-bottom",
@@ -146,21 +146,21 @@ general_properties! {
         "line-height", "margin", "margin-bottom", "margin-end", "margin-left", "margin-right",
         "margin-start", "margin-top", "margin-x", "margin-y", "max-height", "max-width",
         "min-height", "min-width", "padding", "padding-bottom", "padding-end", "padding-left",
-        "padding-right", "padding-start", "padding-top", "padding-x", "padding-y", "row-gap", "width",
+        "padding-right", "padding-start", "padding-top", "padding-x", "padding-y", "row-gap", "width", "word-spacing",
     ],
     Scalar => [
-        "aria-valuenow", "backdrop-blur", "border-bottom-width", "border-end-width", "border-left-width",
+        "aria-valuenow", "backdrop-blur", "backdrop-saturation", "border-bottom-width", "border-end-width", "border-left-width",
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
-        "flex-shrink", "font-weight", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
+        "flex-shrink", "font-weight", "font-width", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
         "inset-shadow-offset-y", "inset-shadow-spread", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
         "perspective", "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left",
         "radius-top-right", "ring-offset", "ring-width", "rotate-x", "rotate-y", "rotation", "scale-x", "scale-y", "shadow-blur",
         "shadow-offset-x", "shadow-offset-y", "shadow-spread", "skew-x", "skew-y", "tab-index", "text-decoration-thickness",
         "text-shadow-offset-x", "text-shadow-offset-y", "text-stroke-width", "text-underline-offset",
-        "translate-x", "translate-y", "translate-z", "z-index",
+        "translate-x", "translate-y", "translate-z", "visible-ratio", "z-index",
     ],
     Value(ValueKind::Vec2) => ["placement-point", "shadow-offset"],
-    Value(ValueKind::I64) => ["vertex-count", "drag-kind"],
+    Value(ValueKind::I64) => ["vertex-count", "drag-kind", "visible-chars"],
     Asset => ["font", "font-src", "image", "material", "src"],
     Enum(&["start", "center", "end", "bottom-left", "stretch"]) => ["align-items"],
     Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self"],
@@ -177,6 +177,7 @@ general_properties! {
     Enum(&["normal", "tabular"]) => ["font-variant-numeric"],
     Enum(&["start", "center", "end", "space-between", "space-around", "space-evenly"]) => ["justify-content"],
     Enum(&["persistent", "popover", "menu", "modal", "tooltip"]) => ["layer"],
+    Enum(&["normal", "anywhere", "break-word"]) => ["overflow-wrap"],
     Enum(&["auto", "contain"]) => ["overscroll-behavior"],
     Enum(&["pass", "stop", "ignore-self", "ignore-tree"]) => ["pointer-filter"],
     Enum(&["relative", "absolute"]) => ["position"],
@@ -186,14 +187,28 @@ general_properties! {
     Enum(&["start", "end", "left", "right", "center", "justify"]) => ["text-align"],
     Enum(&["auto", "none", "cap-alphabetic", "cap-baseline"]) => ["text-box-trim"],
     Enum(&["ltr", "rtl", "auto", "inherit"]) => ["text-direction"],
-    Enum(&["clip", "ellipsis"]) => ["text-overflow"],
+    Enum(&["clip", "ellipsis", "middle-ellipsis"]) => ["text-overflow"],
     Enum(&["top", "center", "bottom"]) => ["vertical-align"],
+    Enum(&["after-shaping", "before-shaping"]) => ["visible-chars-mode"],
+    Enum(&["normal", "nowrap", "pre", "pre-wrap", "pre-line"]) => ["white-space"],
+    Enum(&["normal", "break-all", "keep-all"]) => ["word-break"],
 }
 
-const TEXT_INPUT_PROPS: &[PropSpec] = &[
+pub(crate) const TEXT_INPUT_PROPS: &[PropSpec] = &[
     PropSpec::new("multiline", Bool),
     PropSpec::new("primary-enter-submit", Bool),
     PropSpec::new("clear-on-escape", Bool),
+    PropSpec::new("select-all-on-focus", Bool),
+    PropSpec::new("deselect-on-focus-loss", Bool),
+    PropSpec::new("middle-mouse-paste", Bool),
+    PropSpec::new("max-length", Value(ValueKind::I64)),
+    PropSpec::new("caret-blink-ms", Value(ValueKind::I64)),
+    PropSpec::new(
+        "ime-purpose",
+        Enum(&[
+            "normal", "password", "number", "decimal", "email", "url", "phone", "search",
+        ]),
+    ),
 ];
 const TEXTURE_FIT: PropSpec = PropSpec::new("fit", Enum(&["fill", "contain", "cover"]));
 const RENDER_SLOT_ID: PropSpec = PropSpec {
@@ -201,12 +216,23 @@ const RENDER_SLOT_ID: PropSpec = PropSpec {
     kind: Value(ValueKind::I64),
     required: true,
 };
+const AXIS_STRETCH: PropType = Enum(&["stretch", "tile", "tile-fit"]);
+const FALLBACK_TEXTURE: PropSpec = PropSpec::new("fallback-texture", Asset);
+const FALLBACK_COLOR: PropSpec = PropSpec::new("fallback-color", Color);
 const SPRITE_PROPS: &[PropSpec] = &[
     PropSpec::new("texture", Asset),
     PropSpec::new("uv", Value(ValueKind::Vec4)),
     TEXTURE_FIT,
+    FALLBACK_TEXTURE,
+    FALLBACK_COLOR,
     PropSpec::new("nine-slice", Value(ValueKind::Vec4)),
     PropSpec::new("inset-scale", Scalar),
+    PropSpec::new("nine-slice-x", AXIS_STRETCH),
+    PropSpec::new("nine-slice-y", AXIS_STRETCH),
+    PropSpec::new("omit-center", Bool),
+    PropSpec::new("radial-fill", Scalar),
+    PropSpec::new("radial-start-angle", Scalar),
+    PropSpec::new("radial-clockwise", Bool),
 ];
 
 /// Tags implemented by `fret-data` and `fret-core` without a widget registry.
@@ -232,6 +258,8 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
         PropSpec::new("uv", Value(ValueKind::Vec4)),
         PropSpec::new("interactive", Bool),
         TEXTURE_FIT,
+        FALLBACK_TEXTURE,
+        FALLBACK_COLOR,
     ]),
     TagSpec::new("render-slot", &[]).with_properties(&[RENDER_SLOT_ID]),
     TagSpec::new("icon", &[]).with_properties(&[
@@ -324,6 +352,7 @@ pub fn canonical_property<'a>(tag: &str, name: &'a str) -> &'a str {
         "text" | "label" if is_text_tag(tag) => "value",
         "value" | "path" if tag == "icon" => "icon-path",
         "atlas" => "texture",
+        "color-matrix" => "filter",
         name => name,
     }
 }
@@ -334,7 +363,15 @@ pub fn property_aliases<'a>(
     canonical: &'a str,
 ) -> impl Iterator<Item = &'static str> + 'a {
     [
-        "bg", "color", "align", "text", "label", "value", "path", "atlas",
+        "bg",
+        "color",
+        "align",
+        "text",
+        "label",
+        "value",
+        "path",
+        "atlas",
+        "color-matrix",
     ]
     .into_iter()
     .filter(move |&alias| alias != canonical && canonical_property(tag, alias) == canonical)

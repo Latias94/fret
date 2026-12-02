@@ -321,7 +321,9 @@ impl WgpuUiRenderer {
         }
         let mut backdrop_ct = 0;
         let mut captures_in_layer = false;
-        let mut has_scene_layers = false;
+        let mut scene_layers = [false; 2];
+        let mut scene_masks = [false; 2];
+        let mut filtered_scene_coverage = false;
         for (index, batch) in geometry.batcher.batches.iter().enumerate() {
             let batch_target = if let Some(scope) = batch.key.scope.checked_sub(1) {
                 if geometry.layers.draws[scope as usize].pixels.is_none() {
@@ -359,24 +361,29 @@ impl WgpuUiRenderer {
                     let uses_parent_scene = layer.uses_parent_scene();
                     let mode = layer.blend_mode;
                     let parent = layer.parent;
+                    let filtered = layer.is_filtered();
                     if pixels.is_none() {
                         stats.draw_calls -= 1;
                     } else if uses_parent_scene {
-                        has_scene_layers = true;
-                        stats.draw_calls += 1;
-                    } else if mode != BlendMode::SrcOver {
-                        self.layer_pipelines
-                            .entry((batch_target, mode))
-                            .or_insert_with(|| {
-                                self.shaders.layer_blend(&self.device, batch_target, mode)
-                            });
-                        let parent_uses_scene = mode == BlendMode::DstIn
+                        scene_layers[usize::from(filtered)] = true;
+                        filtered_scene_coverage |= filtered
                             && parent.checked_sub(1).is_some_and(|parent| {
                                 geometry.layers.draws[parent as usize].uses_parent_scene()
                             });
+                        stats.draw_calls += 1;
+                    } else if mode != BlendMode::SrcOver || filtered {
+                        self.ensure_layer_blend(batch_target, mode, filtered);
+                        let parent_uses_scene = parent.checked_sub(1).is_some_and(|parent| {
+                            geometry.layers.draws[parent as usize].uses_parent_scene()
+                        });
+                        let scene_mask = parent_uses_scene && mode == BlendMode::DstIn;
+                        if scene_mask {
+                            scene_masks[usize::from(filtered)] = true;
+                        } else if parent_uses_scene && filtered && mode != BlendMode::SrcOver {
+                            self.ensure_layer_blend(batch_target, BlendMode::SrcOver, true);
+                        }
                         stats.draw_calls += u32::from(
-                            matches!(mode, BlendMode::Screen | BlendMode::Multiply)
-                                || parent_uses_scene,
+                            matches!(mode, BlendMode::Screen | BlendMode::Multiply) || scene_mask,
                         );
                     }
                     BatchResources::Layer(id as usize)
@@ -396,7 +403,13 @@ impl WgpuUiRenderer {
         if backdrop_ct == 0 {
             state.backdrop = None;
         } else {
-            self.ensure_backdrop_pipelines(target, captures_in_layer, has_scene_layers);
+            self.ensure_backdrop_pipelines(
+                target,
+                captures_in_layer,
+                scene_layers,
+                scene_masks,
+                filtered_scene_coverage,
+            );
             let backdrop = state.backdrop.get_or_insert_with(Box::default);
             backdrop.resize(geometry.backdrops.len(), backdrop_ct);
             backdrop

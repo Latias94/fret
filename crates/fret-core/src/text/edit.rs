@@ -111,6 +111,22 @@ impl TextEditState {
         changed
     }
 
+    pub(super) fn limit_replacement<'a>(&self, range: &Range<usize>, text: &'a str) -> &'a str {
+        let Some(maximum) = self.config.and_then(|config| config.max_length) else {
+            return text;
+        };
+        let retained = self.draft[..range.start]
+            .chars()
+            .chain(self.draft[range.end..].chars())
+            .take(maximum)
+            .count();
+        let end = text
+            .char_indices()
+            .nth(maximum - retained)
+            .map_or(text.len(), |(byte, _)| byte);
+        &text[..end]
+    }
+
     fn replay_history(&mut self, direction: HistoryDirection) -> Option<bool> {
         let (range, text, selection) = self.history.step(direction)?;
         let changed = replace_text(&mut self.draft, range, text);
@@ -147,22 +163,20 @@ impl TextEditState {
     pub(super) fn paint(
         &self,
         (geometry, origin): (&EditGeometry, [f32; 2]),
-        color: Color,
-        selection_alpha: f32,
+        (caret_color, selection_color): (Color, Color),
         caret_visible: bool,
         out: &mut DrawList,
     ) {
-        if color.a <= 0.0 {
-            return;
-        }
         let rect = |box_| geometry.rect(box_).translated(origin);
         let selection = self.selection_in(geometry);
-        if selection_alpha > 0.0 {
+        if selection_color.a > 0.0 {
             selection.geometry_with(&geometry.layout, |r, _| {
-                paint_mark(out, rect(r), color.modulate_alpha(selection_alpha));
+                paint_mark(out, rect(r), selection_color);
             });
         }
-        if let Some(mark) = &self.composition {
+        if caret_color.a > 0.0
+            && let Some(mark) = &self.composition
+        {
             geometry
                 .selection(
                     [mark.marked.start, mark.marked.end],
@@ -172,14 +186,14 @@ impl TextEditState {
                     let mut r = rect(r);
                     r.y += r.height - 1.0;
                     r.height = 1.0;
-                    paint_mark(out, r, color);
+                    paint_mark(out, r, caret_color);
                 });
         }
-        if caret_visible && selection.is_collapsed() {
+        if caret_visible && caret_color.a > 0.0 && selection.is_collapsed() {
             paint_mark(
                 out,
                 geometry.caret_rect(selection.focus()).translated(origin),
-                color,
+                caret_color,
             );
         }
     }
@@ -252,7 +266,6 @@ impl UiTree {
         }
     }
     pub(crate) fn blur_text(&mut self, id: NodeId, source: ChangeSource) {
-        let editable = self.is_text_editing(id);
         self.finish_text(id, Some(CommitPolicy::Blur), source);
         let secret = self.secret_text(id);
         if let Some(edit) = self.text_edits.get_mut(id) {
@@ -260,14 +273,31 @@ impl UiTree {
             if secret {
                 edit.history.clear();
             }
-            if !editable {
-                let mut selection = edit.selection_state();
-                selection.bytes[0] = selection.bytes[1];
-                selection.affinity[0] = selection.affinity[1];
-                edit.restore_selection(selection);
-                edit.selection_gesture = None;
-                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
-            }
+        }
+        self.deselect_blurred_text(id);
+    }
+
+    fn deselect_blurred_text(&mut self, id: NodeId) {
+        let Some(edit) = self.text_edits.get_mut(id) else {
+            return;
+        };
+        edit.selection_gesture = None;
+        if edit
+            .config
+            .is_none_or(|config| config.deselect_on_focus_loss)
+            && !edit.selection().is_empty()
+        {
+            let caret = edit.visual_selection()[1];
+            self.set_visual_selection(id, [caret; 2], None);
+        }
+    }
+
+    pub(crate) fn select_text_on_focus(&mut self, id: NodeId) {
+        if let Some(edit) = self.selection_edit(id)
+            && edit.config.is_some_and(|config| config.select_all_on_focus)
+            && !edit.composing()
+        {
+            self.set_text_selection(id, [0, edit.draft.len()]);
         }
     }
 
@@ -451,7 +481,7 @@ impl UiTree {
             return false;
         };
         let text = single_line_text(edit, text);
-        let text = text.as_ref();
+        let text = edit.limit_replacement(&range, &text);
         let changed = match edit.marked_range() {
             Some(marked) if marked == range => edit.commit_mark(Some(text)),
             Some(_) => return false,
@@ -494,6 +524,16 @@ impl UiTree {
             let Some(edit) = self.active_text_edit(id).filter(|edit| !edit.composing()) else { return false; };
             let range = edit.selection();
             self.replace_draft(root, id, range, text, source, EditKind::Isolated)
+        };
+        /// Fulfils a middle-button primary-selection request for the same focused editor.
+        #[must_use]
+        pub fn paste_primary_selection(&mut self, root: NodeId, id: NodeId, text: &str) -> bool = {
+            if self.focused() != Some(id) || !self.window_has_focus(root)
+                || !self.text_edit(id).and_then(TextEditState::config).is_some_and(|config| config.middle_mouse_paste)
+            {
+                return false;
+            }
+            self.paste_text(root, text, ChangeSource::Mouse)
         };
         pub(super) fn set_text_selection(&mut self, id: NodeId, selection: [usize; 2]) -> () = {
             self.set_visual_selection(id, selection.map(|byte| Caret { byte, ..Default::default() }), None);

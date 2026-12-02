@@ -29,7 +29,7 @@ fn aspect_contained_hud_maps_points_and_routes_letterbox_to_the_scene() {
         UiScaleSnap::Continuous,
         Default::default(),
     );
-    assert_eq!(mapping.viewport().size, [320.0, 180.0]);
+    assert_eq!(mapping.logical_size(), [320.0, 180.0]);
     assert_eq!(
         mapping.physical_content_rect(),
         Rect::new(0.0, 75.0, 800.0, 450.0)

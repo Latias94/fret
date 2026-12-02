@@ -163,6 +163,23 @@ impl ViewportMetrics {
     }
 }
 
+impl From<SurfaceMapping> for ViewportMetrics {
+    fn from(mapping: SurfaceMapping) -> Self {
+        let [left, right, top, bottom] = mapping.logical_safe_insets();
+        Self {
+            size: mapping.logical_size(),
+            safe_area: Edges {
+                left,
+                right,
+                top,
+                bottom,
+            },
+            root_font_size: DEFAULT_ROOT_FONT_SIZE,
+        }
+        .normalized()
+    }
+}
+
 impl ViewportMetrics {
     fn normalized(self) -> Self {
         let extent = |value: f32| {
@@ -1012,7 +1029,7 @@ impl<'a> LayoutPass<'a> {
         self.snap = LayoutSnap::Surface(Some(mapping.scale()));
         self.metrics = ViewportMetrics {
             root_font_size: self.metrics.root_font_size,
-            ..mapping.viewport()
+            ..mapping.into()
         };
         self.mapping = Some(mapping);
         self

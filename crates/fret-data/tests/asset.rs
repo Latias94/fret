@@ -249,6 +249,7 @@ fn serde_deserialization_validates_canonical_asset_uris() {
     for (path, json) in [
         ("@ui/./cards//card.fret", r#"["@ui","cards/card.fret"]"#),
         ("ui/card.fret", r#"[null,"ui/card.fret"]"#),
+        ("asset://ui/./card.fret", r#"[null,"asset://ui/card.fret"]"#),
     ] {
         let uri = AssetUri::new(path).unwrap();
         assert_eq!(serde_json::to_string(&uri).unwrap(), json);
@@ -262,6 +263,7 @@ fn serde_deserialization_validates_canonical_asset_uris() {
         r#"[null,"@ui/inside.fret"]"#,
         r#"[null,"ui/AUX.png"]"#,
         r#"[null,"ui/%2e%2e/outside.fret"]"#,
+        r#"[null,"asset://ui/./card.fret"]"#,
     ] {
         assert!(serde_json::from_str::<AssetUri>(invalid).is_err());
     }
@@ -788,9 +790,10 @@ computed total "{counter + player.hp}"
 tokens { color-500 "#ff0000"; }
 style text { cue-hover "sounds/hover.ogg"; }
 export template Card {
-    text value=" {total} {$color-500} {$env.vw} {t('hud.title')} " font="fonts/ui.otf" image="icons/hp.png" src="@core/icons/gold.png" cue-click="sounds/click.ogg"
+    text value=" {total} {$color-500} {$env.vw} {t('hud.title')} " cue-click="sounds/click.ogg"
     text_input bind:value="{counter}"
     box bg=$color-500
+    sprite atlas="icons/hp.png" fallback-texture="@core/icons/gold.png"
 }
 "##;
     let mut provider = Provider::new([
@@ -848,10 +851,9 @@ export template Card {
         [
             "ui/panels/panel.fret",
             "ui/panels/sounds/hover.ogg",
-            "ui/panels/fonts/ui.otf",
+            "ui/panels/sounds/click.ogg",
             "ui/panels/icons/hp.png",
-            "@core/icons/gold.png",
-            "ui/panels/sounds/click.ogg"
+            "@core/icons/gold.png"
         ]
     );
     let mut store = DataStore::new();
@@ -861,7 +863,7 @@ export template Card {
     let namespace = MountId("mod.hud".into());
     let mount =
         mount_blueprint(&mut tree, &mut store, ui, "widgets::Card", Some(namespace)).unwrap();
-    let [title, input, panel] = tree.children(mount.root()).try_into().unwrap();
+    let [title, input, panel, _sprite] = tree.children(mount.root()).try_into().unwrap();
     let total = store.find_path("mod.hud.widgets::total").unwrap();
     assert_eq!(store.get(total), Some(&UiValue::I64(8)));
     assert_eq!(store.origin(total), Some(PathOrigin::Local));

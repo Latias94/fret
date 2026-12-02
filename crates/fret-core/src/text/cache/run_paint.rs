@@ -1,12 +1,12 @@
 use std::{collections::BinaryHeap, ops::Range};
 
-use fret_render::{Color, DrawList, PositionedGlyph, Rect};
+use fret_render::{Color, DrawList, GlyphRunSource, PositionedGlyph, Rect};
 use parley::{Affinity, RangedBuilder, StyleProperty, layout::GlyphRun};
 use smallvec::SmallVec;
 
 use crate::text::{
-    Brush, ResolvedTextStyle, RichText, TextDecoration, TextDecorationLine, geometry::DisplayMap,
-    paint_mark, positive_or,
+    Brush, ResolvedTextStyle, RichText, TextDecoration, TextDecorationLine, TextEffect,
+    effect::EffectSample, geometry::DisplayMap, paint_mark, positive_or,
 };
 
 pub(super) fn push_default_decoration(
@@ -45,6 +45,7 @@ pub(super) fn push_spans(
     builder: &mut RangedBuilder<'_, Brush>,
     rich: &RichText,
     map: Option<&DisplayMap>,
+    text_len: usize,
     decoration: TextDecoration,
 ) {
     let mut paint_ranges = SmallVec::<[(Range<usize>, usize); 4]>::new();
@@ -59,8 +60,18 @@ pub(super) fn push_spans(
                     ..map.display_byte(span.range.end, Affinity::Upstream)
             },
         );
+        let range = range.start..range.end.min(text_len);
         if range.is_empty() {
             continue;
+        }
+        if let Some(family) = &span.font_family {
+            builder.push(
+                StyleProperty::FontFamily(family.as_str().into()),
+                range.clone(),
+            );
+        }
+        if let Some(style) = span.font_style {
+            builder.push(style, range.clone());
         }
         if let Some(size) = span.size.filter(|v| v.is_finite() && *v > 0.0) {
             builder.push(StyleProperty::FontSize(size), range.clone());
@@ -79,7 +90,11 @@ pub(super) fn push_spans(
             builder.push(StyleProperty::UnderlineBrush(brush), range.clone());
             builder.push(StyleProperty::StrikethroughBrush(brush), range.clone());
         }
-        if span.color.is_some() || span.overline || span.decoration_color.is_some() {
+        if span.color.is_some()
+            || span.overline
+            || span.decoration_color.is_some()
+            || span.background_color.is_some()
+        {
             paint_ranges.push((range, index));
         }
     }
@@ -99,6 +114,7 @@ fn push_span_brushes(
             color: span.color,
             overline: default_overline || span.overline,
             decoration_color: span.decoration_color,
+            background_color: span.background_color,
         }
     };
     if let [(range, index)] = ranges {
@@ -115,6 +131,7 @@ fn push_span_brushes(
     let mut ranges = ranges.iter().peekable();
     let mut fills = BinaryHeap::<(usize, usize)>::new();
     let mut decorations = BinaryHeap::<(usize, usize)>::new();
+    let mut backgrounds = BinaryHeap::<(usize, usize)>::new();
     let mut overline_until = 0;
     for pair in boundaries.windows(2) {
         let from = pair[0];
@@ -126,6 +143,9 @@ fn push_span_brushes(
             if styled.decoration_color.is_some() {
                 decorations.push((*index, range.end));
             }
+            if styled.background_color.is_some() {
+                backgrounds.push((*index, range.end));
+            }
             if styled.overline {
                 overline_until = overline_until.max(range.end);
             }
@@ -134,11 +154,15 @@ fn push_span_brushes(
         let decoration_color = active_color(&mut decorations, from, |index| {
             rich.spans[index].decoration_color
         });
+        let background_color = active_color(&mut backgrounds, from, |index| {
+            rich.spans[index].background_color
+        });
         builder.push(
             StyleProperty::Brush(Brush {
                 color,
                 overline: default_overline || overline_until > from,
                 decoration_color,
+                background_color,
             }),
             from..pair[1],
         );
@@ -160,6 +184,7 @@ fn active_color(
 pub(super) struct GlyphRunPaint {
     pub(super) range: Range<usize>,
     pub(super) color: Option<Color>,
+    pub(super) background: Option<(Rect, Color)>,
     marks: SmallVec<[(Rect, Option<Color>); 3]>,
 }
 
@@ -169,7 +194,7 @@ impl GlyphRunPaint {
         range: Range<usize>,
         x: f32,
         width: f32,
-        (dy, line_top): (f32, f32),
+        (dy, line_top, line_bottom): (f32, f32, f32),
         scale: f32,
         decoration: TextDecoration,
     ) -> Self {
@@ -216,6 +241,21 @@ impl GlyphRunPaint {
         Self {
             range,
             color: styled.brush.color,
+            background: styled
+                .brush
+                .background_color
+                .filter(|color| color.a > 0.0)
+                .map(|color| {
+                    (
+                        Rect::new(
+                            x / scale,
+                            line_top / scale,
+                            width / scale,
+                            (line_bottom - line_top) / scale,
+                        ),
+                        color,
+                    )
+                }),
             marks,
         }
     }
@@ -226,50 +266,120 @@ impl GlyphRunPaint {
         origin: [f32; 2],
         fill: Color,
         opacity: f32,
+        x: Option<&Range<f32>>,
     ) {
         for &(line, color) in &self.marks {
             let color = color.map_or(fill, |color| color.modulate_alpha(opacity));
-            if color.a > 0.0 {
+            if color.a > 0.0
+                && let Some(line) = restrict_x(line, x)
+            {
                 paint_mark(out, line.translated(origin), color);
             }
         }
     }
 }
 
-pub(super) fn paint_glyphs(
-    out: &mut DrawList,
-    glyphs: &[PositionedGlyph],
-    origin: [f32; 2],
-    fill: Color,
-    style: ResolvedTextStyle<'_>,
-    opacity: f32,
-) {
-    let shadow = style
-        .shadow
-        .filter(|shadow| shadow.color.a > 0.0 && shadow.offset.into_iter().all(f32::is_finite));
-    let stroke = style
-        .stroke
-        .filter(|stroke| stroke.color.a > 0.0 && stroke.width.is_finite() && stroke.width > 0.0);
-    if glyphs.is_empty() || (fill.a <= 0.0 && shadow.is_none() && stroke.is_none()) {
-        return;
+pub(super) fn restrict_x(rect: Rect, x: Option<&Range<f32>>) -> Option<Rect> {
+    let (left, right) = x.map_or((rect.x, rect.x + rect.width), |x| {
+        (rect.x.max(x.start), (rect.x + rect.width).min(x.end))
+    });
+    (left < right).then_some(Rect::new(left, rect.y, right - left, rect.height))
+}
+
+pub(super) struct GlyphPaint<'a> {
+    pub(super) origin: [f32; 2],
+    pub(super) style: ResolvedTextStyle<'a>,
+    pub(super) opacity: f32,
+    pub(super) effect: Option<EffectSample>,
+}
+
+impl GlyphPaint<'_> {
+    pub(super) fn paint(
+        &self,
+        out: &mut DrawList,
+        glyphs: &[PositionedGlyph],
+        range: Range<usize>,
+        fill: Color,
+    ) {
+        let run = &glyphs[range.clone()];
+        let Some(effect) = self.effect else {
+            self.paint_run(out, run, fill, self.opacity, None);
+            return;
+        };
+        match effect.effect {
+            TextEffect::Wave { .. } | TextEffect::Shake { .. } | TextEffect::Jitter { .. } => {
+                self.paint_run(out, run, fill, self.opacity, Some((effect, range.start)));
+            }
+            TextEffect::Pulse { .. } => {
+                let (fill, alpha) = effect.ink(range.start, glyphs.len(), fill);
+                self.paint_run(out, run, fill, self.opacity * alpha, None);
+            }
+            TextEffect::Fade { .. } | TextEffect::Rainbow { .. } => {
+                for index in range {
+                    let (fill, alpha) = effect.ink(index, glyphs.len(), fill);
+                    self.paint_run(
+                        out,
+                        &glyphs[index..=index],
+                        fill,
+                        self.opacity * alpha,
+                        None,
+                    );
+                }
+            }
+        }
     }
-    if shadow.is_none() && stroke.is_none() {
-        out.push_glyph_run_at(glyphs, fill, origin.into());
-        return;
-    }
-    let source = out.append_glyphs_at(glyphs, origin);
-    if let Some(shadow) = shadow {
-        out.push_glyph_shadow_pass(source, shadow.color.modulate_alpha(opacity), shadow.offset);
-    }
-    if let Some(stroke) = stroke {
-        out.push_glyph_pass(
-            source,
-            stroke.color.modulate_alpha(opacity),
-            [0.0; 2],
-            stroke.width,
-        );
-    }
-    if fill.a > 0.0 {
-        out.push_glyph_pass(source, fill, [0.0; 2], 0.0);
+
+    fn paint_run(
+        &self,
+        out: &mut DrawList,
+        glyphs: &[PositionedGlyph],
+        fill: Color,
+        opacity: f32,
+        positions: Option<(EffectSample, usize)>,
+    ) {
+        let shadow = self
+            .style
+            .shadow
+            .filter(|shadow| shadow.color.a > 0.0 && shadow.offset.into_iter().all(f32::is_finite));
+        let stroke = self.style.stroke.filter(|stroke| {
+            stroke.color.a > 0.0 && stroke.width.is_finite() && stroke.width > 0.0
+        });
+        let fill = fill.modulate_alpha(opacity);
+        if glyphs.is_empty()
+            || opacity <= 0.0
+            || (fill.a <= 0.0 && shadow.is_none() && stroke.is_none())
+        {
+            return;
+        }
+        let source = if let Some((effect, index)) = positions {
+            let start = out.glyphs().len() as u32;
+            for (ordinal, glyph) in glyphs.iter().enumerate() {
+                let [dx, dy] = effect.offset(index + ordinal);
+                out.append_glyphs_at(
+                    std::slice::from_ref(glyph),
+                    [self.origin[0] + dx, self.origin[1] + dy],
+                );
+            }
+            GlyphRunSource::Text {
+                start,
+                count: glyphs.len() as u32,
+            }
+        } else {
+            out.append_glyphs_at(glyphs, self.origin)
+        };
+        if let Some(shadow) = shadow {
+            out.push_glyph_shadow_pass(source, shadow.color.modulate_alpha(opacity), shadow.offset);
+        }
+        if let Some(stroke) = stroke {
+            out.push_glyph_pass(
+                source,
+                stroke.color.modulate_alpha(opacity),
+                [0.0; 2],
+                stroke.width,
+            );
+        }
+        if fill.a > 0.0 {
+            out.push_glyph_pass(source, fill, [0.0; 2], 0.0);
+        }
     }
 }

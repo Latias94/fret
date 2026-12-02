@@ -290,7 +290,7 @@ fn quad(bounds: Rect, fill: Color) -> DrawCmd {
 }
 
 fn add_shadow(list: &mut DrawList, blur: f32, inset: bool) -> fret_render::QuadDecorationId {
-    list.push_decoration(QuadDecoration {
+    list.push_decoration(&QuadDecoration {
         shadows: [BoxShadow {
             blur,
             inset,
@@ -773,6 +773,7 @@ fn two_pass_blends_apply_depth_and_stencil_writes_on_the_source_draw() {
                 opacity: 1.0,
                 blend_mode: mode,
                 bounds,
+                color_matrix: None,
             });
             list.push(quad(bounds, Color::from_linear(0.5, 0.5, 0.5, 1.0)));
             list.push(DrawCmd::PopLayer);
@@ -832,6 +833,7 @@ fn enlarged_bucketed_layer_remains_opaque_at_its_content_edges() {
         opacity: 1.0,
         blend_mode: fret_render::BlendMode::SrcOver,
         bounds,
+        color_matrix: None,
     });
     list.push(quad(bounds, GREEN));
     list.push(DrawCmd::PopLayer);
@@ -935,12 +937,14 @@ fn clipped_ui_and_backdrop_layers_preserve_engine_scissor_and_blend_state() {
         opacity: 0.5,
         blend_mode: fret_render::BlendMode::SrcOver,
         bounds: glass,
+        color_matrix: None,
     });
     list.push(DrawCmd::BackdropBlur {
         bounds: glass,
         corners: Corners::default(),
         radius: 4.0,
         opacity: 1.0,
+        saturation: 1.0,
     });
     list.push(DrawCmd::PopLayer);
     renderer
@@ -1541,7 +1545,7 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
     let screen_target = TARGET.with_color_format(wgpu::TextureFormat::Bgra8UnormSrgb);
     let msaa_target = PassTargetKey::new(FORMAT)
         .with_depth_format(wgpu::TextureFormat::Depth24Plus)
-        .with_sample_count(4)
+        .with_sample_count(4, &renderer)
         .unwrap();
     let hdr_target = TARGET.with_color_format(wgpu::TextureFormat::Rgba16Float);
     hdr.set_hdr_white_scale(2.0);
@@ -2908,8 +2912,8 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         UvRect::FULL,
         Color::WHITE,
         fret_render::TexturePaint {
-            corners: Corners::default(),
             nine_slice: Some(NineSliceInsets::all(2.0)),
+            ..Default::default()
         },
     );
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
@@ -3870,15 +3874,48 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
 }
 
 #[test]
-fn invalid_sample_counts_are_rejected_before_pipeline_creation() {
-    let key = PassTargetKey::new(FORMAT);
-    for count in [0, 2, 3, 8, u32::MAX] {
-        assert!(
-            matches!(key.with_sample_count(count), Err(RenderError::UnsupportedSampleCount(value)) if value == count)
-        );
+fn sample_count_builder_uses_enabled_device_and_formats() {
+    use wgpu::{DownlevelFlags, Features, TextureFormatFeatureFlags as Flags};
+
+    let instance = wgpu::Instance::default();
+    let extension = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    for required_features in [Features::empty(), extension] {
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        if !adapter.features().contains(required_features) {
+            continue;
+        }
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features,
+                ..Default::default()
+            }))
+            .unwrap();
+        let renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let native = device.features().contains(extension)
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+        let supported = |format: wgpu::TextureFormat| {
+            let actual = adapter.get_texture_format_features(format).flags;
+            if native {
+                actual
+            } else {
+                actual & format.guaranteed_format_features(device.features()).flags
+            }
+        };
+        for count in [1, 2, 4, 8] {
+            let works = |flags: Flags| flags.sample_count_supported(count);
+            assert_eq!(
+                TARGET.with_sample_count(count, &renderer).is_ok(),
+                works(supported(FORMAT))
+            );
+            assert_eq!(
+                WORLD_TARGET.with_sample_count(count, &renderer).is_ok(),
+                works(supported(FORMAT)) && works(supported(wgpu::TextureFormat::Depth32Float))
+            );
+        }
     }
-    assert_eq!(key.with_sample_count(1).unwrap(), key);
-    assert_eq!(key.with_sample_count(4).unwrap().sample_count(), 4);
 }
 
 #[test]
