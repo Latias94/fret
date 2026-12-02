@@ -43,7 +43,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::{configuration::EventConfig, style::Theme};
+use self::{
+    configuration::EventConfig,
+    style::{StyleRules, Theme},
+};
 use crate::SurfaceEnvironment;
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
@@ -102,14 +105,14 @@ data_records! {
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
     }
     [] struct MountedNode {
-        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: Vec<Property>,
+        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
         event: EventConfig, button_container: bool,
     }
     [Clone, Default, PartialEq] struct NodeStyleState {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
-        theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>,
+        theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {
@@ -216,10 +219,10 @@ impl TagSpec {
     }
 }
 #[derive(Debug)]
-struct Property(SmolStr, PropertyValue, PseudoState, Option<Span>);
+struct Property(SmolStr, PropertyValue, Option<Span>);
 impl PartialEq for Property {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.1 == other.1 && self.2 == other.2
+        self.0 == other.0 && self.1 == other.1
     }
 }
 impl PartialEq for PropertyValue {

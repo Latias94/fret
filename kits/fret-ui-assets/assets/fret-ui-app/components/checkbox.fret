@@ -27,8 +27,8 @@ style ".app-checkbox-mark" {
     pointer-filter ignore-tree
 }
 style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
-style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
 style ".app-checkbox-mark.invalid" { border-color $status.danger; }
+style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
 style ".app-checkbox-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
 style ".app-checkbox-label:disabled" { color $text.disabled; }
 style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }

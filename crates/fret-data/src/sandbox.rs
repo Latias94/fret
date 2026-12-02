@@ -616,7 +616,7 @@ accessors! {
         let entry = |value| BlueprintEntry { name: None, value, annotation: None, span };
         source.declarations.push(Node {
             tag: tag.into(), entries: Arc::from([entry(PropExpr::Literal(UiValue::Str(name.into()))), entry(value)]),
-            children: Vec::new(), span, exported: false,
+            children: Vec::new(), span, exported: false, has_block: false,
         });
         Ok(())
     };

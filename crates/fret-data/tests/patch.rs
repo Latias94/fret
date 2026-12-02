@@ -890,7 +890,7 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
     second.flush(&mut tree, &mut store).unwrap();
     for node in [id, other] {
         let style = tree.style(node).unwrap();
-        assert_eq!(style.width, Length::Px(42.0));
+        assert_eq!(style.width, Length::Px(19.0));
         assert_eq!(style.padding.top, Length::Px(8.0));
         assert_eq!(style.padding.left, None);
     }
@@ -1587,7 +1587,7 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     );
     assert_eq!(
         tree.style(inline).unwrap().background,
-        Color::from_srgb8(0, 255, 0, 255)
+        Color::from_srgb8(0, 0, 255, 255)
     );
     assert!(mount.set_transition_value(
         &mut tree,
@@ -1602,7 +1602,7 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     let _ = tree.tick_animations(0.181);
     assert_eq!(
         tree.style(inline).unwrap().background,
-        Color::from_srgb8(0, 255, 0, 255)
+        Color::from_srgb8(0, 0, 255, 255)
     );
     store.set_localizer(Some(Box::new(Locale("ar", Direction::Rtl))));
     tree.clear_dirty();

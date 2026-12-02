@@ -101,7 +101,7 @@ impl EventConfig {
         strict: bool,
     ) -> Checked<Self> {
         let mut config = Self::default();
-        for Property(name, value, _, span) in props {
+        for Property(name, value, span) in props {
             if !event_property(name) {
                 continue;
             }

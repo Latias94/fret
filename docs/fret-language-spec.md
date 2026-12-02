@@ -31,6 +31,7 @@ without recompiling Rust. Invalid reloads leave the live UI intact.
 | `tokens` | `tokens { surface.base "#101419"; accent.primary "#77f5df"; }` | Base design tokens lowered into `PathOrigin::Token` |
 | `theme` | `theme "amber" { tokens { ... }; style ".panel" { ... }; }` | Runtime layer. `color-scheme` and `high-contrast` can select separate layers from the presenting surface's preferences |
 | `style` | `style ".btn:hover" { bg $accent.hover; transition bg "160ms" ease-out; }` | File-private selector rules, pseudo-states, transitions, animations, and cues. Use `export style` to share a rule through imports |
+| `layer` | `layer "reset" "base" "components" "overrides"` / `layer "base" { style "box" { gap 4; }; }` | Declare cascade order or place rules in a named layer |
 | `state` | `state "draft_note" "Hello"` | UI-local state defaults (`PathOrigin::Local`), preserved across hot-reload |
 | `computed` | `computed "hp_pct" "{clamp(player.hp / player.max_hp, 0, 1)}"` | Glitch-free static-DAG derived paths evaluated in topological `rank` order |
 | `keyframes` | `keyframes "pulse" { at 0.0 { opacity 0.4; }; at 1.0 { opacity 1; }; }` | Timeline animations (`offset` in `0.0..=1.0`, paint/transform properties only) |
@@ -228,10 +229,21 @@ child of the event handler's node.
   - Equality & comparison: `==`, `!=`, `<=`, `>=`, `<`, `>`
   - Arithmetic: `+`, `-`, `*`, `/`, `%`, unary `-`
   - Field, vector component, and index access: `row.stats.hp`, `position.x`, `items[index]`
-- **Built-in Functions** include `clamp`, `min`, `max`, `round`, `len`, `abs`, `floor`, `ceil`, `lerp`, `alpha`, `mix`, `pct`, `px`, `contains`, `lower`, `trim`, and `t('key', domain='inventory', context='toolbar', plural=count, fallback='…')`. Format a number with `{value:.2}` and escape braces with `{{` or `}}`.
+- **Built-in Functions** include `clamp`, `min`, `max`, `round`, `len`, `abs`, `floor`, `ceil`, `lerp`, `pct`, `px`, `contains`, `lower`, `trim`, and `t('key', domain='inventory', context='toolbar', plural=count, fallback='…')`. Format a number with `{value:.2}` and escape braces with `{{` or `}}`.
 - `filter_contains(items, 'label', query)` returns the records whose named text field contains the trimmed query, ignoring case. It preserves order and returns the original list for an empty query.
 - `$self.width`, `$self.height`, `$self.content-width`, and `$self.content-height` read the current node's last settled layout in logical pixels. They read as zero before its first layout. Width and height describe the border box. Content extents include overflowing content and the natural size of a revealed box. Each metric can refresh each subscribing property once per independent layout update. A change can propagate to other bindings through later layout passes within that limit.
 - **No loops, closures, or arbitrary side effects**: All expressions compile to a flat bounded RPN instruction stream (`max_expr_ops`), guaranteeing deterministic sandbox execution.
+
+#### Color Functions
+
+Color expressions use straight linear RGBA. `rgba(red, green, blue, alpha)` decodes sRGB channels in
+`[0, 255]` and takes opacity in `[0, 1]`.
+
+- `alpha(color, factor)` multiplies the existing opacity. Use `with_alpha(color, opacity)` to assign an absolute opacity.
+- `mix(from, to, amount)` interpolates alpha and premultiplied OKLab components. The result keeps straight linear RGB, including HDR values. Mixing transparent red with opaque blue halfway produces blue at half opacity. Zero-alpha mixes return transparent black.
+- `lighten(color, delta)` and `darken(color, delta)` adjust OKLCH lightness. They preserve opacity and reduce chroma as needed to fit the linear sRGB gamut at the input's peak range.
+
+Factors, opacity, mix amounts, and lightness deltas clamp to `[0, 1]`. Non-finite arguments evaluate to `null`.
 
 ---
 
@@ -274,15 +286,38 @@ child of the event handler's node.
 
 ### Selectors & Pseudo-States
 
-Selectors combine tags, classes, IDs, and pseudo-states. `text_input:focus:invalid` matches a text
-input when both states are active. The supported pseudo-states are `:hover`, `:active`, `:focus`,
-`:focus-visible`, `:focus-within`, `:focus-visible-within`, `:disabled`, `:drag-over`, `:checked`, `:selected`, `:invalid`,
-`:read-only`, `:indeterminate`, `:open`, and `:exiting`.
+Selectors combine tags, classes, IDs, attributes, parts, and pseudo-states on one node.
+`:not(.quiet:hover, [data-side='top'], ::part(header))` excludes a node when any argument matches.
+Each argument must be a single compound selector. Combinators and nested `:not(...)` are invalid.
+
+The supported pseudo-states are `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`,
+`:focus-visible-within`, `:engaged`, `:disabled`, `:drag-over`, `:checked`, `:selected`, `:invalid`,
+`:read-only`, `:indeterminate`, `:open`, `:exiting`, `:starting`, `:ending`, `:empty`,
+`:placeholder-shown`, `:dragging`, and `:resizing`. The final six are available for controllers to set.
+
+`[data-key]` and `[data-key='value']` match authored attributes and runtime attributes supplied by
+controllers. Each runtime channel owns its own value. A selector matches any owner's matching entry,
+and a change to a watched key refreshes only its node.
 
 `disabled=#true` sets the disabled state for input, focus, and accessibility. It also accepts a
 boolean binding. Descendants match `:disabled` while an ancestor is disabled. A node matches
 `:focus-within` when it or a descendant holds focus. `:focus-visible-within` applies when that focus is visible.
 `:engaged` marks a node whose focused gamepad seat has engaged it.
+
+### Cascade Layers
+
+Declare the order with `layer "reset" "base" "components" "overrides"` and put rules in blocks such
+as `layer "components" { style ".button" { gap 4; }; }`. Layers are shared by name within the loaded
+document. Order declarations register names first in import resolution order. A block with an
+undeclared name registers it on first occurrence after the explicitly ordered layers. Repeated names
+retain their assigned position. Use `export style` inside a layer to opt into cross-file visibility.
+
+Unlayered rules win over layered rules. A later layer wins over an earlier layer. Within a layer,
+compare specificity by IDs, then classes plus attributes and pseudo-classes (including `:rtl`), then
+tag or part. `:not(...)` adds the greatest specificity among its arguments. Ties favor selectors
+that match caller-supplied classes, then the last rule in source order. Inline literals and bindings
+win over stylesheets. Active transitions interpolate on top of the resolved value without changing
+the write target.
 
 ### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
 - **Animatable properties (`MotionProperty`)** include `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`/`translate-y`/`translate-z`, `scale-x`/`scale-y`, `rotation`, `skew-x`/`skew-y`, `rotate-x`/`rotate-y`, `perspective`, and `origin-x`/`origin-y` (normalized to the layout rectangle).

@@ -96,23 +96,23 @@ impl MountedNode {
                 Reset
             }
         };
-        fn cascade(&self) -> impl DoubleEndedIterator<Item = &Property> = {
-            let state_start = self.rules.partition_point(|prop| prop.2.is_empty());
-            self.rules[..state_start].iter().chain(&self.props).chain(&self.rules[state_start..]).chain(&self.active)
+        pub(super) fn properties(&self) -> impl DoubleEndedIterator<Item = (usize, &Property)> = {
+            let inline_start = self.rules.props.len();
+            let active_start = inline_start + self.props.len();
+            self.rules.props.iter().enumerate().filter(|(index, _)| self.rules.applies(*index))
+                .chain(self.props.iter().enumerate().map(move |(index, prop)| (inline_start + index, prop)))
+                .chain(self.active.iter().enumerate().map(move |(index, prop)| (active_start + index, prop)))
         };
-        pub(super) fn properties(&self) -> impl Iterator<Item = (usize, &Property)> = self.cascade()
-            .enumerate().filter(|(_, Property(_, _, states, _))| self.style.pseudo.contains(*states));
         pub(super) fn asset_binding(&self, store: &DataStore, property: &str) -> Option<PathId> = {
             let prop = canonical_property(&self.tag, property);
-            let Property(_, PropertyValue::Bound(BindingExpr::Direct(path)), _, _) =
-                self.cascade().rfind(|Property(name, _, states, _)| name == prop && self.style.pseudo.contains(*states))?
+            let (_, Property(_, PropertyValue::Bound(BindingExpr::Direct(path)), _)) =
+                self.properties().rfind(|(_, Property(name, ..))| name == prop)?
             else { return None; };
             (store.origin(*path) == Some(PathOrigin::Asset)).then_some(*path)
         };
-        pub(super) fn sync_pseudo(&mut self, actual: PseudoState) -> bool = {
-            let state = self.forced.unwrap_or(actual);
-            let previous = std::mem::replace(&mut self.style.pseudo, state);
-            previous != state && self.rules.iter().any(|property| previous.contains(property.2) != state.contains(property.2))
+        fn sync_selector_states(&mut self, tree: &UiTree, id: NodeId, actual: PseudoState) -> bool = {
+            self.style.pseudo = self.forced.unwrap_or(actual);
+            self.rules.sync(&self.tag, &self.style, Some((tree, id)))
         };
     }
 }
@@ -390,7 +390,7 @@ impl MountedBlueprint {
         };
         /// Returns applicable motion or cue declarations in ascending cascade order.
         pub fn style_declarations(&self, id: NodeId, name: &str) -> impl Iterator<Item = &[Entry]> =
-            self.nodes.get(id).into_iter().flat_map(MountedNode::properties).filter_map(move |(_, Property(prop, value, _, _))| match value {
+            self.nodes.get(id).into_iter().flat_map(MountedNode::properties).filter_map(move |(_, Property(prop, value, _))| match value {
                 PropertyValue::Declaration(entries, _) if prop == name => Some(entries.as_ref()),
                 _ => None,
             });
@@ -398,11 +398,11 @@ impl MountedBlueprint {
         pub fn property_source(&self, id: NodeId, property: &str) -> Option<Span> = {
             let node = self.nodes.get(id)?;
             let property = canonical_property(&node.tag, property);
-            node.cascade().rev().find_map(|Property(name, _, states, span)| {
+            node.properties().rev().find_map(|(_, Property(name, _, span))| {
                 let applies = name == property
                     || name == "gap" && matches!(property, "row-gap" | "column-gap")
                     || edge_targets(name).is_some_and(|(_, mut sides)| sides.any(|(_, side, _)| side == property));
-                (applies && node.style.pseudo.contains(*states)).then_some(*span).flatten()
+                applies.then_some(*span).flatten()
             })
         };
         /// Returns the host's confirmation prompt for a sandboxed action.
@@ -467,7 +467,7 @@ impl MountedBlueprint {
                 .mount_changes(self.token)
                 .is_some_and(|changes| changes.structural_dirty)
         {
-            self.refresh_pseudo(tree, store);
+            self.refresh_selectors(tree, store);
             let mut stats = self.apply(tree, store, None, themes)?;
             stats.derived_evaluated += derived;
             return Ok(stats);
@@ -523,7 +523,7 @@ impl MountedBlueprint {
             links.queue_removals(tree, store.mount_changes_mut(self.token));
         }
         self.refresh_semantics(tree, store);
-        self.refresh_pseudo(tree, store);
+        self.refresh_selectors(tree, store);
         let mut stats = store.flush_bindings(tree, derived, Some(self.token));
         let mut revealed = stats.bindings_patched != 0 && store.has_deferred_derived();
         let mut opened_popovers = SmallVec::new();
@@ -536,12 +536,12 @@ impl MountedBlueprint {
             revealed = false;
         }
         stats.bindings_patched += self.refresh_semantics(tree, store);
-        self.refresh_pseudo(tree, store);
+        self.refresh_selectors(tree, store);
         if !opened_popovers.is_empty() {
             for root in opened_popovers {
                 tree.settle_popover_autofocus(root);
             }
-            self.refresh_pseudo(tree, store);
+            self.refresh_selectors(tree, store);
         }
         stats
     }
@@ -624,7 +624,12 @@ impl MountedBlueprint {
                         &self.themes,
                         (self.tree, self.surface),
                     );
-                    let rules = expansion.style_properties(&node.tag, node.span.file_id, &state)?;
+                    let rules = expansion.style_properties(
+                        &node.tag,
+                        node.span.file_id,
+                        &state,
+                        Some((tree, id)),
+                    )?;
                     expansion.finish_theme_tokens(&[])?;
                     expansion
                         .store
@@ -871,7 +876,7 @@ impl MountedBlueprint {
         semantics::apply(tree, id, fields, changes, self.links.as_deref(), defaults)
     }
 
-    fn refresh_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+    fn refresh_selectors(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         let changed: SmallVec<[_; 8]> = tree
             .drain_pseudo_changes(|id| self.nodes.contains_key(*id))
             .collect();
@@ -880,7 +885,7 @@ impl MountedBlueprint {
                 continue;
             }
             for change in transitions {
-                if self.nodes[id].sync_pseudo(change.state) {
+                if self.nodes[id].sync_selector_states(tree, id, change.state) {
                     tree.with_cue_origin(change.origin, |tree| {
                         style::refresh_node_for_input(
                             tree,
@@ -899,7 +904,26 @@ impl MountedBlueprint {
                 }
             }
             let node = &mut self.nodes[id];
-            if node.sync_pseudo(tree.pseudo_state(id)) {
+            if node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    node,
+                    (self.token, &self.program),
+                    false,
+                    &mut [],
+                );
+            }
+        }
+        let attrs: SmallVec<[_; 8]> = tree
+            .drain_state_attr_changes(|id| self.nodes.contains_key(*id))
+            .collect();
+        for id in attrs {
+            let node = &mut self.nodes[id];
+            if !self.exit_paint.contains(&id)
+                && node.sync_selector_states(tree, id, tree.pseudo_state(id))
+            {
                 refresh_node(
                     tree,
                     store,
@@ -921,7 +945,7 @@ impl MountedBlueprint {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             node.forced = forced;
-            if node.sync_pseudo(tree.pseudo_state(id)) {
+            if node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
                 refresh_node(tree, store, id, node, (self.token, &self.program), false, &mut []);
                 self.refresh_semantics(tree, store);
             }
@@ -946,10 +970,10 @@ impl MountedBlueprint {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             let prop = canonical_property(&node.tag, property);
-            let position = node.active.iter().position(|Property(name, _, _, _)| name == prop);
+            let position = node.active.iter().position(|Property(name, ..)| name == prop);
             match (position, value.map(PropertyValue::Literal)) {
                 (Some(i), Some(value)) if node.active[i].1 != value => node.active[i].1 = value,
-                (None, Some(value)) => node.active.push(Property(prop.into(), value, PseudoState::empty(), None)),
+                (None, Some(value)) => node.active.push(Property(prop.into(), value, None)),
                 (Some(i), None) => { node.active.remove(i); }
                 _ => return false,
             }
@@ -1109,7 +1133,7 @@ impl MountedBlueprint {
                     if changes.pending.get(&id) != Some(&Change::Spawned) { changes.sessions_reset.insert(id); }
                 }
             }
-            self.refresh_pseudo(tree, store);
+            self.refresh_selectors(tree, store);
             Ok(stats)
         };
     }
@@ -1155,14 +1179,20 @@ impl MountedBlueprint {
                     (node.max_string_bytes, Some((tree.id(), id))),
                     &mut next,
                 );
-                let rules = expansion.style_properties(&node.tag, node.span.file_id, &next)?;
+                let rules = expansion.style_properties(
+                    &node.tag,
+                    node.span.file_id,
+                    &next,
+                    Some((tree, id)),
+                )?;
                 if node.style != next
                     || node.rules != rules
                     || node
                         .rules
+                        .props
                         .iter()
-                        .map(|rule| rule.3)
-                        .ne(rules.iter().map(|rule| rule.3))
+                        .map(|rule| rule.2)
+                        .ne(rules.props.iter().map(|rule| rule.2))
                 {
                     changed.push((id, next, rules));
                 }
@@ -1207,8 +1237,8 @@ impl MountedBlueprint {
                     }
                 }
                 for property in &mut node.props {
-                    if let Some(span) = property.3.as_ref().and_then(|span| spans.get(span)) {
-                        property.3 = Some(*span);
+                    if let Some(span) = property.2.as_ref().and_then(|span| spans.get(span)) {
+                        property.2 = Some(*span);
                     }
                     if let PropertyValue::Declaration(entries, _) = &mut property.1
                         && entries.iter().any(|entry| spans.contains_key(&entry.span))
@@ -1381,7 +1411,7 @@ impl MountedBlueprint {
                     node.active = old.active;
                     node.forced = old.forced;
                 }
-                node.style.pseudo = node.forced.unwrap_or(node.style.pseudo);
+                node.sync_selector_states(tree, id, tree.pseudo_state(id));
                 let retagged = old.tag != node.tag;
                 if retagged {
                     store.mount_changes_mut(self.token).changed(id);
@@ -1395,6 +1425,9 @@ impl MountedBlueprint {
                     || old.style.pseudo != node.style.pseudo
                     || old.max_string_bytes != node.max_string_bytes
             });
+            if spawned {
+                node.sync_selector_states(tree, id, tree.pseudo_state(id));
+            }
             if changed {
                 let seeds = &mut item.seeds;
                 refresh_node(
@@ -1722,8 +1755,8 @@ fn style_patch(old: &UiBlueprint, new: &UiBlueprint) -> Option<FxHashMap<Span, S
     {
         return None;
     }
-    let mut previous = old.declarations.iter().filter(|node| node.tag != "style");
-    let mut next = new.declarations.iter().filter(|node| node.tag != "style");
+    let mut previous = old.declarations.iter().filter(|node| !stylesheet(node));
+    let mut next = new.declarations.iter().filter(|node| !stylesheet(node));
     let mut spans = FxHashMap::default();
     loop {
         match (previous.next(), next.next()) {
@@ -1733,6 +1766,10 @@ fn style_patch(old: &UiBlueprint, new: &UiBlueprint) -> Option<FxHashMap<Span, S
         }
     }
     (old.declarations != new.declarations).then_some(spans)
+}
+
+fn stylesheet(node: &BlueprintNode) -> bool {
+    matches!(node.tag.as_str(), "style" | "layer")
 }
 
 fn remap_spans(
@@ -1747,11 +1784,11 @@ fn remap_spans(
     let old_children = old
         .children
         .iter()
-        .filter(|node| old.tag != "theme" || node.tag != "style");
+        .filter(|node| old.tag != "theme" || !stylesheet(node));
     let new_children = new
         .children
         .iter()
-        .filter(|node| new.tag != "theme" || node.tag != "style");
+        .filter(|node| new.tag != "theme" || !stylesheet(node));
     old.tag == new.tag
         && old.exported == new.exported
         && old.entries.len() == new.entries.len()

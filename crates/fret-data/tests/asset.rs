@@ -3,7 +3,7 @@ use fret_data::asset::{
     AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
     load_blueprint_with_sources,
 };
-use fret_data::patch::mount_blueprint;
+use fret_data::patch::{mount_blueprint, patch_blueprint};
 use fret_data::{
     BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, SourceStore,
     UiBlueprint, UiValue,
@@ -65,6 +65,69 @@ fn ready(provider: &mut Provider<'_>, uri: &AssetUri) -> UiBlueprint {
         panic!("expected {uri} to be ready: {outcome:?}");
     };
     blueprint
+}
+
+#[test]
+fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
+    let root_source = r#"
+        import "bridge.fret" as=kit
+        layer "base" "overrides"
+        template Main { box class=target; }
+    "#;
+    let mut provider = Provider::new([
+        ("root.fret", Some(root_source)),
+        (
+            "bridge.fret",
+            Some(
+                r#"
+            import "leaf.fret"
+            layer "base" { export style ".target.target" { width 12; } }
+            layer "overrides" { export style "box" { min-width 14; } }
+        "#,
+            ),
+        ),
+        (
+            "leaf.fret",
+            Some(
+                r#"
+            layer "overrides" {
+                export style "box" { width 24; min-width 10; }
+                style ".target" { height 99; }
+            }
+        "#,
+            ),
+        ),
+    ]);
+    let root = AssetUri::new("root.fret").unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        ready(&mut provider, &root),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let id = tree.children(mount.root())[0];
+    let style = tree.style(id).unwrap();
+    assert_eq!(style.width, Length::Px(24.0));
+    assert_eq!(style.min_width, Length::Px(14.0));
+    assert_eq!(style.height, Length::Auto);
+
+    let reordered =
+        root_source.replace(r#"layer "base" "overrides""#, r#"layer "overrides" "base""#);
+    provider.sources[0].1 = Some(&reordered);
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        ready(&mut provider, &root),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mount.root()), [id]);
+    assert_eq!(tree.style(id).unwrap().width, Length::Px(12.0));
+    assert_eq!(tree.style(id).unwrap().min_width, Length::Px(14.0));
 }
 
 #[test]

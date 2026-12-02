@@ -67,9 +67,9 @@ style ".app-select-option" {
     cursor pointer
     transition bg "80ms" ease
 }
+style ".app-select-option:selected" { bg $accent.subtle; }
 style ".app-select-option:hover" { bg $surface.elevated; }
 style ".app-select-option:active" { bg $surface.raised; transition bg "0ms" linear; }
-style ".app-select-option:selected" { bg $accent.subtle; }
 style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
 style ".app-select-option:disabled" { cursor auto; }
 

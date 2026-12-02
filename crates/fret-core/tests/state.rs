@@ -5,7 +5,8 @@ use fret_core::semantics::{
 };
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState as P, SeatId, UiTree, UiValue,
+    AttrChannel, ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState as P, SeatId, UiTree,
+    UiValue,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -18,6 +19,42 @@ fn dirty_pseudos(tree: &mut UiTree) -> Vec<NodeId> {
     let mut nodes: Vec<_> = tree.drain_pseudo_dirty(|_| true).collect();
     nodes.sort_unstable();
     nodes
+}
+
+#[test]
+fn runtime_state_attributes_keep_channel_values_and_retire_with_the_node() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let popup = "data-popup-open";
+    let tooltip = tree.intern_state_attr_channel("Tooltip");
+    let popover = tree.intern_state_attr_channel("Popover");
+    assert_ne!(tooltip, AttrChannel::DEFAULT);
+    assert_ne!(tooltip, popover);
+    assert_eq!(tree.intern_state_attr_channel("Tooltip"), tooltip);
+    tree.watch_state_attrs(node, [popup]);
+
+    assert!(tree.set_state_attr(node, tooltip, popup, Some("true")));
+    assert!(tree.set_state_attr(node, popover, popup, Some("mixed")));
+    assert_eq!(
+        tree.drain_state_attr_changes(|_| true).collect::<Vec<_>>(),
+        [node]
+    );
+    assert!(tree.state_attr_matches(node, popup, Some("true")));
+    assert!(tree.state_attr_matches(node, popup, Some("mixed")));
+    assert!(tree.state_attr_matches(node, popup, None));
+    assert_eq!(tree.state_attr(node, popup), Some("mixed"));
+    assert!(!tree.set_state_attr(node, tooltip, popup, Some("true")));
+    assert!(tree.drain_state_attr_changes(|_| true).next().is_none());
+    assert!(tree.clear_state_attr_channel(node, popover));
+    assert_eq!(tree.state_attr(node, popup), Some("true"));
+    assert!(!tree.state_attr_matches(node, popup, Some("mixed")));
+
+    assert!(tree.remove_subtree(node));
+    let replacement = tree.spawn(NodeKind::Box, NodeStyle::default());
+    assert_eq!(tree.state_attr(replacement, popup), None);
+    assert_eq!(tree.state_attr(node, popup), None);
+    assert!(!tree.set_state_attr(node, tooltip, popup, Some("true")));
+    assert!(tree.drain_state_attr_changes(|_| true).next().is_none());
 }
 
 #[test]
@@ -145,7 +182,7 @@ fn semantic_states_remain_independent_and_read_only_keeps_focus_and_copy() {
 
     let states = P::READ_ONLY | P::CHECKED | P::SELECTED | P::INDETERMINATE | P::OPEN;
     tree.set_pseudo_state(field, states, true);
-    assert_eq!(std::mem::size_of::<P>(), 2);
+    assert_eq!(std::mem::size_of::<P>(), 4);
     assert!(
         tree.pseudo_state(field)
             .contains(states | P::INVALID | P::FOCUSED)

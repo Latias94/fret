@@ -34,7 +34,7 @@ data_records! {
     }
     [Clone, PartialEq] pub struct BlueprintNode {
         pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>, pub span: SourceSpan,
-        pub exported: bool,
+        pub exported: bool, pub has_block: bool,
     }
     [Clone, PartialEq, Default] pub struct UiBlueprint {
         pub declarations: Vec<BlueprintNode>, pub dependencies: Vec<AssetDependency>,
@@ -265,6 +265,7 @@ const DECLARATIONS: &[&str] = &[
     "key-context",
     "keyframes",
     "keymap",
+    "layer",
     "state",
     "style",
     "template",
@@ -356,7 +357,7 @@ macro_rules! grammar_options {
     };
 }
 grammar_options! {
-    Scope { File, Theme, Template, Tokens, Style, Handler, Keys },
+    Scope { File, Theme, Layer, Template, Tokens, Style, Handler, Keys },
     Input { Name, Uri, Code, Value },
 }
 
@@ -366,8 +367,9 @@ fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> 
         (File, "extern") => (&[Name, Name], None),
         (File | Theme, "import") => (&[Uri], None),
         (File, "theme") => (&[Name], Some(Theme)),
+        (File | Theme, "layer") => (&[Name], None),
         (File, "template") => (&[Name], Some(Template)),
-        (File | Theme, "style") | (File, "keyframes") => (&[Name], Some(Style)),
+        (File | Theme | Layer, "style") | (File, "keyframes") => (&[Name], Some(Style)),
         (File | Theme | Template, "tokens") => (&[], Some(Tokens)),
         (File | Template, "state") => (&[Name, Value], None),
         (File, "computed") => (&[Name, Code], None),
@@ -380,7 +382,7 @@ fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> 
         (Template, "for" | "else") => (&[], Some(Template)),
         (Template, "param") => (&[Name], None),
         (File, "action") | (Template, "use" | "slot") => (&[Name], None),
-        (File, _) => return None,
+        (File | Layer, _) => return None,
         (Tokens | Theme, _) => (&[Value], None),
         _ => (&[], None),
     })
@@ -407,7 +409,7 @@ fn parse_node(
             return fail(span, "expected `export style` or `export template`");
         };
         match (&value.kind, scope) {
-            (RawKind::String(tag), File | Theme) if tag == "style" => (tag.as_ref(), rest),
+            (RawKind::String(tag), File | Theme | Layer) if tag == "style" => (tag.as_ref(), rest),
             (RawKind::String(tag), File) if tag == "template" => (tag.as_ref(), rest),
             _ => return fail(span, "expected `export style` or `export template`"),
         }
@@ -445,6 +447,7 @@ fn parse_node(
         let span = context.span(&entry.span);
         let name = entry.name.as_deref();
         let role = match name {
+            None if tag == "layer" && matches!(scope, File | Theme) => Name,
             None => signature.get(position).copied().unwrap_or(Value),
             Some("as") if tag == "import" && matches!(scope, File | Theme) => Name,
             Some("item" | "key") if is_loop => Name,
@@ -503,6 +506,9 @@ fn parse_node(
     if scope == Template && tag == "icon" && position > 1 {
         combine_icon_path_arguments(&mut entries)?;
     }
+    if matches!(scope, File | Theme) && tag == "layer" && raw.children.is_some() {
+        span.ensure(position == 1, "a layer block requires one name")?;
+    }
     if let Some(missing) = signature.get(position) {
         let message = match missing {
             Value if tag == "state" => "requires an initial value",
@@ -516,18 +522,24 @@ fn parse_node(
         block.is_none() || raw.children.is_some(),
         "requires a child block",
     )?;
-    let child_scope = block.unwrap_or(if scope == Template { Template } else { Style });
-    let child_style_target = if matches!(scope, File | Theme) && tag == "style" {
+    let child_scope = block.unwrap_or(match (scope, tag) {
+        (File | Theme, "layer") => Layer,
+        (Template, _) => Template,
+        _ => Style,
+    });
+    let child_style_target = if matches!(scope, File | Theme | Layer) && tag == "style" {
         entries
             .iter()
             .find(|entry| entry.name.is_none())
             .and_then(BlueprintEntry::as_str)
+            .map(str::trim)
             .and_then(|selector| selector.split(['.', '#', ':', '[']).next())
             .filter(|&target| target != "*")
             .unwrap_or_default()
     } else {
         style_target
     };
+    let has_block = raw.children.is_some();
     let children = raw.children.as_deref().map_or_else(Vec::new, |nodes| {
         context.nodes(nodes, child_scope, child_style_target)
     });
@@ -537,6 +549,7 @@ fn parse_node(
         children,
         span,
         exported,
+        has_block,
     };
     if is_loop {
         node.loop_inputs()?;

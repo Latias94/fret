@@ -1,6 +1,6 @@
 tokens { primary "#282830"; }
 theme brand { tokens { primary "#ffbb88"; }; }
-export style ".panel[variant='outline']" { bg $primary; }
+layer components { export style ".panel[variant='outline']" { bg $primary; }; }
 action "panel.open"
 export template Panel {
     param label: string = "Open"

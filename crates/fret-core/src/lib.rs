@@ -38,6 +38,7 @@ pub use input::{
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{ResourceStatus, TextureResolution, TextureResource};
+pub use state::AttrChannel;
 pub use surface::{UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{

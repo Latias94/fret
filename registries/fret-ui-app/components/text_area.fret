@@ -17,8 +17,8 @@ style ".app-text-area-frame" {
     clip-children #true
     transition border-color "80ms" ease-out
 }
-style ".app-text-area-frame:hover" { border-color $border.strong; }
 style ".app-text-area-frame.invalid" { border-color $status.danger; }
+style ".app-text-area-frame:hover:not(.invalid)" { border-color $border.strong; }
 style ".app-text-area-frame:disabled" { bg $surface.raised; border-color $border.default; }
 style ".app-text-area-editor" {
     width "100%"

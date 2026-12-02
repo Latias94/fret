@@ -50,11 +50,11 @@ style ".studio-scrub-handle" {
     transition bg "80ms" ease-out
 }
 style ".studio-scrub-handle:hover" { bg $surface.hover; }
-style ".studio-scrub-handle:active" { bg $surface.pressed; color $text.primary; transition bg "0ms" linear; }
 style ".studio-scrub-handle.compact" { width 18; }
 style ".studio-scrub-handle.axis-x" { color $axis.x; }
 style ".studio-scrub-handle.axis-y" { color $axis.y; }
 style ".studio-scrub-handle.axis-z" { color $axis.z; }
+style ".studio-scrub-handle:active" { bg $surface.pressed; color $text.primary; transition bg "0ms" linear; }
 style ".studio-scrub-handle.axis-x:active" { border-color $axis.x; }
 style ".studio-scrub-handle.axis-y:active" { border-color $axis.y; }
 style ".studio-scrub-handle.axis-z:active" { border-color $axis.z; }

@@ -269,7 +269,8 @@ fn exports_native_quoted_and_annotated_values_from_selected_layers() {
         theme "day" {
             tokens { accent $primitive.blue; size (px)9; fast (ms)120; }
             axis (s)1.5
-            style ".button" { bg $accent; }
+            layer reset components
+            layer components { style ".button" { bg $accent; }; }
         }
         theme "night" { accent "#000000"; }
         template Main { box class=button; }

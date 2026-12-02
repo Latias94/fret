@@ -64,10 +64,10 @@ style ".studio-color-hex" {
     vertical-align center
     color $text.primary
 }
-style ".studio-color-hex:hover" { border-color $border.strong; }
+style ".studio-color-hex:invalid" { border-color $status.danger; }
+style ".studio-color-hex:hover:not(:invalid)" { border-color $border.strong; }
 style ".studio-color-hex:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-color-hex:disabled" { color $text.disabled; }
-style ".studio-color-hex:invalid" { border-color $status.danger; }
 style ".studio-color-error" { font-family $font.ui; font-size $font.size-sm; color $status.danger; }
 
 // Attach ColorPickerController to part=sv. The material receives hue at byte 0 and mode at byte 4.

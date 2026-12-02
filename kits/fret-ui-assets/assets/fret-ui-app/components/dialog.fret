@@ -41,8 +41,8 @@ export style ".app-dialog-button:hover" { bg $accent.subtle; }
 export style ".app-dialog-button:active" { bg $surface.elevated; }
 export style ".app-dialog-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 export style ".app-dialog-button.primary" { bg $accent.primary; border-color $accent.primary; color $text.on-accent; }
-export style ".app-dialog-button.primary:hover" { bg $accent.hover; border-color $accent.hover; }
-export style ".app-dialog-button.primary:active" { bg $accent.active; border-color $accent.active; }
+export style ".app-dialog-button.primary:hover:not(:disabled)" { bg $accent.hover; border-color $accent.hover; }
+export style ".app-dialog-button.primary:active:not(:disabled)" { bg $accent.active; border-color $accent.active; }
 export style ".app-dialog-button:disabled" { bg $surface.elevated; border-color $border.default; color $text.disabled; cursor auto; }
 
 export template Dialog {

@@ -14,6 +14,7 @@ style ".app-button" {
     transition bg "80ms" ease
     transition border-color "80ms" ease
 }
+style ".app-button:invalid" { border-color $status.danger; }
 style ".app-button:hover" {
     bg $accent.hover
     border-color $accent.hover
@@ -25,17 +26,17 @@ style ".app-button:active" {
     transition border-color "0ms" linear
 }
 style ".app-button[variant='secondary']" { bg $surface.elevated; border-color $border.subtle; }
-style ".app-button[variant='secondary']:hover" { bg $accent.subtle; border-color $border.default; }
-style ".app-button[variant='secondary']:active" { bg $surface.raised; border-color $border.strong; }
+style ".app-button[variant='secondary']:hover:not(:disabled)" { bg $accent.subtle; border-color $border.default; }
+style ".app-button[variant='secondary']:active:not(:disabled)" { bg $surface.raised; border-color $border.strong; }
 style ".app-button[variant='outline']" { bg $surface.input; border-color $border.default; }
-style ".app-button[variant='outline']:hover" { bg $surface.elevated; border-color $border.strong; }
-style ".app-button[variant='outline']:active" { bg $accent.subtle; border-color $border.strong; }
+style ".app-button[variant='outline']:hover:not(:disabled)" { bg $surface.elevated; border-color $border.strong; }
+style ".app-button[variant='outline']:active:not(:disabled)" { bg $accent.subtle; border-color $border.strong; }
 style ".app-button[variant='ghost']" { bg "{alpha($surface.base, 0)}"; border-color "{alpha($border.default, 0)}"; }
-style ".app-button[variant='ghost']:hover" { bg $surface.elevated; border-color "{alpha($border.default, 0)}"; }
-style ".app-button[variant='ghost']:active" { bg $accent.subtle; border-color "{alpha($border.default, 0)}"; }
+style ".app-button[variant='ghost']:hover:not(:disabled)" { bg $surface.elevated; border-color "{alpha($border.default, 0)}"; }
+style ".app-button[variant='ghost']:active:not(:disabled)" { bg $accent.subtle; border-color "{alpha($border.default, 0)}"; }
 style ".app-button[variant='destructive']" { bg $status.danger; border-color $status.danger; }
-style ".app-button[variant='destructive']:hover" { bg "{mix($status.danger, $accent.primary, 0.08)}"; border-color $status.danger; }
-style ".app-button[variant='destructive']:active" { bg "{mix($status.danger, $accent.primary, 0.16)}"; border-color $status.danger; }
+style ".app-button[variant='destructive']:hover:not(:disabled)" { bg "{mix($status.danger, $accent.primary, 0.08)}"; border-color $status.danger; }
+style ".app-button[variant='destructive']:active:not(:disabled)" { bg "{mix($status.danger, $accent.primary, 0.16)}"; border-color $status.danger; }
 
 style ".app-button[size='sm']" {
     height "{$control.height - $space.sm}"
@@ -63,8 +64,6 @@ style ".app-button:disabled" {
     transition bg "0ms" linear
     transition border-color "0ms" linear
 }
-style ".app-button:invalid" { border-color $status.danger; }
-
 style ".app-button-caption" {
     font-family $font.ui
     font-size $font.size-md

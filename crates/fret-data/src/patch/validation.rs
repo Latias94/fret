@@ -376,7 +376,7 @@ impl<'a> SourceValidation<'a> {
             .iter()
             .chain(module.rules(module.themes.keys().map(SmolStr::as_str)));
         for rule in rules {
-            let tag = &rule.selector.tag;
+            let tag = rule.selector.tag();
             for (node, effect) in &rule.properties {
                 let name = canonical_property(tag, &node.tag);
                 let subject = if (tag.as_str(), name) == ("render-slot", "id") {

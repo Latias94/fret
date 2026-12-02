@@ -174,7 +174,7 @@ pub(super) fn read(
                 match node.tag.as_str() {
                     "tokens" => overlay.block(blueprint, node)?,
                     "import" if source.is_some() => return Err(unresolved_import(node)),
-                    "style" | "import" => {}
+                    "style" | "layer" | "import" => {}
                     _ => overlay.token(blueprint, node)?,
                 }
             }

@@ -84,7 +84,9 @@ instructions!(
     "abs" => Abs(1) = ([value] => value.checked_abs().map_or(Null, I64), finite(value.abs())),
     "floor" => Floor(1) = ([value] => I64(*value), finite(value.floor())),
     "ceil" => Ceil(1) = ([value] => I64(*value), finite(value.ceil())),
-    "len" => Len(1), "lerp" => Lerp(3), "alpha" => Alpha(2), "mix" => Mix(3),
+    "len" => Len(1), "lerp" => Lerp(3), "rgba" => Rgba(4),
+    "alpha" => Alpha(2), "with_alpha" => WithAlpha(2), "mix" => Mix(3),
+    "lighten" => Lighten(2), "darken" => Darken(2),
     "pct" => Pct(1), "px" => Px(1), "contains" => Contains(2), "lower" => Lower(1), "trim" => Trim(1),
     "filter_contains" => FilterContains(3);
     "-" => Neg = ([value] => value.checked_neg().map_or(Null, I64), finite(-value)), "!" => Not;
@@ -113,8 +115,10 @@ instructions!(
     (LengthOr(_), [_, fallback]) => fallback.clone(),
     (Len, [value]) => len(value).and_then(|count| i64::try_from(count).ok()).map_or(Null, I64),
     (Lerp, [from, to, amount]) => lerp(from, to, amount).unwrap_or(Null),
-    (Alpha, [base, amount]) => alpha(base, amount).map_or(Null, UiValue::Color),
+    (Rgba, [red, green, blue, opacity]) => rgba(red, green, blue, opacity).map_or(Null, UiValue::Color),
+    (op @ (Alpha | WithAlpha), [base, amount]) => opacity(base, amount, *op == WithAlpha).map_or(Null, UiValue::Color),
     (Mix, [from, to, amount]) => mix(from, to, amount).map_or(Null, UiValue::Color),
+    (op @ (Lighten | Darken), [base, amount]) => adjust_lightness(base, amount, *op == Darken).map_or(Null, UiValue::Color),
     (Pct, [value]) => number(value).map_or(Null, |value| with_length(Length::Percent, value)),
     (Px, [value]) => number(value).map_or(Null, |value| with_length(Length::Px, value)),
     (Contains, [Str(text), Str(needle)]) => Bool(text.contains(needle.as_ref())),
@@ -166,7 +170,7 @@ impl ExprOp {
             (Lower | Trim, _) => Some(Str),
             (FilterContains, _) => Some(List),
             (Len, _) => Some(I64),
-            (Alpha | Mix, _) => Some(Color),
+            (Rgba | Alpha | WithAlpha | Mix | Lighten | Darken, _) => Some(Color),
             (Coerce(kind), _) => Some(*kind),
             _ => None,
         }
@@ -351,19 +355,141 @@ fn color(value: &UiValue) -> Option<Color> {
         .then_some(color)
 }
 
-fn alpha(base: &UiValue, amount: &UiValue) -> Option<Color> {
-    let mut color = color(base)?;
-    color.a = number(amount)?.clamp(0.0, 1.0) as f32;
-    Some(color)
+fn rgba(red: &UiValue, green: &UiValue, blue: &UiValue, alpha: &UiValue) -> Option<Color> {
+    let channel = |value| Some((number(value)?.clamp(0.0, 255.0) / 255.0) as f32);
+    Some(Color::from_srgb(
+        channel(red)?,
+        channel(green)?,
+        channel(blue)?,
+        unit_interval(alpha)? as f32,
+    ))
+}
+
+fn unit_interval(value: &UiValue) -> Option<f64> {
+    Some(number(value)?.clamp(0.0, 1.0))
+}
+
+fn opacity(base: &UiValue, amount: &UiValue, absolute: bool) -> Option<Color> {
+    let base = color(base)?;
+    let amount = unit_interval(amount)? as f32;
+    if absolute {
+        Some(Color { a: amount, ..base })
+    } else {
+        Some(base.modulate_alpha(amount))
+    }
+}
+
+fn linear_rgb(color: Color) -> [f64; 3] {
+    [color.r, color.g, color.b].map(f64::from)
+}
+
+fn to_oklab([red, green, blue]: [f64; 3]) -> [f64; 3] {
+    let long = (0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue).cbrt();
+    let medium = (0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue).cbrt();
+    let short = (0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue).cbrt();
+    [
+        0.2104542553 * long + 0.7936177850 * medium - 0.0040720468 * short,
+        1.9779984951 * long - 2.4285922050 * medium + 0.4505937099 * short,
+        0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short,
+    ]
+}
+
+fn from_oklab([lightness, green_red, blue_yellow]: [f64; 3]) -> [f64; 3] {
+    let long = (lightness + 0.3963377774 * green_red + 0.2158037573 * blue_yellow).powi(3);
+    let medium = (lightness - 0.1055613458 * green_red - 0.0638541728 * blue_yellow).powi(3);
+    let short = (lightness - 0.0894841775 * green_red - 1.2914855480 * blue_yellow).powi(3);
+    [
+        4.0767416621 * long - 3.3077115913 * medium + 0.2309699292 * short,
+        -1.2684380046 * long + 2.6097574011 * medium - 0.3413193965 * short,
+        -0.0041960863 * long - 0.7034186147 * medium + 1.7076147010 * short,
+    ]
 }
 
 fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
-    let from = color(from)?.to_array().map(f64::from);
-    let to = color(to)?.to_array().map(f64::from);
-    let amount = number(amount)?.clamp(0.0, 1.0);
-    let [red, green, blue, alpha] =
-        std::array::from_fn(|index| interpolate(from[index], to[index], amount) as f32);
-    Some(Color::from_linear(red, green, blue, alpha))
+    let from = color(from)?;
+    let to = color(to)?;
+    let amount = unit_interval(amount)?;
+    if from.a < 0.0 || to.a < 0.0 {
+        return None;
+    }
+    let from_weight = f64::from(from.a) * (1.0 - amount);
+    let to_weight = f64::from(to.a) * amount;
+    let alpha = from_weight + to_weight;
+    if alpha as f32 == 0.0 {
+        return Some(Color::TRANSPARENT);
+    }
+    if from_weight == 0.0 {
+        return Some(Color {
+            a: alpha as f32,
+            ..to
+        });
+    }
+    if to_weight == 0.0 {
+        return Some(Color {
+            a: alpha as f32,
+            ..from
+        });
+    }
+    let from = to_oklab(linear_rgb(from));
+    let to = to_oklab(linear_rgb(to));
+    let lab =
+        std::array::from_fn(|index| (from[index] * from_weight + to[index] * to_weight) / alpha);
+    let [red, green, blue] = from_oklab(lab).map(|channel| channel as f32);
+    [red, green, blue]
+        .into_iter()
+        .all(f32::is_finite)
+        .then_some(Color::from_linear(red, green, blue, alpha as f32))
+}
+
+fn adjust_lightness(base: &UiValue, amount: &UiValue, darken: bool) -> Option<Color> {
+    let base = color(base)?;
+    let delta = unit_interval(amount)?;
+    let rgb = linear_rgb(base);
+    if delta == 0.0 && rgb.into_iter().all(|channel| channel >= 0.0) {
+        return Some(base);
+    }
+    let peak = rgb.into_iter().fold(1.0, f64::max);
+    let max_lightness = peak.cbrt();
+    let [lightness, green_red, blue_yellow] = to_oklab(rgb);
+    let delta = if darken { -delta } else { delta };
+    let lightness = (lightness + delta).clamp(0.0, max_lightness);
+    let [red, green, blue] = gamut_map(
+        lightness / max_lightness,
+        green_red / max_lightness,
+        blue_yellow / max_lightness,
+    )
+    .map(|channel| (channel * peak) as f32);
+    Some(Color::from_linear(red, green, blue, base.a))
+}
+
+fn gamut_map(lightness: f64, green_red: f64, blue_yellow: f64) -> [f64; 3] {
+    let neutral = [lightness.powi(3); 3];
+    if lightness == 0.0 || lightness == 1.0 {
+        return neutral;
+    }
+    let rgb_at_chroma = |scale| from_oklab([lightness, green_red * scale, blue_yellow * scale]);
+    let in_gamut = |rgb: [f64; 3]| {
+        rgb.into_iter()
+            .all(|channel| (0.0..=1.0).contains(&channel))
+    };
+    let rgb = rgb_at_chroma(1.0);
+    if in_gamut(rgb) {
+        return rgb;
+    }
+
+    let mut mapped = neutral;
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..24 {
+        let middle = (low + high) * 0.5;
+        let rgb = rgb_at_chroma(middle);
+        if in_gamut(rgb) {
+            low = middle;
+            mapped = rgb;
+        } else {
+            high = middle;
+        }
+    }
+    mapped
 }
 
 fn coerce(kind: ValueKind, value: &UiValue) -> UiValue {

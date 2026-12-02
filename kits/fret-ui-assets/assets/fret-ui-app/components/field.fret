@@ -16,13 +16,13 @@ export style ".app-input-group" {
     clip-children #true
     transition border-color "80ms" ease-out
 }
-export style ".app-input-group:hover" { border-color $border.strong; }
 export style ".app-input-group:focus-visible-within" {
     border-color $border.focus
     ring-width 2
     ring-offset 1
     ring-color $border.focus
 }
+export style ".app-input-group:hover" { border-color $border.strong; }
 export style ".app-input-group.invalid" { border-color $status.danger; transition border-color "0ms" linear; }
 export style ".app-input-group.invalid:hover" { border-color $status.danger; transition border-color "0ms" linear; }
 export style ".app-input-group.invalid:focus-visible-within" { border-color $status.danger; transition border-color "0ms" linear; }

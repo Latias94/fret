@@ -59,11 +59,11 @@ export style ".app-data-grid-tile" {
     transition border-color "80ms" ease
 }
 
-export style ".app-data-grid-tile:hover" { bg $surface.elevated; border-color $border.strong; }
 export style ".app-data-grid-tile:focus-visible" { ring-color $border.focus; ring-width 2; }
 export style ".app-data-grid-tile:selected" { bg $accent.subtle; border-color $border.focus; }
-export style ".app-data-grid-tile:selected:hover" { bg $accent.subtle; border-color $border.focus; }
 export style ".app-data-grid-tile:drag-over" { border-color $accent.primary; }
+export style ".app-data-grid-tile:hover" { bg $surface.elevated; border-color $border.strong; }
+export style ".app-data-grid-tile:selected:hover" { bg $accent.subtle; border-color $border.focus; }
 
 export template DataGrid {
     param label "Data grid"

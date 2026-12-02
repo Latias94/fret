@@ -228,26 +228,11 @@ impl ProjectSchema {
                     self.token(blueprint, child, theme, scope);
                 }
             }
-            "style" => {
-                if let Some(selector) = node.arg(0).and_then(BlueprintEntry::as_str) {
-                    let variants: Vec<_> = selector_variants(selector)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(name, value)| json!({"name": name, "value": value}))
-                        .collect();
-                    let recipe: Vec<_> = node
-                        .children
-                        .iter()
-                        .map(|node| recipe(blueprint, node))
-                        .collect();
-                    self.styles.insert(
-                        key(selector),
-                        json!({
-                            "selector": selector, "source_uri": source, "exported": node.exported,
-                            "namespace": namespace, "scope": scope, "theme": theme,
-                            "variants": variants, "recipe": recipe,
-                        }),
-                    );
+            "style" => self.style(blueprint, node, theme, scope, None),
+            "layer" if scope.is_none() => {
+                let layer = node.arg(0).and_then(BlueprintEntry::as_str);
+                for child in node.children.iter().filter(|child| child.tag == "style") {
+                    self.style(blueprint, child, theme, scope, layer);
                 }
             }
             "import" => {}
@@ -259,6 +244,41 @@ impl ProjectSchema {
             }
             _ => {}
         }
+    }
+
+    fn style(
+        &mut self,
+        blueprint: &UiBlueprint,
+        node: &BlueprintNode,
+        theme: Option<&str>,
+        scope: Option<&str>,
+        layer: Option<&str>,
+    ) {
+        let Some(selector) = node.arg(0).and_then(BlueprintEntry::as_str) else {
+            return;
+        };
+        let variants: Vec<_> = selector_variants(selector)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        let recipe: Vec<_> = node
+            .children
+            .iter()
+            .map(|node| recipe(blueprint, node))
+            .collect();
+        let mut style = json!({
+            "selector": selector, "source_uri": uri(blueprint, node.span), "exported": node.exported,
+            "namespace": blueprint.namespace(node.span.file_id), "scope": scope, "theme": theme,
+            "variants": variants, "recipe": recipe,
+        });
+        if let Some(layer) = layer {
+            style["layer"] = json!(layer);
+        }
+        self.styles.insert(
+            Declaration::key(selector, blueprint, node.span, theme, scope),
+            style,
+        );
     }
 
     fn token(

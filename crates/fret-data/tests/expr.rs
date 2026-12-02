@@ -207,15 +207,151 @@ fn evaluates_utility_functions_and_null_truthiness() {
         ("trim(null)", Null),
         (
             "alpha('#ff000080', .25)",
-            UiValue::Color(Color::from_linear(1.0, 0.0, 0.0, 0.25)),
+            UiValue::Color(Color::from_linear(1.0, 0.0, 0.0, 32.0 / 255.0)),
         ),
         (
-            "mix('#ff0000', '#0000ff', .25)",
-            UiValue::Color(Color::from_linear(0.75, 0.0, 0.25, 1.0)),
+            "mix('#ff000000', '#0000ff', .5)",
+            UiValue::Color(Color::from_linear(0.0, 0.0, 1.0, 0.5)),
         ),
         ("alpha('invalid', .5)", Null),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+}
+
+#[test]
+fn color_functions_distinguish_relative_and_absolute_opacity() {
+    let base = Color::from_linear(2.0, -0.25, 0.4, 0.4);
+    let values = [UiValue::Null, UiValue::Color(base)];
+    for (source, alpha) in [
+        ("alpha(a, .5)", 0.2),
+        ("alpha(a, 12)", 0.4),
+        ("alpha(a, -.5)", 0.0),
+        ("with_alpha(a, .5)", 0.5),
+        ("with_alpha(a, 12)", 1.0),
+        ("with_alpha(a, -.5)", 0.0),
+    ] {
+        let expr = expression(source);
+        assert_eq!(
+            expr.static_kind(|_| Some(ValueKind::Color)),
+            Some(ValueKind::Color)
+        );
+        assert_eq!(
+            evaluate(&expr, &values),
+            UiValue::Color(Color { a: alpha, ..base }),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn mix_interpolates_premultiplied_oklab_and_canonicalizes_zero_alpha() {
+    let mixed = |source| evaluate(&expression(source), &[]).as_color().unwrap();
+    assert_eq!(
+        mixed("mix(rgba(255, 0, 0, 0.0), rgba(0, 0, 255, 1.0), 0.5)"),
+        Color::from_linear(0.0, 0.0, 1.0, 0.5),
+    );
+    assert_eq!(
+        mixed("mix('#ff000000', '#0000ff00', .4)"),
+        Color::TRANSPARENT
+    );
+    assert_eq!(mixed("mix('#ff000000', '#0000ff', -1)"), Color::TRANSPARENT);
+    assert_eq!(
+        mixed("mix('#ff000000', '#0000ff', 4)"),
+        Color::from_srgb8(0, 0, 255, 255)
+    );
+    for (actual, expected) in mixed("mix('#ff0000', '#0000ff', .5)")
+        .to_array()
+        .into_iter()
+        .zip([0.263734, 0.086572, 0.362824, 1.0])
+    {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+    let opaque = mixed("mix('#ff0000', '#0000ff', .75)");
+    assert_eq!(
+        mixed("mix(rgba(255, 0, 0, .25), rgba(0, 0, 255, .75), .5)"),
+        Color { a: 0.5, ..opaque },
+    );
+    let signed_hdr = [
+        UiValue::Null,
+        UiValue::Color(Color::from_linear(-3.0, 2.0, 0.0, 0.5)),
+        UiValue::Color(Color::from_linear(-24.0, 16.0, 0.0, 1.0)),
+    ];
+    let hdr = evaluate(&expression("mix(a, b, .5)"), &signed_hdr)
+        .as_color()
+        .unwrap();
+    let scale = (5.0_f32 / 3.0).powi(3);
+    for (actual, expected) in hdr
+        .to_array()
+        .into_iter()
+        .zip([-3.0 * scale, 2.0 * scale, 0.0, 0.75])
+    {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn lightness_changes_preserve_alpha_and_gamut_map_sdr_and_hdr() {
+    let change = |source, base| {
+        evaluate(&expression(source), &[UiValue::Null, UiValue::Color(base)])
+            .as_color()
+            .unwrap()
+    };
+    let gray = Color::from_linear(0.125, 0.125, 0.125, 0.3);
+    for (source, expected) in [("lighten(a, .1)", 0.216), ("darken(a, .1)", 0.064)] {
+        let color = change(source, gray);
+        assert_eq!(color.a, gray.a);
+        for channel in [color.r, color.g, color.b] {
+            assert!((channel - expected).abs() < 1e-6);
+        }
+    }
+    assert_eq!(change("lighten(a, -2)", gray), gray);
+    assert_eq!(
+        change("darken(a, 2)", gray),
+        Color {
+            a: gray.a,
+            ..Color::BLACK
+        }
+    );
+    let red = Color::from_linear(1.0, 0.0, 0.0, 0.2);
+    let light_red = change("lighten(a, .15)", red);
+    assert_eq!(light_red.a, red.a);
+    assert!((0.999..=1.0).contains(&light_red.r));
+    assert!(light_red.r > light_red.g && light_red.g > light_red.b && light_red.b > 0.0);
+    let dark_red = change("darken(a, .15)", red);
+    assert!(dark_red.r < red.r && dark_red.r > dark_red.g && dark_red.r > dark_red.b);
+    assert!(dark_red.g >= 0.0 && dark_red.b >= 0.0);
+
+    let hdr = Color::from_linear(4.0, 1.0, -0.5, 0.75);
+    for source in ["lighten(a, .05)", "darken(a, .05)"] {
+        let color = change(source, hdr);
+        assert_eq!(color.a, hdr.a);
+        assert!(
+            [color.r, color.g, color.b]
+                .into_iter()
+                .all(|channel| (0.0..=4.0).contains(&channel))
+        );
+        assert!(color.r > 1.0 && color.r > color.g && color.g > color.b);
+    }
+}
+
+#[test]
+fn color_functions_reject_nonfinite_parameters() {
+    for amount in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let values = [UiValue::Null, UiValue::F64(amount)];
+        for source in [
+            "alpha('#ff0000', a)",
+            "with_alpha('#ff0000', a)",
+            "mix('#ff0000', '#0000ff', a)",
+            "lighten('#ff0000', a)",
+            "darken('#ff0000', a)",
+        ] {
+            assert_eq!(
+                evaluate(&expression(source), &values),
+                UiValue::Null,
+                "{source} with {amount}"
+            );
+        }
     }
 }
 

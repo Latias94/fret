@@ -5,7 +5,7 @@ style ".app-card" {
     bg $surface.raised
     border-width 1
     border-color $border.subtle
-    shadow-color "{alpha($shadow.overlay, 0.05)}"
+    shadow-color "{with_alpha($shadow.overlay, 0.05)}"
     shadow-blur 4
     shadow-offset-y 1
     radius $radius.lg

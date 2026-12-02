@@ -1,24 +1,23 @@
 mod gpu;
+mod selector;
 mod text_effect;
 
-use std::{hash::BuildHasher, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use fret_core::behaviors::MaterialParam;
 use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use selector::{Selector, class_bit, runtime_attr};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
+use super::reconcile::ActiveProps;
 use super::{
     CompiledModule, CustomPropSpec, CustomTagSpec, MountedNode, NodeStyleState, Property,
     PropertyValue, canonical_property, is_text_tag,
-};
-use super::{
-    expand::{PropertyWinner, selector_key},
-    reconcile::ActiveProps,
 };
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SourceSpan, SpanCheck,
@@ -35,195 +34,17 @@ use crate::store::{BindingExpr, DataStore, MountToken};
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
 use UiValue::{I64, Null};
 
-type Specificity = (u8, usize, u32, bool);
-
-data_records! { [] pub(super) struct Selector {
-    pub(super) tag: SmolStr, parts: Vec<(bool, SmolStr)>, part: Option<SmolStr>,
-    attrs: Vec<(SmolStr, Option<SmolStr>)>, class_bits: u64, rtl: bool,
-    pub(super) states: PseudoState, pub(super) specificity: Specificity,
-} }
-impl Selector {
-    fn from_text(mut selector: &str) -> Option<Self> {
-        let tag = take_name(&mut selector);
-        let tag = if tag == "*" { "" } else { tag };
-        if !tag.is_empty() && !namespace_segment(tag) {
-            return None;
-        }
-        let mut parts = Vec::new();
-        let mut attrs = Vec::new();
-        let mut part = None;
-        let mut rtl = false;
-        let mut states = PseudoState::empty();
-        while !selector.is_empty() {
-            if let Some(tail) = selector.strip_prefix("::part(") {
-                let (name, next) = tail.split_once(')')?;
-                if part.is_some() || !namespace_segment(name) {
-                    return None;
-                }
-                part = Some(SmolStr::new(name));
-                selector = next;
-                continue;
-            }
-            let (marker, tail) = selector.split_at_checked(1)?;
-            selector = tail;
-            if marker == "[" {
-                let (spec, next) = selector.split_once(']')?;
-                selector = next;
-                let (name, value) = match spec.split_once('=') {
-                    Some((name, value)) => {
-                        let value = value.trim();
-                        let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
-                        let value = value.strip_prefix(quote)?.strip_suffix(quote)?;
-                        (name.trim(), Some(SmolStr::new(value)))
-                    }
-                    None => (spec.trim(), None),
-                };
-                if !namespace_segment(name) {
-                    return None;
-                }
-                attrs.push((canonical_property(tag, name).into(), value));
-                continue;
-            }
-            let name = take_name(&mut selector);
-            if !namespace_segment(name) {
-                return None;
-            }
-            if matches!(marker, "." | "#") {
-                parts.push((marker == "#", SmolStr::new(name)));
-                continue;
-            }
-            if marker != ":" {
-                return None;
-            }
-            states |= match name {
-                "rtl" => {
-                    rtl = true;
-                    PseudoState::empty()
-                }
-                "hover" => PseudoState::HOVERED,
-                "active" => PseudoState::ACTIVE,
-                "focus" => PseudoState::FOCUSED,
-                "focus-visible" => PseudoState::FOCUS_VISIBLE,
-                "engaged" => PseudoState::ENGAGED,
-                "focus-within" => PseudoState::FOCUS_WITHIN,
-                "focus-visible-within" => PseudoState::FOCUS_VISIBLE_WITHIN,
-                "disabled" => PseudoState::DISABLED,
-                "drag-over" => PseudoState::DRAG_OVER,
-                "checked" => PseudoState::CHECKED,
-                "selected" => PseudoState::SELECTED,
-                "invalid" => PseudoState::INVALID,
-                "read-only" => PseudoState::READ_ONLY,
-                "indeterminate" => PseudoState::INDETERMINATE,
-                "open" => PseudoState::OPEN,
-                "exiting" => PseudoState::EXITING,
-                _ => return None,
-            };
-        }
-        let ids = parts.iter().filter(|(id, _)| *id).count();
-        let class_bits = parts
-            .iter()
-            .filter(|(id, _)| !*id)
-            .fold(0, |bits, (_, name)| bits | class_bit(name));
-        Some(Self {
-            specificity: (
-                state_priority(states),
-                ids,
-                (parts.len() - ids + attrs.len()) as u32
-                    + states.bits().count_ones()
-                    + u32::from(rtl),
-                !tag.is_empty() || part.is_some(),
-            ),
-            tag: tag.into(),
-            parts,
-            part,
-            attrs,
-            class_bits,
-            rtl,
-            states,
-        })
-    }
-    accessors! {
-        fn matches(&self, tag: &str, node: &NodeStyleState) -> bool = (self.tag.is_empty() || self.tag == tag)
-            && (!self.rtl || node.rtl)
-            && self.part.as_deref().is_none_or(|part| node.part.as_deref() == Some(part))
-            && node.class_bits & self.class_bits == self.class_bits
-            && self.parts.iter().all(|(is_id, name)| {
-                if *is_id { node.selector_id.as_ref() == Some(name) } else { node.classes.contains(name) }
-            }) && self.attrs.iter().all(|(name, expected)| node.attrs.iter().any(|(attr, value)|
-                attr == name && *value != Null && expected.as_ref().is_none_or(|expected| attribute_eq(value, expected))));
-    }
-
-    /// Dynamic values can match any predicate on that property. Pseudo states can change at runtime.
-    pub(super) fn could_match<T>(&self, node: &Node, properties: &[PropertyWinner<'_, T>]) -> bool {
-        if !self.tag.is_empty() && self.tag != node.tag {
-            return false;
-        }
-        let property = |name: &str| {
-            properties
-                .iter()
-                .find_map(|(field, _, entry, _)| (*field == name).then_some(*entry))
-        };
-        let field_matches = |entry: &Entry, expected: Option<&str>| match &entry.value {
-            crate::PropExpr::Literal(value) => {
-                *value != Null && expected.is_none_or(|value_text| attribute_eq(value, value_text))
-            }
-            _ => true,
-        };
-        let class_matches = |entry: &Entry, name: &str| match &entry.value {
-            crate::PropExpr::Literal(value) => value
-                .as_str()
-                .is_some_and(|classes| classes.split_whitespace().any(|class| class == name)),
-            _ => true,
-        };
-        self.part.as_ref().is_none_or(|part| {
-            property("part").is_some_and(|entry| field_matches(entry, Some(part)))
-        }) && self.parts.iter().all(|(id, name)| {
-            if *id {
-                return selector_key(node, properties) == Some(name.as_str());
-            }
-            property(&format_smolstr!("class:{name}")).is_some_and(|entry| match &entry.value {
-                crate::PropExpr::Literal(value) => *value == UiValue::Bool(true),
-                _ => true,
-            }) || ["class", "@caller-class"]
-                .into_iter()
-                .any(|field| property(field).is_some_and(|entry| class_matches(entry, name)))
-        }) && self.attrs.iter().all(|(name, expected)| {
-            property(name).is_some_and(|entry| field_matches(entry, expected.as_deref()))
-        })
-    }
-}
+pub(super) type RuntimeAttrs<'a> = Option<(&'a UiTree, NodeId)>;
 
 pub(in crate::patch) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
     Some(
         Selector::from_text(selector)?
+            .positive
             .attrs
             .into_iter()
             .map(|(name, value)| (name.to_string(), value.map(|value| value.to_string())))
             .collect(),
     )
-}
-
-fn take_name<'a>(selector: &mut &'a str) -> &'a str {
-    let offset = selector
-        .find(['.', '#', ':', '['])
-        .unwrap_or(selector.len());
-    let (name, rest) = selector.split_at(offset);
-    *selector = rest;
-    name
-}
-
-fn class_bit(name: &str) -> u64 {
-    1 << (FxBuildHasher.hash_one(name) & 63)
-}
-
-fn attribute_eq(value: &UiValue, expected: &str) -> bool {
-    match value {
-        UiValue::Str(text) => text.as_ref() == expected,
-        UiValue::Bool(flag) => expected.parse::<bool>() == Ok(*flag),
-        UiValue::I64(number) => expected.parse::<i64>() == Ok(*number),
-        UiValue::F64(number) => expected.parse::<f64>() == Ok(*number),
-        _ => false,
-    }
 }
 
 impl NodeStyleState {
@@ -248,7 +69,8 @@ pub(super) fn selector_state(
     state.classes.clear();
     state.class_bits = 0;
     state.attrs.clear();
-    for Property(name, value, _, _) in props {
+    state.caller_class = None;
+    for Property(name, value, _) in props {
         let evaluate = |store: &mut DataStore| {
             if let Some((tree, id)) = node
                 && let PropertyValue::Bound(expr) = value
@@ -266,9 +88,11 @@ pub(super) fn selector_state(
         };
         match name.as_str() {
             "class" | "@caller-class" => {
-                let value = evaluate(store);
-                if let Some(text) = value.as_str() {
-                    state.add_classes(text);
+                if let UiValue::Str(text) = evaluate(store) {
+                    state.add_classes(&text);
+                    if name == "@caller-class" {
+                        state.caller_class = Some(text);
+                    }
                 }
             }
             name if name.starts_with("class:") => {
@@ -295,21 +119,80 @@ pub(super) fn selector_state(
     }
 }
 
-fn state_priority(states: PseudoState) -> u8 {
-    if states.contains(PseudoState::DISABLED) {
-        4
-    } else if states.contains(PseudoState::ACTIVE) {
-        3
-    } else if states.contains(PseudoState::HOVERED) {
-        2
-    } else {
-        u8::from(!states.is_empty())
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct StyleRules {
+    pub(super) props: Vec<Property>,
+    conditions: Vec<RuleCondition>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RuleCondition {
+    selector: Arc<Selector>,
+    range: Range<usize>,
+    matches: bool,
+}
+
+impl StyleRules {
+    pub(super) fn track(
+        &mut self,
+        start: usize,
+        rule: &Rule,
+        tag: &str,
+        state: &NodeStyleState,
+        runtime: RuntimeAttrs<'_>,
+    ) {
+        if start != self.props.len() && rule.selector.is_dynamic() {
+            self.conditions.push(RuleCondition {
+                selector: rule.selector.clone(),
+                range: start..self.props.len(),
+                matches: rule.selector.matches_dynamic(tag, state, runtime),
+            });
+        }
+    }
+
+    pub(super) fn applies(&self, index: usize) -> bool {
+        let next = self
+            .conditions
+            .partition_point(|rule| rule.range.end <= index);
+        self.conditions
+            .get(next)
+            .is_none_or(|rule| index < rule.range.start || rule.matches)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        tag: &str,
+        state: &NodeStyleState,
+        runtime: RuntimeAttrs<'_>,
+    ) -> bool {
+        let mut changed = false;
+        for condition in &mut self.conditions {
+            let matches = condition.selector.matches_dynamic(tag, state, runtime);
+            changed |= std::mem::replace(&mut condition.matches, matches) != matches;
+        }
+        changed
+    }
+
+    fn watch(&self, tree: &mut UiTree, id: NodeId) {
+        let states = self
+            .conditions
+            .iter()
+            .fold(PseudoState::empty(), |states, rule| {
+                states | rule.selector.watched_states()
+            });
+        let keys = self.conditions.iter().flat_map(|rule| {
+            rule.selector
+                .attributes()
+                .filter_map(|(key, _)| runtime_attr(key).then_some(key.as_str()))
+        });
+        tree.watch_pseudo(id, states);
+        tree.watch_state_attrs(id, keys);
     }
 }
 
 data_records! {
     [] pub(super) struct Rule {
-        pub(super) selector: Selector, pub(super) file: u32, pub(super) exported: bool,
+        pub(super) selector: Arc<Selector>, pub(super) file: u32, pub(super) exported: bool, pub(super) layer: usize,
         pub(super) span: SourceSpan,
         pub(super) properties: Vec<(Node, Option<Effect>)>,
     }
@@ -339,7 +222,7 @@ impl Rule {
 impl StyleSheet {
     fn push(&mut self, rule: Rule) {
         let index = self.rules.len();
-        let selector = &rule.selector;
+        let selector = &rule.selector.positive;
         let primary = selector
             .parts
             .iter()
@@ -356,7 +239,8 @@ impl StyleSheet {
                 }
                 None => selector
                     .attrs
-                    .first()
+                    .iter()
+                    .find(|(name, _)| !runtime_attr(name))
                     .map_or(&mut self.universal, |(name, _)| {
                         self.attrs.entry(name.clone()).or_default()
                     }),
@@ -371,13 +255,14 @@ impl StyleSheet {
         tag: &str,
         node: &super::NodeStyleState,
         visible: impl Fn(&Rule) -> bool,
+        order_offset: usize,
         out: &mut SmallVec<[(usize, &'a Rule); 8]>,
     ) {
-        let begin = out.len();
         let mut visit = |ids: Option<&Vec<usize>>| {
             out.extend(ids.into_iter().flatten().filter_map(|&index| {
                 let rule = &self.rules[index];
-                (visible(rule) && rule.selector.matches(tag, node)).then_some((index, rule))
+                (visible(rule) && rule.selector.potentially_matches(tag, node))
+                    .then_some((order_offset + index, rule))
             }));
         };
         visit(node.selector_id.as_ref().and_then(|key| self.ids.get(key)));
@@ -390,22 +275,13 @@ impl StyleSheet {
         for (name, _) in &node.attrs {
             visit(self.attrs.get(name));
         }
-        out[begin..].sort_unstable_by_key(|&(index, rule)| (rule.selector.specificity, index));
-        let mut write = begin;
-        for read in begin..out.len() {
-            if write == begin || out[write - 1].0 != out[read].0 {
-                out[write] = out[read];
-                write += 1;
-            }
-        }
-        out.truncate(write);
     }
 
     pub(super) fn selector_attrs(&self, out: &mut FxHashSet<SmolStr>) {
         out.extend(
             self.rules
                 .iter()
-                .flat_map(|rule| rule.selector.attrs.iter().map(|(name, _)| name.clone())),
+                .flat_map(|rule| rule.selector.attributes().map(|(name, _)| name.clone())),
         );
     }
 
@@ -417,13 +293,13 @@ impl StyleSheet {
     ) -> bool {
         self.rules.iter().any(|rule| {
             visible(rule)
-                && (rule.selector.tag.is_empty() || rule.selector.tag == tag)
-                && rule.selector.attrs.iter().any(|(attr, _)| attr == name)
+                && (rule.selector.tag().is_empty() || rule.selector.tag() == tag)
+                && rule.selector.attributes().any(|(attr, _)| attr == name)
         })
     }
 
     pub(super) fn uses_rtl(&self) -> bool {
-        self.rules.iter().any(|rule| rule.selector.rtl)
+        self.rules.iter().any(|rule| rule.selector.uses_rtl())
     }
 }
 
@@ -447,25 +323,47 @@ impl Theme {
         node: &Node,
         keyframes: &Keyframes,
         custom_tags: &[CustomTagSpec],
+        layers: &LayerOrder,
     ) -> Result<()> {
-        if node.tag != "style" {
-            return self.add_token(source, node);
+        match node.tag.as_str() {
+            "style" => self.add_rule(source, node, keyframes, custom_tags, usize::MAX),
+            "layer" => {
+                let layer = layers[node.name()?];
+                for child in &node.children {
+                    child
+                        .span
+                        .ensure(child.tag == "style", "layer blocks require style rules")?;
+                    self.add_rule(source, child, keyframes, custom_tags, layer)?;
+                }
+                Ok(())
+            }
+            _ => self.add_token(source, node),
         }
+    }
+
+    fn add_rule(
+        &mut self,
+        source: &UiBlueprint,
+        node: &Node,
+        keyframes: &Keyframes,
+        custom_tags: &[CustomTagSpec],
+        layer: usize,
+    ) -> Result<()> {
         let name = node.name()?;
         let selector = Selector::from_text(name)
             .ok_or_else(|| invalid(node.span, format!("invalid style selector `{name}`")))?;
-        for (name, _) in &selector.attrs {
+        for (name, _) in selector.attributes() {
             validate_authored_name(name, node.span)?;
         }
         let properties = node
             .children
             .iter()
             .map(|node| {
-                let name = canonical_property(&selector.tag, &node.tag);
+                let name = canonical_property(selector.tag(), &node.tag);
                 validate_authored_name(name, node.span)?;
                 let effect = Effect::style(node, source, keyframes)?;
                 if effect.is_none() {
-                    if property_kind(&selector.tag, name, custom_tags).is_none() {
+                    if property_kind(selector.tag(), name, custom_tags).is_none() {
                         return fail(node.span, format!("unknown style property `{}`", node.tag));
                     }
                     node.require_arg(0)?;
@@ -474,9 +372,10 @@ impl Theme {
             })
             .collect::<Result<_>>()?;
         self.sheet.push(Rule {
-            selector,
+            selector: Arc::new(selector),
             file: node.span.file_id,
             exported: node.exported,
+            layer,
             span: node.span,
             properties,
         });
@@ -501,6 +400,42 @@ impl Theme {
     accessors! {
         pub(super) fn token_entries(&self) -> impl Iterator<Item = (&str, &Entry)> = self.tokens.iter().map(|(name, entry)| (name.as_str(), entry));
     }
+}
+
+pub(super) type LayerOrder = FxHashMap<SmolStr, usize>;
+
+pub(super) fn layer_order(source: &UiBlueprint) -> Result<LayerOrder> {
+    let declarations = source
+        .declarations
+        .iter()
+        .flat_map(|node| {
+            if node.tag == "theme" {
+                &node.children
+            } else {
+                std::slice::from_ref(node)
+            }
+        })
+        .filter(|node| node.tag == "layer");
+    let mut layers = LayerOrder::default();
+    for blocks in [false, true] {
+        for node in declarations.clone().filter(|node| node.has_block == blocks) {
+            node.name()?;
+            node.span.ensure(
+                !node.exported && (!blocks || node.entries.len() == 1),
+                "expected layer names or one named layer block",
+            )?;
+            for entry in node.entries.iter() {
+                let name = entry.require_text("expected a layer name")?;
+                entry.span.ensure(
+                    entry.name.is_none() && entry.annotation.is_none() && namespace_segment(name),
+                    "invalid layer name",
+                )?;
+                let order = layers.len();
+                layers.entry(name.into()).or_insert(order);
+            }
+        }
+    }
+    Ok(layers)
 }
 type Resolved = (UiValue, Option<BindingExpr>);
 impl PropertyValue {
@@ -933,11 +868,7 @@ pub(super) fn refresh_node(
     initialize: bool,
     seeds: &mut [Option<UiValue>],
 ) {
-    let watched = node
-        .rules
-        .iter()
-        .fold(PseudoState::empty(), |states, rule| states | rule.2);
-    tree.watch_pseudo(id, watched);
+    node.rules.watch(tree, id);
     refresh_node_with_origin(
         tree,
         store,
@@ -1002,7 +933,7 @@ fn refresh_node_with_origin(
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
     let inputs = (max_bytes, store.layout_sample(tree.id(), id));
     let mut ordinary = SmallVec::<[_; 8]>::new();
-    for (index, Property(name, prop, _, _)) in node.properties() {
+    for (index, Property(name, prop, _)) in node.properties() {
         let name = name.as_str();
         let seed = seeds.get_mut(index).and_then(Option::take);
         if let PropertyValue::Declaration(_, effect) = prop {

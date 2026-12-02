@@ -26,8 +26,8 @@ style ".studio-menu-trigger" {
 style ".studio-menu-trigger:hover" { bg $surface.hover; border-color $border.strong; }
 style ".studio-menu-trigger:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".studio-menu-trigger:open" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-menu-trigger:open:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
-style ".studio-menu-trigger:open:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
+style ".studio-menu-trigger:open:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
+style ".studio-menu-trigger:open:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
 style ".studio-menu-trigger:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
 style ".studio-menu-trigger:disabled" { bg $surface.elevated; border-color "{alpha($border.strong, 0)}"; cursor auto; }
 
@@ -63,8 +63,8 @@ style ".studio-context-option" {
 style ".studio-context-option:hover" { bg $surface.hover; }
 style ".studio-context-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".studio-context-option:selected" { bg $accent.subtle; }
-style ".studio-context-option:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-style ".studio-context-option:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
+style ".studio-context-option:selected:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
+style ".studio-context-option:selected:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
 style ".studio-context-option:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
 style ".studio-context-option:disabled" { bg $surface.overlay; cursor auto; }
 style ".studio-context-caption" { width "100%"; gap $space.sm; align-items center; }

@@ -69,8 +69,8 @@ style ".app-combobox-option" {
     cursor pointer
     transition bg "80ms" ease-out
 }
-style ".app-combobox-option:hover" { bg $surface.elevated; }
 style ".app-combobox-option:selected" { bg $accent.subtle; }
+style ".app-combobox-option:hover" { bg $surface.elevated; }
 style ".app-combobox-option:active" { bg $surface.raised; transition bg "0ms" linear; }
 style ".app-combobox-option:focus-visible" { ring-width 2; ring-color $border.focus; }
 style ".app-combobox-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }

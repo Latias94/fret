@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::text::TextEditConfig;
-use fret_core::{NodeId, PseudoState, TreeId, WriteBinding};
+use fret_core::{NodeId, TreeId, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -12,8 +12,8 @@ use super::instances::{Definition, InstanceId, InstanceKey, Instances};
 use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
-    Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, valid_authored_value,
-    validate_authored_name, validate_render_slot_id,
+    Rule, RuntimeAttrs, StyleRules, Theme, coerce_kind, layer_order, parse_literal, prop_name,
+    selector_state, valid_authored_value, validate_authored_name, validate_render_slot_id,
 };
 use super::text_config;
 use super::theme_scope::{ThemeLinks, ThemeScope, ThemeTokens, inline_token};
@@ -226,6 +226,7 @@ impl CompiledModule {
         sandbox: Option<Sandbox>,
     ) -> Checked<Self> {
         let keyframes = motion::keyframes(&source, sandbox.as_ref())?;
+        let layers = layer_order(&source)?;
         let mut program = Self {
             source: source.clone(),
             sandbox,
@@ -240,13 +241,17 @@ impl CompiledModule {
             program.compile_declaration(&source, node, index, true)?;
             let qualify = || source.qualified(node).map(SmolStr::from);
             match node.tag.as_str() {
-                "style" | "tokens" => program.base.add(&source, node, &keyframes, custom_tags)?,
+                "layer" | "style" | "tokens" => {
+                    program
+                        .base
+                        .add(&source, node, &keyframes, custom_tags, &layers)?
+                }
                 "theme" => {
                     let name = qualify()?;
                     program.register_system_theme(&name, node)?;
                     let target = program.themes.entry(name).or_default();
                     for child in node.children.iter().filter(|child| child.tag != "import") {
-                        target.add(&source, child, &keyframes, custom_tags)?;
+                        target.add(&source, child, &keyframes, custom_tags, &layers)?;
                     }
                 }
                 "state" | "computed" => {
@@ -1527,7 +1532,8 @@ impl Expansion<'_> {
         tag: &str,
         file: u32,
         state: &NodeStyleState,
-    ) -> Checked<Vec<Property>> {
+        runtime: RuntimeAttrs<'_>,
+    ) -> Checked<StyleRules> {
         let program = self.program;
         let spec = program.custom_tag(tag);
         let scoped_names: SmallVec<[_; 4]> = state.theme.names().collect();
@@ -1539,18 +1545,29 @@ impl Expansion<'_> {
         let sheets = std::iter::once((false, &program.base))
             .chain(names.filter_map(|name| program.themes.get(name).map(|theme| (true, theme))));
         let mut rules: SmallVec<[(usize, &Rule); 8]> = SmallVec::new();
+        let mut source_order = 0;
         for (named, sheet) in sheets {
             sheet.sheet.matching(
                 tag,
                 state,
                 |rule| rule.visible_in(program, file, named),
+                source_order,
                 &mut rules,
             );
+            source_order += sheet.sheet.rules.len();
         }
-        rules.sort_by_key(|(_, rule)| rule.selector.specificity);
+        rules.sort_unstable_by_key(|&(index, rule)| {
+            (
+                rule.layer,
+                rule.selector.specificity,
+                rule.selector.uses_caller_class(state),
+                index,
+            )
+        });
         let scope = Scope::for_theme(state.theme.clone());
-        let mut props = Vec::new();
+        let mut styles = StyleRules::default();
         for (_, rule) in rules {
+            let start = styles.props.len();
             for (decl, effect) in &rule.properties {
                 let prop = canonical_property(tag, &decl.tag);
                 let value = match effect {
@@ -1579,15 +1596,13 @@ impl Expansion<'_> {
                         false,
                     )?,
                 };
-                props.push(Property(
-                    prop.into(),
-                    value,
-                    rule.selector.states,
-                    Some(decl.span),
-                ));
+                styles
+                    .props
+                    .push(Property(prop.into(), value, Some(decl.span)));
             }
+            styles.track(start, rule, tag, state, runtime);
         }
-        Ok(props)
+        Ok(styles)
     }
 
     fn opener_reference(
@@ -1635,7 +1650,6 @@ impl Expansion<'_> {
                     selector_props.push(Property(
                         name.into(),
                         PropertyValue::Literal(value),
-                        PseudoState::empty(),
                         Some(entry.span),
                     ));
                 }
@@ -1647,10 +1661,12 @@ impl Expansion<'_> {
                 (program.string_limit(), None),
                 &mut state,
             );
-            let rules = self.style_properties(&node.tag, node.span.file_id, &state)?;
-            if let Some(Property(_, value, _, _)) = rules
+            let rules = self.style_properties(&node.tag, node.span.file_id, &state, None)?;
+            if let Some((_, Property(_, value, _))) = rules
+                .props
                 .iter()
-                .rfind(|Property(name, _, pseudo, _)| name == "anchor" && pseudo.is_empty())
+                .enumerate()
+                .rfind(|(index, Property(name, ..))| name == "anchor" && rules.applies(*index))
             {
                 if let PropertyValue::Bound(expr) = value {
                     self.watched.extend(expr.dependencies());
@@ -1777,12 +1793,7 @@ impl Expansion<'_> {
                 };
                 child_values.push(("$self.checked", value));
             }
-            props.push(Property(
-                prop.into(),
-                value,
-                PseudoState::empty(),
-                Some(entry.span),
-            ));
+            props.push(Property(prop.into(), value, Some(entry.span)));
         }
         let max_string_bytes = self.program.string_limit();
         self.settle_theme_properties(&props)?;
@@ -1793,7 +1804,7 @@ impl Expansion<'_> {
             (max_string_bytes, None),
             &mut style,
         );
-        let rules = self.style_properties(&node.tag, node.span.file_id, &style)?;
+        let rules = self.style_properties(&node.tag, node.span.file_id, &style, None)?;
         let mut event =
             EventConfig::read(self.program, self.store, &props, max_string_bytes, true)?;
         let mut handlers = Vec::<Handler>::new();
@@ -1839,17 +1850,16 @@ impl Expansion<'_> {
             handlers.push(Handler { event: kind, ops });
         }
         if sandbox.is_some() {
-            self.check_edge_bindings(props.iter().chain(&rules))?;
+            self.check_edge_bindings(rules.props.iter().chain(&props))?;
         }
         writes.sort_by(|(left, _), (right, _)| left.cmp(right));
         let seeds = if max_string_bytes.is_some() {
             self.settle_theme_tokens()?;
             rules
+                .props
                 .iter()
-                .take_while(|prop| prop.2.is_empty())
                 .chain(&props)
-                .chain(rules.iter().skip_while(|prop| prop.2.is_empty()))
-                .map(|Property(_, value, _, span)| match value {
+                .map(|Property(_, value, span)| match value {
                     PropertyValue::Bound(expr) => self
                         .store
                         .evaluate_binding(expr, max_string_bytes.unwrap_or(usize::MAX))
@@ -1866,7 +1876,7 @@ impl Expansion<'_> {
         } else {
             Vec::new()
         };
-        let has_links = props.iter().chain(&rules).any(|Property(name, ..)| {
+        let has_links = props.iter().chain(&rules.props).any(|Property(name, ..)| {
             name == "anchor"
                 || configuration_link(name)
                 || SemanticProperty::RELATIONS
@@ -1922,7 +1932,7 @@ impl Expansion<'_> {
     accessors! {
         fn check_edge_bindings<'a>(&mut self, props: impl IntoIterator<Item = &'a Property>) -> Checked<()> = {
             let mut cost: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
-            for Property(name, value, _, span) in props {
+            for Property(name, value, span) in props {
                 let PropertyValue::Bound(expr) = value else { continue; };
                 let span = span.unwrap_or_default();
                 if name == "border-width" { continue; }

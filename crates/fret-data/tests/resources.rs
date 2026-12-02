@@ -463,8 +463,9 @@ fn sprite_and_viewport_paint_loading_ready_and_error_without_unresolved_handles(
 #[test]
 fn cascade_and_reload_distinguish_declared_resources_from_direct_bindings() {
     let source = r#"
+        style "sprite" { texture "{host.texture}"; }
         style "sprite:hover" { texture "asset://hero"; }
-        template Main { sprite id=thumbnail texture="{host.texture}"; }
+        template Main { sprite id=thumbnail; }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

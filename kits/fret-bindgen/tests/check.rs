@@ -98,6 +98,7 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     assert_eq!(panel["params"][0]["default"]["value"], "Open");
     assert_eq!(panel["slots"][0], "body");
     assert_eq!(named("tokens", "$primary")["themes"][0], "brand");
+    assert_eq!(schema["styles"][0]["layer"], "components");
     assert_eq!(schema["styles"][0]["variants"][0]["name"], "variant");
     assert_eq!(schema["styles"][0]["recipe"][0]["property"], "bg");
     named("actions", "panel.open");

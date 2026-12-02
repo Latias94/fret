@@ -1,7 +1,9 @@
 use std::iter::successors;
 
 use bitflags::bitflags;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use crate::{
     ChangeSource, DirtyFlags, NodeId, SeatId, UiTree, lifecycle::Transition,
@@ -11,7 +13,7 @@ use crate::{
 bitflags! {
     /// Interaction and appearance states of a retained node.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-    pub struct PseudoState: u16 {
+    pub struct PseudoState: u32 {
         const HOVERED       = 1 << 0;
         const ACTIVE        = 1 << 1;
         const FOCUSED       = 1 << 2;
@@ -28,6 +30,12 @@ bitflags! {
         const EXITING       = 1 << 13;
         const ENGAGED       = 1 << 14;
         const FOCUS_VISIBLE_WITHIN = 1 << 15;
+        const STARTING      = 1 << 16;
+        const ENDING        = 1 << 17;
+        const EMPTY         = 1 << 18;
+        const PLACEHOLDER_SHOWN = 1 << 19;
+        const DRAGGING      = 1 << 20;
+        const RESIZING      = 1 << 21;
     }
 }
 
@@ -44,6 +52,198 @@ pub struct PseudoChange {
 pub(crate) struct PseudoWatch {
     pub(crate) states: PseudoState,
     pub(crate) pending: SmallVec<[PseudoChange; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttrKeyId(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttrValId(u32);
+
+/// Identifies an owner of runtime state attributes within a [`UiTree`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AttrChannel(u32);
+
+impl AttrChannel {
+    pub const DEFAULT: Self = Self(0);
+}
+
+pub(crate) type StateAttrs = SmallVec<[(AttrKeyId, AttrValId, AttrChannel); 4]>;
+pub(crate) type StateAttrWatch = SmallVec<[AttrKeyId; 4]>;
+
+#[derive(Debug, Default)]
+pub(crate) struct StateAttrNames {
+    keys: FxHashMap<SmolStr, AttrKeyId>,
+    values: FxHashMap<SmolStr, AttrValId>,
+    text: Vec<SmolStr>,
+    channels: FxHashMap<SmolStr, AttrChannel>,
+}
+
+impl StateAttrNames {
+    fn key(&mut self, name: &str) -> AttrKeyId {
+        self.keys.get(name).copied().unwrap_or_else(|| {
+            let id = AttrKeyId(self.keys.len() as u32);
+            self.keys.insert(name.into(), id);
+            id
+        })
+    }
+
+    fn value(&mut self, text: &str) -> AttrValId {
+        self.values.get(text).copied().unwrap_or_else(|| {
+            let id = AttrValId(self.text.len() as u32);
+            let text = SmolStr::new(text);
+            self.values.insert(text.clone(), id);
+            self.text.push(text);
+            id
+        })
+    }
+}
+
+impl UiTree {
+    /// Returns the stable, tree-local channel for a named controller or controller instance.
+    pub fn intern_state_attr_channel(&mut self, name: &str) -> AttrChannel {
+        let channels = &mut self.state_attr_names.channels;
+        channels.get(name).copied().unwrap_or_else(|| {
+            let id = AttrChannel(channels.len() as u32 + 1);
+            channels.insert(name.into(), id);
+            id
+        })
+    }
+
+    /// Sets or clears one channel's value for a key. Returns whether its entry changed.
+    pub fn set_state_attr(
+        &mut self,
+        id: NodeId,
+        channel: AttrChannel,
+        key: &str,
+        value: Option<&str>,
+    ) -> bool {
+        if self.kind(id).is_none() {
+            return false;
+        }
+        let names = &mut self.state_attr_names;
+        let (key, value) = match value {
+            Some(value) => (names.key(key), Some(names.value(value))),
+            None => {
+                let Some(&key) = names.keys.get(key) else {
+                    return false;
+                };
+                (key, None)
+            }
+        };
+        if let Some(attrs) = self.state_attrs.get_mut(id) {
+            let index = attrs
+                .iter()
+                .position(|&(attr, _, owner)| attr == key && owner == channel);
+            if index.map(|index| attrs[index].1) == value {
+                return false;
+            }
+            if let Some(index) = index {
+                attrs.remove(index);
+            }
+            if let Some(value) = value {
+                attrs.push((key, value, channel));
+            } else if attrs.is_empty() {
+                self.state_attrs.remove(id);
+            }
+        } else if let Some(value) = value {
+            self.state_attrs
+                .insert(id, smallvec::smallvec![(key, value, channel)]);
+        } else {
+            return false;
+        }
+        if self
+            .state_attr_watches
+            .get(id)
+            .is_some_and(|keys| keys.contains(&key))
+        {
+            self.state_attr_dirty.insert(id);
+        }
+        true
+    }
+
+    /// Removes all values owned by `channel` on this node.
+    pub fn clear_state_attr_channel(&mut self, id: NodeId, channel: AttrChannel) -> bool {
+        let Some(attrs) = self.state_attrs.get_mut(id) else {
+            return false;
+        };
+        let watched = self.state_attr_watches.get(id);
+        let previous = attrs.len();
+        let mut dirty = false;
+        attrs.retain(|(key, _, owner)| {
+            let remove = *owner == channel;
+            dirty |= remove && watched.is_some_and(|keys| keys.contains(key));
+            !remove
+        });
+        let changed = previous != attrs.len();
+        if attrs.is_empty() {
+            self.state_attrs.remove(id);
+        }
+        if dirty {
+            self.state_attr_dirty.insert(id);
+        }
+        changed
+    }
+
+    /// Returns the most recently changed value for a key among its remaining owners.
+    pub fn state_attr(&self, id: NodeId, key: &str) -> Option<&str> {
+        let key = *self.state_attr_names.keys.get(key)?;
+        let &(_, value, _) = self
+            .state_attrs
+            .get(id)?
+            .iter()
+            .rfind(|entry| entry.0 == key)?;
+        Some(self.state_attr_names.text[value.0 as usize].as_str())
+    }
+
+    /// Tests all owners of a key. `None` tests for presence.
+    pub fn state_attr_matches(&self, id: NodeId, key: &str, value: Option<&str>) -> bool {
+        let Some(attrs) = self.state_attrs.get(id) else {
+            return false;
+        };
+        let names = &self.state_attr_names;
+        let Some(&key) = names.keys.get(key) else {
+            return false;
+        };
+        let value = match value {
+            Some(text) => match names.values.get(text) {
+                Some(&value) => Some(value),
+                None => return false,
+            },
+            None => None,
+        };
+        attrs
+            .iter()
+            .any(|&(attr, current, _)| attr == key && value.is_none_or(|value| current == value))
+    }
+
+    /// Replaces the runtime state attribute keys used by this node's selectors.
+    pub fn watch_state_attrs<'a>(&mut self, id: NodeId, keys: impl IntoIterator<Item = &'a str>) {
+        if self.kind(id).is_none() {
+            return;
+        }
+        let mut watched = StateAttrWatch::new();
+        for key in keys {
+            let key = self.state_attr_names.key(key);
+            if !watched.contains(&key) {
+                watched.push(key);
+            }
+        }
+        if watched.is_empty() {
+            self.state_attr_watches.remove(id);
+            self.state_attr_dirty.remove(&id);
+        } else {
+            self.state_attr_watches.insert(id, watched);
+        }
+    }
+
+    /// Drains nodes with a changed watched attribute. Multiple writes to a node coalesce.
+    pub fn drain_state_attr_changes(
+        &mut self,
+        matches: impl FnMut(&NodeId) -> bool,
+    ) -> impl Iterator<Item = NodeId> {
+        self.state_attr_dirty.extract_if(matches)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

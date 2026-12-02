@@ -667,7 +667,7 @@ impl Load<'_> {
 }
 
 fn theme_declaration(node: &BlueprintNode) -> bool {
-    matches!(node.tag.as_str(), "import" | "style" | "tokens")
+    matches!(node.tag.as_str(), "import" | "layer" | "style" | "tokens")
 }
 
 fn splice_theme_imports(

@@ -117,8 +117,8 @@ export style ".app-command-result" {
 }
 
 export style ".app-command-result:hover" { bg $accent.subtle; }
-export style ".app-command-result:active" { bg $surface.raised; transition bg "0ms" linear; }
 export style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
+export style ".app-command-result:active" { bg $surface.raised; transition bg "0ms" linear; }
 export style ".app-command-result:disabled" { bg "{alpha($surface.overlay, 0)}"; color $text.disabled; cursor auto; }
 style ".app-command-result-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; pointer-filter ignore-tree; }
 style ".app-command-result-shortcut" { color $text.secondary; font-family $font.mono; font-size $font.size-sm; pointer-filter ignore-tree; }

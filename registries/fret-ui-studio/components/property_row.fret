@@ -180,8 +180,8 @@ export style ".studio-inspector-option" {
     wrap #false
     text-overflow ellipsis
 }
-export style ".studio-inspector-option:hover" { bg $surface.hover; }
 export style ".studio-inspector-option:focus-visible" { bg $accent.subtle; }
+export style ".studio-inspector-option:hover" { bg $surface.hover; }
 
 export style ".studio-inspector-number" {
     height 24

@@ -454,6 +454,8 @@ tree_columns! {
         pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
         pub(crate) pseudo_watches: SparseSecondaryMap<NodeId, crate::state::PseudoWatch>,
+        pub(crate) state_attrs: SparseSecondaryMap<NodeId, crate::state::StateAttrs>,
+        pub(crate) state_attr_watches: SparseSecondaryMap<NodeId, crate::state::StateAttrWatch>,
         pub(crate) focus_within: SparseSecondaryMap<NodeId, crate::state::FocusWithin>,
         pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
         pub(crate) layer_offsets: SparseSecondaryMap<NodeId, [f32; 2]>,
@@ -470,11 +472,12 @@ tree_columns! {
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
-    sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
+    sets { pub(crate) pseudo_dirty, pub(crate) state_attr_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
         dirty_queue: Vec<NodeId>,
+        pub(crate) state_attr_names: crate::state::StateAttrNames,
         pub(crate) layout: LayoutState,
         pub(crate) spatial: SpatialCache,
         paint_order_revision: u64,
@@ -575,7 +578,7 @@ impl UiTree {
         pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
         pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags = self.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
         /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
-        pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals;
+        pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals || !self.state_attr_dirty.is_empty();
         pub(crate) fn mark_semantics(&mut self, id: NodeId) -> () =
             self.a11y_changes.record(id, A11yChange::Full);
         pub(crate) fn mark_semantic_geometry(&mut self, id: NodeId) -> () =
