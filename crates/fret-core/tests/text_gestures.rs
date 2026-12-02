@@ -578,6 +578,7 @@ fn visual_arrow_skips_an_internal_caret_in_a_styled_grapheme() {
                 color: None,
                 weight: None,
                 underline: false,
+                ..Default::default()
             }],
             ..Default::default()
         })),

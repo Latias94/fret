@@ -8,21 +8,30 @@ mod gestures;
 mod history;
 mod ime;
 mod semantics;
+mod style;
 mod typography;
 
 pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
 pub use geometry::Caret;
 pub use ime::{ImePurpose, ImeQuery, Utf16Range};
 pub use semantics::SemanticTextRun;
+pub use style::{
+    FontFeatureSettings, FontVariationSettings, TextDecoration, TextDecorationLine, TextShadow,
+    TextStroke,
+};
 
-use std::{num::NonZeroU32, ops::Range, sync::Arc};
+use std::{
+    num::NonZeroU32,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 use parley::{BoundingBox, Layout};
 use smol_str::SmolStr;
 
 use geometry::EditViewport;
-pub(crate) use geometry::TextPresentation;
+pub(crate) use geometry::{TextBlock, TextPresentation};
 use gestures::SelectionGesture;
 pub use parley::fontique::Blob;
 pub use parley::{
@@ -34,7 +43,7 @@ pub use typography::TextOverflow;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FirstLine {
     pub(crate) baseline: f32,
-    pub(crate) block_height: f32,
+    pub(crate) block: TextBlock,
 }
 
 use crate::{
@@ -44,10 +53,11 @@ use crate::{
 };
 
 records! {
-    #[derive(Clone, PartialEq)]
+    #[derive(Clone, Default, PartialEq)]
     /// Styling over a UTF-8 byte range. Later spans override earlier ones per property.
     pub struct TextSpan {
-        pub range: Range<usize>, pub color: Option<Color>, pub weight: Option<FontWeight>, pub size: Option<f32>, pub underline: bool,
+        pub range: Range<usize>, pub color: Option<Color>, pub weight: Option<FontWeight>, pub size: Option<f32>,
+        pub underline: bool, pub strikethrough: bool, pub overline: bool, pub decoration_color: Option<Color>,
     }
     #[derive(Clone, Default, PartialEq)]
     /// In-flow inline boxes occupy a U+FFFC at their UTF-8 byte index.
@@ -58,6 +68,18 @@ records! {
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     /// Placement of the shaped lines inside the node's content box.
     pub enum TextVerticalAlign { #[default] Top, Center, Bottom }
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    /// Adjusts the measured text box without removing glyph ink.
+    pub enum TextBoxTrim {
+        /// Trim single-line controls and leave ordinary text unchanged.
+        #[default]
+        Auto,
+        None,
+        /// Measure from the first cap top to the last alphabetic baseline.
+        CapAlphabetic,
+        /// Measure from the first cap top, retaining space below the last baseline.
+        CapBaseline,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,9 +93,23 @@ impl<'a> From<&'a str> for TextContent<'a> {
     }
 }
 
-type Brush = Option<Color>;
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Brush {
+    color: Option<Color>,
+    overline: bool,
+    decoration_color: Option<Color>,
+}
+
+impl Brush {
+    fn color(color: Color) -> Self {
+        Self {
+            color: Some(color),
+            ..Self::default()
+        }
+    }
+}
+
 type TextLayout = Layout<Brush>;
-type GlyphRunPaint = (Range<usize>, Brush, Option<Rect>);
 
 // Declare each field, its default, and any conversion between authored and cached styles.
 macro_rules! text_styles {
@@ -82,7 +118,7 @@ macro_rules! text_styles {
             $(=> $borrowed:ty => $view:expr => $owned:expr)?
             $(; $name:literal => $read:expr)?,)+
     ) => {
-        /// Text properties that affect shaping or line layout.
+        /// Shaping, line layout, and paint properties stored sparsely on the tree.
         #[derive(Debug, Clone, PartialEq)]
         #[non_exhaustive]
         pub struct TextStyle { $($(#[$doc])* pub $field: $ty,)+ }
@@ -92,9 +128,9 @@ macro_rules! text_styles {
             $(pub $field: text_styles!(@type $ty $(=> $borrowed)?),)+
         }
 
-        static DEFAULT_TEXT_STYLE: TextStyle = TextStyle { $($field: $default,)+ };
+        static DEFAULT_TEXT_STYLE: LazyLock<TextStyle> = LazyLock::new(TextStyle::default);
         impl Default for TextStyle {
-            fn default() -> Self { DEFAULT_TEXT_STYLE.clone() }
+            fn default() -> Self { Self { $($field: $default,)+ } }
         }
 
         impl TextStyle {
@@ -106,7 +142,7 @@ macro_rules! text_styles {
                     $( $(($name, _) => update(&mut self.$field, $read),)? )+
                     ("font-family", UiValue::Null) => update(&mut self.font_family, DEFAULT_TEXT_STYLE.font_family.clone()),
                     ("font-family", UiValue::Str(value)) => update_str(&mut self.font_family, value),
-                    _ => return None,
+                    _ => return self.update_effect(name, $value),
                 })
             }
 
@@ -141,8 +177,7 @@ text_styles! {
             _ => Length::Px(value.pixel_scalar()?),
         },
     font_weight: FontWeight = FontWeight::NORMAL; "font-weight" => FontWeight::new(value.pixel_scalar()?),
-    font_style: FontStyle = FontStyle::Normal; "font-style" =>
-        parse_enum!(value, FontStyle, "normal" => Normal, "italic" => Italic),
+    font_style: FontStyle = FontStyle::Normal; "font-style" => style::font_style(value)?,
     /// Native font metrics by default. A numeric property specifies logical pixels.
     line_height: LineHeight = LineHeight::NORMAL; "line-height" => typography::line_height(value)?,
     /// Extra space between characters, in logical pixels. Negative values tighten spacing.
@@ -154,6 +189,18 @@ text_styles! {
     tabular_nums: bool = false; "font-variant-numeric" => match value.as_str()? {
         "normal" => false, "tabular" => true, _ => return None,
     },
+    font_features: FontFeatureSettings = FontFeatureSettings::new()
+        => &'a FontFeatureSettings => &style.font_features => style.font_features.clone();
+        "font-features" => style::font_features(value)?,
+    font_variations: FontVariationSettings = FontVariationSettings::new()
+        => &'a FontVariationSettings => &style.font_variations => style.font_variations.clone();
+        "font-variations" => style::font_variations(value)?,
+    text_box_trim: TextBoxTrim = TextBoxTrim::Auto; "text-box-trim" =>
+        parse_enum!(value, TextBoxTrim, "auto" => Auto, "none" => None,
+            "cap-alphabetic" => CapAlphabetic, "cap-baseline" => CapBaseline),
+    shadow: Option<TextShadow> = None,
+    stroke: Option<TextStroke> = None,
+    decoration: TextDecoration = TextDecoration::default(),
     text_overflow: TextOverflow = TextOverflow::Clip; "text-overflow" =>
         parse_enum!(value, TextOverflow, "clip" => Clip, "ellipsis" => Ellipsis),
     /// Limits measured height and display lines. Editable and selectable text can scroll through

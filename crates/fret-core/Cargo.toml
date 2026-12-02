@@ -31,6 +31,7 @@ serde = { workspace = true }
 slotmap = { workspace = true, features = ["serde"] }
 smallvec = { workspace = true, features = ["serde"] }
 smol_str = { workspace = true, features = ["serde"] }
+swash = { workspace = true }
 taffy = { workspace = true, features = ["content_size"] }
 thiserror = { workspace = true }
 ttf-noto-sans = { workspace = true, optional = true }

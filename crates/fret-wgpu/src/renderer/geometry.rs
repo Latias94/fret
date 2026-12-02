@@ -238,7 +238,13 @@ impl WgpuUiRenderer {
                         stats.external_textures += u32::from(pushed);
                     }
                 }
-                DrawCmd::GlyphRun { source, color } => {
+                DrawCmd::GlyphRun {
+                    source,
+                    color,
+                    offset,
+                    stroke_width,
+                    tint_color_glyphs,
+                } => {
                     let color = color.to_array();
                     let clipped_bounds = |geometry: &Geometry, bounds| {
                         geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
@@ -247,6 +253,13 @@ impl WgpuUiRenderer {
                                     tile: Option<crate::atlas::Tile>,
                                     clipped: Option<Bounds>| {
                         if let (Some(tile), Some(clipped)) = (tile, clipped) {
+                            let mask_kind = if tint_color_glyphs
+                                && tile.mask_kind == crate::atlas::GlyphMaskKind::ColorBitmap
+                            {
+                                crate::atlas::GlyphMaskKind::ColorTintMask
+                            } else {
+                                tile.mask_kind
+                            };
                             geometry.push_visible(
                                 BatchKey::quad(Pipeline::Glyph(tile.page), transform),
                                 clip,
@@ -258,7 +271,7 @@ impl WgpuUiRenderer {
                                         clip,
                                         tile.texels[0],
                                         tile.texels[1],
-                                        u32::from(tile.mask_kind as u8),
+                                        u32::from(mask_kind as u8),
                                     ],
                                 },
                             );
@@ -277,10 +290,15 @@ impl WgpuUiRenderer {
                                 continue;
                             }
                             for &glyph in glyphs {
+                                let glyph = fret_render::PositionedGlyph {
+                                    x: glyph.x + offset[0],
+                                    y: glyph.y + offset[1],
+                                    ..glyph
+                                };
                                 let mut clipped = None;
                                 let tile = self.atlas.tile(
                                     &self.device,
-                                    (font_scope, glyph),
+                                    (font_scope, glyph, stroke_width),
                                     raster,
                                     fonts,
                                     pins,

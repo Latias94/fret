@@ -122,6 +122,12 @@ pub enum DrawCmd {
     GlyphRun {
         source: GlyphRunSource,
         color: Color,
+        /// Additional offset in logical pixels for a text pass.
+        offset: [f32; 2],
+        /// Full outline thickness in logical pixels. Zero draws a filled glyph.
+        stroke_width: f32,
+        /// When true, color bitmap glyphs render as silhouettes tinted by `color` (e.g. shadows).
+        tint_color_glyphs: bool,
     },
     /// Zero-copy external `wgpu::TextureView` slot (live 3D viewport or offscreen vector layer).
     ExternalTexture {
@@ -574,7 +580,13 @@ impl DrawList {
                         }
                     }
                 }
-                DrawCmd::GlyphRun { source, color } => {
+                DrawCmd::GlyphRun {
+                    source,
+                    color,
+                    offset,
+                    stroke_width,
+                    tint_color_glyphs,
+                } => {
                     std::mem::discriminant(source).hash(&mut hash);
                     match source {
                         GlyphRunSource::Text { start, count } => {
@@ -587,6 +599,9 @@ impl DrawList {
                         }
                     }
                     hash.write(bytemuck::bytes_of(color));
+                    hash.write(bytemuck::bytes_of(offset));
+                    stroke_width.to_bits().hash(&mut hash);
+                    tint_color_glyphs.hash(&mut hash);
                 }
                 DrawCmd::CustomMaterial {
                     bounds,
@@ -665,6 +680,17 @@ impl DrawList {
         color: Color,
         (x, y): (f32, f32),
     ) {
+        let source = self.append_glyphs_at(glyphs, [x, y]);
+        self.push_glyph_pass(source, color, [0.0; 2], 0.0);
+    }
+
+    /// Stores the translated pen positions once. The returned source belongs to this draw list.
+    #[inline]
+    pub fn append_glyphs_at(
+        &mut self,
+        glyphs: &[PositionedGlyph],
+        [x, y]: [f32; 2],
+    ) -> GlyphRunSource {
         let start = self.glyphs.len() as u32;
         self.glyphs
             .extend(glyphs.iter().map(|glyph| PositionedGlyph {
@@ -672,12 +698,44 @@ impl DrawList {
                 y: glyph.y + y,
                 ..*glyph
             }));
+        GlyphRunSource::Text {
+            start,
+            count: glyphs.len() as u32,
+        }
+    }
+
+    /// Draws stored glyphs without copying them, optionally translating or stroking the mask.
+    #[inline]
+    pub fn push_glyph_pass(
+        &mut self,
+        source: GlyphRunSource,
+        color: Color,
+        offset: [f32; 2],
+        stroke_width: f32,
+    ) {
         self.commands.push(DrawCmd::GlyphRun {
-            source: GlyphRunSource::Text {
-                start,
-                count: glyphs.len() as u32,
-            },
+            source,
             color,
+            offset,
+            stroke_width,
+            tint_color_glyphs: false,
+        });
+    }
+
+    /// Draws a translated shadow pass over stored glyphs, tinting color glyphs as alpha silhouettes.
+    #[inline]
+    pub fn push_glyph_shadow_pass(
+        &mut self,
+        source: GlyphRunSource,
+        color: Color,
+        offset: [f32; 2],
+    ) {
+        self.commands.push(DrawCmd::GlyphRun {
+            source,
+            color,
+            offset,
+            stroke_width: 0.0,
+            tint_color_glyphs: true,
         });
     }
 
@@ -686,10 +744,7 @@ impl DrawList {
     pub fn push_icon(&mut self, icon: &Icon, bounds: Rect, color: Color) {
         let index = self.icons.len() as u32;
         self.icons.push(icon.clone());
-        self.commands.push(DrawCmd::GlyphRun {
-            source: GlyphRunSource::Icon { index, bounds },
-            color,
-        });
+        self.push_glyph_pass(GlyphRunSource::Icon { index, bounds }, color, [0.0; 2], 0.0);
     }
 
     /// Returns whether all clip, transform, and layer scopes are balanced.

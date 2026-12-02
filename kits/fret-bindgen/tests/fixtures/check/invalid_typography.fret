@@ -1,0 +1,18 @@
+style ".label" {
+    text-shadow-offset-x #true
+    text-shadow-offset-y 1e100
+    text-shadow-color bogus
+    text-stroke-width -1
+    text-stroke-color bogus
+    text-decoration "none underline"
+    text-decoration-color #false
+    text-decoration-thickness -1
+    text-underline-offset "50%"
+    font-style "oblique NaNdeg"
+    font-features "kern=65536"
+    font-variations "wght NaN"
+    font-variant-numeric proportional
+}
+template Main {
+    text "Invalid" class=label text-box-trim=middle
+}

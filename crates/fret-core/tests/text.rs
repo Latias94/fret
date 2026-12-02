@@ -581,14 +581,14 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     assert_eq!(query.node, id);
     assert_eq!(query.purpose, ImePurpose::Normal);
     assert_eq!(query.marked_range_utf16, None);
-    assert_eq!(query.cursor_area, Rect::new(13.0, 38.0, 1.0, 22.0));
+    assert_eq!(query.cursor_area, Rect::new(13.0, 39.0, 1.0, 22.0));
 
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, &mut PaintCache::new(), 2.0, &mut out);
     let rect = tree
         .bounds_for_range_utf16(id, fret_core::Utf16Range::new(0, 0), &mut cache)
         .unwrap();
-    assert_eq!((rect.x, rect.y, rect.height), (13.0, 38.0, 22.0));
+    assert_eq!((rect.x, rect.y, rect.height), (13.0, 39.0, 22.0));
     assert!(rect.width > 0.0);
     assert_eq!(tree.ime_query(id, &mut cache).unwrap().cursor_area, rect);
     assert!(
@@ -994,6 +994,7 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
                     weight: Some(FontWeight::BOLD),
                     size: Some(24.0),
                     underline: true,
+                    ..Default::default()
                 },
                 TextSpan {
                     range: 0..1,
@@ -1001,6 +1002,7 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
                     weight: None,
                     size: None,
                     underline: false,
+                    ..Default::default()
                 },
                 TextSpan {
                     range: 4..5,
@@ -1008,6 +1010,7 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
                     weight: None,
                     size: None,
                     underline: false,
+                    ..Default::default()
                 },
             ],
             inline_boxes: vec![InlineBox {

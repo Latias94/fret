@@ -13,7 +13,7 @@ style ".app-badge[tone='info']" { bg $status.info-tint; }
 style ".app-badge[tone='success']" { bg $status.success-tint; }
 style ".app-badge[tone='warning']" { bg $status.warning-tint; }
 style ".app-badge[tone='danger']" { bg $status.danger-tint; }
-style ".app-badge-label" { font-family $font.ui; font-size $font.size-sm; font-weight 500; }
+style ".app-badge-label" { font-family $font.ui; font-size $font.size-sm; font-weight 500; text-box-trim "cap-alphabetic"; }
 
 export template Badge {
     param label "Ready"

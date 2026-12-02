@@ -43,6 +43,7 @@ style ".app-segments-caption" {
     font-weight 500
     text-overflow ellipsis
     wrap #false
+    text-box-trim "cap-alphabetic"
     pointer-filter ignore-tree
 }
 style ".app-segments-caption:disabled" { color $text.disabled; }

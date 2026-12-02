@@ -172,6 +172,7 @@ fn text_glyphs_with_clip(
                 DrawCmd::GlyphRun {
                     source: GlyphRunSource::Text { start, count },
                     color,
+                    ..
                 } => (*start as usize, *count as usize, *color),
                 _ => return None,
             };
@@ -634,6 +635,7 @@ fn visual_qa_disabled_button_contrast() {
         settle(&mut ui);
         #[cfg(feature = "registry-goldens")]
         let image = pixels::capture(&mut gpu, &ui);
+        let mut outlines = ScaleContext::new();
         for variant in VARIANTS {
             let name = format!("MMMM {variant}");
             let button = only(
@@ -652,7 +654,11 @@ fn visual_qa_disabled_button_contrast() {
             let ink = token(&ui, "$text.disabled");
             assert!(
                 text_glyphs(&ui).any(|(color, glyph)| {
-                    color == ink && caption_bounds.contains(glyph.x, glyph.y)
+                    color == ink
+                        && rect.contains(glyph.x, glyph.y)
+                        && caption_bounds
+                            .intersection(glyph_outline(&ui, &mut outlines, glyph))
+                            .is_some()
                 }),
                 "{theme}/{variant} disabled caption: {:?}, expected {ink:?}",
                 ui.tree.style(caption).unwrap().text_color
@@ -663,8 +669,7 @@ fn visual_qa_disabled_button_contrast() {
             {
                 let background = pixels::at(&image, [rect.x + 5.0, center(rect)[1]]);
                 pixels::assert_color(background, pixels::srgb(fill));
-                let ink = pixels::ink(&image, caption_bounds, background)
-                    .expect("visible disabled caption");
+                let ink = pixels::ink(&image, rect, background).expect("visible disabled caption");
                 let ratio = pixels::region(&image, ink)
                     .map(|pixel| pixels::contrast_ratio(pixel, background))
                     .fold(0.0, f32::max);

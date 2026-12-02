@@ -645,7 +645,21 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
         "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
         "pointer-filter" | "scroll-axis" => NodeStyle::default().apply_property(name, value),
-        "line-height" | "font-variant-numeric" => TextStyle::default().apply_property(name, value),
+        "font-features"
+        | "font-style"
+        | "font-variant-numeric"
+        | "font-variations"
+        | "line-height"
+        | "text-box-trim"
+        | "text-decoration"
+        | "text-decoration-color"
+        | "text-decoration-thickness"
+        | "text-shadow-color"
+        | "text-shadow-offset-x"
+        | "text-shadow-offset-y"
+        | "text-stroke-color"
+        | "text-stroke-width"
+        | "text-underline-offset" => TextStyle::default().apply_property(name, value),
         "fit" => matches!(value.as_str(), Some("fill" | "contain" | "cover")),
         "inset-scale" => kind("sprite", false).apply_property(name, value),
         "view-box" | "stroke-linecap" | "stroke-linejoin" => {

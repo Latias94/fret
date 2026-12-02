@@ -24,7 +24,7 @@ bytemuck = { workspace = true }
 etagere = { workspace = true }
 fret-render = { workspace = true }
 rustc-hash = { workspace = true }
-swash = { workspace = true }
+swash = { workspace = true, features = ["render"] }
 thiserror = { workspace = true }
 vello_gpu = { version = "0.4.0", optional = true, default-features = false, features = ["wgpu", "blurred_rounded_rect", "full_image_support", "gradient_sweep"] }
 wgpu = { workspace = true }

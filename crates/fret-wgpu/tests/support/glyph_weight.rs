@@ -377,6 +377,7 @@ fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
     let mut software = renderer.create_pass_state();
     let srgb = TARGET.with_color_format(wgpu::TextureFormat::Rgba8UnormSrgb);
     hardware.set_glyph_display_transfer(ColorTransfer::Srgb);
+    software.set_glyph_display_transfer(ColorTransfer::Srgb);
     software.set_target_encoding(ColorTransfer::Srgb);
 
     let font = ttf_noto_sans::REGULAR;
@@ -439,35 +440,105 @@ fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
         assert_eq!(ink(&baseline, x, 17), [0; 2]);
     }
 
-    renderer.set_gamma(GammaParams {
-        gamma: 1.0,
-        contrast: 0.5,
-    });
-    let contrasted = capture(&renderer, &hardware, srgb);
     let [base_dark, base_light] = ink(&baseline, edge_x, edge_y);
-    let [dark, light] = ink(&contrasted, edge_x, edge_y);
-    assert!(
-        dark > base_dark + 16,
-        "contrast strengthens dark text edges"
-    );
-    assert!(
-        light.abs_diff(base_light) <= 1,
-        "white edges retain their coverage"
-    );
+    for contrast in [0.5, 1.0] {
+        renderer.set_gamma(GammaParams::from_gamma_and_contrast(1.0, contrast));
+        let contrasted = capture(&renderer, &hardware, srgb);
+        let [dark, light] = ink(&contrasted, edge_x, edge_y);
+        assert!(dark > base_dark + 12, "contrast strengthens dark ink");
+        assert!(
+            light.abs_diff(base_light) <= 1,
+            "contrast leaves white ink alone"
+        );
 
-    renderer.set_gamma(GammaParams {
-        gamma: 1.8,
-        contrast: 0.5,
-    });
-    let corrected = capture(&renderer, &hardware, srgb);
-    let [corrected_dark, corrected_light] = ink(&corrected, edge_x, edge_y);
-    assert!(
-        corrected_dark > dark && corrected_light > light,
-        "gamma adjusts both foregrounds"
-    );
+        renderer.set_gamma(GammaParams::from_gamma_and_contrast(1.8, contrast));
+        let corrected = capture(&renderer, &hardware, srgb);
+        let [corrected_dark, corrected_light] = ink(&corrected, edge_x, edge_y);
+        assert!(
+            corrected_dark + 16 < dark && corrected_light > light + 16,
+            "gamma lightens dark ink and strengthens light ink at contrast {contrast}"
+        );
+        for y in 0..32 {
+            for (x, expected) in (0..HALF).map(|x| (x, ink(&reference, x, y))) {
+                if expected == [0; 2] || expected == [255; 2] {
+                    assert_eq!(ink(&corrected, x, y), expected, "ink at ({x}, {y})");
+                }
+            }
+        }
+    }
+    renderer.set_gamma(GammaParams::default());
+    assert_eq!(capture(&renderer, &software, TARGET), reference);
+    assert_eq!(capture(&renderer, &hardware, srgb), baseline);
     assert_no_upload(
         renderer
             .prepare(&mut hardware, &queue, &list, srgb, SURFACE)
             .unwrap(),
+    );
+}
+
+#[test]
+fn calibrated_glyph_gamma_uses_srgb_rec601_for_colored_ink() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let font = ttf_noto_sans::REGULAR;
+    let glyph = positioned_glyph(font, 'O', 24, 8.25, 36.0);
+    let (red, green, blue) = (0.9, 0.03, 0.5);
+    let brightness = 0.30 * red + 0.59 * green + 0.11 * blue;
+    let mut list = DrawList::new();
+    list.push_glyph_run(&[glyph], Color::from_srgb(red, green, blue, 1.0));
+    list.push_glyph_run_at(
+        &[glyph],
+        Color::from_srgb(brightness, brightness, brightness, 1.0),
+        (HALF as f32, 0.0),
+    );
+    renderer
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
+        .unwrap();
+    let capture = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [projection()],
+            (TARGET, None),
+        )
+    };
+    let neutral = capture(&renderer, &state);
+    renderer.set_gamma(GammaParams::from_gamma_and_contrast(1.8, 0.0));
+    let calibrated = capture(&renderer, &state);
+
+    let mut samples = Vec::new();
+    for y in 0..48 {
+        for x in 0..HALF {
+            let mask = at(&neutral, x, y)[3];
+            let color = at(&calibrated, x, y)[3];
+            let gray = at(&calibrated, x + HALF, y)[3];
+            assert!(
+                color.abs_diff(gray) <= 1,
+                "equal Rec. 601 brightness at ({x}, {y}): colored {color}, gray {gray}"
+            );
+            if mask == 0 || mask == 255 {
+                assert_eq!(color, mask, "coverage endpoint at ({x}, {y})");
+            }
+            samples.push((mask, color));
+        }
+    }
+    samples.sort_unstable();
+    assert_eq!(samples.first(), Some(&(0, 0)));
+    assert_eq!(samples.last(), Some(&(255, 255)));
+    assert!(samples.iter().map(|&(_, coverage)| coverage).is_sorted());
+    assert!(
+        samples
+            .iter()
+            .any(|&(mask, color)| mask.abs_diff(color) >= 8)
     );
 }

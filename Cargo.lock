@@ -1143,6 +1143,7 @@ dependencies = [
  "slotmap",
  "smallvec",
  "smol_str 0.3.7",
+ "swash",
  "taffy",
  "thiserror 2.0.21",
  "ttf-noto-sans",

@@ -1,0 +1,20 @@
+tokens { ink "#22446688"; }
+style ".label" {
+    text-box-trim cap-alphabetic
+    text-shadow-offset-x "-1px"
+    text-shadow-offset-y 2
+    text-shadow-color $ink
+    text-stroke-width 1.5
+    text-stroke-color "#aa5533"
+    text-decoration "underline line-through overline"
+    text-decoration-color $ink
+    text-decoration-thickness 1
+    text-underline-offset -2
+}
+template Main {
+    text "Styled" class=label font-style="oblique 12deg" font-features="liga, kern, liga=0" font-variations="wght 400, wdth 95, wght 520.5" font-variant-numeric=tabular
+    text "Default" text-box-trim=auto font-style=normal text-decoration=none font-variant-numeric=normal
+    text "Italic" text-box-trim=none font-style=italic text-decoration=underline
+    text "Oblique" text-box-trim=cap-baseline font-style=oblique text-decoration=line-through
+    text "Overline" text-decoration=overline
+}

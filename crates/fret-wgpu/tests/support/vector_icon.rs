@@ -8,7 +8,7 @@ use fret_render::{
     ClipShape, Color, DrawCmd, DrawList, GlyphRunSource, Icon, IconPath, IconStyle, Rect,
     StrokeLineCap, StrokeLineJoin, UiSurface,
 };
-use fret_wgpu::{GammaParams, UiPassState, WgpuUiRenderer, ortho_projection};
+use fret_wgpu::{ColorTransfer, GammaParams, UiPassState, WgpuUiRenderer, ortho_projection};
 
 use super::{SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu, projection, render_pixels};
 
@@ -105,10 +105,8 @@ fn icon_edges_keep_geometric_coverage_on_srgb_with_text_tuning() {
         );
     }
 
-    renderer.set_gamma(GammaParams {
-        gamma: 1.8,
-        contrast: 0.5,
-    });
+    state.set_glyph_display_transfer(ColorTransfer::Srgb);
+    renderer.set_gamma(GammaParams::from_gamma_and_contrast(1.8, 0.5));
     assert_eq!(capture(&renderer, &state, srgb), baseline);
 }
 

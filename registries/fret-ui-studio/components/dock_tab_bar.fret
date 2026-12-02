@@ -40,6 +40,7 @@ style ".studio-dock-label" {
     font-weight 500
     color $text.primary
     wrap #false
+    text-box-trim "cap-alphabetic"
 }
 style ".studio-dock-label:disabled" { color $text.disabled; }
 style ".studio-dock-close" {

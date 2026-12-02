@@ -522,7 +522,8 @@ impl UiTree {
             self.content_bounds(id)?,
             scroll,
             self.text_snap(id),
-            || geometry.height(),
+            geometry.block,
+            !geometry.single_line,
         );
         self.parley_point(id, point, origin, geometry.layout.scale())
     }

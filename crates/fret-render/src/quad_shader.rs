@@ -252,8 +252,8 @@ fn fret_srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
 pub const FRAME_SHADER_PRELUDE: &str = frame_prelude!(
     r"
     primitive_aux_start: u32,
-    glyph_tuning: vec2<f32>,
-    reserved: vec2<u32>,
+    gamma_ratios: vec4<f32>,
+    glyph_contrast: f32,
 "
 );
 

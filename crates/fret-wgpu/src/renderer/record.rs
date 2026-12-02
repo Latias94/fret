@@ -199,10 +199,12 @@ impl WgpuUiRenderer {
                 target.encoding() == 2,
                 state.glyph_display_transfer == ColorTransfer::Srgb && !root_blends_in_srgb,
                 frame.signature.world_space && !target.is_layer,
+                self.gamma.gamma_ratios != [0.0; 4] || self.gamma.contrast != 0.0,
             ),
             primitive_aux_start: state.geometry.instances.extra_start(),
-            glyph_tuning: [self.gamma.gamma, self.gamma.contrast],
-            reserved: [0; 2],
+            gamma_ratios: self.gamma.gamma_ratios,
+            glyph_contrast: self.gamma.contrast,
+            reserved: [0; 3],
         };
         let mut uniforms = None;
         let mut active_transform = None;

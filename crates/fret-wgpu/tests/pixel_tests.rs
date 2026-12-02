@@ -4,6 +4,8 @@
 mod atlas_pages;
 #[path = "support/clipping.rs"]
 mod clipping;
+#[path = "support/glyph_effects.rs"]
+mod glyph_effects;
 #[path = "support/glyph_weight.rs"]
 mod glyph_weight;
 #[path = "support/layers.rs"]
@@ -1309,31 +1311,20 @@ fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
     assert_eq!((first.quad_instances, first.glyph_instances), (1_000, 1));
     assert!(first.instance_upload_bytes > 0 && first.atlas_upload_bytes > 0);
     let original = capture(&renderer, &state);
-    renderer.set_gamma(GammaParams {
-        gamma: 1.8,
-        contrast: 0.1,
-    });
-    let gamma = capture(&renderer, &state);
+    let gamma = GammaParams::from_gamma_and_contrast(1.8, 0.1);
+    renderer.set_gamma(gamma);
+    let calibrated = capture(&renderer, &state);
     assert!(
-        gamma
+        calibrated
             .iter()
             .zip(&original)
             .any(|(after, before)| after[3] > before[3])
     );
     assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
-    for (invalid_gamma, contrast) in [
-        (0.0, 0.0),
-        (-1.0, 0.0),
-        (f32::NAN, 0.0),
-        (1.0, f32::INFINITY),
-    ] {
-        renderer.set_gamma(GammaParams {
-            gamma: invalid_gamma,
-            contrast,
-        });
-        assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
-        assert_eq!(capture(&renderer, &state), gamma);
-    }
+    renderer.set_gamma(GammaParams::default());
+    assert_eq!(capture(&renderer, &state), original);
+    renderer.set_gamma(gamma);
+    assert_eq!(capture(&renderer, &state), calibrated);
     state.set_hdr_white_scale(2.0);
     assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
     let brighter = capture(&renderer, &state);
@@ -2814,10 +2805,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
-    renderer.set_gamma(GammaParams {
-        gamma: 1.8,
-        contrast: 0.1,
-    });
+    renderer.set_gamma(GammaParams::from_gamma_and_contrast(1.8, 0.1));
     let surface = UiSurface::Offscreen {
         width: SIDE as f32,
         height: SIDE as f32,

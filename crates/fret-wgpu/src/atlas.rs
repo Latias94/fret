@@ -20,7 +20,7 @@ use swash::scale::{
     Render, ScaleContext, Scaler, Source, StrikeWith,
     image::{Content, Image},
 };
-use swash::zeno::{Angle, Transform, Vector};
+use swash::zeno::{Angle, Cap, Join, Stroke, Style, Transform, Vector};
 
 use crate::renderer::RenderError;
 use page::{Page, bytes_per_texel};
@@ -54,6 +54,7 @@ impl Default for GlyphAtlasBudget {
 struct Variant {
     font_scope: FontScope,
     glyph: GlyphKey,
+    stroke_q4: u16,
     subpixel_x: u8,
     hint_mode: bool,
 }
@@ -65,6 +66,7 @@ pub(crate) enum GlyphMaskKind {
     MonochromeText = 0,
     ColorBitmap = 1,
     LinearIcon = 2,
+    ColorTintMask = 3,
 }
 
 impl GlyphMaskKind {
@@ -294,7 +296,7 @@ impl GlyphAtlas {
     pub fn tile<'a>(
         &mut self,
         device: &wgpu::Device,
-        (font_scope, glyph): (FontScope, PositionedGlyph),
+        (font_scope, glyph, stroke_width): (FontScope, PositionedGlyph, f32),
         raster: GlyphRaster,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         pins: &mut Vec<Arc<()>>,
@@ -325,6 +327,7 @@ impl GlyphAtlas {
         let variant = Variant {
             font_scope,
             glyph: key,
+            stroke_q4: quantize_stroke(stroke_width, scale),
             subpixel_x,
             // The physical size in `GlyphKey` can be shared across different surface scales.
             hint_mode: raster.scale < 2.0,
@@ -350,7 +353,8 @@ impl GlyphAtlas {
         let mut visible = |bounds| visible(place(bounds));
         let Some(source) = fonts(key.font_id) else {
             // With no face to query, keep a generous margin around a potentially visible pen.
-            let margin = f32::from(key.size_px_q4) / 4.0 + 2.0;
+            let margin =
+                f32::from(key.size_px_q4) / 4.0 + f32::from(variant.stroke_q4) / 32.0 + 2.0;
             return if visible(Rect::new(-margin, -margin, 2.0 * margin, 2.0 * margin)) {
                 Err(RenderError::MissingFont(key.font_id))
             } else {
@@ -395,16 +399,9 @@ impl GlyphAtlas {
             self.scaler_epoch = self.serial;
         }
         let scaler_id = [self.scaler_epoch, u64::from(font_id)];
-        let mut render = Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-            Source::Bitmap(StrikeWith::BestFit),
-        ]);
         let skew = source
             .skew_degrees
             .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
-        render.transform(skew);
         let extent = PAGE_SIZE.min(device.limits().max_texture_dimension_2d);
         if extent <= 2 * PADDING {
             return Ok(None);
@@ -413,6 +410,9 @@ impl GlyphAtlas {
         let requested = f32::from(size_px_q4) / 16.0;
         let size = requested.min(usable as f32);
         let restore_scale = requested / size;
+        let stroke = f32::from(variant.stroke_q4) / (16.0 * restore_scale);
+        let mut render = glyph_render(stroke);
+        render.transform(skew);
         let mut scaler = self
             .scaler
             .builder_with_id(face, scaler_id)
@@ -428,7 +428,7 @@ impl GlyphAtlas {
                 face,
                 glyph_id,
                 size,
-                (bold, skew),
+                (bold, skew, stroke),
                 &mut visible,
             )
         {
@@ -617,6 +617,33 @@ impl GlyphAtlas {
     }
 }
 
+fn quantize_stroke(width: f32, scale: f32) -> u16 {
+    if width.is_finite() && width > 0.0 {
+        (width * scale * 16.0)
+            .round()
+            .clamp(1.0, f32::from(MAX_GLYPH_Q4)) as u16
+    } else {
+        0
+    }
+}
+
+fn glyph_render(stroke: f32) -> Render<'static> {
+    if stroke > 0.0 {
+        let mut render = Render::new(&[Source::Outline]);
+        let mut outline = Stroke::new(stroke);
+        outline.join(Join::Round).cap(Cap::Round);
+        render.style(Style::Stroke(outline));
+        render
+    } else {
+        Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+            Source::Bitmap(StrikeWith::BestFit),
+        ])
+    }
+}
+
 fn extent_for_bytes(bytes: u64, color: bool) -> u32 {
     (bytes / u64::from(bytes_per_texel(color)))
         .isqrt()
@@ -653,19 +680,22 @@ fn ink_may_reach_clip(
     face: FontRef<'_>,
     glyph: u16,
     size: f32,
-    (bold, skew): (f32, Option<Transform>),
+    (bold, skew, stroke): (f32, Option<Transform>, f32),
     visible: &mut impl FnMut(Rect) -> bool,
 ) -> bool {
     // Swash exposes bitmap placements once the strike is decoded.
-    if [face.color_strikes(), face.alpha_strikes()]
-        .into_iter()
-        .any(|strikes| strikes.find_by_nearest_ppem(size as u16, glyph).is_some())
+    if stroke == 0.0
+        && [face.color_strikes(), face.alpha_strikes()]
+            .into_iter()
+            .any(|strikes| strikes.find_by_nearest_ppem(size as u16, glyph).is_some())
     {
         return true;
     }
     [
         scaler.scale_outline(glyph),
-        scaler.scale_color_outline(glyph),
+        (stroke == 0.0)
+            .then(|| scaler.scale_color_outline(glyph))
+            .flatten(),
     ]
     .into_iter()
     .flatten()
@@ -678,11 +708,12 @@ fn ink_may_reach_clip(
         }
         let bounds = outline.bounds();
         // Include subpixel shifts and rounding when Swash produces the image.
+        let outset = 2.0 + stroke * 0.5;
         visible(Rect::new(
-            bounds.min.x - 2.0,
-            -bounds.max.y - 2.0,
-            bounds.width() + 4.0,
-            bounds.height() + 4.0,
+            bounds.min.x - outset,
+            -bounds.max.y - outset,
+            bounds.width() + 2.0 * outset,
+            bounds.height() + 2.0 * outset,
         ))
     })
 }
@@ -704,6 +735,32 @@ fn subpixel(position: f32) -> (f32, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroked_glyph_uses_a_wider_monochrome_mask_with_a_hollow_center() {
+        let font = FontRef::from_index(font_test_data::AHEM, 0).unwrap();
+        let glyph = font.charmap().map('A');
+        let mut context = ScaleContext::new();
+        let mut scaler = context.builder(font).size(28.0).build();
+        let stroke_q4 = quantize_stroke(3.0, 2.0);
+        assert_eq!(stroke_q4, 96);
+        assert_eq!(quantize_stroke(0.0, 2.0), 0);
+        let fill = glyph_render(0.0).render(&mut scaler, glyph).unwrap();
+        let stroke = glyph_render(f32::from(stroke_q4) / 16.0)
+            .render(&mut scaler, glyph)
+            .unwrap();
+        let center = |image: &Image| {
+            let width = image.placement.width as usize;
+            image.data[image.placement.height as usize / 2 * width + width / 2]
+        };
+        assert!(matches!(stroke.content, Content::Mask));
+        assert!(matches!(stroke.source, Source::Outline));
+        assert!((6..=7).contains(&(stroke.placement.width - fill.placement.width)));
+        assert!((3..=4).contains(&(fill.placement.left - stroke.placement.left)));
+        assert_eq!(center(&fill), 255);
+        assert_eq!(center(&stroke), 0);
+        assert!(stroke.data.contains(&255));
+    }
 
     #[test]
     fn oversized_color_strike_fits_a_page_with_its_channels_and_placement_intact() {

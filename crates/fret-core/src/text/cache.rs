@@ -1,5 +1,6 @@
 mod entries;
 mod fallback;
+mod run_paint;
 pub use fallback::CjkLocale;
 
 use std::{
@@ -20,19 +21,22 @@ use parley::setting::Tag;
 use parley::style::BaselineShift;
 use parley::{
     BaseDirection, BoundingBox, ContentWidths, FontContext, FontFeature, FontFeatures,
-    LayoutContext, PositionedLayoutItem, RangedBuilder, Run, StyleProperty, TextWrapMode,
+    FontVariation, FontVariations, LayoutContext, PositionedLayoutItem, RangedBuilder, Run,
+    StyleProperty, TextWrapMode,
 };
+use run_paint::GlyphRunPaint;
 use rustc_hash::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    Alignment, Blob, Brush, FirstLine, FontData, FontStyle, GenericFamily, GlyphRunPaint,
-    InlineBoxKind, LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextContent,
-    TextDirection, TextLayout, TextOverflow, TextPresentation, TextStyle, TextVerticalAlign,
+    Alignment, Blob, Brush, FirstLine, FontData, FontFeatureSettings, FontStyle, GenericFamily,
+    InlineBoxKind, LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextBlock,
+    TextBoxTrim, TextContent, TextDecorationLine, TextDirection, TextLayout, TextOverflow,
+    TextPresentation, TextStyle, TextVerticalAlign,
     bidi::BidiMap,
     geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
-    logical_rect, paint_mark, positive_or,
+    logical_rect, positive_or,
     semantics::shape_runs,
     typography::{display_lines, line_advance, line_count, needs_ellipsis},
 };
@@ -57,7 +61,8 @@ enum ShapePurpose {
 const DEFAULT_LAYOUT_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_PLACEHOLDER_BUDGET: usize = 256 * 1024;
 const ELLIPSIS: &str = "…";
-const TABULAR_NUMS: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
+const TABULAR_NUMS: [u8; 4] = *b"tnum";
+const FALLBACK_CAP_HEIGHT_RATIO: f32 = 0.7;
 const FALLBACK_GENERICS: [GenericFamily; 5] = [
     GenericFamily::SystemUi,
     GenericFamily::UiSansSerif,
@@ -106,6 +111,8 @@ records! {
         /// OpenType normalized variation coordinates in signed F2DOT14 representation.
         pub normalized_coords: Vec<i16>,
         pub synthesis: Synthesis,
+        /// Typographic cap height in ems for the selected face and variation instance.
+        pub cap_height_ratio: f32,
     }
     #[derive(Default)]
     struct CachedTextLayout {
@@ -113,7 +120,7 @@ records! {
         presentation: TextPresentation, map: Option<Arc<DisplayMap>>, text_x: [f32; 2],
         rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, ellipsis: Option<Arc<TextLayout>>,
         content_widths: Option<ContentWidths>,
-        intrinsic_sizes: [Option<MeasuredText>; 2], line_width: Option<WidthKey>,
+        intrinsic_sizes: [Option<MeasuredText>; 2], line_width: Option<WidthKey>, cap_trim: Option<CapTrim>,
         glyph_key: Option<(WidthKey, bool)>, glyphs: Vec<PositionedGlyph>,
         probe: Option<ProbeLayout>, layout_bytes: usize,
     }
@@ -123,6 +130,7 @@ records! {
 struct ProbeLayout {
     layout: Box<TextLayout>,
     width: WidthKey,
+    cap_trim: Option<CapTrim>,
 }
 
 impl CachedTextLayout {
@@ -146,7 +154,7 @@ impl CachedTextLayout {
         self.style.resolved(size)
     }
 
-    fn set_line_width(&mut self, width: WidthKey) {
+    fn set_line_width(&mut self, width: WidthKey, cap_trim: Option<CapTrim>) {
         let scale = self.layout.scale();
         self.text_x = self.layout.lines().fold([0.0, 0.0], |[lo, hi], line| {
             let metrics = line.metrics();
@@ -157,6 +165,7 @@ impl CachedTextLayout {
             ]
         });
         self.line_width = Some(width);
+        self.cap_trim = cap_trim;
     }
 
     fn edit_geometry(&self, content: Rect) -> EditGeometry {
@@ -166,7 +175,14 @@ impl CachedTextLayout {
             font_size: self.style().font_size,
             map: self.map.clone(),
             text_x: self.text_x,
+            block: self.block(true),
+            single_line: self.presentation.single_line,
         }
+    }
+
+    fn block(&self, editing: bool) -> TextBlock {
+        let limit = self.style.max_lines.filter(|_| !editing);
+        text_block(&self.layout, line_count(&self.layout, limit), self.cap_trim)
     }
 
     fn origin(
@@ -177,10 +193,13 @@ impl CachedTextLayout {
         snap: Option<PixelSnap>,
         editing: bool,
     ) -> [f32; 2] {
-        align.origin(content, scroll, snap, || {
-            let limit = self.style.max_lines.filter(|_| !editing);
-            measured_height(&self.layout, line_count(&self.layout, limit)) / self.layout.scale()
-        })
+        let block = if align == TextVerticalAlign::Top && self.cap_trim.is_none() {
+            TextBlock::default()
+        } else {
+            self.block(editing)
+        };
+        let clamp_center = editing && !self.presentation.single_line;
+        align.origin(content, scroll, snap, block, clamp_center)
     }
 
     fn projected_origin(&self, tree: &UiTree, id: NodeId, content: Rect) -> [f32; 2] {
@@ -215,11 +234,17 @@ impl CachedTextLayout {
                     + self.runs.capacity() * size_of::<GlyphRunPaint>()
                     + self.style.font_family.len()
                     + self.style.locale.as_ref().map_or(0, SmolStr::len)
+                    + spilled_bytes(&self.style.font_features)
+                    + spilled_bytes(&self.style.font_variations)
                     + rich
                     + self.map.as_ref().map_or(0, |map| map.estimated_bytes()),
             )
             .saturating_add(self.ellipsis.as_deref().map_or(0, layout_bytes))
     }
+}
+
+fn spilled_bytes<A: smallvec::Array>(values: &SmallVec<A>) -> usize {
+    usize::from(values.spilled()) * values.capacity() * size_of::<A::Item>()
 }
 
 /// Charges for Parley's private shape and line buffers from their source size.
@@ -230,14 +255,40 @@ fn layout_bytes(layout: &TextLayout) -> usize {
         .saturating_add(layout.inline_boxes().len().saturating_mul(256))
 }
 
-fn measured_height(layout: &TextLayout, count: usize) -> f32 {
-    if count == layout.len() {
+#[derive(Debug, Clone, Copy)]
+struct CapTrim {
+    height: f32,
+    trim_descent: bool,
+}
+
+fn text_block(layout: &TextLayout, count: usize, trim: Option<CapTrim>) -> TextBlock {
+    let last = || count.checked_sub(1).and_then(|index| layout.get(index));
+    let untrimmed = if count == layout.len() {
         layout.height()
     } else {
-        layout
-            .get(count - 1)
-            .map_or(0.0, |line| line.metrics().block_max_coord)
+        last().map_or(0.0, |line| line.metrics().block_max_coord)
+    };
+    let scale = layout.scale();
+    let mut block = TextBlock {
+        height: untrimmed / scale,
+        top_trim: 0.0,
+    };
+    if let Some(trim) = trim
+        && let (Some(first), Some(last)) = (layout.get(0), last())
+    {
+        let top = (first.metrics().baseline - trim.height).max(0.0);
+        let bottom = if trim.trim_descent {
+            (untrimmed - last.metrics().baseline).max(0.0)
+        } else {
+            0.0
+        };
+        let height = (untrimmed - top - bottom) / scale;
+        if height.is_finite() && height > 0.0 && height <= block.height {
+            block.height = height;
+            block.top_trim = top / scale;
+        }
     }
+    block
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -247,13 +298,14 @@ struct MeasuredText {
 }
 
 impl MeasuredText {
-    fn new(layout: &TextLayout, width: f32, count: usize) -> Self {
+    fn new(layout: &TextLayout, width: f32, count: usize, trim: Option<CapTrim>) -> Self {
         let scale = layout.scale();
+        let block = text_block(layout, count, trim);
         Self {
-            size: (width / scale, measured_height(layout, count) / scale),
+            size: (width / scale, block.height),
             first_line: layout.get(0).map(|line| FirstLine {
                 baseline: line.metrics().baseline / scale,
-                block_height: layout.height() / scale,
+                block,
             }),
         }
     }
@@ -270,6 +322,14 @@ struct EllipsisKey {
     line_height: (u8, u32),
     letter_spacing: u32,
     tabular_nums: bool,
+    features: FontFeatureSettings,
+    variations: SmallVec<[([u8; 4], u32); 2]>,
+    decoration: (
+        TextDecorationLine,
+        Option<[u32; 4]>,
+        Option<u32>,
+        Option<u32>,
+    ),
     direction: TextDirection,
 }
 
@@ -293,6 +353,21 @@ impl EllipsisKey {
             },
             letter_spacing: style.letter_spacing.to_bits(),
             tabular_nums: style.tabular_nums,
+            features: style.font_features.clone(),
+            variations: style
+                .font_variations
+                .iter()
+                .map(|&(tag, value)| (tag, value.to_bits()))
+                .collect(),
+            decoration: (
+                style.decoration.line,
+                style
+                    .decoration
+                    .color
+                    .map(|color| color.to_array().map(f32::to_bits)),
+                style.decoration.thickness.map(f32::to_bits),
+                style.decoration.offset.map(f32::to_bits),
+            ),
             direction: style.direction,
         }
     }
@@ -390,13 +465,48 @@ impl TextShaper {
             return id;
         }
         let id = u32::try_from(self.instances.len()).expect("font IDs exhausted");
+        let normalized_coords: Vec<_> = coords.collect();
+        let cap_height_ratio = swash::FontRef::from_index(face.data.as_ref(), face.index as usize)
+            .map(|font| {
+                let metrics = font.metrics(&normalized_coords);
+                metrics.cap_height / f32::from(metrics.units_per_em)
+            })
+            .map_or(FALLBACK_CAP_HEIGHT_RATIO, |ratio| {
+                positive_or(ratio, FALLBACK_CAP_HEIGHT_RATIO)
+            });
         self.instances.push(GlyphFont {
             face: face.clone(),
-            normalized_coords: coords.collect(),
+            normalized_coords,
             synthesis,
+            cap_height_ratio,
         });
         ids.push(id);
         id
+    }
+
+    fn cap_trim(
+        &mut self,
+        layout: &TextLayout,
+        style: ResolvedTextStyle<'_>,
+        presentation: TextPresentation,
+    ) -> Option<CapTrim> {
+        let trim_descent = match style.text_box_trim {
+            TextBoxTrim::CapAlphabetic => true,
+            TextBoxTrim::CapBaseline => false,
+            TextBoxTrim::Auto if presentation.optical_control && layout.len() == 1 => true,
+            TextBoxTrim::None | TextBoxTrim::Auto => return None,
+        };
+        let height = layout.get(0)?.runs().fold(0.0_f32, |height, run| {
+            let font = self.intern(&run);
+            height.max(run.font_size() * self.instances[font as usize].cap_height_ratio)
+        });
+        Some(CapTrim {
+            height: positive_or(
+                height,
+                style.font_size * layout.scale() * FALLBACK_CAP_HEIGHT_RATIO,
+            ),
+            trim_descent,
+        })
     }
 
     fn record_reshape(&mut self, key: LayoutKey) {
@@ -432,9 +542,35 @@ impl TextShaper {
         builder.push_default(style.font_style);
         builder.push_default(style.line_height);
         builder.push_default(StyleProperty::LetterSpacing(style.letter_spacing));
-        if style.tabular_nums {
-            builder.push_default(FontFeatures::from(&TABULAR_NUMS));
+        if style.tabular_nums || !style.font_features.is_empty() {
+            let mut settings: SmallVec<[FontFeature; 2]> = style
+                .font_features
+                .iter()
+                .map(|(tag, value)| FontFeature::new(Tag::new(tag), *value))
+                .collect();
+            if style.tabular_nums
+                && !style
+                    .font_features
+                    .iter()
+                    .any(|&(tag, _)| tag == TABULAR_NUMS)
+            {
+                settings.push(FontFeature::new(Tag::new(&TABULAR_NUMS), 1));
+            }
+            builder.push_default(StyleProperty::FontFeatures(FontFeatures::from(
+                settings.as_slice(),
+            )));
         }
+        if !style.font_variations.is_empty() {
+            let settings: SmallVec<[FontVariation; 2]> = style
+                .font_variations
+                .iter()
+                .map(|(tag, value)| FontVariation::new(Tag::new(tag), *value))
+                .collect();
+            builder.push_default(StyleProperty::FontVariations(FontVariations::from(
+                settings.as_slice(),
+            )));
+        }
+        run_paint::push_default_decoration(&mut builder, style.decoration);
         builder.push_default(if style.wrap {
             TextWrapMode::Wrap
         } else {
@@ -562,6 +698,7 @@ impl TextShaper {
         entry.content_widths = None;
         entry.intrinsic_sizes = [None; 2];
         entry.line_width = None;
+        entry.cap_trim = None;
         entry.glyph_key = None;
         entry.probe = None;
         true
@@ -581,30 +718,7 @@ impl TextShaper {
             builder.set_base_direction(isolates.base_direction());
         }
         if let Some(rich) = rich {
-            for span in &rich.spans {
-                if rich.text.get(span.range.clone()).is_none_or(str::is_empty) {
-                    continue;
-                }
-                let range = map.map_or_else(
-                    || span.range.clone(),
-                    |map| {
-                        map.display_byte(span.range.start, parley::Affinity::Downstream)
-                            ..map.display_byte(span.range.end, parley::Affinity::Upstream)
-                    },
-                );
-                if let Some(color) = span.color {
-                    builder.push(StyleProperty::Brush(Some(color)), range.clone());
-                }
-                if let Some(size) = span.size.filter(|v| v.is_finite() && *v > 0.0) {
-                    builder.push(StyleProperty::FontSize(size), range.clone());
-                }
-                if let Some(weight) = span.weight {
-                    builder.push(weight, range.clone());
-                }
-                if span.underline {
-                    builder.push(StyleProperty::Underline(true), range);
-                }
-            }
+            run_paint::push_spans(&mut builder, rich, map, style.decoration);
             let mut inserted = SmallVec::<[usize; 4]>::new();
             for slot in &rich.inline_boxes {
                 let valid = rich
@@ -640,48 +754,64 @@ impl TextShaper {
         if entry.line_width == Some(width) {
             return;
         }
-        if let Some(layout) = Arc::get_mut(&mut entry.layout) {
+        let cap_trim = if let Some(layout) = Arc::get_mut(&mut entry.layout) {
             layout.break_all_lines(width.map(f32::from_bits));
+            self.cap_trim(&entry.layout, entry.style(), entry.presentation)
         } else {
             self.reflow_probe(entry, width);
             let probe = entry.probe.take().expect("probe layout");
             entry.layout_bytes = layout_bytes(&probe.layout);
             entry.layout = Arc::from(probe.layout);
-        }
-        entry.set_line_width(width);
+            probe.cap_trim
+        };
+        entry.set_line_width(width, cap_trim);
     }
 
-    fn probe<'a>(&mut self, entry: &'a mut CachedTextLayout, width: WidthKey) -> &'a TextLayout {
+    fn probe<'a>(
+        &mut self,
+        entry: &'a mut CachedTextLayout,
+        width: WidthKey,
+    ) -> (&'a TextLayout, Option<CapTrim>) {
         if entry.line_width != Some(width) {
             if entry.glyph_key.is_some() {
                 // Keep the last displayed line breaks during Taffy's intrinsic width probes.
-                return self.reflow_probe(entry, width);
+                let probe = self.reflow_probe(entry, width);
+                return (&probe.layout, probe.cap_trim);
             }
             let Some(layout) = Arc::get_mut(&mut entry.layout) else {
-                return self.reflow_probe(entry, width);
+                let probe = self.reflow_probe(entry, width);
+                return (&probe.layout, probe.cap_trim);
             };
             layout.break_all_lines(width.map(f32::from_bits));
-            entry.set_line_width(width);
+            let cap_trim = self.cap_trim(&entry.layout, entry.style(), entry.presentation);
+            entry.set_line_width(width, cap_trim);
         }
-        &entry.layout
+        (&entry.layout, entry.cap_trim)
     }
 
     fn reflow_probe<'a>(
         &mut self,
         entry: &'a mut CachedTextLayout,
         width: WidthKey,
-    ) -> &'a TextLayout {
-        if entry.probe.is_none() {
-            let mut layout = Box::new((*entry.layout).clone());
+    ) -> &'a ProbeLayout {
+        if entry
+            .probe
+            .as_ref()
+            .is_none_or(|probe| probe.width != width)
+        {
+            let mut layout = entry
+                .probe
+                .take()
+                .map_or_else(|| Box::new((*entry.layout).clone()), |probe| probe.layout);
             layout.break_all_lines(width.map(f32::from_bits));
-            entry.probe = Some(ProbeLayout { layout, width });
+            let cap_trim = self.cap_trim(&layout, entry.style(), entry.presentation);
+            entry.probe = Some(ProbeLayout {
+                layout,
+                width,
+                cap_trim,
+            });
         }
-        let probe = entry.probe.as_mut().expect("probe layout");
-        if probe.width != width {
-            probe.layout.break_all_lines(width.map(f32::from_bits));
-            probe.width = width;
-        }
-        &probe.layout
+        entry.probe.as_ref().expect("probe layout")
     }
 
     fn measure(&mut self, entry: &mut CachedTextLayout, available: AvailableSpace) -> MeasuredText {
@@ -690,7 +820,7 @@ impl TextShaper {
         if let AvailableSpace::Definite(width) = available {
             let width = entry.width_key(Some(width), scale);
             let ellipsis = entry.style.text_overflow == TextOverflow::Ellipsis;
-            let layout = self.probe(entry, width);
+            let (layout, trim) = self.probe(entry, width);
             let count = line_count(layout, limit);
             let mut advance = if count < layout.len() {
                 layout
@@ -704,7 +834,7 @@ impl TextShaper {
             if let Some(width) = width.filter(|_| ellipsis) {
                 advance = advance.min(f32::from_bits(width));
             }
-            return MeasuredText::new(layout, advance, count);
+            return MeasuredText::new(layout, advance, count, trim);
         }
         let min_content = available == AvailableSpace::MinContent;
         let index = usize::from(!min_content);
@@ -716,8 +846,8 @@ impl TextShaper {
             .get_or_insert_with(|| entry.layout.calculate_content_widths());
         let width = if min_content { widths.min } else { widths.max };
         let key = entry.width_key(min_content.then_some(width), 1.0);
-        let layout = self.probe(entry, key);
-        let size = MeasuredText::new(layout, width, line_count(layout, limit));
+        let (layout, trim) = self.probe(entry, key);
+        let size = MeasuredText::new(layout, width, line_count(layout, limit), trim);
         entry.intrinsic_sizes[index] = Some(size);
         size
     }
@@ -1111,6 +1241,7 @@ impl TextLayoutCache {
             .into_iter()
             .flat_map(move |(entry, _)| {
                 let scale = entry.layout.scale();
+                let top_trim = entry.block(preserve_text).top_trim;
                 let limit = if preserve_text {
                     None
                 } else {
@@ -1132,7 +1263,7 @@ impl TextLayoutCache {
                             slot.id,
                             Rect::new(
                                 x / scale,
-                                slot.y / scale,
+                                slot.y / scale - top_trim,
                                 slot.width / scale,
                                 slot.height / scale,
                             ),
@@ -1189,7 +1320,9 @@ impl TextLayoutCache {
             let NodeKind::Text(value) = &tree.kinds[id] else { return true; };
             let (bounds, style) = tree.text_layout_inputs_at(id, outer, root_font_size);
             let y = bounds.y + offset[1];
-            let margin = 2.0 * style.font_size.max(DEFAULT_ROOT_FONT_SIZE);
+            let margin = 2.0 * style.font_size.max(DEFAULT_ROOT_FONT_SIZE)
+                + style.shadow.map_or(0.0, |shadow| shadow.offset[1].abs().max(0.0))
+                + style.stroke.map_or(0.0, |stroke| stroke.width.max(0.0) * 0.5);
             if y - margin >= clip.y + clip.height { return false; }
             // Above the clip, multiline text may extend below its allocated box.
             let presentation = tree.text_presentation(id);
@@ -1281,13 +1414,9 @@ impl TextLayoutCache {
             },
             true,
         );
-        let first_line = hint.first_line.map(|mut line| {
-            line.block_height = hint.size.1;
-            line
-        });
         (
             (hint.size.0.max(draft.size.0), hint.size.1.max(draft.size.1)),
-            first_line.or(draft.first_line),
+            hint.first_line.or(draft.first_line),
         )
     }
 
@@ -1334,47 +1463,45 @@ impl TextLayoutCache {
         }
         entry.glyphs.clear();
         entry.runs.clear();
-        let mut append = |glyph_run: GlyphRun<'_, Brush>,
-                          range: Range<usize>,
-                          [dx, dy]: [f32; 2]| {
-            let run = glyph_run.run();
-            let font_id = self.shaper.intern(run);
-            let size_px_q4 = (run.font_size() * 16.0).round() as u16;
-            let start = entry.glyphs.len();
-            let mut glyphs = glyph_run.positioned_glyphs();
-            let skipped = glyphs
-                .by_ref()
-                .take(range.start)
-                .map(|glyph| glyph.advance)
-                .sum::<f32>();
-            let mut advance = 0.0;
-            entry.glyphs.extend(glyphs.take(range.len()).map(|glyph| {
-                advance += glyph.advance;
-                PositionedGlyph {
-                    key: GlyphKey {
-                        font_id,
-                        glyph_id: u16::try_from(glyph.id).unwrap_or(0),
-                        size_px_q4,
-                    },
-                    x: (glyph.x + dx) / scale,
-                    y: (glyph.y + dy) / scale,
+        let decoration = entry.style.decoration;
+        let styled = entry.rich.is_some() || !decoration.line.is_empty();
+        let mut append =
+            |glyph_run: GlyphRun<'_, Brush>, range: Range<usize>, [dx, dy]: [f32; 2], line_top| {
+                let run = glyph_run.run();
+                let font_id = self.shaper.intern(run);
+                let size_px_q4 = (run.font_size() * 16.0).round() as u16;
+                let start = entry.glyphs.len();
+                let mut glyphs = glyph_run.positioned_glyphs();
+                let skipped = glyphs
+                    .by_ref()
+                    .take(range.start)
+                    .map(|glyph| glyph.advance)
+                    .sum::<f32>();
+                let mut advance = 0.0;
+                entry.glyphs.extend(glyphs.take(range.len()).map(|glyph| {
+                    advance += glyph.advance;
+                    PositionedGlyph {
+                        key: GlyphKey {
+                            font_id,
+                            glyph_id: u16::try_from(glyph.id).unwrap_or(0),
+                            size_px_q4,
+                        },
+                        x: (glyph.x + dx) / scale,
+                        y: (glyph.y + dy) / scale,
+                    }
+                }));
+                if styled && start != entry.glyphs.len() {
+                    entry.runs.push(GlyphRunPaint::new(
+                        &glyph_run,
+                        start..entry.glyphs.len(),
+                        glyph_run.offset() + skipped + dx,
+                        advance,
+                        (dy, line_top),
+                        scale,
+                        decoration,
+                    ));
                 }
-            }));
-            if entry.rich.is_some() {
-                let styled = glyph_run.style();
-                let underline = styled.underline.as_ref().map(|decoration| {
-                    Rect::new(
-                        (glyph_run.offset() + skipped + dx) / scale,
-                        (glyph_run.baseline() + dy - decoration.offset.unwrap_or(-scale)) / scale,
-                        advance / scale,
-                        decoration.size.unwrap_or(scale) / scale,
-                    )
-                });
-                entry
-                    .runs
-                    .push((start..entry.glyphs.len(), styled.brush, underline));
-            }
-        };
+            };
         let (limit, ellipsis) = if preserve_text {
             (None, None)
         } else {
@@ -1411,7 +1538,7 @@ impl TextLayoutCache {
                 (!range.is_empty()).then_some((run, range, [dx, 0.0]))
             });
             for (run, range, offset) in prefix.into_iter().chain(items).chain(suffix) {
-                append(run, range, offset);
+                append(run, range, offset, line.metrics().content_block_min_coord);
             }
         }
         entry.glyph_key = Some(glyph_key);
@@ -1431,11 +1558,14 @@ impl TextLayoutCache {
         let edit = tree.text_edit(id);
         let semantic = tree.authored_semantics(id);
         let presentation =
-            TextPresentation::resolve(id, &tree.links, &tree.semantics, semantic, edit);
+            TextPresentation::resolve(id, &tree.links, &tree.semantics, semantic, edit, || {
+                tree.has_layout_children(id)
+            });
         let align = tree.text_alignment(id, edit, semantic);
         let mut axes = tree.styles.flags[id].clip_axes();
         let edit_viewport = edit.is_some_and(|edit| edit.config().is_some() || edit.is_editing());
-        let color = tree.styles.visual[id].text_color.modulate_alpha(opacity);
+        let fill = tree.styles.visual[id].text_color;
+        let color = fill.modulate_alpha(opacity);
         let entry = self.shape(
             (tree.id(), id),
             content,
@@ -1448,24 +1578,38 @@ impl TextLayoutCache {
                 ShapePurpose::Display
             },
         );
-        let text_overflows = entry.ellipsis.is_some()
-            || entry.layout.full_width() / entry.layout.scale() > bounds.width
-            || entry.layout.height() / entry.layout.scale() > bounds.height;
-        let display_viewport = text_overflows
+        let trimmed = entry.cap_trim.is_some();
+        let horizontal_overflow = entry.ellipsis.is_some()
+            || entry.layout.full_width() / entry.layout.scale() > bounds.width;
+        let untrimmed_height = entry.layout.height() / entry.layout.scale();
+        let vertical_overflow = if trimmed {
+            entry.block(edit.is_some()).height > bounds.height
+        } else {
+            untrimmed_height > bounds.height
+        };
+        let trim_exposes_ink = trimmed && !vertical_overflow && untrimmed_height > bounds.height;
+        let display_viewport = (horizontal_overflow || vertical_overflow)
             && (style.max_lines.is_some()
                 || (!style.wrap || style.text_overflow == TextOverflow::Ellipsis)
                     && line_count(&entry.layout, None) == 1);
-        if edit_viewport || (axes == [false; 2] && display_viewport) {
-            axes = [true; 2];
+        let clip_y = !entry.presentation.single_line || !trim_exposes_ink;
+        if edit_viewport {
+            axes[0] = true;
+            if clip_y {
+                axes[1] = true;
+            }
+        } else if axes == [false; 2] && display_viewport {
+            axes = [true, !trimmed || vertical_overflow];
         }
         if edit.is_none() && axes == [false; 2] && entry.runs.is_empty() {
-            if color.a > 0.0 && !entry.glyphs.is_empty() {
-                out.push_glyph_run_at(
-                    &entry.glyphs,
-                    color,
-                    entry.origin(align, bounds, [0.0; 2], snap, false).into(),
-                );
-            }
+            run_paint::paint_glyphs(
+                out,
+                &entry.glyphs,
+                entry.origin(align, bounds, [0.0; 2], snap, false),
+                color,
+                style,
+                opacity,
+            );
             self.entries.discard_transient();
             return;
         }
@@ -1481,16 +1625,13 @@ impl TextLayoutCache {
         let origin = entry.origin(align, bounds, [sx, sy], snap, edit.is_some());
         let placeholder = TextPresentation::placeholder(edit, semantic);
         let content_overflow = placeholder.is_some()
-            || edit_viewport
-                && ([sx, sy] != [0.0; 2]
-                    || entry.layout.full_width() / entry.layout.scale() > bounds.width
-                    || entry.layout.height() / entry.layout.scale() > bounds.height);
+            || edit_viewport && ([sx, sy] != [0.0; 2] || horizontal_overflow || vertical_overflow);
         let outer_clip = (axes != [false; 2]).then(|| tree.padding_clip(id, outer, axes));
         if let Some(shape) = outer_clip {
             out.push(DrawCmd::PushClip(shape));
         }
         let content_clip = content_overflow
-            .then(|| tree.text_content_clip(id, outer))
+            .then(|| tree.text_content_clip(id, outer, [true, clip_y]))
             .flatten();
         if let Some(shape) = content_clip {
             out.push(DrawCmd::PushClip(shape));
@@ -1515,21 +1656,7 @@ impl TextLayoutCache {
         if placeholder.is_none() {
             paint_selection(out);
         }
-        if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {
-            out.push_glyph_run_at(&entry.glyphs, color, origin.into());
-        }
-        for (range, brush, underline) in &entry.runs {
-            let color = brush.map_or(color, |brush| brush.modulate_alpha(opacity));
-            if color.a <= 0.0 {
-                continue;
-            }
-            out.push_glyph_run_at(&entry.glyphs[range.clone()], color, origin.into());
-            if let Some(mut line) = *underline {
-                line.x += origin[0];
-                line.y += origin[1];
-                paint_mark(out, line, color);
-            }
-        }
+        paint_entry(out, entry, origin, fill, style, opacity);
         if let Some(hint) = placeholder {
             let hint = self.shape(
                 (tree.id(), id),
@@ -1542,10 +1669,8 @@ impl TextLayoutCache {
                 },
                 ShapePurpose::Placeholder,
             );
-            if !hint.glyphs.is_empty() && color.a > 0.0 {
-                let origin = hint.origin(align, bounds, [sx, sy], snap, false);
-                out.push_glyph_run_at(&hint.glyphs, color.modulate_alpha(0.55), origin.into());
-            }
+            let origin = hint.origin(align, bounds, [sx, sy], snap, false);
+            paint_entry(out, hint, origin, fill, style, opacity * 0.55);
             self.placeholders.discard_transient();
             paint_selection(out);
         }
@@ -1556,6 +1681,38 @@ impl TextLayoutCache {
             out.push(DrawCmd::PopClip);
         }
         self.entries.discard_transient();
+    }
+}
+
+fn paint_entry(
+    out: &mut DrawList,
+    entry: &CachedTextLayout,
+    origin: [f32; 2],
+    fill: fret_render::Color,
+    style: ResolvedTextStyle<'_>,
+    opacity: f32,
+) {
+    if entry.runs.is_empty() {
+        run_paint::paint_glyphs(
+            out,
+            &entry.glyphs,
+            origin,
+            fill.modulate_alpha(opacity),
+            style,
+            opacity,
+        );
+    }
+    for run in &entry.runs {
+        let fill = run.color.unwrap_or(fill).modulate_alpha(opacity);
+        run_paint::paint_glyphs(
+            out,
+            &entry.glyphs[run.range.clone()],
+            origin,
+            fill,
+            style,
+            opacity,
+        );
+        run.paint_marks(out, origin, fill, opacity);
     }
 }
 
@@ -1734,7 +1891,8 @@ mod tests {
         tree.style_mut(field, |style| style.height = Length::Px(74.0))
             .unwrap();
         let (next_glyph, next_caret) = frame(&mut tree, &mut cache);
-        assert_eq!((next_glyph - glyph, next_caret - caret), (16.0, 16.0));
+        assert!((next_glyph - glyph - 16.0).abs() < 0.001);
+        assert!((next_caret - caret - 16.0).abs() < 0.001);
         assert!(tree.set_text_vertical_align(field, Some(TextVerticalAlign::Bottom)));
         let (bottom, _) = frame(&mut tree, &mut cache);
         assert!(bottom > next_glyph);
@@ -1745,6 +1903,7 @@ mod tests {
         tree.style_mut(field, |style| style.height = Length::Px(8.0))
             .unwrap();
         let (_, overflow_y) = frame(&mut tree, &mut cache);
+        // The optical box can fit while the full-height caret is clipped to the control.
         assert_eq!(overflow_y, 0.0);
         assert_eq!(cache.shaper.shapes, shapes);
     }

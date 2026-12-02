@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "vello")]
 use fret_render::{TextureId, UiSurface, UvRect};
-use fret_wgpu::WgpuUiRenderer;
+use fret_wgpu::{GammaParams, WgpuUiRenderer};
 use winit::event_loop::EventLoopProxy;
 
 use super::window::WindowGpu;
@@ -250,13 +250,14 @@ impl SharedGpuContext {
         queue: wgpu::Queue,
         errors: Arc<DeviceErrorState>,
     ) -> Result<Option<Self>, HostError> {
-        let Some(renderer) = errors
+        let Some(mut renderer) = errors
             .if_live(|| WgpuUiRenderer::new(&device, &adapter))
             .transpose()
             .map_err(gpu_error)?
         else {
             return Ok(None);
         };
+        renderer.set_gamma(GammaParams::platform_default());
         Ok(Some(Self {
             renderer,
             device,

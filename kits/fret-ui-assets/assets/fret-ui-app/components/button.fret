@@ -71,6 +71,7 @@ style ".app-button-caption" {
     font-weight 500
     color $text.primary
     text-align center
+    text-box-trim "cap-alphabetic"
     pointer-filter ignore-tree
 }
 style ".app-button-caption[size='sm']" { font-size $font.size-sm; }

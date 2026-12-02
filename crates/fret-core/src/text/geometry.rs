@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     NodeId, UiTree,
-    semantics::{SemanticsFlags, SemanticsNode},
+    semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
     tree::NodeLinks,
 };
 
@@ -19,6 +19,7 @@ use crate::{
 pub(crate) struct TextPresentation {
     pub(super) mask: Option<char>,
     pub(super) single_line: bool,
+    pub(super) optical_control: bool,
 }
 
 impl TextPresentation {
@@ -28,6 +29,7 @@ impl TextPresentation {
         semantics: &SparseSecondaryMap<NodeId, SemanticsNode>,
         own: Option<&SemanticsNode>,
         edit: Option<&TextEditState>,
+        has_layout_children: impl FnOnce() -> bool,
     ) -> Self {
         let config = edit.and_then(|edit| edit.config);
         let is_secret = |node: &SemanticsNode| node.flags.contains(SemanticsFlags::SECRET);
@@ -38,6 +40,7 @@ impl TextPresentation {
                 })
                 .any(|node| semantics.get(node).is_some_and(is_secret));
         let mask = secret.then(|| config.unwrap_or_default().mask);
+        let single_line = config.is_some_and(|config| !config.multiline);
         Self {
             mask: mask.map(|ch| {
                 if ch.is_control() || ch.is_whitespace() {
@@ -46,7 +49,10 @@ impl TextPresentation {
                     ch
                 }
             }),
-            single_line: config.is_some_and(|config| !config.multiline),
+            single_line,
+            optical_control: single_line
+                || own.is_some_and(|node| node.role == SemanticsRole::Button)
+                    && !has_layout_children(),
         }
     }
 
@@ -71,6 +77,7 @@ impl UiTree {
             &self.semantics,
             self.authored_semantics(id),
             self.text_edit(id),
+            || self.has_layout_children(id),
         )
     }
 
@@ -145,22 +152,35 @@ impl TextVerticalAlign {
         content: Rect,
         scroll: [f32; 2],
         snap: Option<PixelSnap>,
-        height: impl FnOnce() -> f32,
+        block: TextBlock,
+        clamp_center: bool,
     ) -> [f32; 2] {
-        let free = || (content.height - height()).max(0.0);
+        let free = content.height - block.height;
         let offset = match self {
             Self::Top => 0.0,
-            Self::Center => free() * 0.5,
-            Self::Bottom => free(),
+            Self::Center => {
+                if clamp_center {
+                    free.max(0.0) * 0.5
+                } else {
+                    free * 0.5
+                }
+            }
+            Self::Bottom => free.max(0.0),
         };
         let x = content.x - scroll[0];
-        let y = content.y + offset - scroll[1];
+        let y = content.y + offset - block.top_trim - scroll[1];
         snap.map_or([x, y], |snap| {
             // PixelSnap projects the leading edge even for a caret in an empty content box.
             let point = snap.rect(Rect::new(x, y, 1.0, 1.0));
             [point.x, point.y]
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TextBlock {
+    pub(crate) height: f32,
+    pub(crate) top_trim: f32,
 }
 
 #[derive(Debug)]
@@ -266,6 +286,8 @@ pub(super) struct EditGeometry {
     pub(super) font_size: f32,
     pub(super) map: Option<Arc<DisplayMap>>,
     pub(super) text_x: [f32; 2],
+    pub(super) block: TextBlock,
+    pub(super) single_line: bool,
 }
 
 pub(super) struct EditorView {
@@ -319,30 +341,39 @@ impl EditGeometry {
     }
 
     pub(super) fn height(&self) -> f32 {
-        self.layout.height() / self.layout.scale()
+        self.block.height
     }
 
     pub(super) fn scroll_by(&self, scroll: [f32; 2], delta: [f32; 2]) -> [f32; 2] {
         let [left, right] = self.text_x;
         [
             (scroll[0] + delta[0]).clamp(left.min(0.0), (right + 1.0 - self.size[0]).max(0.0)),
-            (scroll[1] + delta[1]).clamp(0.0, (self.height() - self.size[1]).max(0.0)),
+            if self.single_line {
+                0.0
+            } else {
+                (scroll[1] + delta[1]).clamp(0.0, (self.height() - self.size[1]).max(0.0))
+            },
         ]
     }
 
     pub(super) fn reveal(&self, cursor: Cursor, scroll: [f32; 2]) -> [f32; 2] {
         let caret = self.caret_rect(cursor);
-        let scale = self.layout.scale();
+        let caret_top = (caret.y - self.block.top_trim).clamp(0.0, self.block.height);
+        let caret_bottom =
+            (caret.y + caret.height - self.block.top_trim).clamp(caret_top, self.block.height);
         let axes = [
             (caret.x, caret.width, self.size[0], self.text_x),
             (
-                caret.y,
-                caret.height,
+                caret_top,
+                caret_bottom - caret_top,
                 self.size[1],
-                [0.0, self.layout.height() / scale],
+                [0.0, self.block.height],
             ),
         ];
         std::array::from_fn(|i| {
+            if i == 1 && self.single_line {
+                return 0.0;
+            }
             let (start, size, view, [lo, hi]) = axes[i];
             let end = start + size;
             let offset = if start < scroll[i] || size > view {

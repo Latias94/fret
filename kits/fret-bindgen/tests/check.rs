@@ -119,6 +119,84 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
 }
 
 #[test]
+fn check_accepts_typography_and_exports_its_property_kinds() {
+    let output = run(&[
+        "check",
+        "check/typography.fret",
+        "--schema-json",
+        "--deny-warnings",
+    ]);
+    let schema: Value = serde_json::from_str(success(&output)).unwrap();
+    let property = |name: &str| {
+        schema["general_props"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        property("text-box-trim")["enum_values"],
+        serde_json::json!(["auto", "none", "cap-alphabetic", "cap-baseline"])
+    );
+    assert_eq!(
+        property("font-variant-numeric")["enum_values"],
+        serde_json::json!(["normal", "tabular"])
+    );
+    for (name, kind) in [
+        ("font-features", "text"),
+        ("font-style", "text"),
+        ("font-variations", "text"),
+        ("text-decoration", "text"),
+        ("text-decoration-color", "color"),
+        ("text-decoration-thickness", "scalar"),
+        ("text-shadow-color", "color"),
+        ("text-shadow-offset-x", "scalar"),
+        ("text-shadow-offset-y", "scalar"),
+        ("text-stroke-color", "color"),
+        ("text-stroke-width", "scalar"),
+        ("text-underline-offset", "scalar"),
+    ] {
+        assert_eq!(property(name)["kind"], kind, "{name}");
+    }
+}
+
+#[test]
+fn check_rejects_malformed_typography_values() {
+    let output = run(&["check", "check/invalid_typography.fret"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("invalid value for `text` property `text-box-trim`"),
+        "{error}"
+    );
+    for name in [
+        "font-features",
+        "font-style",
+        "font-variant-numeric",
+        "font-variations",
+        "text-decoration",
+        "text-decoration-color",
+        "text-decoration-thickness",
+        "text-shadow-color",
+        "text-shadow-offset-x",
+        "text-shadow-offset-y",
+        "text-stroke-color",
+        "text-stroke-width",
+        "text-underline-offset",
+    ] {
+        assert!(
+            error.contains(&format!("invalid value for style property `{name}`")),
+            "{error}"
+        );
+    }
+    assert!(
+        error.contains("invalid_typography.fret:") && error.contains('^'),
+        "{error}"
+    );
+}
+
+#[test]
 fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
     for (file, expected) in [
         ("missing_part.fret", "thumb"),

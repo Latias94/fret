@@ -122,8 +122,279 @@ fn tabular_nums_reaches_opentype_shaping() {
     assert_eq!(glyph_count(&mut cache, &style), 3);
     assert!(style.apply_property("font-variant-numeric", &UiValue::Str("tabular".into())));
     assert_eq!(glyph_count(&mut cache, &style), 1);
-    assert!(style.apply_property("font-variant-numeric", &UiValue::Str("normal".into())));
+    assert!(style.apply_property("font-features", &UiValue::Str("tnum=0, ss01".into())));
     assert_eq!(glyph_count(&mut cache, &style), 3);
+    assert!(style.apply_property("font-features", &UiValue::Str("tnum".into())));
+    assert!(style.apply_property("font-variant-numeric", &UiValue::Str("normal".into())));
+    assert_eq!(glyph_count(&mut cache, &style), 1);
+    assert!(style.apply_property("font-features", &UiValue::Null));
+    assert_eq!(glyph_count(&mut cache, &style), 3);
+}
+
+#[test]
+fn authored_features_variation_axes_and_oblique_reach_shaping() {
+    let mut tree = UiTree::new();
+    let key = (tree.id(), text_node(&mut tree, "ffi", 100.0));
+    let mut style = TextStyle::default();
+    let mut cache = font_cache(NOTOSERIF_AUTOHINT_SHAPING);
+    let count = |cache: &mut TextLayoutCache, style: &TextStyle| {
+        cache
+            .shape_glyph_runs(
+                key,
+                "ffi",
+                style.resolve(Direction::Ltr, None, 16.0),
+                None,
+                1.0,
+            )
+            .len()
+    };
+    assert_eq!(count(&mut cache, &style), 1);
+    assert!(style.apply_property("font-features", &UiValue::Str("ss01, liga=0".into())));
+    assert_eq!(count(&mut cache, &style), 3);
+
+    let mut cache = font_cache(font_test_data::AMSTELVAR_AVAR2_A);
+    let get_font = |cache: &mut TextLayoutCache, style: &TextStyle| {
+        cache.shape_glyph_runs(
+            key,
+            "A",
+            style.resolve(Direction::Ltr, None, 16.0),
+            None,
+            1.0,
+        )[0]
+        .key
+        .font_id
+    };
+    let regular = get_font(&mut cache, &style);
+    assert!(style.apply_property("font-variations", &UiValue::Str("wght 850, wdth 90".into())));
+    let heavier = get_font(&mut cache, &style);
+    assert_ne!(regular, heavier);
+    assert_ne!(
+        cache.font(regular).unwrap().normalized_coords,
+        cache.font(heavier).unwrap().normalized_coords,
+    );
+    assert!(style.apply_property("font-style", &UiValue::Str("oblique".into())));
+    assert_eq!(style.font_style, fret_core::text::FontStyle::Oblique(None));
+    assert!(style.apply_property("font-style", &UiValue::Str("oblique 12deg".into())));
+    assert_eq!(
+        style.font_style,
+        fret_core::text::FontStyle::Oblique(Some(12.0))
+    );
+    let slanted = get_font(&mut cache, &style);
+    assert_eq!(cache.font(slanted).unwrap().synthesis.skew(), Some(12.0));
+}
+
+#[test]
+fn explicit_cap_trim_sizes_flex_labels_and_does_not_create_a_viewport_that_clips_the_ink() {
+    use fret_core::{
+        layout::{AlignItems, FlexDirection},
+        semantics::{SemanticsNode, SemanticsRole},
+    };
+    use fret_render::Color;
+
+    let mut tree = UiTree::new();
+    let parent = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(120.0);
+            style.height = Length::Px(32.0);
+            style.flex_direction = FlexDirection::Row;
+            style.align_items = AlignItems::CENTER;
+        }),
+    );
+    tree.node_mut(parent)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
+        .unwrap();
+    tree.spawn_child(
+        parent,
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.width = Length::Px(8.0)),
+    )
+    .unwrap();
+    let label = tree
+        .spawn_child(
+            parent,
+            NodeKind::Text("Hgj".into()),
+            NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+        )
+        .unwrap();
+    let mut node = tree.node_mut(label).unwrap();
+    assert!(node.apply_property("line-height", &UiValue::I64(30)));
+    assert!(node.apply_property("wrap", &UiValue::Bool(false)));
+    let mut cache = font_cache(AHEM);
+    solve(&mut tree, &mut cache);
+    assert_eq!(tree.bounds(label).unwrap().height, 30.0);
+    assert!(
+        tree.node_mut(label)
+            .unwrap()
+            .apply_property("text-box-trim", &UiValue::Str("cap-alphabetic".into()))
+    );
+    solve(&mut tree, &mut cache);
+    let bounds = tree.content_bounds(label).unwrap();
+    assert!((bounds.height - 12.8).abs() <= 0.5, "{bounds:?}");
+    let mut draw = DrawList::new();
+    extract_draw_list(
+        &tree,
+        parent,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    assert!(matches!(draw.commands(), [DrawCmd::GlyphRun { .. }]));
+    let cap_center = draw.glyphs()[0].y - 6.4;
+    assert!((cap_center - 16.0).abs() <= 0.5, "{cap_center}");
+
+    assert!(
+        tree.node_mut(label)
+            .unwrap()
+            .apply_property("text-box-trim", &UiValue::Str("cap-baseline".into()))
+    );
+    solve(&mut tree, &mut cache);
+    let baseline_height = tree.content_bounds(label).unwrap().height;
+    assert!(baseline_height > bounds.height && baseline_height < 30.0);
+}
+
+#[test]
+fn decorations_share_the_trimmed_origin_and_effect_passes_reuse_glyphs() {
+    use fret_render::{Color, GlyphRunSource, Rect};
+
+    let mut tree = UiTree::new();
+    let mut cache = font_cache(AHEM);
+    let label = text_node(&mut tree, "HH", 96.0);
+    let red = Color::from_srgb8(255, 0, 0, 255);
+    let blue = Color::from_srgb8(0, 0, 255, 255);
+    let green = Color::from_srgb8(0, 255, 0, 255);
+    let mut node = tree.node_mut(label).unwrap();
+    for (name, value) in [
+        ("color", UiValue::Color(Color::WHITE)),
+        ("text-box-trim", UiValue::Str("cap-alphabetic".into())),
+        ("font-size", UiValue::I64(20)),
+        ("line-height", UiValue::I64(32)),
+        ("text-shadow-offset-x", UiValue::I64(3)),
+        ("text-shadow-offset-y", UiValue::I64(-2)),
+        ("text-shadow-color", UiValue::Color(red)),
+        ("text-stroke-width", UiValue::I64(2)),
+        ("text-stroke-color", UiValue::Color(blue)),
+        (
+            "text-decoration",
+            UiValue::Str("underline line-through overline".into()),
+        ),
+        ("text-decoration-color", UiValue::Color(green)),
+        ("text-decoration-thickness", UiValue::I64(2)),
+        ("text-underline-offset", UiValue::I64(4)),
+    ] {
+        assert!(node.apply_property(name, &value), "{name}");
+    }
+    solve(&mut tree, &mut cache);
+    let mut draw = DrawList::new();
+    extract_draw_list(
+        &tree,
+        label,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    let count = draw.glyphs().len();
+    assert_eq!(count, 2);
+    assert_eq!(draw.commands().len(), 6);
+    for (command, (color, offset, stroke_width, tint_color_glyphs)) in draw.commands().iter().zip([
+        (red, [3.0, -2.0], 0.0, true),
+        (blue, [0.0; 2], 2.0, false),
+        (Color::WHITE, [0.0; 2], 0.0, false),
+    ]) {
+        assert_eq!(
+            *command,
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::Text { start: 0, count: 2 },
+                color,
+                offset,
+                stroke_width,
+                tint_color_glyphs,
+            }
+        );
+    }
+    let glyph = draw.glyphs()[0];
+    for (command, y) in
+        draw.commands()[3..]
+            .iter()
+            .zip([glyph.y + 4.0, glyph.y - 4.0, glyph.y - 16.0])
+    {
+        assert!(
+            matches!(command, DrawCmd::SdfQuad { bounds, fill, .. }
+            if *bounds == Rect::new(glyph.x, y, 40.0, 2.0) && *fill == green),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn overlapping_rich_spans_keep_fill_and_decoration_properties_independent() {
+    use fret_core::text::TextSpan;
+    use fret_render::{Color, GlyphRunSource};
+
+    let red = Color::from_srgb8(255, 0, 0, 255);
+    let blue = Color::from_srgb8(0, 0, 255, 255);
+    let mut tree = UiTree::new();
+    let label = tree.spawn(
+        NodeKind::RichText(Arc::new(RichText {
+            text: "ABCD".into(),
+            spans: vec![
+                TextSpan {
+                    range: 0..3,
+                    color: Some(blue),
+                    ..Default::default()
+                },
+                TextSpan {
+                    range: 1..4,
+                    strikethrough: true,
+                    ..Default::default()
+                },
+                TextSpan {
+                    range: 2..3,
+                    overline: true,
+                    decoration_color: Some(red),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })),
+        NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+    );
+    let mut cache = font_cache(AHEM);
+    solve(&mut tree, &mut cache);
+    let mut draw = DrawList::new();
+    extract_draw_list(
+        &tree,
+        label,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    let mut fills = [Color::TRANSPARENT; 4];
+    let mut strikes = Vec::new();
+    let mut overline = Vec::new();
+    for command in draw.commands() {
+        match command {
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::Text { start, count },
+                color,
+                ..
+            } => {
+                fills[*start as usize..(*start + *count) as usize].fill(*color);
+            }
+            DrawCmd::SdfQuad { bounds, fill, .. } if bounds.y <= 1.0 => {
+                overline.push((bounds.x, *fill))
+            }
+            DrawCmd::SdfQuad { bounds, fill, .. } => strikes.push((bounds.x, *fill)),
+            _ => {}
+        }
+    }
+    assert_eq!(fills, [blue, blue, blue, Color::WHITE]);
+    assert_eq!(strikes, [(16.0, blue), (32.0, red), (48.0, Color::WHITE)]);
+    assert_eq!(overline, [(32.0, red)]);
 }
 
 #[test]

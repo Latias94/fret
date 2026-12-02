@@ -16,17 +16,24 @@ pub(super) struct Globals {
     pub hdr_white_scale: f32,
     pub flags: u32,
     pub primitive_aux_start: u32,
-    pub glyph_tuning: [f32; 2],
-    pub reserved: [u32; 2],
+    pub gamma_ratios: [f32; 4],
+    pub glyph_contrast: f32,
+    pub reserved: [u32; 3],
 }
 
 impl Globals {
-    pub fn encode_flags(software_srgb: bool, glyph_display_srgb: bool, world_glyphs: bool) -> u32 {
-        // Bit 0 belongs to the frame prelude. Bit 1 compensates glyph edges when blending
-        // in linear light. Bit 2 enables footprint filtering of world glyphs and layers.
+    pub fn encode_flags(
+        software_srgb: bool,
+        glyph_display_srgb: bool,
+        world_glyphs: bool,
+        tune_glyphs: bool,
+    ) -> u32 {
+        // Bits 0–3 select software sRGB, display-weight compensation, world filtering,
+        // and calibrated glyph coverage, respectively.
         u32::from(software_srgb)
             | (u32::from(glyph_display_srgb) << 1)
             | (u32::from(world_glyphs) << 2)
+            | (u32::from(tune_glyphs) << 3)
     }
 }
 

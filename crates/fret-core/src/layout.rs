@@ -904,6 +904,7 @@ impl UiTree {
         &self,
         id: NodeId,
         outer: Rect,
+        axes: [bool; 2],
     ) -> Option<fret_render::ClipShape> {
         let layout = self.layout.nodes.get(id)?.measured;
         let content = layout.padding + layout.border;
@@ -913,9 +914,8 @@ impl UiTree {
             .sanitized();
         let insets = [content.left, content.right, content.top, content.bottom];
         let edges = fret_render::BorderWidths(std::array::from_fn(|i| insets[i].max(border.0[i])));
-        (edges != border).then(|| {
-            fret_render::ClipShape::padding_box(outer, Default::default(), edges, [true; 2])
-        })
+        (edges != border)
+            .then(|| fret_render::ClipShape::padding_box(outer, Default::default(), edges, axes))
     }
 
     /// Margin, border, padding, and content boxes in surface coordinates.
@@ -1406,19 +1406,21 @@ fn solve_layout_root(
                 let authored = TextStyle::defaulted(tree.text_styles.get(id));
                 let style = authored.resolve(style.direction, locale, font_size);
                 let presentation = if is_text {
-                    TextPresentation::resolve(id, &tree.links, &tree.semantics, semantic, edit)
+                    TextPresentation::resolve(
+                        id,
+                        &tree.links,
+                        &tree.semantics,
+                        semantic,
+                        edit,
+                        || false,
+                    )
                 } else {
                     TextPresentation::default()
                 };
                 let hint = TextPresentation::placeholder(edit, semantic);
                 measure(id, kind, style, known, space, (presentation, hint))
             });
-            first_line = line.map(|mut line| {
-                if edit.is_none() {
-                    line.block_height = size.height;
-                }
-                line
-            });
+            first_line = line;
             size.map(|extent| extent.max(0.0))
         };
         let mut output = compute_leaf_layout(input, style, |_, _| 0.0, intrinsic);
@@ -1438,8 +1440,9 @@ fn solve_layout_root(
                 semantic.is_some_and(|n| n.role == crate::semantics::SemanticsRole::Button)
             });
             // Align in layout coordinates. Paint snaps the final origin after placement.
+            let clamp_center = edit.is_some_and(|e| e.config().is_none_or(|c| c.multiline));
             output.baselines.first = Some(
-                align.origin(content, [0.0; 2], None, || line.block_height)[1] + line.baseline,
+                align.origin(content, [0.0; 2], None, line.block, clamp_center)[1] + line.baseline,
             );
         }
         output

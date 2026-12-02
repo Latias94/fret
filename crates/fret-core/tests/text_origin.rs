@@ -22,6 +22,90 @@ fn paint(tree: &UiTree, root: NodeId, cache: &mut TextLayoutCache, scale: f32) -
 }
 
 #[test]
+fn overflowing_vertically_aligned_line_keeps_its_center() {
+    let mut tree = UiTree::new();
+    let label = tree.spawn(
+        NodeKind::Text("H".into()),
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(48.0);
+            style.height = Length::Px(32.0);
+        }),
+    );
+    assert!(
+        tree.node_mut(label)
+            .unwrap()
+            .apply_property("line-height", &UiValue::I64(38))
+    );
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    let frame = |tree: &mut UiTree, cache: &mut TextLayoutCache| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 60.0])).with_text(cache, 1.0));
+        paint(tree, label, cache, 1.0).glyphs()[0].y
+    };
+    let top = frame(&mut tree, &mut cache);
+    assert!(tree.set_text_vertical_align(label, Some(TextVerticalAlign::Bottom)));
+    near(frame(&mut tree, &mut cache), top);
+    assert!(tree.set_text_vertical_align(label, Some(TextVerticalAlign::Center)));
+    near(frame(&mut tree, &mut cache), top - 3.0);
+}
+
+#[test]
+fn single_line_controls_center_the_font_caps_in_32_and_36_pixel_boxes() {
+    let cap_ratio = 1462.0 / 2048.0;
+    for height in [32.0, 36.0] {
+        for (editor, line_height) in [
+            (false, "normal"),
+            (true, "normal"),
+            (false, "48px"),
+            (true, "48px"),
+        ] {
+            let mut tree = UiTree::new();
+            let control = tree.spawn(
+                NodeKind::Text("H".into()),
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(90.0);
+                    style.height = Length::Px(height);
+                    style.padding = EdgeInsets::all(Length::Px(4.0));
+                    style.focusable = true;
+                }),
+            );
+            if editor {
+                tree.set_text_input(control, Some(Default::default()));
+                assert!(tree.set_focus_in(control, control));
+            } else {
+                tree.node_mut(control)
+                    .unwrap()
+                    .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
+                    .unwrap();
+            }
+            let mut node = tree.node_mut(control).unwrap();
+            assert!(node.apply_property("font-size", &UiValue::I64(20)));
+            if line_height == "48px" {
+                assert!(node.apply_property("line-height", &UiValue::I64(48)));
+            }
+            let mut cache = TextLayoutCache::new();
+            assert_eq!(cache.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([100.0, 60.0])).with_text(&mut cache, 1.0),
+            );
+            let draw = paint(&tree, control, &mut cache, 1.0);
+            let glyph = draw.glyphs()[0];
+            near(
+                cache.font(glyph.key.font_id).unwrap().cap_height_ratio,
+                cap_ratio,
+            );
+            let bounds = tree.content_bounds(control).unwrap();
+            let center = bounds.y + bounds.height * 0.5;
+            let cap_center = glyph.y - 20.0 * cap_ratio * 0.5;
+            assert!(
+                (cap_center - center).abs() <= 0.5,
+                "height {height}, line-height {line_height}, editor {editor}: {cap_center} vs {center}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mapped_paint_uses_layout_raster_scale_when_given_raw_dpi() {
     use fret_core::{UiScalePolicy, UiScaleSnap, layout::Direction, text::TextStyle};
 
@@ -89,6 +173,11 @@ fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
                 style.focusable = true;
             }),
         );
+        assert!(
+            tree.node_mut(field)
+                .unwrap()
+                .apply_property("text-box-trim", &UiValue::Str("cap-alphabetic".into()),)
+        );
         tree.set_text_input(field, Some(Default::default()));
         assert!(tree.set_focus_in(field, field));
         let mut cache = TextLayoutCache::new();
@@ -105,7 +194,6 @@ fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
         let content = tree.content_bounds(field).unwrap();
         let snap = |v: f32| (v * density).round() / density;
         let x = snap(content.x);
-        let y = snap(content.y + (content.height - 16.0) / 2.0);
         let relative_baseline = cache.shape_glyph_runs(
             (tree.id(), field),
             "ABC",
@@ -121,7 +209,14 @@ fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
         assert!(tree.set_text_selection_utf16(field, [0, 0]));
         let draw = paint(&tree, field, &mut cache, raster);
         near(draw.glyphs()[0].x, x);
-        near(draw.glyphs()[0].y, y + relative_baseline);
+        let baseline = draw.glyphs()[0].y;
+        let y = baseline - relative_baseline;
+        let optical_center = baseline - 12.8 / 2.0;
+        let content_center = content.y + content.height / 2.0;
+        assert!(
+            (optical_center - content_center).abs() <= 0.5,
+            "{optical_center} vs {content_center}"
+        );
         let caret = tree.ime_query(field, &mut cache).unwrap().cursor_area;
         near(caret.x, x);
         near(caret.y, y);
@@ -323,7 +418,7 @@ fn semantic_role_and_explicit_alignment_refresh_a_warm_baseline() {
         tree.dirty_flags(id)
             .contains(DirtyFlags::PAINT | DirtyFlags::LAYOUT)
     );
-    near(frame(&mut tree, &mut cache), top + 16.0);
+    near(frame(&mut tree, &mut cache), top + 17.0);
     assert!(
         tree.node_mut(id)
             .unwrap()
@@ -342,7 +437,7 @@ fn semantic_role_and_explicit_alignment_refresh_a_warm_baseline() {
             .unwrap()
             .apply_property("vertical-align", &UiValue::Null)
     );
-    near(frame(&mut tree, &mut cache), top + 16.0);
+    near(frame(&mut tree, &mut cache), top + 17.0);
 }
 
 #[test]
@@ -369,7 +464,7 @@ fn querying_two_roots_in_reverse_uses_each_roots_raster_metrics_and_origin() {
         assert!(
             tree.node_mut(field)
                 .unwrap()
-                .apply_property("font-size", &UiValue::F64(15.25))
+                .apply_property("font-size", &UiValue::F64(15.7))
         );
         tree.layout(
             LayoutPass::new(ViewportMetrics::new([140.0, 80.0]))
@@ -435,10 +530,7 @@ fn active_preedit_tracks_ancestor_scroll_without_repainting_or_layout() {
     assert_eq!(before.marked_range_utf16, Some(Utf16Range::new(1, 2)));
     assert!(tree.set_scroll_offset(root, [0.0, 6.5]));
     let after = tree.ime_query(root, &mut cache).unwrap();
-    near(
-        after.cursor_area.y,
-        ((before.cursor_area.y - 6.5) * 1.5).round() / 1.5,
-    );
+    assert!((before.cursor_area.y - after.cursor_area.y - 6.5).abs() <= 1.0 / 1.5);
     assert_eq!(before.marked_range_utf16, after.marked_range_utf16);
     assert_eq!(
         tree.bounds_for_range_utf16(field, Utf16Range::new(1, 2), &mut cache),
@@ -489,7 +581,7 @@ fn placeholder_is_muted_paint_and_never_becomes_draft_or_ime_text() {
     );
     assert_eq!(tree.text_for_range_utf16(id, Utf16Range::new(0, 1)), None);
     let empty_ime = tree.ime_query(id, &mut cache).unwrap().cursor_area;
-    assert_eq!(empty_ime, Rect::new(0.0, 14.0, 1.0, 16.0));
+    assert_eq!(empty_ime, Rect::new(0.0, 15.0, 1.0, 16.0));
 
     let _ = tree.dispatch(
         id,
@@ -513,4 +605,67 @@ fn placeholder_is_muted_paint_and_never_becomes_draft_or_ime_text() {
     assert!(tree.paste_text(id, "Go", ChangeSource::Keyboard));
     assert_eq!(paint(&tree, id, &mut cache, 1.0).glyphs().len(), 2);
     assert_eq!(tree.text_edit(id).unwrap().draft(), "Go");
+}
+
+#[test]
+fn auto_height_single_line_input_preserves_descenders_below_cap_trimmed_box() {
+    let mut tree = UiTree::new();
+    let id = tree.spawn(NodeKind::Text("gyp".into()), NodeStyle::default());
+    tree.set_text_input(id, Some(Default::default()));
+    assert!(
+        tree.node_mut(id)
+            .unwrap()
+            .apply_property("font-size", &UiValue::I64(20))
+    );
+    let mut cache = TextLayoutCache::new();
+    assert_eq!(cache.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(&mut cache, 1.0));
+    let bounds = tree.bounds(id).unwrap();
+    let draw = paint(&tree, id, &mut cache, 1.0);
+    let clip = draw
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCmd::PushClip(clip) => Some(*clip),
+            _ => None,
+        })
+        .expect("single-line editor clips horizontal overflow");
+    assert!(
+        !clip
+            .resolve(None)
+            .contains([bounds.width + 2.0, bounds.height * 0.5]),
+        "horizontal overflow must remain clipped"
+    );
+    assert!(
+        clip.resolve(None)
+            .contains([bounds.width * 0.5, bounds.height + 4.0]),
+        "auto-height single-line input must not vertically clip descenders below cap baseline"
+    );
+}
+
+#[test]
+fn centered_multiline_editor_keeps_first_line_reachable_when_overflowing() {
+    let mut tree = UiTree::new();
+    let id = tree.spawn(
+        NodeKind::Text("line0\nline1\nline2\nline3\nline4\nline5".into()),
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(120.0);
+            style.height = Length::Px(32.0);
+            style.focusable = true;
+        }),
+    );
+    let mut config = fret_core::text::TextEditConfig::default();
+    config.multiline = true;
+    tree.set_text_input(id, Some(config));
+    assert!(tree.set_text_vertical_align(id, Some(TextVerticalAlign::Center)));
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(&mut cache, 1.0));
+    assert!(tree.set_focus_in(id, id));
+    let caret = tree.ime_query(id, &mut cache).unwrap().cursor_area;
+    let bounds = tree.bounds(id).unwrap();
+    assert!(
+        caret.y >= bounds.y && caret.y + caret.height <= bounds.y + bounds.height,
+        "first-line caret {caret:?} must stay visible inside centered overflowing editor {bounds:?}"
+    );
 }
