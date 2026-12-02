@@ -47,7 +47,7 @@ fn focusable(tree: &mut UiTree, parent: NodeId) -> NodeId {
         parent,
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     )
     .unwrap()
@@ -380,7 +380,7 @@ fn a_modal_or_active_ime_cancels_the_waiting_shortcut_without_firing_it() {
             surface,
             NodeKind::Text("text".into()),
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         )
         .unwrap();

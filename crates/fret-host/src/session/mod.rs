@@ -16,13 +16,14 @@ mod window;
 
 pub use clipboard::{ClipboardError, ClipboardImage, ClipboardService};
 pub use environment::HostEnvironment;
+pub use fret_core::input::LockOwner;
 pub use fret_widgets::UiSurfaceRuntime;
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
-pub use key::NativeKey;
+pub use key::{NativeKey, gamepad_button_key};
 pub use popup::NativePopup;
-pub use window::{LockOwner, SurfaceCoordinates};
+pub use window::SurfaceCoordinates;
 
 use std::collections::HashMap;
 use std::sync::Arc;

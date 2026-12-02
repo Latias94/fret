@@ -340,11 +340,8 @@ impl UiTree {
             if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
-            for (enabled, flag) in [
-                (self.accepts_focus(id) || self.is_text_selectable(id)
-                    || self.is_modal_container(id) || state.contains(PseudoState::FOCUSED), F::FOCUSABLE),
-                (modal, F::MODAL),
-            ] { if enabled { flags.insert(flag); } }
+            flags.set(F::FOCUSABLE, self.accepts_accessibility_focus(id));
+            if modal { flags.insert(F::MODAL); }
             flags
         };
         #[must_use]

@@ -68,7 +68,7 @@ fn mouse_scrub_grabs_the_pointer_and_keeps_the_native_resize_cursor_visible() {
     );
     assert_eq!(
         cursor_icon(ui.tree.cursor_icon(pointer)),
-        winit::window::CursorIcon::EwResize
+        Some(winit::window::CursorIcon::EwResize)
     );
     assert_eq!(ui.tree.cursor_icon(pointer), CursorIcon::EwResize);
 

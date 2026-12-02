@@ -10,6 +10,7 @@ impl CursorIcon {
         use CursorIcon::*;
         Some(match name {
             "default" => Default,
+            "none" => None,
             "pointer" => Pointer,
             "text" => Text,
             "crosshair" => Crosshair,
@@ -21,15 +22,28 @@ impl CursorIcon {
             "nwse-resize" => NwseResize,
             "col-resize" => ColResize,
             "row-resize" => RowResize,
+            "nw-resize" => NwResize,
+            "ne-resize" => NeResize,
+            "sw-resize" => SwResize,
+            "se-resize" => SeResize,
+            "n-resize" => NResize,
+            "s-resize" => SResize,
+            "e-resize" => EResize,
+            "w-resize" => WResize,
             "move" => Move,
             "not-allowed" => NotAllowed,
             "wait" => Wait,
             "progress" => Progress,
             "help" => Help,
+            "cell" => Cell,
+            "alias" => Alias,
             "copy" => Copy,
+            "no-drop" => NoDrop,
+            "context-menu" => ContextMenu,
+            "all-scroll" => AllScroll,
             "zoom-in" => ZoomIn,
             "zoom-out" => ZoomOut,
-            _ => return None,
+            _ => return Option::None,
         })
     }
 }
@@ -153,7 +167,7 @@ impl UiTree {
                 self.cancel_pointer(id, false);
             }
             if self.pointer_capture(id).is_none() {
-                let hit = self.reconcile_submenu_hover(position, hit);
+                let hit = self.reconcile_safe_corridor(position, hit);
                 self.hover_at(root, id, point, hit);
             }
         }
@@ -175,12 +189,12 @@ impl UiTree {
             point,
             filtered,
             hit: None,
-            submenu_hover: None,
+            corridor: None,
         };
         if let Some(previous) = self.input.pointer_positions.iter_mut().find(|p| p.id == id) {
             let same_surface = previous.root == root;
-            let submenu_hover = if same_surface {
-                previous.submenu_hover
+            let corridor = if same_surface {
+                previous.corridor
             } else {
                 None
             };
@@ -189,7 +203,7 @@ impl UiTree {
             });
             *previous = PointerPosition {
                 hit,
-                submenu_hover,
+                corridor,
                 ..value
             };
             if !same_surface {
@@ -238,12 +252,14 @@ impl UiTree {
         }
         let target = hit.filter(|&hit| {
             self.active_input_device() == id.device()
-                && self.can_interact_in(root, hit, Interaction::Pointer)
+                && (self.can_interact_in(root, hit, Interaction::Pointer)
+                    || self.is_corridor_menu_anchor(root, id, hit))
         });
         let mut path = std::mem::take(&mut self.input.hover_path);
         path.clear();
         if let Some(target) = target {
             self.route(root, target, &mut path);
+            self.stop_pointer_bubble(&mut path);
         }
         self.update_hover(id, path, point);
     }
@@ -267,6 +283,12 @@ impl UiTree {
                 let id = path.iter().copied().find(|&id| accepts(id))?;
                 Some((p.id, id, p.point))
             })
+    }
+
+    pub(crate) fn pointer_hits_layer(&self, root: NodeId, id: PointerId, layer: NodeId) -> bool {
+        self.input.pointer_positions.iter().any(|p| {
+            p.root == root && p.id == id && p.hit.is_some_and(|hit| self.is_within(hit, layer))
+        })
     }
     fn pointer_cursor(
         &self,

@@ -24,7 +24,7 @@ fn boxed(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.node_mut(id)
@@ -65,7 +65,7 @@ fn popover_autofocus_tabs_locally_and_restores_its_opener() {
     let second = boxed(&mut tree, Some(popover), Rect::new(0.0, 48.0, 40.0, 24.0));
     tree.node_mut(popover)
         .unwrap()
-        .edit_style(|style| style.focusable = false)
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::None)
         .unwrap();
     let popover = layer(popover, LayerKind::Popover).with(|layer| {
         layer.anchor = Some(opener);
@@ -717,7 +717,7 @@ fn nested_surface_modals_restore_each_seat_in_both_close_orders() {
             tree.spawn_child(
                 parent,
                 NodeKind::Box,
-                NodeStyle::default().with(|style| style.focusable = true),
+                NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
             )
             .unwrap()
         };

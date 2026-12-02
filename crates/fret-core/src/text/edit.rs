@@ -628,7 +628,7 @@ impl UiTree {
     }
 
     pub(crate) fn edit_text_key(&mut self, root: NodeId, id: NodeId, stroke: &KeyStroke) -> bool {
-        use KeyCode::{Backspace, Delete, Enter};
+        use KeyCode::{Backspace, Delete, Enter, NumpadEnter};
         let platform = self.shortcut_platform();
         if let Some(edit) = self.text_edits.get_mut(id) {
             edit.pending_ime_commit = false;
@@ -662,7 +662,7 @@ impl UiTree {
             && edit.config.is_some_and(|config| config.multiline);
         let source = ChangeSource::Keyboard;
         match &stroke.key {
-            Enter if edit.is_editing() => {
+            Enter | NumpadEnter if edit.is_editing() => {
                 let config = edit.config.unwrap_or_default();
                 if config.multiline && !(primary && config.submit_on_primary_enter) {
                     return !mods.shortcut()

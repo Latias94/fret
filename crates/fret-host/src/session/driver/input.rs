@@ -262,6 +262,77 @@ fn locked_motion(
     })
 }
 
+fn touchpad_gesture(event: &WindowEvent) -> Option<Mouse> {
+    let phase = |phase| match phase {
+        TouchPhase::Started => ScrollPhase::Started,
+        TouchPhase::Moved => ScrollPhase::Moved,
+        TouchPhase::Ended => ScrollPhase::Ended,
+        TouchPhase::Cancelled => ScrollPhase::Cancelled,
+    };
+    Some(match *event {
+        WindowEvent::PinchGesture {
+            delta,
+            phase: state,
+            ..
+        } => Mouse::Pinch(if delta.is_finite() { delta } else { 0.0 }, phase(state)),
+        WindowEvent::RotationGesture {
+            delta,
+            phase: state,
+            ..
+        } => Mouse::Rotate(if delta.is_finite() { delta } else { 0.0 }, phase(state)),
+        WindowEvent::DoubleTapGesture { .. } => Mouse::DoubleTap,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn touchpad_translation_preserves_phase_delta_and_distinct_taps() {
+    let device_id = winit::event::DeviceId::dummy();
+    let pointer = PointerId::Mouse;
+    let position = [25.0, 90.0];
+    for (phase, expected) in [
+        (TouchPhase::Started, ScrollPhase::Started),
+        (TouchPhase::Moved, ScrollPhase::Moved),
+        (TouchPhase::Ended, ScrollPhase::Ended),
+        (TouchPhase::Cancelled, ScrollPhase::Cancelled),
+    ] {
+        let pinch = WindowEvent::PinchGesture {
+            device_id,
+            delta: 0.25,
+            phase,
+        };
+        assert_eq!(
+            touchpad_gesture(&pinch).unwrap().at(pointer, position),
+            InputEvent::Pinch {
+                pointer,
+                position,
+                delta: 0.25,
+                phase: expected
+            }
+        );
+        let rotation = WindowEvent::RotationGesture {
+            device_id,
+            delta: -20.0,
+            phase,
+        };
+        assert_eq!(
+            touchpad_gesture(&rotation).unwrap().at(pointer, position),
+            InputEvent::Rotate {
+                pointer,
+                position,
+                delta: -20.0,
+                phase: expected
+            }
+        );
+    }
+    let double = WindowEvent::DoubleTapGesture { device_id };
+    assert_eq!(
+        touchpad_gesture(&double).unwrap().at(pointer, position),
+        InputEvent::DoubleTap { pointer, position }
+    );
+}
+
 fn mouse_lock_hides_cursor(tree: &UiTree) -> bool {
     // An application can request a native lock directly from `HostApp::on_actions`.
     tree.pointer_capture(PointerId::Mouse)
@@ -1189,6 +1260,23 @@ impl<A: HostApp> Driver<A> {
                         Mouse::TrackpadScroll([0.0; 2], modifiers, phase)
                             .at(PointerId::Mouse, [-1.0; 2]),
                     );
+                }
+            }
+            event @ (WindowEvent::PinchGesture { .. }
+            | WindowEvent::RotationGesture { .. }
+            | WindowEvent::DoubleTapGesture { .. }) => {
+                let point = match window.cursor {
+                    Some(cursor) => window.point(cursor),
+                    None => Some(
+                        window
+                            .coordinates
+                            .mapping()
+                            .logical_size()
+                            .map(|axis| axis * 0.5),
+                    ),
+                };
+                if let Some((point, gesture)) = point.zip(touchpad_gesture(&event)) {
+                    self.dispatch(event_loop, id, gesture.at(PointerId::Mouse, point));
                 }
             }
             WindowEvent::HoveredFile(path) => window.files.hover(path),

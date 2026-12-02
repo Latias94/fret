@@ -821,7 +821,7 @@ impl Accessibility {
         };
         let handled = match (request.action, request.data) {
             (Action::Click, None) => return widget(None),
-            (Action::Focus, None) => tree.set_focus_in(root, id),
+            (Action::Focus, None) => tree.set_accessibility_focus(root, id),
             (Action::SetTextSelection, Some(ActionData::SetTextSelection(selection))) => {
                 let edit = tree.text_edit(id)?;
                 let text = published

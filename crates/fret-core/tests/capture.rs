@@ -36,6 +36,12 @@ fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_tar
     let pane = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 40.0));
     let button = child(&mut tree, pane, Rect::new(0.0, 0.0, 25.0, 25.0));
     let sibling = child(&mut tree, root, Rect::new(70.0, 0.0, 20.0, 20.0));
+    for target in [button, sibling] {
+        tree.node_mut(target)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+            .unwrap();
+    }
     tree.set_event_actions(
         button,
         &[
@@ -579,7 +585,7 @@ fn touch_scroll_respects_propagation_explicit_capture_and_the_editor() {
                     style.height = Length::Px(100.0);
                     style.flex_shrink = 0.0;
                     style.stop_propagation = mode == "stop";
-                    style.focusable = mode == "editor";
+                    style.focus_mode = fret_core::FocusMode::from(mode == "editor");
                 }),
             )
             .unwrap();

@@ -116,6 +116,7 @@ impl UiTree {
                 surface,
                 editing,
             } => {
+                self.clear_layer_hover_corridors(root);
                 self.close_layer_animation(root, surface);
                 match editing {
                     LayerClose::Blur => self.blur_layer_edits(root),
@@ -232,6 +233,7 @@ impl UiTree {
 
     fn blur_window(&mut self, root: NodeId, source: ChangeSource, transferring: bool) -> bool {
         self.clear_dismiss_key(root);
+        self.clear_gamepad_axes(root);
         let target = self
             .focused()
             .filter(|&id| self.can_interact_in(root, id, Interaction::Focus));
@@ -269,7 +271,7 @@ mod tests {
             .spawn_child(
                 surface,
                 NodeKind::Box,
-                NodeStyle::default().with(|style| style.focusable = true),
+                NodeStyle::default().with(|style| style.focus_mode = crate::FocusMode::All),
             )
             .unwrap();
         let seat = SeatId(1);

@@ -167,6 +167,7 @@ pub struct Widgets {
     ranges: HashSet<NodeId>,
     range_drags: HashSet<NodeId>,
     virtual_trees: HashSet<NodeId>,
+    drag_has_external_drop_policy: bool,
     targets: HashMap<NodeId, Target>,
     number: Option<(NodeId, NumberMode)>,
     number_drafts: HashMap<NodeId, NumberDraft>,
@@ -240,7 +241,7 @@ fn focus_label(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<Node
         Some(parent),
         NodeKind::Text(label),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     )?;
     tree.set_control_activation(node, true);

@@ -24,21 +24,22 @@ pub use eligibility::NodeEligibility;
 pub use fret_render::SurfaceMapping;
 pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, AuthoredEvent, CaptureIntercept, CaptureRule,
-    ChangeSource, CommandContext, CommandDescriptor, CommandRegistry, CommitPolicy, ContextTag,
-    CueId, CueTrigger, CursorIcon, CursorResolver, DispatchOptions, DragEffect, DragPreview,
-    DragPreviewContent, DropDestination, EditMode, EditPhase, EventKind, GestureSlop, HapticKind,
-    HitFilter, InputEvent, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, Keymap,
-    Modifiers, NavDirection, PendingKeyChord, PhysicalKey, PointerButton, PointerId, Ray3,
-    ScrollPhase, SeatId, ShortcutPlatform, ShortcutStroke, SurfaceOrigin, TransactionId, UiAction,
-    UiCue, ValueEdit, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit,
-    WorldUiPanel, WorldUiQuad, WriteBinding,
+    ChangeSource, ClipboardIntent, ClipboardRequest, CommandContext, CommandDescriptor,
+    CommandRegistry, CommitPolicy, ContextTag, CueId, CueTrigger, CursorIcon, CursorResolver,
+    DispatchOptions, DragEffect, DragPreview, DragPreviewContent, DropDestination, EditMode,
+    EditPhase, EventKind, GamepadAxis, GestureSlop, HapticKind, HitFilter, InputEvent,
+    InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, Keymap, LockOwner, Modifiers,
+    NavDirection, PendingKeyChord, PhysicalKey, PointerButton, PointerId, Ray3, ScrollPhase,
+    SeatId, ShortcutPlatform, ShortcutStroke, SurfaceOrigin, TransactionId, UiAction, UiCue,
+    ValueEdit, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
+    WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{ResourceStatus, TextureResolution, TextureResource};
 pub use surface::{UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
-    ClipPath, DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter, PseudoChange,
-    PseudoState, Transform2d, TreeError, TreeId, UiTree,
+    ClipPath, DirtyFlags, FocusMode, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter,
+    PseudoChange, PseudoState, Transform2d, TreeError, TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};

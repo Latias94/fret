@@ -11,7 +11,7 @@ const RENAME: ActionId = ActionId(1);
 fn node(tree: &mut UiTree, parent: Option<NodeId>, bounds: Rect) -> NodeId {
     let node = tree.spawn(
         NodeKind::Box,
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
     if let Some(parent) = parent {

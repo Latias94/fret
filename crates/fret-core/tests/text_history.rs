@@ -10,7 +10,7 @@ use fret_render::Rect;
 fn field(tree: &mut UiTree, value: &str, multiline: bool) -> NodeId {
     let id = tree.spawn(
         NodeKind::Text(value.into()),
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     tree.set_text_input(
         id,
@@ -176,7 +176,7 @@ fn escape_cancels_ime_then_requests_modal_dismissal_without_ending_a_change_edit
         .spawn_child(
             root,
             NodeKind::Box,
-            NodeStyle::default().with(|style| style.focusable = true),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     assert!(tree.set_focus_in(root, previous));

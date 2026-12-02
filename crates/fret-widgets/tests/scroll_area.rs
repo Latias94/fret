@@ -1,11 +1,14 @@
-use fret_core::input::PointerPhase;
+use std::cell::Cell;
+
+use fret_core::input::{DragKindId, DragPayload, DropTarget, DropZone, PointerPhase};
 use fret_core::layout::{Length, Position, ViewportMetrics};
 use fret_core::paint::PaintCache;
 use fret_core::semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    CursorIcon, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    NodeStyle, PointerButton, PointerId, PseudoState, Transform2d, UiAction, UiTree, UiValue,
+    CursorIcon, DispatchOptions, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers,
+    NavDirection, NodeId, NodeStyle, PointerButton, PointerId, PseudoState, Transform2d, UiAction,
+    UiTree, UiValue,
 };
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
 use fret_data::patch::{MountOptions, MountedBlueprint};
@@ -262,6 +265,85 @@ fn gutter_drag_mounts_the_last_virtual_item_and_keeps_the_viewport_width() {
 }
 
 #[test]
+fn scroll_view_edge_scroll_retargets_stationary_widget_drags_with_the_current_policies() {
+    let mut ui = Fixture::new(
+        r#"
+        template Main {
+            box width=120 height=160 flex-direction=column {
+                box id=source width=100 height=20
+                scroll_view id=scroll width=100 height=80 flex-direction=column {
+                    box id=first width=100 height=80 flex-shrink=0
+                    box id=second width=100 height=80 flex-shrink=0
+                    box id=third width=100 height=80 flex-shrink=0
+                }
+            }
+        }
+    "#,
+        DataStore::new(),
+    );
+    let [source, scroll, first, second, third] =
+        ["source", "scroll", "first", "second", "third"].map(|key| ui.find(key));
+    let kind = DragKindId(42);
+    ui.tree
+        .set_drag_source(source, Some(DragPayload::new(kind, 1)));
+    for target in [scroll, first, second, third] {
+        ui.tree.set_drop_target(target, Some(DropTarget::new(kind)));
+    }
+    let start = ui.tree.visual_bounds(source).unwrap();
+    let view = ui.tree.visual_bounds(scroll).unwrap();
+    let point = [view.x + 15.0, view.y + view.height - 3.0];
+    let _ = ui.mouse(
+        PointerPhase::Down(PointerButton::Primary),
+        [start.x + 10.0, start.y + 10.0],
+    );
+    let move_event = PointerPhase::Move([0.0, 87.0]);
+    let _ = ui.mouse(move_event, point);
+    assert_eq!(ui.tree.drag_over(), Some((first, DropZone::Inside)));
+    ui.frame(0.05);
+    assert!(ui.tree.scroll_offset(scroll)[1] > 0.0);
+    assert_eq!(ui.tree.drag_over(), Some((second, DropZone::Inside)));
+    assert!(!ui.tree.pseudo_state(first).contains(PseudoState::DRAG_OVER));
+    assert!(
+        ui.tree
+            .pseudo_state(second)
+            .contains(PseudoState::DRAG_OVER)
+    );
+
+    let vetoed = Cell::new(None);
+    let filter = |node, _| node != third;
+    let allowed = |_: &UiTree, _, target, _: &DragPayload, _| {
+        if target == scroll {
+            vetoed.set(Some(target));
+            return false;
+        }
+        true
+    };
+    let options = DispatchOptions {
+        hit_filter: Some(&filter),
+        drop_allowed: Some(&allowed),
+    };
+    let _ = ui.widgets.dispatch(
+        &mut ui.tree,
+        ui.mount.root(),
+        move_event.at(PointerId::Mouse, point),
+        options,
+    );
+    assert_eq!(ui.tree.drag_over(), Some((second, DropZone::Inside)));
+    ui.frame(0.10);
+    assert_eq!(ui.tree.hit_test(ui.mount.root(), point), Some(third));
+    assert!(ui.tree.drag_over().is_none());
+    ui.widgets.sync_layout_with_options(&mut ui.tree, options);
+    assert_eq!(vetoed.get(), Some(scroll));
+    assert!(ui.tree.drag_over().is_none());
+    assert!(
+        !ui.tree
+            .pseudo_state(second)
+            .contains(PseudoState::DRAG_OVER)
+    );
+    assert!(!ui.tree.pseudo_state(third).contains(PseudoState::DRAG_OVER));
+}
+
+#[test]
 fn reversed_scroll_area_drag_moves_the_signed_viewport_offset_in_the_same_direction() {
     let mut ui = Fixture::scroll_area(
         "always",
@@ -305,7 +387,7 @@ fn keyboard_paging_uses_the_reversed_viewports_inner_extent_from_track_or_conten
         .and_then(|mut node| {
             node.edit_style(|style| {
                 style.border_width = 10.0;
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             })
         })
         .unwrap();

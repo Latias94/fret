@@ -11,7 +11,7 @@ use fret_render::Rect;
 fn node(tree: &mut UiTree, parent: Option<NodeId>, focusable: bool) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
-        NodeStyle::default().with(|style| style.focusable = focusable),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::from(focusable)),
     );
     if let Some(parent) = parent {
         tree.append_child(parent, id).unwrap();
@@ -125,7 +125,7 @@ fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
     let row = node(&mut tree, Some(group), true);
     let field = tree.spawn(
         NodeKind::Text("one two".into()),
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     tree.append_child(group, field).unwrap();
     tree.set_text_input(field, Some(Default::default()));
@@ -191,7 +191,7 @@ fn keyboard_scroll_pages_and_moves_to_axis_edges() {
             s.flex_direction = FlexDirection::Column;
             s.overflow_x = Overflow::Scroll;
             s.overflow_y = Overflow::Scroll;
-            s.focusable = true;
+            s.focus_mode = fret_core::FocusMode::All;
         }),
     );
     let content = node(&mut tree, Some(root), false);

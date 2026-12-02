@@ -2244,7 +2244,7 @@ mod tests {
             NodeStyle::default().with(|style| {
                 style.width = Length::Px(110.0);
                 style.height = Length::Px(42.0);
-                style.focusable = true;
+                style.focus_mode = crate::FocusMode::All;
             }),
         );
         tree.set_text_input(field, Some(Default::default()));
@@ -2494,7 +2494,7 @@ mod tests {
         let mut tree = UiTree::new();
         let id = tree.spawn(
             NodeKind::Text("abcdefghij".into()),
-            NodeStyle::default().with(|style| style.focusable = true),
+            NodeStyle::default().with(|style| style.focus_mode = crate::FocusMode::All),
         );
         tree.set_text_input(id, Some(Default::default()));
         assert!(tree.set_focus_in(id, id));

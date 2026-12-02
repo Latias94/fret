@@ -861,7 +861,7 @@ fn layout_keeps_active_ime_and_one_explicit_rename_row_resident() {
     ui.tree
         .node_mut(label)
         .unwrap()
-        .edit_style(|style| style.focusable = true)
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
         .unwrap();
     ui.tree.set_text_input(label, Some(Default::default()));
     assert!(ui.tree.set_focus_in(ui.root, label));

@@ -1,10 +1,13 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
 mod capture;
+mod clipboard;
 mod commands;
 mod control;
 mod drag;
+mod edge_scroll;
 mod files;
+mod gamepad;
 mod gestures;
 mod hit;
 mod hover;
@@ -16,13 +19,16 @@ mod submenu;
 mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
+pub use clipboard::{ClipboardIntent, ClipboardRequest};
 pub use commands::{CommandContext, CommandDescriptor, CommandRegistry};
 pub use control::ControlKeys;
 pub use drag::{DragPreview, DragPreviewContent, DragSession};
+pub use gamepad::GamepadAxis;
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keymap::{KeyBinding, KeyChord, Keymap, PendingKeyChord, ShortcutStroke};
-pub use keys::{PhysicalKey, ShortcutPlatform};
+pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
+pub use submenu::SafeCorridor;
 pub use world::{
     Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
     WorldUiQuad,
@@ -64,7 +70,7 @@ records! {
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     /// Gamepad/keyboard directional navigation inputs.
-    pub enum NavDirection { Up, Down, Left, Right, }
+    pub enum NavDirection { Up, Down, Left, Right, UpLeft, UpRight, DownLeft, DownRight }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
     /// Causality source tagging UI actions and mutations (supports Undo/telemetry/modality).
@@ -96,11 +102,9 @@ records! {
         pub mode: EditMode, pub phase: EditPhase, pub trigger: CommitPolicy, pub source_kind: ChangeSource,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
-    pub struct Modifiers { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool, }
-    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
-    pub enum KeyCode {
-        Character(SmolStr), Arrow(NavDirection), Tab, Enter, Escape, Space, Backspace, Delete,
-        Home, End, PageUp, PageDown, Function(u8), ContextMenu, Modifier, Dead(Option<char>), Unidentified,
+    pub struct Modifiers {
+        pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool,
+        #[serde(default)] pub caps_lock: bool, #[serde(default)] pub num_lock: bool,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers, pub physical_key: Option<PhysicalKey> }
@@ -171,9 +175,13 @@ records! {
     #[derive(Clone, PartialEq, Copy, Eq, Hash)]
     pub enum PointerButton { Primary, Secondary, Middle, Other(u16), }
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
-    pub enum CursorIcon { #[default] Default, Pointer, Text, Crosshair, Grab, Grabbing,
+    pub enum CursorIcon { #[default] Default, None, Pointer, Text, Crosshair, Grab, Grabbing,
         EwResize, NsResize, NeswResize, NwseResize, ColResize, RowResize, Move,
-        NotAllowed, Wait, Progress, Help, Copy, ZoomIn, ZoomOut, }
+        NwResize, NeResize, SwResize, SeResize, NResize, SResize, EResize, WResize,
+        NotAllowed, Wait, Progress, Help, Cell, Alias, Copy, NoDrop, ContextMenu, AllScroll,
+        ZoomIn, ZoomOut, }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum LockOwner { #[default] None, EngineFpsLook, EngineCameraOrbit, FretWidget }
     #[derive(Clone, PartialEq, Copy, Default)]
     pub struct InputResponse {
         pub consumed: bool,
@@ -183,6 +191,8 @@ records! {
         pub pointer_lock: Option<bool>,
         /// An opted-in editor requested paste from the host's primary selection.
         pub primary_paste: Option<NodeId>,
+        /// A text editor requested standard clipboard I/O from the presenter.
+        pub clipboard: Option<ClipboardRequest>,
     }
     #[derive(Clone, PartialEq, Copy, Eq)]
     pub struct PointerCapture {
@@ -417,19 +427,37 @@ macro_rules! input_events {
         }
 
         #[derive(Debug, Clone, Copy)]
-        pub enum PointerPhase { $($phase($($ty),+),)* }
+        pub enum PointerPhase {
+            $($phase($($ty),+),)*
+            Pinch(f64, ScrollPhase), Rotate(f32, ScrollPhase), DoubleTap,
+        }
         impl PointerPhase {
-            fn event(self) -> EventKind { match self { $(Self::$phase(..) => input_events!(@kind $event),)* } }
+            fn event(self) -> EventKind {
+                match self {
+                    $(Self::$phase(..) => input_events!(@kind $event),)*
+                    Self::Pinch(..) => EventKind::Pinch,
+                    Self::Rotate(..) => EventKind::Rotate,
+                    Self::DoubleTap => EventKind::DoubleTap,
+                }
+            }
             pub fn at(self, id: PointerId, point: [f32; 2]) -> InputEvent {
-                match self { $(Self::$phase($($arg),+) => InputEvent::$event { id, point, $($arg),+ },)* }
+                match self {
+                    $(Self::$phase($($arg),+) => InputEvent::$event { id, point, $($arg),+ },)*
+                    Self::Pinch(delta, phase) => InputEvent::Pinch { pointer: id, position: point, delta, phase },
+                    Self::Rotate(delta, phase) => InputEvent::Rotate { pointer: id, position: point, delta, phase },
+                    Self::DoubleTap => InputEvent::DoubleTap { pointer: id, position: point },
+                }
             }
         }
         impl InputEvent {
             fn pointer(&self) -> Option<PointerInput> {
-                match *self {
-                    $(Self::$event { id, point, $($arg),+ } => Some(PointerInput { id, point, phase: PointerPhase::$phase($($arg),+) }),)*
-                    _ => None,
-                }
+                Some(match *self {
+                    $(Self::$event { id, point, $($arg),+ } => PointerInput { id, point, phase: PointerPhase::$phase($($arg),+) },)*
+                    Self::Pinch { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Pinch(delta, phase) },
+                    Self::Rotate { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Rotate(delta, phase) },
+                    Self::DoubleTap { pointer, position } => PointerInput { id: pointer, point: position, phase: PointerPhase::DoubleTap },
+                    _ => return None,
+                })
             }
         }
     };
@@ -459,6 +487,7 @@ macro_rules! event_kinds {
 event_kinds! {
     Click => "click", DoubleClick => "double-click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
     PointerEnter => "pointer-enter", PointerLeave => "pointer-leave", Wheel => "wheel", ContextMenu => "context-menu",
+    Pinch => "pinch", Rotate => "rotate", DoubleTap => "double-tap",
     KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
     AnimationStart => "animation-start", AnimationCancel => "animation-cancel",
     AnimationEnd => "animation-end", TransitionEnd => "transition-end",
@@ -475,6 +504,11 @@ input_events! {
         TrackpadScroll => TrackpadScroll(delta: [f32; 2], modifiers: Modifiers, phase: ScrollPhase),
     }
     other {
+        /// Incremental magnification, positive when zooming in.
+        Pinch { pointer: PointerId, position: [f32; 2], delta: f64, phase: ScrollPhase },
+        /// Incremental rotation in degrees, positive counterclockwise.
+        Rotate { pointer: PointerId, position: [f32; 2], delta: f32, phase: ScrollPhase },
+        DoubleTap { pointer: PointerId, position: [f32; 2] },
         PointerLeave { id: PointerId },
         PointerCancel { id: PointerId },
         ExternalFileHover { paths: Vec<PathBuf>, point: [f32; 2] },
@@ -487,6 +521,8 @@ input_events! {
         ImePreedit { text: SmolStr, selection_utf16: Option<Utf16Range> },
         TextCommit(SmolStr),
         Navigate { direction: NavDirection, device: ActiveInputDevice, seat: SeatId },
+        /// Samples a normalized analog axis. Frame ticks coalesce left-stick updates into navigation.
+        GamepadAxis { seat: SeatId, axis: GamepadAxis, value: f32 },
         Confirm { device: ActiveInputDevice, seat: SeatId },
         Cancel { device: ActiveInputDevice, seat: SeatId },
     }
@@ -507,6 +543,7 @@ impl InputEvent {
     pub fn seat(&self) -> SeatId {
         match *self {
             Self::Navigate { seat, .. }
+            | Self::GamepadAxis { seat, .. }
             | Self::Confirm { seat, .. }
             | Self::Cancel { seat, .. } => seat,
             _ => SeatId::PRIMARY,
@@ -522,7 +559,7 @@ pub type DropAllowed<'a> =
 
 #[derive(Clone, Copy)]
 struct InputFilters<'a> {
-    drop: &'a DropAllowed<'a>,
+    drop: Option<&'a DropAllowed<'a>>,
     hit: Option<&'a HitFilter<'a>>,
     hover: HoverTracking,
 }
@@ -563,7 +600,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CaptureMode { Pointer, BoundEdit, ControllerEdit }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -573,7 +610,7 @@ records! {
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
-    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool, hit: Option<NodeId>, submenu_hover: Option<submenu::SubmenuHover> }
+    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool, hit: Option<NodeId>, corridor: Option<submenu::HoverCorridor> }
     #[derive(Default)]
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
@@ -585,13 +622,14 @@ records! {
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
         drag: Option<DragSession>, drag_completions: Option<Arc<drag::DragCompletions>>,
-        drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
+        drag_preview: Option<NodeId>, drag_over: Option<DropHit>, drag_pointer: Option<drag::DragPointer>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
         edits: edits::Edits, handlers: edits::Handlers,
         action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
         cue_origin: Option<(ChangeSource, SeatId)>,
         keyboard_platform: Option<ShortcutPlatform>,
+        gamepads: gamepad::Gamepads,
         dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
         context_points: SparseSecondaryMap<NodeId, (NodeId, u64, [f32; 2])>,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
@@ -984,6 +1022,7 @@ impl UiTree {
             || self.input.nodes.get(id).is_some_and(|node| node.owns_activation);
         pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
             if self.input.root == Some(id) { self.input.root = None; }
+            if self.has_gamepad_axis_state() { self.clear_gamepad_axes(id); }
             self.input.pointer_positions.retain(|pointer| pointer.root != id);
             self.input.gestures.remove_node(id);
             self.remove_tooltip(id);
@@ -1080,7 +1119,7 @@ impl UiTree {
         hover: HoverTracking,
     ) -> InputResponse {
         let filters = InputFilters {
-            drop: options.drop_allowed.unwrap_or(&|_, _, _, _, _| true),
+            drop: options.drop_allowed,
             hit: options.hit_filter,
             hover,
         };
@@ -1139,8 +1178,17 @@ impl UiTree {
                     }
                 }
                 InputEvent::PointerLeave { id } => {
+                    if let Some(capture) = self
+                        .input
+                        .captures
+                        .iter_mut()
+                        .find(|capture| capture.surface == root && capture.spec.id == id)
+                    {
+                        capture.point = None;
+                    }
                     self.forget_pointer_in(root, id);
                     if self.drag_surface() == Some(root) && self.pointer_drag(id).is_some() {
+                        self.input.drag_pointer = None;
                         self.set_drag_over(None);
                     }
                     InputResponse::default()
@@ -1154,6 +1202,9 @@ impl UiTree {
                     point: [x, y],
                 } => self.drop_external_files(root, [x, y], paths, filters.hit),
                 InputEvent::ExternalFileLeave => self.leave_external_files(root),
+                InputEvent::GamepadAxis { seat, axis, value } => {
+                    self.route_gamepad_axis(root, seat, axis, value)
+                }
                 event => self.dispatch_keys(root, event, &mut path),
             }
         };

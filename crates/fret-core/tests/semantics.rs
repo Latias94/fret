@@ -283,7 +283,7 @@ fn blur_commits_the_primary_editor_and_leaves_other_seats_focused() {
         .spawn_child(
             root,
             NodeKind::Text("a".into()),
-            NodeStyle::default().with(|style| style.focusable = true),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     tree.set_text_input(target, Some(TextEditConfig::default()));

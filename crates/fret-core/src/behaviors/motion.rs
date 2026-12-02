@@ -798,7 +798,9 @@ impl UiTree {
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
         pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
-            || self.has_submenu_hover_work()
+            || self.has_safe_corridor_work()
+            || self.has_edge_scroll_work()
+            || self.has_gamepad_work()
             || self.keymap_needs_frame()
             || self.has_text_effect_work()
             || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
@@ -1245,14 +1247,16 @@ impl UiTree {
         }
         self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
     }
-    /// Advances motion and shortcut timeouts, and reports ongoing work or frame changes.
+    /// Advances motion and input, and reports ongoing work or frame changes.
     #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
         let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
-        let mut busy = self.tick_scroll_motion(dt)
+        let mut busy = self.tick_gamepad_navigation()
+            | self.tick_scroll_motion(dt)
             | self.tick_layout_transitions(dt)
             | self.tick_text_selection_scroll(dt)
-            | self.tick_submenu_hovers(dt);
+            | self.tick_edge_scroll(dt)
+            | self.tick_safe_corridors(dt);
         let mut nodes = std::mem::take(&mut self.motion.nodes);
         let mut active = std::mem::take(&mut self.motion.active);
         let marker_after = self.motion.marker_after;

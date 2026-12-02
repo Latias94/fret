@@ -198,7 +198,7 @@ fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_pulls_them() {
     let button = tree.spawn(
         NodeKind::Text("Submit".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     let mut a11y = tree.subscribe_a11y();

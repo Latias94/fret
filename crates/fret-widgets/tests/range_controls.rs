@@ -266,7 +266,7 @@ fn vertical_slider_keyboard_precedes_spatial_focus_and_respects_the_keymap() {
         .spawn_child(
             ui.root,
             NodeKind::Box,
-            sized(24.0, 36.0).with(|style| style.focusable = true),
+            sized(24.0, 36.0).with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     ui.layout();

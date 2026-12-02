@@ -13,7 +13,7 @@ fn editor() -> HostedSurface {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("alpha beta".into()),
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));

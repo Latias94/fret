@@ -86,6 +86,8 @@ const PLAIN: Modifiers = Modifiers {
     ctrl: false,
     alt: false,
     meta: false,
+    caps_lock: false,
+    num_lock: false,
 };
 const SHIFT: Modifiers = Modifiers {
     shift: true,

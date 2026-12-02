@@ -66,7 +66,7 @@ fn single_line_controls_center_the_font_caps_in_32_and_36_pixel_boxes() {
                     style.width = Length::Px(90.0);
                     style.height = Length::Px(height);
                     style.padding = EdgeInsets::all(Length::Px(4.0));
-                    style.focusable = true;
+                    style.focus_mode = fret_core::FocusMode::All;
                 }),
             );
             if editor {
@@ -170,7 +170,7 @@ fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
                 style.inset.start = Length::Px(2.4);
                 style.inset.top = Length::Px(3.3);
                 style.padding = EdgeInsets::all(Length::Px(1.2));
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         );
         assert!(
@@ -503,7 +503,7 @@ fn active_preedit_tracks_ancestor_scroll_without_repainting_or_layout() {
             root,
             kind,
             NodeStyle::default().with(|s| {
-                s.focusable = true;
+                s.focus_mode = fret_core::FocusMode::All;
                 s.flex_shrink = 0.0;
                 s.height = Length::Px(height);
             }),
@@ -545,7 +545,7 @@ fn placeholder_is_muted_paint_and_never_becomes_draft_or_ime_text() {
         NodeKind::Text("".into()),
         NodeStyle::default().with(|s| {
             s.height = Length::Px(44.0);
-            s.focusable = true;
+            s.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_input(id, Some(Default::default()));
@@ -651,7 +651,7 @@ fn centered_multiline_editor_keeps_first_line_reachable_when_overflowing() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(120.0);
             style.height = Length::Px(32.0);
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     let mut config = fret_core::text::TextEditConfig::default();

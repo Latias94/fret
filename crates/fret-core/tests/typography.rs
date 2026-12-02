@@ -735,7 +735,7 @@ fn multiline_editor_still_paints_and_positions_the_caret_in_full_text() {
     let value = "AA AA AA";
     let node = text_node(&mut tree, value, 52.0);
     tree.node_mut(node)
-        .and_then(|mut node| node.edit_style(|style| style.focusable = true))
+        .and_then(|mut node| node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All))
         .unwrap();
     tree.set_text_input(
         node,
@@ -873,7 +873,7 @@ fn selectable_multiline_prose_keeps_visible_overflow_even_with_a_selection() {
             style.width = Length::Px(54.0);
             style.height = Length::Px(26.0);
             style.padding = EdgeInsets::all(Length::Px(4.0));
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_selectable(node, true);

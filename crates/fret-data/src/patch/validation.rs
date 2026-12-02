@@ -1076,6 +1076,7 @@ fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> boo
     use PropType::*;
     use ValueKind as K;
     actual == K::Null
+        || name == "focus-mode" && actual == K::Bool
         || match expected {
             Any => true,
             Bool => actual == K::Bool,
@@ -1117,7 +1118,10 @@ fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool
         return false;
     }
     match expected {
-        Enum(values) => value.as_str().is_some_and(|value| values.contains(&value)),
+        Enum(values) => {
+            name == "focus-mode" && value.as_bool().is_some()
+                || value.as_str().is_some_and(|value| values.contains(&value))
+        }
         Color | Value(ValueKind::Color) => value.as_color().is_some(),
         Length if super::style::is_layout_length(name) => true,
         Length | Value(ValueKind::Length) if name != "line-height" => value.length().is_some(),

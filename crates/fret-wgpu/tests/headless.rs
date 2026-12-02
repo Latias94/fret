@@ -140,7 +140,7 @@ fn finder_composes_role_label_key_and_test_id_across_public_descendants() {
             tree,
             parent,
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         );
         tree.set_click_action(id, Some(ActionId(1)));
@@ -405,7 +405,7 @@ fn a11y_invariants_detect_each_unredacted_secret_field_and_edit_action() {
         &mut ui.tree,
         root,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     ui.tree

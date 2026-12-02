@@ -756,7 +756,7 @@ impl Widgets {
             && (matches!(event, InputEvent::Confirm { .. }) && tree.input_activation() == Some(id)
                 || !in_edit
                     && response.target == Some(id)
-                    && matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Enter && !stroke.modifiers.shortcut()));
+                    && matches!(event, InputEvent::KeyDown { stroke, .. } if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut()));
         let Some(Control::Number(number, interaction)) = self.controls.get_mut(&id) else {
             return None;
         };

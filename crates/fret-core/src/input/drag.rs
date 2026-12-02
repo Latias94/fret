@@ -64,6 +64,21 @@ struct CompletedDrag {
     entity: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DragPointer {
+    pub(super) point: [f32; 2],
+    pub(super) hit: Option<NodeId>,
+    pub(super) needs_rehit: bool,
+    hit_filtered: bool,
+    drop_filtered: bool,
+}
+
+impl DragPointer {
+    pub(super) fn has_custom_policy(self) -> bool {
+        self.hit_filtered || self.drop_filtered
+    }
+}
+
 impl Default for DragPreview {
     fn default() -> Self {
         Self::node(None, Self::default_style())
@@ -448,7 +463,7 @@ impl UiTree {
                 .map_or(NodeKind::Box, NodeKind::Text)
         });
         style.pointer_filter = PointerFilter::IgnoreTree;
-        style.focusable = false;
+        style.focus_mode = crate::FocusMode::None;
         style.tab_index = None;
         let pixels = |length| match length {
             Length::Px(px) if px.is_finite() => px.max(0.0),
@@ -480,10 +495,13 @@ impl UiTree {
         self.input.drag_preview = Some(preview);
         self.input.drag = Some(drag);
         self.move_drag_preview(point);
+        self.input.drag_pointer =
+            Some(self.drag_pointer_at(root, point, DispatchOptions::default()));
         Ok(())
     }
     fn detach_drag(&mut self, suppress_release: bool) -> Option<DragSession> {
         let drag = self.input.drag.take()?;
+        self.input.drag_pointer = None;
         self.set_drag_over(None);
         if suppress_release {
             self.retire_button(drag.pointer, PointerButton::Primary);
@@ -675,6 +693,17 @@ impl UiTree {
         allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
     ) -> Option<DropHit> {
         let hit = self.layer_hit::<false>(root, point, filter).0?;
+        self.drop_target_from_hit(root, hit, point, kind, allowed)
+    }
+
+    fn drop_target_from_hit(
+        &self,
+        root: NodeId,
+        hit: NodeId,
+        point: [f32; 2],
+        kind: DragKindId,
+        allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
+    ) -> Option<DropHit> {
         let drop_hit = |id| {
             let target = self.drop_target(id)?;
             if !target.accepts.contains(&kind) || self.eligibility(id).is_disabled() {
@@ -738,23 +767,65 @@ impl UiTree {
             self.cancel_drag();
             return;
         }
-        let over = self.pick_drag_target(root, point, drag, options);
+        let position = self.drag_pointer_at(root, point, options);
+        let over = self.pick_drag_target(root, position, drag, options);
+        self.input.drag_pointer = Some(position);
         self.set_drag_over(over);
+    }
+
+    /// Refreshes a stationary drag after edge scrolling. Supply the current hit and drop policies.
+    /// If a previously used policy is missing, clears the highlight and leaves the pick pending.
+    pub fn reconcile_scrolled_drag_over(&mut self, options: DispatchOptions<'_>) {
+        let Some(position) = self
+            .input
+            .drag_pointer
+            .filter(|position| position.needs_rehit)
+        else {
+            return;
+        };
+        let Some((root, pointer)) = self
+            .drag_surface()
+            .zip(self.drag_session().map(DragSession::pointer))
+        else {
+            return;
+        };
+        if position.hit_filtered && options.hit_filter.is_none()
+            || position.drop_filtered && options.drop_allowed.is_none()
+        {
+            self.set_drag_over(None);
+            return;
+        }
+        self.reconcile_drag_over(root, pointer, position.point, options);
+    }
+
+    fn drag_pointer_at(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        options: DispatchOptions<'_>,
+    ) -> DragPointer {
+        DragPointer {
+            point,
+            hit: self.layer_hit::<false>(root, point, options.hit_filter).0,
+            needs_rehit: false,
+            hit_filtered: options.hit_filter.is_some(),
+            drop_filtered: options.drop_allowed.is_some(),
+        }
     }
 
     fn pick_drag_target(
         &self,
         root: NodeId,
-        point: [f32; 2],
+        position: DragPointer,
         drag: &DragSession,
         options: DispatchOptions<'_>,
     ) -> Option<DropHit> {
         let source = self.local_drag_source(drag);
-        self.drop_target_at(
+        self.drop_target_from_hit(
             root,
-            point,
+            position.hit?,
+            position.point,
             drag.payload.kind,
-            options.hit_filter,
             |target, zone, config| {
                 !source.is_some_and(|source| {
                     source == target
@@ -778,15 +849,12 @@ impl UiTree {
         let over = match phase {
             Move(_) | Up(PointerButton::Primary) => {
                 let source = self.local_drag_source(drag);
-                let hit = self.pick_drag_target(
-                    root,
-                    point,
-                    drag,
-                    DispatchOptions {
-                        hit_filter: filters.hit,
-                        drop_allowed: Some(filters.drop),
-                    },
-                );
+                let options = DispatchOptions {
+                    hit_filter: filters.hit,
+                    drop_allowed: filters.drop,
+                };
+                let position = self.drag_pointer_at(root, point, options);
+                let hit = self.pick_drag_target(root, position, drag, options);
                 if matches!(phase, Up(_)) {
                     let drag = self.detach_drag(false)?;
                     let surface = self.surface_origin(root);
@@ -815,6 +883,7 @@ impl UiTree {
                     }
                     self.finish_drag(drag, destination);
                 } else {
+                    self.input.drag_pointer = Some(position);
                     self.move_drag_preview(point);
                     self.set_drag_over(hit);
                 }

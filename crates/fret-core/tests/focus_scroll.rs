@@ -12,7 +12,7 @@ fn scroll_style() -> NodeStyle {
 }
 
 fn focus_style() -> NodeStyle {
-    NodeStyle::default().with(|style| style.focusable = true)
+    NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All)
 }
 
 fn boxed(tree: &mut UiTree, parent: Option<NodeId>, style: NodeStyle, bounds: Rect) -> NodeId {

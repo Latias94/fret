@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use accesskit_winit::Adapter;
 use fret_core::{
-    CursorIcon, ImePurpose, ImeQuery, SurfaceMapping, UiScalePolicy, UiScaleSnap, layout::Edges,
+    CursorIcon, ImePurpose, ImeQuery, LockOwner, SurfaceMapping, UiScalePolicy, UiScaleSnap,
+    layout::Edges,
 };
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Color, ColorTransfer, UiSurface};
@@ -61,11 +62,6 @@ records! {
             self.policy.resolve(self.pixels.map(|px| px as f32), self.dpi as f32, self.zoom as f32, self.snap,
                 safe_area.map(|edge| edge * self.dpi as f32))
         }
-    }
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub enum LockOwner {
-        #[default]
-        None, EngineFpsLook, EngineCameraOrbit, FretWidget,
     }
 }
 
@@ -380,6 +376,7 @@ records! {
         ime: ImeCache,
         pub(super) transfer_blur: bool,
         ui_cursor: CursorIcon,
+        lock_cursor_visible: bool,
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
@@ -412,6 +409,7 @@ impl NativeWindow {
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 transfer_blur: false,
                 ui_cursor: CursorIcon::Default,
+                lock_cursor_visible: true,
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
                 popup: None,
@@ -594,8 +592,12 @@ impl NativeWindow {
         if self.ui_cursor == icon {
             return false;
         }
-        self.window.set_cursor(cursor_icon(icon));
+        if let Some(cursor) = cursor_icon(icon) {
+            self.window.set_cursor(cursor);
+        }
         self.ui_cursor = icon;
+        self.window
+            .set_cursor_visible(self.lock_cursor_visible && icon != CursorIcon::None);
         true
     }
 
@@ -623,7 +625,11 @@ impl NativeWindow {
             owner,
             hide_widget_cursor,
             |mode| self.window.set_cursor_grab(mode).is_ok(),
-            |visible| self.window.set_cursor_visible(visible),
+            |visible| {
+                self.lock_cursor_visible = visible;
+                self.window
+                    .set_cursor_visible(visible && self.ui_cursor != CursorIcon::None);
+            },
         )
     }
 

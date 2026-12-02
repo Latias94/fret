@@ -131,7 +131,7 @@ fn deep_hit_and_tab_walk_on_a_small_native_stack() {
                     parent,
                     NodeKind::Box,
                     NodeStyle::default().with(|style| {
-                        style.focusable = true;
+                        style.focus_mode = fret_core::FocusMode::All;
                     }),
                 )
                 .unwrap();

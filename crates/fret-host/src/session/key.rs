@@ -26,6 +26,8 @@ impl NativeKey<'_> {
         modifiers: NativeModifiers,
         is_synthetic: bool,
     ) -> NativeKey<'_> {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        observe_lock_key(event, is_synthetic);
         NativeKey {
             key: &event.logical_key,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -89,8 +91,9 @@ impl NativeKey<'_> {
             });
         let modifiers = if alt_graph {
             Modifiers {
-                shift: mods.shift,
-                ..Modifiers::default()
+                ctrl: false,
+                alt: false,
+                ..mods
             }
         } else {
             mods
@@ -108,7 +111,23 @@ impl NativeKey<'_> {
             Key::Dead(_) => return,
             _ => {
                 let logical = key(self.key);
-                if modifiers.shortcut()
+                let numpad = self.physical_key.and_then(PhysicalKey::numpad_key);
+                if let Some(numpad) = numpad.filter(|_| {
+                    !matches!(
+                        logical,
+                        Some(
+                            KeyCode::Arrow(_)
+                                | KeyCode::Home
+                                | KeyCode::End
+                                | KeyCode::PageUp
+                                | KeyCode::PageDown
+                                | KeyCode::Insert
+                                | KeyCode::Delete
+                        )
+                    )
+                }) {
+                    numpad
+                } else if modifiers.shortcut()
                     && let Some(base) = plain
                 {
                     KeyCode::Character(base.into())
@@ -156,12 +175,79 @@ impl NativeKey<'_> {
 
 pub(super) fn input_modifiers(modifiers: NativeModifiers) -> Modifiers {
     let state = modifiers.state();
+    let [caps_lock, num_lock] = lock_keys();
     Modifiers {
         shift: state.shift_key(),
         ctrl: state.control_key(),
         alt: state.alt_key(),
         meta: state.super_key(),
+        caps_lock,
+        num_lock,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn lock_keys() -> [bool; 2] {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+    [
+        NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock),
+        false,
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn lock_keys() -> [bool; 2] {
+    [
+        winsafe::GetKeyState(winsafe::co::VK::CAPITAL).1,
+        winsafe::GetKeyState(winsafe::co::VK::NUMLOCK).1,
+    ]
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+thread_local! {
+    static LOCK_KEYS: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn lock_keys() -> [bool; 2] {
+    LOCK_KEYS.get()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn observe_lock_key(event: &KeyEvent, synthetic: bool) {
+    if synthetic || event.repeat || !event.state.is_pressed() {
+        return;
+    }
+    let index = match event.logical_key {
+        Key::Named(NamedKey::CapsLock) => 0,
+        Key::Named(NamedKey::NumLock) => 1,
+        _ => return,
+    };
+    let mut state = lock_keys();
+    state[index] = !state[index];
+    LOCK_KEYS.set(state);
+}
+
+/// Maps a button index from the standard Gamepad layout to a keymap key.
+/// Directional-pad input can be sent as `InputEvent::Navigate`.
+pub fn gamepad_button_key(index: u8) -> Option<KeyCode> {
+    use KeyCode::*;
+    [
+        GamepadSouth,
+        GamepadEast,
+        GamepadWest,
+        GamepadNorth,
+        GamepadL1,
+        GamepadR1,
+        GamepadL2,
+        GamepadR2,
+        GamepadSelect,
+        GamepadStart,
+        GamepadL3,
+        GamepadR3,
+    ]
+    .get(usize::from(index))
+    .cloned()
 }
 
 fn native_physical_key(key: winit::keyboard::PhysicalKey) -> Option<PhysicalKey> {
@@ -313,6 +399,12 @@ records! {
             NamedKey::Space => K::Space, NamedKey::Backspace => K::Backspace, NamedKey::Delete => K::Delete,
             NamedKey::Home => K::Home, NamedKey::End => K::End,
             NamedKey::PageUp => K::PageUp, NamedKey::PageDown => K::PageDown,
+            NamedKey::Insert => K::Insert, NamedKey::PrintScreen => K::PrintScreen,
+            NamedKey::MediaPlayPause => K::MediaPlayPause, NamedKey::MediaStop => K::MediaStop,
+            NamedKey::MediaTrackNext => K::MediaNext, NamedKey::MediaTrackPrevious => K::MediaPrev,
+            NamedKey::AudioVolumeUp => K::VolumeUp, NamedKey::AudioVolumeDown => K::VolumeDown,
+            NamedKey::AudioVolumeMute => K::VolumeMute,
+            NamedKey::CapsLock => K::CapsLock, NamedKey::NumLock => K::NumLock,
             NamedKey::ArrowUp => K::Arrow(Up), NamedKey::ArrowDown => K::Arrow(Down),
             NamedKey::ArrowLeft => K::Arrow(Left), NamedKey::ArrowRight => K::Arrow(Right),
             NamedKey::F1 => K::Function(1), NamedKey::F2 => K::Function(2), NamedKey::F3 => K::Function(3),
@@ -333,9 +425,124 @@ mod tests {
     use winit::keyboard::{KeyCode as K, PhysicalKey as W};
 
     #[test]
+    fn translates_extended_keys_and_preserves_reported_lock_state() {
+        for (logical, physical, expected) in [
+            (Key::Character("7".into()), K::Numpad7, KeyCode::Numpad7),
+            (Key::Character("+".into()), K::NumpadAdd, KeyCode::NumpadAdd),
+            (
+                Key::Named(NamedKey::Enter),
+                K::NumpadEnter,
+                KeyCode::NumpadEnter,
+            ),
+            (
+                Key::Named(NamedKey::CapsLock),
+                K::CapsLock,
+                KeyCode::CapsLock,
+            ),
+            (Key::Named(NamedKey::NumLock), K::NumLock, KeyCode::NumLock),
+            (Key::Named(NamedKey::Insert), K::Insert, KeyCode::Insert),
+            (
+                Key::Named(NamedKey::PrintScreen),
+                K::PrintScreen,
+                KeyCode::PrintScreen,
+            ),
+            (
+                Key::Named(NamedKey::MediaPlayPause),
+                K::MediaPlayPause,
+                KeyCode::MediaPlayPause,
+            ),
+            (
+                Key::Named(NamedKey::MediaStop),
+                K::MediaStop,
+                KeyCode::MediaStop,
+            ),
+            (
+                Key::Named(NamedKey::MediaTrackNext),
+                K::MediaTrackNext,
+                KeyCode::MediaNext,
+            ),
+            (
+                Key::Named(NamedKey::MediaTrackPrevious),
+                K::MediaTrackPrevious,
+                KeyCode::MediaPrev,
+            ),
+            (
+                Key::Named(NamedKey::AudioVolumeUp),
+                K::AudioVolumeUp,
+                KeyCode::VolumeUp,
+            ),
+            (
+                Key::Named(NamedKey::AudioVolumeDown),
+                K::AudioVolumeDown,
+                KeyCode::VolumeDown,
+            ),
+            (
+                Key::Named(NamedKey::AudioVolumeMute),
+                K::AudioVolumeMute,
+                KeyCode::VolumeMute,
+            ),
+        ] {
+            let modifiers = Modifiers {
+                caps_lock: true,
+                num_lock: true,
+                ..Default::default()
+            };
+            let physical_key = native_physical_key(W::Code(physical));
+            let mut received = None;
+            NativeKey {
+                key: &logical,
+                key_without_modifiers: None,
+                physical_key,
+                state: ElementState::Pressed,
+                repeat: false,
+                text: None,
+                modifiers,
+                right_alt: false,
+                is_synthetic: false,
+            }
+            .dispatch(|event| {
+                received = Some(event);
+                InputResponse::default()
+            });
+            assert_eq!(
+                received,
+                Some(InputEvent::KeyDown {
+                    stroke: KeyStroke {
+                        key: expected,
+                        modifiers,
+                        physical_key
+                    },
+                    repeat: false
+                })
+            );
+        }
+        let keys = [
+            KeyCode::GamepadSouth,
+            KeyCode::GamepadEast,
+            KeyCode::GamepadWest,
+            KeyCode::GamepadNorth,
+            KeyCode::GamepadL1,
+            KeyCode::GamepadR1,
+            KeyCode::GamepadL2,
+            KeyCode::GamepadR2,
+            KeyCode::GamepadSelect,
+            KeyCode::GamepadStart,
+            KeyCode::GamepadL3,
+            KeyCode::GamepadR3,
+        ];
+        for (button, expected) in (0..12).zip(keys) {
+            assert_eq!(gamepad_button_key(button), Some(expected));
+        }
+        assert_eq!(gamepad_button_key(12), None);
+    }
+
+    #[test]
     fn windows_and_linux_altgr_forms_insert_characters_into_the_editor() {
         let mut tree = UiTree::new();
-        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let node = tree.spawn(
+            NodeKind::Text("".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        );
         tree.set_text_input(node, Some(Default::default()));
         tree.set_focus(Some(node));
         let plain = Modifiers::default();
@@ -423,7 +630,10 @@ mod tests {
                     ),
                 };
                 let mut tree = UiTree::new();
-                let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+                let node = tree.spawn(
+                    NodeKind::Text("typed".into()),
+                    NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+                );
                 tree.set_text_input(node, Some(Default::default()));
                 tree.set_focus(Some(node));
                 tree.keymap_mut().bind(KeyBinding {
@@ -518,7 +728,10 @@ mod tests {
     #[test]
     fn macos_option_dead_keys_reach_the_editor_without_committing_the_accent() {
         let mut tree = UiTree::new();
-        let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+        let node = tree.spawn(
+            NodeKind::Text("typed".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        );
         tree.set_text_input(node, Some(Default::default()));
         tree.set_focus(Some(node));
         let option = Modifiers {

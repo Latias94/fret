@@ -825,7 +825,7 @@ impl Menu {
                     NodeKind::Text(label.clone())
                 },
                 NodeStyle::default().with(|style| {
-                    style.focusable = enabled;
+                    style.focus_mode = enabled.into();
                     style.flex_shrink = 0.0;
                     if separator {
                         style.height = Length::Px(1.0);
@@ -1096,6 +1096,7 @@ impl Menu {
         let popup = Layer::new(layer, LayerKind::Menu).with(|popup| {
             popup.anchor = Some(anchor);
             popup.parent_layer = parent;
+            popup.safe_corridor = true;
             popup.placement_target = Some(PlacementTarget::Anchor(anchor));
             popup.placement_size = level.placement_size;
             popup.placement = Some(Placement {
@@ -1354,7 +1355,9 @@ impl Menu {
 impl Row {
     fn available(&self, tree: &UiTree, parent: NodeId) -> bool {
         !matches!(self.kind, ItemKind::Separator)
-            && tree.style(self.node).is_some_and(|style| style.focusable)
+            && tree
+                .style(self.node)
+                .is_some_and(|style| style.focus_mode == fret_core::FocusMode::All)
             && routed_targets(tree, self.node)
                 .take_while(|&node| node == parent || tree.eligibility(node).is_focus_eligible())
                 .any(|node| node == parent)

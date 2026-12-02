@@ -44,7 +44,7 @@ fn field(tree: &mut UiTree, value: &str) -> NodeId {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(270.0);
             style.height = Length::Px(90.0);
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_input(
@@ -63,7 +63,7 @@ fn pointer_selection_uses_the_current_origin_after_an_ancestor_moves() {
         .spawn_child(
             root,
             NodeKind::Text("ABCD".into()),
-            NodeStyle::default().with(|style| style.focusable = true),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     tree.set_text_selectable(text, true);
@@ -101,7 +101,7 @@ fn read_only_text_can_drag_copy_and_autoscroll_until_release() {
                 NodeStyle::default().with(|style| {
                     style.width = Length::Px(48.0);
                     style.height = Length::Px(26.0);
-                    style.focusable = true;
+                    style.focus_mode = fret_core::FocusMode::All;
                 }),
             )
             .unwrap();
@@ -224,7 +224,10 @@ fn rich_prose_can_drag_and_copy_selection_without_entering_an_edit_session() {
         text: "rich prose".into(),
         ..Default::default()
     });
-    let root = tree.spawn(NodeKind::RichText(source.clone()), NodeStyle::default());
+    let root = tree.spawn(
+        NodeKind::RichText(source.clone()),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::Click),
+    );
     tree.set_text_selectable(root, true);
     let mut text = view(&mut tree);
     let start = at(&tree, root, 0, &mut text);
@@ -480,6 +483,7 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
             root,
             NodeKind::Text("Read this".into()),
             NodeStyle::default().with(|s| {
+                s.focus_mode = fret_core::FocusMode::Click;
                 s.height = Length::Px(25.0);
                 s.flex_shrink = 0.0;
             }),
@@ -492,7 +496,7 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
             NodeStyle::default().with(|s| {
                 s.height = Length::Px(120.0);
                 s.flex_shrink = 0.0;
-                s.focusable = true;
+                s.focus_mode = fret_core::FocusMode::All;
             }),
         )
         .unwrap();
@@ -592,7 +596,11 @@ fn shift_home_and_end_extend_text_before_scrolling_the_ancestor() {
                 NodeStyle::default().with(|style| {
                     style.width = Length::Px(260.0);
                     style.flex_shrink = 0.0;
-                    style.focusable = editing;
+                    style.focus_mode = if editing {
+                        fret_core::FocusMode::All
+                    } else {
+                        fret_core::FocusMode::Click
+                    };
                 }),
             )
             .unwrap();
@@ -669,7 +677,7 @@ fn visual_arrow_skips_an_internal_caret_in_a_styled_grapheme() {
             }],
             ..Default::default()
         })),
-        NodeStyle::default(),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::Click),
     );
     tree.set_text_selectable(root, true);
     assert!(tree.set_focus_in(root, root));

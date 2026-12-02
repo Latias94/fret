@@ -1,9 +1,71 @@
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
-use super::{KeyCode, KeyStroke, Modifiers, NavDirection, ShortcutStroke};
-use crate::UiTree;
+use super::{KeyStroke, Modifiers, NavDirection, ShortcutStroke};
+use crate::{UiTree, tree::records};
+
+macro_rules! named_keys {
+    ($($key:ident),+ $(,)?) => {
+        records! {
+            #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
+            pub enum KeyCode {
+                Character(SmolStr), Arrow(NavDirection), Function(u8), Dead(Option<char>), Unidentified,
+                $($key,)+
+            }
+        }
+
+        impl KeyCode {
+            /// Parses a canonical named key, ignoring ASCII case.
+            pub fn from_name(name: &str) -> Option<Self> {
+                $(if name.eq_ignore_ascii_case(stringify!($key)) { return Some(Self::$key); })+
+                None
+            }
+
+            fn name(&self) -> Option<&'static str> {
+                match self {
+                    $(Self::$key => Some(stringify!($key)),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+named_keys! {
+    Tab, Enter, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, ContextMenu,
+    Modifier, CapsLock, NumLock, Insert, PrintScreen,
+    Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
+    NumpadAdd, NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadDecimal, NumpadEnter,
+    MediaPlayPause, MediaStop, MediaNext, MediaPrev, VolumeUp, VolumeDown, VolumeMute,
+    GamepadSouth, GamepadEast, GamepadWest, GamepadNorth, GamepadL1, GamepadR1, GamepadL2, GamepadR2,
+    GamepadStart, GamepadSelect, GamepadL3, GamepadR3,
+}
+
+impl KeyCode {
+    pub fn is_modifier(&self) -> bool {
+        matches!(self, Self::Modifier | Self::CapsLock | Self::NumLock)
+    }
+
+    pub fn is_gamepad(&self) -> bool {
+        matches!(
+            self,
+            Self::GamepadSouth
+                | Self::GamepadEast
+                | Self::GamepadWest
+                | Self::GamepadNorth
+                | Self::GamepadL1
+                | Self::GamepadR1
+                | Self::GamepadL2
+                | Self::GamepadR2
+                | Self::GamepadStart
+                | Self::GamepadSelect
+                | Self::GamepadL3
+                | Self::GamepadR3
+        )
+    }
+}
 
 /// The keyboard conventions supplied by the host for this UI tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,13 +89,15 @@ impl ShortcutPlatform {
             ctrl: matches!(self, Self::Control),
             alt: false,
             meta: matches!(self, Self::MacOs),
+            caps_lock: false,
+            num_lock: false,
         }
     }
 
     pub fn is_primary(self, modifiers: Modifiers) -> bool {
         Modifiers {
             shift: false,
-            ..modifiers
+            ..modifiers.without_locks()
         } == self.primary_modifiers()
     }
 }
@@ -72,6 +136,29 @@ impl UiTree {
 pub struct PhysicalKey(pub u16);
 
 impl PhysicalKey {
+    pub fn numpad_key(self) -> Option<KeyCode> {
+        use KeyCode::*;
+        Some(match self.0 {
+            0x54 => NumpadDivide,
+            0x55 => NumpadMultiply,
+            0x56 => NumpadSubtract,
+            0x57 => NumpadAdd,
+            0x58 => NumpadEnter,
+            0x59 => Numpad1,
+            0x5a => Numpad2,
+            0x5b => Numpad3,
+            0x5c => Numpad4,
+            0x5d => Numpad5,
+            0x5e => Numpad6,
+            0x5f => Numpad7,
+            0x60 => Numpad8,
+            0x61 => Numpad9,
+            0x62 => Numpad0,
+            0x63 => NumpadDecimal,
+            _ => return None,
+        })
+    }
+
     pub const fn from_ascii(key: u8) -> Option<Self> {
         let usage = match key.to_ascii_lowercase() {
             b'a'..=b'z' => 0x04 + (key.to_ascii_lowercase() - b'a') as u16,
@@ -103,10 +190,18 @@ impl Modifiers {
         self.ctrl || self.alt || self.meta
     }
 
+    pub fn without_locks(self) -> Self {
+        Self {
+            caps_lock: false,
+            num_lock: false,
+            ..self
+        }
+    }
+
     pub fn primary(self) -> bool {
         Self {
             shift: false,
-            ..self
+            ..self.without_locks()
         } == Self::PRIMARY
     }
 }
@@ -154,12 +249,20 @@ impl KeyStroke {
     }
 
     pub(super) fn matches(&self, event: &Self) -> bool {
-        self.modifiers == event.modifiers && self.matches_key(event)
+        self.modifiers.without_locks() == event.modifiers.without_locks() && self.matches_key(event)
     }
 
     fn matches_key(&self, event: &Self) -> bool {
         if let Some(physical) = self.physical_key {
             return event.physical_key == Some(physical);
+        }
+        if event
+            .physical_key
+            .and_then(PhysicalKey::numpad_key)
+            .as_ref()
+            == Some(&self.key)
+        {
+            return true;
         }
         match (&self.key, &event.key) {
             (KeyCode::Character(a), KeyCode::Character(b)) => {
@@ -187,7 +290,8 @@ impl ShortcutStroke {
     }
 
     pub(super) fn matches(&self, platform: ShortcutPlatform, event: &KeyStroke) -> bool {
-        self.modifiers_for(platform) == event.modifiers && self.stroke.matches_key(event)
+        self.modifiers_for(platform).without_locks() == event.modifiers.without_locks()
+            && self.stroke.matches_key(event)
     }
 
     pub(super) fn modifiers_for(&self, platform: ShortcutPlatform) -> Modifiers {
@@ -245,20 +349,14 @@ pub(super) fn shortcut_label(
                 KeyCode::Arrow(NavDirection::Down) => "↓",
                 KeyCode::Arrow(NavDirection::Left) => "←",
                 KeyCode::Arrow(NavDirection::Right) => "→",
-                KeyCode::Tab => "Tab",
-                KeyCode::Enter => "Enter",
+                KeyCode::Arrow(NavDirection::UpLeft) => "↖",
+                KeyCode::Arrow(NavDirection::UpRight) => "↗",
+                KeyCode::Arrow(NavDirection::DownLeft) => "↙",
+                KeyCode::Arrow(NavDirection::DownRight) => "↘",
                 KeyCode::Escape => "Esc",
-                KeyCode::Space => "Space",
-                KeyCode::Backspace => "Backspace",
-                KeyCode::Delete => "Delete",
-                KeyCode::Home => "Home",
-                KeyCode::End => "End",
-                KeyCode::PageUp => "PageUp",
-                KeyCode::PageDown => "PageDown",
                 KeyCode::ContextMenu => "Menu",
-                KeyCode::Modifier => "Modifier",
                 KeyCode::Dead(None) => "Dead key",
-                _ => "Unknown key",
+                _ => key.name().unwrap_or("Unknown key"),
             }),
         }
     }

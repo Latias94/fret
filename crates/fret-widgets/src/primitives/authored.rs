@@ -474,7 +474,7 @@ impl Widgets {
                 } else {
                     let _ = tree.node_mut(id).and_then(|mut node| {
                         node.set_kind(NodeKind::Text(SmolStr::default()))?;
-                        node.edit_style(|style| style.focusable = true)
+                        node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
                     });
                     tree.set_text_input(id, None);
                     if self
@@ -686,9 +686,9 @@ impl Widgets {
                 let pinned_viewport = mount.part(root) == Some("viewport")
                     && tree.parent(root).and_then(|parent| mount.tag(parent)) == Some("scroll_bar");
                 if !pinned_viewport && mount.active_prop(store, root, "focusable").is_none() {
-                    let _ = tree
-                        .node_mut(root)
-                        .and_then(|mut node| node.edit_style(|style| style.focusable = true));
+                    let _ = tree.node_mut(root).and_then(|mut node| {
+                        node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+                    });
                 }
             }
             WidgetKind::Button | WidgetKind::Viewport => {}
@@ -1103,7 +1103,7 @@ fn attach_range(
 pub(super) fn attach_focusable(tree: &mut UiTree, id: NodeId, keys: ControlKeys) {
     let _ = tree
         .node_mut(id)
-        .and_then(|mut node| node.edit_style(|style| style.focusable = true));
+        .and_then(|mut node| node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All));
     tree.set_control_activation(id, true);
     tree.set_control_keys(id, keys);
 }

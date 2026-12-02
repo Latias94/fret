@@ -19,7 +19,7 @@ use crate::{
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum LayerKind { Persistent, Popover, Menu, Modal, Tooltip, }
+    pub enum LayerKind { Persistent, Popover, HoverCard, Menu, Modal, Tooltip, }
     #[derive(Clone, Copy, PartialEq)]
     #[non_exhaustive]
     pub struct Layer {
@@ -27,6 +27,8 @@ records! {
         pub parent_layer: Option<NodeId>, pub placement: Option<Placement>,
         pub placement_target: Option<PlacementTarget>, pub placement_size: PlacementSize,
         pub hide_when_detached: bool, pub occlude: bool,
+        /// Preserves anchor hover while the pointer travels toward this anchored layer.
+        pub safe_corridor: bool,
         pub scrim_color: Color, pub backdrop_blur: f32,
         pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
         pub click_through_dismiss: bool,
@@ -77,6 +79,7 @@ struct ReturnFocus {
 struct LayerRecovery {
     fallback_surface: NodeId,
     focus: ReturnFocus,
+    scope_return: Option<NodeId>,
 }
 
 type LayerRecoveries = SmallVec<[LayerRecovery; 1]>;
@@ -93,6 +96,7 @@ impl Layer {
             placement_size: PlacementSize::empty(),
             hide_when_detached: false,
             occlude: kind != LayerKind::Tooltip,
+            safe_corridor: false,
             scrim_color: Color::TRANSPARENT,
             backdrop_blur: 0.0,
             dismiss_on_escape: false,
@@ -118,7 +122,7 @@ impl Layer {
         Some((target, self.placement.unwrap_or_default()))
     }
 
-    fn placement_anchor(self) -> Option<NodeId> {
+    pub(crate) fn placement_anchor(self) -> Option<NodeId> {
         match self.placement_target {
             Some(PlacementTarget::Anchor(anchor)) => Some(anchor),
             _ => self.anchor,
@@ -133,6 +137,7 @@ impl Layer {
 impl LayerKind {
     accessors! {
         pub(crate) fn traps_focus(self) -> bool = matches!(self, Self::Menu | Self::Modal);
+        pub(crate) fn is_popover(self) -> bool = matches!(self, Self::Popover | Self::HoverCard);
         fn paint_rank(self) -> u8 = match self { Self::Tooltip => 2, Self::Persistent => 1, _ => 0 };
     }
 }
@@ -319,7 +324,7 @@ impl UiTree {
         if trapping || layer.block_shortcuts {
             self.cancel_key_chord(surface);
         }
-        if (trapping || layer.kind == LayerKind::Popover) && self.is_available(id) {
+        if (trapping || layer.kind.is_popover()) && self.is_available(id) {
             for seat in seats {
                 let focused = layer
                     .initial_focus
@@ -333,7 +338,7 @@ impl UiTree {
                             )
                     })
                     .or_else(|| {
-                        matches!(layer.kind, LayerKind::Modal | LayerKind::Popover)
+                        (layer.kind == LayerKind::Modal || layer.kind.is_popover())
                             .then(|| self.autofocus_in(surface, id, seat))
                             .flatten()
                     })
@@ -364,7 +369,7 @@ impl UiTree {
             return;
         };
         let surface = entry.surface;
-        if entry.layer.kind != LayerKind::Popover
+        if !entry.layer.kind.is_popover()
             || self
                 .top_interactive_overlay(surface)
                 .map(|layer| layer.root)
@@ -499,12 +504,17 @@ impl UiTree {
         }
         let affected: SmallVec<[_; 1]> = self
             .focus_seats()
-            .filter(|&seat| {
-                let focused = self.focused_in(root, seat).is_some();
+            .filter_map(|seat| {
+                let focused = self.focused_in(root, seat);
                 let idle_in_scope = blocking
                     && self.focused_for_seat(seat).is_none()
                     && self.focus_surface(seat) == Some(surface);
-                focused || idle_in_scope
+                (focused.is_some() || idle_in_scope).then(|| {
+                    let target = self
+                        .scope_return_targets(focused.unwrap_or(root), root)
+                        .find(|&target| !self.is_within(target, root));
+                    (seat, target)
+                })
             })
             .collect();
         let OpenLayer {
@@ -552,6 +562,7 @@ impl UiTree {
             if self.is_within(recovery.fallback_surface, root) || displaced(self, recovery.focus) {
                 recovery.fallback_surface = surface;
                 recovery.focus = return_to(recovery.focus.seat);
+                recovery.scope_return = self.focus_scope(root).and_then(|scope| scope.return_focus);
             }
         }
         // A modal on an ancestor surface can hold a return address into this layer.
@@ -568,10 +579,11 @@ impl UiTree {
             surface,
             editing,
         });
-        for seat in affected {
+        for (seat, scope_return) in affected {
             let recovery = LayerRecovery {
                 fallback_surface: surface,
                 focus: return_to(seat),
+                scope_return,
             };
             if let Some(previous) = recoveries.iter_mut().find(|old| old.focus.seat == seat) {
                 *previous = recovery;
@@ -596,6 +608,13 @@ impl UiTree {
                 target,
             } = recovery.focus;
             let fallback = recovery.fallback_surface;
+            if let Some(id) = recovery
+                .scope_return
+                .filter(|&id| self.is_restorable_focus(fallback, seat, id, &|id| allowed(self, id)))
+                && self.focus_in(fallback, seat, Some(id), FocusCause::Restored)
+            {
+                continue;
+            }
             let surface = surface.unwrap_or(fallback);
             if let Some(id) = target
                 .filter(|&id| self.is_restorable_focus(surface, seat, id, &|id| allowed(self, id)))
@@ -661,6 +680,9 @@ impl UiTree {
                     recoveries.push(LayerRecovery {
                         fallback_surface: surface,
                         focus,
+                        scope_return: self
+                            .scope_return_targets(focused.unwrap_or(root), root)
+                            .find(|&target| !inside(self, target)),
                     });
                 }
             }
@@ -828,7 +850,7 @@ impl UiTree {
             .interactive_layers(surface)
             .rev()
             .filter(|layer| {
-                matches!(layer.kind, LayerKind::Menu | LayerKind::Popover) && layer.dismiss_on_blur
+                (layer.kind == LayerKind::Menu || layer.kind.is_popover()) && layer.dismiss_on_blur
             })
             .collect();
         for layer in layers {

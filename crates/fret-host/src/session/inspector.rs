@@ -63,7 +63,7 @@ impl HostedSurface {
         if enabled
             && matches!(event,
                 InputEvent::KeyDown { stroke, .. } | InputEvent::KeyUp { stroke }
-                    if stroke.key == KeyCode::Function(12) && stroke.modifiers == Modifiers::default())
+                    if stroke.key == KeyCode::Function(12) && stroke.modifiers.without_locks() == Modifiers::default())
         {
             if matches!(event, InputEvent::KeyDown { repeat: false, .. }) {
                 if self.inspector.is_some() {

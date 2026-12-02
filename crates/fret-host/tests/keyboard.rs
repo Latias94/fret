@@ -19,7 +19,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     let root = tree.spawn(
         NodeKind::Text("".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     let mut widgets = Widgets::default();
@@ -292,6 +292,11 @@ fn native_context_menu_and_shift_f10_open_at_the_visible_focused_edge() {
             .and_then(|mut node| node.set_bounds(bounds))
             .unwrap();
     }
+    assert!(!tree.set_focus_in(root, target));
+    tree.node_mut(target)
+        .unwrap()
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+        .unwrap();
     assert!(tree.set_focus_in(root, target));
     tree.set_event_actions(root, &[(EventKind::ContextMenu, ActionId(5))]);
     let mut press = |name, shift, repeat| {

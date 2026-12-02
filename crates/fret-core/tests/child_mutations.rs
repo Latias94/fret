@@ -20,7 +20,7 @@ fn spawn_child_appends_authored_content_and_inherits_parent_state() {
         .spawn_child(
             parent,
             NodeKind::Box,
-            NodeStyle::default().with(|style| style.focusable = true),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     assert!(tree.set_focus_in(parent, sibling));
@@ -142,7 +142,7 @@ fn remove_children_recovers_focus_once_outside_the_entire_batch() {
     let parent = tree
         .spawn_child(root, NodeKind::Box, NodeStyle::default())
         .unwrap();
-    let focusable = NodeStyle::default().with(|style| style.focusable = true);
+    let focusable = NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All);
     let first = tree
         .spawn_child(parent, NodeKind::Text("first".into()), focusable.clone())
         .unwrap();

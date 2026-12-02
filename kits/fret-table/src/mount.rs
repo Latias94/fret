@@ -358,9 +358,10 @@ impl MountedTable {
                 }
                 tree.node_mut(node)?.set_semantics(Some(sem))?;
                 let style = tree.style(node).ok_or(TreeError::MissingNode)?;
-                if !style.focusable {
-                    tree.node_mut(node)?
-                        .set_style(style.with(|style| style.focusable = true))?;
+                if style.focus_mode == fret_core::FocusMode::None {
+                    tree.node_mut(node)?.set_style(
+                        style.with(|style| style.focus_mode = fret_core::FocusMode::All),
+                    )?;
                 }
             }
             if let TableRowKey::Data(row) = &row.row.key {

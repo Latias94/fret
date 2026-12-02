@@ -18,6 +18,7 @@ pub struct Tooltip {
     pub dwell_seconds: f32,
     pub jitter: f32,
     pub placement: Placement,
+    pub interactive: bool,
 }
 
 impl Tooltip {
@@ -26,6 +27,7 @@ impl Tooltip {
             content,
             dwell_seconds: 0.45,
             jitter: 5.0,
+            interactive: false,
             placement: Placement {
                 gap: 8.0,
                 margin: 4.0,
@@ -390,7 +392,8 @@ impl UiTree {
             layer.anchor = Some(anchor);
             layer.placement_target = Some(PlacementTarget::Anchor(anchor));
             layer.placement = Some(spec.placement);
-            layer.occlude = false;
+            layer.occlude = spec.interactive;
+            layer.safe_corridor = spec.interactive;
             layer.hide_when_detached = true;
             layer.hide_on_close = true;
         });
@@ -615,6 +618,9 @@ impl UiTree {
     }
 
     fn tooltip_bridge_contains(&self, root: NodeId, shown: Shown, pointer: PointerId) -> bool {
+        if self.tooltips.providers[&shown.anchor].spec.interactive {
+            return self.pointer_hits_layer(root, pointer, shown.content);
+        }
         if self.active_input_device() != pointer.device()
             || !self.window_has_focus(root)
             || !self.can_interact_in(root, shown.anchor, Interaction::Pointer)

@@ -508,12 +508,9 @@ impl Widgets {
             if needs_rehit || has_policy {
                 // Each callback is borrowed for a pick. An embedding host can supply
                 // the current policies for layout-driven re-picks as well as pointer events.
+                let policy = self.drop_policy(options);
                 let allowed = |tree: &UiTree, source, target, payload: &DragPayload, zone| {
-                    (!custom_policy || has_policy)
-                        && self.tree_drop_allowed(tree, source, target, payload, zone)
-                        && options
-                            .drop_allowed
-                            .is_none_or(|allow| allow(tree, source, target, payload, zone))
+                    (!custom_policy || has_policy) && policy(tree, source, target, payload, zone)
                 };
                 tree.reconcile_drag_over(
                     tree.interaction_root(root),

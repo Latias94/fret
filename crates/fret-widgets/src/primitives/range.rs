@@ -354,7 +354,7 @@ impl RangeControl {
                 FlexDirection::Row
             };
             style.flex_wrap = FlexWrap::NoWrap;
-            style.focusable = false;
+            style.focus_mode = fret_core::FocusMode::None;
             style.tab_index = None;
         })?;
         let ratio = finite(config.ratio, 0.5).clamp(0.0, 1.0);
@@ -394,7 +394,7 @@ impl RangeControl {
             style.position = Position::Relative;
             style.flex_grow = 0.0;
             style.flex_shrink = 0.0;
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
             let size = axis_length_mut(style, config.orientation);
             if *size == Length::Auto {
                 *size = Length::Px(6.0);
@@ -476,7 +476,7 @@ impl RangeControl {
         )?;
         if let Some(viewport) = viewport {
             tree.node_mut(id)?.edit_style(|style| {
-                style.focusable = false;
+                style.focus_mode = fret_core::FocusMode::None;
                 style.tab_index = None;
             })?;
             tree.node_mut(parts.track)?.edit_style(|style| {
@@ -1239,7 +1239,7 @@ impl Track {
         tree.set_control_activation(focus, true);
         tree.set_touch_drag(focus, true);
         let non_focusable = |style: &mut NodeStyle| {
-            style.focusable = false;
+            style.focus_mode = fret_core::FocusMode::None;
             style.tab_index = None;
         };
         tree.node_mut(node)?.edit_style(non_focusable)?;
@@ -1256,7 +1256,7 @@ impl Track {
         }
         if focus == id {
             tree.node_mut(id)?
-                .edit_style(|style| style.focusable = true)?;
+                .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)?;
         }
         Ok(track)
     }
@@ -1339,12 +1339,14 @@ impl Track {
             PointerFilter::IgnoreTree
         };
         if tree.style(self.node).is_some_and(|style| {
-            style.opacity != opacity || style.focusable != adjustable || style.pointer_filter != hit
+            style.opacity != opacity
+                || style.focus_mode != adjustable.into()
+                || style.pointer_filter != hit
         }) {
             let _ = tree.node_mut(self.node).and_then(|mut node| {
                 node.edit_style(|style| {
                     style.opacity = opacity;
-                    style.focusable = adjustable;
+                    style.focus_mode = adjustable.into();
                     style.pointer_filter = hit;
                 })
             });

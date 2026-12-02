@@ -135,7 +135,8 @@ fn authored_pointer_filters_preserve_passive_hud_passthrough() {
         PointerPhase::Down(PointerButton::Middle),
         PointerPhase::Up(PointerButton::Middle),
     ] {
-        for (y, consumed) in [(5.0, false), (25.0, true), (45.0, false), (65.0, false)] {
+        let stop = !matches!(phase, PointerPhase::Wheel(..));
+        for (y, consumed) in [(5.0, false), (25.0, stop), (45.0, false), (65.0, false)] {
             let event = phase.at(PointerId::Mouse, [5.0, y]);
             assert_eq!(
                 tree.dispatch(hud, event, Default::default()).consumed,
@@ -647,4 +648,48 @@ fn reactive_quad_shorthands_keep_later_longhand_overrides() {
     assert!(store.set_typed(shadows, "0 5px #0008, inset 0 1px #00ff00".into()));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_style(&tree, 5.0, Color::from_srgb8(0, 0, 0, 35), Color::WHITE);
+}
+#[test]
+fn authored_cursor_keeps_hidden_distinct_from_unset() {
+    use fret_core::CursorIcon;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let icons = [
+        ("none", CursorIcon::None),
+        ("wait", CursorIcon::Wait),
+        ("progress", CursorIcon::Progress),
+        ("help", CursorIcon::Help),
+        ("cell", CursorIcon::Cell),
+        ("zoom-in", CursorIcon::ZoomIn),
+        ("zoom-out", CursorIcon::ZoomOut),
+        ("alias", CursorIcon::Alias),
+        ("copy", CursorIcon::Copy),
+        ("no-drop", CursorIcon::NoDrop),
+        ("context-menu", CursorIcon::ContextMenu),
+        ("all-scroll", CursorIcon::AllScroll),
+        ("nwse-resize", CursorIcon::NwseResize),
+        ("nesw-resize", CursorIcon::NeswResize),
+        ("nw-resize", CursorIcon::NwResize),
+        ("ne-resize", CursorIcon::NeResize),
+        ("sw-resize", CursorIcon::SwResize),
+        ("se-resize", CursorIcon::SeResize),
+        ("n-resize", CursorIcon::NResize),
+        ("s-resize", CursorIcon::SResize),
+        ("e-resize", CursorIcon::EResize),
+        ("w-resize", CursorIcon::WResize),
+    ];
+    let mut source = String::from("template Main {\n box;\n");
+    for (name, _) in icons {
+        source.push_str(&format!("box cursor=\"{name}\";\n"));
+    }
+    source.push('}');
+    let blueprint = parse_blueprint(&source).unwrap();
+    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let (unset, authored) = tree.children(mounted.root()).split_first().unwrap();
+    assert_eq!(tree.style(*unset).unwrap().cursor, None);
+    assert_eq!(authored.len(), icons.len());
+    for (&node, (name, icon)) in authored.iter().zip(icons) {
+        assert_eq!(tree.style(node).unwrap().cursor, Some(icon), "{name}");
+    }
 }

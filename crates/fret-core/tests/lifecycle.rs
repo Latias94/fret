@@ -22,12 +22,16 @@ fn editing_overlay(
         .spawn_child(
             surface,
             NodeKind::Box,
-            NodeStyle::default().with(|style| style.focusable = true),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree
-        .spawn_child(modal, NodeKind::Text("a".into()), NodeStyle::default())
+        .spawn_child(
+            modal,
+            NodeKind::Text("a".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     tree.set_text_input(editor, Some(TextEditConfig::default()));
     tree.set_write_bindings(
@@ -163,7 +167,11 @@ fn window_blur_retires_preedit_but_keeps_the_focused_editor_session() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree
-        .spawn_child(root, NodeKind::Text("base".into()), NodeStyle::default())
+        .spawn_child(
+            root,
+            NodeKind::Text("base".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     tree.set_text_input(editor, Some(TextEditConfig::default()));
     let other = SeatId(1);
@@ -243,7 +251,7 @@ fn reparent_into_read_only_cancels_an_edit_capture_but_preserves_focus_and_selec
         .spawn_child(
             surface,
             NodeKind::Text("original".into()),
-            NodeStyle::default(),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     tree.set_text_input(editor, Some(TextEditConfig::default()));

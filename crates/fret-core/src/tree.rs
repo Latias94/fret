@@ -81,12 +81,19 @@ const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum FocusMode {
+        #[default] None, Click, All, Accessibility,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
     pub enum PointerFilter {
         #[default] Pass,
         IgnoreSelf,
         IgnoreTree,
-        /// Handles pointer input and prevents it from bubbling to outer nodes.
+        /// Stops non-scroll pointer input from bubbling to outer nodes.
         Stop,
+        /// Stops wheel and trackpad input from bubbling to outer nodes.
+        StopScroll,
     }
     #[derive(Clone, PartialEq)]
     /// Compact node kind distinguishing rendering and interaction semantics.
@@ -101,6 +108,12 @@ records! {
         /// An insertion point for caller-owned draws in the active render pass.
         RenderSlot { id: u32 },
         Custom { material: MaterialId, vertex_count: u32 },
+    }
+}
+
+impl From<bool> for FocusMode {
+    fn from(focusable: bool) -> Self {
+        if focusable { Self::All } else { Self::None }
     }
 }
 

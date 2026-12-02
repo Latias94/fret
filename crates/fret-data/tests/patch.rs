@@ -269,7 +269,7 @@ fn keyed_flow_and_slot_projection_preserve_identity_after_reorder() {
         template "Main" {
             if "{visible}" {
                 for item="row" in="{rows}" key="id" {
-                    use "Card" row="shadow" { slot "title" { text id=title value="{row.label}"; } }
+                    use "Card" row="shadow" { slot "title" { text id=title value="{row.label}" focusable=#true; } }
                 }
             }
         }
@@ -848,7 +848,7 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
         style ".btn:hover" { width 24; padding 8; }
         style ".btn:focus" { height 16; }
         style ".btn" { padding-top 2; padding-left 3; }
-        template Main { scroll_view class=btn margin-start="safe-start" inset-end="safe-end"; }
+        template Main { scroll_view class=btn focusable=#true margin-start="safe-start" inset-end="safe-end"; }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -2656,7 +2656,7 @@ fn cancelling_a_live_text_session_never_targets_the_replacement_binding() {
     let fallback = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, fallback).unwrap();

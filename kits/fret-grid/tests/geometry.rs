@@ -70,6 +70,11 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
     let key = GridSlot::Item("3".into());
     let stable = grid.node(&key).unwrap();
+    let style = tree
+        .style(stable)
+        .unwrap()
+        .with(|style| style.focus_mode = fret_core::FocusMode::All);
+    tree.node_mut(stable).unwrap().set_style(style).unwrap();
     tree.set_focus(Some(stable));
 
     grid.set_viewport([79.0, 40.0]).unwrap();
@@ -437,7 +442,7 @@ fn selection_uses_dispatched_clicks_and_arrows_without_realizing_the_range() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(80.0);
             style.height = Length::Px(20.0);
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
             style.overflow_x = Overflow::Clip;
             style.overflow_y = Overflow::Clip;
         }),

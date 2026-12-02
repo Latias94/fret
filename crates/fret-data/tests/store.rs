@@ -261,7 +261,10 @@ fn pre_applied_selectors_compare_against_the_seeded_selection() {
             ..FlushStats::default()
         }
     );
-    assert!(tree.style(node).unwrap().focusable);
+    assert_eq!(
+        tree.style(node).unwrap().focus_mode,
+        fret_core::FocusMode::All
+    );
 }
 
 #[test]
@@ -297,7 +300,10 @@ fn replacing_an_unsorted_binding_list_keeps_pending_work_and_uses_the_last_dupli
     );
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(tree.kind(node), Some(&NodeKind::Text("updated".into())));
-    assert!(tree.style(node).unwrap().focusable);
+    assert_eq!(
+        tree.style(node).unwrap().focus_mode,
+        fret_core::FocusMode::All
+    );
 
     assert!(store.set(discarded, "still unrelated".into()));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
@@ -330,7 +336,7 @@ fn selector_work_is_bucketed_per_tree_and_removable_with_pending_work() {
     let selection = |tree: &UiTree| {
         hud_nodes
             .iter()
-            .position(|&id| tree.style(id).unwrap().focusable)
+            .position(|&id| tree.style(id).unwrap().focus_mode == fret_core::FocusMode::All)
     };
 
     let _ = store.set_typed(selected, 2);

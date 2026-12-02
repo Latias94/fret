@@ -479,7 +479,7 @@ impl Field {
             let node = tree.spawn_child(
                 row,
                 NodeKind::Text(display(value)),
-                NodeStyle::default().with(|style| style.focusable = true),
+                NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
             )?;
             tree.set_pseudo_state(node, PseudoState::READ_ONLY, true);
             tree.set_text_selectable(node, true);

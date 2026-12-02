@@ -111,7 +111,7 @@ impl TabPage {
     fn init_header(&self, tree: &mut UiTree, orientation: Orientation) -> Result<(), TreeError> {
         let header = self.parts.header;
         tree.node_mut(header)?
-            .edit_style(|style| style.focusable = true)?;
+            .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)?;
         tree.set_control_activation(header, true);
         let mut keys = ControlKeys::EDGES
             | ControlKeys::PAGE
@@ -125,7 +125,7 @@ impl TabPage {
             tree.set_control_activation(close, self.closable);
             if self.closable {
                 tree.node_mut(close)?
-                    .edit_style(|style| style.focusable = true)?;
+                    .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)?;
                 edit_semantics(tree, close, SemanticsRole::Button, |semantic| {
                     semantic.actions.insert(SemanticsActions::ACTIVATE);
                 });

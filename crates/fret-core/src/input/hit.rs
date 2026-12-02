@@ -1,4 +1,3 @@
-use super::{PointerId, submenu::SubmenuHover};
 use crate::{NodeId, UiTree, semantics::SemanticsFlags, spatial::TransformSpace, tree::accessors};
 use fret_render::Rect;
 use smallvec::SmallVec;
@@ -7,45 +6,6 @@ use smallvec::SmallVec;
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
 
 impl UiTree {
-    pub(super) fn submenu_hover(
-        &mut self,
-        root: NodeId,
-        id: PointerId,
-        from: Option<[f32; 2]>,
-        point: [f32; 2],
-        hit: Option<NodeId>,
-    ) -> Option<NodeId> {
-        let index = self
-            .input
-            .pointer_positions
-            .iter()
-            .position(|p| p.root == root && p.id == id)?;
-        let position = self.input.pointer_positions[index];
-        self.input.pointer_positions[index].submenu_hover = None;
-        let (layer, anchor, menu, side) = self.submenu_corridor(root, hit)?;
-        let from = from?;
-        let mut hover = position
-            .submenu_hover
-            .filter(|hover| hover.layer == layer && hover.is_active())
-            .or_else(|| {
-                let over_anchor = if position.filtered {
-                    self.input
-                        .hovers
-                        .iter()
-                        .any(|(pointer, path)| *pointer == id && path.contains(&anchor))
-                } else {
-                    self.visible_anchor_bounds(root, anchor)
-                        .is_some_and(|bounds| bounds.contains(from[0], from[1]))
-                };
-                over_anchor.then(|| SubmenuHover::new(layer, from))
-            })?;
-        if !hover.advance(menu, side, from, point, hit) {
-            return None;
-        }
-        self.input.pointer_positions[index].submenu_hover = Some(hover);
-        Some(anchor)
-    }
-
     accessors! {
         /// Hit-tests the tree and its layers in reverse paint order.
         pub fn hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.hit_test_with(root, point, None);
@@ -69,7 +29,12 @@ impl UiTree {
         {
             return (None, None);
         }
-        let hit = |id| self.hit_branch::<INSPECT>(id, point, filter);
+        let scope = if INSPECT {
+            None
+        } else {
+            self.pointer_scope(root)
+        };
+        let hit = |id| self.hit_branch_in::<INSPECT>(id, point, filter, scope);
         let modal = if INSPECT {
             None
         } else {
@@ -99,7 +64,7 @@ impl UiTree {
                 menu_group = self.layers().menu_group(layer.root);
             }
             if let Some(target) = hit(layer.root) {
-                return (Some(target), shield.or(modal));
+                return (Some(target), shield.or(modal).or(scope));
             }
             if shield.is_some() && menu_group.is_none() {
                 break;
@@ -108,7 +73,7 @@ impl UiTree {
         if shield.is_some() {
             return (None, shield);
         }
-        (hit(root), None)
+        (hit(root), scope)
     }
     pub(super) fn hit_branch<const INSPECT: bool>(
         &self,
@@ -116,10 +81,27 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
+        self.hit_branch_in::<INSPECT>(root, point, filter, None)
+    }
+
+    fn hit_branch_in<const INSPECT: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+        scope: Option<NodeId>,
+    ) -> Option<NodeId> {
         enum Visit {
             Branch(NodeId, Rect, TransformSpace),
             Sibling(NodeId, usize, [f32; 2], TransformSpace),
             Target(NodeId, [f32; 2], Rect),
+        }
+        let mut scope_path = SmallVec::<[NodeId; 16]>::new();
+        if let Some(mut descendant) = scope {
+            while descendant != root {
+                scope_path.push(descendant);
+                descendant = self.route_parent(descendant)?;
+            }
         }
         let mut pending = SmallVec::<[Visit; 32]>::new();
         let mut siblings = SmallVec::<[(NodeId, usize); 16]>::new();
@@ -181,7 +163,8 @@ impl UiTree {
                 continue;
             }
             let origin = [bounds.x, bounds.y];
-            if (INSPECT || eligibility.is_pointer_hittable())
+            if scope_path.is_empty()
+                && (INSPECT || eligibility.is_pointer_hittable())
                 && let Some(layout_point) = layout_point
             {
                 let local = [layout_point[0] - origin[0], layout_point[1] - origin[1]];
@@ -196,7 +179,9 @@ impl UiTree {
                 continue;
             }
             let space = self.child_space(id, world);
-            if self.has_non_zero_z(id) {
+            if let Some(child) = scope_path.pop() {
+                pending.extend(child_branch(child, origin, space));
+            } else if self.has_non_zero_z(id) {
                 siblings.clear();
                 siblings.extend(
                     self.inline_children(id)

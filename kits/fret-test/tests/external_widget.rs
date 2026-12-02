@@ -576,6 +576,35 @@ fn curve_editor_hits_individual_points_and_keeps_keyboard_nudges_local() {
     check_a11y_invariants(&ui.snapshot()).unwrap();
 }
 
+#[test]
+fn curve_editor_handles_all_diagonal_navigation_without_moving_focus() {
+    let (mut ui, mut curve) = curve_fixture(MaterialId(9));
+    let field = curve.node;
+    assert!(ui.tree.set_focus_in(ui.root(), field));
+    for (direction, value) in [
+        (NavDirection::UpRight, "Point 1 of 3, X 0.250, Y 0.375"),
+        (NavDirection::DownRight, "Point 1 of 3, X 0.375, Y 0.250"),
+        (NavDirection::DownLeft, "Point 1 of 3, X 0.250, Y 0.125"),
+        (NavDirection::UpLeft, "Point 1 of 3, X 0.125, Y 0.250"),
+    ] {
+        let response = curve_input(
+            &mut ui,
+            &mut curve,
+            InputEvent::Navigate {
+                direction,
+                device: fret_core::ActiveInputDevice::Gamepad,
+                seat: fret_core::SeatId::PRIMARY,
+            },
+        );
+        assert!(response.consumed);
+        assert_eq!(ui.tree.focused(), Some(field));
+        assert_eq!(
+            ui.tree.semantic_node(field).unwrap().value.as_deref(),
+            Some(value)
+        );
+    }
+}
+
 #[cfg(feature = "golden")]
 #[test]
 fn curve_shader_renders_the_bezier_and_its_control_handles() {

@@ -976,7 +976,13 @@ fn refresh_node_with_origin(
                 || tag != "text" && is_text_tag(tag)
         });
     let mut style = NodeStyle::default().with(|style| {
-        style.focusable = focusable;
+        style.focus_mode = if focusable {
+            fret_core::FocusMode::All
+        } else if node.text_selectable {
+            fret_core::FocusMode::Click
+        } else {
+            fret_core::FocusMode::None
+        };
         if matches!(tag, "scroll_view" | "scroll-view") {
             style.overflow_y = Overflow::Scroll;
         }

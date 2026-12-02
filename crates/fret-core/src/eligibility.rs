@@ -32,7 +32,7 @@ impl NodeEligibility {
         self.is_pointer_branch()
             && matches!(
                 self.pointer_filter,
-                PointerFilter::Pass | PointerFilter::Stop
+                PointerFilter::Pass | PointerFilter::Stop | PointerFilter::StopScroll
             )
     }
 
@@ -118,7 +118,7 @@ impl UiTree {
                 && self
                     .layers
                     .layer(id)
-                    .is_some_and(|layer| layer.kind == LayerKind::Tooltip),
+                    .is_some_and(|layer| layer.kind == LayerKind::Tooltip && !layer.occlude),
         }
     }
 

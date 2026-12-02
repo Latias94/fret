@@ -146,6 +146,7 @@ fn direction_bit(direction: NavDirection) -> u8 {
         NavDirection::Down => 1 << 1,
         NavDirection::Left => 1 << 2,
         NavDirection::Right => 1 << 3,
+        _ => 0,
     }
 }
 
@@ -170,6 +171,7 @@ fn stick_direction(xy: [f32; 2], previous: Option<NavDirection>) -> Option<NavDi
         NavDirection::Down => y,
         NavDirection::Left => -x,
         NavDirection::Right => x,
+        _ => 0.0,
     };
     let previous = previous.filter(|&direction| strength(direction) >= RELEASE);
     if strength(direction) >= PRESS
@@ -252,7 +254,7 @@ mod tests {
                 root,
                 NodeKind::Box,
                 NodeStyle::default().with(|style| {
-                    style.focusable = true;
+                    style.focus_mode = fret_core::FocusMode::All;
                 }),
             )
             .unwrap();

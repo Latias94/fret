@@ -16,8 +16,8 @@ use crate::layout::{
 };
 
 use super::{
-    CursorIcon, Dirty, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerFilter, STYLE_LAYOUT,
-    UiValue, update, update_sparse,
+    CursorIcon, Dirty, FocusMode, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerFilter,
+    STYLE_LAYOUT, UiValue, update, update_sparse,
 };
 
 mod decoration;
@@ -117,6 +117,7 @@ macro_rules! style_columns {
         #[derive(Debug, Clone, PartialEq)]
         #[non_exhaustive]
         pub struct NodeStyle {
+            pub focus_mode: FocusMode,
             $($(#[$bdoc])* pub $bfield: bool,)+
             $($($(#[$doc])* pub $field: $ty,)+)+
             $($(#[$sdoc])* pub $sfield: $sty,)+
@@ -133,6 +134,7 @@ macro_rules! style_columns {
         impl Default for NodeStyle {
             fn default() -> Self {
                 Self {
+                    focus_mode: FocusMode::None,
                     $($bfield: false,)+
                     $($($field: $default,)+)+
                     $($sfield: $sdefault,)+
@@ -178,6 +180,7 @@ macro_rules! style_columns {
             fn read_property(&mut self, name: &str, $value: &UiValue) -> Option<()> {
                 let mut $length = || self.calcs.read($value);
                 match name {
+                    "focus-mode" | "focusable" => self.focus_mode = read_focus_mode($value)?,
                     $($bname => self.$bfield = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? },)+
                     $($($($name => self.$field = if *$value == UiValue::Null { $default } else { $read },)?)*)+
                     $($($sname => self.$sfield = if *$value == UiValue::Null { $sdefault } else { $sread },)?) +
@@ -232,6 +235,7 @@ macro_rules! style_columns {
                 $(let $column = self.$column.get(id)?;)+
                 let grid = self.grid.get(id);
                 Some(NodeStyle {
+                    focus_mode: self.flags[id].focus_mode(),
                     $($bfield: self.flags[id].bits.contains(NodeBits::$bit),)+
                     $($($field: $column.$field,)+)+
                     $($sfield: self.$scolumn.get(id).copied().unwrap_or_else(|| $sdefault),)+
@@ -256,6 +260,7 @@ macro_rules! style_columns {
             fn write_bits(&mut self, id: NodeId, style: &NodeStyle) -> Dirty {
                 let mut flags = Dirty::empty();
                 let row = &mut self.flags[id];
+                if row.set_focus_mode(style.focus_mode) { flags |= PAINT_A11Y; }
                 $(if row.bits.contains(NodeBits::$bit) != style.$bfield {
                     row.bits.set(NodeBits::$bit, style.$bfield);
                     flags |= $bdirty;
@@ -293,6 +298,7 @@ macro_rules! style_columns {
             fn apply_style_property(&mut self, id: NodeId, name: &str, $value: &UiValue, calcs: &mut CalcLengths) -> Option<Dirty> {
                 let mut $length = || calcs.read($value);
                 let (changed, flags) = match name {
+                    "focus-mode" | "focusable" => (self.flags[id].set_focus_mode(read_focus_mode($value)?), PAINT_A11Y),
                     $($bname => {
                         let value = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? };
                         let flags = &mut self.flags[id];
@@ -360,10 +366,11 @@ bitflags! {
     #[derive(Debug, Clone, Copy)]
     struct NodeBits: u8 {
         const CLIP = 1 << 0;
-        const FOCUSABLE = 1 << 1;
         const AUTOFOCUS = 1 << 2;
         const STOP_PROPAGATION = 1 << 3;
         const SCROLL_DISABLED = 1 << 4;
+        const STOP_SCROLL = 1 << 5;
+        const FOCUS_MODE = 0b11 << 6;
     }
 }
 
@@ -394,14 +401,28 @@ fn set_nondefault<T: PartialEq>(column: &mut Column<T>, id: NodeId, value: T, de
     update_sparse(column, id, (value != default).then_some(value))
 }
 
+fn read_focus_mode(value: &UiValue) -> Option<FocusMode> {
+    Some(match value {
+        UiValue::Null => FocusMode::None,
+        UiValue::Bool(value) => FocusMode::from(*value),
+        _ => match value.as_str()? {
+            "none" => FocusMode::None,
+            "click" => FocusMode::Click,
+            "all" => FocusMode::All,
+            "accessibility" => FocusMode::Accessibility,
+            _ => return None,
+        },
+    })
+}
+
 style_columns! {
     v, read_length;
     flags {
         clip_children: CLIP [Dirty::ALL] => "clip-children",
-        focusable: FOCUSABLE [PAINT_A11Y] => "focusable",
         /// Nominates a default focus target when an enclosing modal opens.
         autofocus: AUTOFOCUS [PAINT_A11Y] => "autofocus",
         stop_propagation: STOP_PROPAGATION [Dirty::HIT.union(Dirty::A11Y)] => "stop-propagation" || stops_passive_pointer,
+        stop_scroll: STOP_SCROLL [Dirty::HIT] => "stop-scroll",
     }
     dense {
       flags: NodeFlags [bits] {
@@ -410,7 +431,8 @@ style_columns! {
         overflow_x: Overflow [Dirty::ALL] = Overflow::Visible,
         overflow_y: Overflow [Dirty::ALL] = Overflow::Visible,
         pointer_filter: PointerFilter [PAINT_HIT.union(Dirty::A11Y)] = PointerFilter::Pass => "pointer-filter" =>
-            parse_enum!(v, PointerFilter, "pass" => Pass, "stop" => Stop, "ignore-self" => IgnoreSelf, "ignore-tree" => IgnoreTree),
+            parse_enum!(v, PointerFilter, "pass" => Pass, "stop" => Stop, "stop-scroll" => StopScroll,
+                "ignore-self" => IgnoreSelf, "ignore-tree" => IgnoreTree),
         z_index: i32 [PAINT_HIT] = 0 => "z-index" => v.pixel_scalar()? as i32,
         opacity: f32 [Dirty::PAINT] = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
         overscroll_behavior: OverscrollBehavior [Dirty::HIT] = OverscrollBehavior::Auto => "overscroll-behavior" =>
@@ -552,8 +574,36 @@ impl NodeStyle {
 }
 
 impl NodeFlags {
+    pub(crate) fn focus_mode(self) -> FocusMode {
+        match (self.bits & NodeBits::FOCUS_MODE).bits() >> 6 {
+            1 => FocusMode::Click,
+            2 => FocusMode::All,
+            3 => FocusMode::Accessibility,
+            _ => FocusMode::None,
+        }
+    }
+
+    fn set_focus_mode(&mut self, mode: FocusMode) -> bool {
+        let next =
+            (self.bits - NodeBits::FOCUS_MODE) | NodeBits::from_bits_retain((mode as u8) << 6);
+        self.bits.bits() != next.bits() && {
+            self.bits = next;
+            true
+        }
+    }
+
     pub(crate) fn stops_passive_pointer(self) -> bool {
         self.pointer_filter == PointerFilter::Stop
+    }
+
+    pub(crate) fn blocks_scroll(self) -> bool {
+        self.stop_scroll()
+            || self.pointer_filter == PointerFilter::StopScroll
+            || !self.scrolls() && self.overscroll_behavior == OverscrollBehavior::Contain
+    }
+
+    pub(crate) fn stops_scroll_bubble(self) -> bool {
+        self.blocks_scroll() || self.bits.contains(NodeBits::STOP_PROPAGATION)
     }
 
     pub(crate) fn clip_axes(self) -> [bool; 2] {

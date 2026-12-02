@@ -343,7 +343,7 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
                 style.inset.top = Length::Px(84.0);
                 style.width = Length::Px(40.0);
                 style.height = Length::Px(12.0);
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
                 style.text_color = Color::TRANSPARENT;
                 style.background = BLUE;
                 style.decoration = Some(QuadDecoration {

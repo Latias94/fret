@@ -221,25 +221,24 @@ fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
         "down" | "arrowdown" => KeyCode::Arrow(NavDirection::Down),
         "left" | "arrowleft" => KeyCode::Arrow(NavDirection::Left),
         "right" | "arrowright" => KeyCode::Arrow(NavDirection::Right),
-        "tab" => KeyCode::Tab,
-        "enter" | "return" => KeyCode::Enter,
-        "escape" | "esc" => KeyCode::Escape,
-        "space" => KeyCode::Space,
-        "backspace" => KeyCode::Backspace,
-        "delete" => KeyCode::Delete,
-        "home" => KeyCode::Home,
-        "end" => KeyCode::End,
-        "pageup" => KeyCode::PageUp,
-        "pagedown" => KeyCode::PageDown,
-        "contextmenu" => KeyCode::ContextMenu,
+        "upleft" | "arrowupleft" => KeyCode::Arrow(NavDirection::UpLeft),
+        "upright" | "arrowupright" => KeyCode::Arrow(NavDirection::UpRight),
+        "downleft" | "arrowdownleft" => KeyCode::Arrow(NavDirection::DownLeft),
+        "downright" | "arrowdownright" => KeyCode::Arrow(NavDirection::DownRight),
+        "return" => KeyCode::Enter,
+        "esc" => KeyCode::Escape,
         "plus" => KeyCode::Character("+".into()),
         _ if key.chars().count() == 1 => KeyCode::Character(key.into()),
         name => {
-            let function = name.strip_prefix('f')?.parse::<u8>().ok()?;
-            if !(1..=35).contains(&function) {
-                return None;
+            if let Some(code) = KeyCode::from_name(name) {
+                code
+            } else {
+                let function = name.strip_prefix('f')?.parse::<u8>().ok()?;
+                if !(1..=35).contains(&function) {
+                    return None;
+                }
+                KeyCode::Function(function)
             }
-            KeyCode::Function(function)
         }
     };
     Some(ShortcutStroke {
@@ -250,10 +249,60 @@ fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
 
 #[cfg(test)]
 mod tests {
-    use fret_core::{ActionId, ContextTag, ShortcutPlatform, UiValue};
+    use fret_core::{ActionId, ContextTag, KeyCode, ShortcutPlatform, UiValue};
 
     use super::parse_keymap;
     use crate::blueprint::parse_blueprint_with_file_id;
+
+    #[test]
+    fn extended_key_names_parse_as_distinct_shortcuts() {
+        macro_rules! check {
+            ($($variant:ident),+ $(,)?) => {
+                $(assert_eq!(super::parse_stroke(stringify!($variant)).unwrap().stroke.key, KeyCode::$variant);)+
+            };
+        }
+        check!(
+            Numpad0,
+            Numpad1,
+            Numpad2,
+            Numpad3,
+            Numpad4,
+            Numpad5,
+            Numpad6,
+            Numpad7,
+            Numpad8,
+            Numpad9,
+            NumpadAdd,
+            NumpadSubtract,
+            NumpadMultiply,
+            NumpadDivide,
+            NumpadDecimal,
+            NumpadEnter,
+            CapsLock,
+            NumLock,
+            Insert,
+            PrintScreen,
+            MediaPlayPause,
+            MediaStop,
+            MediaNext,
+            MediaPrev,
+            VolumeUp,
+            VolumeDown,
+            VolumeMute,
+            GamepadSouth,
+            GamepadEast,
+            GamepadWest,
+            GamepadNorth,
+            GamepadL1,
+            GamepadR1,
+            GamepadL2,
+            GamepadR2,
+            GamepadStart,
+            GamepadSelect,
+            GamepadL3,
+            GamepadR3
+        );
+    }
 
     #[test]
     fn scopes_flags_and_literal_arguments_keep_their_authored_values() {

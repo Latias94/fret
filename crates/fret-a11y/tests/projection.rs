@@ -92,6 +92,56 @@ fn box_node(tree: &mut UiTree, parent: Option<NodeId>) -> NodeId {
 }
 
 #[test]
+fn accessibility_focus_is_exposed_for_all_and_accessibility_modes() {
+    use fret_core::FocusMode;
+
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let modes = [
+        FocusMode::None,
+        FocusMode::Click,
+        FocusMode::All,
+        FocusMode::Accessibility,
+    ];
+    let targets = modes.map(|mode| {
+        let target = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| style.focus_mode = mode),
+            )
+            .unwrap();
+        tree.node_mut(target)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::new(R::Button)))
+            .unwrap();
+        target
+    });
+    let mut projection = Projection::new(TreeId::ROOT);
+    let first = projection.update(&mut tree, root);
+    for (mode, target) in modes.into_iter().zip(targets) {
+        let eligible = matches!(mode, FocusMode::All | FocusMode::Accessibility);
+        assert_eq!(
+            node(&first, access_id(target)).supports_action(Action::Focus),
+            eligible
+        );
+        assert_eq!(
+            projection.act(&mut tree, target, Action::Focus, None),
+            if eligible {
+                ActionResult::Handled
+            } else {
+                ActionResult::Ignored
+            }
+        );
+    }
+    assert_eq!(tree.focused(), Some(targets[3]));
+    assert_eq!(
+        projection.update(&mut tree, root).focus,
+        access_id(targets[3])
+    );
+}
+
+#[test]
 fn sticky_offsets_reach_the_accesskit_consumer_on_scroll_without_layout() {
     let mut tree = UiTree::new();
     let fixed = |height| {
@@ -169,7 +219,7 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
         .spawn_child(
             row,
             NodeKind::Text("same value".into()),
-            NodeStyle::default(),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
         )
         .unwrap();
     let watcher = box_node(&mut tree, Some(root));
@@ -390,6 +440,7 @@ fn lifecycle_transitions_keep_input_paint_and_accessibility_in_sync() {
                 NodeKind::Text("start".into()),
                 NodeStyle::default().with(|style| {
                     size(style);
+                    style.focus_mode = fret_core::FocusMode::All;
                     style.background = marker;
                 }),
             )
@@ -509,7 +560,7 @@ fn lifecycle_transitions_keep_input_paint_and_accessibility_in_sync() {
                     NodeKind::Box,
                     NodeStyle::default().with(|style| {
                         size(style);
-                        style.focusable = true;
+                        style.focus_mode = fret_core::FocusMode::All;
                     }),
                 );
                 tree.open_layer(root, Layer::new(dialog, LayerKind::Modal))
@@ -1185,7 +1236,9 @@ fn native_and_grafted_focus_follow_window_activation() {
         let root = box_node(&mut tree, None);
         let target = box_node(&mut tree, Some(root));
         tree.node_mut(target)
-            .and_then(|mut node| node.edit_style(|style| style.focusable = true))
+            .and_then(|mut node| {
+                node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+            })
             .unwrap();
         assert!(tree.set_focus_in(root, target));
         let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
@@ -1430,7 +1483,7 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
     let anchor = box_node(&mut tree, Some(surface));
     let tooltip = box_node(&mut tree, None);
     tree.node_mut(anchor)
-        .and_then(|mut node| node.edit_style(|style| style.focusable = true))
+        .and_then(|mut node| node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All))
         .unwrap();
     tree.node_mut(surface)
         .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 90.0)))

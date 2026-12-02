@@ -1,20 +1,20 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use fret_core::behaviors::Interaction;
 use fret_core::input::{PointerPhase as Mouse, ScrollPhase};
 use fret_core::layout::LayoutPass;
-use fret_core::{CursorIcon, InputEvent, InputResponse, KeyCode, PointerButton, PointerId};
+use fret_core::{ClipboardIntent, CursorIcon, InputEvent, InputResponse, PointerButton, PointerId};
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, MouseButton, Touch, TouchPhase};
 use winit::window::CursorIcon as WinitCursor;
 
 use super::{HostApp, HostError, HostedSurface, SurfaceCoordinates};
-use crate::dock::{SurfaceId, accessors, records};
+use crate::dock::{SurfaceId, accessors};
 
 accessors! {
-    pub(super) fn cursor_icon(icon: CursorIcon) -> WinitCursor = match icon {
+    pub(super) fn cursor_icon(icon: CursorIcon) -> Option<WinitCursor> = Some(match icon {
+        CursorIcon::None => return None,
         CursorIcon::Default => WinitCursor::Default, CursorIcon::Pointer => WinitCursor::Pointer,
         CursorIcon::Text => WinitCursor::Text, CursorIcon::Crosshair => WinitCursor::Crosshair,
         CursorIcon::Grab => WinitCursor::Grab, CursorIcon::Grabbing => WinitCursor::Grabbing,
@@ -25,7 +25,14 @@ accessors! {
         CursorIcon::Wait => WinitCursor::Wait, CursorIcon::Progress => WinitCursor::Progress,
         CursorIcon::Help => WinitCursor::Help, CursorIcon::Copy => WinitCursor::Copy,
         CursorIcon::ZoomIn => WinitCursor::ZoomIn, CursorIcon::ZoomOut => WinitCursor::ZoomOut,
-    };
+        CursorIcon::Cell => WinitCursor::Cell, CursorIcon::Alias => WinitCursor::Alias,
+        CursorIcon::NoDrop => WinitCursor::NoDrop, CursorIcon::ContextMenu => WinitCursor::ContextMenu,
+        CursorIcon::AllScroll => WinitCursor::AllScroll,
+        CursorIcon::NwResize => WinitCursor::NwResize, CursorIcon::NeResize => WinitCursor::NeResize,
+        CursorIcon::SwResize => WinitCursor::SwResize, CursorIcon::SeResize => WinitCursor::SeResize,
+        CursorIcon::NResize => WinitCursor::NResize, CursorIcon::SResize => WinitCursor::SResize,
+        CursorIcon::EResize => WinitCursor::EResize, CursorIcon::WResize => WinitCursor::WResize,
+    });
     pub(super) fn mouse_button(button: MouseButton, state: ElementState) -> Mouse = {
         let button = match button {
             MouseButton::Left => PointerButton::Primary, MouseButton::Right => PointerButton::Secondary,
@@ -47,6 +54,52 @@ accessors! {
 }
 
 const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
+
+#[cfg(test)]
+#[test]
+fn native_cursor_mapping_covers_directional_and_feedback_icons() {
+    assert_eq!(cursor_icon(CursorIcon::None), None);
+    macro_rules! check {
+        ($($variant:ident),+ $(,)?) => {
+            $(assert_eq!(cursor_icon(CursorIcon::$variant), Some(WinitCursor::$variant));)+
+        };
+    }
+    check!(
+        Default,
+        Pointer,
+        Text,
+        Crosshair,
+        Grab,
+        Grabbing,
+        EwResize,
+        NsResize,
+        NeswResize,
+        NwseResize,
+        ColResize,
+        RowResize,
+        Move,
+        NotAllowed,
+        Wait,
+        Progress,
+        Help,
+        Copy,
+        ZoomIn,
+        ZoomOut,
+        Cell,
+        Alias,
+        NoDrop,
+        ContextMenu,
+        AllScroll,
+        NwResize,
+        NeResize,
+        SwResize,
+        SeResize,
+        NResize,
+        SResize,
+        EResize,
+        WResize
+    );
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WheelDirection {
@@ -267,51 +320,41 @@ impl HostedSurface {
     }
 }
 
-records! {
-    pub(super) fn surface_input(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> InputResponse {
-        if clipboard_key(ui, event, clipboard) {
-            cancel_intercepted_key_chord(ui, event);
-            InputResponse { consumed: true, ..Default::default() }
-        } else {
-            ui.widgets.dispatch(&mut ui.tree, ui.root, event.clone(), Default::default())
+pub(super) fn surface_input(
+    ui: &mut HostedSurface,
+    event: &InputEvent,
+    clipboard: impl FnOnce(Option<&str>) -> Option<String>,
+) -> InputResponse {
+    let mut response =
+        ui.widgets
+            .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+    let Some(request) = response.clipboard.take() else {
+        return response;
+    };
+    let id = request.target();
+    let changed = match request.intent() {
+        ClipboardIntent::Paste => clipboard(None).is_some_and(|text| {
+            let before = ui.tree.kind(id).cloned();
+            ui.tree.apply_clipboard_paste(request, &text) && ui.tree.kind(id) != before.as_ref()
+        }),
+        intent => {
+            ui.tree
+                .clipboard_text(request)
+                .is_some_and(|text| clipboard(Some(text)).is_some())
+                && intent == ClipboardIntent::Cut
+                && ui.tree.confirm_clipboard_cut(request)
         }
+    };
+    if changed {
+        ui.widgets
+            .sync_number_draft(&mut ui.tree, id, fret_core::ChangeSource::Keyboard);
     }
-    fn clipboard_key(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
-        use fret_core::ChangeSource::Keyboard;
-        let InputEvent::KeyDown { stroke, repeat } = event else { return false; };
-        if !ui.tree.window_has_focus(ui.root) { return false; }
-        let platform = ui.tree.shortcut_platform();
-        let cut = stroke.primary_letter_for(platform, b'x');
-        let paste = stroke.primary_letter_for(platform, b'v');
-        if !cut && !paste && !stroke.primary_letter_for(platform, b'c') { return false; }
-        let Some(id) = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id)
-            || ui.tree.is_text_selectable(id)
-            || ui.tree.text_edit(id).is_some() && ui.tree.semantic_flags(id).contains(fret_core::semantics::SemanticsFlags::READ_ONLY))
-        else { return false; };
-        let intent = if paste || cut { Interaction::Edit } else { Interaction::Read };
-        if !ui.tree.can_interact_in(ui.root, id, intent) { return false; }
-        if *repeat || ui.tree.marked_range_utf16(id).is_some() { return true; }
-        let changed = if paste {
-            clipboard(None).is_some_and(|text| {
-                let before = ui.tree.kind(id).cloned();
-                ui.tree.paste_text(ui.root, &text, Keyboard) && ui.tree.kind(id) != before.as_ref()
-            })
-        } else if let Some(text) = ui.tree.copy_selection(ui.root)
-            && clipboard(Some(text)).is_some() && cut {
-            ui.tree.cut_selection(ui.root, Keyboard).is_some()
-        } else {
-            false
-        };
-        if changed {
-            ui.widgets.sync_number_draft(&mut ui.tree, id, Keyboard);
-        }
-        true
-    }
+    response
 }
 
 pub(super) fn cancel_intercepted_key_chord(ui: &mut HostedSurface, event: &InputEvent) {
     let cancels = match event {
-        InputEvent::KeyDown { stroke, .. } => stroke.key != KeyCode::Modifier,
+        InputEvent::KeyDown { stroke, .. } => !stroke.key.is_modifier(),
         InputEvent::ImePreedit { text, .. } => !text.is_empty(),
         InputEvent::TextCommit(_) => true,
         _ => false,
@@ -465,7 +508,9 @@ fn input_layout_synchronizes_virtual_rows_after_scroll_without_a_dirty_solve() {
 #[cfg(test)]
 #[test]
 fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
-    use fret_core::{KeyStroke, NodeKind, NodeStyle, PseudoState, ShortcutPlatform, UiTree};
+    use fret_core::{
+        FocusMode, KeyCode, KeyStroke, NodeKind, NodeStyle, PseudoState, ShortcutPlatform, UiTree,
+    };
 
     struct App;
     impl HostApp for App {}
@@ -473,7 +518,10 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
     for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
         let mut tree = UiTree::new();
         tree.set_shortcut_platform(platform);
-        let root = tree.spawn(NodeKind::Text("copy me".into()), NodeStyle::default());
+        let root = tree.spawn(
+            NodeKind::Text("copy me".into()),
+            NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+        );
         tree.set_text_input(root, Some(Default::default()));
         tree.set_pseudo_state(root, PseudoState::READ_ONLY, true);
         assert!(tree.set_focus_in(root, root));
@@ -522,10 +570,15 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
 fn native_clipboard_and_ime_commit_cancel_the_shortcut_prefix() {
     use std::time::Duration;
 
-    use fret_core::{ActionId, KeyBinding, KeyChord, KeyStroke, NodeKind, NodeStyle, UiTree};
+    use fret_core::{
+        ActionId, FocusMode, KeyBinding, KeyChord, KeyCode, KeyStroke, NodeKind, NodeStyle, UiTree,
+    };
 
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Text("copy me".into()), NodeStyle::default());
+    let root = tree.spawn(
+        NodeKind::Text("copy me".into()),
+        NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+    );
     tree.set_text_input(root, Some(Default::default()));
     assert!(tree.set_focus_in(root, root));
     assert!(tree.set_text_selection_utf16(root, [0, 4]));
@@ -578,7 +631,7 @@ fn shortcut_timeout_uses_monotonic_clock_without_animation_frames() {
     use std::time::Duration;
 
     use fret_core::{
-        ActionId, KeyBinding, KeyChord, KeyStroke, NodeKind, NodeStyle, UiAction, UiTree,
+        ActionId, KeyBinding, KeyChord, KeyCode, KeyStroke, NodeKind, NodeStyle, UiAction, UiTree,
     };
 
     let mut tree = UiTree::new();

@@ -194,7 +194,7 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         let editor = ui.tree.spawn(
             NodeKind::Text("original".into()),
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         );
         ui.tree.append_child(slot, editor).unwrap();
@@ -707,6 +707,16 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
         .node_mut(old_cell)
         .and_then(|mut node| node.set_text("Old"))
         .unwrap();
+    let style = ui
+        .tree
+        .style(old_cell)
+        .unwrap()
+        .with(|style| style.focus_mode = fret_core::FocusMode::All);
+    ui.tree
+        .node_mut(old_cell)
+        .unwrap()
+        .set_style(style)
+        .unwrap();
     ui.tree.set_text_input(old_cell, Some(Default::default()));
 
     table.table.set_rows([Row::new("two")].into()).unwrap();
@@ -790,6 +800,11 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
                 commit: CommitPolicy::Enter,
             };
             tree.set_write_bindings(node, &[("value".into(), binding)]);
+            let style = tree
+                .style(node)
+                .unwrap()
+                .with(|style| style.focus_mode = fret_core::FocusMode::All);
+            tree.node_mut(node).unwrap().set_style(style).unwrap();
             tree.set_text_input(node, Some(Default::default()));
         }
     };

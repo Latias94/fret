@@ -95,7 +95,7 @@ fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
     let input = tree.spawn(
         NodeKind::Text(value.into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(parent, input).unwrap();

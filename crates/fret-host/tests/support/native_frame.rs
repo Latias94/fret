@@ -155,7 +155,7 @@ fn native_host_decides_before_publishing_modal_dismissal() {
             root,
             NodeKind::Box,
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
                 style.width = Length::Px(20.0);
                 style.height = Length::Px(20.0);
             }),
@@ -169,7 +169,11 @@ fn native_host_decides_before_publishing_modal_dismissal() {
         }),
     );
     let field = tree
-        .spawn_child(modal, NodeKind::Text("Saved".into()), NodeStyle::default())
+        .spawn_child(
+            modal,
+            NodeKind::Text("Saved".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     tree.set_text_input(field, Some(Default::default()));
     tree.set_event_actions(modal, &[(EventKind::Dismiss, ActionId(1))]);
@@ -539,6 +543,11 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
     ui.tree
         .set_click_action(ui.root, Some(fret_core::ActionId(7)));
+    ui.tree
+        .node_mut(ui.root)
+        .unwrap()
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+        .unwrap();
     assert!(ui.tree.set_focus_in(ui.root, ui.root));
     assert!(ui.tree.capture_pointer(PointerCapture {
         id: PointerId::Mouse,

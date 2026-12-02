@@ -289,6 +289,7 @@ fn flow_neighbor(
                 .items;
             items.get(column.min(items.len() - 1))
         }
+        _ => None,
     }
 }
 
@@ -311,6 +312,7 @@ fn matrix_neighbor(
         }
         NavDirection::Up => cells.range(..start).next_back()?.0.row,
         NavDirection::Down => cells.range(end..).next()?.0.row,
+        _ => return None,
     };
     let start = Cell::new(row, 0);
     let middle = Cell::new(row, cell.column);

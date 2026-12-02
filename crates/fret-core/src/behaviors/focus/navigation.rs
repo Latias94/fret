@@ -7,7 +7,9 @@ use crate::{
     semantics::{Orientation, SemanticsRole},
 };
 
-use super::{FocusDirection, FocusStep, Interaction, NavNeighbors, NavTarget, RovingFocus};
+use super::{
+    FocusCause, FocusDirection, FocusStep, Interaction, NavNeighbors, NavTarget, RovingFocus,
+};
 
 bitflags! {
     /// Axes on which automatic spatial navigation is contained by a node.
@@ -23,6 +25,7 @@ impl NavTrap {
         match direction {
             NavDirection::Left | NavDirection::Right => Self::HORIZONTAL,
             NavDirection::Up | NavDirection::Down => Self::VERTICAL,
+            _ => Self::all(),
         }
     }
 }
@@ -42,6 +45,10 @@ impl NavNeighbors {
             NavDirection::Down => &self.down,
             NavDirection::Left => &self.left,
             NavDirection::Right => &self.right,
+            NavDirection::UpLeft => &self.up_left,
+            NavDirection::UpRight => &self.up_right,
+            NavDirection::DownLeft => &self.down_left,
+            NavDirection::DownRight => &self.down_right,
         }
     }
 }
@@ -50,7 +57,7 @@ impl NavNeighbors {
 pub struct SpatialNav;
 
 impl SpatialNav {
-    /// Scores candidates by perpendicular band overlap, then by forward and lateral distances.
+    /// Prefers overlapping rows or columns for cardinal moves and an angular sector for diagonals.
     pub fn score(from: Rect, to: Rect, direction: NavDirection) -> Option<(bool, f32)> {
         Self::score_with_band(
             from,
@@ -63,7 +70,7 @@ impl SpatialNav {
     fn orthogonal_interval(rect: Rect, direction: NavDirection) -> [f32; 2] {
         match direction {
             NavDirection::Left | NavDirection::Right => [rect.y, rect.y + rect.height],
-            NavDirection::Up | NavDirection::Down => [rect.x, rect.x + rect.width],
+            _ => [rect.x, rect.x + rect.width],
         }
     }
 
@@ -73,11 +80,28 @@ impl SpatialNav {
         to: Rect,
         direction: NavDirection,
     ) -> Option<(bool, f32)> {
+        let diagonal = match direction {
+            NavDirection::UpLeft => Some([-1.0, -1.0]),
+            NavDirection::UpRight => Some([1.0, -1.0]),
+            NavDirection::DownLeft => Some([-1.0, 1.0]),
+            NavDirection::DownRight => Some([1.0, 1.0]),
+            _ => None,
+        };
+        if let Some([horizontal, vertical]) = diagonal {
+            let dx = horizontal * (to.x + to.width * 0.5 - (from.x + from.width * 0.5));
+            let dy = vertical * (to.y + to.height * 0.5 - (from.y + from.height * 0.5));
+            let forward = dx + dy;
+            let lateral = (dx - dy).abs();
+            let score = forward * forward + 4.0 * lateral * lateral;
+            return (forward > 0.0 && score.is_finite())
+                .then_some((lateral > forward * (std::f32::consts::SQRT_2 - 1.0), score));
+        }
         let project = |r: Rect| match direction {
             NavDirection::Right => (r.x, r.x + r.width),
             NavDirection::Left => (-r.x - r.width, -r.x),
             NavDirection::Down => (r.y, r.y + r.height),
             NavDirection::Up => (-r.y - r.height, -r.y),
+            _ => unreachable!(),
         };
         let (a, b) = project(from);
         let (p, q) = project(to);
@@ -214,7 +238,7 @@ impl UiTree {
         let mut contained = trap.is_some();
         for group in self.ancestors(from) {
             let rules = self.focus.rules.get(&group);
-            let edge = rules.is_some_and(|rules| rules.nav_trap.contains(axis));
+            let edge = rules.is_some_and(|rules| rules.nav_trap.intersects(axis));
             let boundary = group == scope;
             let preferred = rules.is_some_and(|rules| rules.scope.is_some())
                 || (group != from && self.styles.flags[group].scrolls());
@@ -351,6 +375,15 @@ impl UiTree {
         from: NodeId,
         eligible: &impl Fn(NodeId) -> bool,
     ) -> NodeId {
+        self.forwarded_focus_for(from, FocusCause::Navigated, eligible)
+    }
+
+    pub(super) fn forwarded_focus_for(
+        &self,
+        from: NodeId,
+        cause: FocusCause,
+        eligible: &impl Fn(NodeId) -> bool,
+    ) -> NodeId {
         let mut focus = from;
         let mut cursor = from;
         while let Some(target) = self
@@ -361,7 +394,7 @@ impl UiTree {
             .and_then(|link| self.resolve_nav_target(cursor, cursor, link, false))
             .filter(|&target| eligible(target))
         {
-            if self.can_focus(target) {
+            if self.accepts_focus_cause(target, cause) {
                 focus = target;
             }
             cursor = target;

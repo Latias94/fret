@@ -360,7 +360,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
         let root = tree.spawn(
             NodeKind::Box,
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
                 style.width = Length::Px(40.0);
                 style.height = Length::Px(20.0);
                 style.background = Color::from_srgb8(40, 82, 100, 255);

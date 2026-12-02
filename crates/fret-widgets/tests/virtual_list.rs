@@ -151,7 +151,10 @@ fn recycling_suspends_input_before_binding_the_next_key() {
         .unwrap();
     let old_ids = [node, child].map(|node| node.semantics_id());
     tree.node_mut(node)
-        .and_then(|mut node| node.set_text("row 0"))
+        .and_then(|mut node| {
+            node.set_text("row 0")?;
+            node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+        })
         .unwrap();
     tree.set_text_input(node, Some(Default::default()));
     tree.set_focus(Some(node));
@@ -221,7 +224,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
     let field = tree.spawn(
         NodeKind::Text("original".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
             style.height = Length::Px(100.0);
             style.flex_shrink = 0.0;
         }),
@@ -229,7 +232,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
     let fallback = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, fallback).unwrap();
@@ -504,7 +507,7 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
     let focused = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(focus_row, focused).unwrap();

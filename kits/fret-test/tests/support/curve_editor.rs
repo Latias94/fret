@@ -31,7 +31,7 @@ impl CurveEditor {
             NodeStyle::default().with(|style| {
                 style.width = Length::Percent(100.0);
                 style.height = Length::Percent(100.0);
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         );
         tree.append_child(parent, node).unwrap();
@@ -42,6 +42,10 @@ impl CurveEditor {
                 down: NavTarget::Block,
                 left: NavTarget::Block,
                 right: NavTarget::Block,
+                up_left: NavTarget::Block,
+                up_right: NavTarget::Block,
+                down_left: NavTarget::Block,
+                down_right: NavTarget::Block,
             }),
         );
         let editor = Self {
@@ -104,6 +108,10 @@ impl CurveEditor {
                 NavDirection::Down => [x, y - STEP],
                 NavDirection::Left => [x - STEP, y],
                 NavDirection::Right => [x + STEP, y],
+                NavDirection::UpLeft => [x - STEP, y + STEP],
+                NavDirection::UpRight => [x + STEP, y + STEP],
+                NavDirection::DownLeft => [x - STEP, y - STEP],
+                NavDirection::DownRight => [x + STEP, y - STEP],
             };
             self.update(tree, next);
             response.consumed = true;

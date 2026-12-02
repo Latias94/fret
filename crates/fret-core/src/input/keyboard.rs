@@ -74,7 +74,10 @@ impl UiTree {
             Navigate { device, .. } | Confirm { device, .. } | Cancel { device, .. } => {
                 Some(*device)
             }
-            KeyDown { stroke, .. } if stroke.key != Modifier => Some(ActiveInputDevice::Keyboard),
+            KeyDown { stroke, .. } if stroke.key.is_gamepad() => Some(ActiveInputDevice::Gamepad),
+            KeyDown { stroke, .. } if !stroke.key.is_modifier() => {
+                Some(ActiveInputDevice::Keyboard)
+            }
             ImePreedit { .. } | TextCommit(_) => Some(ActiveInputDevice::Keyboard),
             _ => None,
         };
@@ -152,7 +155,7 @@ impl UiTree {
             }
             _ if cancel => {
                 let overlay = match self.top_interactive_overlay(root) {
-                    Some(layer) if layer.kind == LayerKind::Popover && !layer.dismiss_on_escape => {
+                    Some(layer) if layer.kind.is_popover() && !layer.dismiss_on_escape => {
                         self.active_modal(root)
                     }
                     overlay => overlay,
@@ -217,6 +220,11 @@ impl UiTree {
                     || self.navigate_input(root, seat, direction, editing.is_some())
             }
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
+                if let Some(id) = selectable
+                    && let Some(response) = self.clipboard_key(root, id, &stroke, repeat)
+                {
+                    return response;
+                }
                 let owns_text_key = selectable.filter(|&id| {
                     editing.is_some()
                         || self.is_text_input(id)
@@ -224,7 +232,7 @@ impl UiTree {
                 });
                 // A combobox's single-line search hands vertical arrows to its results.
                 if let Arrow(direction @ (NavDirection::Up | NavDirection::Down)) = stroke.key
-                    && stroke.modifiers == Default::default()
+                    && stroke.modifiers.without_locks() == Default::default()
                     && let Some(from) = owns_text_key.filter(|&id| {
                         self.text_edit(id)
                             .and_then(|edit| edit.config())
@@ -299,7 +307,11 @@ impl UiTree {
                                     && selectable
                                         .is_some_and(|id| self.edit_text_key(root, id, &stroke))
                         }
-                        (Enter | Space, true, None) if !repeat => activate(self),
+                        (
+                            Enter | KeyCode::NumpadEnter | Space | KeyCode::GamepadSouth,
+                            true,
+                            None,
+                        ) if !repeat => activate(self),
                         _ => {
                             let handled = self.bubble(path, &EventKind::KeyDown, source)
                                 | (owns_text_key.is_none()
@@ -312,7 +324,15 @@ impl UiTree {
                     }
                 }
             }
-            KeyUp { .. } => self.bubble(path, &EventKind::KeyUp, ChangeSource::Keyboard),
+            KeyUp { stroke } => self.bubble(
+                path,
+                &EventKind::KeyUp,
+                if stroke.key.is_gamepad() {
+                    ChangeSource::Gamepad
+                } else {
+                    ChangeSource::Keyboard
+                },
+            ),
             _ => false,
         };
         InputResponse {
@@ -324,7 +344,7 @@ impl UiTree {
             ..Default::default()
         }
     }
-    fn navigate_input(
+    pub(super) fn navigate_input(
         &mut self,
         root: NodeId,
         seat: SeatId,

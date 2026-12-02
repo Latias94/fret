@@ -423,7 +423,10 @@ fn edits_discrete_values_and_enforces_read_only_and_schema_bounds() {
 
     let serial = fixture.editor("serial", 0);
     assert!(matches!(fixture.tree.kind(serial), Some(NodeKind::Text(text)) if text == "42"));
-    assert!(fixture.tree.style(serial).unwrap().focusable);
+    assert_eq!(
+        fixture.tree.style(serial).unwrap().focus_mode,
+        fret_core::FocusMode::All
+    );
     assert!(fixture.tree.is_text_selectable(serial));
     assert!(
         fixture
@@ -1749,7 +1752,10 @@ fn official_row_divider_moves_every_authored_editor_by_twenty_four_pixels() {
     );
     assert!(fixture.tree.find_by_key(row, "mixed").is_some());
     let read_only = fixture.editor(&map_path(), None);
-    assert!(fixture.tree.style(read_only).unwrap().focusable);
+    assert_eq!(
+        fixture.tree.style(read_only).unwrap().focus_mode,
+        fret_core::FocusMode::All
+    );
     assert!(fixture.tree.is_text_selectable(read_only));
     let reason = fixture
         .tree

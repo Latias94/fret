@@ -577,9 +577,12 @@ impl Widgets {
             open,
         } = presentation;
         tree.node_mut(row)?.set_key(key.clone())?;
-        if tree.style(row).is_some_and(|style| !style.focusable) {
+        if tree
+            .style(row)
+            .is_some_and(|style| style.focus_mode == fret_core::FocusMode::None)
+        {
             tree.node_mut(row)?
-                .edit_style(|style| style.focusable = true)?;
+                .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)?;
         }
         tree.set_control_activation(row, true);
         let mut semantics = tree
@@ -1171,7 +1174,7 @@ fn spawn_row(
         tree,
         Some(group),
         NodeKind::Box,
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     )?;
     tree.node_mut(row)?.set_key(key)?;
     tree.node_mut(row)?.set_cursor(Some(CursorIcon::Pointer))?;
@@ -1277,7 +1280,7 @@ fn apply_row_expansion(
             };
             let _ = tree.node_mut(fold).and_then(|mut node| node.set_text(text));
         } else if let Some(style) = tree.style(fold)
-            && style.focusable
+            && style.focus_mode == fret_core::FocusMode::All
         {
             let mut semantics = tree
                 .authored_semantics(fold)

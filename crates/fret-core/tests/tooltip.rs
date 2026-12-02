@@ -11,7 +11,7 @@ fn box_at(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect, focusable: bool
     let id = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = focusable;
+            style.focus_mode = fret_core::FocusMode::from(focusable);
             style.width = Length::Px(rect.width);
             style.height = Length::Px(rect.height);
             if parent.is_some() {

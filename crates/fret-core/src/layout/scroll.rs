@@ -287,6 +287,12 @@ impl UiTree {
         })
     }
 
+    pub(crate) fn scroll_can_move(&self, id: NodeId, axis: usize, delta: f32) -> bool {
+        let offset = self.scroll_offset(id)[axis];
+        let limit = self.scroll_limit(id)[axis];
+        delta > 0.0 && offset < limit.max(0.0) || delta < 0.0 && offset > limit.min(0.0)
+    }
+
     pub(crate) fn route_smooth_wheel(
         &mut self,
         root: NodeId,
@@ -300,27 +306,22 @@ impl UiTree {
         let mut targets = [None; 2];
         for (index, &hit) in path.iter().enumerate() {
             let id = self.wheel_scroll_target(hit);
-            if !self.valid_smooth_wheel_target(root, id) {
-                continue;
-            }
-            let style = self.styles.flags[id];
-            let axes = style.scroll_axes();
-            let limit = self.scroll_limit(id);
-            let offset = self.scroll_offset(id);
-            for axis in order {
-                if !axes[axis] || targets[axis].is_some() || delta[axis] == 0.0 {
-                    continue;
-                }
-                if style.overscroll_behavior == OverscrollBehavior::Contain
-                    || delta[axis] > 0.0 && offset[axis] < limit[axis].max(0.0)
-                    || delta[axis] < 0.0 && offset[axis] > limit[axis].min(0.0)
-                {
-                    targets[axis] = Some((index, id));
-                } else if !self.reduced_motion() && limit[axis] != 0.0 {
-                    fallback[axis].get_or_insert(id);
+            if self.valid_smooth_wheel_target(root, id) {
+                let style = self.styles.flags[id];
+                for axis in order {
+                    if !style.scroll_axes()[axis] || targets[axis].is_some() || delta[axis] == 0.0 {
+                        continue;
+                    }
+                    if style.overscroll_behavior == OverscrollBehavior::Contain
+                        || self.scroll_can_move(id, axis, delta[axis])
+                    {
+                        targets[axis] = Some((index, id));
+                    } else if !self.reduced_motion() && self.scroll_limit(id)[axis] != 0.0 {
+                        fallback[axis].get_or_insert(id);
+                    }
                 }
             }
-            if targets[dominant].is_some() {
+            if targets[dominant].is_some() || self.has_node_event(hit, &EventKind::Wheel) {
                 break;
             }
         }
@@ -353,6 +354,7 @@ impl UiTree {
         &mut self,
         root: NodeId,
         pointer: PointerId,
+        delta: [f32; 2],
     ) -> Option<WheelRoute> {
         let owner = (root, pointer);
         let gesture = self.scroll_motion.wheel_gestures.get(&owner)?;
@@ -363,6 +365,16 @@ impl UiTree {
         let (id, axis) = gesture.target?;
         if !self.valid_smooth_wheel_target(root, id) || !self.styles.flags[id].scroll_axes()[axis] {
             self.retire_wheel_gesture(owner);
+            return None;
+        }
+        let axes = self.styles.flags[id].scroll_axes();
+        if !axes
+            .into_iter()
+            .zip(delta)
+            .any(|(enabled, step)| enabled && step != 0.0)
+        {
+            self.scroll_motion.wheel_gestures.get_mut(&owner)?.target = None;
+            self.stop_owned_scroll_motion(owner, id);
             return None;
         }
         if self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Auto

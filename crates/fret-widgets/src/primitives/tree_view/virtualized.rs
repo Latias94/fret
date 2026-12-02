@@ -812,7 +812,7 @@ impl VirtualTree {
         style.inset.right = None;
         style.width = Length::Percent(100.0);
         style.height = Length::Px(self.options.row_height);
-        style.focusable = true;
+        style.focus_mode = fret_core::FocusMode::All;
         style.cursor.get_or_insert(CursorIcon::Pointer);
         let _ = tree
             .node_mut(row)
@@ -903,7 +903,7 @@ impl VirtualTree {
         }
         if let Some(fold) = parts.fold {
             let mut style = self.row_style.fold.clone();
-            style.focusable = false;
+            style.focus_mode = fret_core::FocusMode::None;
             let margin = match style.margin.start {
                 Length::Px(px) => px,
                 _ => 0.0,

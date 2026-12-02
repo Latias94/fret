@@ -85,7 +85,7 @@ fn removing_the_last_dispatched_root_leaves_new_editors_interactive() {
     let editor = tree.spawn(
         NodeKind::Text("draft".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, editor).unwrap();
@@ -174,7 +174,7 @@ fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.node_mut(id)
@@ -355,7 +355,7 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
     let editor = tree.spawn(
         NodeKind::Text("edit".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, editor).unwrap();
@@ -418,7 +418,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
     let editor = tree.spawn(
         NodeKind::Text("edit".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(outer, editor).unwrap();
@@ -628,7 +628,7 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
     );
     let viewport = tree.spawn(
         NodeKind::viewport(None, fret_render::UvRect::FULL, true),
-        NodeStyle::default(),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     tree.append_child(root, viewport).unwrap();
     tree.node_mut(viewport)
@@ -948,7 +948,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     let input = tree.spawn(
         NodeKind::Text("".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(modal, input).unwrap();
@@ -1176,7 +1176,7 @@ fn detaching_an_editor_retires_its_focus_clipboard_ime_and_capture() {
     let editor = tree.spawn(
         NodeKind::Text("ABC".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, editor).unwrap();
@@ -1234,7 +1234,7 @@ fn moving_a_hovered_editor_out_of_a_modal_clears_old_ancestors_and_recovers_focu
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
     let focusable = NodeStyle::default().with(|style| {
-        style.focusable = true;
+        style.focus_mode = fret_core::FocusMode::All;
     });
     let editor = tree.spawn(NodeKind::Text("old".into()), focusable.clone());
     let fallback = tree.spawn(NodeKind::Box, focusable);
@@ -1306,7 +1306,7 @@ fn menu_over_modal_receives_keys_and_blurs_its_editor_on_background_click() {
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let menu = tree.spawn(NodeKind::Box, NodeStyle::default());
     let focusable = NodeStyle::default().with(|style| {
-        style.focusable = true;
+        style.focus_mode = fret_core::FocusMode::All;
     });
     let button = tree.spawn(NodeKind::Box, focusable.clone());
     let editor = tree.spawn(NodeKind::Text("draft".into()), focusable);
@@ -1420,7 +1420,10 @@ fn hiding_disabling_or_covering_a_branch_releases_pointer_lock_immediately() {
 fn closed_layer_does_not_restore_its_return_editor_after_it_leaves_the_surface() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let editor = tree.spawn(NodeKind::Text("opener".into()), NodeStyle::default());
+    let editor = tree.spawn(
+        NodeKind::Text("opener".into()),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     tree.append_child(root, editor).unwrap();
     tree.set_text_input(editor, Some(Default::default()));
     assert!(tree.set_focus_in(root, editor));
@@ -1445,7 +1448,10 @@ fn reparenting_to_a_detached_container_retires_capture_editing_and_focus() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let editor = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
+    let editor = tree.spawn(
+        NodeKind::Text("original".into()),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     tree.append_child(root, branch).unwrap();
     tree.append_child(branch, editor).unwrap();
     for id in [root, branch, editor] {
@@ -1502,7 +1508,10 @@ fn attaching_a_standalone_session_or_moving_it_under_a_disabled_sibling_retires_
                 ))
             })
             .unwrap();
-        let branch = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
+        let branch = tree.spawn(
+            NodeKind::Text("original".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        );
         tree.node_mut(branch)
             .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0)))
             .unwrap();
@@ -1636,7 +1645,7 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
         let editor = tree.spawn(
             NodeKind::Text("draft".into()),
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         );
         tree.append_child(popup, editor).unwrap();
@@ -1729,7 +1738,7 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
     let editor = tree.spawn(
         NodeKind::Text("draft".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(trap, editor).unwrap();
@@ -1793,7 +1802,7 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
         NodeKind::Text("edit".into()),
         NodeStyle::default().with(|style| {
             style.height = Length::Px(20.0);
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     let scroll = tree.spawn(
@@ -1920,7 +1929,7 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
     let viewport = tree.spawn(
         NodeKind::viewport(Some(TextureId(8)), UvRect::FULL, true),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, viewport).unwrap();

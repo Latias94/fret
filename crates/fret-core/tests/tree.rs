@@ -119,7 +119,7 @@ fn hit_test_and_action_dispatch_work_without_closures() {
     let btn = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, btn).unwrap();
@@ -151,12 +151,15 @@ fn hit_test_and_action_dispatch_work_without_closures() {
 #[test]
 fn disabled_ancestor_blocks_click_and_preserves_existing_focus() {
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
     let leaf = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, branch).unwrap();
@@ -180,12 +183,13 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     let parent = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
+            style.focus_mode = fret_core::FocusMode::All;
             style.tab_index = Some(0);
         }),
     );
@@ -234,7 +238,10 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
 fn pseudo_drains_are_selective_and_dirty_a11y_only_when_semantic_bits_change() {
     let mut tree = UiTree::new();
     let first = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let second = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let second = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     tree.set_pseudo_state(first, PseudoState::DISABLED, true);
     tree.clear_dirty();
     let mut a11y = tree.subscribe_a11y();

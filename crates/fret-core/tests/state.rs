@@ -83,6 +83,12 @@ fn focus_within_keeps_shared_ancestors_for_all_seats_and_follows_reparenting() {
     let first = child(&mut tree, left);
     let second = child(&mut tree, left);
     let other_seat = SeatId(1);
+    for target in [first, second] {
+        tree.node_mut(target)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+            .unwrap();
+    }
 
     assert!(tree.set_focus_in(root, first));
     assert!(tree.set_focus_for_seat(root, other_seat, first));
@@ -118,7 +124,11 @@ fn semantic_states_remain_independent_and_read_only_keeps_focus_and_copy() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let description = child(&mut tree, root);
     let field = tree
-        .spawn_child(root, NodeKind::Text("value".into()), NodeStyle::default())
+        .spawn_child(
+            root,
+            NodeKind::Text("value".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     let role = SemanticsRole::from_name("spinbutton").unwrap();
     tree.node_mut(field)
@@ -167,7 +177,11 @@ fn layers_inherit_read_only_and_disabled_from_their_presenting_surface() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     let field = tree
-        .spawn_child(popup, NodeKind::Text("value".into()), NodeStyle::default())
+        .spawn_child(
+            popup,
+            NodeKind::Text("value".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     tree.set_text_input(field, Some(Default::default()));
 
@@ -194,13 +208,17 @@ fn opening_and_exiting_a_layer_tracks_focus_without_intercepting_input_during_ex
     let owner = child(&mut tree, root);
     let popup = child(&mut tree, owner);
     let item = child(&mut tree, popup);
+    tree.node_mut(item)
+        .unwrap()
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+        .unwrap();
     for id in [root, background, popup, item] {
         tree.node_mut(id)
             .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0)))
             .unwrap();
     }
     tree.node_mut(background)
-        .and_then(|mut node| node.edit_style(|style| style.focusable = true))
+        .and_then(|mut node| node.edit_style(|style| style.focus_mode = fret_core::FocusMode::All))
         .unwrap();
     tree.node_mut(popup)
         .and_then(|mut node| node.edit_style(|style| style.background = Color::WHITE))
@@ -253,6 +271,10 @@ fn exiting_an_empty_modal_restores_focus_before_the_layer_closes() {
     let mut tree = UiTree::new();
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
     let trigger = child(&mut tree, surface);
+    tree.node_mut(trigger)
+        .unwrap()
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+        .unwrap();
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     assert!(tree.set_focus_in(surface, trigger));
     tree.open_layer(surface, Layer::new(modal, LayerKind::Modal))

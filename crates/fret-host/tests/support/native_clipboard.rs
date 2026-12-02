@@ -14,7 +14,7 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     let root = tree.spawn(
         NodeKind::Text("hi".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_input(root, Some(Default::default()));
@@ -205,7 +205,10 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
 #[test]
 fn unfocused_native_clipboard_leaves_the_preserved_editor_untouched() {
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+    let root = tree.spawn(
+        NodeKind::Text("typed".into()),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     assert!(tree.set_text_selection_utf16(root, [1, 4]));
@@ -243,7 +246,10 @@ fn unfocused_native_clipboard_leaves_the_preserved_editor_untouched() {
 #[test]
 fn native_ime_disable_after_blur_preserves_selection_and_allows_a_new_composition() {
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Text("value".into()), NodeStyle::default());
+    let root = tree.spawn(
+        NodeKind::Text("value".into()),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     assert!(tree.set_text_selection_utf16(root, [1, 3]));
@@ -317,7 +323,7 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     let root = tree.spawn(
         NodeKind::Text("private".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_input(root, Some(Default::default()));
@@ -358,7 +364,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
     let root = tree.spawn(
         NodeKind::Text("hi".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_input(root, Some(Default::default()));
@@ -421,7 +427,7 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     let modal = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.open_layer(
@@ -441,7 +447,7 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     let editor = tree.spawn(
         NodeKind::Text("copy".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.node_mut(editor)
@@ -507,7 +513,10 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
 fn primary_clipboard_and_select_all_accept_physical_keys_without_accepting_the_other_modifier() {
     use fret_core::PhysicalKey;
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Text("sample".into()), NodeStyle::default());
+    let root = tree.spawn(
+        NodeKind::Text("sample".into()),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+    );
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);

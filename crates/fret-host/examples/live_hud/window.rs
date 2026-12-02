@@ -191,6 +191,7 @@ impl ApplicationHandler<()> for App {
                         ctrl: keys.control_key(),
                         alt: keys.alt_key(),
                         meta: keys.super_key(),
+                        ..Default::default()
                     },
                 ));
             }

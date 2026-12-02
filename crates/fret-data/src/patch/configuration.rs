@@ -304,17 +304,28 @@ fn drag_kind_name(name: &str) -> Option<DragKindId> {
 pub(super) fn focus_link(name: &str) -> bool {
     matches!(
         name,
-        "nav-up" | "nav-down" | "nav-left" | "nav-right" | "forward-focus" | "clear-text"
+        "nav-up"
+            | "nav-down"
+            | "nav-left"
+            | "nav-right"
+            | "nav-up-left"
+            | "nav-up-right"
+            | "nav-down-left"
+            | "nav-down-right"
+            | "forward-focus"
+            | "clear-text"
+            | "return-focus"
     )
 }
 
 pub(super) fn focus_property(name: &str) -> bool {
-    focus_link(name) || matches!(name, "focus-scope" | "nav-trap")
+    focus_link(name) || matches!(name, "focus-scope" | "nav-trap" | "trap-pointer")
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct FocusConfig {
-    scope: Option<bool>,
+    scope: Option<(bool, bool)>,
+    return_focus: Option<NodeId>,
     trap: NavTrap,
     neighbors: Option<NavNeighbors>,
     forward: Option<NavTarget>,
@@ -322,13 +333,22 @@ pub(super) struct FocusConfig {
 }
 
 impl FocusConfig {
-    fn scope(values: &[(SmolStr, UiValue)]) -> Option<bool> {
-        match find_prop(values, "focus-scope") {
+    fn scope(values: &[(SmolStr, UiValue)]) -> Option<(bool, bool)> {
+        let trap_pointer = find_prop(values, "trap-pointer")
+            .and_then(UiValue::as_bool)
+            .unwrap_or_default();
+        let trap = match find_prop(values, "focus-scope") {
             Some(UiValue::Bool(true)) => Some(false),
             Some(value) if matches!(value.as_str(), Some("group" | "remember")) => Some(false),
             Some(value) if value.as_str() == Some("trap") => Some(true),
             _ => None,
-        }
+        };
+        (trap.is_some()
+            || trap_pointer
+            || find_prop(values, "return-focus")
+                .and_then(UiValue::as_str)
+                .is_some())
+        .then_some((trap.unwrap_or_default(), trap_pointer))
     }
 
     /// Installs scope boundaries before resolving navigation links. Returns whether membership changed.
@@ -343,8 +363,10 @@ impl FocusConfig {
         if scope != old {
             tree.set_focus_scope(
                 id,
-                scope.map(|trap| FocusScope {
+                scope.map(|(trap, trap_pointer)| FocusScope {
                     trap,
+                    trap_pointer,
+                    return_focus: previous.and_then(|config| config.return_focus),
                     remember_last: true,
                     ..FocusScope::default()
                 }),
@@ -384,16 +406,17 @@ impl FocusConfig {
             },
             _ => NavTrap::empty(),
         };
-        let [up, down, left, right] = ["nav-up", "nav-down", "nav-left", "nav-right"].map(resolve);
-        let neighbors = [&up, &down, &left, &right]
-            .iter()
-            .any(|target| **target != NavTarget::Auto)
-            .then_some(NavNeighbors {
-                up,
-                down,
-                left,
-                right,
-            });
+        let neighbors = NavNeighbors {
+            up: resolve("nav-up"),
+            down: resolve("nav-down"),
+            left: resolve("nav-left"),
+            right: resolve("nav-right"),
+            up_left: resolve("nav-up-left"),
+            up_right: resolve("nav-up-right"),
+            down_left: resolve("nav-down-left"),
+            down_right: resolve("nav-down-right"),
+        };
+        let neighbors = (neighbors != NavNeighbors::default()).then_some(neighbors);
         let forward = links
             .and_then(|links| {
                 links.resolve_where(tree, id, prop("forward-focus"), |target| {
@@ -404,6 +427,7 @@ impl FocusConfig {
             .map(NavTarget::Node);
         Self {
             scope: Self::scope(values),
+            return_focus: links.and_then(|links| links.resolve(tree, id, prop("return-focus"))),
             trap,
             neighbors,
             forward,
@@ -412,6 +436,20 @@ impl FocusConfig {
     }
 
     pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self) {
+        if self.return_focus != previous.return_focus
+            && let Some((trap, trap_pointer)) = self.scope
+        {
+            tree.set_focus_scope(
+                id,
+                Some(FocusScope {
+                    trap,
+                    trap_pointer,
+                    return_focus: self.return_focus,
+                    remember_last: true,
+                    ..FocusScope::default()
+                }),
+            );
+        }
         if self.trap != previous.trap {
             tree.set_nav_trap(id, self.trap);
         }
@@ -444,6 +482,8 @@ pub(super) fn layer_property(name: &str) -> bool {
             | "dismiss-on-backdrop"
             | "dismiss-on-blur"
             | "click-through-dismiss"
+            | "safe-corridor"
+            | "interactive-tooltip"
     )
 }
 
@@ -465,6 +505,7 @@ impl LayerRequest {
         let kind = match value("layer")?.as_str()? {
             "persistent" => LayerKind::Persistent,
             "popover" => LayerKind::Popover,
+            "hover-card" => LayerKind::HoverCard,
             "menu" => LayerKind::Menu,
             "modal" => LayerKind::Modal,
             "tooltip" => LayerKind::Tooltip,
@@ -500,7 +541,10 @@ impl LayerRequest {
         };
         let flag =
             |name, default| value(name).map_or(default, |value| *value == UiValue::Bool(true));
-        let light = matches!(kind, LayerKind::Popover | LayerKind::Menu);
+        let light = matches!(
+            kind,
+            LayerKind::Popover | LayerKind::HoverCard | LayerKind::Menu
+        );
         let parent_layer = (kind == LayerKind::Menu)
             .then(|| {
                 let anchor = anchor?;
@@ -516,6 +560,10 @@ impl LayerRequest {
             surface,
             Layer::new(id, kind).with(|layer| {
                 layer.anchor = anchor;
+                layer.safe_corridor = flag("safe-corridor", false);
+                if kind == LayerKind::Tooltip {
+                    layer.occlude = flag("interactive-tooltip", false);
+                }
                 layer.parent_layer = parent_layer;
                 layer.placement_target = placement_target;
                 layer.placement = placement

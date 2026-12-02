@@ -1,11 +1,11 @@
-//! Pointer intent for cascading menu layers.
+//! Pointer intent for anchored layers.
 
 use fret_render::Rect;
 
-use super::{HitFilter, PointerPosition};
+use super::{HitFilter, PointerId, PointerPosition};
 use crate::{
     ChangeSource, NodeId, UiTree,
-    behaviors::{Interaction, PlacementSide},
+    behaviors::{Interaction, Layer, LayerKind, PlacementSide},
 };
 
 const EDGE_PADDING: f32 = 8.0;
@@ -13,37 +13,37 @@ const JITTER: f32 = 1.0;
 const REST_SECONDS: f32 = 0.3;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SubmenuHover {
-    pub(super) layer: NodeId,
+/// A triangle from the pointer's exit point to the near edge of an overlay.
+pub struct SafeCorridor {
     apex: [f32; 2],
     last_motion: [f32; 2],
     remaining: f32,
-    raw_hit: Option<NodeId>,
 }
 
-impl SubmenuHover {
-    pub(super) fn new(layer: NodeId, apex: [f32; 2]) -> Self {
+impl SafeCorridor {
+    pub fn new(apex: [f32; 2]) -> Self {
         Self {
-            layer,
             apex,
             last_motion: apex,
             remaining: REST_SECONDS,
-            raw_hit: None,
         }
     }
 
-    pub(super) fn is_active(self) -> bool {
+    pub fn is_active(self) -> bool {
         self.remaining > 0.0
     }
 
-    pub(super) fn advance(
+    /// Tests motion toward the target and refreshes the rest timer after meaningful movement.
+    pub fn advance(
         &mut self,
         bounds: Rect,
         side: Option<PlacementSide>,
         from: [f32; 2],
         point: [f32; 2],
-        hit: Option<NodeId>,
     ) -> bool {
+        if !self.is_active() {
+            return false;
+        }
         let Some((axis, edge, low, high)) = self.edge(bounds, side) else {
             return false;
         };
@@ -61,8 +61,14 @@ impl SubmenuHover {
             self.last_motion = point;
             self.remaining = REST_SECONDS;
         }
-        self.raw_hit = hit;
         true
+    }
+
+    /// Advances the rest timeout in caller-supplied seconds.
+    pub fn tick(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.remaining = (self.remaining - dt).max(0.0);
+        }
     }
 
     fn edge(self, bounds: Rect, side: Option<PlacementSide>) -> Option<(usize, f32, f32, f32)> {
@@ -96,20 +102,98 @@ impl SubmenuHover {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HoverCorridor {
+    layer: NodeId,
+    geometry: SafeCorridor,
+    raw_hit: Option<NodeId>,
+}
+
 impl UiTree {
-    pub(super) fn submenu_corridor(
+    fn corridor_layer(&self, surface: NodeId) -> Option<Layer> {
+        self.interactive_layers(surface)
+            .rfind(|layer| layer.kind != LayerKind::Persistent)
+    }
+
+    pub(super) fn is_corridor_menu_anchor(
+        &self,
+        surface: NodeId,
+        pointer: PointerId,
+        anchor: NodeId,
+    ) -> bool {
+        self.input.pointer_positions.iter().any(|position| {
+            position.root == surface
+                && position.id == pointer
+                && position.corridor.is_some_and(|hover| {
+                    hover.geometry.is_active() && self.layers.is_menu_anchor(hover.layer, anchor)
+                })
+        }) && self.can_interact_in(surface, anchor, Interaction::Activate)
+    }
+
+    fn corridor_target(
         &self,
         surface: NodeId,
         hit: Option<NodeId>,
     ) -> Option<(NodeId, NodeId, Rect, Option<PlacementSide>)> {
-        let layer = self.top_interactive_overlay(surface)?;
-        let anchor = layer.anchor.filter(|_| layer.parent_layer.is_some())?;
+        let layer = self.corridor_layer(surface)?;
+        if !layer.occlude || !(layer.safe_corridor || layer.parent_layer.is_some()) {
+            return None;
+        }
+        let anchor = layer.placement_anchor()?;
         if hit.is_some_and(|hit| self.is_within(hit, layer.root) || self.is_within(hit, anchor)) {
             return None;
         }
-        let menu = self.visible_rect(layer.root, self.bounds(layer.root)?)?;
+        let bounds = self.visible_rect(layer.root, self.bounds(layer.root)?)?;
         let side = self.layer_placement(layer.root).map(|placed| placed.side);
-        Some((layer.root, anchor, menu, side))
+        Some((layer.root, anchor, bounds, side))
+    }
+
+    pub(super) fn safe_corridor_hover(
+        &mut self,
+        root: NodeId,
+        id: PointerId,
+        from: Option<[f32; 2]>,
+        point: [f32; 2],
+        hit: Option<NodeId>,
+        filter: Option<&HitFilter<'_>>,
+    ) -> Option<NodeId> {
+        let index = self
+            .input
+            .pointer_positions
+            .iter()
+            .position(|p| p.root == root && p.id == id)?;
+        let position = self.input.pointer_positions[index];
+        self.input.pointer_positions[index].corridor = None;
+        let (layer, anchor, bounds, side) = self.corridor_target(root, hit)?;
+        let from = from?;
+        let mut geometry = position
+            .corridor
+            .filter(|hover| hover.layer == layer && hover.geometry.is_active())
+            .map(|hover| hover.geometry)
+            .or_else(|| {
+                let over_anchor = if let Some(filter) = filter {
+                    self.input
+                        .hovers
+                        .iter()
+                        .any(|(pointer, path)| *pointer == id && path.contains(&anchor))
+                        || self
+                            .menu_bar_hit_test(root, layer, from, Some(filter))
+                            .is_some_and(|hit| self.is_within(hit, anchor))
+                } else {
+                    self.visible_anchor_bounds(root, anchor)
+                        .is_some_and(|bounds| bounds.contains(from[0], from[1]))
+                };
+                over_anchor.then(|| SafeCorridor::new(from))
+            })?;
+        if !geometry.advance(bounds, side, from, point) {
+            return None;
+        }
+        self.input.pointer_positions[index].corridor = Some(HoverCorridor {
+            layer,
+            geometry,
+            raw_hit: hit,
+        });
+        Some(anchor)
     }
 
     /// Probes the active menu's trigger branch when its shield blocks a pointer move.
@@ -125,8 +209,8 @@ impl UiTree {
             || self.input.pointer_positions.iter().any(|p| {
                 p.root == surface
                     && p.point == point
-                    && p.submenu_hover
-                        .is_some_and(|hover| hover.layer == menu && hover.is_active())
+                    && p.corridor
+                        .is_some_and(|hover| hover.layer == menu && hover.geometry.is_active())
             })
             || self.surface_mapping(surface).is_some_and(|mapping| {
                 mapping.has_letterbox() && !mapping.contains_logical_point(point)
@@ -170,18 +254,20 @@ impl UiTree {
         (branch == surface).then(|| hit(branch).filter(|&id| eligible(id)))?
     }
 
-    pub(super) fn reconcile_submenu_hover(
+    pub(super) fn reconcile_safe_corridor(
         &mut self,
         position: PointerPosition,
         hit: Option<NodeId>,
     ) -> Option<NodeId> {
-        let Some(mut hover) = position.submenu_hover.filter(|hover| hover.is_active()) else {
+        let Some(mut hover) = position.corridor.filter(|hover| hover.geometry.is_active()) else {
             return hit;
         };
         let anchor = (|| {
-            let (layer, anchor, bounds, side) = self.submenu_corridor(position.root, hit)?;
+            let (layer, anchor, bounds, side) = self.corridor_target(position.root, hit)?;
             (layer == hover.layer
-                && hover.advance(bounds, side, position.point, position.point, hit))
+                && hover
+                    .geometry
+                    .advance(bounds, side, position.point, position.point))
             .then_some(anchor)
         })();
         if let Some(current) = self
@@ -190,30 +276,51 @@ impl UiTree {
             .iter_mut()
             .find(|p| p.root == position.root && p.id == position.id)
         {
-            current.submenu_hover = anchor.map(|_| hover);
+            hover.raw_hit = hit;
+            current.corridor = anchor.map(|_| hover);
         }
         anchor.or(hit)
     }
 
-    pub(crate) fn has_submenu_hover_work(&self) -> bool {
+    pub(crate) fn has_safe_corridor_work(&self) -> bool {
         self.input
             .pointer_positions
             .iter()
-            .any(|p| p.submenu_hover.is_some_and(SubmenuHover::is_active))
+            .any(|p| p.corridor.is_some_and(|hover| hover.geometry.is_active()))
     }
 
-    pub(crate) fn tick_submenu_hovers(&mut self, dt: f32) -> bool {
+    pub(crate) fn clear_layer_hover_corridors(&mut self, layer: NodeId) {
+        for position in &mut self.input.pointer_positions {
+            if position.corridor.is_some_and(|hover| hover.layer == layer) {
+                position.corridor = None;
+                position.hit = None;
+            }
+        }
+    }
+
+    pub(crate) fn tick_safe_corridors(&mut self, dt: f32) -> bool {
         let mut busy = false;
         for index in 0..self.input.pointer_positions.len() {
             let position = self.input.pointer_positions[index];
-            let Some(mut hover) = position.submenu_hover.filter(|hover| hover.is_active()) else {
+            let Some(mut hover) = position.corridor.filter(|hover| hover.geometry.is_active())
+            else {
                 continue;
             };
-            hover.remaining = (hover.remaining - dt).max(0.0);
-            let valid = self.submenu_hover_valid(position, hover);
-            self.input.pointer_positions[index].submenu_hover = valid.then_some(hover);
-            busy |= valid;
-            if !valid || hover.is_active() {
+            hover.geometry.tick(dt);
+            if !self.safe_corridor_valid(position, hover) {
+                self.input.pointer_positions[index].corridor = None;
+                self.input.pointer_positions[index].hit = None;
+                self.invalidate_pointer_geometry();
+                continue;
+            }
+            let menu = self
+                .layers()
+                .layer(hover.layer)
+                .is_some_and(|layer| layer.kind == LayerKind::Menu);
+            self.input.pointer_positions[index].corridor =
+                (menu || hover.geometry.is_active()).then_some(hover);
+            busy = true;
+            if hover.geometry.is_active() {
                 continue;
             }
             let hit = if position.filtered {
@@ -226,14 +333,16 @@ impl UiTree {
         busy
     }
 
-    fn submenu_hover_valid(&self, position: PointerPosition, hover: SubmenuHover) -> bool {
+    fn safe_corridor_valid(&self, position: PointerPosition, hover: HoverCorridor) -> bool {
         self.window_has_focus(position.root)
             && self.active_input_device() == position.id.device()
             && self.capture(position.id).is_none()
             && self.drag_session().is_none()
-            && self
-                .top_interactive_overlay(position.root)
-                .is_some_and(|layer| layer.root == hover.layer)
+            && self.corridor_layer(position.root).is_some_and(|layer| {
+                layer.root == hover.layer
+                    && layer.occlude
+                    && (layer.safe_corridor || layer.parent_layer.is_some())
+            })
     }
 
     /// Takes a settled submenu hover after the caller advances time and lays out the tree.
@@ -242,11 +351,11 @@ impl UiTree {
             .input
             .pointer_positions
             .iter()
-            .position(|p| p.submenu_hover.is_some_and(|hover| !hover.is_active()))
+            .position(|p| p.corridor.is_some_and(|hover| !hover.geometry.is_active()))
         {
             let position = self.input.pointer_positions[index];
-            let hover = self.input.pointer_positions[index].submenu_hover.take()?;
-            if self.submenu_hover_valid(position, hover)
+            let hover = self.input.pointer_positions[index].corridor.take()?;
+            if self.safe_corridor_valid(position, hover)
                 && let Some(hit) = position.hit
             {
                 return Some((position.root, hit, position.id.source()));

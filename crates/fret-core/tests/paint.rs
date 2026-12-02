@@ -797,7 +797,7 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
     let editor = tree.spawn(
         NodeKind::Text("A".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.node_mut(label)
@@ -879,7 +879,7 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
     let editor = tree.spawn(
         NodeKind::Text("AB".into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, editor).unwrap();

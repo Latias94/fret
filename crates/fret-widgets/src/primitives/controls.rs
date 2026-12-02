@@ -1,7 +1,7 @@
 use fret_core::EventKind;
 use std::{collections::BTreeSet, iter::successors};
 
-use fret_core::input::{CursorIcon, DragPayload, KeyCode, KeyStroke};
+use fret_core::input::{CursorIcon, DragPayload, DropAllowed, DropZone, KeyCode, KeyStroke};
 use fret_core::layout::{FlexDirection, Overflow};
 use fret_core::semantics::{
     SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsRole,
@@ -58,19 +58,23 @@ impl Widgets {
             DragNumber(_) | Toggle(_) => NodeKind::Text(SmolStr::default()),
             _ => NodeKind::Box,
         };
-        style.focusable |= matches!(
-            primitive,
-            Button { .. }
-                | TextInput { .. }
-                | DragNumber(_)
-                | Toggle(_)
-                | Dropdown(_)
-                | ScrollView
-                | Viewport {
-                    interactive: true,
-                    ..
-                }
-        );
+        if style.focus_mode == fret_core::FocusMode::None
+            && matches!(
+                primitive,
+                Button { .. }
+                    | TextInput { .. }
+                    | DragNumber(_)
+                    | Toggle(_)
+                    | Dropdown(_)
+                    | ScrollView
+                    | Viewport {
+                        interactive: true,
+                        ..
+                    }
+            )
+        {
+            style.focus_mode = fret_core::FocusMode::All;
+        }
         if matches!(primitive, ScrollView) && !style.scrolls() {
             style.overflow_y = Overflow::Scroll;
         }
@@ -333,6 +337,15 @@ impl Widgets {
             return false;
         }
         let layout_changed = self.sync_virtual_trees(tree, options);
+        if !layout_changed {
+            let allowed = self.drop_policy(options);
+            tree.reconcile_scrolled_drag_over(DispatchOptions {
+                drop_allowed: (!self.drag_has_external_drop_policy
+                    || options.drop_allowed.is_some())
+                .then_some(&allowed as &DropAllowed<'_>),
+                ..options
+            });
+        }
         self.sync_menu_layout(tree);
         for id in &self.ranges {
             if let Some(Control::Range(control)) = self.controls.get(id) {
@@ -340,6 +353,18 @@ impl Widgets {
             }
         }
         layout_changed
+    }
+
+    pub(super) fn drop_policy<'a>(
+        &'a self,
+        options: DispatchOptions<'a>,
+    ) -> impl Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a {
+        move |tree, source, target, payload, zone| {
+            self.tree_drop_allowed(tree, source, target, payload, zone)
+                && options
+                    .drop_allowed
+                    .is_none_or(|allowed| allowed(tree, source, target, payload, zone))
+        }
     }
 
     fn range_owner(&self, tree: &UiTree, target: NodeId) -> Option<NodeId> {
@@ -481,21 +506,24 @@ impl Widgets {
             | PointerCancel { id } => tree.pointer_capture(id).map(|capture| capture.target),
             _ => None,
         };
-        let allowed =
-            |tree: &UiTree, source: Option<NodeId>, target, payload: &DragPayload, zone| {
-                self.tree_drop_allowed(tree, source, target, payload, zone)
-                    && options
-                        .drop_allowed
-                        .is_none_or(|allowed| allowed(tree, source, target, payload, zone))
-            };
-        let mut response = tree.dispatch(
-            root,
-            event.clone(),
-            DispatchOptions {
-                drop_allowed: Some(&allowed),
-                ..options
-            },
-        );
+        let mut response = {
+            let allowed = self.drop_policy(options);
+            tree.dispatch(
+                root,
+                event.clone(),
+                DispatchOptions {
+                    drop_allowed: Some(&allowed),
+                    ..options
+                },
+            )
+        };
+        if let Some(drag) = tree.drag_session() {
+            if matches!(event, PointerMove { id, .. } if id == drag.pointer()) {
+                self.drag_has_external_drop_policy = options.drop_allowed.is_some();
+            }
+        } else {
+            self.drag_has_external_drop_policy = false;
+        }
         let source = event_source(tree, &event);
         let activation = tree.input_activation();
         if seat == SeatId::PRIMARY

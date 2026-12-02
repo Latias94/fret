@@ -945,6 +945,130 @@ fn wheel_without_a_scrollable_hit_can_pass_through() {
 }
 
 #[test]
+fn stop_children_pass_wheel_and_trackpad_to_enabled_scroll_ancestors() {
+    for disabled in [false, true] {
+        let mut tree = UiTree::new();
+        let root = viewport(&mut tree, 100.0, 60.0);
+        let card = tree
+            .spawn_child(root, NodeKind::Box, box_size(100.0, 150.0))
+            .unwrap();
+        let button = tree
+            .spawn_child(
+                card,
+                NodeKind::Box,
+                box_size(100.0, 100.0).with(|style| style.pointer_filter = PointerFilter::Stop),
+            )
+            .unwrap();
+        tree.set_control_activation(button, true);
+        tree.set_pseudo_state(card, fret_core::PseudoState::DISABLED, disabled);
+        layout(&mut tree);
+
+        let point = [10.0, 20.0];
+        let wheel = PointerPhase::Wheel([0.0, 15.0], Modifiers::default());
+        assert_eq!(tree.hit_test(root, point), Some(button));
+        assert!(
+            tree.dispatch(root, wheel.at(PointerId::Mouse, point), Default::default())
+                .consumed
+        );
+        assert_eq!(tree.scroll_offset(root), [0.0, 15.0], "disabled={disabled}");
+        for (phase, delta) in [
+            (ScrollPhase::Started, 10.0),
+            (ScrollPhase::Moved, 15.0),
+            (ScrollPhase::Ended, 0.0),
+        ] {
+            let _ = tree.dispatch(root, trackpad(phase, delta, point), Default::default());
+        }
+        assert_eq!(tree.scroll_offset(root), [0.0, 40.0], "disabled={disabled}");
+    }
+}
+
+fn cross_axis_viewports() -> (UiTree, NodeId, NodeId) {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        box_size(100.0, 60.0).with(|style| style.overflow_y = Overflow::Scroll),
+    );
+    let content = tree
+        .spawn_child(root, NodeKind::Box, box_size(100.0, 120.0))
+        .unwrap();
+    let horizontal = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            box_size(100.0, 60.0).with(|style| {
+                style.overflow_x = Overflow::Scroll;
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(horizontal, NodeKind::Box, box_size(200.0, 60.0))
+        .unwrap();
+    layout(&mut tree);
+    (tree, root, horizontal)
+}
+
+#[test]
+fn vertical_wheel_falls_back_to_horizontal_only_after_native_vertical_scroll() {
+    let (mut tree, root, horizontal) = cross_axis_viewports();
+    let point = [10.0, 10.0];
+    let wheel = PointerPhase::Wheel([0.0, 20.0], Modifiers::default()).at(PointerId::Mouse, point);
+    assert!(
+        tree.dispatch(root, wheel.clone(), Default::default())
+            .consumed
+    );
+    assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+    assert_eq!(tree.scroll_offset(horizontal), [0.0; 2]);
+
+    assert!(tree.set_scroll_offset(root, [0.0, 0.0]));
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| style.overflow_y = Overflow::Visible)
+        .unwrap();
+    layout(&mut tree);
+    assert!(tree.dispatch(root, wheel, Default::default()).consumed);
+    assert_eq!(tree.scroll_offset(horizontal), [20.0, 0.0]);
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let scroll = PointerPhase::TrackpadScroll([0.1, 15.0], shift, ScrollPhase::Started);
+    assert!(
+        tree.dispatch(root, scroll.at(PointerId::Mouse, point), Default::default())
+            .consumed
+    );
+    assert_eq!(tree.scroll_offset(horizontal), [35.0, 0.0]);
+}
+
+#[test]
+fn toggling_shift_retargets_a_live_trackpad_gesture_between_scroll_axes() {
+    let (mut tree, vertical, horizontal) = cross_axis_viewports();
+    let point = [20.0, 30.0];
+    for (phase, shift, horizontal_offset, vertical_offset) in [
+        (ScrollPhase::Started, false, 0.0, 10.0),
+        (ScrollPhase::Moved, true, 10.0, 10.0),
+        (ScrollPhase::Moved, true, 20.0, 10.0),
+        (ScrollPhase::Moved, false, 20.0, 20.0),
+    ] {
+        let scroll = PointerPhase::TrackpadScroll(
+            [if shift { 0.1 } else { 0.0 }, 10.0],
+            Modifiers {
+                shift,
+                ..Default::default()
+            },
+            phase,
+        );
+        let response = tree.dispatch(
+            vertical,
+            scroll.at(PointerId::Mouse, point),
+            Default::default(),
+        );
+        assert!(response.consumed);
+        assert_eq!(tree.scroll_offset(horizontal), [horizontal_offset, 0.0]);
+        assert_eq!(tree.scroll_offset(vertical), [0.0, vertical_offset]);
+    }
+}
+
+#[test]
 fn disabled_descendant_does_not_swallow_scroll_gestures() {
     use fret_core::{ActionId, CueId, CueTrigger, EventKind, PseudoState, input::CueSpec};
 

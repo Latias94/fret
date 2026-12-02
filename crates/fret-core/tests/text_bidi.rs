@@ -13,7 +13,7 @@ fn editor(tree: &mut UiTree, source: &str) -> NodeId {
     let id = tree.spawn(
         NodeKind::Text(source.into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
             style.width = Length::Px(640.0);
             style.height = Length::Px(100.0);
         }),

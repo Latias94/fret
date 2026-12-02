@@ -213,6 +213,7 @@ impl UiTree {
                     })),
                     mode: CaptureMode::Pointer,
                     lock_cursor: capture.lock_cursor,
+                    point: Some(point),
                 }),
             );
             return Some(InputResponse::routed(Some(target), true));

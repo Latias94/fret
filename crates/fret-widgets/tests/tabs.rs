@@ -31,7 +31,7 @@ fn tabs(tree: &mut UiTree, widgets: &mut Widgets, parent: NodeId, config: Tabs) 
 fn focusable_child(tree: &mut UiTree, parent: NodeId) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     tree.append_child(parent, id).unwrap();
     id

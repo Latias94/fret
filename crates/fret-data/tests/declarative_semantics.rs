@@ -19,6 +19,62 @@ fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
 }
 
 #[test]
+fn authored_focus_modes_and_scope_links_survive_mount_and_patch() {
+    use fret_core::{
+        FocusMode,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let doc = |mode| {
+        format!(
+            r##"
+        template Main {{
+            button id=opener focusable=#true width=30 height=30
+            box id=scope focus-scope=#true trap-pointer=#true return-focus="#opener" {{
+                button id=disabled_focus focusable=#false
+                box id=pointer_target focus-mode="{mode}"
+                box id=spoken_target focus-mode="accessibility"
+                button id=no_focus focus-mode="none"
+                box id=keyboard_target focus-mode="all"
+            }}
+        }}
+    "##
+        )
+    };
+    let mut mounted = mount(&doc("click"), &mut tree, &mut store);
+    let [opener, scope] = children(&tree, mounted.root());
+    let nodes = children::<5>(&tree, scope);
+    assert_eq!(tree.focus_mode(opener), FocusMode::All);
+    assert_eq!(
+        nodes.map(|id| tree.focus_mode(id)),
+        [
+            FocusMode::None,
+            FocusMode::Click,
+            FocusMode::Accessibility,
+            FocusMode::None,
+            FocusMode::All
+        ]
+    );
+    let root = mounted.root();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+    assert_eq!(tree.hit_test(root, [5.0, 5.0]), Some(opener));
+    assert!(tree.set_focus_in(root, nodes[1]));
+    assert!(tree.hit_test(root, [5.0, 5.0]).is_none());
+    tree.set_focus_scope(scope, None);
+    assert_eq!(tree.focused(), Some(opener));
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&doc("all")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.focus_mode(nodes[1]), FocusMode::All);
+}
+
+#[test]
 fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
     use fret_core::{
         ActiveInputDevice, NavDirection, SeatId, UiAction,
@@ -391,7 +447,7 @@ fn custom_tag_defaults_compose_with_authored_properties_and_reactive_semantics()
         );
         assert_eq!(tree.focused(), Some(defaults));
     }
-    assert!(!tree.style(overrides).unwrap().focusable);
+    assert!(tree.style(overrides).unwrap().focus_mode == fret_core::FocusMode::None);
     assert!(matches!(
         tree.kind(overrides),
         Some(NodeKind::Custom {
@@ -462,7 +518,10 @@ fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
     };
     patch(&mut tree, "template Main { meter id=gauge; }");
     assert_eq!(tree.kind(gauge), Some(&meter_kind()));
-    assert!(tree.style(gauge).unwrap().focusable);
+    assert_eq!(
+        tree.style(gauge).unwrap().focus_mode,
+        fret_core::FocusMode::All
+    );
     let sem = tree.semantic_node(gauge).unwrap();
     assert_eq!(sem.role, SemanticsRole::Slider);
     assert_eq!(sem.label.as_deref(), Some("Default meter"));
@@ -473,7 +532,7 @@ fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
         r#"template Main { box id=gauge aria-label="Plain box"; }"#,
     );
     assert_eq!(tree.kind(gauge), Some(&NodeKind::Box));
-    assert!(!tree.style(gauge).unwrap().focusable);
+    assert!(tree.style(gauge).unwrap().focus_mode == fret_core::FocusMode::None);
     let sem = tree.semantic_node(gauge).unwrap();
     assert_eq!(sem.role, SemanticsRole::Box);
     assert_eq!(sem.label.as_deref(), Some("Plain box"));

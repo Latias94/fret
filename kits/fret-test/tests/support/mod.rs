@@ -213,7 +213,7 @@ impl DragNumber {
             assert!(mount.is_host_container(container));
             let nodes = self.nodes.get_or_insert_with(|| {
                 let style = NodeStyle::default().with(|style| {
-                    style.focusable = true;
+                    style.focus_mode = fret_core::FocusMode::All;
                     style.width = Length::Percent(100.0);
                     style.height = Length::Percent(100.0);
                 });

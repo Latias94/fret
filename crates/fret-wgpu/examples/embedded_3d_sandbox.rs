@@ -473,7 +473,7 @@ fn panel(renderer: &WgpuUiRenderer) -> (Layer, NodeId) {
             style.background = ACCENT;
             style.corners = Corners::all(6.0);
             style.padding = EdgeInsets::all(Length::Px(11.0));
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
         17.0,
         SURFACE,

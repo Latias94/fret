@@ -15,14 +15,16 @@ use crate::{
 
 fn wheel_delta(phase: PointerPhase) -> Option<[f32; 2]> {
     use PointerPhase::{TrackpadScroll, Wheel};
-    let delta = match phase {
-        Wheel([0.0, y], modifiers) | TrackpadScroll([0.0, y], modifiers, _) if modifiers.shift => {
-            [y, 0.0]
-        }
-        Wheel(delta, _) | TrackpadScroll(delta, _, _) => delta,
+    let (delta, modifiers) = match phase {
+        Wheel(delta, modifiers) | TrackpadScroll(delta, modifiers, _) => (delta, modifiers),
         _ => return None,
     };
-    Some(delta.map(|step| if step.is_finite() { step } else { 0.0 }))
+    let [horizontal, vertical] = delta.map(|step| if step.is_finite() { step } else { 0.0 });
+    Some(if modifiers.shift && vertical.abs() > horizontal.abs() {
+        [vertical, 0.0]
+    } else {
+        [horizontal, vertical]
+    })
 }
 
 impl UiTree {
@@ -112,8 +114,52 @@ impl UiTree {
                 touch_scroll: None,
                 mode,
                 lock_cursor,
+                point: self.pointer_point_in(surface, spec.id),
             }),
         );
+        true
+    }
+
+    /// Hands an active capture to an eligible node on the same surface.
+    /// Keeps the button and lock ownership, while retiring any pending click or touch pan.
+    #[must_use]
+    pub fn transfer_pointer_capture(&mut self, pointer: PointerId, new_target: NodeId) -> bool {
+        let Some(index) = self
+            .input
+            .captures
+            .iter()
+            .position(|c| c.spec.id == pointer)
+        else {
+            return false;
+        };
+        let old = self.input.captures[index];
+        let mut next = old;
+        next.spec.target = new_target;
+        if !self.capture_available(next) {
+            return false;
+        }
+        if old.spec.target != new_target {
+            next.press = None;
+            next.touch_scroll = None;
+            self.input.captures[index] = next;
+            self.set_press_state(old, false);
+            if matches!(old.touch_scroll, Some(TouchScroll::Active(_))) {
+                self.stop_scroll_motion(old.spec.target);
+            }
+            self.break_click_sequence_in(old.surface);
+            if let Some(position) = self
+                .input
+                .pointer_positions
+                .iter_mut()
+                .find(|position| position.root == old.surface && position.id == pointer)
+            {
+                position.corridor = None;
+            }
+            if let Some(point) = next.point {
+                self.hover_at(next.surface, pointer, point, Some(new_target));
+            }
+            self.invalidate_pointer_geometry();
+        }
         true
     }
 
@@ -322,7 +368,7 @@ impl UiTree {
             self.cancel_captures(|tree, capture| !tree.capture_available(capture), false);
             self.retire_unavailable_wheel_targets();
         };
-        fn capture_available(&self, capture: Capture) -> bool = {
+        pub(super) fn capture_available(&self, capture: Capture) -> bool = {
             self.can_interact_in(capture.surface, capture.spec.target, Interaction::Pointer)
                 && (capture.mode == CaptureMode::Pointer || self.can_interact_in(capture.surface, capture.spec.target, Interaction::Edit))
         };
@@ -426,10 +472,16 @@ impl UiTree {
             return InputResponse::routed(None, true);
         }
         let passthrough = match phase {
-            Wheel(..) | TrackpadScroll(..) => true,
+            Wheel(..) | TrackpadScroll(..) | Pinch(..) | Rotate(..) | DoubleTap => true,
             Down(button) | Up(button) => button != PointerButton::Primary,
             Move(_) => false,
         };
+        if matches!(phase, Move(_))
+            && point.into_iter().all(f32::is_finite)
+            && let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id)
+        {
+            capture.point = Some(point);
+        }
         let stored = self.capture(id);
         let capture = stored
             .filter(|c| {
@@ -474,7 +526,7 @@ impl UiTree {
         let wheel = wheel_delta(phase);
         if matches!(phase, TrackpadScroll(..))
             && let Some(delta) = wheel
-            && let Some(route) = self.smooth_wheel_route(root, id)
+            && let Some(route) = self.smooth_wheel_route(root, id, delta)
         {
             if filters.hover == HoverTracking::Candidate && !track_position {
                 self.remember_pointer(root, id, point, filters.hit.is_some());
@@ -484,7 +536,6 @@ impl UiTree {
             }
             let (WheelRoute::Locked(target) | WheelRoute::Exhausted(target)) = route;
             self.route(root, target, path);
-            self.stop_pointer_bubble(path);
             if let Some(intercepted) =
                 self.capture_route(path, CaptureIntercept::WHEEL, id.source())
             {
@@ -496,18 +547,18 @@ impl UiTree {
                     self.apply_smooth_wheel(root, id, target, delta);
                     true
                 }
-                WheelRoute::Exhausted(_) => {
-                    self.route_smooth_wheel(root, id, path.get(1..).unwrap_or_default(), delta)
-                }
+                WheelRoute::Exhausted(_) => self.route_wheel(root, id, &path[1..], delta, phase),
             };
             return InputResponse::routed(Some(target), consumed);
         }
         let source = id.source();
         let (mut hit, mut shield) = self.layer_hit::<false>(root, point, filters.hit);
-        if matches!(phase, Move(_))
-            && capture.is_none()
-            && let Some(safe) = self.submenu_hover(root, id, previous, point, hit)
-        {
+        let safe_hover = if matches!(phase, Move(_)) && capture.is_none() {
+            self.safe_corridor_hover(root, id, previous, point, hit, filters.hit)
+        } else {
+            None
+        };
+        if let Some(safe) = safe_hover {
             hit = Some(safe);
         }
         let wheel_event = matches!(phase, Wheel(..) | TrackpadScroll(..));
@@ -597,14 +648,16 @@ impl UiTree {
             return response;
         };
         self.route(root, target, path);
-        if let Some(stop) = path
-            .iter()
-            .position(|&id| self.styles.flags[id].stops_passive_pointer())
+        let disabled = self.disabled_in(path);
+        if !wheel_event
+            && let Some(stop) = path
+                .iter()
+                .position(|&id| self.styles.flags[id].stops_passive_pointer())
         {
             path.truncate(stop + 1);
             response.consumed = true;
         }
-        if let Some(disabled) = self.disabled_in(path) {
+        if let Some(disabled) = disabled {
             let scroll_passthrough = self.eligibility(target).is_scroll_passthrough();
             if let Some(delta) = wheel.filter(|_| scroll_passthrough) {
                 let enabled = path
@@ -651,6 +704,7 @@ impl UiTree {
                             touch_scroll: Some(TouchScroll::Pending { start: point }),
                             mode: CaptureMode::Pointer,
                             lock_cursor: PointerLockCursor::Hidden,
+                            point: Some(point),
                         }),
                     );
                 }
@@ -659,7 +713,7 @@ impl UiTree {
         }
         let viewport = self.interactive_viewport(target);
         if !self.can_interact_in(root, target, Interaction::Pointer) {
-            return InputResponse::routed(None, shield);
+            return InputResponse::routed(safe_hover, shield);
         }
         if !stored.is_some_and(|capture| {
             capture.press.is_none()
@@ -691,7 +745,9 @@ impl UiTree {
                 return response;
             }
         }
-        self.stop_pointer_bubble(path);
+        if !wheel_event {
+            self.stop_pointer_bubble(path);
+        }
         let viewport_owner = viewport.then_some(target).or_else(|| {
             let index = path.iter().position(|&id| self.interactive_viewport(id))?;
             self.activation_owner(&path[..index])
@@ -719,14 +775,13 @@ impl UiTree {
         }
         if matches!(phase, Down(PointerButton::Primary)) {
             let old_focus = self.focused();
-            let focus = viewport_owner.or_else(|| {
-                path.iter().copied().find(|&id| {
-                    self.accepts_focus(id)
-                        || self.is_text_selectable(id)
-                        || self.is_modal_container(id)
-                        || self.interactive_viewport(id)
-                })
-            });
+            let focus = viewport_owner
+                .filter(|&id| self.accepts_pointer_focus(id))
+                .or_else(|| {
+                    path.iter()
+                        .copied()
+                        .find(|&id| self.accepts_pointer_focus(id))
+                });
             if let Some(focus) = focus {
                 self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
             } else {
@@ -757,19 +812,22 @@ impl UiTree {
                         touch_scroll: None,
                         mode: CaptureMode::Pointer,
                         lock_cursor: PointerLockCursor::Hidden,
+                        point: Some(point),
                     }),
                 );
-                self.start_text_selection(
-                    root,
-                    id,
-                    focus.unwrap_or(target),
-                    point,
-                    (
-                        press.count,
-                        self.input_modifiers().shift,
-                        old_focus != self.focused(),
-                    ),
-                );
+                if let Some(focus) = focus {
+                    self.start_text_selection(
+                        root,
+                        id,
+                        focus,
+                        point,
+                        (
+                            press.count,
+                            self.input_modifiers().shift,
+                            old_focus != self.focused(),
+                        ),
+                    );
+                }
             }
         }
         if matches!(phase, Move(_)) && stored.is_some_and(|c| c.press.is_some()) {
@@ -819,14 +877,35 @@ impl UiTree {
         mut delta: [f32; 2],
         phase: PointerPhase,
     ) -> bool {
+        let blocked = path
+            .iter()
+            .position(|&id| self.styles.flags[id].stops_scroll_bubble());
+        let claims_scroll =
+            blocked.is_some_and(|index| self.styles.flags[path[index]].blocks_scroll());
+        let path = &path[..blocked.map_or(path.len(), |index| index + 1)];
         if matches!(phase, PointerPhase::TrackpadScroll(..)) {
-            return self.route_smooth_wheel(root, pointer, path, delta);
+            return self.route_smooth_wheel(root, pointer, path, delta) || claims_scroll;
         }
         let mut consumed = false;
+        let folded = [delta[1], 0.0];
+        let may_fold = delta[0] == 0.0 && delta[1] != 0.0;
+        let mut horizontal = None;
         for &hit in path {
             let id = self.wheel_scroll_target(hit);
+            let axes = self.styles.flags[id].scroll_axes();
             let mut scrolled = false;
-            if self.styles.flags[id].scrolls() {
+            if may_fold
+                && axes == [true, false]
+                && horizontal.is_none()
+                && (self.scroll_can_move(id, 0, folded[0]) || self.scroll_contains(id, folded))
+            {
+                horizontal = Some(id);
+            }
+            if axes
+                .into_iter()
+                .zip(delta)
+                .any(|(enabled, step)| enabled && step != 0.0)
+            {
                 let before = self.scroll_offset(id);
                 scrolled = self.stop_scroll_motion(id) | self.scroll_by(id, delta, false);
                 let after = self.scroll_offset(id);
@@ -834,7 +913,6 @@ impl UiTree {
                     delta[i] -= after[i] - before[i];
                 }
                 if self.scroll_contains(id, delta) {
-                    let axes = self.styles.flags[id].scroll_axes();
                     delta = std::array::from_fn(|i| if axes[i] { 0.0 } else { delta[i] });
                     consumed = true;
                 }
@@ -847,10 +925,15 @@ impl UiTree {
                 break;
             }
         }
-        consumed
+        if !consumed && let Some(id) = horizontal {
+            consumed = self.stop_scroll_motion(id)
+                | self.scroll_by(id, folded, false)
+                | self.scroll_contains(id, folded);
+        }
+        consumed || claims_scroll
     }
 
-    fn stop_pointer_bubble(&self, path: &mut InputPath) {
+    pub(super) fn stop_pointer_bubble(&self, path: &mut InputPath) {
         if let Some(index) = path
             .iter()
             .position(|&id| self.styles.flags[id].stop_propagation())

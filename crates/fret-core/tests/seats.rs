@@ -19,7 +19,7 @@ fn child(tree: &mut UiTree, root: NodeId, x: f32) -> NodeId {
             root,
             NodeKind::Box,
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         )
         .unwrap();
@@ -395,8 +395,8 @@ fn axis_trap_contains_fallback_and_forward_focus_uses_a_live_descendant() {
         Some(outside)
     );
     tree.set_pseudo_state(inside, PseudoState::DISABLED, true);
-    assert!(tree.set_focus_for_seat(root, P2, wrapper));
-    assert_eq!(tree.focused_for_seat(P2), Some(wrapper));
+    assert!(!tree.set_focus_for_seat(root, P2, wrapper));
+    assert_eq!(tree.focused_for_seat(P2), Some(outside));
 }
 
 #[test]
@@ -652,7 +652,11 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree
-        .spawn_child(root, NodeKind::Text("input".into()), NodeStyle::default())
+        .spawn_child(
+            root,
+            NodeKind::Text("input".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     tree.set_text_input(editor, Some(Default::default()));
     let controller = child(&mut tree, root, 20.0);

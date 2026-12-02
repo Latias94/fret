@@ -221,7 +221,7 @@ fn has_active_overlay(ui: &HostedSurface) -> bool {
     ui.tree.surface_layers(ui.root).any(|layer| {
         matches!(
             layer.kind,
-            LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
+            LayerKind::Popover | LayerKind::HoverCard | LayerKind::Menu | LayerKind::Modal
         ) && !ui
             .tree
             .semantic_flags(layer.root)

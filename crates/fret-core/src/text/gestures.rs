@@ -161,6 +161,40 @@ impl UiTree {
         })
     }
 
+    pub(crate) fn selection_drag_target(
+        &self,
+        pointer: PointerId,
+        captured: NodeId,
+    ) -> Option<NodeId> {
+        let target = self.focused()?;
+        let root = self.focus_surface(SeatId::PRIMARY)?;
+        let gesture = self
+            .pointer_selection_edit(root, target)?
+            .selection_gesture?;
+        (gesture.pointer == pointer
+            && gesture.pending_press.is_none()
+            && self.is_within(captured, target))
+        .then_some(target)
+    }
+
+    pub(crate) fn refresh_text_selection_point(
+        &mut self,
+        id: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+    ) {
+        if let Some(gesture) = self
+            .selection_edit(id)
+            .and_then(|edit| edit.selection_gesture)
+            .filter(|gesture| gesture.pointer == pointer)
+        {
+            let point = self
+                .selection_edge(id, point)
+                .map_or(point, |edge| edge.point);
+            self.select_text_at_point(id, gesture, point);
+        }
+    }
+
     pub(crate) fn tick_text_selection_scroll(&mut self, dt: f32) -> bool {
         if dt <= 0.0 {
             return false;

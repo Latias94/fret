@@ -5,8 +5,8 @@ use fret_core::semantics::{
 };
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse,
-    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerId, SeatId,
-    Transform2d, UiAction, UiTree,
+    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState,
+    SeatId, Transform2d, UiAction, UiTree,
 };
 use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_widgets::primitives::{Dropdown, MenuItem, Primitive, WIDGET_TAGS, Widgets};
@@ -594,6 +594,70 @@ fn submenu_corridor_uses_the_exit_point_and_retargets_after_pointer_rest() {
         Some(sibling)
     );
     assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn root_menu_corridor_preserves_diagonal_entry_and_horizontal_bar_switching() {
+    let mut ui = MenuUi::new(vec![MenuItem::option("Open")], None);
+    let edit = ui
+        .widgets
+        .spawn(
+            &mut ui.tree,
+            Some(ui.root),
+            Primitive::Dropdown(Dropdown {
+                items: vec![MenuItem::option("Undo")],
+                selected: None,
+                path: None,
+            }),
+            fixed(80.0, 20.0),
+        )
+        .unwrap();
+    assert!(ui.widgets.set_menu_bar_group(ui.trigger, Some("main")));
+    assert!(ui.widgets.set_menu_bar_group(edit, Some("main")));
+    ui.tree
+        .node_mut(ui.root)
+        .unwrap()
+        .edit_style(|style| style.flex_direction = FlexDirection::Row)
+        .unwrap();
+    ui.tree
+        .reorder_children(ui.root, &[ui.trigger, edit, ui.below])
+        .unwrap();
+    ui.layout();
+    ui.click(ui.trigger);
+
+    let mut layer = ui.tree.layers().top_overlay(ui.root).unwrap();
+    assert_eq!(layer.root, ui.popup);
+    layer.placement.as_mut().unwrap().gap = 24.0;
+    assert!(ui.tree.update_open_layer(ui.root, layer).unwrap());
+    ui.layout();
+
+    let anchor = ui.tree.visual_bounds(ui.trigger).unwrap();
+    let popup = ui.tree.visual_bounds(ui.popup).unwrap();
+    let aim = [anchor.x + 30.0, anchor.y + anchor.height - 1.0];
+    let gap = [aim[0] + 18.0, aim[1].midpoint(popup.y)];
+    ui.move_to(aim[0], aim[1]);
+    assert_eq!(ui.tree.hit_test(ui.root, gap), None);
+    assert_eq!(ui.move_to(gap[0], gap[1]).target, Some(ui.trigger));
+    assert!(
+        ui.tree
+            .pseudo_state(ui.trigger)
+            .contains(PseudoState::HOVERED)
+    );
+    let item = ui.tree.children(ui.popup)[0];
+    assert_eq!(ui.hover(item).target, Some(item));
+    assert!(ui.tree.pseudo_state(item).contains(PseudoState::HOVERED));
+    assert!(
+        !ui.tree
+            .pseudo_state(ui.trigger)
+            .contains(PseudoState::HOVERED)
+    );
+
+    ui.move_to(aim[0], aim[1]);
+    let edit_bounds = ui.tree.visual_bounds(edit).unwrap();
+    assert!(ui.move_to(edit_bounds.x + 12.0, aim[1]).consumed);
+    let edit_popup = ui.widgets.dropdown_layer(edit).unwrap();
+    assert!(!ui.tree.layers().contains(ui.popup));
+    assert!(ui.tree.layers().contains(edit_popup));
 }
 
 #[test]

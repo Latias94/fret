@@ -9,7 +9,7 @@ fn append_child_rejects_a_cycle_through_the_layer_surface() {
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     let leaf = tree.spawn(
         NodeKind::Box,
-        NodeStyle::default().with(|style| style.focusable = true),
+        NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
     );
     let layer = Layer::new(popup, LayerKind::Popover);
 

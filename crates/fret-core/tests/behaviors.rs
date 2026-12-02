@@ -17,7 +17,7 @@ fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.node_mut(id)
@@ -576,7 +576,7 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
                         top: Length::Px(top),
                         ..Default::default()
                     };
-                    style.focusable = true;
+                    style.focus_mode = fret_core::FocusMode::All;
                 }))
             })
             .unwrap();

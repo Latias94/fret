@@ -406,7 +406,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         let editor = tree.spawn(
             NodeKind::Text("original".into()),
             NodeStyle::default().with(|style| {
-                style.focusable = true;
+                style.focus_mode = fret_core::FocusMode::All;
             }),
         );
         tree.append_child(slot, editor).unwrap();

@@ -459,7 +459,7 @@ fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
     let id = tree.spawn(
         NodeKind::Text(text.into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.set_text_input(id, Some(Default::default()));
@@ -1190,7 +1190,7 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     let trapped = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(root, trap).unwrap();
@@ -1230,7 +1230,7 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
 
     tree.set_focus(None);
     tree.node_mut(field)
-        .and_then(|mut node| node.edit_style(|style| style.focusable = false))
+        .and_then(|mut node| node.edit_style(|style| style.focus_mode = fret_core::FocusMode::None))
         .unwrap();
     click(&mut tree);
     assert_eq!(tree.focused(), None);

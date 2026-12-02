@@ -80,7 +80,7 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(12.0);
             style.height = Length::Px(24.0);
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     ui.tree.append_child(table_root, divider).unwrap();

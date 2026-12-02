@@ -35,7 +35,7 @@ fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
     let input = tree.spawn(
         NodeKind::Text(value.into()),
         NodeStyle::default().with(|style| {
-            style.focusable = true;
+            style.focus_mode = fret_core::FocusMode::All;
         }),
     );
     tree.append_child(parent, input).unwrap();
@@ -172,7 +172,7 @@ fn native_context_menu_routes_from_the_requested_row_to_its_outliner_handler() {
     tree.set_command_entity(row, Some(UiValue::I64(73)));
     tree.node_mut(focus)
         .unwrap()
-        .edit_style(|style| style.focusable = true)
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
         .unwrap();
     assert!(tree.set_focus_in(root, focus));
 

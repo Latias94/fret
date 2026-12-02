@@ -803,7 +803,7 @@ impl MountedBlueprint {
             Some(LayerRequest::Open(surface, layer)) => {
                 if tree.open_layer(surface, layer).is_ok() {
                     tree.set_pseudo_state(id, PseudoState::OPEN, true);
-                    if layer.kind == LayerKind::Popover {
+                    if matches!(layer.kind, LayerKind::Popover | LayerKind::HoverCard) {
                         opened_popovers.push(id);
                     }
                 } else {
