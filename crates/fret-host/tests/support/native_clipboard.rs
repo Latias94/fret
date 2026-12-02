@@ -33,6 +33,7 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
         layer: 0,
         allow_in_text_input: true,
         repeat: false,
+        route: Default::default(),
     });
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let mut buffer = String::new();
@@ -399,6 +400,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
             layer: 0,
             allow_in_text_input: false,
             repeat: false,
+            route: Default::default(),
         });
         surface_input(
             &mut ui,

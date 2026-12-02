@@ -58,6 +58,7 @@ style ".button" {
 style ".button:hover" { bg $surface.hover; border-color $border.default; }
 style ".button:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".button:disabled" { color $text.disabled; }
 style ".fill" { height 0; min-height 0; flex-grow 1; }
 style ".panel" { width "100%"; height "100%"; min-width 0; flex-direction column; bg $surface.raised; }
 style ".scene-view" { bg "#182129"; }
@@ -93,9 +94,12 @@ template "EditorWorkspace" {
         box class=toolbar {
             use MenuBar id=editor-menu width=auto menus="{editor.menus}" on_select="editor.menu_command"
             box class=spacer
-            button id=undo class=button label="{editor.undo_label}" on-click="editor.undo"
-            use IconButton id=inspect-ui label="Inspect UI" icon=$icons::icon.layers on_click="editor.visual_inspector"
-            button id=float-preview class=button label="Float Preview" on-click="editor.show_preview"
+            button id=undo class=button label="{editor.undo_label}" disabled="{editor.undo_disabled}" \
+                on-click="editor.toolbar_command" arg="editor.undo"
+            use IconButton id=inspect-ui label="Inspect UI" icon=$icons::icon.layers disabled="{editor.inspect_disabled}" \
+                on_click="editor.toolbar_command" action_arg="editor.visual_inspector"
+            button id=float-preview class=button label="Float Preview" disabled="{editor.float_preview_disabled}" \
+                on-click="editor.toolbar_command" arg="editor.show_preview"
         }
         use SplitPanel id=workspace-split height=0 min-height=0 flex-grow=1 bind:value="{editor_left_ratio}" reset_ratio=0.20 \
             min_first=152 min_second=520 label="Resize Outliner" {
@@ -113,7 +117,8 @@ template "EditorWorkspace" {
                             box class=toolbar {
                                 text value="Scene Viewport"
                                 box class=spacer
-                                use IconButton id=reset-camera label="Reset camera" icon=$icons::icon.reset on_click="editor.reset_camera"
+                                use IconButton id=reset-camera label="Reset camera" icon=$icons::icon.reset disabled="{editor.reset_camera_disabled}" \
+                                    on_click="editor.toolbar_command" action_arg="editor.reset_camera"
                                 use ToggleButton id=snap label="Snap orbit to 15°" icon=$icons::icon.pin checked="{editor_snap}"
                             }
                             viewport id=viewport class="fill scene-view" texture="{editor.scene_texture}" interactive=#true

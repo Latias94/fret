@@ -1672,6 +1672,118 @@ fn editor_studio_routes_headless_cpu_interactions() -> Result<()> {
 }
 
 #[test]
+fn undo_toolbar_uses_the_registered_command_availability() -> Result<()> {
+    let (editor, mut ui, _, _) = Editor::new(false)?;
+    let button = super::find(&ui, "undo")?;
+    let action = ui.store.action_interner_mut().intern("editor.undo");
+    let context = ui
+        .tree
+        .capture_command_context(ui.root, fret_core::SeatId::PRIMARY, None)
+        .unwrap();
+    assert_eq!(
+        ui.tree.evaluate_command(action, &context, None),
+        fret_core::CommandAvailability::Disabled {
+            reason: Some("editor.history.empty".into())
+        }
+    );
+    assert!(
+        ui.tree
+            .semantic_flags(button)
+            .contains(fret_core::semantics::SemanticsFlags::DISABLED)
+    );
+    let point = center(&ui, button);
+    for event in [
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+    ] {
+        let _ = ui
+            .widgets
+            .dispatch(&mut ui.tree, ui.root, event, Default::default());
+    }
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert_eq!(editor.workspace.document.history.undo_len(), 0);
+    Ok(())
+}
+
+#[test]
+fn inspect_toolbar_revalidates_and_dispatches_the_command() -> Result<()> {
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    let button = find_label(&ui, ui.root, "Inspect UI").expect("Inspect UI button");
+    let action = ui
+        .store
+        .action_interner_mut()
+        .intern("editor.visual_inspector");
+    let descriptor = ui.tree.commands().get(action).unwrap().clone();
+    ui.tree
+        .commands_mut()
+        .register(descriptor.clone().with_enablement(|_, _, _| false));
+    click(&mut editor, SCENE, &mut ui, button);
+    assert!(editor.workspace.visual.is_none());
+
+    ui.tree.commands_mut().register(descriptor);
+    click(&mut editor, SCENE, &mut ui, button);
+    assert!(editor.workspace.visual.is_some());
+    Ok(())
+}
+
+#[test]
+fn editor_command_menu_only_closes_after_preflight() -> Result<()> {
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    ui.layout(SURFACE);
+    let file = find_label(&ui, ui.root, "File").expect("File trigger");
+    click(&mut editor, SCENE, &mut ui, file);
+    ui.layout(SURFACE);
+    let panel = ui
+        .tree
+        .surface_layers(ui.root)
+        .rfind(|layer| layer.anchor == Some(file))
+        .expect("File menu")
+        .root;
+    let item = find_label(&ui, panel, "Set save point").expect("Save point command");
+    assert!(ui.tree.set_focus_in(ui.root, item));
+    let action = ui.store.action_interner_mut().intern("editor.mark_saved");
+    let descriptor = fret_core::CommandDescriptor::new(action, "Set save point");
+    ui.tree
+        .commands_mut()
+        .register(descriptor.clone().with_enablement(|_, _, _| false));
+    native_key(
+        &mut editor,
+        &mut ui,
+        Key::Named(NamedKey::Enter),
+        None,
+        Modifiers::default(),
+    );
+    assert!(ui.tree.layers().contains(panel));
+    assert_eq!(ui.tree.focused(), Some(item));
+    assert_ne!(
+        super::get_str(&ui.store, "editor.status"),
+        Some("Save point set")
+    );
+    ui.tree.commands_mut().register(descriptor);
+    native_key(
+        &mut editor,
+        &mut ui,
+        Key::Named(NamedKey::Enter),
+        None,
+        Modifiers::default(),
+    );
+    assert!(!ui.tree.layers().contains(panel));
+    assert_eq!(
+        super::get_str(&ui.store, "editor.status"),
+        Some("Save point set")
+    );
+    Ok(())
+}
+
+#[test]
 fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Result<()> {
     let (mut editor, mut ui, _, mut preview) = Editor::new(false)?;
     let root = ui.root;

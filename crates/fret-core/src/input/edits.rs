@@ -300,6 +300,8 @@ impl UiTree {
         let Some(handler) = self.authored_handler(source, event) else {
             return false;
         };
+        let command_context =
+            command_context.or_else(|| self.layer_selection_context(source, seat));
         let (surface, tx) = self.trigger_origin(source);
         let entity = self.semantics_id(source);
         self.input.handlers.pending.push((

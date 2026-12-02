@@ -510,6 +510,7 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
+        route: Default::default(),
     });
     let mut text = view(&mut tree);
     tree.clear_dirty();

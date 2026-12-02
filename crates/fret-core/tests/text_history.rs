@@ -142,8 +142,9 @@ fn control_y_redoes_only_on_the_control_platform() {
             context: None,
             action: ActionId(1),
             layer: 0,
-            allow_in_text_input: false,
+            allow_in_text_input: true,
             repeat: false,
+            route: Default::default(),
         });
         commit(&mut tree, id, "a");
         undo(&mut tree, id);
@@ -205,6 +206,7 @@ fn escape_cancels_ime_then_requests_modal_dismissal_without_ending_a_change_edit
         layer: 0,
         allow_in_text_input: true,
         repeat: false,
+        route: Default::default(),
     });
     key(&mut tree, root, shortcut);
     assert!(tree.pending_actions().is_empty());
@@ -272,6 +274,7 @@ fn mac_option_arrows_move_and_extend_by_paragraph_before_shortcuts() {
             layer: 0,
             allow_in_text_input: true,
             repeat: false,
+            route: Default::default(),
         });
     }
     key(&mut tree, input, stroke(NavDirection::Up, false));

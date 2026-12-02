@@ -161,6 +161,7 @@ fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
         layer: 0,
         allow_in_text_input: false,
         repeat: true,
+        route: Default::default(),
     });
     assert!(key(&mut tree, root, down, Modifiers::default()));
     assert_eq!(tree.input_control_key(), None);

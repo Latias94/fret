@@ -7,62 +7,48 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use slotmap::SparseSecondaryMap;
-use smallvec::SmallVec;
 use smol_str::SmolStr;
+
+mod context;
+
+pub use context::{
+    CommandContext, CommandRoute, ContextDomain, ContextFallback, ContextKey, ContextLookup,
+    ContextOrigin, ContextSlotValue, FallbackLayerId,
+};
+use context::{ContextSlots, InstalledFallback, ScopeState};
 
 use super::keymap::{HostBinding, KeyContextId};
 use super::{ActionId, ChangeSource, ContextTag, KeyChord, SeatId, SurfaceOrigin, UiAction};
-use crate::{
-    NodeId, TreeId, UiTree, UiValue,
-    behaviors::{FocusCause, Interaction, LayerKind},
-};
+use crate::{NodeId, UiTree, UiValue, behaviors::FocusCause};
 
-/// Captures the command route before a palette or context menu takes focus.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommandContext {
-    tree: TreeId,
-    pub(super) surface: NodeId,
-    pub(super) seat: SeatId,
-    focus: Option<(NodeId, u64)>,
-    pub(super) target: NodeId,
-    pub(super) target_identity: u64,
-    entity: Option<UiValue>,
-    pub(super) tags: SmallVec<[ContextTag; 4]>,
-    pub(super) tag_sources: SmallVec<[KeyContextId; 4]>,
-    pub(super) layer: Option<NodeId>,
-    pub(super) global_shortcuts: bool,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandAvailability {
+    Enabled,
+    Disabled { reason: Option<SmolStr> },
+    Hidden,
 }
 
-impl CommandContext {
-    pub fn surface(&self) -> NodeId {
-        self.surface
-    }
-    pub fn surface_origin(&self) -> SurfaceOrigin {
-        SurfaceOrigin {
-            tree: self.tree,
-            root: self.surface,
-        }
-    }
-    pub fn seat(&self) -> SeatId {
-        self.seat
-    }
-    pub fn focus(&self) -> Option<NodeId> {
-        self.focus.map(|(node, _)| node)
-    }
-    pub fn target(&self) -> NodeId {
-        self.target
-    }
-    pub fn entity(&self) -> Option<&UiValue> {
-        self.entity.as_ref()
-    }
-    /// Tags of the original target's routed ancestors, nearest first.
-    pub fn tags(&self) -> &[ContextTag] {
-        &self.tags
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UndoPolicy {
+    #[default]
+    None,
+    Push,
+    Grouped {
+        key: SmolStr,
+        window_ms: u32,
+    },
 }
 
-type Enablement = dyn Fn(&UiTree, &CommandContext, Option<&UiValue>) -> bool + Send + Sync;
+type Availability =
+    dyn Fn(&UiTree, &CommandContext, Option<&UiValue>) -> CommandAvailability + Send + Sync;
 type Arguments = dyn Fn(&UiTree, &CommandContext) -> Option<UiValue> + Send + Sync;
+type ContextValidator = dyn Fn(&UiTree, &CommandContext) -> Result<(), SmolStr> + Send + Sync;
+
+#[derive(Clone, Copy)]
+pub(super) enum InvocationArgs<'args> {
+    Explicit(Option<&'args UiValue>),
+    Resolved(Option<&'args UiValue>),
+}
 
 /// A host command identified by the same action ID used in the UI action queue.
 #[derive(Clone)]
@@ -70,7 +56,8 @@ pub struct CommandDescriptor {
     pub action: ActionId,
     pub label: SmolStr,
     pub default_args: Option<UiValue>,
-    enabled: Option<Arc<Enablement>>,
+    pub undo_policy: UndoPolicy,
+    availability: Option<Arc<Availability>>,
     resolve_args: Option<Arc<Arguments>>,
 }
 
@@ -80,6 +67,7 @@ impl fmt::Debug for CommandDescriptor {
             .field("action", &self.action)
             .field("label", &self.label)
             .field("default_args", &self.default_args)
+            .field("undo_policy", &self.undo_policy)
             .finish_non_exhaustive()
     }
 }
@@ -90,17 +78,39 @@ impl CommandDescriptor {
             action,
             label: label.into(),
             default_args: None,
-            enabled: None,
+            undo_policy: UndoPolicy::None,
+            availability: None,
             resolve_args: None,
         }
     }
 
     /// Evaluates the command against its opening context and the arguments it will receive.
     pub fn with_enablement(
-        mut self,
+        self,
         enabled: impl Fn(&UiTree, &CommandContext, Option<&UiValue>) -> bool + Send + Sync + 'static,
     ) -> Self {
-        self.enabled = Some(Arc::new(enabled));
+        self.with_availability(move |tree, context, args| {
+            if enabled(tree, context, args) {
+                CommandAvailability::Enabled
+            } else {
+                CommandAvailability::Disabled { reason: None }
+            }
+        })
+    }
+
+    pub fn with_availability(
+        mut self,
+        evaluate: impl Fn(&UiTree, &CommandContext, Option<&UiValue>) -> CommandAvailability
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.availability = Some(Arc::new(evaluate));
+        self
+    }
+
+    pub fn with_undo_policy(mut self, undo_policy: UndoPolicy) -> Self {
+        self.undo_policy = undo_policy;
         self
     }
 
@@ -130,19 +140,17 @@ impl CommandDescriptor {
             .or_else(|| self.default_args.as_ref().map(Cow::Borrowed))
     }
 
-    pub(super) fn enabled(
+    fn evaluate(
         &self,
         tree: &UiTree,
         context: &CommandContext,
         args: Option<&UiValue>,
-    ) -> bool {
-        self.enabled.as_ref().is_none_or(|enabled| {
-            enabled(
-                tree,
-                context,
-                self.arguments(tree, context, args).as_deref(),
-            )
-        })
+    ) -> CommandAvailability {
+        self.availability
+            .as_ref()
+            .map_or(CommandAvailability::Enabled, |evaluate| {
+                evaluate(tree, context, args)
+            })
     }
 }
 
@@ -153,14 +161,38 @@ struct RegisteredCommand {
 }
 
 /// Shared descriptors and user shortcut overrides for a tree's input and command surfaces.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CommandRegistry {
     commands: BTreeMap<u32, RegisteredCommand>,
     pub(super) host_bindings: Vec<HostBinding>,
-    pub(super) entities: SparseSecondaryMap<NodeId, UiValue>,
+    context_slots: SparseSecondaryMap<NodeId, ContextSlots>,
+    scopes: SparseSecondaryMap<NodeId, ScopeState>,
+    fallbacks: Vec<InstalledFallback>,
+    fallback_revision: u64,
+    context_validator: Option<Arc<ContextValidator>>,
+}
+
+impl fmt::Debug for CommandRegistry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandRegistry")
+            .field("commands", &self.commands)
+            .field("host_bindings", &self.host_bindings)
+            .field("context_slots", &self.context_slots)
+            .field("fallbacks", &self.fallbacks)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CommandRegistry {
+    /// Checks host handles and cross-key rules before any command resolves its arguments.
+    pub fn set_context_validator(
+        &mut self,
+        validate: impl Fn(&UiTree, &CommandContext) -> Result<(), SmolStr> + Send + Sync + 'static,
+    ) {
+        self.context_validator = Some(Arc::new(validate));
+    }
+
     pub fn register(&mut self, descriptor: CommandDescriptor) {
         match self.commands.entry(descriptor.action.0) {
             Entry::Occupied(mut entry) => entry.get_mut().descriptor = descriptor,
@@ -218,105 +250,74 @@ impl UiTree {
         &mut self.input.keymap.commands
     }
 
-    /// Associates a host entity with this node and command targets within its routed subtree.
-    pub fn set_command_entity(&mut self, node: NodeId, entity: Option<UiValue>) {
-        if let Some(entity) = entity.filter(|_| self.kind(node).is_some()) {
-            self.input.keymap.commands.entities.insert(node, entity);
-        } else {
-            self.input.keymap.commands.entities.remove(node);
+    fn validate_command_context(&self, context: &CommandContext) -> Result<(), Option<SmolStr>> {
+        if !context.is_live(self) {
+            return Err(None);
         }
+        if !context.domains_match() {
+            return Err(Some("command.context-domain-mismatch".into()));
+        }
+        self.commands()
+            .context_validator
+            .as_ref()
+            .map_or(Ok(()), |validate| validate(self, context).map_err(Some))
     }
 
-    /// Snapshots the current focus, an optional explicit target, and its closest entity and tags.
-    /// Call before opening a palette or moving focus into a menu.
-    pub fn capture_command_context(
+    /// Evaluates a command for the captured route with its resolved arguments.
+    pub fn evaluate_command(
         &self,
-        surface: NodeId,
-        seat: SeatId,
-        target: Option<NodeId>,
-    ) -> Option<CommandContext> {
-        let focus = self
-            .focused_for_seat(seat)
-            .filter(|&node| self.can_interact_for_seat(surface, seat, node, Interaction::Restore));
-        let target = target
-            .or(focus)
-            .or_else(|| self.layer_input_scope(surface))
-            .unwrap_or(surface);
-        if !self.can_interact_for_seat(surface, seat, target, Interaction::Restore) {
-            return None;
-        }
-        Some(self.command_context_for_route(surface, seat, focus, target))
+        action: ActionId,
+        context: &CommandContext,
+        explicit_args: Option<&UiValue>,
+    ) -> CommandAvailability {
+        self.preflight_command(
+            None,
+            action,
+            context,
+            InvocationArgs::Explicit(explicit_args),
+            true,
+        )
+        .0
     }
 
-    pub(super) fn command_context_for_route(
+    /// Evaluates a menu or palette selection with the same restore checks used to execute it.
+    pub fn evaluate_overlay_command(
         &self,
-        surface: NodeId,
-        seat: SeatId,
-        focus: Option<NodeId>,
-        target: NodeId,
-    ) -> CommandContext {
-        let mut tags = SmallVec::new();
-        let mut tag_sources = SmallVec::new();
-        let mut entity = None;
-        let mut layer = None;
-        for node in self.routed_ancestors(surface, target) {
-            if let Some((tag, source)) = self.key_context(node) {
-                tags.push(tag.clone());
-                tag_sources.push(source);
-            }
-            if entity.is_none() {
-                entity = self.commands().entities.get(node).cloned();
-            }
-            if self.layer_surface(node) == Some(surface) {
-                layer = Some(node);
-            }
-        }
-        CommandContext {
-            tree: self.id(),
-            surface,
-            seat,
-            target,
-            entity,
-            tags,
-            tag_sources,
-            layer,
-            focus: focus.map(|focus| (focus, self.semantics_id(focus))),
-            target_identity: self.semantics_id(target),
-            global_shortcuts: !self
-                .interactive_layers(surface)
-                .any(|layer| layer.block_shortcuts || layer.kind == LayerKind::Modal),
-        }
+        overlay: NodeId,
+        action: ActionId,
+        context: &CommandContext,
+        explicit_args: Option<&UiValue>,
+    ) -> CommandAvailability {
+        self.preflight_command(
+            Some(overlay),
+            action,
+            context,
+            InvocationArgs::Explicit(explicit_args),
+            true,
+        )
+        .0
     }
 
-    pub(super) fn live_command_context<'a>(
-        &self,
-        context: &'a CommandContext,
-    ) -> Cow<'a, CommandContext> {
-        let is_live = |tag: &ContextTag, source| self.keymap().context_is_live(source, tag);
-        let tags = context.tags.iter().zip(context.tag_sources.iter().copied());
-        if context.tags.len() == context.tag_sources.len()
-            && tags.clone().all(|(tag, source)| is_live(tag, source))
-        {
-            return Cow::Borrowed(context);
+    pub(super) fn evaluate_invocation<'args>(
+        &'args self,
+        action: ActionId,
+        context: &CommandContext,
+        args: InvocationArgs<'args>,
+    ) -> (CommandAvailability, Option<Cow<'args, UiValue>>) {
+        let Some(command) = self.commands().get(action) else {
+            return (CommandAvailability::Hidden, None);
+        };
+        if let Err(reason) = self.validate_command_context(context) {
+            return (CommandAvailability::Disabled { reason }, None);
         }
-        let mut current = context.clone();
-        (current.tags, current.tag_sources) = tags
-            .filter(|&(tag, source)| is_live(tag, source))
-            .map(|(tag, source)| (tag.clone(), source))
-            .unzip();
-        Cow::Owned(current)
-    }
-
-    pub(super) fn command_context_is_live(&self, context: &CommandContext) -> bool {
-        context.tree == self.id()
-            && self.is_available(context.surface)
-            && self.is_available(context.target)
-            && self.semantics_id(context.target) == context.target_identity
-            && self
-                .routed_ancestors(context.surface, context.target)
-                .any(|node| {
-                    node == context.surface || self.layer_surface(node) == Some(context.surface)
-                })
+        let args = match args {
+            InvocationArgs::Explicit(explicit) => command.arguments(self, context, explicit),
+            InvocationArgs::Resolved(args) => args.map(Cow::Borrowed),
+        };
+        if !self.accepts_trigger_payload(context.target, args.as_deref()) {
+            return (CommandAvailability::Disabled { reason: None }, args);
+        }
+        (command.evaluate(self, context, args.as_deref()), args)
     }
 
     pub fn command_enabled(
@@ -325,10 +326,7 @@ impl UiTree {
         context: &CommandContext,
         args: Option<&UiValue>,
     ) -> bool {
-        self.command_context_is_live(context)
-            && self.commands().get(action).is_some_and(|command| {
-                command.enabled(self, &self.live_command_context(context), args)
-            })
+        self.evaluate_command(action, context, args) == CommandAvailability::Enabled
     }
 
     /// Executes a registered command and restores the captured focus before queueing its action.
@@ -340,7 +338,14 @@ impl UiTree {
         args: Option<UiValue>,
         source: ChangeSource,
     ) -> bool {
-        self.execute_command_inner(None, action, context, args, source)
+        self.execute_command_inner(
+            None,
+            action,
+            context,
+            InvocationArgs::Explicit(args.as_ref()),
+            source,
+            true,
+        ) == CommandAvailability::Enabled
     }
 
     /// Executes a selection from an in-tree menu or palette. A disabled command leaves it open.
@@ -353,7 +358,61 @@ impl UiTree {
         args: Option<UiValue>,
         source: ChangeSource,
     ) -> bool {
-        self.execute_command_inner(Some(overlay), action, context, args, source)
+        self.execute_command_inner(
+            Some(overlay),
+            action,
+            context,
+            InvocationArgs::Explicit(args.as_ref()),
+            source,
+            true,
+        ) == CommandAvailability::Enabled
+    }
+
+    pub(super) fn execute_shortcut_command(
+        &mut self,
+        action: ActionId,
+        context: &CommandContext,
+        args: InvocationArgs<'_>,
+        source: ChangeSource,
+    ) -> CommandAvailability {
+        self.execute_command_inner(None, action, context, args, source, false)
+    }
+
+    pub(super) fn evaluate_shortcut_command<'args>(
+        &'args self,
+        action: ActionId,
+        context: &CommandContext,
+        args: Option<&'args UiValue>,
+    ) -> (CommandAvailability, Option<Cow<'args, UiValue>>) {
+        self.preflight_command(None, action, context, InvocationArgs::Explicit(args), false)
+    }
+
+    fn preflight_command<'args>(
+        &'args self,
+        overlay: Option<NodeId>,
+        action: ActionId,
+        context: &CommandContext,
+        args: InvocationArgs<'args>,
+        restore_focus: bool,
+    ) -> (CommandAvailability, Option<Cow<'args, UiValue>>) {
+        if self.commands().get(action).is_none() {
+            return (CommandAvailability::Hidden, None);
+        }
+        let closing = overlay.map(|root| self.command_overlay_closing(root, context));
+        let closing_roots = closing.as_deref().unwrap_or_default();
+        let restoring = restore_focus && context.route() != CommandRoute::Hover;
+        if closing.as_ref().is_some_and(|roots| roots.is_empty())
+            || !self.can_restore_command_target(context.surface, context.target, closing_roots)
+            || restoring
+                && (overlay.is_some() || self.focused_for_seat(context.seat) != context.focus())
+                && context.focus.is_some_and(|(node, identity)| {
+                    self.semantics_id(node) != identity
+                        || !self.can_restore_command_focus(context.surface, node, closing_roots)
+                })
+        {
+            return (CommandAvailability::Disabled { reason: None }, None);
+        }
+        self.evaluate_invocation(action, context, args)
     }
 
     fn execute_command_inner(
@@ -361,68 +420,45 @@ impl UiTree {
         overlay: Option<NodeId>,
         action: ActionId,
         context: &CommandContext,
-        args: Option<UiValue>,
+        args: InvocationArgs<'_>,
         source: ChangeSource,
-    ) -> bool {
-        let Some(command) = self
-            .commands()
-            .get(action)
-            .filter(|_| self.command_context_is_live(context))
-        else {
-            return false;
-        };
-        let context = self.live_command_context(context);
-        let context = context.as_ref();
-        let args = args.or_else(|| command.arguments(self, context, None).map(Cow::into_owned));
-        if command
-            .enabled
-            .as_ref()
-            .is_some_and(|enabled| !enabled(self, context, args.as_ref()))
-        {
-            return false;
+        restore_focus: bool,
+    ) -> CommandAvailability {
+        let (availability, args) =
+            self.preflight_command(overlay, action, context, args, restore_focus);
+        if availability != CommandAvailability::Enabled {
+            return availability;
         }
+        let payload = args.map(Cow::into_owned);
         self.with_input_origin(context.surface, context.seat, |tree| {
             let (surface, tx) = tree.trigger_origin(context.target);
-            let action = UiAction::Trigger {
+            if let Some(overlay) = overlay {
+                let closing_root = tree.layers().menu_group(overlay).unwrap_or(overlay);
+                let _ = tree.close_layer(closing_root);
+            }
+            if restore_focus
+                && context.route() != CommandRoute::Hover
+                && tree.focused_for_seat(context.seat) != context.focus()
+            {
+                tree.focus_in(
+                    context.surface,
+                    context.seat,
+                    context.focus(),
+                    FocusCause::Restored,
+                );
+            }
+            tree.input.actions.push(UiAction::Trigger {
                 source: context.target,
                 action,
-                payload: args,
+                payload,
                 source_kind: source,
                 seat: context.seat,
                 surface,
                 tx,
                 point: None,
-                command_context: Some(Arc::new(context.clone())),
-            };
-            if !tree.accepts_action(&action) {
-                return false;
-            }
-            if let Some(overlay) = overlay
-                && (tree
-                    .top_interactive_overlay(context.surface)
-                    .is_none_or(|layer| layer.root != overlay)
-                    || !tree.close_layer(tree.layers().menu_group(overlay).unwrap_or(overlay)))
-            {
-                return false;
-            }
-            if !tree.can_interact_for_seat(
-                context.surface,
-                context.seat,
-                context.target,
-                Interaction::Restore,
-            ) {
-                return false;
-            }
-            let focus = context.focus();
-            if tree.focused_for_seat(context.seat) != focus
-                && context
-                    .focus
-                    .is_none_or(|(node, identity)| tree.semantics_id(node) == identity)
-            {
-                tree.focus_in(context.surface, context.seat, focus, FocusCause::Restored);
-            }
-            tree.emit_action(action);
-            true
-        })
+                command_context: Some(Arc::new(context.clone().without_layer_opening())),
+            });
+        });
+        CommandAvailability::Enabled
     }
 }

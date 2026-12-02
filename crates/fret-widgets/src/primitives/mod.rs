@@ -168,6 +168,7 @@ pub struct Widgets {
     range_drags: HashSet<NodeId>,
     virtual_trees: HashSet<NodeId>,
     drag_has_external_drop_policy: bool,
+    deferred_menu_scope: Option<NodeId>,
     targets: HashMap<NodeId, Target>,
     number: Option<(NodeId, NumberMode)>,
     number_drafts: HashMap<NodeId, NumberDraft>,

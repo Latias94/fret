@@ -439,8 +439,9 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
             context: context.map(|s| ContextTag(s.into())),
             action: ActionId(action),
             layer: 0,
-            allow_in_text_input: false,
+            allow_in_text_input: true,
             repeat: false,
+            route: Default::default(),
         });
     }
     tree.keymap_mut().bind(KeyBinding {
@@ -455,6 +456,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
+        route: Default::default(),
     });
     fn chord(tree: &mut UiTree, root: NodeId) {
         for ch in ["k", "s"] {
@@ -557,6 +559,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
         layer: 0,
         allow_in_text_input: true,
         repeat: false,
+        route: Default::default(),
     });
     let _ = tree.dispatch(
         root,
@@ -976,6 +979,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
         layer: 0,
         allow_in_text_input: true,
         repeat: false,
+        route: Default::default(),
     });
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(
@@ -1611,6 +1615,7 @@ fn a_modified_dead_key_matches_its_unmodified_letter_regardless_of_case() {
         allow_in_text_input: false,
         layer: 0,
         repeat: false,
+        route: Default::default(),
     });
     let response = tree.dispatch(
         root,
@@ -1985,6 +1990,7 @@ fn unavailable_surface_does_not_switch_device_or_consume_another_surfaces_chord(
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
+        route: Default::default(),
     });
     assert!(
         tree.dispatch(

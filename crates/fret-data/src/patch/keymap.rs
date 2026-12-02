@@ -1,4 +1,4 @@
-use fret_core::input::{ContextTag, KeyBinding, KeyChord, ShortcutStroke};
+use fret_core::input::{ContextTag, KeyBinding, KeyChord, KeyRoutePolicy, ShortcutStroke};
 use fret_core::{ActionId, KeyCode, KeyStroke, Modifiers, NavDirection, UiValue};
 use smol_str::SmolStr;
 
@@ -106,7 +106,14 @@ fn read_binding(
     check_entries(
         node,
         2,
-        &["context", "layer", "args", "repeat", "allow-in-text-input"],
+        &[
+            "context",
+            "layer",
+            "args",
+            "repeat",
+            "allow-in-text-input",
+            "route",
+        ],
     )?;
     node.span
         .ensure(node.children.is_empty(), "`bind` cannot have children")?;
@@ -132,6 +139,18 @@ fn read_binding(
         .or(context)
         .map(|tag| ContextTag(tag.into()));
     binding.layer = read_layer(node)?.unwrap_or(layer);
+    if let Some(route) = node.prop("route") {
+        binding.route = match read_name(route)? {
+            "focus" => KeyRoutePolicy::Focus,
+            "hover-then-focus" => KeyRoutePolicy::HoverThenFocus,
+            _ => {
+                return fail(
+                    route.span,
+                    "keymap route must be `focus` or `hover-then-focus`",
+                );
+            }
+        };
+    }
     binding.repeat = read_flag(node, "repeat")?;
     binding.allow_in_text_input = read_flag(node, "allow-in-text-input")?;
     binding.args = node
@@ -249,7 +268,7 @@ fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
 
 #[cfg(test)]
 mod tests {
-    use fret_core::{ActionId, ContextTag, KeyCode, ShortcutPlatform, UiValue};
+    use fret_core::{ActionId, ContextTag, KeyCode, KeyRoutePolicy, ShortcutPlatform, UiValue};
 
     use super::parse_keymap;
     use crate::blueprint::parse_blueprint_with_file_id;
@@ -310,7 +329,7 @@ mod tests {
             keymap "editor" context=Studio layer=2 {
                 bind "Primary+K Alt+Left F4" "rename" args=73 allow-in-text-input=#true
                 key-context Outliner layer=7 {
-                    bind "Shift+F2" "inspect" repeat=#true
+                    bind "Shift+F2" "inspect" repeat=#true route="hover-then-focus"
                 }
                 bind "Ctrl+Plus" "toggle" args=#null layer=-1
             }
@@ -327,6 +346,7 @@ mod tests {
         assert_eq!(rename.action, ActionId(19));
         assert_eq!(rename.context, Some(ContextTag("Studio".into())));
         assert_eq!(rename.layer, 2);
+        assert_eq!(rename.route, KeyRoutePolicy::Focus);
         assert!(rename.allow_in_text_input);
         assert!(!rename.repeat);
         assert_eq!(rename.chord.strokes().len(), 3);
@@ -339,6 +359,7 @@ mod tests {
         let inspect = inspect.into_binding(ActionId(20));
         assert_eq!(inspect.context, Some(ContextTag("Outliner".into())));
         assert_eq!(inspect.layer, 7);
+        assert_eq!(inspect.route, KeyRoutePolicy::HoverThenFocus);
         assert!(inspect.repeat);
         assert_eq!(inspect.args, None);
 
@@ -362,6 +383,8 @@ mod tests {
             ),
             (r#"bind "K" rename layer=2147483648"#, "must fit an i32"),
             (r#"bind "K" rename repeat=1"#, "requires a boolean"),
+            (r#"bind "K" rename route="hover""#, "keymap route must be"),
+            (r#"bind "K" rename route="{route}""#, "expected a literal"),
             (
                 r#"bind "K" rename unsupported=0"#,
                 "unknown keymap property",

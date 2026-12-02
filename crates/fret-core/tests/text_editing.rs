@@ -436,6 +436,7 @@ fn bind_shortcut(tree: &mut UiTree, key: KeyCode, modifiers: Modifiers) {
         layer: 0,
         allow_in_text_input: true,
         repeat: true,
+        route: Default::default(),
     });
 }
 

@@ -1,9 +1,16 @@
-use std::{iter::successors, sync::Arc};
+use std::{
+    iter::successors,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use fret_core::input::ShortcutPlatform;
 use fret_core::semantics::SemanticsRole;
 use fret_core::{
-    CommandContext, CommandDescriptor, InputEvent, InputResponse, NodeId, UiAction, UiTree, UiValue,
+    CommandAvailability, CommandContext, CommandDescriptor, InputEvent, InputResponse, NodeId,
+    SeatId, UiAction, UiTree, UiValue,
 };
 use fret_data::{
     DataStore, UiBlueprint,
@@ -25,8 +32,9 @@ pub(super) const PROXY_MESH: AssetId = AssetId(903);
 pub(super) struct Studio {
     pub catalog: AssetCatalog,
     pub color: ColorPickerController,
-    context: Option<Arc<CommandContext>>,
     context_panel: NodeId,
+    menu_scope: NodeId,
+    can_undo: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +98,12 @@ const COPY_FIELD: Command = Command::new(
     "M8 8h12v12H8z M4 16V4h12",
 );
 const SNAP: Command = Command::new("editor.toggle_snap", "Snap orbit to 15°", "", "");
+const TOOLBAR_COMMANDS: [(Command, &str); 4] = [
+    (UNDO, "editor.undo_disabled"),
+    (INSPECT, "editor.inspect_disabled"),
+    (FLOAT, "editor.float_preview_disabled"),
+    (RESET_CAMERA, "editor.reset_camera_disabled"),
+];
 
 impl Command {
     const fn new(
@@ -147,7 +161,9 @@ impl Studio {
         set_value(
             store,
             "editor.menus",
-            menu_bar(false, ShortcutPlatform::default()),
+            menu_bar(false, ShortcutPlatform::default(), |_| {
+                CommandAvailability::Enabled
+            }),
         );
     }
 
@@ -157,6 +173,7 @@ impl Studio {
         inspector: &BuiltInspector,
         document: &Document,
     ) -> Result<Self> {
+        let can_undo = Arc::new(AtomicBool::new(document.history.undo_len() != 0));
         for command in [
             SAVE,
             FLOAT,
@@ -190,19 +207,103 @@ impl Studio {
                 }
                 None => descriptor,
             };
+            let descriptor = match command.name {
+                "editor.rename" | "editor.delete" => {
+                    descriptor.with_argument_resolver(move |tree, context| {
+                        let row = find_role(tree, context.target(), SemanticsRole::TreeItem)?;
+                        let key = tree.key(row)?;
+                        Some(if command.name == DELETE.name {
+                            list([key.into()])
+                        } else {
+                            key.into()
+                        })
+                    })
+                }
+                "editor.undo" => {
+                    let can_undo = Arc::clone(&can_undo);
+                    descriptor.with_availability(move |_, _, _| {
+                        if can_undo.load(Ordering::Relaxed) {
+                            CommandAvailability::Enabled
+                        } else {
+                            CommandAvailability::Disabled {
+                                reason: Some("editor.history.empty".into()),
+                            }
+                        }
+                    })
+                }
+                _ => descriptor,
+            };
             ui.tree.commands_mut().register(descriptor);
         }
         let sv = find(ui, "color-picker-sv")?;
         let color =
             ColorPickerController::attach(&ui.tree, mount, sv).ok_or("ColorPickerPopover parts")?;
+        let menu_scope = find(ui, "menu-bar").or_else(|_| find(ui, "editor-menu"))?;
+        ui.widgets.defer_menu_selection_in(Some(menu_scope));
         let mut studio = Self {
             catalog: AssetCatalog::new(project_assets())?,
             color,
-            context: None,
             context_panel: find(ui, "context-panel")?,
+            menu_scope,
+            can_undo,
         };
         studio.refresh_color(ui, inspector, document);
+        studio.refresh_menu_bar(ui, false);
+        studio.refresh_toolbar(ui);
         Ok(studio)
+    }
+
+    pub fn update_history_availability(&self, undo_count: usize) {
+        self.can_undo.store(undo_count != 0, Ordering::Relaxed);
+    }
+
+    pub fn refresh_toolbar(&self, ui: &mut HostedSurface) {
+        let Some(context) = toolbar_context(ui, SeatId::PRIMARY) else {
+            return;
+        };
+        for (command, path) in TOOLBAR_COMMANDS {
+            let disabled = action_id(ui, command.name).is_none_or(|action| {
+                ui.tree.evaluate_command(action, &context, None) != CommandAvailability::Enabled
+            });
+            set_value(&mut ui.store, path, disabled.into());
+        }
+    }
+
+    pub fn refresh_menu_bar(&self, ui: &mut HostedSurface, snap: bool) {
+        let panel = ui
+            .tree
+            .surface_layers(ui.root)
+            .rfind(|layer| {
+                successors(Some(layer.root), |&node| ui.tree.parent(node))
+                    .any(|node| node == self.menu_scope)
+            })
+            .map(|layer| layer.root);
+        let opening = panel
+            .and_then(|panel| {
+                ui.tree
+                    .layer_command_context(panel, SeatId::PRIMARY)
+                    .cloned()
+            })
+            .or_else(|| {
+                ui.tree
+                    .capture_command_context(ui.root, SeatId::PRIMARY, None)
+                    .map(Arc::new)
+            });
+        let menus = menu_bar(snap, ui.tree.shortcut_platform(), |command| {
+            let Some(action) = action_id(ui, command.name) else {
+                return CommandAvailability::Hidden;
+            };
+            let Some(context) = opening.as_deref() else {
+                return CommandAvailability::Disabled { reason: None };
+            };
+            if let Some(panel) = panel {
+                ui.tree
+                    .evaluate_overlay_command(panel, action, context, None)
+            } else {
+                ui.tree.evaluate_command(action, context, None)
+            }
+        });
+        set_value(&mut ui.store, "editor.menus", menus);
     }
 
     pub fn color_input(
@@ -279,6 +380,7 @@ impl Studio {
         document: &Document,
     ) -> Result<bool> {
         let UiAction::Trigger {
+            source,
             action,
             payload,
             source_kind,
@@ -311,69 +413,67 @@ impl Studio {
                 };
                 let primary = primary_shortcut_label(ui.tree.shortcut_platform());
                 let mut items = Vec::new();
-                for (i, command) in commands.iter().copied().enumerate() {
-                    if i == 1 {
+                for command in commands.iter().copied() {
+                    let Some(action) = action_id(ui, command.name) else {
+                        continue;
+                    };
+                    let availability = ui.tree.evaluate_command(action, context, None);
+                    if availability == CommandAvailability::Hidden {
+                        continue;
+                    }
+                    if !items.is_empty() {
                         items.push(record([
                             ("id", "separator".into()),
                             ("separator", UiValue::Bool(true)),
                         ]));
                     }
-                    let enabled = action_id(ui, command.name)
-                        .is_some_and(|action| ui.tree.command_enabled(action, context, None))
-                        && (command.name != UNDO.name || document.history.undo_len() != 0);
+                    let enabled = availability == CommandAvailability::Enabled;
                     items.push(command.row(!enabled, None, primary));
                 }
-                self.context = Some(Arc::clone(context));
+                if !ui
+                    .tree
+                    .set_next_layer_command_context(self.context_panel, Arc::clone(context))
+                {
+                    return Ok(true);
+                }
                 set_value(&mut ui.store, "editor.context_items", list(items));
                 set_value(&mut ui.store, "editor.context_point", UiValue::Vec2(point));
                 set_value(&mut ui.store, "editor.context_open", UiValue::Bool(true));
             }
             Some("editor.context_close") => {
-                self.context = None;
                 set_value(&mut ui.store, "editor.context_open", UiValue::Bool(false));
             }
             Some("editor.context_command") => {
                 if let Some((id, context)) = arg
                     .and_then(|name| action_id(ui, name))
-                    .zip(self.context.take())
+                    .zip(command_context.as_deref())
+                    && ui.tree.execute_overlay_command(
+                        self.context_panel,
+                        id,
+                        context,
+                        None,
+                        *source_kind,
+                    )
                 {
-                    let args = match arg {
-                        Some("editor.rename" | "editor.delete") => {
-                            find_role(&ui.tree, context.target(), SemanticsRole::TreeItem)
-                                .and_then(|node| ui.tree.key(node))
-                                .map(|key| {
-                                    if arg == Some("editor.delete") {
-                                        list([key.into()])
-                                    } else {
-                                        key.into()
-                                    }
-                                })
-                        }
-                        _ => None,
-                    };
-                    // Built-in menu options close on activation before dispatching the command.
-                    let executed = if ui.tree.layers().contains(self.context_panel) {
-                        ui.tree.execute_overlay_command(
-                            self.context_panel,
-                            id,
-                            &context,
-                            args,
-                            *source_kind,
-                        )
-                    } else {
-                        ui.tree.execute_command(id, &context, args, *source_kind)
-                    };
-                    if executed {
-                        set_value(&mut ui.store, "editor.context_open", UiValue::Bool(false));
-                    } else {
-                        self.context = Some(context);
-                    }
+                    set_value(&mut ui.store, "editor.context_open", UiValue::Bool(false));
                 }
             }
             Some("editor.menu_command") => {
-                if let Some((id, context)) = arg
-                    .and_then(|name| action_id(ui, name))
-                    .zip(ui.tree.capture_command_context(ui.root, *seat, None))
+                let panel = successors(Some(*source), |&node| ui.tree.parent(node))
+                    .find(|&node| ui.tree.layer_surface(node) == Some(ui.root));
+                if let Some(id) = arg.and_then(|name| action_id(ui, name))
+                    && let Some(panel) = panel
+                    && let Some(context) = command_context.as_deref()
+                {
+                    let _ = ui
+                        .tree
+                        .execute_overlay_command(panel, id, context, None, *source_kind);
+                }
+            }
+            Some("editor.toolbar_command") => {
+                self.update_history_availability(document.history.undo_len());
+                if let Some(id) = arg.and_then(|name| action_id(ui, name))
+                    && let Some(context) = toolbar_context(ui, *seat)
                 {
                     let _ = ui.tree.execute_command(id, &context, None, *source_kind);
                 }
@@ -411,6 +511,11 @@ impl Studio {
     }
 }
 
+fn toolbar_context(ui: &HostedSurface, seat: SeatId) -> Option<CommandContext> {
+    ui.tree
+        .capture_command_context(ui.root, seat, Some(ui.root))
+}
+
 fn action_id(ui: &mut HostedSurface, name: &str) -> Option<fret_core::ActionId> {
     let action = ui.store.action_interner_mut().intern(name);
     ui.tree.commands().get(action).map(|_| action)
@@ -437,7 +542,11 @@ fn primary_shortcut_label(platform: ShortcutPlatform) -> &'static str {
     }
 }
 
-pub(super) fn menu_bar(snap: bool, platform: ShortcutPlatform) -> UiValue {
+fn menu_bar(
+    snap: bool,
+    platform: ShortcutPlatform,
+    mut availability: impl FnMut(Command) -> CommandAvailability,
+) -> UiValue {
     let primary = primary_shortcut_label(platform);
     list(
         [
@@ -452,8 +561,15 @@ pub(super) fn menu_bar(snap: bool, platform: ShortcutPlatform) -> UiValue {
                 ("label", label.into()),
                 (
                     "items",
-                    list(commands.iter().map(|&command| {
-                        command.row(false, (command.name == SNAP.name).then_some(snap), primary)
+                    list(commands.iter().filter_map(|&command| {
+                        let available = availability(command);
+                        (available != CommandAvailability::Hidden).then(|| {
+                            command.row(
+                                available != CommandAvailability::Enabled,
+                                (command.name == SNAP.name).then_some(snap),
+                                primary,
+                            )
+                        })
                     })),
                 ),
             ])

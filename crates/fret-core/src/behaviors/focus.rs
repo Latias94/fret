@@ -358,17 +358,16 @@ impl UiTree {
         } else {
             Interaction::Focus
         };
-        if id.is_some_and(|id| !self.can_interact_for_seat(root, seat, id, intent)) {
-            return false;
-        }
-        let id = id.map(|id| {
-            self.forwarded_focus_for(id, cause, &|target| {
+        let id = if let Some(id) = id {
+            let Some(target) = self.resolve_focus_for(id, cause, &|target| {
                 self.can_interact_for_seat(root, seat, target, intent)
-            })
-        });
-        if id.is_some_and(|id| !self.accepts_focus_cause(id, cause)) {
-            return false;
-        }
+            }) else {
+                return false;
+            };
+            Some(target)
+        } else {
+            None
+        };
         let pointer_scope = if seat == SeatId::PRIMARY {
             self.pointer_scope(root)
         } else {
@@ -401,9 +400,6 @@ impl UiTree {
             }
             if changed {
                 tree.move_focus_within(old, id, was_visible && visible);
-                if primary {
-                    tree.reset_key_chord();
-                }
                 if let Some(old) = old {
                     tree.refresh_focus_pseudo(old);
                     if primary {
@@ -447,6 +443,31 @@ impl UiTree {
             self.invalidate_pointer_geometry();
         }
         true
+    }
+
+    fn resolve_focus_for(
+        &self,
+        id: NodeId,
+        cause: FocusCause,
+        eligible: &impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        if !eligible(id) {
+            return None;
+        }
+        let target = self.forwarded_focus_for(id, cause, eligible);
+        self.accepts_focus_cause(target, cause).then_some(target)
+    }
+
+    pub(crate) fn can_restore_command_focus(
+        &self,
+        root: NodeId,
+        target: NodeId,
+        closing: &[NodeId],
+    ) -> bool {
+        self.resolve_focus_for(target, FocusCause::Restored, &|id| {
+            self.can_restore_command_target(root, id, closing)
+        })
+        .is_some()
     }
 
     fn refresh_focus_pseudo(&mut self, id: NodeId) {
@@ -503,7 +524,10 @@ impl UiTree {
             if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
             let anchor = intent == Interaction::Activate && self.top_interactive_overlay(root)
                 .is_some_and(|l| l.kind == LayerKind::Menu && self.layers.is_menu_anchor(l.root, id));
-            let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
+            self.can_interact_in_scope(root, id, intent, scope.filter(|_| !anchor))
+        };
+        fn can_interact_in_scope(&self, root: NodeId, id: NodeId, intent: Interaction, scope: Option<NodeId>) -> bool = {
+            let (mut reachable, mut scoped) = (false, scope.is_none());
             (intent != Interaction::Edit || !self.eligibility(root).is_read_only())
                 && self.is_available(root) && self.ancestors(id).all(|node| {
                 reachable |= node == root || self.layers.surface(node) == Some(root);
@@ -534,6 +558,19 @@ impl UiTree {
         fn keyboard_layer(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
             let blocking = self.layer_input_scope(root)?;
             Some(self.top_popover(root, target).unwrap_or(blocking))
+        };
+        pub(crate) fn can_restore_command_target(&self, root: NodeId, target: NodeId, closing: &[NodeId]) -> bool = {
+            if closing.is_empty() { return self.can_interact_in(root, target, Interaction::Restore); }
+            if self.surface_ancestors(target).chain(self.surface_ancestors(root)).any(|node| closing.contains(&node)) {
+                return false;
+            }
+            let layers = || self.interactive_layers(root).filter(|layer| !closing.contains(&layer.root));
+            let scope = layers().rfind(|layer| layer.block_shortcuts || layer.kind.traps_focus()).map(|blocking| {
+                layers().rfind(|layer| layer.kind.traps_focus() || layer.kind.is_popover())
+                    .filter(|layer| layer.kind.is_popover() && !layer.block_shortcuts && self.is_within(target, layer.root))
+                    .map_or(blocking.root, |layer| layer.root)
+            });
+            self.can_interact_in_scope(root, target, Interaction::Restore, scope)
         };
         fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>, seat: SeatId) -> Option<NodeId> = {
             if !self.is_available(root) { return None; }
@@ -631,11 +668,10 @@ impl UiTree {
         allowed: &impl Fn(NodeId) -> bool,
     ) -> bool {
         let can_restore = |id| self.can_interact_for_seat(root, seat, id, Interaction::Restore);
-        if !allowed(id) || !can_restore(id) {
-            return false;
-        }
-        let target = self.forwarded_focus_for(id, FocusCause::Restored, &can_restore);
-        self.accepts_focus_cause(target, FocusCause::Restored) && (target == id || allowed(target))
+        allowed(id)
+            && self
+                .resolve_focus_for(id, FocusCause::Restored, &can_restore)
+                .is_some_and(|target| target == id || allowed(target))
     }
 
     pub(super) fn restore_focus(
@@ -722,6 +758,7 @@ impl UiTree {
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
+        self.layers.next_command_openers.remove(&id);
         self.focus.candidates.remove(&id);
         self.focus.autofocus.remove(&id);
         self.focus.rules.remove(&id);

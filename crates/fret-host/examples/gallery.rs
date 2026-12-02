@@ -16,8 +16,9 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, CommandContext, CommandDescriptor, EditPhase, InputEvent,
-    InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiAction, UiTree, UiValue,
+    ActionId, ChangeSource, CommandAvailability, CommandContext, CommandDescriptor, EditPhase,
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
+    UiValue,
     behaviors::KeepLifecycle,
     input::PointerPhase,
     semantics::LiveRegion,
@@ -692,6 +693,13 @@ fn custom_tags() -> Vec<CustomTagSpec> {
         .collect()
 }
 
+fn palette_panel(ui: &HostedSurface) -> Option<fret_core::NodeId> {
+    ui.tree
+        .surface_layers(ui.root)
+        .rfind(|layer| ui.tree.key(layer.root) == Some("command-palette-panel"))
+        .map(|layer| layer.root)
+}
+
 fn mount_showcase(
     id: SurfaceId,
     blueprint: UiBlueprint,
@@ -830,7 +838,11 @@ impl GalleryApp {
                 );
             }
         }
-        if let Some(context) = self.palette_contexts.get(&id) {
+        if let Some(launch) = self.palette_contexts.get(&id) {
+            let panel = palette_panel(ui);
+            let context = panel
+                .and_then(|panel| ui.tree.layer_command_context(panel, launch.seat()))
+                .unwrap_or(launch);
             let rows = ui
                 .tree
                 .commands()
@@ -838,6 +850,15 @@ impl GalleryApp {
                 .filter_map(|command| {
                     let name = ui.store.action_interner().resolve(command.action)?;
                     if name == PALETTE_OPEN {
+                        return None;
+                    }
+                    let availability = if let Some(panel) = panel {
+                        ui.tree
+                            .evaluate_overlay_command(panel, command.action, context, None)
+                    } else {
+                        ui.tree.evaluate_command(command.action, context, None)
+                    };
+                    if availability == CommandAvailability::Hidden {
                         return None;
                     }
                     let shortcut = ui
@@ -850,7 +871,10 @@ impl GalleryApp {
                         ("shortcut", text(shortcut.as_deref().unwrap_or(""))),
                         (
                             "disabled",
-                            UiValue::Bool(!ui.tree.command_enabled(command.action, context, None)),
+                            UiValue::Bool(matches!(
+                                availability,
+                                CommandAvailability::Disabled { .. }
+                            )),
                         ),
                     ]))
                 })
@@ -871,17 +895,13 @@ impl GalleryApp {
         id: SurfaceId,
         ui: &mut HostedSurface,
         action: ActionId,
+        opening: &CommandContext,
         source: ChangeSource,
     ) {
-        let panel = ui
-            .tree
-            .surface_layers(ui.root)
-            .rfind(|layer| ui.tree.key(layer.root) == Some("command-palette-panel"))
-            .map(|layer| layer.root);
-        if let (Some(panel), Some(context)) = (panel, self.palette_contexts.get(&id))
+        if let Some(panel) = palette_panel(ui)
             && ui
                 .tree
-                .execute_overlay_command(panel, action, context, None, source)
+                .execute_overlay_command(panel, action, opening, None, source)
         {
             self.dismiss_palette(id, &mut ui.store);
         }
@@ -1193,6 +1213,10 @@ impl HostApp for GalleryApp {
                     if let Some(context) = command_context
                         && context.surface() == ui.root
                         && let Entry::Vacant(entry) = self.palette_contexts.entry(id)
+                        && let Some(panel) = ui.tree.find_by_key(ui.root, "command-palette-panel")
+                        && ui
+                            .tree
+                            .set_next_layer_command_context(panel, Arc::clone(&context))
                     {
                         entry.insert(context);
                         let open = ui.store.path(PALETTE_OPEN_PATH);
@@ -1208,8 +1232,9 @@ impl HostApp for GalleryApp {
                         .and_then(UiValue::as_i64)
                         .and_then(|id| u32::try_from(id).ok())
                         .map(ActionId)
+                        && let Some(opening) = command_context
                     {
-                        self.pick_palette_command(id, ui, action, source_kind);
+                        self.pick_palette_command(id, ui, action, &opening, source_kind);
                     }
                 }
                 "fret-ui-app.command.execute" => {

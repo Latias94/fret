@@ -3,8 +3,8 @@ use std::sync::{Arc, Weak};
 use fret_core::behaviors::LayerKind;
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::{
-    ActionId, ContextTag, EventKind, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId,
-    UiTree,
+    ActionId, ContextSlotValue, ContextTag, EventKind, NodeId, NodeKind, NodeStyle, PseudoState,
+    SeatId, TreeId, UiTree,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
@@ -31,7 +31,7 @@ use crate::blueprint::{
 };
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox, ValidationIssue, ValidationKind};
-use crate::schema::edge_targets;
+use crate::schema::{context_slot_key, edge_targets};
 
 #[derive(Debug, thiserror::Error)]
 enum PatchError {
@@ -233,6 +233,7 @@ impl MountChanges {
                 "part" | "class" | "@caller-class" | "material" | "tooltip" | "key-context"
             )
             || prop.starts_with("class:")
+            || context_slot_key(prop).is_some()
             || event_property(prop)
             || drag_property(prop)
             || focus_property(prop)
@@ -704,6 +705,19 @@ impl MountedBlueprint {
             } else if self.key_contexts.remove(&id) {
                 tree.set_owned_key_context(id, None, Arc::downgrade(&self.lifetime));
             }
+            tree.set_owned_command_context_slots(
+                id,
+                values.iter().filter_map(|(name, value)| {
+                    let key = context_slot_key(name)?;
+                    let value = if *value == UiValue::Null {
+                        ContextSlotValue::Mask
+                    } else {
+                        ContextSlotValue::Value(value.clone())
+                    };
+                    Some((key.into(), value))
+                }),
+                Arc::downgrade(&self.lifetime),
+            );
             let previous = self.focus_rules.get(&id);
             if previous.is_some() || values.iter().any(|(name, _)| focus_property(name)) {
                 focus_changes.push(id);
@@ -801,7 +815,17 @@ impl MountedBlueprint {
         }
         match request {
             Some(LayerRequest::Open(surface, layer)) => {
-                if tree.open_layer(surface, layer).is_ok() {
+                let opener = values
+                    .and_then(|values| find_prop(values, "placement"))
+                    .and_then(UiValue::as_str)
+                    .filter(|placement| *placement == "context-menu")
+                    .and(layer.anchor)
+                    .and_then(|anchor| tree.context_menu_command_context(surface, anchor));
+                let opened = match opener {
+                    Some(opener) => tree.open_layer_with_command_context(surface, layer, opener),
+                    None => tree.open_layer(surface, layer),
+                };
+                if opened.is_ok() {
                     tree.set_pseudo_state(id, PseudoState::OPEN, true);
                     if matches!(layer.kind, LayerKind::Popover | LayerKind::HoverCard) {
                         opened_popovers.push(id);
@@ -1571,6 +1595,7 @@ accessors! {
             lifetime: Arc::new(()),
         };
         let themes = mounted.next_theme_stack(&program, store, &[]);
+        tree.set_command_scope_owner(root, Arc::downgrade(&mounted.lifetime));
         if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), themes) {
             mounted.unmount(tree, store);
             return Err(error);

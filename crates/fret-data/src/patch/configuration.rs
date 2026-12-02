@@ -484,6 +484,7 @@ pub(super) fn layer_property(name: &str) -> bool {
             | "click-through-dismiss"
             | "safe-corridor"
             | "interactive-tooltip"
+            | "block-shortcuts"
     )
 }
 
@@ -586,6 +587,7 @@ impl LayerRequest {
                 layer.dismiss_on_backdrop =
                     flag("dismiss-on-backdrop", light || kind == LayerKind::Modal);
                 layer.dismiss_on_blur = flag("dismiss-on-blur", light);
+                layer.block_shortcuts = flag("block-shortcuts", false);
                 layer.click_through_dismiss = flag("click-through-dismiss", false);
             }),
         ))

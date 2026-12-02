@@ -644,6 +644,7 @@ mod tests {
                     layer: 0,
                     allow_in_text_input: true,
                     repeat: false,
+                    route: Default::default(),
                 });
                 NativeKey {
                     key: &key,

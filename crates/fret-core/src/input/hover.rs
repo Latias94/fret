@@ -191,27 +191,61 @@ impl UiTree {
             hit: None,
             corridor: None,
         };
-        if let Some(previous) = self.input.pointer_positions.iter_mut().find(|p| p.id == id) {
-            let same_surface = previous.root == root;
-            let corridor = if same_surface {
-                previous.corridor
+        let value =
+            if let Some(index) = self.input.pointer_positions.iter().position(|p| p.id == id) {
+                let previous = self.input.pointer_positions.remove(index);
+                let same_surface = previous.root == root;
+                let corridor = if same_surface {
+                    previous.corridor
+                } else {
+                    None
+                };
+                let hit = previous.hit.filter(|_| {
+                    same_surface && previous.point == point && previous.filtered == filtered
+                });
+                if !same_surface {
+                    self.tooltip_hover_changed();
+                }
+                PointerPosition {
+                    hit,
+                    corridor,
+                    ..value
+                }
             } else {
-                None
+                value
             };
-            let hit = previous.hit.filter(|_| {
-                same_surface && previous.point == point && previous.filtered == filtered
-            });
-            *previous = PointerPosition {
-                hit,
-                corridor,
-                ..value
-            };
-            if !same_surface {
-                self.tooltip_hover_changed();
-            }
-        } else {
-            self.input.pointer_positions.push(value);
+        self.input.pointer_positions.push(value);
+    }
+
+    pub(super) fn command_pointer_position(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+    ) -> Option<&PointerPosition> {
+        if seat != SeatId::PRIMARY {
+            return None;
         }
+        self.input
+            .pointer_positions
+            .iter()
+            .rfind(|pointer| pointer.root == root)
+    }
+
+    pub(super) fn command_pointer_target(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+        filter: Option<&HitFilter<'_>>,
+    ) -> Option<NodeId> {
+        let pointer = self.command_pointer_position(root, seat)?;
+        if pointer.filtered && filter.is_none() {
+            return None;
+        }
+        self.hit_test_with(root, pointer.point, filter)
+            .filter(|&target| {
+                self.can_interact_for_seat(root, seat, target, Interaction::Pointer)
+                    && self.can_interact_for_seat(root, seat, target, Interaction::Restore)
+            })
     }
 
     pub(super) fn forget_pointer(&mut self, id: PointerId) {

@@ -312,6 +312,7 @@ fn typeahead_uses_label_prefixes_and_respects_keymap_precedence() {
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
+        route: Default::default(),
     });
     ui.focus_after(key, PLAIN, beta);
     assert!(matches!(

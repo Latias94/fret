@@ -66,6 +66,7 @@ impl UiTree {
             | Transition::NodeExiting(root)
             | Transition::SubtreeSuspended(root)
             | Transition::NodeRemoved(root) => {
+                self.invalidate_command_scope(root);
                 self.cancel_text_edits_in(root);
                 let keep = matches!(transition, Transition::NodeExiting(_)).then_some(root);
                 self.close_layers_in_except(root, keep);
@@ -73,10 +74,12 @@ impl UiTree {
                 self.retire_node_input(root);
             }
             Transition::NodeReadOnly(root) => {
+                self.invalidate_command_scope(root);
                 self.cancel_read_only_edits(root);
                 self.cancel_edit_captures_in(root);
             }
             Transition::NodeReused(id) => {
+                self.invalidate_command_scope(id);
                 let _ = self.cancel_text_editing(id);
                 self.recover_focus_where(id, |_, focused| focused == id);
                 self.cancel_target_input(id, false);
@@ -97,6 +100,7 @@ impl UiTree {
                 return self.blur_window(root, source, false);
             }
             Transition::ModalOpened { root } | Transition::LayerOpened(root) => {
+                self.invalidate_command_scope(root);
                 self.cancel_presses_in(root);
                 if !self.is_available(root) {
                     self.cancel_text_edits_in(root);
@@ -116,6 +120,7 @@ impl UiTree {
                 surface,
                 editing,
             } => {
+                self.invalidate_command_scope(root);
                 self.clear_layer_hover_corridors(root);
                 self.close_layer_animation(root, surface);
                 match editing {
@@ -167,6 +172,9 @@ impl UiTree {
         old_parent: Option<NodeId>,
         new_parent: Option<NodeId>,
     ) {
+        if old_parent.is_some() {
+            self.invalidate_command_scope(root);
+        }
         self.cancel_key_chord_in_route(root);
         let previous = self.routed_root(root);
         let next = new_parent

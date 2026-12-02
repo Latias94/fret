@@ -193,6 +193,7 @@ impl UiTree {
         }
         if let Some(capture) = next {
             self.set_press_state(capture, true);
+            self.cancel_key_chord(capture.surface);
         }
         old
     }

@@ -1,13 +1,14 @@
-use std::{cmp::Reverse, iter::successors, sync::Weak, time::Duration};
+use std::{borrow::Cow, cmp::Reverse, iter::successors, sync::Weak, time::Duration};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use slotmap::SparseSecondaryMap;
 use smallvec::{SmallVec, smallvec};
 
+use super::commands::InvocationArgs;
 use super::{
-    ActionId, ChangeSource, CommandContext, CommandRegistry, ContextTag, KeyStroke, SeatId,
-    ShortcutPlatform,
+    ActionId, ChangeSource, CommandAvailability, CommandContext, CommandRegistry, CommandRoute,
+    ContextTag, HitFilter, InputPath, KeyStroke, SeatId, ShortcutPlatform,
 };
 use crate::{NodeId, UiTree, UiValue, tree::next_identity};
 
@@ -75,6 +76,16 @@ pub struct KeyBinding {
     pub layer: i32,
     pub allow_in_text_input: bool,
     pub repeat: bool,
+    #[serde(default)]
+    pub route: KeyRoutePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyRoutePolicy {
+    #[default]
+    Focus,
+    HoverThenFocus,
 }
 
 impl KeyBinding {
@@ -87,6 +98,7 @@ impl KeyBinding {
             layer: 0,
             allow_in_text_input: false,
             repeat: false,
+            route: KeyRoutePolicy::Focus,
         }
     }
 }
@@ -111,9 +123,9 @@ impl BindingId {
 
 #[derive(Debug)]
 struct PendingChord {
-    context: CommandContext,
+    context: Box<CommandContext>,
     strokes: SmallVec<[KeyStroke; 3]>,
-    fallback: Option<BindingId>,
+    fallback: Option<ShortcutMatch>,
     // Absolute with a host clock, remaining time for caller-driven animation steps.
     deadline: Duration,
     candidates: ChordCandidates,
@@ -143,6 +155,7 @@ pub struct Keymap {
     pub(super) commands: CommandRegistry,
     mounts: FxHashMap<NodeId, InstalledKeymap>,
     contexts: SparseSecondaryMap<NodeId, KeyContext>,
+    hover_mounts: usize,
     pending: Option<PendingChord>,
     host_time: Option<Duration>,
 }
@@ -152,6 +165,7 @@ struct InstalledKeymap {
     revision: u64,
     bindings: Vec<KeyBinding>,
     owner: Option<Weak<()>>,
+    hover_first: bool,
 }
 
 impl InstalledKeymap {
@@ -211,6 +225,15 @@ impl Keymap {
         self.pending = None;
     }
 
+    fn has_hover_bindings(&self) -> bool {
+        self.hover_mounts != 0
+            || self
+                .commands
+                .host_bindings
+                .iter()
+                .any(|host| host.binding.route == KeyRoutePolicy::HoverThenFocus)
+    }
+
     pub(super) fn context_is_live(&self, id: KeyContextId, tag: &ContextTag) -> bool {
         self.contexts.get(id.0).is_some_and(|context| {
             context.revision == id.1 && context.tag == *tag && context.is_live()
@@ -251,16 +274,8 @@ impl Keymap {
                 .zip(&context.tag_sources)
                 .any(|(matched, &source)| matched == tag && self.context_is_live(source, tag))
         });
-        tag_live.then_some(binding)
-    }
-
-    fn chord_is_live(&self, pending: &PendingChord) -> bool {
-        pending
-            .candidates
-            .iter()
-            .copied()
-            .chain(pending.fallback)
-            .any(|id| self.live_binding(id, &pending.context).is_some())
+        (tag_live && (!binding.registered || self.commands.get(binding.spec.action).is_some()))
+            .then_some(binding)
     }
 
     fn now(&self) -> Duration {
@@ -279,7 +294,29 @@ struct Candidate<'a> {
     id: BindingId,
     binding: &'a KeyBinding,
     chord: &'a KeyChord,
-    score: (i32, usize, Reverse<usize>, usize),
+    score: BindingScore,
+}
+
+type BindingScore = (i32, usize, Reverse<usize>, usize);
+
+#[derive(Debug)]
+struct ShortcutMatch {
+    id: BindingId,
+    availability: CommandAvailability,
+    args: Option<UiValue>,
+}
+
+#[derive(Default)]
+struct ShortcutProbe {
+    longer: ChordCandidates,
+    complete: Option<ShortcutMatch>,
+    blocked_prefix: Option<CommandAvailability>,
+}
+
+impl ShortcutProbe {
+    fn matched(&self) -> bool {
+        !self.longer.is_empty() || self.complete.is_some() || self.blocked_prefix.is_some()
+    }
 }
 
 impl UiTree {
@@ -329,25 +366,35 @@ impl UiTree {
             {
                 return true;
             }
-            self.input.keymap.mounts.insert(
+            let hover_first = bindings
+                .iter()
+                .any(|binding| binding.route == KeyRoutePolicy::HoverThenFocus);
+            let keymap = &mut self.input.keymap;
+            let previous = keymap.mounts.insert(
                 mount_root,
                 InstalledKeymap {
                     revision: next_identity(),
                     bindings,
                     owner,
+                    hover_first,
                 },
             );
+            keymap.hover_mounts += usize::from(hover_first);
+            keymap.hover_mounts -=
+                usize::from(previous.is_some_and(|installed| installed.hover_first));
             self.prune_key_chord();
         }
         true
     }
 
     pub fn uninstall_keymap(&mut self, mount_root: NodeId) -> bool {
-        let removed = self.input.keymap.mounts.remove(&mount_root).is_some();
-        if removed {
-            self.prune_key_chord();
-        }
-        removed
+        let keymap = &mut self.input.keymap;
+        let Some(removed) = keymap.mounts.remove(&mount_root) else {
+            return false;
+        };
+        keymap.hover_mounts -= usize::from(removed.hover_first);
+        self.prune_key_chord();
+        true
     }
 
     /// Assigns a host-managed key context tag to a retained node.
@@ -421,14 +468,15 @@ impl UiTree {
         let pending = keymap
             .pending
             .as_ref()
-            .filter(|pending| keymap.chord_is_live(pending))?;
+            .filter(|pending| self.pending_chord_is_live(pending))?;
         Some(PendingKeyChord {
             surface: pending.context.surface,
             seat: pending.context.seat,
             strokes: &pending.strokes,
             fallback_action: pending
                 .fallback
-                .and_then(|id| keymap.live_binding(id, &pending.context))
+                .as_ref()
+                .and_then(|matched| self.pending_binding(matched.id, pending))
                 .map(|binding| binding.spec.action),
             remaining_seconds: pending.deadline.saturating_sub(keymap.now()).as_secs_f32(),
         })
@@ -457,7 +505,7 @@ impl UiTree {
         }
     }
 
-    fn prune_key_chord(&mut self) -> bool {
+    pub(super) fn prune_key_chord(&mut self) -> bool {
         if self.input.keymap.pending.is_some() && self.pending_key_chord().is_none() {
             self.reset_key_chord();
             true
@@ -484,14 +532,24 @@ impl UiTree {
         }) {
             self.reset_key_chord();
         }
-        self.input.keymap.commands.entities.remove(node);
+        self.input.keymap.commands.retire_context_node(node);
     }
 
     fn keymap_route(&self, context: &CommandContext) -> impl Iterator<Item = NodeId> {
         let surface = context.surface;
-        // Authored parents retain mount ownership even when layer routing stops at a popup.
-        successors(Some(context.target), |&node| self.parent(node))
-            .take_while(move |&node| node != surface)
+        let mut visited = InputPath::new();
+        successors(Some(context), |context| context.opener())
+            .flat_map(move |context| {
+                self.routed_ancestors(surface, context.target)
+                    .take_while(move |&node| node != surface)
+            })
+            .filter(move |&node| {
+                if visited.contains(&node) {
+                    return false;
+                }
+                visited.push(node);
+                true
+            })
             .chain(std::iter::once(surface))
     }
 
@@ -502,11 +560,23 @@ impl UiTree {
         let map = &self.input.keymap;
         let build =
             move |binding: &'tree KeyBinding, id: BindingId, mount_depth, unscoped, registered| {
+                if context.route() == CommandRoute::Hover
+                    && binding.route != KeyRoutePolicy::HoverThenFocus
+                {
+                    return None;
+                }
                 let depth = match &binding.context {
                     Some(tag) => context
                         .tags
                         .iter()
-                        .position(|candidate| candidate == tag)
+                        .zip(&context.tag_sources)
+                        .position(|(candidate, source)| {
+                            candidate == tag
+                                && (context.global_shortcuts
+                                    || context
+                                        .layer
+                                        .is_some_and(|layer| self.is_within(source.0, layer)))
+                        })
                         .map(|index| context.tags.len() - index)?,
                     None if unscoped => 0,
                     None => return None,
@@ -574,10 +644,22 @@ impl UiTree {
         host.chain(mounted)
     }
 
-    fn key_candidate_enabled(&self, candidate: Candidate<'_>, context: &CommandContext) -> bool {
-        self.commands()
-            .get(candidate.binding.action)
-            .is_none_or(|command| command.enabled(self, context, candidate.binding.args.as_ref()))
+    fn key_candidate_availability(
+        &self,
+        candidate: Candidate<'_>,
+        context: &CommandContext,
+    ) -> CommandAvailability {
+        let binding = candidate.binding;
+        if self.commands().get(binding.action).is_none() {
+            CommandAvailability::Enabled
+        } else {
+            self.evaluate_invocation(
+                binding.action,
+                context,
+                InvocationArgs::Explicit(binding.args.as_ref()),
+            )
+            .0
+        }
     }
 
     /// Returns the highest-priority usable shortcut for this command in the captured route.
@@ -586,16 +668,15 @@ impl UiTree {
         action: ActionId,
         context: &CommandContext,
     ) -> Option<&'a KeyChord> {
-        if self.commands().get(action).is_none() || !self.command_context_is_live(context) {
+        if self.commands().get(action).is_none() || !context.is_valid_in(self) {
             return None;
         }
         let platform = self.shortcut_platform();
-        let context = self.live_command_context(context);
-        let context = context.as_ref();
         self.key_candidates(context)
             .filter(|candidate| {
                 candidate.binding.action == action
-                    && self.key_candidate_enabled(*candidate, context)
+                    && self.key_candidate_availability(*candidate, context)
+                        == CommandAvailability::Enabled
             })
             .filter(|candidate| {
                 !self.key_candidates(context).any(|other| {
@@ -610,7 +691,8 @@ impl UiTree {
                             .all(|(other, current)| {
                                 other.matches(platform, &current.resolved(platform))
                             })
-                        && self.key_candidate_enabled(other, context)
+                        && self.key_candidate_availability(other, context)
+                            != CommandAvailability::Hidden
                 })
             })
             .max_by_key(|candidate| candidate.score)
@@ -624,30 +706,58 @@ impl UiTree {
         stroke: &KeyStroke,
         repeat: bool,
         editing: bool,
-    ) -> (ChordCandidates, Option<BindingId>) {
+    ) -> ShortcutProbe {
         let platform = self.shortcut_platform();
-        let typing = editing && !stroke.modifiers.shortcut();
         let prefix_len = previous.map_or(0, |pending| pending.strokes.len());
-        let mut longer = ChordCandidates::new();
-        let mut complete: Option<Candidate<'_>> = None;
+        let mut probe = ShortcutProbe::default();
+        let mut complete_score = None;
+        let mut blocked_score = None;
         for candidate in self.key_candidates(context) {
             let len = candidate.chord.0.len();
             if repeat && (len != 1 || !candidate.binding.repeat)
-                || typing && !candidate.binding.allow_in_text_input
+                || editing && !candidate.binding.allow_in_text_input
                 || len <= prefix_len
                 || !candidate.chord.0[prefix_len].matches(platform, stroke)
                 || previous.is_some_and(|pending| !pending.candidates.contains(&candidate.id))
-                || !self.key_candidate_enabled(candidate, context)
             {
                 continue;
             }
+            let action = candidate.binding.action;
+            let explicit_args = candidate.binding.args.as_ref();
+            let (availability, args) = if self.commands().get(action).is_some() {
+                self.evaluate_shortcut_command(action, context, explicit_args)
+            } else {
+                let availability = if context.is_valid_in(self)
+                    && self.accepts_trigger_payload(context.target, explicit_args)
+                {
+                    CommandAvailability::Enabled
+                } else {
+                    CommandAvailability::Disabled { reason: None }
+                };
+                (availability, explicit_args.map(Cow::Borrowed))
+            };
+            if previous.is_none() && availability == CommandAvailability::Hidden {
+                continue;
+            }
             if len > prefix_len + 1 {
-                longer.push(candidate.id);
-            } else if complete.is_none_or(|previous| previous.score <= candidate.score) {
-                complete = Some(candidate);
+                if availability == CommandAvailability::Enabled {
+                    probe.longer.push(candidate.id);
+                } else if blocked_score.is_none_or(|score| score <= candidate.score) {
+                    blocked_score = Some(candidate.score);
+                    probe.blocked_prefix = Some(availability);
+                }
+            } else if complete_score.is_none_or(|score| score <= candidate.score) {
+                complete_score = Some(candidate.score);
+                probe.complete = Some(ShortcutMatch {
+                    id: candidate.id,
+                    availability,
+                    args: args
+                        .or(explicit_args.map(Cow::Borrowed))
+                        .map(Cow::into_owned),
+                });
             }
         }
-        (longer, complete.map(|candidate| candidate.id))
+        probe
     }
 
     pub(super) fn dispatch_keymap(
@@ -657,94 +767,180 @@ impl UiTree {
         target: NodeId,
         stroke: &KeyStroke,
         repeat: bool,
-        editing: bool,
+        hit_filter: Option<&HitFilter<'_>>,
     ) -> bool {
+        let seat = self.event_seat();
+        if !self.shortcuts_accept_input(surface, seat) {
+            self.cancel_key_chord(surface);
+            return false;
+        }
+        let hover_compatible =
+            !stroke.key.is_gamepad() && self.command_pointer_position(surface, seat).is_some();
+        if !hover_compatible
+            && self.input.keymap.pending.as_ref().is_some_and(|pending| {
+                pending.context.surface == surface
+                    && pending.context.seat == seat
+                    && pending.context.route() == CommandRoute::Hover
+            })
+        {
+            self.reset_key_chord();
+        }
         let map = &self.input.keymap;
         if map.commands.host_bindings.is_empty() && map.mounts.is_empty() {
             return false;
         }
-        let follows = |pending: &PendingChord| {
-            map.chord_is_live(pending)
-                && pending.context.surface == surface
-                && pending.context.target == target
-                && self.semantics_id(target) == pending.context.target_identity
-        };
-        if repeat
-            && map.pending.as_ref().is_some_and(|pending| {
-                follows(pending)
-                    && matches!(pending.strokes.last(), Some(last) if last.matches(stroke))
-            })
+        let editing = self.shortcut_is_editing(surface, seat);
+        if let Some(pending) = map.pending.as_ref()
+            && pending.context.surface == surface
+            && pending.context.seat == seat
         {
-            return true;
-        }
-        let follows = !repeat && map.pending.as_ref().is_some_and(follows);
-        if !repeat {
-            let pending = self.input.keymap.pending.take();
-            if let Some(pending) = &pending {
-                self.request_anim_frame(pending.context.surface);
+            if !self.pending_chord_is_live(pending) {
+                self.reset_key_chord();
+                return true;
             }
-            if let Some(mut pending) = pending.filter(|_| follows) {
-                let context = self.live_command_context(&pending.context);
-                let (longer, complete) =
-                    self.probe_keymap(&context, Some(&pending), stroke, false, editing);
-                if !longer.is_empty() {
-                    pending.strokes.push(stroke.clone());
-                    pending.fallback = complete.or(pending.fallback);
-                    pending.candidates = longer;
-                    pending.deadline = self.input.keymap.now().saturating_add(CHORD_TIMEOUT);
-                    self.input.keymap.pending = Some(pending);
-                    return true;
-                }
-                if let Some(binding) = complete {
-                    return self.fire_shortcut(binding, &pending.context);
-                }
+            if repeat {
+                return pending
+                    .strokes
+                    .last()
+                    .is_some_and(|last| last.matches(stroke));
             }
-        }
-        let context = self.command_context_for_route(surface, self.event_seat(), focus, target);
-        let (longer, complete) = self.probe_keymap(&context, None, stroke, repeat, editing);
-        if !longer.is_empty() {
-            self.input.keymap.pending = Some(PendingChord {
-                context,
-                strokes: smallvec![stroke.clone()],
-                fallback: complete,
-                deadline: self.input.keymap.now().saturating_add(CHORD_TIMEOUT),
-                candidates: longer,
-            });
+            let mut pending = self.input.keymap.pending.take().expect("pending chord");
             self.request_anim_frame(surface);
-            true
-        } else {
-            complete.is_some_and(|binding| self.fire_shortcut(binding, &context))
+            let probe = self.probe_keymap(&pending.context, Some(&pending), stroke, false, editing);
+            if !probe.longer.is_empty() {
+                pending.strokes.push(stroke.clone());
+                pending.fallback = probe.complete.or(pending.fallback);
+                pending.candidates = probe.longer;
+                pending.deadline = self.input.keymap.now().saturating_add(CHORD_TIMEOUT);
+                self.input.keymap.pending = Some(pending);
+                return true;
+            }
+            if probe.matched() {
+                return self.finish_shortcut(probe, &pending.context, stroke);
+            }
         }
+        if self.input.keymap.has_hover_bindings()
+            && hover_compatible
+            && self.global_shortcuts_allowed(surface)
+            && let Some(hover) = self.command_pointer_target(surface, seat, hit_filter)
+        {
+            let context =
+                self.command_context_for_route(surface, seat, focus, hover, CommandRoute::Hover);
+            let probe = self.probe_keymap(&context, None, stroke, repeat, editing);
+            if probe.matched() {
+                return self.claim_shortcut(probe, context, stroke);
+            }
+        }
+        let context =
+            self.command_context_for_route(surface, seat, focus, target, CommandRoute::Focus);
+        let probe = self.probe_keymap(&context, None, stroke, repeat, editing);
+        self.claim_shortcut(probe, context, stroke)
     }
 
-    fn fire_shortcut(&mut self, id: BindingId, context: &CommandContext) -> bool {
-        let Some(binding) = self.input.keymap.live_binding(id, context) else {
-            return false;
+    fn claim_shortcut(
+        &mut self,
+        probe: ShortcutProbe,
+        context: CommandContext,
+        stroke: &KeyStroke,
+    ) -> bool {
+        if probe.longer.is_empty() {
+            return self.finish_shortcut(probe, &context, stroke);
+        }
+        self.request_anim_frame(context.surface);
+        self.input.keymap.pending = Some(PendingChord {
+            context: Box::new(context),
+            strokes: smallvec![stroke.clone()],
+            fallback: probe.complete,
+            deadline: self.input.keymap.now().saturating_add(CHORD_TIMEOUT),
+            candidates: probe.longer,
+        });
+        true
+    }
+
+    fn finish_shortcut(
+        &mut self,
+        probe: ShortcutProbe,
+        context: &CommandContext,
+        stroke: &KeyStroke,
+    ) -> bool {
+        let Some(matched) = probe.complete else {
+            self.input.shortcut_availability = probe.blocked_prefix;
+            return self.input.shortcut_availability.is_some();
+        };
+        self.input.shortcut_availability = Some(self.fire_shortcut(&matched, context, stroke));
+        true
+    }
+
+    fn pending_binding<'tree>(
+        &'tree self,
+        id: BindingId,
+        pending: &PendingChord,
+    ) -> Option<Binding<'tree>> {
+        let binding = self.input.keymap.live_binding(id, &pending.context)?;
+        (binding.spec.allow_in_text_input
+            || !self.shortcut_is_editing(pending.context.surface, pending.context.seat))
+        .then_some(binding)
+    }
+
+    fn pending_chord_is_live(&self, pending: &PendingChord) -> bool {
+        let context = &pending.context;
+        self.shortcuts_accept_input(context.surface, context.seat)
+            && self.can_restore_command_target(context.surface, context.target, &[])
+            && context.is_valid_in(self)
+            && pending
+                .candidates
+                .iter()
+                .copied()
+                .chain(pending.fallback.as_ref().map(|matched| matched.id))
+                .any(|id| self.pending_binding(id, pending).is_some())
+    }
+
+    fn fire_shortcut(
+        &mut self,
+        matched: &ShortcutMatch,
+        context: &CommandContext,
+        stroke: &KeyStroke,
+    ) -> CommandAvailability {
+        if matched.availability != CommandAvailability::Enabled {
+            return matched.availability.clone();
+        }
+        let Some(binding) = self.input.keymap.live_binding(matched.id, context) else {
+            return CommandAvailability::Disabled { reason: None };
         };
         let _owner = match binding.owner {
             Some(owner) => {
                 let Some(owner) = owner.upgrade() else {
-                    return false;
+                    return CommandAvailability::Disabled { reason: None };
                 };
                 Some(owner)
             }
             None => None,
         };
         let action = binding.spec.action;
-        let args = binding.spec.args.clone();
+        let args = matched.args.as_ref();
+        let source = if stroke.key.is_gamepad() {
+            ChangeSource::Gamepad
+        } else {
+            ChangeSource::Keyboard
+        };
         if binding.registered {
-            return self.execute_command(action, context, args, ChangeSource::Keyboard);
+            return self.execute_shortcut_command(
+                action,
+                context,
+                InvocationArgs::Resolved(args),
+                source,
+            );
+        }
+        if !context.is_valid_in(self)
+            || !self.can_restore_command_target(context.surface, context.target, &[])
+            || !self.accepts_trigger_payload(context.target, args)
+        {
+            return CommandAvailability::Disabled { reason: None };
         }
         self.with_input_origin(context.surface, context.seat, |tree| {
-            tree.emit_trigger(
-                context.target,
-                action,
-                args,
-                ChangeSource::Keyboard,
-                context.seat,
-            );
+            tree.emit_trigger(context.target, action, args.cloned(), source, context.seat);
         });
-        true
+        CommandAvailability::Enabled
     }
 
     /// Supplies monotonic time since a fixed host epoch and resolves expired prefixes.
@@ -765,7 +961,7 @@ impl UiTree {
     pub fn key_chord_deadline(&self) -> Option<Duration> {
         let map = &self.input.keymap;
         let pending = map.pending.as_ref()?;
-        (map.host_time.is_some() && map.chord_is_live(pending)).then_some(pending.deadline)
+        (map.host_time.is_some() && self.pending_chord_is_live(pending)).then_some(pending.deadline)
     }
 
     pub(crate) fn keymap_needs_frame(&self) -> bool {
@@ -797,11 +993,15 @@ impl UiTree {
         let Some(pending) = map.pending.take() else {
             return false;
         };
-        if self.window_has_focus(pending.context.surface)
-            && self.command_context_is_live(&pending.context)
-            && let Some(binding) = pending.fallback
+        if self.pending_chord_is_live(&pending)
+            && let Some(matched) = pending
+                .fallback
+                .as_ref()
+                .filter(|matched| self.pending_binding(matched.id, &pending).is_some())
+            && let Some(stroke) = pending.strokes.last()
         {
-            self.fire_shortcut(binding, &pending.context);
+            self.input.shortcut_availability =
+                Some(self.fire_shortcut(matched, &pending.context, stroke));
         }
         self.request_anim_frame(pending.context.surface);
         true

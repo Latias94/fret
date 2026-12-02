@@ -20,13 +20,17 @@ mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use clipboard::{ClipboardIntent, ClipboardRequest};
-pub use commands::{CommandContext, CommandDescriptor, CommandRegistry};
+pub use commands::{
+    CommandAvailability, CommandContext, CommandDescriptor, CommandRegistry, CommandRoute,
+    ContextDomain, ContextFallback, ContextKey, ContextLookup, ContextOrigin, ContextSlotValue,
+    FallbackLayerId, UndoPolicy,
+};
 pub use control::ControlKeys;
 pub use drag::{DragPreview, DragPreviewContent, DragSession};
 pub use gamepad::GamepadAxis;
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
-pub use keymap::{KeyBinding, KeyChord, Keymap, PendingKeyChord, ShortcutStroke};
+pub use keymap::{KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke};
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use submenu::SafeCorridor;
 pub use world::{
@@ -625,16 +629,25 @@ records! {
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>, drag_pointer: Option<drag::DragPointer>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
+        shortcut_availability: Option<CommandAvailability>,
         edits: edits::Edits, handlers: edits::Handlers,
         action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
         cue_origin: Option<(ChangeSource, SeatId)>,
         keyboard_platform: Option<ShortcutPlatform>,
         gamepads: gamepad::Gamepads,
         dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
-        context_points: SparseSecondaryMap<NodeId, (NodeId, u64, [f32; 2])>,
+        context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
+}
+
+#[derive(Debug)]
+struct ContextMenuOpening {
+    surface: NodeId,
+    identity: u64,
+    point: [f32; 2],
+    context: Option<Arc<CommandContext>>,
 }
 
 impl InputResponse {
@@ -723,11 +736,16 @@ impl UiTree {
                     _ => {}
                 }
             }
-            if let UiAction::Trigger { source, payload: Some(value), .. } = action
-                && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
-                    .is_some_and(|max| !value.strings_fit(max)) { return false; }
+            if let UiAction::Trigger { source, payload, .. } = action {
+                return self.accepts_trigger_payload(*source, payload.as_ref());
+            }
             true
         };
+        fn accepts_trigger_payload(&self, source: NodeId, payload: Option<&UiValue>) -> bool =
+            payload.is_none_or(|value| self.input.nodes.get(source).and_then(|node| node.action_string_limit)
+                .is_none_or(|max| value.strings_fit(max)));
+        /// The result of the shortcut claimed by the most recent dispatch, if any.
+        pub fn last_shortcut_availability(&self) -> Option<&CommandAvailability> = self.input.shortcut_availability.as_ref();
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             if self.accepts_action(&action) { self.input.actions.push(action); }
         };
@@ -834,8 +852,14 @@ impl UiTree {
         pub(crate) fn cue_origin(&self) -> (ChangeSource, SeatId) = self.input.cue_origin.unwrap_or_else(|| self.input.action_origin.map_or(
             (ChangeSource::Programmatic, SeatId::PRIMARY), |(seat, _, _)| (self.active_input_device_for_seat(seat).source(), seat)));
         pub fn context_menu_point(&self, surface: NodeId, source: NodeId) -> Option<[f32; 2]> = {
-            let &(owner, identity, point) = self.input.context_points.get(source)?;
-            (owner == surface && identity == self.semantics_id(source)).then_some(point)
+            Some(self.context_menu_opening(surface, source)?.point)
+        };
+        pub fn context_menu_command_context(&self, surface: NodeId, source: NodeId) -> Option<Arc<CommandContext>> =
+            self.context_menu_opening(surface, source)?.context.clone();
+        fn context_menu_opening(&self, surface: NodeId, source: NodeId) -> Option<&ContextMenuOpening> = {
+            self.input.context_points.get(source).filter(|opening| {
+                opening.surface == surface && opening.identity == self.semantics_id(source)
+            })
         };
         pub(crate) fn pointer_point_in(&self, root: NodeId, id: PointerId) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
             .find(|position| position.root == root && position.id == id).map(|position| position.point);
@@ -859,7 +883,7 @@ impl UiTree {
             surface,
             tx,
             point: None,
-            command_context: None,
+            command_context: self.layer_selection_context(source, seat),
         });
     }
 
@@ -943,13 +967,19 @@ impl UiTree {
         else {
             return false;
         };
-        self.input
-            .context_points
-            .insert(source, (surface.root, self.semantics_id(source), point));
         let seat = self.event_seat();
         let command_context = self
             .capture_command_context(surface.root, seat, Some(target))
             .map(Arc::new);
+        self.input.context_points.insert(
+            source,
+            ContextMenuOpening {
+                surface: surface.root,
+                identity: self.semantics_id(source),
+                point,
+                context: command_context.clone(),
+            },
+        );
         if self.queue_authored_event(
             source,
             &EventKind::ContextMenu,
@@ -1133,6 +1163,7 @@ impl UiTree {
         self.input.activation = None;
         self.input.control_key = None;
         self.input.navigation = None;
+        self.input.shortcut_availability = None;
         self.reconcile_active_pointer_hover();
         self.refresh_affines();
         let mut path = std::mem::take(&mut self.input.ancestor_path);
@@ -1205,7 +1236,7 @@ impl UiTree {
                 InputEvent::GamepadAxis { seat, axis, value } => {
                     self.route_gamepad_axis(root, seat, axis, value)
                 }
-                event => self.dispatch_keys(root, event, &mut path),
+                event => self.dispatch_keys(root, event, &mut path, filters.hit),
             }
         };
         self.input.ancestor_path = path;

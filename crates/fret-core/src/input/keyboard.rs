@@ -1,6 +1,6 @@
 use super::{
-    ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, CueTrigger, InputEvent,
-    InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, SeatId,
+    ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, CueTrigger, HitFilter,
+    InputEvent, InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, SeatId,
 };
 use crate::EventKind;
 use crate::{
@@ -11,6 +11,39 @@ use crate::{
 };
 
 impl UiTree {
+    pub(super) fn global_shortcuts_allowed(&self, root: NodeId) -> bool {
+        !self
+            .interactive_layers(root)
+            .any(|layer| layer.block_shortcuts || layer.kind == LayerKind::Modal)
+    }
+
+    fn shortcut_editor(&self, root: NodeId, seat: SeatId) -> Option<NodeId> {
+        self.focused_for_seat(seat).filter(|&id| {
+            seat == SeatId::PRIMARY
+                && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
+        })
+    }
+
+    pub(super) fn shortcuts_accept_input(&self, root: NodeId, seat: SeatId) -> bool {
+        self.is_available(root)
+            && self.window_has_focus(root)
+            && !self
+                .input
+                .captures
+                .iter()
+                .any(|capture| capture.surface == root)
+            && self.drag_surface() != Some(root)
+            && !self
+                .shortcut_editor(root, seat)
+                .and_then(|id| self.selection_edit(id))
+                .is_some_and(|edit| edit.composing())
+    }
+
+    pub(super) fn shortcut_is_editing(&self, root: NodeId, seat: SeatId) -> bool {
+        self.shortcut_editor(root, seat)
+            .is_some_and(|id| self.is_text_editing(id))
+    }
+
     accessors! {
         /// Reports whether the surface needs first refusal on keyboard input.
         pub fn wants_keyboard(&self, root: NodeId) -> bool = self.pending_key_chord().is_some_and(|pending| pending.surface == root)
@@ -54,6 +87,7 @@ impl UiTree {
         root: NodeId,
         event: InputEvent,
         path: &mut InputPath,
+        hit_filter: Option<&HitFilter<'_>>,
     ) -> InputResponse {
         use InputEvent::*;
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
@@ -282,7 +316,7 @@ impl UiTree {
                     return InputResponse::routed(target, true);
                 }
                 if path.first().copied().is_some_and(|source| {
-                    self.dispatch_keymap(root, target, source, &stroke, repeat, editing.is_some())
+                    self.dispatch_keymap(root, target, source, &stroke, repeat, hit_filter)
                 }) || editing.is_none()
                     && (target.is_some() && self.claim_control_key(path, &stroke, true)
                         || stroke.modifiers.shift

@@ -38,6 +38,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         layer: 0,
         allow_in_text_input: true,
         repeat: false,
+        route: Default::default(),
     });
 
     let plain = Modifiers::default();
@@ -190,6 +191,7 @@ fn physical_primary_shortcuts_work_on_non_latin_layouts_and_shift_case_matches()
             layer: 0,
             allow_in_text_input: false,
             repeat: false,
+            route: Default::default(),
         });
     };
     let ctrl_shift = Modifiers {
@@ -254,6 +256,7 @@ fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
+        route: Default::default(),
     });
     NativeKey {
         key: &Key::Dead(Some('ˋ')),

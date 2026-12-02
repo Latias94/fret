@@ -1774,6 +1774,7 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
     let root = ui.root();
     let row = keyed(&ui, "camera");
     let clear = keyed(&ui, "clear");
+    let panel = ui.tree.find_by_key(root, "command-palette-panel").unwrap();
     ui.tree.set_command_entity(row, Some(text("camera")));
 
     let open_from = |ui: &mut FretTester, seat, focus| {
@@ -1796,17 +1797,29 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
         };
         assert_eq!(*action, open_palette);
         assert_eq!(**captured, original);
+        assert!(
+            ui.tree
+                .set_next_layer_command_context(panel, Arc::clone(captured))
+        );
         assert!(ui.store.set(open, UiValue::Bool(true)));
+        ui.pump(Duration::ZERO).unwrap();
         captured.clone()
     };
     let render_result = |ui: &mut FretTester, context: &CommandContext, expected_shortcut| {
         let command = ui.tree.commands().get(rename).unwrap();
+        let opening = ui
+            .tree
+            .layer_command_context(panel, context.seat())
+            .unwrap();
         let shortcut = ui
             .tree
             .effective_command_shortcut(rename, context)
             .map(|chord| chord.label(ui.tree.shortcut_platform()))
             .unwrap_or_default();
-        let disabled = !ui.tree.command_enabled(rename, context, None);
+        let disabled = ui
+            .tree
+            .evaluate_overlay_command(panel, rename, opening, None)
+            != fret_core::CommandAvailability::Enabled;
         let result = record([
             ("id", UiValue::I64(i64::from(command.action.0))),
             ("label", text(&command.label)),
@@ -1848,7 +1861,6 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
             .semantic_flags(pick)
             .contains(SemanticsFlags::DISABLED)
     );
-    let panel = keyed(&ui, "command-palette-panel");
     let search = keyed(&ui, "command-palette-search");
     assert_eq!(ui.tree.focused_for_seat(seat), Some(search));
     assert!(ui.tree.commands_mut().remap(
@@ -1863,13 +1875,21 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
         .unwrap();
     let output = ui.take_output();
     assert_trigger(&ui, &output.actions, pick, "showcase.palette.pick");
-    assert!(matches!(
-        output.actions.as_slice(),
-        [UiAction::Trigger { payload: Some(UiValue::I64(id)), .. }] if *id == i64::from(rename.0)
-    ));
+    let [
+        UiAction::Trigger {
+            payload: Some(UiValue::I64(id)),
+            command_context: Some(opening),
+            ..
+        },
+    ] = output.actions.as_slice()
+    else {
+        panic!("expected a palette pick with its opening context");
+    };
+    assert_eq!(*id, i64::from(rename.0));
+    assert_eq!(opening.seat(), seat);
     assert!(
         ui.tree
-            .execute_overlay_command(panel, rename, &captured, None, ChangeSource::Mouse)
+            .execute_overlay_command(panel, rename, opening, None, ChangeSource::Mouse)
     );
     assert_eq!(ui.tree.focused_for_seat(seat), Some(row));
     assert!(
@@ -2878,14 +2898,27 @@ fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_i
     );
     key(&mut tester, KeyCode::Enter);
     let chosen = tester.take_output();
-    assert!(chosen.actions.iter().any(|action| matches!(action,
-        UiAction::Trigger { action, payload: Some(id), .. }
-            if tester.store.action_interner().resolve(*action) == Some("menu.choose") && id == &command_id
-    )));
+    let opening = chosen
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            UiAction::Trigger {
+                action,
+                payload: Some(id),
+                command_context,
+                ..
+            } if tester.store.action_interner().resolve(*action) == Some("menu.choose")
+                && id == &command_id =>
+            {
+                command_context.as_deref()
+            }
+            _ => None,
+        })
+        .expect("menu choice with opening context");
     assert!(tester.tree.execute_overlay_command(
         panel,
         command,
-        context,
+        opening,
         None,
         fret_core::ChangeSource::Keyboard
     ));

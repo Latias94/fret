@@ -291,6 +291,12 @@ impl AuthoredMenu<'_> {
 }
 
 impl Widgets {
+    /// Routes authored menu selections in this subtree to their handlers without changing the menu.
+    /// The handler can approve the selection and close the layer through command execution.
+    pub fn defer_menu_selection_in(&mut self, scope: Option<NodeId>) {
+        self.deferred_menu_scope = scope;
+    }
+
     pub(super) fn mount_menu(
         &mut self,
         tree: &mut UiTree,
@@ -470,6 +476,23 @@ impl Widgets {
         };
         if !tree.can_interact_for_seat(root, seat, item, intent) {
             return false;
+        }
+        if self.deferred_menu_scope.is_some_and(|scope| {
+            successors(Some(owner), |&node| tree.parent(node)).any(|node| node == scope)
+        }) && let Some(Control::Menu(menu)) = self.controls.get(&owner)
+            && menu.authored
+            && !menu.listbox
+        {
+            let event = match row.kind {
+                ItemKind::Option => Some("select"),
+                ItemKind::Checkable(_) => Some("change"),
+                _ => None,
+            };
+            if let Some(event) = event {
+                return tree.with_input_origin(root, seat, |tree| {
+                    tree.trigger_for_seat(item, &EventKind::named(event), source, seat)
+                });
+            }
         }
         let Some(Control::Menu(menu)) = self.controls.get_mut(&owner) else {
             return false;

@@ -586,14 +586,16 @@ fn native_clipboard_and_ime_commit_cancel_the_shortcut_prefix() {
     let primary = ui.tree.shortcut_platform().primary_modifiers();
     let letter = |letter: &str| KeyStroke::logical(KeyCode::Character(letter.into()), primary);
     let prefix = letter("k");
-    ui.tree.keymap_mut().bind(KeyBinding::new(
-        KeyChord::single(prefix.clone()),
-        ActionId(1),
-    ));
-    ui.tree.keymap_mut().bind(KeyBinding::new(
-        KeyChord::new([prefix.clone().into(), letter("r").into()]).unwrap(),
-        ActionId(2),
-    ));
+    for mut binding in [
+        KeyBinding::new(KeyChord::single(prefix.clone()), ActionId(1)),
+        KeyBinding::new(
+            KeyChord::new([prefix.clone().into(), letter("r").into()]).unwrap(),
+            ActionId(2),
+        ),
+    ] {
+        binding.allow_in_text_input = true;
+        ui.tree.keymap_mut().bind(binding);
+    }
     let key = |stroke| InputEvent::KeyDown {
         stroke,
         repeat: false,

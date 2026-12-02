@@ -145,7 +145,7 @@ impl Workspace {
             for action in actions {
                 match action {
                     InspectorAction::BatchApplied(_) => self.scene_dirty = true,
-                    InspectorAction::Forward(action) if !self.visual_action(ui, &action) => {
+                    InspectorAction::Forward(action) => {
                         self.scene_action(ui, action, clipboard, &mut commands)?;
                     }
                     _ => {}
@@ -177,6 +177,9 @@ impl Workspace {
         clipboard: &mut ClipboardService,
         commands: &mut Vec<HostCommand>,
     ) -> Result<()> {
+        if self.visual_action(ui, &action) {
+            return Ok(());
+        }
         if let Some(direction) = HistoryDirection::from_action(&ui.store, &action) {
             if self.replay(ui, direction)? {
                 commands.push(HostCommand::Redraw(PREVIEW));
@@ -545,20 +548,19 @@ impl Workspace {
         if snap != self.camera.snap {
             self.camera.snap = snap;
             self.scene_dirty = true;
-            set_value(
-                &mut ui.store,
-                "editor.menus",
-                studio::menu_bar(snap, ui.tree.shortcut_platform()),
-            );
+            self.studio.refresh_menu_bar(ui, snap);
         }
     }
 
     fn update_history_label(&mut self, ui: &mut HostedSurface) {
         let count = self.document.history.undo_len();
+        self.studio.update_history_availability(count);
         if self.undo_count == count {
             return;
         }
         self.undo_count = count;
+        self.studio.refresh_menu_bar(ui, self.camera.snap);
+        self.studio.refresh_toolbar(ui);
         match count {
             0 => set_label(&mut ui.store, "editor.undo_label", "Undo"),
             count => set_label(
@@ -572,6 +574,7 @@ impl Workspace {
     fn prepare(&mut self, ui: &mut HostedSurface, screen: UiSurface) -> bool {
         self.update_snap(ui);
         self.update_history_label(ui);
+        self.studio.refresh_toolbar(ui);
         self.visual.as_mut().is_some_and(|panel| {
             ui.layout(screen);
             panel.set_stats(

@@ -177,29 +177,47 @@ invocation share a transaction ID.
 ```kdl
 keymap {
     key-context Outliner {
-        bind "F2" "studio.rename"
+        bind "F2" "studio.rename" route="hover-then-focus"
         bind "Primary+K R" "studio.rename"
     }
 }
-template Main { box key-context=Outliner focusable=#true; }
+template Main {
+    box key-context=Outliner context-slot:document="{document_id}" {
+        box focusable=#true context-slot:target="{selection_id}"
+        box context-slot:document=#null context-slot:pane="workspace"
+    }
+}
 ```
 
-Shortcuts use the focused target's context. When a complete shortcut is also a prefix, Fret waits
-one second for another stroke. A completed longer sequence wins. On timeout the complete prefix
-fires, and a mismatching key goes through normal dispatch. An opening modal or active IME cancels
-the pending chord. The host can display it with `UiTree::pending_key_chord`.
+Each `context-slot:<key>` accepts a literal or one-way binding. Use small IDs or values. Each key
+inherits independently from the nearest provider on the command route. `#null` masks that key,
+blocking inheritance from ancestors and workspace fallbacks.
 
-Register command descriptions, default arguments and enablement with `UiTree::commands_mut`.
-Before moving focus to a command palette, capture a `CommandContext` from its presenting surface.
-Use that context for effective shortcut labels and enablement, and pass it to
-`UiTree::execute_overlay_command` to restore the original focus and route the action to the original
-entity. Context-menu triggers can carry their captured `CommandContext` together with the opening
-point.
+`bind` defaults to `route="focus"`. `route="hover-then-focus"` first tries the live hit at the
+seat's remembered pointer position on the active surface. A disabled match consumes the shortcut
+and preserves its reason on either route. Hidden commands are excluded from initial matching. The
+hover route leaves keyboard focus in place. A gamepad stroke cancels a pending hover chord and uses
+the focus route.
+
+When a complete shortcut is also a prefix, Fret waits one second for another stroke. The first
+stroke captures the context for the whole chord, including timeout execution. The pending chord
+cancels when that context becomes invalid. Active editing restricts shortcuts to bindings marked
+`allow-in-text-input=#true`, with priority given to the editor's own edit keys. Active IME preedit
+blocks shortcuts. `UiTree::pending_key_chord` exposes the current prefix.
+
+Register command descriptions, default arguments, and availability with `UiTree::commands_mut`.
+When a command opens an authored menu or palette, pass its captured context to
+`UiTree::set_next_layer_command_context` before setting the open binding. Once the panel is open,
+evaluate with `UiTree::evaluate_overlay_command` and the snapshot from `UiTree::layer_command_context`.
+Pass the snapshot carried by the selection action to `UiTree::execute_overlay_command`. It is valid
+only for that opening of the panel. Context-menu triggers carry their opening context and point.
+`placement="context-menu"` inherits the trigger's captured hit route, including any slots from a
+child of the event handler's node.
 
 ### Native Overlays and Focus
 
 - An overlay's `placement` can be relative to `anchor="#trigger"` (for example, `below-start`), `viewport-center`, `viewport-top` with `placement-inset`, `point` with a Vec2 `placement-point`, or `context-menu` with the point from its anchor's last context invocation. `placement-size` accepts space-separated `match-anchor-width`, `min-anchor-width`, `fit-available-main`, and `fit-available-cross`. `hide-when-detached` also tracks the opener's identity across virtual row reuse.
-- A `layer=modal` places `scrim-color` and `backdrop-blur` behind the topmost active dialog. Escape and primary backdrop presses request dismissal. The host decides before focus or drafts change. An exiting dialog no longer owns the scrim or blocks new input.
+- A `layer=modal` places `scrim-color` and `backdrop-blur` behind the topmost active dialog. Escape and primary backdrop presses request dismissal. The host decides before focus or drafts change. An exiting dialog no longer owns the scrim or blocks new input. `block-shortcuts=#true` confines shortcut matching to the active layer.
 - `focus-scope=#true` groups navigation, and `focus-scope=trap` also contains sequential focus. `nav-up`, `nav-down`, `nav-left`, and `nav-right` take a scope-local `"#id"` or `block`. `nav-trap` contains automatic focus movement along `horizontal`, `vertical`, or `both`. `forward-focus="#id"` delegates focus to a descendant in the same instance.
 - `tooltip="Text"` registers a native tooltip. Pointer dwell, focus-visible without delay, and warm transfer across gaps share the surface clock.
 

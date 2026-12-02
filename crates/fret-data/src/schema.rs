@@ -122,7 +122,7 @@ general_properties! {
     Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio", "drag-handle", "drop-kinds",
         "grid-column", "grid-row", "grid-auto-columns", "grid-auto-rows"],
     Bool => [
-        "aria-expanded", "aria-invalid", "autofocus", "checked", "click-through-dismiss",
+        "aria-expanded", "aria-invalid", "autofocus", "block-shortcuts", "checked", "click-through-dismiss",
         "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape",
         "draggable", "drop-allow-ui-descendant",
         "focusable", "hide-when-detached", "interactive-tooltip", "isolate-layer", "mirror-rtl", "open", "read-only", "safe-corridor",
@@ -294,11 +294,17 @@ pub fn tag_aliases(tag: &str) -> &'static [&'static str] {
 /// Properties with a variable suffix. Material parameters require aligned byte offsets.
 pub const PATTERNED_PROPS: &[PropSpec] = &[
     PropSpec::new("class:*", Bool),
+    PropSpec::new("context-slot:*", Any),
     PropSpec::new("on-*", Text),
     PropSpec::new("cue-*", Asset),
     PropSpec::new("material-param.float.*", Scalar),
     PropSpec::new("material-param.vec4.*", Value(ValueKind::Vec4)),
 ];
+
+pub(crate) fn context_slot_key(name: &str) -> Option<&str> {
+    name.strip_prefix("context-slot:")
+        .filter(|key| !key.is_empty() && !key.chars().any(char::is_whitespace))
+}
 
 /// Returns the kind of an authored property, including registered extension properties.
 /// An empty tag looks up properties shared by possible matches of a class or part selector.
@@ -326,7 +332,8 @@ fn patterned_kind(name: &str) -> Option<PropType> {
             .is_some_and(|suffix| !suffix.is_empty())
     })?;
     (!name.starts_with("material-param.") || MaterialParam::from_name(name).is_some())
-        .then_some(spec.kind)
+        .then_some(())?;
+    (!name.starts_with("context-slot:") || context_slot_key(name).is_some()).then_some(spec.kind)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

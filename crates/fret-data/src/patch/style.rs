@@ -702,6 +702,11 @@ pub(super) fn validate_authored_name(
             "expected a material parameter type and aligned byte offset in 0..64",
         );
     }
+    if (name == "context-slot" || name.starts_with("context-slot:"))
+        && crate::schema::context_slot_key(name).is_none()
+    {
+        return fail(span, "expected `context-slot:<key>` with a nonempty key");
+    }
     if let Some(replacement) = replacement_for(name) {
         return fail(span, format!("`{name}` was removed. Use {replacement}"));
     }

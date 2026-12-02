@@ -1,8 +1,17 @@
-use fret_core::behaviors::{Layer, LayerKind};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use fret_core::behaviors::{Layer, LayerKind, NavTarget};
+use fret_core::input::PointerCapture;
 use fret_core::{
-    ActionId, ChangeSource, CommandDescriptor, ContextTag, EventKind, InputEvent, KeyBinding,
-    KeyChord, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton, PointerId,
-    SeatId, ShortcutPlatform, ShortcutStroke, UiAction, UiTree, UiValue,
+    ActionId, ChangeSource, CommandAvailability, CommandContext, CommandDescriptor, CommandRoute,
+    ContextDomain, ContextFallback, ContextLookup, ContextOrigin, ContextSlotValue, ContextTag,
+    EventKind, InputEvent, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy, KeyStroke, Modifiers,
+    NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, SeatId, ShortcutPlatform,
+    ShortcutStroke, UiAction, UiTree, UiValue, UndoPolicy,
 };
 use fret_render::Rect;
 
@@ -21,10 +30,14 @@ fn node(tree: &mut UiTree, parent: Option<NodeId>, bounds: Rect) -> NodeId {
 }
 
 fn function(tree: &mut UiTree, surface: NodeId, code: u8) -> bool {
+    key(tree, surface, KeyCode::Function(code))
+}
+
+fn key(tree: &mut UiTree, surface: NodeId, code: KeyCode) -> bool {
     tree.dispatch(
         surface,
         InputEvent::KeyDown {
-            stroke: KeyStroke::logical(KeyCode::Function(code), Modifiers::default()),
+            stroke: KeyStroke::logical(code, Modifiers::default()),
             repeat: false,
         },
         Default::default(),
@@ -100,26 +113,40 @@ fn palette_and_shortcuts_use_the_same_remap_and_opening_context() {
         .unwrap();
     assert!(!tree.command_enabled(RENAME, &log, None));
     assert!(!function(&mut tree, surface, 4));
+    assert!(tree.last_shortcut_availability().is_none());
+    assert!(tree.pending_actions().is_empty());
 
     let palette = node(&mut tree, None, Rect::new(10.0, 10.0, 110.0, 120.0));
     let query = node(&mut tree, Some(palette), Rect::new(12.0, 12.0, 100.0, 25.0));
-    tree.open_layer(
+    tree.open_layer_with_command_context(
         surface,
         Layer::new(palette, LayerKind::Modal).with(|layer| layer.initial_focus = Some(query)),
+        Arc::new(original.clone()),
     )
     .unwrap();
+    let opening = tree
+        .layer_command_context(palette, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
     assert_eq!(tree.focused(), Some(query));
     assert_eq!(label(&tree), "F4");
     assert!(!tree.execute_overlay_command(
         palette,
         RENAME,
-        &original,
+        &opening,
         Some("wrong-argument".into()),
         ChangeSource::Keyboard
     ));
     assert!(tree.layers().contains(palette));
-    assert!(tree.command_enabled(RENAME, &original, None));
-    assert!(tree.execute_overlay_command(palette, RENAME, &original, None, ChangeSource::Keyboard));
+    assert_eq!(
+        tree.evaluate_command(RENAME, &original, None),
+        CommandAvailability::Disabled { reason: None }
+    );
+    assert_eq!(
+        tree.evaluate_overlay_command(palette, RENAME, &opening, None),
+        CommandAvailability::Enabled
+    );
+    assert!(tree.execute_overlay_command(palette, RENAME, &opening, None, ChangeSource::Keyboard));
     assert_eq!(tree.focused(), Some(outliner));
     assert!(!tree.layers().contains(palette));
     assert!(
@@ -226,9 +253,17 @@ fn right_click_context_captures_the_hit_entity_and_focus_separately() {
     assert_eq!(context.entity(), Some(&UiValue::I64(73)));
     assert_eq!(context.tags(), &[ContextTag("Outliner".into())]);
     let menu = node(&mut tree, None, Rect::new(15.0, 15.0, 50.0, 70.0));
-    tree.open_layer(surface, Layer::new(menu, LayerKind::Menu))
-        .unwrap();
-    assert!(tree.execute_overlay_command(menu, RENAME, &context, None, ChangeSource::Mouse));
+    tree.open_layer_with_command_context(
+        surface,
+        Layer::new(menu, LayerKind::Menu),
+        Arc::clone(&context),
+    )
+    .unwrap();
+    let opening = tree
+        .layer_command_context(menu, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
+    assert!(tree.execute_overlay_command(menu, RENAME, &opening, None, ChangeSource::Mouse));
     assert_eq!(tree.focused(), Some(console));
     assert!(
         matches!(tree.drain_actions().next(), Some(UiAction::Trigger {
@@ -236,12 +271,50 @@ fn right_click_context_captures_the_hit_entity_and_focus_separately() {
     }) if source == label && actual == context)
     );
 
-    tree.open_layer(surface, Layer::new(menu, LayerKind::Menu))
-        .unwrap();
+    tree.open_layer_with_command_context(
+        surface,
+        Layer::new(menu, LayerKind::Menu),
+        Arc::clone(&context),
+    )
+    .unwrap();
+    let opening = tree
+        .layer_command_context(menu, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
     tree.rotate_semantic_ids(outliner);
     assert!(!tree.command_enabled(RENAME, &context, None));
-    assert!(!tree.execute_overlay_command(menu, RENAME, &context, None, ChangeSource::Mouse));
+    assert!(!tree.execute_overlay_command(menu, RENAME, &opening, None, ChangeSource::Mouse));
     assert!(tree.layers().contains(menu));
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn a_remaining_modal_rejects_execution_without_closing_the_top_overlay() {
+    let (mut tree, surface, outliner, _) = setup();
+    let opening = tree
+        .capture_command_context(surface, SeatId::PRIMARY, Some(outliner))
+        .unwrap();
+    let modal = node(&mut tree, None, Rect::new(10.0, 10.0, 110.0, 120.0));
+    let menu = node(&mut tree, None, Rect::new(10.0, 10.0, 80.0, 60.0));
+    let item = node(&mut tree, Some(menu), Rect::new(12.0, 12.0, 70.0, 20.0));
+    tree.open_layer(surface, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    tree.open_layer_with_command_context(
+        surface,
+        Layer::new(menu, LayerKind::Menu).with(|layer| layer.initial_focus = Some(item)),
+        Arc::new(opening),
+    )
+    .unwrap();
+    let opening = tree
+        .layer_command_context(menu, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
+    assert_eq!(tree.focused(), Some(item));
+
+    assert!(!tree.execute_overlay_command(menu, RENAME, &opening, None, ChangeSource::Mouse));
+    assert!(tree.layers().contains(menu));
+    assert!(tree.layers().contains(modal));
+    assert_eq!(tree.focused(), Some(item));
     assert!(tree.pending_actions().is_empty());
 }
 
@@ -318,4 +391,840 @@ fn runtime_primary_labels_match_the_effective_event_and_conflicts() {
     assert!(
         matches!(tree.drain_actions().next(), Some(UiAction::Trigger { action, .. }) if action == other)
     );
+}
+
+fn slot(tree: &mut UiTree, node: NodeId, key: &str, value: impl Into<UiValue>) {
+    tree.set_command_context_slot(node, key, Some(ContextSlotValue::Value(value.into())));
+}
+
+fn context(tree: &UiTree, surface: NodeId, target: NodeId) -> CommandContext {
+    tree.capture_command_context(surface, SeatId::PRIMARY, Some(target))
+        .unwrap()
+}
+
+fn disabled(reason: &str) -> CommandAvailability {
+    CommandAvailability::Disabled {
+        reason: Some(reason.into()),
+    }
+}
+
+fn move_pointer(tree: &mut UiTree, surface: NodeId, point: [f32; 2]) {
+    let _ = tree.dispatch(
+        surface,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            delta: [16.0; 2],
+            point,
+        },
+        Default::default(),
+    );
+}
+
+fn functions(action: ActionId, codes: &[u8]) -> KeyBinding {
+    KeyBinding::new(
+        KeyChord::new(
+            codes.iter().map(|&code| {
+                KeyStroke::logical(KeyCode::Function(code), Modifiers::default()).into()
+            }),
+        )
+        .unwrap(),
+        action,
+    )
+}
+
+fn emitted_command(tree: &mut UiTree, expected: ActionId) -> Arc<CommandContext> {
+    let [
+        UiAction::Trigger {
+            action,
+            command_context: Some(context),
+            ..
+        },
+    ]: [UiAction; 1] = tree.drain_actions().collect::<Vec<_>>().try_into().unwrap()
+    else {
+        panic!("expected one command trigger");
+    };
+    assert_eq!(action, expected);
+    context
+}
+
+#[test]
+fn keys_resolve_independently_and_masks_are_distinct_from_missing_and_wrong_types() {
+    let (mut tree, surface, pane, _) = setup();
+    let field = node(&mut tree, Some(pane), Rect::new(10.0, 15.0, 30.0, 20.0));
+    slot(&mut tree, surface, "document", "doc-a");
+    slot(&mut tree, surface, "target", 0);
+    slot(&mut tree, pane, "pane", "inspector");
+    slot(&mut tree, pane, "target", 23);
+    slot(&mut tree, field, "field", "color");
+    tree.push_context_fallback(ContextFallback::new([("document", "doc-b".into())]));
+
+    let resolved = context(&tree, surface, field);
+    assert_eq!(
+        resolved.slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("doc-a")
+    );
+    assert_eq!(
+        resolved.slot_typed("target", UiValue::as_i64),
+        ContextLookup::Found(23)
+    );
+    assert_eq!(
+        resolved.slot_typed("pane", UiValue::as_str),
+        ContextLookup::Found("inspector")
+    );
+    assert_eq!(
+        resolved.slot_typed("field", UiValue::as_str),
+        ContextLookup::Found("color")
+    );
+    assert_eq!(
+        resolved.slot_typed("target", UiValue::as_str),
+        ContextLookup::TypeMismatch
+    );
+    assert_eq!(resolved.slot("workspace"), ContextLookup::Missing);
+    assert_eq!(resolved.entity(), Some(&UiValue::I64(73)));
+
+    tree.mask_command_context_slot(pane, "document");
+    assert!(!resolved.is_valid_in(&tree));
+    let masked = context(&tree, surface, field);
+    assert_eq!(
+        masked.slot_typed("document", UiValue::as_str),
+        ContextLookup::Masked
+    );
+    assert_eq!(
+        masked.slot_typed("field", UiValue::as_str),
+        ContextLookup::Found("color")
+    );
+    tree.clear_command_context_slots(pane);
+    let cleared = context(&tree, surface, field);
+    assert_eq!(
+        cleared.slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("doc-a")
+    );
+    assert_eq!(
+        cleared.slot_typed("target", UiValue::as_i64),
+        ContextLookup::Found(0)
+    );
+    assert!(cleared.entity().is_none());
+}
+
+#[test]
+fn utility_fallbacks_are_ordered_leased_and_do_not_mix_document_domains() {
+    let mut document = UiTree::new();
+    let doc_root = node(&mut document, None, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let origin = document.surface_origin(doc_root);
+    let lease = Arc::new(());
+    let (mut tree, surface, inspector, _) = setup();
+    tree.set_command_entity(inspector, None);
+    let action = ActionId(40);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Inspect"));
+    let fallback = |name: &'static str| ContextFallback::new([("document", name.into())]);
+    tree.push_context_fallback(fallback("unleased").with_origin(origin));
+    let first = tree.push_context_fallback(
+        fallback("doc-a")
+            .with_domain(ContextDomain("A".into()))
+            .with_origin(origin)
+            .with_owner(Arc::downgrade(&lease)),
+    );
+    let second = tree.push_context_fallback(fallback("doc-b"));
+    tree.push_context_fallback(ContextFallback::new([("workspace", "workspace".into())]).shared());
+    let active = context(&tree, surface, inspector);
+    assert_eq!(
+        active.slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("doc-a")
+    );
+    assert_eq!(
+        active.slot_typed("workspace", UiValue::as_str),
+        ContextLookup::Found("workspace")
+    );
+    assert_eq!(
+        active.slot_origin("document"),
+        Some(ContextOrigin::Fallback {
+            layer: first,
+            surface: Some(origin)
+        })
+    );
+    assert!(active.is_valid_in(&tree));
+
+    assert!(tree.set_context_fallback(
+        second,
+        fallback("doc-b").with_domain(ContextDomain("B".into()))
+    ));
+    assert!(!active.is_valid_in(&tree));
+    tree.set_command_context_domain(inspector, Some(ContextDomain("A".into())));
+    slot(&mut tree, inspector, "target", "object-in-doc-a");
+    let pinned = context(&tree, surface, inspector);
+    assert!(pinned.is_valid_in(&tree));
+    drop(lease);
+    assert!(!pinned.is_valid_in(&tree));
+    let foreign = context(&tree, surface, inspector);
+    assert_eq!(
+        tree.evaluate_command(action, &foreign, None),
+        disabled("command.context-domain-mismatch")
+    );
+    assert!(!tree.execute_command(action, &foreign, None, ChangeSource::Programmatic));
+    assert!(tree.pending_actions().is_empty());
+
+    tree.mask_command_context_slot(inspector, "document");
+    let masked = context(&tree, surface, inspector);
+    assert_eq!(masked.slot("document"), ContextLookup::Masked);
+    assert!(masked.is_valid_in(&tree));
+    assert!(tree.remove_context_fallback(second));
+    assert!(!masked.is_valid_in(&tree));
+}
+
+#[test]
+fn pinned_target_does_not_inherit_an_untagged_document_after_its_lease_ends() {
+    let (mut tree, surface, inspector, _) = setup();
+    let domain = ContextDomain("A".into());
+    tree.set_command_context_domain(inspector, Some(domain.clone()));
+    slot(&mut tree, inspector, "target", "object-in-doc-a");
+    let lease = Arc::new(());
+    tree.push_context_fallback(
+        ContextFallback::new([("document", "doc-a".into())])
+            .with_domain(domain)
+            .with_owner(Arc::downgrade(&lease)),
+    );
+    tree.push_context_fallback(ContextFallback::new([("document", "doc-b".into())]));
+    assert!(context(&tree, surface, inspector).is_valid_in(&tree));
+
+    drop(lease);
+    let captured = context(&tree, surface, inspector);
+    assert_eq!(
+        captured.slot("document"),
+        ContextLookup::Found(&"doc-b".into())
+    );
+    assert_eq!(
+        tree.evaluate_command(RENAME, &captured, None),
+        disabled("command.context-domain-mismatch")
+    );
+    assert!(!tree.execute_command(RENAME, &captured, None, ChangeSource::Programmatic));
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn popup_slots_use_the_opening_snapshot_and_retire_with_either_route() {
+    let (mut tree, surface, outliner, console) = setup();
+    slot(&mut tree, outliner, "document", "doc-a");
+    slot(&mut tree, console, "document", "doc-b");
+    let row = node(&mut tree, Some(outliner), Rect::new(5.0, 5.0, 100.0, 20.0));
+    slot(&mut tree, row, "target", 71);
+    let popup = node(&mut tree, Some(console), Rect::new(30.0, 30.0, 80.0, 60.0));
+    let item = node(&mut tree, Some(popup), Rect::new(30.0, 30.0, 60.0, 25.0));
+    slot(&mut tree, item, "field", "opacity");
+    tree.set_focus(Some(console));
+    let layer = Layer::new(popup, LayerKind::Popover).with(|layer| {
+        layer.anchor = Some(row);
+        layer.initial_focus = Some(item);
+    });
+    tree.open_layer(surface, layer).unwrap();
+    assert_eq!(tree.focused(), Some(item));
+    let current = context(&tree, surface, item);
+    assert_eq!(current.opener().unwrap().target(), row);
+    assert_eq!(current.opener().unwrap().focus(), Some(console));
+    assert_eq!(
+        current.slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("doc-a")
+    );
+    assert_eq!(
+        current.slot_typed("target", UiValue::as_i64),
+        ContextLookup::Found(71)
+    );
+    assert_eq!(
+        current.slot_typed("field", UiValue::as_str),
+        ContextLookup::Found("opacity")
+    );
+    assert!(current.is_valid_in(&tree));
+    let valid = ActionId(91);
+    let foreign = ActionId(92);
+    for action in [valid, foreign] {
+        tree.commands_mut()
+            .register(CommandDescriptor::new(action, "Inspect"));
+    }
+    assert!(tree.install_keymap(outliner, vec![functions(valid, &[9])]));
+    let mut wrong_route = functions(foreign, &[9]);
+    wrong_route.layer = 100;
+    assert!(tree.install_keymap(console, vec![wrong_route]));
+    assert!(function(&mut tree, surface, 9));
+    assert_eq!(emitted_command(&mut tree, valid).target(), item);
+    assert!(tree.close_layer(popup));
+    tree.open_layer(surface, layer).unwrap();
+    assert!(!current.is_valid_in(&tree));
+    let current = context(&tree, surface, item);
+    tree.rotate_semantic_ids(row);
+    assert!(tree.layers().contains(popup));
+    assert!(!current.is_valid_in(&tree));
+    assert!(!context(&tree, surface, item).is_valid_in(&tree));
+}
+
+#[test]
+fn a_hover_chord_rechecks_availability_without_switching_to_focus() {
+    let (mut tree, surface, hovered, focused) = setup();
+    tree.set_focus(Some(focused));
+    let live = Arc::new(AtomicBool::new(true));
+    let available = Arc::clone(&live);
+    let action = ActionId(95);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Edit").with_availability(
+            move |_, context, _| {
+                if context.target() == hovered && !available.load(Ordering::Relaxed) {
+                    disabled("document.read-only")
+                } else {
+                    CommandAvailability::Enabled
+                }
+            },
+        ));
+    let mut first = functions(action, &[5]);
+    first.route = KeyRoutePolicy::HoverThenFocus;
+    let mut longer = functions(action, &[5, 6]);
+    longer.route = KeyRoutePolicy::HoverThenFocus;
+    assert!(tree.install_keymap(surface, vec![first, longer, functions(action, &[6])]));
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+    assert!(!tree.advance_keymap_clock(Duration::ZERO));
+    for timeout in [false, true] {
+        live.store(true, Ordering::Relaxed);
+        assert!(function(&mut tree, surface, 5));
+        live.store(false, Ordering::Relaxed);
+        if timeout {
+            assert!(tree.advance_keymap_clock(Duration::from_secs(1)));
+        } else {
+            assert!(function(&mut tree, surface, 6));
+        }
+        assert_eq!(
+            tree.last_shortcut_availability(),
+            Some(&disabled("document.read-only"))
+        );
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.focused(), Some(focused));
+    }
+}
+
+#[test]
+fn hover_chord_timeout_preserves_a_payload_rejection() {
+    let (mut tree, surface, hovered, focused) = setup();
+    tree.set_focus(Some(focused));
+    tree.set_action_string_limit(hovered, Some(3));
+    let short = ActionId(42);
+    let long = ActionId(43);
+    for action in [short, long] {
+        tree.commands_mut()
+            .register(CommandDescriptor::new(action, "Edit"));
+    }
+    let mut fallback = functions(short, &[5]);
+    fallback.route = KeyRoutePolicy::HoverThenFocus;
+    fallback.args = Some("too long".into());
+    let mut continuation = functions(long, &[5, 6]);
+    continuation.route = KeyRoutePolicy::HoverThenFocus;
+    assert!(tree.install_keymap(surface, vec![fallback, continuation]));
+    assert!(!tree.advance_keymap_clock(Duration::ZERO));
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+
+    assert!(function(&mut tree, surface, 5));
+    assert_eq!(
+        tree.pending_key_chord().unwrap().fallback_action,
+        Some(short)
+    );
+    tree.set_action_string_limit(hovered, None);
+    assert!(tree.advance_keymap_clock(Duration::from_secs(1)));
+    assert_eq!(
+        tree.last_shortcut_availability(),
+        Some(&CommandAvailability::Disabled { reason: None })
+    );
+    assert!(tree.pending_actions().is_empty());
+    assert!(tree.pending_key_chord().is_none());
+    assert_eq!(tree.focused(), Some(focused));
+}
+
+#[test]
+fn a_gamepad_stroke_cancels_the_hover_chord_and_routes_to_focus() {
+    let (mut tree, surface, _, focused) = setup();
+    tree.set_focus(Some(focused));
+    let continuation = ActionId(42);
+    let focus_action = ActionId(43);
+    for action in [continuation, focus_action] {
+        tree.commands_mut()
+            .register(CommandDescriptor::new(action, "Edit"));
+    }
+    let gamepad = KeyStroke::logical(KeyCode::GamepadWest, Modifiers::default());
+    let mut hover_binding = KeyBinding::new(
+        KeyChord::new([
+            KeyStroke::logical(KeyCode::Function(5), Modifiers::default()).into(),
+            gamepad.clone().into(),
+        ])
+        .unwrap(),
+        continuation,
+    );
+    hover_binding.route = KeyRoutePolicy::HoverThenFocus;
+    let focus_binding = KeyBinding::new(KeyChord::single(gamepad), focus_action);
+    assert!(tree.install_keymap(surface, vec![hover_binding, focus_binding]));
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+
+    assert!(function(&mut tree, surface, 5));
+    assert!(tree.pending_key_chord().is_some());
+    assert!(key(&mut tree, surface, KeyCode::GamepadWest));
+    let captured = emitted_command(&mut tree, focus_action);
+    assert_eq!(
+        (captured.route(), captured.target()),
+        (CommandRoute::Focus, focused)
+    );
+    assert!(tree.pending_key_chord().is_none());
+    assert_eq!(tree.focused(), Some(focused));
+}
+
+#[test]
+fn disabled_focus_binding_claims_enter_before_default_activation() {
+    let (mut tree, surface, button, _) = setup();
+    let click = ActionId(45);
+    let blocked = ActionId(46);
+    let lower = ActionId(47);
+    let chord = KeyChord::single(KeyStroke::logical(KeyCode::Enter, Modifiers::default()));
+    tree.set_event_actions(button, &[(EventKind::Click, click)]);
+    tree.commands_mut().register(
+        CommandDescriptor::new(blocked, "Blocked")
+            .with_availability(|_, _, _| disabled("document.read-only")),
+    );
+    tree.commands_mut()
+        .register(CommandDescriptor::new(lower, "Lower priority"));
+    let mut binding = KeyBinding::new(chord.clone(), blocked);
+    binding.layer = 1;
+    assert!(tree.install_keymap(surface, vec![binding.clone()]));
+    assert!(key(&mut tree, surface, KeyCode::Enter));
+    assert_eq!(
+        tree.last_shortcut_availability(),
+        Some(&disabled("document.read-only"))
+    );
+    assert!(tree.pending_actions().is_empty());
+
+    assert!(tree.install_keymap(surface, vec![binding, KeyBinding::new(chord, lower)]));
+    assert!(
+        tree.effective_command_shortcut(lower, &context(&tree, surface, button))
+            .is_none()
+    );
+    assert!(key(&mut tree, surface, KeyCode::Enter));
+    assert_eq!(
+        tree.last_shortcut_availability(),
+        Some(&disabled("document.read-only"))
+    );
+    assert!(tree.pending_actions().is_empty());
+
+    tree.commands_mut().register(
+        CommandDescriptor::new(blocked, "Hidden")
+            .with_availability(|_, _, _| CommandAvailability::Hidden),
+    );
+    assert!(key(&mut tree, surface, KeyCode::Enter));
+    assert_eq!(emitted_command(&mut tree, lower).target(), button);
+}
+
+#[test]
+fn hover_first_keeps_the_disabled_outcome_and_only_falls_back_without_a_match() {
+    let (mut tree, surface, hovered, focused) = setup();
+    tree.set_focus(Some(focused));
+    slot(&mut tree, hovered, "document", "doc-a");
+    slot(&mut tree, focused, "document", "doc-b");
+    let action = ActionId(41);
+    let command =
+        CommandDescriptor::new(action, "Edit document").with_availability(|_, context, _| {
+            if context.slot_typed("document", UiValue::as_str) == ContextLookup::Found("doc-a") {
+                disabled("document.read-only")
+            } else {
+                CommandAvailability::Enabled
+            }
+        });
+    tree.commands_mut().register(command);
+    let mut hover = functions(action, &[5]);
+    hover.context = Some(ContextTag("Outliner".into()));
+    hover.route = KeyRoutePolicy::HoverThenFocus;
+    let mut focus = functions(action, &[5]);
+    focus.context = Some(ContextTag("LogConsole".into()));
+    assert!(tree.install_keymap(surface, vec![hover.clone(), focus.clone()]));
+    move_pointer(&mut tree, surface, [16.0, 16.0]);
+    assert!(tree.pseudo_state(hovered).contains(PseudoState::HOVERED));
+    let menu_result = tree.evaluate_command(action, &context(&tree, surface, hovered), None);
+    assert!(function(&mut tree, surface, 5));
+    assert!(!tree.pseudo_state(hovered).contains(PseudoState::HOVERED));
+    assert_eq!(tree.last_shortcut_availability(), Some(&menu_result));
+    assert_eq!(menu_result, disabled("document.read-only"));
+    assert!(tree.pending_actions().is_empty());
+    assert_eq!(tree.focused(), Some(focused));
+
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Edit document"));
+    assert!(function(&mut tree, surface, 5));
+    let picked = emitted_command(&mut tree, action);
+    assert_eq!(
+        (picked.target(), picked.route()),
+        (hovered, CommandRoute::Hover)
+    );
+    assert_eq!(tree.focused(), Some(focused));
+
+    tree.node_mut(hovered)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 40.0, 160.0, 35.0))
+        .unwrap();
+    assert!(function(&mut tree, surface, 5));
+    let picked = emitted_command(&mut tree, action);
+    assert_eq!(
+        (picked.target(), picked.route()),
+        (focused, CommandRoute::Focus)
+    );
+
+    move_pointer(&mut tree, surface, [16.0, 50.0]);
+    tree.commands_mut().register(
+        CommandDescriptor::new(action, "Edit document").with_availability(|_, context, _| {
+            if context.route() == CommandRoute::Hover {
+                CommandAvailability::Hidden
+            } else {
+                CommandAvailability::Enabled
+            }
+        }),
+    );
+    assert!(function(&mut tree, surface, 5));
+    assert_eq!(emitted_command(&mut tree, action).target(), focused);
+
+    let mut gamepad = KeyBinding::new(
+        KeyChord::single(KeyStroke::logical(
+            KeyCode::GamepadWest,
+            Modifiers::default(),
+        )),
+        action,
+    );
+    gamepad.route = KeyRoutePolicy::HoverThenFocus;
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Edit document"));
+    assert!(tree.install_keymap(surface, vec![hover, focus, gamepad]));
+    let _ = tree.dispatch(
+        surface,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::GamepadWest, Modifiers::default()),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert_eq!(emitted_command(&mut tree, action).target(), focused);
+    let _ = tree.dispatch(
+        surface,
+        InputEvent::PointerLeave {
+            id: PointerId::Mouse,
+        },
+        Default::default(),
+    );
+    assert!(function(&mut tree, surface, 5));
+    assert_eq!(emitted_command(&mut tree, action).target(), focused);
+}
+
+#[test]
+fn hover_chords_keep_first_stroke_scope_through_repeats_completion_and_timeout() {
+    let (mut tree, surface, first, second) = setup();
+    tree.set_focus(Some(second));
+    let short = ActionId(42);
+    let long = ActionId(43);
+    let fallback = tree.push_context_fallback(ContextFallback::new([("document", "doc".into())]));
+    for action in [short, long] {
+        tree.commands_mut()
+            .register(CommandDescriptor::new(action, "Edit"));
+    }
+    let bindings = [functions(short, &[5]), functions(long, &[5, 6])].map(|mut binding| {
+        binding.route = KeyRoutePolicy::HoverThenFocus;
+        binding
+    });
+    assert!(tree.install_keymap(surface, Vec::from(bindings)));
+    assert!(!tree.advance_keymap_clock(Duration::ZERO));
+
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+    assert!(function(&mut tree, surface, 5));
+    move_pointer(&mut tree, surface, [12.0, 90.0]);
+    assert!(
+        tree.dispatch(
+            surface,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Function(5), Modifiers::default()),
+                repeat: true,
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    assert_eq!(tree.pending_key_chord().unwrap().strokes.len(), 1);
+    assert!(tree.pending_actions().is_empty());
+    assert!(function(&mut tree, surface, 6));
+    assert_eq!(emitted_command(&mut tree, long).target(), first);
+    assert_eq!(tree.focused(), Some(second));
+
+    assert!(function(&mut tree, surface, 5));
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+    tree.set_focus(Some(first));
+    assert!(tree.advance_keymap_clock(Duration::from_secs(1)));
+    assert_eq!(emitted_command(&mut tree, short).target(), second);
+    assert_eq!(tree.focused(), Some(first));
+
+    assert!(function(&mut tree, surface, 5));
+    tree.rotate_semantic_ids(first);
+    assert!(tree.pending_key_chord().is_none());
+    let _ = function(&mut tree, surface, 6);
+    assert!(tree.pending_actions().is_empty());
+
+    assert!(function(&mut tree, surface, 5));
+    assert!(tree.remove_context_fallback(fallback));
+    assert!(tree.pending_key_chord().is_none());
+    let _ = tree.advance_keymap_clock(Duration::from_secs(2));
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn hover_routes_respect_capture_editing_and_window_focus() {
+    let (mut tree, surface, hovered, _) = setup();
+    let action = ActionId(44);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Edit"));
+    let binding = functions(action, &[5]);
+    let bindings = |allow_in_text_input| {
+        vec![KeyBinding {
+            allow_in_text_input,
+            route: KeyRoutePolicy::HoverThenFocus,
+            ..binding.clone()
+        }]
+    };
+    let editor = tree
+        .spawn_child(
+            surface,
+            NodeKind::Text("edit".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    tree.set_focus(Some(editor));
+    tree.set_text_editing(editor, true);
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+    assert!(tree.install_keymap(surface, bindings(false)));
+    let _ = function(&mut tree, surface, 5);
+    assert!(tree.pending_actions().is_empty());
+    assert!(tree.install_keymap(surface, bindings(true)));
+    assert!(function(&mut tree, surface, 5));
+    assert_eq!(emitted_command(&mut tree, action).target(), hovered);
+
+    assert!(tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: hovered,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    }));
+    let _ = function(&mut tree, surface, 5);
+    assert!(tree.pending_actions().is_empty());
+    assert!(tree.pointer_capture(PointerId::Mouse).is_some());
+    let _ = tree.dispatch(surface, InputEvent::WindowFocus(false), Default::default());
+    move_pointer(&mut tree, surface, [12.0, 12.0]);
+    assert!(!function(&mut tree, surface, 5));
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn preflight_rejects_dead_or_ineligible_scopes_without_mutating_overlay_or_focus() {
+    for failure in [
+        "recycle",
+        "reset",
+        "eligibility",
+        "fallback",
+        "origin",
+        "host",
+        "remove",
+        "suspend",
+    ] {
+        let (mut tree, surface, target, _) = setup();
+        let origin = node(&mut tree, None, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let fallback = tree.push_context_fallback(
+            ContextFallback::new([("document", "doc-a".into())])
+                .with_origin(tree.surface_origin(origin)),
+        );
+        let host_target_live = Arc::new(AtomicBool::new(true));
+        let host = Arc::clone(&host_target_live);
+        tree.commands_mut().set_context_validator(move |_, _| {
+            host.load(Ordering::Relaxed)
+                .then_some(())
+                .ok_or_else(|| "document.closed".into())
+        });
+        let menu = node(&mut tree, None, Rect::new(10.0, 10.0, 100.0, 100.0));
+        let item = node(&mut tree, Some(menu), Rect::new(10.0, 10.0, 70.0, 25.0));
+        tree.open_layer(
+            surface,
+            Layer::new(menu, LayerKind::Menu).with(|layer| layer.initial_focus = Some(item)),
+        )
+        .unwrap();
+        let captured = tree
+            .layer_command_context(menu, SeatId::PRIMARY)
+            .unwrap()
+            .clone();
+        match failure {
+            "recycle" => tree.rotate_semantic_ids(target),
+            "reset" => tree.reset_interactive_subtrees([target]),
+            "eligibility" => {
+                tree.set_pseudo_state(target, PseudoState::DISABLED, true);
+                tree.set_pseudo_state(target, PseudoState::DISABLED, false);
+            }
+            "fallback" => assert!(tree.remove_context_fallback(fallback)),
+            "origin" => assert!(tree.remove_subtree(origin)),
+            "host" => host_target_live.store(false, Ordering::Relaxed),
+            "remove" => assert!(tree.remove_subtree(target)),
+            "suspend" => tree.suspend_input(origin),
+            _ => unreachable!(),
+        }
+        assert!(!captured.is_valid_in(&tree), "{failure}");
+        assert!(
+            !tree.execute_overlay_command(menu, RENAME, &captured, None, ChangeSource::Mouse),
+            "{failure}"
+        );
+        assert!(tree.layers().contains(menu), "{failure}");
+        assert_eq!(tree.focused(), Some(item), "{failure}");
+        assert!(tree.pending_actions().is_empty(), "{failure}");
+    }
+}
+
+#[test]
+fn preflight_checks_the_distinct_focus_restore_target_before_closing() {
+    let (mut tree, surface, target, focus) = setup();
+    let forwarded = node(&mut tree, Some(focus), Rect::new(10.0, 84.0, 70.0, 25.0));
+    assert!(tree.set_focus_in(surface, focus));
+    let captured = Arc::new(context(&tree, surface, target));
+    let menu = node(&mut tree, None, Rect::new(10.0, 10.0, 100.0, 100.0));
+    let item = node(&mut tree, Some(menu), Rect::new(10.0, 10.0, 70.0, 25.0));
+    tree.open_layer_with_command_context(
+        surface,
+        Layer::new(menu, LayerKind::Menu).with(|layer| layer.initial_focus = Some(item)),
+        Arc::clone(&captured),
+    )
+    .unwrap();
+    let captured = tree
+        .layer_command_context(menu, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
+    assert_eq!(tree.focused(), Some(item));
+    tree.set_pseudo_state(focus, PseudoState::DISABLED, true);
+    let reject = |tree: &mut UiTree| {
+        assert_eq!(
+            tree.evaluate_overlay_command(menu, RENAME, &captured, None),
+            CommandAvailability::Disabled { reason: None }
+        );
+        assert!(!tree.execute_overlay_command(menu, RENAME, &captured, None, ChangeSource::Mouse));
+        assert!(tree.layers().contains(menu));
+        assert_eq!(tree.focused(), Some(item));
+        assert!(tree.pending_actions().is_empty());
+    };
+    reject(&mut tree);
+
+    tree.set_pseudo_state(focus, PseudoState::DISABLED, false);
+    assert!(
+        tree.node_mut(focus)
+            .unwrap()
+            .apply_property("focus-mode", &"none".into())
+    );
+    tree.set_forward_focus(focus, Some(NavTarget::Node(forwarded)));
+    tree.set_pseudo_state(forwarded, PseudoState::DISABLED, true);
+    reject(&mut tree);
+    tree.set_pseudo_state(forwarded, PseudoState::DISABLED, false);
+    assert!(tree.execute_overlay_command(menu, RENAME, &captured, None, ChangeSource::Mouse));
+    assert_eq!(tree.focused(), Some(forwarded));
+    assert_eq!(emitted_command(&mut tree, RENAME).target(), target);
+}
+
+#[test]
+fn a_late_selection_cannot_close_a_new_opening_of_the_same_menu() {
+    let (mut tree, surface, first, second) = setup();
+    let action = ActionId(48);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Edit"));
+    let menu = node(&mut tree, None, Rect::new(10.0, 10.0, 100.0, 100.0));
+    let item = node(&mut tree, Some(menu), Rect::new(10.0, 10.0, 70.0, 25.0));
+    let layer = Layer::new(menu, LayerKind::Menu).with(|layer| layer.initial_focus = Some(item));
+    let first_context = Arc::new(context(&tree, surface, first));
+    for target in [second, first] {
+        tree.open_layer_with_command_context(surface, layer, Arc::clone(&first_context))
+            .unwrap();
+        let stale = tree
+            .layer_command_context(menu, SeatId::PRIMARY)
+            .unwrap()
+            .clone();
+        assert!(tree.close_layer(menu));
+        let next = if target == first {
+            Arc::clone(&first_context)
+        } else {
+            Arc::new(context(&tree, surface, target))
+        };
+        tree.open_layer_with_command_context(surface, layer, next)
+            .unwrap();
+        let current = tree
+            .layer_command_context(menu, SeatId::PRIMARY)
+            .unwrap()
+            .clone();
+
+        assert_eq!(
+            tree.evaluate_overlay_command(menu, action, &stale, None),
+            CommandAvailability::Disabled { reason: None }
+        );
+        assert!(!tree.execute_overlay_command(menu, action, &stale, None, ChangeSource::Mouse));
+        assert!(tree.layers().contains(menu));
+        assert_eq!(tree.focused(), Some(item));
+        assert!(tree.pending_actions().is_empty());
+        assert!(tree.execute_overlay_command(menu, action, &current, None, ChangeSource::Mouse));
+        assert_eq!(emitted_command(&mut tree, action).target(), target);
+        assert!(!tree.layers().contains(menu));
+    }
+}
+
+#[test]
+fn execution_reevaluates_host_availability_and_publishes_exactly_the_resolved_arguments() {
+    let (mut tree, surface, target, _) = setup();
+    let live = Arc::new(AtomicBool::new(true));
+    let host = Arc::clone(&live);
+    let undo = UndoPolicy::Grouped {
+        key: "rename".into(),
+        window_ms: 150,
+    };
+    tree.commands_mut().register(
+        CommandDescriptor::new(RENAME, "Rename")
+            .with_undo_policy(undo.clone())
+            .with_argument_resolver(|_, context| context.entity().cloned())
+            .with_availability(move |_, _, args| {
+                if args == Some(&UiValue::I64(73)) && host.load(Ordering::Relaxed) {
+                    CommandAvailability::Enabled
+                } else {
+                    disabled("rename.unavailable")
+                }
+            }),
+    );
+    assert_eq!(tree.commands().get(RENAME).unwrap().undo_policy, undo);
+    let palette = node(&mut tree, None, Rect::new(10.0, 10.0, 100.0, 100.0));
+    let item = node(&mut tree, Some(palette), Rect::new(10.0, 10.0, 70.0, 25.0));
+    tree.open_layer(
+        surface,
+        Layer::new(palette, LayerKind::Modal).with(|layer| layer.initial_focus = Some(item)),
+    )
+    .unwrap();
+    let opening = tree
+        .layer_command_context(palette, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        tree.evaluate_overlay_command(palette, RENAME, &opening, None),
+        CommandAvailability::Enabled
+    );
+    live.store(false, Ordering::Relaxed);
+    assert_eq!(
+        tree.evaluate_overlay_command(palette, RENAME, &opening, None),
+        disabled("rename.unavailable")
+    );
+    assert!(!tree.execute_overlay_command(palette, RENAME, &opening, None, ChangeSource::Keyboard));
+    assert!(tree.layers().contains(palette));
+    assert_eq!(tree.focused(), Some(item));
+    assert!(tree.pending_actions().is_empty());
+
+    live.store(true, Ordering::Relaxed);
+    assert!(tree.execute_overlay_command(palette, RENAME, &opening, None, ChangeSource::Keyboard));
+    assert_eq!(tree.focused(), Some(target));
+    assert!(!tree.layers().contains(palette));
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: RENAME,
+            payload: Some(UiValue::I64(73)),
+            ..
+        }]
+    ));
 }

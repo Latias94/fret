@@ -1,7 +1,7 @@
 # Plan 02: Full Taffy Layout, Scroll Ergonomics, Multi-Modal Input & Scoped Command Context
 
 - **Priority**: P0 (Foundation Spine 2/4 — Serial, after Plan 01)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0014](../adr/0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md)
 - **Crates**: `fret-core` (`layout/`, `input/`, `behaviors/`, `tree/`), `fret-data` (`schema.rs`, `patch/`), `fret-host` (`session/`)
 

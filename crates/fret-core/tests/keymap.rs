@@ -5,9 +5,9 @@ use std::sync::{
 
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::{
-    ActionId, CommandDescriptor, ContextTag, EventKind, InputEvent, InputResponse, KeyBinding,
-    KeyChord, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle, SeatId, ShortcutPlatform,
-    ShortcutStroke, UiAction, UiTree,
+    ActionId, CommandAvailability, CommandDescriptor, ContextTag, EventKind, InputEvent,
+    InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind,
+    NodeStyle, SeatId, ShortcutPlatform, ShortcutStroke, UiAction, UiTree,
 };
 
 fn character(name: &str) -> KeyCode {
@@ -187,9 +187,16 @@ fn timeout_rechecks_enablement_and_invalidates_the_pending_status() {
     assert!(tree.pending_actions().is_empty());
     assert!(tree.take_anim_frame_request());
     assert!(key(&mut tree, surface, character("a")).consumed);
-    assert_eq!(tree.pending_key_chord().unwrap().fallback_action, None);
+    assert_eq!(
+        tree.pending_key_chord().unwrap().fallback_action,
+        Some(short)
+    );
     assert!(tree.tick_animations(1.0));
     assert!(tree.pending_key_chord().is_none());
+    assert_eq!(
+        tree.last_shortcut_availability(),
+        Some(&CommandAvailability::Disabled { reason: None })
+    );
     assert!(tree.pending_actions().is_empty());
 }
 
@@ -348,8 +355,14 @@ fn a_modal_or_active_ime_cancels_the_waiting_shortcut_without_firing_it() {
     assert!(tree.install_keymap(
         surface,
         vec![
-            KeyBinding::new(KeyChord::single(primary), short),
-            KeyBinding::new(long_chord, long),
+            KeyBinding {
+                allow_in_text_input: true,
+                ..KeyBinding::new(KeyChord::single(primary), short)
+            },
+            KeyBinding {
+                allow_in_text_input: true,
+                ..KeyBinding::new(long_chord, long)
+            },
         ]
     ));
     let prefix = |tree: &mut UiTree| {

@@ -1,5 +1,5 @@
 use crate::EventKind;
-use std::iter::successors;
+use std::{iter::successors, sync::Arc};
 
 use fret_render::Color;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -8,13 +8,13 @@ use smallvec::SmallVec;
 use super::placement::PlacementConstraints;
 use super::{FocusCause, Interaction, PlacedLayer, Placement, PlacementSize, PlacementTarget};
 use crate::{
-    ChangeSource, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId, PseudoState, SeatId,
-    TreeError, UiTree, UiValue, ValueEdit,
+    ChangeSource, CommandContext, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId, PseudoState,
+    SeatId, TreeError, UiTree, UiValue, ValueEdit,
     layout::Display,
     lifecycle::{LayerClose, Transition},
     observe::InvalidationCause,
     semantics::SemanticsFlags as F,
-    tree::{accessors, records},
+    tree::{accessors, next_identity, records},
 };
 
 records! {
@@ -52,6 +52,7 @@ records! {
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
         by_surface: FxHashMap<NodeId, SmallVec<[NodeId; 2]>>,
         dismiss_attempts: Vec<DismissAttempt>,
+        pub(super) next_command_openers: FxHashMap<NodeId, Arc<CommandContext>>,
     }
 }
 
@@ -59,10 +60,13 @@ records! {
 pub(super) struct OpenLayer {
     pub(super) layer: Layer,
     pub(super) surface: NodeId,
+    open_generation: u64,
     return_focus: SmallVec<[ReturnFocus; 1]>,
     menu_group: NodeId,
     dismiss_attempt: Option<DismissAttempt>,
     opener_identity: Option<(NodeId, u64)>,
+    command_seat: Option<SeatId>,
+    command_openings: SmallVec<[(SeatId, Arc<CommandContext>); 1]>,
     pub(super) measured: Option<[f32; 2]>,
     pub(super) constraints: Option<PlacementConstraints>,
     pub(super) placed: Option<PlacedLayer>,
@@ -180,6 +184,16 @@ impl UiTree {
         pub fn layers(&self) -> &LayerStack = &self.layers;
         /// Returns the surface that presents an open layer root.
         pub fn layer_surface(&self, root: NodeId) -> Option<NodeId> = self.layers.surface(root);
+        /// The seat's command context captured before this layer received focus.
+        pub fn layer_command_context(&self, root: NodeId, seat: SeatId) -> Option<&Arc<CommandContext>> =
+            self.layers.open_layer(root)?.command_openings.iter().find(|(owner, _)| *owner == seat).map(|(_, context)| context);
+        pub(crate) fn layer_open_generation(&self, root: NodeId) -> Option<u64> = self.layers.open_layer(root)
+            .filter(|_| !self.pseudo_state(root).contains(PseudoState::EXITING)).map(|entry| entry.open_generation);
+        pub(crate) fn layer_selection_context(&self, source: NodeId, seat: SeatId) -> Option<Arc<CommandContext>> = {
+            if self.layers.open.is_empty() { return None; }
+            let entry = self.layers.open_layer(self.routed_root(source))?;
+            self.layer_command_context(entry.layer.root, entry.command_seat.unwrap_or(seat)).cloned()
+        };
         pub(crate) fn is_modal_container(&self, id: NodeId) -> bool =
             self.layers.contains(id) && self.layers.layer(id).is_some_and(|layer| layer.kind == LayerKind::Modal);
         /// Layers presented on an available surface, in paint order.
@@ -244,6 +258,46 @@ impl UiTree {
     /// Opens a layer and saves each affected seat's focus and input surface.
     /// An exiting layer reopens with its entrance seeded from the interrupted exit.
     pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
+        self.open_layer_inner(surface, layer, None)
+    }
+
+    /// Supplies the opener for the next presentation of a retained layer, including authored layers.
+    pub fn set_next_layer_command_context(
+        &mut self,
+        root: NodeId,
+        opener: Arc<CommandContext>,
+    ) -> bool {
+        if self.kind(root).is_none()
+            || opener.surface_origin().tree != self.id()
+            || self.is_within(opener.target(), root)
+        {
+            return false;
+        }
+        self.layers.next_command_openers.insert(root, opener);
+        true
+    }
+
+    /// Opens a layer using a previously captured invocation, such as a context-menu trigger.
+    pub fn open_layer_with_command_context(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+        opener: Arc<CommandContext>,
+    ) -> Result<(), TreeError> {
+        if opener.surface_origin() != self.surface_origin(surface)
+            || self.is_within(opener.target(), layer.root)
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        self.open_layer_inner(surface, layer, Some(opener))
+    }
+
+    fn open_layer_inner(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+        opener: Option<Arc<CommandContext>>,
+    ) -> Result<(), TreeError> {
         let id = layer.root;
         let reopening =
             self.layers.contains(id) && self.pseudo_state(id).contains(PseudoState::EXITING);
@@ -288,6 +342,34 @@ impl UiTree {
                 target: self.focused_for_seat(seat),
             })
             .collect();
+        let next_opener = self.layers.next_command_openers.remove(&id);
+        let opener = opener.or_else(|| {
+            next_opener.filter(|opener| opener.surface_origin() == self.surface_origin(surface))
+        });
+        let open_generation = next_identity();
+        let command_seat = opener.as_ref().map(|opener| opener.seat());
+        let mut command_openings = SmallVec::new();
+        if let Some(opener) = opener {
+            command_openings.push((
+                opener.seat(),
+                Arc::new(Arc::unwrap_or_clone(opener).for_layer_opening(id, open_generation)),
+            ));
+        }
+        if layer.kind.traps_focus() || layer.kind.is_popover() {
+            for seat in seats.iter().copied().chain([SeatId::PRIMARY]) {
+                if command_openings.iter().any(|(owner, _)| *owner == seat) {
+                    continue;
+                }
+                if let Some(context) = self.capture_command_context(surface, seat, layer.opener())
+                    && !self.is_within(context.target(), id)
+                {
+                    command_openings.push((
+                        seat,
+                        Arc::new(context.for_layer_opening(id, open_generation)),
+                    ));
+                }
+            }
+        }
         let state_parent = self.state_parent(id);
         let was_parked = self.layers.is_closed(id);
         self.layers.roots.insert(id, Some(surface));
@@ -295,12 +377,15 @@ impl UiTree {
         let entry = OpenLayer {
             layer,
             surface,
+            open_generation,
             return_focus,
             menu_group,
             dismiss_attempt: None,
             opener_identity: layer
                 .opener()
                 .map(|opener| (opener, self.semantics_id(opener))),
+            command_seat,
+            command_openings,
             measured: None,
             constraints: None,
             placed: None,
@@ -469,6 +554,7 @@ impl UiTree {
     /// Stops routing a retained node as a layer and restores ordinary tree participation.
     pub fn unregister_layer(&mut self, root: NodeId) {
         let _ = self.close_layer(root);
+        self.layers.next_command_openers.remove(&root);
         if self.layers.roots.remove(&root).is_some() {
             if let Some(parent) = self.parent(root) {
                 self.reparent_layer_layout(root, Some(parent));
@@ -894,6 +980,47 @@ impl UiTree {
         editing: LayerClose,
         matches: impl Fn(&Self, NodeId) -> bool,
     ) -> LayerRecoveries {
+        let closing = self.layers_to_close(keep, matches);
+        let mut recoveries = LayerRecoveries::new();
+        while let Some(index) = self
+            .layers
+            .open
+            .iter()
+            .rposition(|entry| closing.contains(&entry.layer.root))
+        {
+            self.close_layer_at(index, &mut recoveries, editing);
+        }
+        recoveries
+    }
+
+    pub(crate) fn command_overlay_closing(
+        &self,
+        overlay: NodeId,
+        context: &CommandContext,
+    ) -> SmallVec<[NodeId; 4]> {
+        if self
+            .layer_open_generation(overlay)
+            .is_none_or(|generation| !context.matches_layer_opening(overlay, generation))
+            || self
+                .layer_command_context(overlay, context.seat())
+                .is_none_or(|opening| {
+                    !std::ptr::eq(opening.as_ref(), context) && opening.as_ref() != context
+                })
+            || self
+                .top_interactive_overlay(context.surface())
+                .is_none_or(|layer| layer.root != overlay)
+        {
+            return SmallVec::new();
+        }
+        let root = self.layers.menu_group(overlay).unwrap_or(overlay);
+        self.layers_to_close(None, |_, id| id == root)
+    }
+
+    fn layers_to_close(
+        &self,
+        keep: Option<NodeId>,
+        matches: impl Fn(&Self, NodeId) -> bool,
+    ) -> SmallVec<[NodeId; 4]> {
         let mut closing = SmallVec::<[NodeId; 4]>::new();
         loop {
             let count = closing.len();
@@ -930,16 +1057,7 @@ impl UiTree {
                 break;
             }
         }
-        let mut recoveries = LayerRecoveries::new();
-        while let Some(index) = self
-            .layers
-            .open
-            .iter()
-            .rposition(|entry| closing.contains(&entry.layer.root))
-        {
-            self.close_layer_at(index, &mut recoveries, editing);
-        }
-        recoveries
+        closing
     }
 
     /// Cancels sessions in recycled subtrees and recovers focus once, outside the entire batch.
@@ -1003,6 +1121,9 @@ impl UiTree {
             }
         }
         for &root in roots {
+            if recycle {
+                self.invalidate_command_scope(root);
+            }
             self.retire_node_input(root);
         }
         self.restore_layer_focus(recoveries, |_, id| !reset.contains(&id));

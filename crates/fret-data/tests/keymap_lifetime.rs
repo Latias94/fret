@@ -1,8 +1,13 @@
 use fret_core::{
-    ActionId, CommandDescriptor, ContextTag, InputEvent, KeyBinding, KeyChord, KeyCode, KeyStroke,
-    Modifiers, SeatId, UiTree,
+    ActionId, CommandDescriptor, CommandRoute, ContextFallback, ContextLookup, ContextTag,
+    InputEvent, KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers, PointerButton, PointerId,
+    SeatId, UiAction, UiTree, UiValue,
 };
-use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint};
+use fret_data::{
+    DataStore, parse_blueprint,
+    patch::{mount_blueprint, patch_blueprint},
+};
+use fret_render::Rect;
 
 #[test]
 fn dropping_the_blueprint_handle_retires_shortcuts_before_tree_cleanup() {
@@ -102,4 +107,186 @@ fn dropping_the_blueprint_handle_retires_shortcuts_before_tree_cleanup() {
         assert!(!press(&mut tree, function));
     }
     assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn authored_slots_bind_hot_reload_and_retire_with_their_mount() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("current_target");
+    assert!(store.set(path, UiValue::I64(7)));
+    let action = store.action_interner_mut().intern("inspect");
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Inspect"));
+    let source = r#"
+        keymap { bind "F2" inspect context=Pane route="hover-then-focus"; }
+        template Main {
+            box id=hovered key-context=Pane context-slot:document=#null context-slot:target="{current_target}"
+            box id=focused key-context=Pane focusable=#true context-slot:target=99
+        }
+    "#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let [hovered, focused] = <[fret_core::NodeId; 2]>::try_from(tree.children(root)).unwrap();
+    for (node, bounds) in [
+        (root, Rect::new(0.0, 0.0, 100.0, 100.0)),
+        (hovered, Rect::new(0.0, 0.0, 100.0, 40.0)),
+        (focused, Rect::new(0.0, 50.0, 100.0, 40.0)),
+    ] {
+        tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+    }
+    assert!(tree.set_focus_in(root, focused));
+    tree.push_context_fallback(ContextFallback::new([("document", "workspace".into())]));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: [15.0, 20.0],
+            delta: [15.0, 20.0],
+        },
+        Default::default(),
+    );
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Function(2), Modifiers::default()),
+                repeat: false,
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    let [
+        UiAction::Trigger {
+            command_context: Some(opening),
+            ..
+        },
+    ] = tree.pending_actions()
+    else {
+        panic!("expected the hovered route's command");
+    };
+    let opening = opening.clone();
+    assert_eq!(tree.focused(), Some(focused));
+    assert_eq!(
+        (opening.route(), opening.target()),
+        (CommandRoute::Hover, hovered)
+    );
+    assert_eq!(opening.slot("document"), ContextLookup::Masked);
+    assert_eq!(
+        opening.slot_typed("target", UiValue::as_i64),
+        ContextLookup::Found(7)
+    );
+
+    let capture = |tree: &UiTree| {
+        tree.capture_command_context(root, SeatId::PRIMARY, Some(hovered))
+            .unwrap()
+    };
+    assert!(store.set(path, UiValue::I64(19)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(!opening.is_valid_in(&tree));
+    assert_eq!(
+        capture(&tree).slot_typed("target", UiValue::as_i64),
+        ContextLookup::Found(19)
+    );
+
+    let updated = source.replace("context-slot:document=#null ", "");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&updated).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        capture(&tree).slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("workspace")
+    );
+    let current = capture(&tree);
+    assert!(current.is_valid_in(&tree));
+    drop(mount);
+    assert!(tree.kind(hovered).is_some());
+    assert!(!current.is_valid_in(&tree));
+    assert_eq!(capture(&tree).slot("target"), ContextLookup::Missing);
+}
+
+#[test]
+fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let open = store.path("menu_open");
+    assert!(store.set(open, UiValue::Bool(false)));
+    let source = r##"
+        template Main {
+            box id=pane context-slot:document=doc-a on-context-menu=show {
+                box id=row context-slot:target=42
+            }
+            box id=menu layer=menu open="{menu_open}" anchor="#pane" placement="context-menu" {
+                box id=item context-slot:field=color focusable=#true
+            }
+        }
+    "##;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let [pane, menu] = <[fret_core::NodeId; 2]>::try_from(tree.children(root)).unwrap();
+    let row = tree.children(pane)[0];
+    for node in [root, pane, row] {
+        tree.node_mut(node)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
+    }
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::PointerDown {
+                id: PointerId::Mouse,
+                button: PointerButton::Secondary,
+                point: [20.0, 20.0],
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    assert!(tree.pending_actions().iter().any(|action| matches!(action,
+        UiAction::Trigger { source, command_context: Some(context), .. }
+        if *source == pane && context.target() == row
+    )));
+    assert!(store.set(open, UiValue::Bool(true)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.layers().contains(menu));
+    let item = tree.children(menu)[0];
+    let context = tree
+        .capture_command_context(root, SeatId::PRIMARY, Some(item))
+        .unwrap();
+    assert_eq!(context.opener().unwrap().target(), row);
+    assert_eq!(
+        context.slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("doc-a")
+    );
+    assert_eq!(
+        context.slot_typed("target", UiValue::as_i64),
+        ContextLookup::Found(42)
+    );
+    assert_eq!(
+        context.slot_typed("field", UiValue::as_str),
+        ContextLookup::Found("color")
+    );
+    assert!(context.is_valid_in(&tree));
+    tree.rotate_semantic_ids(row);
+    assert!(!context.is_valid_in(&tree));
 }

@@ -303,6 +303,7 @@ fn vertical_slider_keyboard_precedes_spatial_focus_and_respects_the_keymap() {
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
+        route: Default::default(),
     });
     assert!(ui.key(Home).consumed);
     assert_eq!(ui.numeric(id), 100.0);
