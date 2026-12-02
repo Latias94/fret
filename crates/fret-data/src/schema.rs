@@ -119,7 +119,8 @@ macro_rules! general_properties {
 }
 
 general_properties! {
-    Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio", "drag-handle", "drop-kinds"],
+    Any => ["arg", "focus-scope", "nav-trap", "aspect-ratio", "drag-handle", "drop-kinds",
+        "grid-column", "grid-row", "grid-auto-columns", "grid-auto-rows"],
     Bool => [
         "aria-expanded", "aria-invalid", "autofocus", "checked", "click-through-dismiss",
         "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape",
@@ -141,8 +142,8 @@ general_properties! {
         "text-decoration-color", "text-shadow-color", "text-stroke-color", "tint",
     ],
     Length => [
-        "column-gap", "font-size", "gap", "height", "hit-slop", "inset", "inset-bottom",
-        "inset-end", "inset-left", "inset-right", "inset-start", "inset-top", "letter-spacing",
+        "column-gap", "flex-basis", "font-size", "gap", "height", "hit-slop", "inset", "inset-bottom",
+        "inset-end", "inset-left", "inset-right", "inset-start", "inset-top", "inset-x", "inset-y", "letter-spacing",
         "line-height", "margin", "margin-bottom", "margin-end", "margin-left", "margin-right",
         "margin-start", "margin-top", "margin-x", "margin-y", "max-height", "max-width",
         "min-height", "min-width", "padding", "padding-bottom", "padding-end", "padding-left",
@@ -153,7 +154,7 @@ general_properties! {
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
         "flex-shrink", "font-weight", "font-width", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
         "inset-shadow-offset-y", "inset-shadow-spread", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
-        "perspective", "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left",
+        "perspective", "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left", "reveal-height", "reveal-width",
         "radius-top-right", "ring-offset", "ring-width", "rotate-x", "rotate-y", "rotation", "scale-x", "scale-y", "shadow-blur",
         "shadow-offset-x", "shadow-offset-y", "shadow-spread", "skew-x", "skew-y", "tab-index", "text-decoration-thickness",
         "text-shadow-offset-x", "text-shadow-offset-y", "text-stroke-width", "text-underline-offset",
@@ -163,7 +164,8 @@ general_properties! {
     Value(ValueKind::I64) => ["vertex-count", "drag-kind", "visible-chars"],
     Asset => ["font", "font-src", "image", "material", "src"],
     Enum(&["start", "center", "end", "bottom-left", "stretch"]) => ["align-items"],
-    Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self"],
+    Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self", "justify-self", "justify-items"],
+    Enum(&["auto", "start", "center", "end", "stretch", "space-between", "space-around", "space-evenly"]) => ["align-content"],
     Enum(&["off", "polite", "assertive"]) => ["aria-live"],
     Enum(&["horizontal", "vertical"]) => ["aria-orientation"],
     Enum(&["border-box", "padding-box"]) => ["background-clip"],
@@ -174,13 +176,16 @@ general_properties! {
     Enum(&["none", "flex", "grid"]) => ["display"],
     Enum(&["row", "row-reverse", "column", "column-reverse"]) => ["flex-direction"],
     Enum(&["wrap", "no-wrap", "wrap-reverse"]) => ["flex-wrap"],
+    Enum(&["row", "column", "row dense", "column dense"]) => ["grid-auto-flow"],
     Enum(&["normal", "tabular"]) => ["font-variant-numeric"],
     Enum(&["start", "center", "end", "space-between", "space-around", "space-evenly"]) => ["justify-content"],
     Enum(&["persistent", "popover", "menu", "modal", "tooltip"]) => ["layer"],
     Enum(&["normal", "anywhere", "break-word"]) => ["overflow-wrap"],
     Enum(&["auto", "contain"]) => ["overscroll-behavior"],
     Enum(&["pass", "stop", "ignore-self", "ignore-tree"]) => ["pointer-filter"],
-    Enum(&["relative", "absolute"]) => ["position"],
+    Enum(&["relative", "absolute", "sticky"]) => ["position"],
+    Enum(&["auto", "none"]) => ["overflow-anchor"],
+    Enum(&["auto", "always", "never", "reserve"]) => ["scroll-mode"],
     Enum(&["move", "copy", "link"]) => ["drag-effect"],
     Enum(&["inside", "horizontal", "vertical", "vertical-split", "vertical-inset"]) => ["drop-zones"],
     Enum(&["vertical", "horizontal", "both"]) => ["scroll-axis"],
@@ -257,6 +262,7 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
         PropSpec::new("texture", Asset),
         PropSpec::new("uv", Value(ValueKind::Vec4)),
         PropSpec::new("interactive", Bool),
+        PropSpec::new("stretch-shrink", Scalar),
         TEXTURE_FIT,
         FALLBACK_TEXTURE,
         FALLBACK_COLOR,
@@ -333,7 +339,7 @@ impl<'a> PropSchema<'a> {
         let name = canonical_property(tag, name);
         let edge = edges(name);
         let kind = match name {
-            "duration" | "delay" | "aspect-ratio" => Scalar,
+            "duration" | "delay" => Scalar,
             "text" | "item" | "haptic" => Text,
             _ => property_kind(tag, name, &[])
                 .or_else(|| tag_property_kind(BUILTIN_TAGS, "", name))
@@ -431,8 +437,8 @@ pub(crate) fn edges(name: &str) -> Option<(&str, &'static [&'static str; 6])> {
 
 fn edge_axis(name: &str) -> Option<bool> {
     match name {
-        "padding-x" | "margin-x" => Some(true),
-        "padding-y" | "margin-y" => Some(false),
+        "padding-x" | "margin-x" | "inset-x" => Some(true),
+        "padding-y" | "margin-y" | "inset-y" => Some(false),
         _ => None,
     }
 }

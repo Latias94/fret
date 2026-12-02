@@ -11,16 +11,19 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use slotmap::{Key, KeyData, SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
 use taffy::prelude::{Style, length};
-use taffy::style::{CompactLength, Contain, LengthPercentage, LengthPercentageAuto};
+use taffy::style::{
+    CalcHandle, CompactLength, Contain, Dimension, LengthPercentage, LengthPercentageAuto, Overflow,
+};
 use taffy::tree::ScrollableOverflow;
 use taffy::{
     Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Layout, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
-    NodeId as TaffyId, RunMode, TraversePartialTree, compute_cached_layout, compute_flexbox_layout,
-    compute_grid_layout, compute_hidden_layout, compute_oof_layout,
+    MaybeResolve, NodeId as TaffyId, ResolveOrZero, RunMode, SizingMode, TraversePartialTree,
+    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
+    compute_oof_layout,
 };
 
-use super::{Direction, Display, Size, space_key};
+use super::{CalcLengths, Direction, Display, Size, ViewportMetrics, calc, space_key};
 use crate::{
     NodeId, NodeKind,
     semantics::{A11yChange, A11yChanges},
@@ -75,6 +78,8 @@ impl StyleLease {
                 if let Some(arena) = arenas.iter_mut().find(|arena| self.owns(arena)) {
                     arena.styles.release(style);
                     arena.popups.remove(node);
+                    arena.calc_views.remove(&calc::node_index(node));
+                    arena.remove_reveal(node);
                     true
                 } else {
                     false
@@ -189,6 +194,15 @@ pub(super) struct ResolvedStyles {
     owner: Weak<()>,
     styles: Interned<StyleId, Style>,
     popups: SparseSecondaryMap<NodeId, ConstrainedStyle>,
+    calc_views: FxHashMap<u32, (NodeId, ViewportMetrics)>,
+    reveals: SparseSecondaryMap<NodeId, Reveal>,
+}
+
+#[derive(Debug)]
+struct Reveal {
+    key: (StyleId, [f32; 2], Option<bool>),
+    flex_allocation: Option<usize>,
+    outer: Style,
 }
 
 #[derive(Debug)]
@@ -199,14 +213,117 @@ struct ConstrainedStyle {
 }
 
 impl ResolvedStyles {
+    pub(super) fn remove_reveal(&mut self, node: NodeId) -> bool {
+        !self.reveals.is_empty() && self.reveals.remove(node).is_some()
+    }
+
+    pub(super) fn sync_reveal(
+        &mut self,
+        node: NodeId,
+        style: StyleId,
+        reveal: [Option<f32>; 2],
+        parent_row: Option<bool>,
+    ) -> bool {
+        let factors = reveal.map(|factor| factor.unwrap_or(1.0));
+        if factors == [1.0; 2] {
+            return self.remove_reveal(node);
+        }
+        let key = (style, factors, parent_row);
+        if self
+            .reveals
+            .get(node)
+            .is_some_and(|reveal| reveal.key == key)
+        {
+            return false;
+        }
+        let mut outer = self.style(style).clone();
+        let main_axis = parent_row.map(|row| usize::from(!row));
+        let flex_allocation =
+            main_axis.filter(|&axis| factors[axis] < 1.0 && outer.flex_grow > 0.0);
+        let intrinsic_reveal = std::array::from_fn::<_, 2, _>(|axis| {
+            factors[axis] < 1.0 && Some(axis) != flex_allocation
+        });
+        let zero = LengthPercentage::length(0.0);
+        if intrinsic_reveal[0] {
+            outer.size.width = Dimension::max_content();
+            outer.min_size.width = LengthPercentageAuto::auto();
+            outer.max_size.width = LengthPercentageAuto::auto();
+            outer.padding.left = zero;
+            outer.padding.right = zero;
+            outer.border.left = zero;
+            outer.border.right = zero;
+        }
+        if intrinsic_reveal[1] {
+            outer.size.height = Dimension::max_content();
+            outer.min_size.height = LengthPercentageAuto::auto();
+            outer.max_size.height = LengthPercentageAuto::auto();
+            outer.padding.top = zero;
+            outer.padding.bottom = zero;
+            outer.border.top = zero;
+            outer.border.bottom = zero;
+        }
+        if factors[0] < 1.0 && outer.overflow.x == Overflow::Visible {
+            outer.overflow.x = Overflow::Clip;
+        }
+        if factors[1] < 1.0 && outer.overflow.y == Overflow::Visible {
+            outer.overflow.y = Overflow::Clip;
+        }
+        if main_axis.is_some_and(|axis| intrinsic_reveal[axis]) {
+            outer.flex_basis = Dimension::auto();
+            outer.flex_grow = 0.0;
+            outer.flex_shrink = 0.0;
+        }
+        if intrinsic_reveal.contains(&true) {
+            outer.aspect_ratio = None;
+        }
+        self.reveals.insert(
+            node,
+            Reveal {
+                key,
+                flex_allocation,
+                outer,
+            },
+        );
+        true
+    }
+
+    pub(super) fn sync_calc_view(&mut self, node: NodeId, has_calcs: bool, view: ViewportMetrics) {
+        if has_calcs {
+            self.calc_views.insert(calc::node_index(node), (node, view));
+            self.popups.remove(node);
+        } else if !self.calc_views.is_empty() {
+            self.calc_views.remove(&calc::node_index(node));
+        }
+    }
+
+    pub(super) fn calc(
+        &self,
+        calcs: &SparseSecondaryMap<NodeId, CalcLengths>,
+        handle: CalcHandle,
+        basis: f32,
+    ) -> f32 {
+        let Some((index, id)) = calc::decode(handle) else {
+            return 0.0;
+        };
+        let Some(&(node, viewport)) = self.calc_views.get(&index) else {
+            return 0.0;
+        };
+        calcs
+            .get(node)
+            .map_or(0.0, |calcs| calcs.resolve(id, viewport, basis))
+    }
+
     pub(super) fn checkin(self) {
         let _ = STYLE_ARENAS.try_with(|arenas| arenas.borrow_mut().push(self));
     }
 
     pub(super) fn sync(&mut self, node: NodeId, old: StyleId, style: Style) -> StyleId {
         let id = self.styles.replace(old, style, |style| {
-            (style.grid_template_rows.is_empty() && style.grid_template_columns.is_empty())
-                .then(|| style_fingerprint(style))
+            (style.grid_template_rows.is_empty()
+                && style.grid_template_columns.is_empty()
+                && style.grid_auto_rows.is_empty()
+                && style.grid_auto_columns.is_empty())
+            .then(|| style_fingerprint(style))
         });
         if id != old {
             self.popups.remove(node);
@@ -224,12 +341,14 @@ impl ResolvedStyles {
         id: StyleId,
         caps: Option<Size<Option<f32>>>,
         width: Option<f32>,
+        calcs: &SparseSecondaryMap<NodeId, CalcLengths>,
     ) -> bool {
         let caps = caps.unwrap_or(Size::NONE);
         if caps == Size::NONE && width.is_none() {
             return self.popups.remove(node).is_some();
         }
         let base = self.styles.get(id).expect("synced style");
+        let limits = cap_sizes(base, caps, |handle, basis| self.calc(calcs, handle, basis));
         let entry = self
             .popups
             .entry(node)
@@ -244,7 +363,7 @@ impl ResolvedStyles {
         }
         (entry.caps, entry.width) = (caps, width);
         let style = &mut entry.style;
-        (style.min_size, style.max_size) = cap_sizes(base, caps);
+        (style.min_size, style.max_size) = limits;
         style.size.width = base.size.width;
         if let Some(width) = width {
             style.min_size.width = length(width);
@@ -262,27 +381,28 @@ impl ResolvedStyles {
 pub(super) fn cap_sizes(
     base: &Style,
     caps: Size<Option<f32>>,
+    calc: impl Fn(CalcHandle, f32) -> f32,
 ) -> (Size<LengthPercentageAuto>, Size<LengthPercentageAuto>) {
     (
         base.min_size.zip_map(caps, |min, cap| {
             if min.is_auto() {
                 min
             } else {
-                constrain(min, cap)
+                constrain(min, cap, &calc)
             }
         }),
-        base.max_size.zip_map(caps, constrain),
+        base.max_size
+            .zip_map(caps, |max, cap| constrain(max, cap, &calc)),
     )
 }
 
-fn constrain(authored: LengthPercentageAuto, cap: Option<f32>) -> LengthPercentageAuto {
+fn constrain(
+    authored: LengthPercentageAuto,
+    cap: Option<f32>,
+    calc: impl Fn(CalcHandle, f32) -> f32,
+) -> LengthPercentageAuto {
     cap.map_or(authored, |cap| {
-        let raw = authored.into_raw();
-        let resolved = match raw.tag() {
-            CompactLength::LENGTH_TAG => raw.value(),
-            CompactLength::PERCENT_TAG => raw.value() * cap,
-            _ => cap,
-        };
+        let resolved = authored.resolve_to_option(cap, calc).unwrap_or(cap);
         LengthPercentageAuto::length(resolved.min(cap))
     })
 }
@@ -290,7 +410,12 @@ fn constrain(authored: LengthPercentageAuto, cap: Option<f32>) -> LengthPercenta
 fn style_fingerprint(style: &Style) -> u64 {
     let mut hash = FxHasher::default();
     let mut write = |value: CompactLength| {
-        hash.write_u64((u64::from(value.value().to_bits()) << 8) | value.tag() as u64);
+        hash.write_usize(value.tag());
+        if value.tag() == CompactLength::CALC_TAG {
+            hash.write_u64(value.calc_value().to_bits());
+        } else {
+            hash.write_u32(value.value().to_bits());
+        }
     };
     for value in [
         style.size.width.into_raw(),
@@ -301,6 +426,7 @@ fn style_fingerprint(style: &Style) -> u64 {
         style.max_size.height.into_raw(),
         style.gap.width.into_raw(),
         style.border.left.into_raw(),
+        style.flex_basis.into_raw(),
     ] {
         write(value);
     }
@@ -463,7 +589,15 @@ impl LayoutCaches {
 
 type Nodes = SecondaryMap<NodeId, LayoutNode>;
 pub(super) type Children = SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>;
-type Measure<'a> = dyn FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput + 'a;
+type Measure<'a> =
+    dyn FnMut(LayoutInput, NodeId, &Style, &dyn Fn(CalcHandle, f32) -> f32) -> LayoutOutput + 'a;
+
+#[derive(Debug)]
+pub(super) struct RevealBox {
+    pub(super) size: Size<f32>,
+    padding: super::Edges<f32>,
+    border: super::Edges<f32>,
+}
 
 pub(super) fn children_of(children: &Children, node: NodeId) -> &[NodeId] {
     children.get(node).map_or(&[], SmallVec::as_slice)
@@ -476,6 +610,9 @@ pub(super) struct Solve<'a> {
     pub(super) popup: Option<(NodeId, &'a Style)>,
     pub(super) kinds: &'a SecondaryMap<NodeId, NodeKind>,
     pub(super) flags: &'a SecondaryMap<NodeId, NodeFlags>,
+    pub(super) layout_calcs: &'a SparseSecondaryMap<NodeId, CalcLengths>,
+    pub(super) natural_node: Option<NodeId>,
+    pub(super) natural_boxes: &'a mut SparseSecondaryMap<NodeId, RevealBox>,
     pub(super) caches: &'a mut LayoutCaches,
     pub(super) changed: &'a mut Vec<NodeId>,
     pub(super) measure: &'a mut Measure<'a>,
@@ -496,6 +633,102 @@ impl<'a> Solve<'a> {
             || self.styles.style(self.nodes[id].style),
             |(_, style)| style,
         )
+    }
+
+    fn outer_style(&self, id: NodeId) -> &'a Style {
+        self.styles
+            .reveals
+            .get(id)
+            .map_or_else(|| self.style(id), |reveal| &reveal.outer)
+    }
+
+    fn container_style(&self, id: NodeId) -> &'a Style {
+        if self.natural_node == Some(id) {
+            self.style(id)
+        } else {
+            self.outer_style(id)
+        }
+    }
+
+    fn layout_node(&mut self, id: TaffyId, node: NodeId, input: LayoutInput) -> LayoutOutput {
+        let display = self.flags[node].display;
+        let mut result = match (display, self.child_count(id) > 0) {
+            (Display::None, _) => compute_hidden_layout(self, id),
+            (Display::Flex, true) => compute_flexbox_layout(self, id, input),
+            (Display::Grid, true) => compute_grid_layout(self, id, input),
+            _ => {
+                let style = self.style(node);
+                let (resolved, calcs) = (self.styles, self.layout_calcs);
+                (self.measure)(input, node, style, &|handle, basis| {
+                    resolved.calc(calcs, handle, basis)
+                })
+            }
+        };
+        if input.run_mode == RunMode::PerformLayout {
+            compute_oof_layout(self, id, &mut result);
+        }
+        result
+    }
+
+    fn layout_reveal(
+        &mut self,
+        id: TaffyId,
+        node: NodeId,
+        mut input: LayoutInput,
+        reveal: &Reveal,
+    ) -> LayoutOutput {
+        let run_mode = input.run_mode;
+        let (_, mut factors, parent_row) = reveal.key;
+        if let Some(axis) = reveal.flex_allocation
+            && run_mode == RunMode::ComputeSize
+        {
+            factors[axis] = 1.0;
+        }
+        let [width, height] = factors;
+        if width < 1.0 && reveal.flex_allocation != Some(0) {
+            input.known_dimensions.width = None;
+        }
+        if height < 1.0 && reveal.flex_allocation != Some(1) {
+            input.known_dimensions.height = None;
+        }
+        if let Some(row) = parent_row.filter(|_| reveal.flex_allocation.is_none()) {
+            let style = self.style(node);
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
+            if row && width < 1.0 {
+                input.known_dimensions.width = style
+                    .flex_basis
+                    .maybe_resolve(input.parent_size.width, calc);
+            } else if !row && height < 1.0 {
+                input.known_dimensions.height = style
+                    .flex_basis
+                    .maybe_resolve(input.parent_size.height, calc);
+            }
+        }
+        input.sizing_mode = SizingMode::InherentSize;
+        let previous = self.natural_node.replace(node);
+        let mut result = self.layout_node(id, node, input);
+        self.natural_node = previous;
+        if run_mode == RunMode::PerformLayout {
+            let style = self.style(node);
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
+            let padding = style.padding.resolve_or_zero(input.parent_size.width, calc);
+            let border = style.border.resolve_or_zero(input.parent_size.width, calc);
+            self.natural_boxes.insert(
+                node,
+                RevealBox {
+                    size: result.size,
+                    padding,
+                    border,
+                },
+            );
+        }
+        result.size.width *= width;
+        result.size.height *= height;
+        result.baselines.first = result
+            .baselines
+            .first
+            .map(|baseline| baseline.min(result.size.height));
+        result
     }
 
     /// Reuses the parent's constraints and placement instead of treating a contained node as
@@ -552,14 +785,23 @@ impl LayoutPartialTree for Solve<'_> {
         Self: 'a;
 
     fn get_core_container_style(&self, id: TaffyId) -> &Style {
-        self.style(node_id(id))
+        self.container_style(node_id(id))
+    }
+
+    fn resolve_calc_value(&self, handle: CalcHandle, basis: f32) -> f32 {
+        self.styles.calc(self.layout_calcs, handle, basis)
     }
 
     fn set_unrounded_layout(&mut self, id: TaffyId, layout: &Layout) {
         let id = node_id(id);
+        let mut layout = *layout;
+        if let Some(natural) = self.natural_boxes.get(id) {
+            layout.padding = natural.padding;
+            layout.border = natural.border;
+        }
         let node = &mut self.nodes[id];
-        let old = std::mem::replace(&mut node.measured, *layout);
-        if old != *layout {
+        let old = std::mem::replace(&mut node.measured, layout);
+        if old != layout {
             node.queue_post(id, self.changed);
         }
         if (old.scrollable_overflow_rect != layout.scrollable_overflow_rect
@@ -572,30 +814,30 @@ impl LayoutPartialTree for Solve<'_> {
 
     fn compute_child_layout(&mut self, id: TaffyId, input: LayoutInput) -> LayoutOutput {
         if input.run_mode == RunMode::PerformHiddenLayout {
+            self.natural_boxes.remove(node_id(id));
             return compute_hidden_layout(self, id);
         }
         let node = node_id(id);
         if input.run_mode == RunMode::PerformLayout
             && self.nodes[node].parent.is_some()
-            && self.style(node).contain == Contain::LAYOUT
+            && self.outer_style(node).contain == Contain::LAYOUT
         {
             self.caches.contained.insert(node, input);
         }
         compute_cached_layout(self, id, input, |tree, id, input| {
-            let display = tree.flags[node].display;
-            let mut result = match (display, tree.child_count(id) > 0) {
-                (Display::None, _) => compute_hidden_layout(tree, id),
-                (Display::Flex, true) => compute_flexbox_layout(tree, id, input),
-                (Display::Grid, true) => compute_grid_layout(tree, id, input),
-                _ => {
-                    let style = tree.style(node);
-                    (tree.measure)(input, node, style)
+            if let Some(reveal) = tree
+                .styles
+                .reveals
+                .get(node)
+                .filter(|_| tree.flags[node].display != Display::None)
+            {
+                tree.layout_reveal(id, node, input, reveal)
+            } else {
+                if !tree.natural_boxes.is_empty() && input.run_mode != RunMode::ComputeSize {
+                    tree.natural_boxes.remove(node);
                 }
-            };
-            if input.run_mode == RunMode::PerformLayout {
-                compute_oof_layout(tree, id, &mut result);
+                tree.layout_node(id, node, input)
             }
-            result
         })
     }
 }
@@ -639,7 +881,7 @@ impl LayoutContainingBlock for Solve<'_> {
         Self: 'a;
 
     fn get_oof_item_style(&self, id: TaffyId) -> &Style {
-        self.style(node_id(id))
+        self.outer_style(node_id(id))
     }
 
     // Layout uses logical pixels. Taffy's separate rounding walk is not scheduled.
@@ -665,11 +907,11 @@ impl LayoutFlexboxContainer for Solve<'_> {
         Self: 'a;
 
     fn get_flexbox_container_style(&self, id: TaffyId) -> &Style {
-        self.style(node_id(id))
+        self.container_style(node_id(id))
     }
 
     fn get_flexbox_child_style(&self, id: TaffyId) -> &Style {
-        self.style(node_id(id))
+        self.outer_style(node_id(id))
     }
 }
 
@@ -684,11 +926,11 @@ impl LayoutGridContainer for Solve<'_> {
         Self: 'a;
 
     fn get_grid_container_style(&self, id: TaffyId) -> &Style {
-        self.style(node_id(id))
+        self.container_style(node_id(id))
     }
 
     fn get_grid_child_style(&self, id: TaffyId) -> &Style {
-        self.style(node_id(id))
+        self.outer_style(node_id(id))
     }
 
     fn set_detailed_grid_info(&mut self, id: TaffyId, info: DetailedGridInfo) {

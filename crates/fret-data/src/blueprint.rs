@@ -90,6 +90,11 @@ impl BlueprintEntry {
         let expr = match &self.value {
             Literal(_) | Asset(_) => return Ok(None),
             Expression(code) if self.field().starts_with("bind:") => {
+                if crate::expr::SelfMetric::parse(code.trim().trim_matches(['{', '}']).trim())
+                    .is_some()
+                {
+                    return fail(self.span, "$self layout metrics are read-only");
+                }
                 return resolve(code)
                     .map(Expr::from_path_access)
                     .map(Some)
@@ -635,6 +640,9 @@ accessors! {
             (Value, RawKind::Bool(value)) => V::Bool(*value),
             (Value, RawKind::Null) => V::Null,
             (Value, RawKind::String(text)) if !is_quoted && text.starts_with('$') => {
+                if crate::expr::SelfMetric::parse(text).is_some() {
+                    return Ok(Expression(text.as_ref().into()));
+                }
                 span.ensure(token_name(&text[1..]), "invalid token reference")?;
                 return Ok(Token(text.as_ref().into()));
             }

@@ -45,6 +45,8 @@ pub enum StoreError {
     InvalidPath(PathId),
     #[error("computed paths contain a dependency cycle")]
     Cycle,
+    #[error("computed path {0:?} reads node-local layout metrics")]
+    NodeLocalLayout(PathId),
     #[error("path {0:?} conflicts with an active extern contract")]
     Extern(PathId),
 }
@@ -124,7 +126,7 @@ data_records! {
         pub derived_evaluated: usize, pub bindings_evaluated: usize, pub bindings_patched: usize,
     }
     // Selector work records match changes relative to the last evaluation or seed.
-    [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Unchanged, }
+    [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Layout, Unchanged, }
     [Default] struct NodeSubscriptions {
         bindings: SmallVec<[BindingId; 2]>, owner: MountToken, max_string_bytes: Option<usize>,
     }
@@ -146,6 +148,11 @@ data_records! {
     [Default] struct Subscriptions {
         paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: FxHashMap<MountToken, Vec<BindingId>>,
         selected_before: FxHashMap<PathId, Option<ValueKey>>,
+        layout: FxHashMap<MountToken, SparseSecondaryMap<NodeId, LayoutSample>>,
+    }
+    [Default] struct LayoutSample {
+        settled_revision: u64, feedback_revision: u64, metrics: [f32; 4],
+        delivered: SmallVec<[(SmolStr, u8); 2]>,
     }
     [Clone, Default] struct Environment {
         locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>, latest_input: [u64; 2],
@@ -230,7 +237,7 @@ struct Journal {
     projected: FxHashSet<PathId>,
 }
 new_key_type! { struct BindingId; }
-use Refresh::{Forced, Toggle, Unchanged};
+use Refresh::{Forced, Layout, Toggle, Unchanged};
 type BindingInput<E = BindingExpr> = (SmolStr, E, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
 
@@ -277,6 +284,9 @@ impl BindingExpr {
             };
             direct.into_iter().chain(compiled.into_iter().flatten())
         };
+        pub(crate) fn self_metrics(&self) -> u8 = match self {
+            Self::Direct(_) => 0, Self::Expr(expr) => expr.self_metrics(),
+        };
         fn selector(&self) -> Option<(PathId, ValueKey)> = match self {
             Self::Direct(_) => None, Self::Expr(expr) => expr.selector(),
         };
@@ -308,16 +318,16 @@ impl TreeSubscriptions {
     accessors! {
         fn new(tree: &UiTree) -> Self = Self { nodes: SparseSecondaryMap::new(), subs: Subscriptions::default(), removed: tree.removal_cursor() };
         fn unsubscribe(&mut self, node: NodeId) -> () = {
-            if let Some(links) = self.nodes.remove(node) { self.subs.remove_node_bindings(links); }
+            if let Some(links) = self.nodes.remove(node) { self.subs.remove_node_bindings(node, links); }
         };
         fn prune(&mut self, tree: &UiTree) -> () = {
             match tree.drain_removals(&mut self.removed) {
                 Ok(removed) => for node in removed {
-                    if let Some(links) = self.nodes.remove(node) { self.subs.remove_node_bindings(links); }
+                    if let Some(links) = self.nodes.remove(node) { self.subs.remove_node_bindings(node, links); }
                 },
                 Err(_) => self.nodes.retain(|node, links| {
                     let live = tree.kind(node).is_some();
-                    if !live { self.subs.remove_node_bindings(mem::take(links)); }
+                    if !live { self.subs.remove_node_bindings(node, mem::take(links)); }
                     live
                 }),
             }
@@ -358,10 +368,42 @@ impl Binding {
             Unchanged
         });
         *pending = match (*pending, refresh) {
-            (Forced, _) | (_, Forced) => Forced,
-            (Toggle, Toggle) | (Unchanged, Unchanged) => Unchanged,
-            _ => Toggle,
+            (Forced, _) | (_, Forced) | (Layout, Toggle) | (Toggle, Layout) => Forced,
+            (Toggle, Toggle) => Unchanged,
+            (Layout, Layout) => Layout,
+            (Unchanged, next) | (next, Unchanged) => next,
         };
+    }
+}
+impl LayoutSample {
+    fn changed_metrics(&self, metrics: [f32; 4]) -> u8 {
+        metrics
+            .iter()
+            .zip(self.metrics)
+            .enumerate()
+            .fold(0, |mask, (index, (next, old))| {
+                mask | (u8::from(*next != old) << index)
+            })
+    }
+
+    fn unread(&self, binding: &Binding, revision: u64, changed: u8) -> u8 {
+        let delivered = if self.feedback_revision == revision {
+            self.delivered
+                .iter()
+                .find(|(prop, _)| *prop == binding.prop)
+                .map_or(0, |(_, bits)| *bits)
+        } else {
+            0
+        };
+        binding.expr.self_metrics() & changed & !delivered
+    }
+
+    fn deliver(&mut self, prop: &SmolStr, bits: u8) {
+        if let Some((_, delivered)) = self.delivered.iter_mut().find(|(name, _)| name == prop) {
+            *delivered |= bits;
+        } else {
+            self.delivered.push((prop.clone(), bits));
+        }
     }
 }
 impl Subscriptions {
@@ -428,7 +470,72 @@ impl Subscriptions {
             Some(id)
         };
     }
-    fn remove_node_bindings(&mut self, links: NodeSubscriptions) {
+    fn track_layout(&mut self, node: NodeId, links: &NodeSubscriptions) {
+        if links
+            .bindings
+            .iter()
+            .any(|&id| self.bindings[id].expr.self_metrics() != 0)
+        {
+            self.layout
+                .entry(links.owner)
+                .or_default()
+                .entry(node)
+                .expect("live binding node")
+                .or_default();
+        } else {
+            self.remove_layout(node, links.owner);
+        }
+    }
+
+    fn remove_layout(&mut self, node: NodeId, owner: MountToken) {
+        if let Some(samples) = self.layout.get_mut(&owner) {
+            samples.remove(node);
+            if samples.is_empty() {
+                self.layout.remove(&owner);
+            }
+        }
+    }
+
+    fn poll_layout(
+        &mut self,
+        tree: &UiTree,
+        nodes: &SparseSecondaryMap<NodeId, NodeSubscriptions>,
+        owner: Option<MountToken>,
+    ) {
+        let settled_revision = tree.settled_layout_revision();
+        let feedback_revision = tree.layout_feedback_revision();
+        for (mount, samples) in &mut self.layout {
+            if owner.is_some_and(|owner| owner != *mount) {
+                continue;
+            }
+            for (node, sample) in samples {
+                if sample.settled_revision == settled_revision {
+                    continue;
+                }
+                sample.settled_revision = settled_revision;
+                let metrics = tree.layout_metrics(node);
+                let changed = sample.changed_metrics(metrics);
+                sample.metrics = metrics;
+                if sample.feedback_revision != feedback_revision {
+                    sample.feedback_revision = feedback_revision;
+                    sample.delivered.clear();
+                }
+                if changed != 0 {
+                    for &id in &nodes[node].bindings {
+                        let binding = &mut self.bindings[id];
+                        let unread = sample.unread(binding, feedback_revision, changed);
+                        if unread != 0 {
+                            sample.deliver(&binding.prop, unread);
+                            binding.enqueue(id, &mut self.work, Layout);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_node_bindings(&mut self, node: NodeId, links: NodeSubscriptions) {
+        self.remove_layout(node, links.owner);
         for id in links.bindings {
             self.remove_binding(id);
         }
@@ -503,6 +610,30 @@ impl fmt::Debug for DataStore {
     }
 }
 impl DataStore {
+    /// Reports whether a settled layout can refresh a binding on the given surface.
+    pub fn has_pending_layout_feedback(&self, tree: &UiTree, surface: NodeId) -> bool {
+        let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get(&tree.id()) else {
+            return false;
+        };
+        let settled = tree.settled_layout_revision();
+        let revision = tree.layout_feedback_revision();
+        subs.layout.values().any(|samples| {
+            samples.iter().any(|(node, sample)| {
+                if sample.settled_revision == settled {
+                    return false;
+                }
+                let changed = sample.changed_metrics(tree.layout_metrics(node));
+                changed != 0
+                    && tree.interaction_root(node) == surface
+                    && nodes[node].bindings.iter().any(|&id| {
+                        let binding = &subs.bindings[id];
+                        sample.unread(binding, revision, changed) != 0
+                            && binding_can_run(tree, binding, &self.mounts)
+                    })
+            })
+        })
+    }
+
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
 
     /// Publishes changed values to this surface's pre-interned reactive paths.
@@ -735,7 +866,22 @@ impl DataStore {
         pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             self.state.eval(expr, &mut self.scratch, None, max_bytes);
         pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
-            self.state.eval_binding(expr, &mut self.scratch, None, max_bytes);
+            self.evaluate_node_binding(expr, (max_bytes, [0.0; 4]));
+        pub(crate) fn evaluate_node_binding(&mut self, expr: &BindingExpr, inputs: (usize, [f32; 4])) -> Result<UiValue, fmt::Error> =
+            self.state.eval_binding(expr, &mut self.scratch, None, inputs);
+        pub(crate) fn layout_sample(&self, tree: TreeId, node: NodeId) -> [f32; 4] = {
+            self.trees.get(&tree).and_then(|tree| {
+                let owner = tree.nodes.get(node)?.owner;
+                Some(tree.subs.layout.get(&owner)?.get(node)?.metrics)
+            }).unwrap_or_default()
+        };
+        pub(crate) fn published_layout_binding(&self, tree: TreeId, node: NodeId, name: &str, expr: &BindingExpr) -> Option<&UiValue> = {
+            let tree = self.trees.get(&tree)?;
+            tree.nodes.get(node)?.bindings.iter().find_map(|&id| {
+                let binding = &tree.subs.bindings[id];
+                (binding.prop == name && binding.expr == *expr).then_some(binding.previous.as_ref()).flatten()
+            })
+        };
         pub fn path(&mut self, path: &str) -> PathId = self.path_with_origin(path, Host);
         pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
         pub fn try_key<T: UiValueCodec>(&mut self, path: &str) -> Result<PathKey<T>, StoreError> = {
@@ -1259,6 +1405,9 @@ impl DataStore {
             let mut changes = FxHashMap::default();
             for (path, replacement) in replacements {
                 let slot = self.slot(path).ok_or(StoreError::InvalidPath(path))?;
+                if replacement.as_ref().is_some_and(|computed| computed.expr.self_metrics() != 0) {
+                    return Err(StoreError::NodeLocalLayout(path));
+                }
                 if slot.computed.as_deref() == replacement.as_ref() {
                     changes.remove(&path);
                     continue;
@@ -1422,6 +1571,7 @@ impl DataStore {
                 subs.settle_binding(&expr, values);
                 links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values));
             }
+            subs.track_layout(node, links);
         };
         pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
             if localizer.is_some() || self.state.localizer.is_some() { self.state.environment.locale_revision = None; }
@@ -1551,6 +1701,9 @@ impl DataStore {
         };
         let links = entry.or_default();
         if let Some((mount, limit)) = owner {
+            if links.owner != mount {
+                subs.remove_layout(node, links.owner);
+            }
             links.owner = mount;
             links.max_string_bytes = limit;
         }
@@ -1588,6 +1741,7 @@ impl DataStore {
         for id in previous {
             subs.remove_binding(id);
         }
+        subs.track_layout(node, links);
         if links.bindings.is_empty() && links.max_string_bytes.is_none() {
             self.unsubscribe_node(tree.id(), node);
         }
@@ -1631,6 +1785,7 @@ impl DataStore {
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
             subs.settle_selection(self.state.value_slots());
+            subs.poll_layout(tree, nodes, owner);
             for &id in finished
                 .into_iter()
                 .filter_map(|node| nodes.get(node))
@@ -1657,11 +1812,15 @@ impl DataStore {
                     if !binding_can_run(tree, binding, &self.mounts) {
                         return true;
                     }
-                    binding.pending = None;
+                    let layout_feedback = binding.pending.take() == Some(Layout);
                     stats.bindings_evaluated += 1;
                     let links = nodes.get(binding.node);
                     let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
-                    let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { return false };
+                    let metrics = if binding.expr.self_metrics() != 0 {
+                        subs.layout.get(&binding.owner).and_then(|samples| samples.get(binding.node))
+                            .map_or([0.0; 4], |sample| sample.metrics)
+                    } else { [0.0; 4] };
+                    let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), (max_bytes, metrics)) else { return false };
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
                     let mount = self.mounts.get_mut(&binding.owner);
@@ -1674,14 +1833,15 @@ impl DataStore {
                     {
                         return false;
                     }
-                    let patched = mount.as_deref()
+                    let patch = |tree: &mut UiTree| mount.as_deref()
                         .and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value))
                         .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));
+                    let patched = if layout_feedback { tree.with_layout_feedback(patch) } else { patch(tree) };
                     stats.bindings_patched += usize::from(patched);
                     if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
                     if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
                         if let Some(mount) = mount {
-                            mount.changes.update_binding(binding.node, &binding.prop, &value);
+                            mount.changes.update_binding(binding.node, &binding.prop, &value, layout_feedback);
                         }
                         binding.previous = Some(value);
                     }
@@ -2378,13 +2538,13 @@ impl StoreState {
         fn value_slots(&self) -> ValueSlots<'_> = ValueSlots::interned(&self.interner, &self.values);
         fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             expr.evaluate_limited(self.value_slots(), self.localizer.as_deref(), scratch, previous, max_bytes);
-        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> = match expr {
+        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, [f32; 4])) -> Result<UiValue, fmt::Error> = match expr {
             BindingExpr::Direct(path) => {
                 let value = value_at(self.value_slots(), *path);
                 if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }
                 Ok(value.clone())
             }
-            BindingExpr::Expr(expr) => self.eval(expr, scratch, previous, max_bytes),
+            BindingExpr::Expr(expr) => expr.evaluate_with_metrics(self.value_slots(), self.localizer.as_deref(), scratch, previous, (max_bytes, metrics)),
         };
     }
 }

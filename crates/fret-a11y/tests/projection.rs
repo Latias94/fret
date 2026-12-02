@@ -92,6 +92,66 @@ fn box_node(tree: &mut UiTree, parent: Option<NodeId>) -> NodeId {
 }
 
 #[test]
+fn sticky_offsets_reach_the_accesskit_consumer_on_scroll_without_layout() {
+    let mut tree = UiTree::new();
+    let fixed = |height| {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(height);
+            style.flex_shrink = 0.0;
+        })
+    };
+    let root = tree.spawn(
+        NodeKind::Box,
+        fixed(60.0).with(|style| {
+            style.overflow_y = Overflow::Scroll;
+            style.flex_direction = fret_core::layout::FlexDirection::Column;
+        }),
+    );
+    tree.spawn_child(root, NodeKind::Box, fixed(25.0)).unwrap();
+    let header = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            fixed(20.0).with(|style| {
+                style.position = Position::Sticky;
+                style.inset.top = Length::Px(3.0);
+            }),
+        )
+        .unwrap();
+    tree.node_mut(header)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(R::Button)))
+        .unwrap();
+    let content = tree.spawn_child(root, NodeKind::Box, fixed(200.0)).unwrap();
+    let pass = || LayoutPass::new(ViewportMetrics::new([100.0, 60.0]));
+    tree.layout(pass());
+    let mut projection = Projection::new(TreeId::ROOT);
+    projection.target.scale = 1.0;
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    assert!(tree.set_scroll_offset(root, [0.0, 46.0]));
+    assert!(!tree.needs_layout(&pass()));
+    let delta = projection.update(&mut tree, root);
+    assert!(delta.nodes.iter().any(|(id, _)| *id == access_id(header)));
+    assert!(delta.nodes.iter().all(|(id, _)| *id != access_id(content)));
+    consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    let bounds = consumer
+        .state()
+        .node_by_tree_local_id(access_id(header), TreeId::ROOT)
+        .unwrap()
+        .bounding_box()
+        .unwrap();
+    assert_eq!(
+        tree.visual_bounds(header),
+        Some(Rect::new(0.0, 3.0, 100.0, 20.0))
+    );
+    assert_eq!(
+        (bounds.x0, bounds.y0, bounds.x1, bounds.y1),
+        (0.0, 3.0, 100.0, 23.0)
+    );
+}
+
+#[test]
 fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
     let mut tree = UiTree::new();
     let root = box_node(&mut tree, None);

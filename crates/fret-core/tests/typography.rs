@@ -769,6 +769,40 @@ fn multiline_editor_still_paints_and_positions_the_caret_in_full_text() {
 }
 
 #[test]
+fn clip_reveal_keeps_wrapped_glyph_positions_and_clips_the_revealed_axis() {
+    let mut cache = font_cache(AHEM);
+    let mut tree = UiTree::new();
+    let node = text_node(&mut tree, "AAAA AAAA AAAA", 160.0);
+    let mut paint = PaintCache::new();
+    let mut draw = DrawList::new();
+    solve(&mut tree, &mut cache);
+    extract_draw_list(&tree, node, &mut cache, &mut paint, 1.0, &mut draw);
+    let positions = |draw: &DrawList| {
+        draw.glyphs()
+            .iter()
+            .map(|glyph| [glyph.x, glyph.y])
+            .collect::<Vec<_>>()
+    };
+    let expanded = positions(&draw);
+    assert!(expanded.iter().any(|[x, _]| *x >= 80.0));
+    assert!(expanded.iter().any(|[_, y]| *y > expanded[0][1]));
+
+    assert!(
+        tree.node_mut(node)
+            .unwrap()
+            .apply_property("reveal-width", &UiValue::F64(0.5))
+    );
+    solve(&mut tree, &mut cache);
+    extract_draw_list(&tree, node, &mut cache, &mut paint, 1.0, &mut draw);
+    assert_eq!(tree.bounds(node).unwrap().width, 80.0);
+    assert_eq!(positions(&draw), expanded);
+    assert!(
+        matches!(draw.commands().first(), Some(DrawCmd::PushClip(fret_render::ClipShape::Box(clip)))
+        if clip.resolve(None).contains([79.0, 100.0]) && !clip.resolve(None).contains([81.0, 10.0]))
+    );
+}
+
+#[test]
 fn single_line_display_text_self_clips_with_or_without_ellipsis() {
     use fret_core::text::TextOverflow;
     use fret_render::{BorderWidths, ClipShape};

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use slotmap::{SecondaryMap, SparseSecondaryMap};
 use taffy::geometry::Point;
 use taffy::prelude::{Style, auto, length};
-use taffy::style::{Contain, Dimension, LengthPercentage, LengthPercentageAuto};
+use taffy::style::{CalcHandle, Contain, Dimension, LengthPercentage, LengthPercentageAuto};
 use taffy::{MaybeResolve, compute_leaf_layout, compute_root_layout};
 
 pub use taffy::geometry::{Rect as Edges, Size};
@@ -24,8 +24,10 @@ use crate::text::{
 use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
 use crate::{SurfaceMapping, behaviors::PlacementConstraints};
 
-/// A grid track size or repeated track definition.
+pub use calc::{CalcId, CalcLengths};
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
+pub use taffy::geometry::Line;
+pub use taffy::style::{AlignContent, GridAutoFlow, GridPlacement, JustifyItems, JustifySelf};
 
 /// Resolved CSS boxes in surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,27 +44,37 @@ impl BoxModel {
     }
 }
 
+mod calc;
+use calc::LengthContext;
 mod grid;
-pub(crate) use grid::parse_grid_tracks;
+pub(crate) use grid::{parse_auto_tracks, parse_grid_placement, parse_grid_tracks};
+mod presentation;
 pub(crate) mod scroll;
 mod solve;
 use solve::{
-    Children, LayoutCaches, LayoutNode, PostState, ResolvedStyles, Solve, StyleLease, cap_sizes,
-    children_of, has_enclosing_solve, taffy_id,
+    Children, LayoutCaches, LayoutNode, PostState, ResolvedStyles, RevealBox, Solve, StyleLease,
+    cap_sizes, children_of, has_enclosing_solve, taffy_id,
 };
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Positions a node relative to its parent or the viewport for a root.
-    pub enum Position { #[default] Relative, Absolute, }
+    pub enum Position { #[default] Relative, Absolute, Sticky, }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Whether an exhausted scroll view passes motion to outer scroll views.
     pub enum OverscrollBehavior { #[default] Auto, Contain }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Controls scroll availability and whether the layout reserves scrollbar space.
+    pub enum ScrollMode { #[default] Auto, Always, Never, Reserve }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Controls preservation of the visible content when a scroll view relayouts.
+    pub enum OverflowAnchor { #[default] Auto, None }
     #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
     /// A logical length. `Percent` and viewport-relative units use CSS percentages.
     pub enum Length {
         #[default] Auto,
         Px(f32), Percent(f32), Vw(f32), Vh(f32), Vmin(f32), Vmax(f32), Rem(f32), SafeInset(SafeEdge, f32),
+        MinContent, MaxContent, Calc(CalcId),
     }
     #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SafeEdge { Top, Right, Bottom, Left, InlineStart, InlineEnd, }
@@ -98,7 +110,13 @@ pub enum RootSizing {
 }
 
 impl RootSizing {
-    fn apply(self, style: &mut Style, viewport: ViewportMetrics, embedded: bool) -> UnitFlags {
+    fn apply(
+        self,
+        style: &mut Style,
+        viewport: ViewportMetrics,
+        embedded: bool,
+        calc: impl Fn(CalcHandle, f32) -> f32,
+    ) -> UnitFlags {
         let basis = match self {
             Self::IntrinsicCrossFill { axis } => {
                 if horizontal(axis) {
@@ -118,7 +136,7 @@ impl RootSizing {
             }
             Self::Intrinsic { max } if embedded => {
                 let caps = intrinsic_caps(max);
-                (style.min_size, style.max_size) = cap_sizes(style, caps);
+                (style.min_size, style.max_size) = cap_sizes(style, caps, &calc);
                 // An intrinsic child keeps its measured size even in a stretching parent.
                 if style.align_self.is_none_or(|a| a == AlignSelf::STRETCH) {
                     style.align_self = Some(AlignSelf::START);
@@ -132,13 +150,20 @@ impl RootSizing {
         };
         // Resolve the embedded root's dimensions before Taffy places it in the parent.
         style.size = style.size.zip_map(basis, |dimension, available| {
-            dimension
-                .maybe_resolve(available, |_, _| 0.0)
-                .map_or_else(Dimension::auto, Dimension::length)
+            dimension.maybe_resolve(available, &calc).map_or_else(
+                || {
+                    if dimension.is_sizing_keyword() {
+                        dimension
+                    } else {
+                        Dimension::auto()
+                    }
+                },
+                Dimension::length,
+            )
         });
         let resolve_limit = |limit: LengthPercentageAuto, available: Option<f32>| {
             limit
-                .maybe_resolve(available, |_, _| 0.0)
+                .maybe_resolve(available, &calc)
                 .map_or_else(LengthPercentageAuto::auto, LengthPercentageAuto::length)
         };
         style.min_size = style.min_size.zip_map(basis, resolve_limit);
@@ -256,8 +281,7 @@ impl UiTree {
             .unwrap_or_else(|| ViewportMetrics::new([0.0, 0.0]));
         let units = Cell::default();
         let resolve = |edge: Length, extent| {
-            edge.to_taffy((viewport, direction, &units), LengthPercentageAuto::auto())
-                .resolve_to_option(extent, |_, _| 0.0)
+            self.resolve_length(id, edge, viewport, direction, &units, extent)
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .unwrap_or(0.0)
         };
@@ -274,6 +298,30 @@ impl UiTree {
             bottom: resolve(bottom, size.height),
         }
     }
+
+    fn resolve_length(
+        &self,
+        id: NodeId,
+        edge: Length,
+        viewport: ViewportMetrics,
+        direction: Direction,
+        units: &Cell<UnitFlags>,
+        basis: f32,
+    ) -> Option<f32> {
+        if let Length::Calc(calc) = edge {
+            return Some(self.styles.calcs.get(id)?.resolve(calc, viewport, basis));
+        }
+        edge.to_taffy(
+            LengthContext {
+                viewport,
+                direction,
+                units,
+                calcs: None,
+            },
+            LengthPercentageAuto::auto(),
+        )
+        .resolve_to_option(basis, |_, _| 0.0)
+    }
 }
 
 bitflags! {
@@ -289,7 +337,7 @@ bitflags! {
 impl Length {
     pub(crate) fn is_finite(self) -> bool {
         match self {
-            Self::Auto => true,
+            Self::Auto | Self::MinContent | Self::MaxContent | Self::Calc(_) => true,
             Self::Px(value)
             | Self::Percent(value)
             | Self::Vw(value)
@@ -302,22 +350,28 @@ impl Length {
     }
 
     fn absolute(self) -> bool {
-        !matches!(self, Self::Auto | Self::Percent(_)) && self.is_finite()
+        !matches!(
+            self,
+            Self::Auto | Self::Percent(_) | Self::MinContent | Self::MaxContent | Self::Calc(_)
+        ) && self.is_finite()
     }
 
-    fn to_taffy<T: From<LengthPercentage>>(
-        self,
-        (view, direction, units): (ViewportMetrics, Direction, &Cell<UnitFlags>),
-        automatic: T,
-    ) -> T {
+    fn to_taffy<T: From<LengthPercentage>>(self, context: LengthContext<'_>, automatic: T) -> T {
         use Direction::{Ltr, Rtl};
         use SafeEdge::*;
         if !self.is_finite() {
             return automatic;
         }
+        let LengthContext {
+            viewport: view,
+            direction,
+            units,
+            ..
+        } = context;
         let [width, height] = view.size;
         let (px, flags) = match self {
-            Self::Auto => return automatic,
+            Self::Auto | Self::MinContent | Self::MaxContent => return automatic,
+            Self::Calc(id) => return context.calc(id).into(),
             Self::Px(px) => return LengthPercentage::length(px).into(),
             Self::Percent(percent) => return LengthPercentage::percent(percent / 100.0).into(),
             Self::Vw(part) => (width * (part / 100.0), UnitFlags::VIEWPORT),
@@ -340,6 +394,14 @@ impl Length {
             LengthPercentage::length(px).into()
         } else {
             automatic
+        }
+    }
+
+    fn dimension(self, context: LengthContext<'_>) -> Dimension {
+        match self {
+            Self::MinContent => Dimension::min_content(),
+            Self::MaxContent => Dimension::max_content(),
+            _ => self.to_taffy(context, Dimension::auto()),
         }
     }
 }
@@ -380,14 +442,20 @@ impl StyleColumns {
         let layout = &self.layout[id];
         let flags = &self.flags[id];
         let units = Cell::default();
-        let context = (viewport, direction, &units);
+        let context = LengthContext {
+            viewport,
+            direction,
+            units: &units,
+            calcs: self.calcs.get(id).map(|table| (id, table)),
+        };
         let percentage = |value: Length| value.to_taffy(context, length(0.0));
         let length_auto = |value: Length| value.to_taffy(context, LengthPercentageAuto::auto());
         let size = Size {
-            width: length_auto(layout.width),
-            height: length_auto(layout.height),
+            width: layout.width.dimension(context),
+            height: layout.height.dimension(context),
         };
         let contain = if flags.clip_axes() == [true; 2]
+            && self.reveal(id) == [None; 2]
             && layout.width.absolute()
             && layout.height.absolute()
         {
@@ -400,12 +468,15 @@ impl StyleColumns {
         };
         let min_size = limits(layout.min_width, layout.min_height);
         let max_size = limits(layout.max_width, layout.max_height);
+        let scroll_mode = self.scroll_modes.get(id).copied().unwrap_or_default();
         let overflow = Point {
             x: flags.overflow_x,
             y: flags.overflow_y,
         }
         .map(|overflow| {
-            if flags.clip_children() && overflow == Overflow::Visible {
+            if flags.clip_children() && overflow == Overflow::Visible
+                || scroll_mode == ScrollMode::Never && overflow == Overflow::Scroll
+            {
                 Overflow::Hidden
             } else {
                 overflow
@@ -416,12 +487,14 @@ impl StyleColumns {
         };
         let tracks =
             |tracks: &[GridTrack]| tracks.iter().map(|track| track.resolve(context)).collect();
+        let auto_tracks =
+            |tracks: &[TrackSize]| tracks.iter().map(|track| track.resolve(context)).collect();
         let grid = self.grid.get(id);
         let [padding_order, margin_order, inset_order, _] =
             self.edge_precedence.get(id).copied().unwrap_or_default();
         let [left, right, top, bottom] = self.layout_border(id, direction).sanitized().0;
         let style = Style {
-            size: size.map(Dimension::from),
+            size,
             direction,
             min_size,
             max_size,
@@ -432,28 +505,51 @@ impl StyleColumns {
                 .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
             contain,
             overflow,
+            scrollbar_width: if matches!(scroll_mode, ScrollMode::Always | ScrollMode::Reserve) {
+                12.0
+            } else {
+                0.0
+            },
             display: flags.display,
             flex_direction: layout.flex_direction,
             flex_wrap: layout.flex_wrap,
             flex_grow: layout.flex_grow,
             flex_shrink: layout.flex_shrink,
-            grid_template_rows: grid.map_or_else(Vec::new, |grid| tracks(&grid.grid_template_rows)),
-            grid_template_columns: grid
-                .map_or_else(Vec::new, |grid| tracks(&grid.grid_template_columns)),
-            align_items: layout.align_items,
-            align_self: layout.align_self,
-            justify_content: layout.justify_content,
-            position: match layout.position {
-                Position::Relative => taffy::Position::Relative,
-                Position::Absolute => taffy::Position::Absolute,
-            },
-            inset: self
-                .inset
+            flex_basis: self
+                .flex_bases
                 .get(id)
                 .copied()
                 .unwrap_or_default()
-                .physical(direction, inset_order)
-                .map(length_auto),
+                .dimension(context),
+            grid_template_rows: grid.map_or_else(Vec::new, |grid| tracks(&grid.grid_template_rows)),
+            grid_template_columns: grid
+                .map_or_else(Vec::new, |grid| tracks(&grid.grid_template_columns)),
+            grid_auto_rows: grid.map_or_else(Vec::new, |grid| auto_tracks(&grid.grid_auto_rows)),
+            grid_auto_columns: grid
+                .map_or_else(Vec::new, |grid| auto_tracks(&grid.grid_auto_columns)),
+            grid_auto_flow: self.grid_auto_flows.get(id).copied().unwrap_or_default(),
+            grid_row: self.grid_rows.get(id).cloned().unwrap_or_default(),
+            grid_column: self.grid_columns.get(id).cloned().unwrap_or_default(),
+            align_items: layout.align_items,
+            align_self: layout.align_self,
+            align_content: self.align_contents.get(id).copied().unwrap_or_default(),
+            justify_content: layout.justify_content,
+            justify_items: self.justify_items.get(id).copied().unwrap_or_default(),
+            justify_self: self.justify_selfs.get(id).copied(),
+            position: match layout.position {
+                Position::Relative | Position::Sticky => taffy::Position::Relative,
+                Position::Absolute => taffy::Position::Absolute,
+            },
+            inset: if layout.position == Position::Sticky {
+                Style::<String>::DEFAULT.inset
+            } else {
+                self.inset
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default()
+                    .physical(direction, inset_order)
+                    .map(length_auto)
+            },
             padding: self
                 .padding
                 .get(id)
@@ -497,17 +593,29 @@ pub(crate) struct LayoutState {
     caches: LayoutCaches,
     styles: StyleLease,
     roots: FxHashSet<NodeId>,
-    // True means the pending node also needs a style sync.
-    pending: FxHashMap<NodeId, bool>,
+    pending: FxHashMap<NodeId, PendingLayout>,
     default_surface: SurfaceLayout,
     surfaces: SparseSecondaryMap<NodeId, SurfaceLayout>,
     root_sizing: SparseSecondaryMap<NodeId, RootSizing>,
+    reveal_natural_boxes: SparseSecondaryMap<NodeId, RevealBox>,
+    sticky_nodes: SparseSecondaryMap<NodeId, [f32; 2]>,
+    resize_observers: SparseSecondaryMap<NodeId, Option<Rect>>,
+    resized_nodes: Vec<(NodeId, Rect)>,
+    applying_feedback: bool,
+    feedback_revision: u64,
+    settled_revision: u64,
     relative: FxHashMap<NodeId, UnitFlags>,
     root_direction: Direction,
     stack: Vec<NodeId>,
     changed: Vec<NodeId>,
     solve_roots: FxHashSet<NodeId>,
     measures: FxHashMap<MeasureKey, LeafMeasurement>,
+}
+
+#[derive(Debug, Default)]
+struct PendingLayout {
+    style: bool,
+    external: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -567,7 +675,9 @@ impl LayoutState {
         pub(crate) fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
             if flags.contains(DirtyFlags::LAYOUT) {
-                *self.pending.entry(id).or_default() |= flags.contains(DirtyFlags::STYLE);
+                let pending = self.pending.entry(id).or_default();
+                pending.style |= flags.contains(DirtyFlags::STYLE);
+                pending.external |= !self.applying_feedback;
             }
         };
         pub(crate) fn scroll_limit(&self, id: NodeId, bounds: Rect) -> Option<[f32; 2]> = {
@@ -650,9 +760,16 @@ impl LayoutState {
         self.relative.remove(&id);
         self.retire_surface(id);
         self.root_sizing.remove(id);
+        self.reveal_natural_boxes.remove(id);
+        self.sticky_nodes.remove(id);
+        if self.resize_observers.remove(id).is_some() {
+            self.resized_nodes.retain(|(node, _)| *node != id);
+        }
     }
 
     pub(crate) fn reparent(&mut self, child: NodeId, parent: Option<NodeId>) {
+        let crosses_surface = !self.relative.is_empty()
+            && self.root_of(child) != parent.map_or(child, |id| self.root_of(id));
         let old = std::mem::replace(&mut self.nodes[child].parent, parent);
         if let Some(old) = old {
             self.detach_child(old, child);
@@ -663,6 +780,15 @@ impl LayoutState {
             self.roots.remove(&child);
         } else {
             self.roots.insert(child);
+        }
+        if crosses_surface {
+            let mut stack: smallvec::SmallVec<[NodeId; 16]> = smallvec::smallvec![child];
+            while let Some(id) = stack.pop() {
+                if self.relative.contains_key(&id) {
+                    self.invalidate(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+                }
+                stack.extend_from_slice(children_of(&self.children, id));
+            }
         }
     }
 
@@ -722,7 +848,7 @@ impl LayoutState {
             for (&node, &units) in &self.relative {
                 let changed = units & changed_units;
                 if !changed.is_empty() && scope.includes(&self.nodes, node) {
-                    *self.pending.entry(node).or_default() |= changed != UnitFlags::TEXT_REM;
+                    self.pending.entry(node).or_default().style |= changed != UnitFlags::TEXT_REM;
                 }
             }
         }
@@ -734,17 +860,15 @@ impl LayoutState {
                 .filter(|(_, entry)| entry.style != Default::default())
             {
                 entry.style = Default::default();
-                self.pending.insert(id, true);
+                self.pending.entry(id).or_default().style = true;
             }
         }
         let stack = &mut self.stack;
         stack.clear();
         let pending = &mut self.pending;
-        stack.extend(
-            pending.iter().filter_map(|(&node, &style)| {
-                (style && scope.includes(nodes, node)).then_some(node)
-            }),
-        );
+        stack.extend(pending.iter().filter_map(|(&node, work)| {
+            (work.style && scope.includes(nodes, node)).then_some(node)
+        }));
         self.root_direction = root_direction;
         if previous.direction != root_direction {
             stack.extend(
@@ -762,25 +886,34 @@ impl LayoutState {
                 .resolve(inherited.unwrap_or(root_direction));
             if previous != Some(direction) {
                 nodes[node].direction = Some(direction);
-                pending.insert(node, true);
+                pending.entry(node).or_default().style = true;
                 stack.extend_from_slice(children_of(&self.children, node));
             }
         }
         let solve_roots = &mut self.solve_roots;
         solve_roots.clear();
         let resize = changed_units.contains(UnitFlags::VIEWPORT);
-        for (&node, &style_dirty) in &*pending {
+        for (&node, work) in &*pending {
             if !scope.includes(nodes, node) {
                 continue;
             }
-            let mut units = if style_dirty {
+            let mut units = if work.style {
                 let entry = &mut nodes[node];
                 let direction = entry.direction.unwrap_or(root_direction);
                 let (mut style, mut units) = styles.to_taffy(node, direction, viewport);
+                resolved.sync_calc_view(node, styles.calcs.contains_key(node), viewport);
                 if let Some(&sizing) = self.root_sizing.get(node) {
-                    units |= sizing.apply(&mut style, viewport, entry.parent.is_some());
+                    units |= sizing.apply(
+                        &mut style,
+                        viewport,
+                        entry.parent.is_some(),
+                        |handle, basis| resolved.calc(&styles.calcs, handle, basis),
+                    );
                 }
                 entry.style = resolved.sync(node, entry.style, style);
+                if styles.reveal(node) == [None; 2] {
+                    resolved.remove_reveal(node);
+                }
                 self.caches.contained.remove(node);
                 units
             } else {
@@ -802,13 +935,28 @@ impl LayoutState {
                 // A changed boundary style needs its parent to place the new outer box.
                 let is_boundary = || {
                     self.caches.contained.contains_key(node)
-                        && pending.get(&node) != Some(&true)
+                        && !pending.get(&node).is_some_and(|work| work.style)
                         && nodes[node].measured.size != Size::ZERO
                 };
                 if schedule && (next.is_none() || is_boundary()) {
                     solve_roots.insert(node);
                     schedule = false;
                 }
+            }
+        }
+        let reveal_nodes = styles.reveal_widths.keys().chain(
+            styles
+                .reveal_heights
+                .keys()
+                .filter(|&id| !styles.reveal_widths.contains_key(id)),
+        );
+        for id in reveal_nodes.filter(|&id| scope.includes(nodes, id)) {
+            let parent_axis = nodes[id]
+                .parent
+                .filter(|&parent| styles.flags[parent].display == Display::Flex)
+                .map(|parent| horizontal(styles.layout[parent].flex_direction));
+            if resolved.sync_reveal(id, nodes[id].style, styles.reveal(id), parent_axis) {
+                self.caches.clear(id);
             }
         }
         resize
@@ -902,7 +1050,10 @@ impl UiTree {
     ) -> (Rect, ResolvedTextStyle<'_>) {
         let state = &self.layout;
         let layout = state.nodes[id].measured;
-        let bounds = inset_rect(outer, layout.padding + layout.border);
+        let outer = state.reveal_natural_boxes.get(id).map_or(outer, |natural| {
+            Rect::new(outer.x, outer.y, natural.size.width, natural.size.height)
+        });
+        let bounds = inset_rect(outer, layout.padding + self.viewport_insets(id));
         let style = TextStyle::defaulted(self.text_style(id)).resolve(
             state.direction(id),
             self.root_locale.as_ref(),
@@ -914,7 +1065,10 @@ impl UiTree {
     /// Content box in layout coordinates before visual transforms and scrolling.
     pub fn content_bounds(&self, id: NodeId) -> Option<Rect> {
         let layout = self.layout.nodes.get(id)?.measured;
-        Some(inset_rect(self.bounds(id)?, layout.padding + layout.border))
+        Some(inset_rect(
+            self.bounds(id)?,
+            layout.padding + self.viewport_insets(id),
+        ))
     }
 
     pub(crate) fn text_content_clip(
@@ -924,7 +1078,7 @@ impl UiTree {
         axes: [bool; 2],
     ) -> Option<fret_render::ClipBox> {
         let layout = self.layout.nodes.get(id)?.measured;
-        let content = layout.padding + layout.border;
+        let content = layout.padding + self.viewport_insets(id);
         let border = self
             .styles
             .painted_border(id, self.layout.direction(id))
@@ -940,7 +1094,7 @@ impl UiTree {
         let state = &self.layout;
         let layout = state.nodes.get(id)?.measured;
         let border = self.bounds(id)?;
-        let padding = inset_rect(border, layout.border);
+        let padding = inset_rect(border, self.viewport_insets(id));
         let boxes = [
             inset_rect(border, layout.margin.map(|v| -v)),
             border,
@@ -1274,6 +1428,14 @@ fn layout_surface(
         return;
     }
     let viewport_changed = previous.viewport != Some(metrics);
+    let external = viewport_changed
+        || previous.direction != tree.root_direction
+        || layout
+            .pending
+            .iter()
+            .any(|(&id, work)| work.external && scope.includes(&layout.nodes, id));
+    let anchors = tree.capture_scroll_anchors(scope);
+    let layout = &mut tree.layout;
     tree.dirty_visuals |= viewport_changed;
     let direction = tree.root_direction;
     let (mut resolved, cold) = layout.styles.checkout();
@@ -1330,6 +1492,8 @@ fn layout_surface(
     layout.measures.clear();
     layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
     let mut bounds_changed = publish_layout(tree, &mut on_layout);
+    tree.restore_scroll_anchors(anchors);
+    tree.refresh_sticky_offsets();
     if bounds_changed {
         tree.invalidate_affines();
     }
@@ -1355,6 +1519,7 @@ fn layout_surface(
                 bounds_changed = true;
                 tree.invalidate_affines();
             }
+            tree.refresh_sticky_offsets();
         }
         tree.publish_layer_fit(root, placed, constraints);
     }
@@ -1369,6 +1534,11 @@ fn layout_surface(
     if bounds_changed || viewport_changed {
         tree.invalidate_pointer_geometry();
     }
+    if external {
+        tree.layout.feedback_revision = tree.layout.feedback_revision.wrapping_add(1);
+    }
+    tree.layout.settled_revision = tree.layout.settled_revision.wrapping_add(1);
+    tree.publish_resizes(scope);
     tree.reconcile_active_pointer_hover();
     tree.track_observation(|stats| stats.layout_passes += 1);
 }
@@ -1397,6 +1567,7 @@ fn solve_layout_root(
         changed,
         root_sizing,
         measures,
+        reveal_natural_boxes,
         ..
     } = &mut tree.layout;
     let parent = nodes[root].parent;
@@ -1407,7 +1578,10 @@ fn solve_layout_root(
     });
     // Content and style stay fixed during this solve.
     measures.clear();
-    let mut leaf = |input: taffy::LayoutInput, id: NodeId, style: &Style| {
+    let mut leaf = |input: taffy::LayoutInput,
+                    id: NodeId,
+                    style: &Style,
+                    calc: &dyn Fn(CalcHandle, f32) -> f32| {
         let kind = &tree.kinds[id];
         let is_text = kind.text_content().is_some();
         let (edit, semantic) = if is_text {
@@ -1440,15 +1614,11 @@ fn solve_layout_root(
             first_line = line;
             size.map(|extent| extent.max(0.0))
         };
-        let mut output = compute_leaf_layout(input, style, |_, _| 0.0, intrinsic);
+        let mut output = compute_leaf_layout(input, style, calc, intrinsic);
         if let Some(line) = first_line {
             use taffy::ResolveOrZero;
-            let edges = style
-                .padding
-                .resolve_or_zero(input.parent_size.width, |_, _| 0.0)
-                + style
-                    .border
-                    .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+            let edges = style.padding.resolve_or_zero(input.parent_size.width, calc)
+                + style.border.resolve_or_zero(input.parent_size.width, calc);
             let content = inset_rect(
                 Rect::new(0.0, 0.0, output.size.width, output.size.height),
                 edges,
@@ -1499,6 +1669,7 @@ fn solve_layout_root(
         nodes[root].style,
         capped,
         placement.and_then(|fit| fit.width),
+        &tree.styles.calcs,
     ) {
         caches.clear(root);
     }
@@ -1511,6 +1682,9 @@ fn solve_layout_root(
         popup,
         kinds: &tree.kinds,
         flags: &tree.styles.flags,
+        layout_calcs: &tree.styles.calcs,
+        natural_node: None,
+        natural_boxes: reveal_natural_boxes,
         caches,
         changed,
         measure: &mut leaf,

@@ -28,7 +28,7 @@ pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use reconcile::{
     MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
-pub(crate) use style::{coerce_kind, valid_compositing_binding};
+pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 
 pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
     style::selector_variants(selector)

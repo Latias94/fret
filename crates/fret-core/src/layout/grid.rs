@@ -1,14 +1,13 @@
-use std::cell::Cell;
-
-use taffy::prelude::TaffyFitContent;
+use taffy::geometry::Line;
+use taffy::prelude::{TaffyFitContent, TaffyGridLine};
 use taffy::style::{
-    GridTemplateComponent, GridTemplateRepetition, LengthPercentage, MaxTrackSizingFunction,
-    MinTrackSizingFunction, TrackSizingFunction,
+    GridPlacement, GridTemplateComponent, GridTemplateRepetition, LengthPercentage,
+    MaxTrackSizingFunction, MinTrackSizingFunction, TrackSizingFunction,
 };
 
 use crate::UiValue;
 
-use super::{Direction, Length, UnitFlags, ViewportMetrics};
+use super::{CalcLengths, Length, LengthContext, calc::numeric_length};
 
 pub use taffy::style::RepetitionCount;
 
@@ -50,8 +49,6 @@ pub enum GridTrack {
     },
 }
 
-type Context<'a> = (ViewportMetrics, Direction, &'a Cell<UnitFlags>);
-
 impl GridTrack {
     pub const fn length(length: Length) -> Self {
         Self::Single(TrackSize {
@@ -67,7 +64,7 @@ impl GridTrack {
         })
     }
 
-    pub(super) fn resolve(&self, context: Context<'_>) -> GridTemplateComponent<String> {
+    pub(super) fn resolve(&self, context: LengthContext<'_>) -> GridTemplateComponent<String> {
         match self {
             Self::Single(track) => GridTemplateComponent::Single(track.resolve(context)),
             Self::Repeat {
@@ -85,19 +82,26 @@ impl GridTrack {
             }),
         }
     }
+
+    pub(crate) fn track_sizes(&self) -> &[TrackSize] {
+        match self {
+            Self::Single(track) => std::slice::from_ref(track),
+            Self::Repeat { tracks, .. } => tracks,
+        }
+    }
 }
 
 impl TrackSize {
-    fn resolve(self, context: Context<'_>) -> TrackSizingFunction {
+    pub(super) fn resolve(self, context: LengthContext<'_>) -> TrackSizingFunction {
         use GridMax as Max;
         use GridMin as Min;
         let min = match self.min {
-            Min::Length(value) => value.to_taffy(context, MinTrackSizingFunction::auto()),
+            Min::Length(value) => MinTrackSizingFunction::from(value.dimension(context)),
             Min::MinContent => MinTrackSizingFunction::min_content(),
             Min::MaxContent => MinTrackSizingFunction::max_content(),
         };
         let max = match self.max {
-            Max::Length(value) => value.to_taffy(context, MaxTrackSizingFunction::auto()),
+            Max::Length(value) => MaxTrackSizingFunction::from(value.dimension(context)),
             Max::Fraction(value) => MaxTrackSizingFunction::fr(value),
             Max::MinContent => MaxTrackSizingFunction::min_content(),
             Max::MaxContent => MaxTrackSizingFunction::max_content(),
@@ -107,9 +111,27 @@ impl TrackSize {
         };
         TrackSizingFunction { min, max }
     }
+
+    pub(crate) fn lengths(self) -> impl Iterator<Item = Length> {
+        [
+            match self.min {
+                GridMin::Length(value) => Some(value),
+                _ => None,
+            },
+            match self.max {
+                GridMax::Length(value) | GridMax::FitContent(value) => Some(value),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
-pub(crate) fn parse_grid_tracks(value: &UiValue) -> Option<Vec<GridTrack>> {
+pub(crate) fn parse_grid_tracks(
+    value: &UiValue,
+    calcs: &mut CalcLengths,
+) -> Option<Vec<GridTrack>> {
     if *value == UiValue::Null {
         return Some(Vec::new());
     }
@@ -118,12 +140,59 @@ pub(crate) fn parse_grid_tracks(value: &UiValue) -> Option<Vec<GridTrack>> {
             return Some(Vec::new());
         }
         let mut remaining = AUTHORED_TRACK_LIMIT;
+        let mut auto_repeat = false;
         grid_terms(text)
-            .map(|term| grid_track(term, &mut remaining))
+            .map(|term| grid_track(term, &mut remaining, &mut auto_repeat, calcs))
             .collect()
     } else {
         Some(vec![GridTrack::length(value.length()?)])
     }
+}
+
+pub(crate) fn parse_auto_tracks(
+    value: &UiValue,
+    calcs: &mut CalcLengths,
+) -> Option<Vec<TrackSize>> {
+    parse_grid_tracks(value, calcs)?
+        .into_iter()
+        .map(|track| match track {
+            GridTrack::Single(size) => Some(size),
+            GridTrack::Repeat { .. } => None,
+        })
+        .collect()
+}
+
+pub(crate) fn parse_grid_placement(value: &UiValue) -> Option<Line<GridPlacement<String>>> {
+    let placement = |text: &str| {
+        let mut terms = text.split_whitespace();
+        let item = match terms.next()? {
+            "auto" => GridPlacement::Auto,
+            "span" => GridPlacement::Span(
+                terms
+                    .next()?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|span| (1..=1024).contains(span))?,
+            ),
+            line => {
+                let line = line
+                    .parse::<i16>()
+                    .ok()
+                    .filter(|line| *line != 0 && line.unsigned_abs() <= 1024)?;
+                GridPlacement::from_line_index(line)
+            }
+        };
+        terms.next().is_none().then_some(item)
+    };
+    if let Some(text) = value.as_str() {
+        let (start, end) = text.split_once('/').unwrap_or((text, "auto"));
+        return Some(Line {
+            start: placement(start)?,
+            end: placement(end)?,
+        });
+    }
+    let line = i16::try_from(value.as_i64()?).ok()?;
+    (line != 0 && line.unsigned_abs() <= 1024).then(|| Line::from_line_index(line))
 }
 
 fn grid_terms(text: &str) -> impl Iterator<Item = &str> {
@@ -142,28 +211,44 @@ fn grid_terms(text: &str) -> impl Iterator<Item = &str> {
     .filter(|term| !term.is_empty())
 }
 
-fn grid_track(term: &str, remaining: &mut usize) -> Option<GridTrack> {
+fn grid_track(
+    term: &str,
+    remaining: &mut usize,
+    auto_repeat: &mut bool,
+    calcs: &mut CalcLengths,
+) -> Option<GridTrack> {
     if let Some(args) = grid_function(term, "repeat") {
         let (count, tracks) = args.split_once(',')?;
-        let count = count
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|count| *count > 0)?;
-        let count_size = usize::from(count);
+        let count = match count.trim() {
+            "auto-fill" => RepetitionCount::AutoFill,
+            "auto-fit" => RepetitionCount::AutoFit,
+            count => RepetitionCount::Count(count.parse::<u16>().ok().filter(|count| *count > 0)?),
+        };
+        let count_size = match count {
+            RepetitionCount::Count(count) => usize::from(count),
+            _ if !std::mem::replace(auto_repeat, true) => 1,
+            _ => return None,
+        };
         let mut sizes = Vec::new();
         for term in grid_terms(tracks) {
             *remaining = remaining.checked_sub(count_size)?;
-            sizes.push(track_size(term)?);
+            let size = track_size(term, calcs)?;
+            if !matches!(count, RepetitionCount::Count(_))
+                && !matches!(size.min, GridMin::Length(value) if value != Length::Auto)
+                && !matches!(size.max, GridMax::Length(value) if value != Length::Auto)
+            {
+                return None;
+            }
+            sizes.push(size);
         }
         return (!sizes.is_empty()).then_some(GridTrack::Repeat {
-            count: RepetitionCount::Count(count),
+            count,
             tracks: sizes,
             line_names: Vec::new(),
         });
     }
     *remaining = remaining.checked_sub(1)?;
-    track_size(term).map(GridTrack::Single)
+    track_size(term, calcs).map(GridTrack::Single)
 }
 
 fn grid_function<'a>(term: &'a str, name: &str) -> Option<&'a str> {
@@ -172,24 +257,41 @@ fn grid_function<'a>(term: &'a str, name: &str) -> Option<&'a str> {
         .strip_suffix(')')
 }
 
-fn track_size(term: &str) -> Option<TrackSize> {
+fn track_size(term: &str, calcs: &mut CalcLengths) -> Option<TrackSize> {
     let automatic = GridMin::Length(Length::Auto);
     if let Some(args) = grid_function(term, "minmax") {
-        let (min, max) = args.split_once(',')?;
+        let (min, max) = top_level_comma(args)?;
         return Some(TrackSize {
-            min: minimum(track_breadth(min.trim())?)?,
-            max: track_breadth(max.trim())?,
+            min: minimum(track_breadth(min.trim(), calcs)?)?,
+            max: track_breadth(max.trim(), calcs)?,
         });
     }
     let max = if let Some(arg) = grid_function(term, "fit-content") {
-        GridMax::FitContent(track_length(arg.trim())?)
+        GridMax::FitContent(track_length(arg.trim(), calcs)?)
     } else {
-        track_breadth(term)?
+        track_breadth(term, calcs)?
     };
     Some(TrackSize {
         min: minimum(max).unwrap_or(automatic),
         max,
     })
+}
+
+fn top_level_comma(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0_usize;
+    let index = text.find(|ch| match ch {
+        '(' => {
+            depth += 1;
+            false
+        }
+        ')' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        ',' => depth == 0,
+        _ => false,
+    })?;
+    Some((&text[..index], &text[index + 1..]))
 }
 
 fn minimum(max: GridMax) -> Option<GridMin> {
@@ -201,32 +303,26 @@ fn minimum(max: GridMax) -> Option<GridMin> {
     })
 }
 
-fn track_breadth(term: &str) -> Option<GridMax> {
+fn track_breadth(term: &str, calcs: &mut CalcLengths) -> Option<GridMax> {
     Some(match term {
         "auto" => GridMax::Length(Length::Auto),
         "min-content" => GridMax::MinContent,
         "max-content" => GridMax::MaxContent,
         _ if let Some(weight) = term.strip_suffix("fr") => GridMax::Fraction(track_number(weight)?),
-        _ => GridMax::Length(track_length(term)?),
+        _ => GridMax::Length(track_length(term, calcs)?),
     })
 }
 
-fn track_length(term: &str) -> Option<Length> {
+fn track_length(term: &str, calcs: &mut CalcLengths) -> Option<Length> {
+    if let Some(length) = calcs.parse(term) {
+        return Some(length);
+    }
     let split = term
         .find(|ch: char| !matches!(ch, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))
         .unwrap_or(term.len());
     let (number, unit) = term.split_at(split);
     let number = track_number(number)?;
-    Some(match unit {
-        "" | "px" => Length::Px(number),
-        "%" => Length::Percent(number),
-        "vw" => Length::Vw(number),
-        "vh" => Length::Vh(number),
-        "vmin" => Length::Vmin(number),
-        "vmax" => Length::Vmax(number),
-        "rem" => Length::Rem(number),
-        _ => return None,
-    })
+    numeric_length(number, unit)
 }
 
 fn track_number(text: &str) -> Option<f32> {

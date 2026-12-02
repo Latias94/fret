@@ -170,14 +170,13 @@ impl UiTree {
         self.measured_scroll_limit(id).unwrap_or_default()
     }
 
-    /// Returns the scroll viewport's padding box in node-local layout coordinates.
+    /// Returns the scroll viewport's padding box, excluding reserved gutters, in node-local coordinates.
     pub fn scroll_viewport_rect(&self, id: NodeId) -> Option<Rect> {
         self.styles.flags.get(id).filter(|flags| flags.scrolls())?;
         let bounds = self.local_bounds(id)?;
-        let border = self.layout.nodes.get(id)?.measured.border;
         Some(super::inset_rect(
             Rect::new(0.0, 0.0, bounds.width, bounds.height),
-            border,
+            self.viewport_insets(id),
         ))
     }
 
@@ -225,7 +224,7 @@ impl UiTree {
             id,
             (offset != [0.0; 2]).then_some(offset),
         );
-        self.spatial_changed(id, changed)
+        self.scroll_geometry_changed(id, changed)
     }
 
     pub(crate) fn reclamp_scroll(&mut self, id: NodeId) {
@@ -259,7 +258,14 @@ impl UiTree {
             .tracks
             .remove(&id)
             .is_some_and(|track| track.overshoot != [0.0; 2]);
-        self.spatial_changed(id, changed)
+        self.scroll_geometry_changed(id, changed)
+    }
+
+    pub(crate) fn scroll_geometry_changed(&mut self, id: NodeId, changed: bool) -> bool {
+        if self.spatial_changed(id, changed) {
+            self.refresh_sticky_offsets();
+        }
+        changed
     }
 
     pub(crate) fn visual_scroll_offset(&self, id: NodeId) -> [f32; 2] {
@@ -538,7 +544,7 @@ impl UiTree {
                 (track.overshoot[i] + remainder * 0.28).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT);
         }
         let changed = track.overshoot != previous;
-        moved | self.spatial_changed(id, changed)
+        moved | self.scroll_geometry_changed(id, changed)
     }
 
     pub(crate) fn release_touch_scroll(&mut self, id: NodeId, velocity: [f32; 2]) {
@@ -638,6 +644,9 @@ impl UiTree {
         }
         self.scroll_motion.tracks = retained;
         self.scroll_motion.resting = tracks;
+        if changed {
+            self.refresh_sticky_offsets();
+        }
         self.scroll_motion
             .wheel_gestures
             .retain(|_, gesture| gesture.idle_left > 0.0);

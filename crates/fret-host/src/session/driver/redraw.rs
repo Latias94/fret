@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use fret_core::{InputResponse, PointerButton, UiTree, input::PointerPhase};
+use fret_core::{InputResponse, PointerButton, input::PointerPhase};
 use fret_wgpu::PassTargetKey;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 
@@ -32,9 +32,12 @@ fn validate_submission(
     error.map_or(Ok(true), Err)
 }
 
-fn redraw_after_frame(tree: &mut UiTree, policy: RedrawPolicy) -> bool {
-    let requested = tree.take_anim_frame_request();
-    requested || policy == RedrawPolicy::Continuous || tree.has_active_animations()
+fn redraw_after_frame(ui: &mut HostedSurface, policy: RedrawPolicy) -> bool {
+    let requested = ui.tree.take_anim_frame_request();
+    requested
+        || policy == RedrawPolicy::Continuous
+        || ui.tree.has_active_animations()
+        || ui.store.has_pending_layout_feedback(&ui.tree, ui.root)
 }
 
 fn flush_active_semantics<'ui>(
@@ -534,7 +537,7 @@ impl<A: HostApp> Driver<A> {
         if suboptimal {
             window.refresh_surface(gpu);
         }
-        if redraw_after_frame(&mut ui.tree, redraw) {
+        if redraw_after_frame(ui, redraw) {
             window.window.request_redraw();
         }
         if !finish_presentation(

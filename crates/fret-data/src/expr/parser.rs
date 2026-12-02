@@ -1,5 +1,6 @@
 use super::{
-    ArgNames, CompiledExpr, ExprCode, ExprError, LocalizeArgs, Ops, Parsed, Program, Syntax,
+    ArgNames, CompiledExpr, ExprCode, ExprError, LocalizeArgs, Ops, Parsed, Program, SelfMetric,
+    Syntax,
     ops::{BINARY, ExprOp, PREFIX},
     path::{PathAccess, PathAccessError, literal_index, name_part, path_tail},
 };
@@ -241,6 +242,7 @@ impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'
                 "true" => Literal(Bool(true)),
                 "false" => Literal(Bool(false)),
                 "null" => Literal(Null),
+                path if let Some(metric) = SelfMetric::parse(path) => Metric(metric),
                 path => path_operand(ops, self.access(start, path)?),
             }));
         }

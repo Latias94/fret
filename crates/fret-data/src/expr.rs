@@ -26,6 +26,26 @@ mod path;
 
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfMetric {
+    Width,
+    Height,
+    ContentWidth,
+    ContentHeight,
+}
+
+impl SelfMetric {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "$self.width" => Some(Self::Width),
+            "$self.height" => Some(Self::Height),
+            "$self.content-width" => Some(Self::ContentWidth),
+            "$self.content-height" => Some(Self::ContentHeight),
+            _ => None,
+        }
+    }
+}
+
 type ArgNames = SmallVec<[SmolStr; 4]>;
 type Ops = SmallVec<[ExprOp; 8]>;
 
@@ -68,6 +88,7 @@ struct Program<A> {
     ops: Ops,
     deps: SmallVec<[PathId; 4]>,
     names: A,
+    metrics: u8,
 }
 impl<A> Program<A> {
     accessors! {
@@ -77,7 +98,12 @@ impl<A> Program<A> {
             for &path in ops.iter().flat_map(ExprOp::paths) {
                 deps.extend((!deps.contains(&path)).then_some(path));
             }
-            Self { ops, deps, names }
+            let metrics = ops.iter().fold(0, |mask, op| mask | match op {
+                Metric(metric) => 1 << (*metric as u8),
+                Nested(expr) => expr.self_metrics(),
+                _ => 0,
+            });
+            Self { ops, deps, names, metrics }
         };
         fn operands(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Ops =
             Ops::from_iter(self.ops.iter().map(|op| match op {
@@ -143,6 +169,11 @@ impl CompiledExpr {
             Self::compile_template_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
         /// Lists each static path once, including the locale revision for translations.
         pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = self.paths().iter().copied();
+        pub(crate) fn self_metrics(&self) -> u8 = match self {
+            Direct(_) => 0,
+            Format(code) | StackOps(code) => code.0.metrics,
+            Localize { args, .. } => args.program.metrics,
+        };
         /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
         pub fn evaluate(&self, values: &[UiValue], localizer: Option<&dyn Localizer>, scratch: &mut EvalScratch,
             previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(ValueSlots::dense(values), localizer, scratch, previous, usize::MAX).unwrap_or(Null);
@@ -245,6 +276,7 @@ impl CompiledExpr {
             }
             let result = match op {
                 Path(path) => smallvec![ActionResult::Path(*path)],
+                Metric(_) => SmallVec::new(),
                 Literal(Str(name)) => smallvec![ActionResult::Name(name)],
                 Literal(_) => SmallVec::new(),
                 Nested(expr) => expr.action_results(),
@@ -310,6 +342,7 @@ impl CompiledExpr {
             }
             let kind = match op {
                 Path(path) => declared_kind(*path),
+                Metric(_) => Some(ValueKind::F64),
                 Literal(value) => Some(value.into()),
                 Nested(expr) => expr.infer_kind(declared_kind),
                 JumpIfFalse(_) => {
@@ -467,8 +500,11 @@ impl CompiledExpr {
     }
     accessors! {
         pub(crate) fn evaluate_limited(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
-            scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> = {
-            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes }, None);
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+            self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, [0.0; 4]));
+        pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, [f32; 4])) -> Result<UiValue, fmt::Error> = {
+            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics }, None);
             if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
             let value = value?;
             if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }
@@ -500,6 +536,7 @@ struct EvalInputs<'a> {
     localizer: Option<&'a dyn Localizer>,
     previous: Option<&'a UiValue>,
     max_bytes: usize,
+    metrics: [f32; 4],
 }
 struct BoundedText<'a> {
     text: &'a mut String,
@@ -624,6 +661,7 @@ impl EvalScratch {
     ) -> Result<Cow<'source, UiValue>, fmt::Error> {
         Ok(match op {
             Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
+            Metric(metric) => Cow::Owned(F64(f64::from(inputs.metrics[*metric as usize]))),
             Literal(value) => Cow::Borrowed(value),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
             _ => return Err(fmt::Error),
@@ -689,6 +727,7 @@ impl EvalScratch {
                     continue;
                 }
                 Path(path) => value_at(inputs.values, *path).clone(),
+                Metric(metric) => F64(f64::from(inputs.metrics[*metric as usize])),
                 Literal(value) => value.clone(),
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 op => {

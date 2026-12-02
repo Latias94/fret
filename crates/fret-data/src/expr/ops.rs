@@ -1,4 +1,4 @@
-use super::{CompiledExpr, Syntax, VectorChannel, path::vector_width};
+use super::{CompiledExpr, SelfMetric, Syntax, VectorChannel, path::vector_width};
 use crate::{
     blueprint::literal_string,
     value::{PathId, UiValue, ValueKey, ValueKind},
@@ -30,7 +30,7 @@ macro_rules! instructions {
      $($special:tt)+) => {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
-            Path(PathId), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
+            Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
             LengthOr(bool), Coerce(ValueKind), Precision(u8), Truthy,
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
             $($($binary,)+)+ $($call,)+ $($unary,)+
@@ -107,11 +107,10 @@ instructions!(
         (ValueKey::try_from(float) == Ok(ValueKey::I64(*integer))) == matches!(op, Eq),
     ),
     (op @ (Eq | Ne), [lhs, rhs]) => Bool((lhs == rhs) == matches!(op, Eq)),
-    (LengthOr(clear), [primary, fallback]) => match primary.length() {
-        Some(_) if *clear => Null,
-        Some(_) => primary.clone(),
-        None => fallback.clone(),
-    },
+    (LengthOr(clear), [primary, fallback]) if crate::patch::valid_edge_length(primary) => {
+        if *clear { Null } else { primary.clone() }
+    }
+    (LengthOr(_), [_, fallback]) => fallback.clone(),
     (Len, [value]) => len(value).and_then(|count| i64::try_from(count).ok()).map_or(Null, I64),
     (Lerp, [from, to, amount]) => lerp(from, to, amount).unwrap_or(Null),
     (Alpha, [base, amount]) => alpha(base, amount).map_or(Null, UiValue::Color),
@@ -265,7 +264,11 @@ fn dimension(length: Length) -> Option<(f64, LengthUnit)> {
         Length::Vmin(value) => (value, Length::Vmin),
         Length::Vmax(value) => (value, Length::Vmax),
         Length::Rem(value) => (value, Length::Rem),
-        Length::Auto | Length::SafeInset(..) => return None,
+        Length::Auto
+        | Length::SafeInset(..)
+        | Length::MinContent
+        | Length::MaxContent
+        | Length::Calc(_) => return None,
     };
     value.is_finite().then_some((f64::from(value), unit))
 }

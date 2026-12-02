@@ -139,7 +139,12 @@ impl UiValue {
         match self {
             Self::Length(value) => value.is_finite().then_some(*value),
             Self::Null => Some(Length::Auto),
-            Self::Str(value) if value.as_ref() == "auto" => Some(Length::Auto),
+            Self::Str(value) => match value.as_ref() {
+                "auto" => Some(Length::Auto),
+                "min-content" => Some(Length::MinContent),
+                "max-content" => Some(Length::MaxContent),
+                _ => None,
+            },
             value => value.pixel_scalar().map(Length::Px),
         }
     }

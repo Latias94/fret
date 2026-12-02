@@ -447,6 +447,7 @@ tree_columns! {
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
         pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
+        viewport_shrink: SparseSecondaryMap<NodeId, f32>,
         sprite_fits: SparseSecondaryMap<NodeId, TextureFit> => sprite_fit -> TextureFit [copied, unwrap_or_default],
         nine_slice_styles: SparseSecondaryMap<NodeId, NineSliceStyle> => nine_slice_style -> NineSliceStyle [copied, unwrap_or_default],
         sprite_radial_fills: SparseSecondaryMap<NodeId, SpriteRadialFill> => sprite_radial_fill -> Option<SpriteRadialFill> [copied],
@@ -584,7 +585,7 @@ impl UiTree {
         pub(crate) fn reset_scroll(&mut self, id: NodeId) -> () = {
             self.stop_scroll_motion(id);
             let scrolled = self.scroll_offsets.remove(id).is_some();
-            self.spatial_changed(id, scrolled);
+            self.scroll_geometry_changed(id, scrolled);
         };
         /// Invalidates text measurements when the caller changes the font database.
         pub fn invalidate_text_measurements(&mut self) -> () = {
@@ -604,7 +605,7 @@ impl UiTree {
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub(crate) fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -698,6 +699,7 @@ impl UiTree {
         self.styles.insert(id, style);
         self.spatial.insert(id);
         self.layout.spawn(id, parent);
+        self.sync_sticky_node(id);
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
         self.update_focus_candidate(id);
         self.track_observation(|stats| stats.spawned += 1);
@@ -984,6 +986,10 @@ impl UiTree {
             if was_sprite != is_sprite || was_viewport != is_viewport {
                 self.texture_resources.remove(id);
             }
+            if was_viewport && !is_viewport {
+                self.viewport_contents.remove(id);
+                self.viewport_shrink.remove(id);
+            }
             if let Some(state) = self.text_edits.get_mut(id) {
                 match kind {
                     NodeKind::Text(text) => state.sync(text.clone()),
@@ -1088,6 +1094,17 @@ impl UiTree {
     /// Applies a declarative property with exact invalidation and respects active text edits.
     #[must_use]
     pub(crate) fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
+        if prop == "stretch-shrink" {
+            let factor = if *value == UiValue::Null {
+                Some(1.0)
+            } else {
+                value.pixel_scalar()
+            };
+            return factor.is_some_and(|factor| {
+                self.set_viewport_stretch_shrink(id, factor)
+                    .unwrap_or(false)
+            });
+        }
         if let Some(changed) = self.apply_material_property(id, prop, value) {
             return changed;
         }
@@ -1213,6 +1230,9 @@ impl UiTree {
         }
         if flags.contains(DirtyFlags::A11Y) {
             self.update_focus_candidate(id);
+        }
+        if flags.contains(DirtyFlags::LAYOUT) {
+            self.sync_sticky_node(id);
         }
         self.invalidate(id, flags, InvalidationCause::Property);
         if (order_changed || hit_shape_changed) && !self.layers.is_closed(id) {
@@ -1396,6 +1416,9 @@ impl UiTree {
                 self.transforms.remove(id).is_some()
             } else { self.transforms.insert(id, transform) != Some(transform) };
             let updated = self.spatial_changed(id, changed);
+            if updated {
+                self.refresh_sticky_offsets();
+            }
             if updated && (was_projective || !transform.is_affine()) {
                 let mut stack: SmallVec<[NodeId; 16]> = self.children(id).iter().copied().collect();
                 while let Some(child) = stack.pop() {
@@ -1449,6 +1472,41 @@ impl UiTree {
             self.mark_dirty(id, PAINT_HIT);
         }
         Ok(changed)
+    }
+
+    /// Sets the divisor of a viewport's logical target size. Invalid factors reset it to one.
+    pub fn set_viewport_stretch_shrink(
+        &mut self,
+        id: NodeId,
+        factor: f32,
+    ) -> Result<bool, TreeError> {
+        if !matches!(
+            self.kind(id).ok_or(TreeError::MissingNode)?,
+            NodeKind::Viewport { .. }
+        ) {
+            return Err(TreeError::NotViewport);
+        }
+        let factor = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            1.0
+        };
+        let changed = update_sparse(
+            &mut self.viewport_shrink,
+            id,
+            (factor != 1.0).then_some(factor),
+        );
+        if changed {
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
+        Ok(changed)
+    }
+
+    /// Reports a viewport's logical render target size before surface scaling and pixel rounding.
+    pub fn viewport_target_size(&self, id: NodeId) -> Option<[f32; 2]> {
+        let fitted = self.viewport_content_rect(id)?;
+        let shrink = self.viewport_shrink.get(id).copied().unwrap_or(1.0);
+        Some([fitted.width, fitted.height].map(|extent| (extent / shrink).min(f32::MAX)))
     }
 
     pub(crate) fn viewport_fit_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {

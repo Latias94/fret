@@ -1990,7 +1990,7 @@ fn text_clip_axes(
     (style, presentation): (ResolvedTextStyle<'_>, TextPresentation),
     entry: &CachedTextLayout,
 ) -> ([bool; 2], bool, bool) {
-    let mut axes = tree.styles.flags[id].clip_axes();
+    let mut axes = tree.styles.clip_axes(id);
     let trimmed = entry.cap_trim.is_some();
     let horizontal_overflow =
         entry.ellipsis.is_some() || entry.layout.full_width() / entry.layout.scale() > bounds.width;

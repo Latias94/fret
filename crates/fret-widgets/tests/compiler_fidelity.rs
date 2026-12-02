@@ -374,9 +374,9 @@ fn checks_types_of_reprojected_slot_exports() {
 #[test]
 fn reports_unknown_properties_during_style_compilation() {
     compile_error(
-        "theme Dark { style .assets { align-content start; }; }; template Main {}",
-        "unknown style property `align-content`",
-        "align-content start",
+        "theme Dark { style .assets { bogus-property start; }; }; template Main {}",
+        "unknown style property `bogus-property`",
+        "bogus-property start",
     );
 }
 

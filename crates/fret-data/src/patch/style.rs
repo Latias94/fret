@@ -6,7 +6,7 @@ use std::{hash::BuildHasher, sync::Arc};
 use fret_core::behaviors::MaterialParam;
 use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
-use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiTree};
+use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -242,27 +242,42 @@ pub(super) fn selector_state(
     program: &CompiledModule,
     store: &mut DataStore,
     props: &[Property],
-    limit: Option<usize>,
+    (limit, node): (Option<usize>, Option<(TreeId, NodeId)>),
     state: &mut NodeStyleState,
 ) {
     state.classes.clear();
     state.class_bits = 0;
     state.attrs.clear();
     for Property(name, value, _, _) in props {
+        let evaluate = |store: &mut DataStore| {
+            if let Some((tree, id)) = node
+                && let PropertyValue::Bound(expr) = value
+                && expr.self_metrics() != 0
+            {
+                if let Some(value) = store.published_layout_binding(tree, id, name, expr) {
+                    return value.clone();
+                }
+                let metrics = store.layout_sample(tree, id);
+                return store
+                    .evaluate_node_binding(expr, (limit.unwrap_or(usize::MAX), metrics))
+                    .unwrap_or(Null);
+            }
+            value.evaluate(store, limit)
+        };
         match name.as_str() {
             "class" | "@caller-class" => {
-                let value = value.evaluate(store, limit);
+                let value = evaluate(store);
                 if let Some(text) = value.as_str() {
                     state.add_classes(text);
                 }
             }
             name if name.starts_with("class:") => {
-                if value.evaluate(store, limit) == UiValue::Bool(true) {
+                if evaluate(store) == UiValue::Bool(true) {
                     state.add_classes(&name[6..]);
                 }
             }
-            "part" => state.part = value.evaluate(store, limit).as_str().map(SmolStr::new),
-            "direction" if program.rtl_rules => match value.evaluate(store, limit).as_str() {
+            "part" => state.part = evaluate(store).as_str().map(SmolStr::new),
+            "direction" if program.rtl_rules => match evaluate(store).as_str() {
                 Some("rtl") => state.rtl = true,
                 Some("ltr") => state.rtl = false,
                 _ => {}
@@ -270,7 +285,7 @@ pub(super) fn selector_state(
             _ => {}
         }
         if program.selector_attrs.contains(name) {
-            let next = value.evaluate(store, limit);
+            let next = evaluate(store);
             if let Some((_, value)) = state.attrs.iter_mut().find(|(attr, _)| attr == name) {
                 *value = next;
             } else {
@@ -500,10 +515,11 @@ impl PropertyValue {
             Self::Bound(expr) => store.evaluate_binding(expr, limit.unwrap_or(usize::MAX)).unwrap_or(Null),
             Self::Declaration(..) => Null,
         };
-        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, max_bytes: usize) -> Resolved = match self {
+        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, inputs: (usize, [f32; 4])) -> Resolved = match self {
             Self::Literal(value) => (value.clone(), defer.then(|| Expr::literal(value.clone()).into())),
             Self::Bound(expr) => {
-                let value = seed.unwrap_or_else(|| store.evaluate_binding(expr, max_bytes).unwrap_or(Null));
+                let seed = seed.filter(|_| expr.self_metrics() == 0 || inputs.1 == [0.0; 4]);
+                let value = seed.unwrap_or_else(|| store.evaluate_node_binding(expr, inputs).unwrap_or(Null));
                 (value, Some(expr.clone()))
             }
             Self::Declaration(..) => unreachable!("motion declarations have no property value"),
@@ -511,7 +527,7 @@ impl PropertyValue {
     }
 }
 fn cascade_edge((value, expr): &mut Resolved, (incoming, binding): &Resolved, clear: bool) {
-    let valid = incoming.length().is_some();
+    let valid = valid_edge_length(incoming);
     if let Some(binding) = binding {
         let shared = |binding| match binding {
             BindingExpr::Direct(path) => Arc::new(Expr::Direct(path)),
@@ -532,6 +548,57 @@ fn cascade_edge((value, expr): &mut Resolved, (incoming, binding): &Resolved, cl
     if valid {
         *value = if clear { Null } else { incoming.clone() };
     }
+}
+
+pub(crate) fn valid_edge_length(value: &UiValue) -> bool {
+    match value.length() {
+        Some(Length::MinContent | Length::MaxContent) => false,
+        Some(_) => true,
+        None => value
+            .as_str()
+            .is_some_and(|text| NodeStyle::default().calc_length(text).is_some()),
+    }
+}
+
+pub(super) fn is_layout_length(name: &str) -> bool {
+    matches!(
+        name,
+        "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "flex-basis"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "hit-slop"
+    ) || crate::schema::edges(name).is_some()
+}
+
+fn layout_value(name: &str, value: &UiValue) -> Option<bool> {
+    (is_layout_length(name)
+        || matches!(
+            name,
+            "aspect-ratio"
+                | "grid-auto-columns"
+                | "grid-auto-rows"
+                | "grid-auto-flow"
+                | "grid-column"
+                | "grid-row"
+                | "grid-template-columns"
+                | "grid-template-rows"
+                | "justify-items"
+                | "justify-self"
+                | "align-content"
+                | "position"
+                | "scroll-mode"
+                | "overflow-anchor"
+                | "reveal-height"
+                | "reveal-width"
+        ))
+    .then(|| NodeStyle::default().apply_property(name, value))
 }
 
 accessors! {
@@ -653,7 +720,10 @@ fn render_slot_id(value: &UiValue) -> Option<u32> {
 }
 
 pub(crate) fn valid_compositing_binding(name: &str, value: &UiValue, render_slot: bool) -> bool {
-    if let Some(valid) = gpu::valid(name, value).or_else(|| valid_w2b_typography(name, value)) {
+    if let Some(valid) = gpu::valid(name, value)
+        .or_else(|| valid_w2b_typography(name, value))
+        .or_else(|| layout_value(name, value))
+    {
         return valid;
     }
     match name {
@@ -674,6 +744,7 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     if let Some(valid) = gpu::valid(name, value)
         .or_else(|| valid_w2b_typography(name, value))
         .or_else(|| super::text_config::valid(name, value))
+        .or_else(|| layout_value(name, value))
     {
         return valid;
     }
@@ -683,6 +754,7 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
                 && matches!(value, UiValue::Length(fret_core::layout::Length::Px(px)) if px.is_finite());
     }
     match name {
+        "stretch-shrink" => matches!(value.length(), Some(Length::Px(_))),
         "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
         "pointer-filter" | "scroll-axis" | "box-shadow" | "gradient" | "shadow-blur"
@@ -917,6 +989,7 @@ fn refresh_node_with_origin(
     let mut edges_resolved = FxHashMap::default();
     let mut edge_order = [[0; 4]; 4];
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
+    let inputs = (max_bytes, store.layout_sample(tree.id(), id));
     let mut ordinary = SmallVec::<[_; 8]>::new();
     for (index, Property(name, prop, _, _)) in node.properties() {
         let name = name.as_str();
@@ -930,7 +1003,7 @@ fn refresh_node_with_origin(
             ordinary.retain(|(key, _, _)| *key != name);
             ordinary.push((name, prop, seed));
         } else if let Some((group, targets)) = edge_targets(name) {
-            let incoming = prop.resolve(store, false, seed, max_bytes);
+            let incoming = prop.resolve(store, false, seed, inputs);
             let order = match group {
                 "padding" => Some(&mut edge_order[0]),
                 "margin" => Some(&mut edge_order[1]),
@@ -1003,8 +1076,7 @@ fn refresh_node_with_origin(
         .chain(ordinary.into_iter().rev())
         .chain(quad_properties)
         .map(|(name, prop, seed)| {
-            let (mut value, expr) =
-                prop.resolve(store, name == "value" && editing, seed, max_bytes);
+            let (mut value, expr) = prop.resolve(store, name == "value" && editing, seed, inputs);
             if expr.is_some() && !valid_compositing_binding(name, &value, tag == "render-slot") {
                 value = store
                     .mount_changes(mount)
@@ -1092,6 +1164,7 @@ fn refresh_node_with_origin(
         "checked",
         "read-only",
         "vertical-align",
+        "stretch-shrink",
     ] {
         let value = find_prop(&values, name);
         if value.is_some() || find_prop(active.props(id), name).is_some() {
@@ -1129,7 +1202,7 @@ fn refresh_node_with_origin(
     let changes = store.mount_changes_mut(mount);
     changes.replace(id, values, effects_changed);
     if let Some(value) = proposed_part {
-        changes.update_binding(id, "part", &value);
+        changes.update_binding(id, "part", &value, false);
     }
     store.replace_owned_bindings(tree, id, bindings, Some((mount, node.max_string_bytes)));
     if effects_changed {

@@ -1,0 +1,227 @@
+use fret_core::layout::{LayoutPass, ViewportMetrics};
+use fret_core::{NodeId, UiTree};
+use fret_data::{DataStore, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_render::Rect;
+
+fn mount(source: &str) -> (UiTree, DataStore, fret_data::patch::MountedBlueprint) {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    (tree, store, mounted)
+}
+
+fn keyed(tree: &UiTree, root: NodeId, key: &str) -> Rect {
+    tree.bounds(tree.find_by_key(root, key).unwrap()).unwrap()
+}
+
+#[test]
+fn authored_grid_supports_placement_and_implicit_tracks() {
+    let (mut tree, _store, mounted) = mount(
+        r#"
+        template Main {
+            box display=grid width=150 height=75 grid-template-columns="30px 40px 50px" grid-template-rows="15px" grid-auto-rows="20px 25px" grid-auto-columns="10px" grid-auto-flow="row dense" justify-items=end align-content=start {
+                box id=span grid-column="2 / span 2" grid-row=2 height=10
+                box id=range grid-column="1 / 2" grid-row="1 / 3" justify-self=start width=10
+                box id=implicit grid-column="4" grid-row="3" width=10 height=8
+                box id=auto grid-column="span 2" grid-row=auto height=5
+            }
+        }
+        "#,
+    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([300.0, 120.0])));
+    let root = mounted.root();
+    assert_eq!(keyed(&tree, root, "span").y, 15.0);
+    assert_eq!(keyed(&tree, root, "range"), Rect::new(0.0, 0.0, 10.0, 35.0));
+    assert_eq!(keyed(&tree, root, "implicit").x, 120.0);
+    assert_eq!(keyed(&tree, root, "implicit").y, 35.0);
+    assert_eq!(keyed(&tree, root, "auto").y, 0.0);
+}
+
+#[test]
+fn auto_fit_collapses_empty_tracks_while_auto_fill_keeps_them() {
+    for (mode, expected) in [("auto-fit", 100.0), ("auto-fill", 25.0)] {
+        let (mut tree, _store, mounted) = mount(&format!(
+            r#"template Main {{
+                box display=grid width=100 grid-template-columns="repeat({mode}, minmax(25px, 1fr))" {{
+                    box id=tile height=10
+                }}
+            }}"#
+        ));
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+        assert_eq!(keyed(&tree, mounted.root(), "tile").width, expected);
+    }
+}
+
+#[test]
+fn composite_lengths_use_the_parent_basis_and_live_viewport_units() {
+    let (mut tree, _store, mounted) = mount(
+        r#"
+        template Main {
+            box width=200 height=120 {
+                box id=basis flex-basis="clamp(30px, calc((25% + 1rem) * 2 / 2), 75px)" flex-shrink=0 height=10
+                box id=ratio width=64 aspect-ratio="16 / 9" align-self=start
+                box id=insets position=absolute inset-x="calc(max(2px, 2vw) + 1vmin)" inset-y="min(2vh, 1vmax)"
+                box id=bad width="max(10px, calc(1px / 0))" height=10
+            }
+        }
+        "#,
+    );
+    let mut metrics = ViewportMetrics::new([400.0, 200.0]);
+    tree.layout(LayoutPass::new(metrics));
+    let root = mounted.root();
+    let basis = keyed(&tree, root, "basis");
+    assert_eq!(basis.width, 66.0);
+    assert_eq!(keyed(&tree, root, "ratio").height, 36.0);
+    assert_eq!(
+        keyed(&tree, root, "insets"),
+        Rect::new(10.0, 4.0, 180.0, 112.0)
+    );
+    assert_eq!(keyed(&tree, root, "bad").width, 0.0);
+    metrics.root_font_size = 40.0;
+    metrics.size = [300.0, 100.0];
+    tree.layout(LayoutPass::new(metrics));
+    assert_eq!(keyed(&tree, root, "basis").width, 75.0);
+    assert_eq!(
+        keyed(&tree, root, "insets"),
+        Rect::new(7.0, 2.0, 186.0, 116.0)
+    );
+}
+
+#[test]
+fn self_metrics_are_local_and_react_once_per_independent_layout() {
+    let (mut tree, mut store, mut mounted) = mount(
+        r#"
+        template Main {
+            box id=root width=200 height=200 flex-direction=column {
+                box id=cycle width=50 height="{(requested ?? 100) - $self.height}" flex-shrink=0
+                box id=panel width=80 height=50 reveal-width=0.5 reveal-height=0.5 padding=2 {
+                    box id=panel-content width=76 height=46 flex-shrink=0
+                }
+                text id=measured width=70 height=25 "{$self.width} x {$self.content-height}"
+            }
+        }
+    "#,
+    );
+    let root = mounted.root();
+    let text = tree.find_by_key(root, "measured").unwrap();
+    let panel = tree.find_by_key(root, "panel").unwrap();
+    let pass = || LayoutPass::new(ViewportMetrics::new([200.0, 200.0]));
+    assert!(matches!(tree.kind(text), Some(fret_core::NodeKind::Text(value)) if value == "0 x 0"));
+    tree.layout(pass());
+    assert_eq!(keyed(&tree, root, "cycle").height, 100.0);
+    assert_eq!(tree.layout_metrics(panel), [40.0, 25.0, 76.0, 46.0]);
+    assert_eq!(keyed(&tree, root, "panel-content").width, 76.0);
+    assert_eq!(
+        mounted
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_patched,
+        2
+    );
+    assert!(
+        matches!(tree.kind(text), Some(fret_core::NodeKind::Text(value)) if value == "70 x 25")
+    );
+    tree.layout(pass());
+    assert_eq!(keyed(&tree, root, "cycle").height, 0.0);
+    for _ in 0..3 {
+        assert_eq!(
+            mounted
+                .flush(&mut tree, &mut store)
+                .unwrap()
+                .bindings_evaluated,
+            0
+        );
+        assert!(!tree.needs_layout(&pass()));
+        tree.layout(pass());
+    }
+    let requested = store.path("requested");
+    assert!(store.set(requested, fret_core::UiValue::I64(120)));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    tree.layout(pass());
+    assert_eq!(keyed(&tree, root, "cycle").height, 120.0);
+}
+
+#[test]
+fn min_content_max_content_and_viewport_settings_are_authored() {
+    use fret_core::layout::{AvailableSpace, Size};
+
+    let (mut tree, _store, mounted) = mount(
+        r#"
+        template Main {
+            scroll_view id=scroller width=200 height=80 scroll-mode=reserve overflow-anchor=none {
+                box id=min width="min-content" height=12
+                box id=max width="max-content" height=12
+                viewport id=view width=100 height=50 stretch-shrink=2
+            }
+        }
+    "#,
+    );
+    let root = mounted.root();
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_measure(
+            &mut |_, _, _, _, available| Size {
+                width: if available.width == AvailableSpace::MinContent {
+                    20.0
+                } else {
+                    60.0
+                },
+                height: 12.0,
+            },
+        ),
+    );
+    assert_eq!(keyed(&tree, root, "min").width, 20.0);
+    assert_eq!(keyed(&tree, root, "max").width, 60.0);
+    let scroller = tree.find_by_key(root, "scroller").unwrap();
+    assert_eq!(tree.scroll_viewport_rect(scroller).unwrap().width, 188.0);
+    let viewport = tree.find_by_key(root, "view").unwrap();
+    assert_eq!(tree.viewport_target_size(viewport), Some([50.0, 25.0]));
+}
+
+#[test]
+fn layout_feedback_reaches_bindings_that_read_later_metrics() {
+    let (mut tree, mut store, mut mounted) = mount(
+        r#"template Main { text id=sample width=100 height="{$self.width}" "{$self.height}"; }"#,
+    );
+    let node = tree.find_by_key(mounted.root(), "sample").unwrap();
+    let pass = || LayoutPass::new(ViewportMetrics::new([200.0, 200.0]));
+    for _ in 0..3 {
+        tree.layout(pass());
+        mounted.flush(&mut tree, &mut store).unwrap();
+    }
+    assert_eq!(tree.layout_metrics(node)[1], 100.0);
+    assert!(matches!(tree.kind(node), Some(fret_core::NodeKind::Text(value)) if value == "100"));
+    assert!(!tree.needs_layout(&pass()));
+}
+
+#[test]
+fn layout_bound_class_uses_settled_metrics_without_rearming_its_cycle() {
+    let (mut tree, mut store, mut mounted) = mount(
+        r#"
+        style ".wide" { width 40; }
+        template Main {
+            box width=100 flex-direction=column {
+                box id=sample class:wide="{$self.width > 50}"
+            }
+        }
+        "#,
+    );
+    let node = tree.find_by_key(mounted.root(), "sample").unwrap();
+    let pass = || LayoutPass::new(ViewportMetrics::new([100.0, 100.0]));
+    tree.layout(pass());
+    assert_eq!(tree.layout_metrics(node)[0], 100.0);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    tree.layout(pass());
+    assert_eq!(tree.layout_metrics(node)[0], 40.0);
+    for _ in 0..3 {
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert!(!tree.needs_layout(&pass()));
+        assert_eq!(tree.layout_metrics(node)[0], 40.0);
+    }
+}

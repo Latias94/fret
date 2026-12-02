@@ -1085,6 +1085,7 @@ impl Expansion<'_> {
             self.link_scope
         };
         fn evaluate(&mut self, expr: &Expr, span: Span) -> Checked<UiValue> = {
+            span.ensure(expr.self_metrics() == 0, "$self layout metrics need a node property")?;
             self.settle_theme_reads(expr)?;
             let max_bytes = self.program.string_limit().unwrap_or(usize::MAX);
             self.store.evaluate(expr, max_bytes).map_err(|_| SandboxLimit::StringBytes.issue(max_bytes, span))
@@ -1108,6 +1109,7 @@ impl Expansion<'_> {
                     next.computed.insert(path);
                     first_computed.get_or_insert(entry.span);
                     let expr = self.bind(&scope, entry)?;
+                    entry.span.ensure(expr.self_metrics() == 0, "$self layout metrics need a node property")?;
                     let mut computed = Computed::new(expr, program.string_limit(), entry.span);
                     computed.authored = true;
                     changes.push((path, Some(computed)));
@@ -1642,7 +1644,7 @@ impl Expansion<'_> {
                 program,
                 self.store,
                 &selector_props,
-                program.string_limit(),
+                (program.string_limit(), None),
                 &mut state,
             );
             let rules = self.style_properties(&node.tag, node.span.file_id, &state)?;
@@ -1788,7 +1790,7 @@ impl Expansion<'_> {
             self.program,
             self.store,
             &props,
-            max_string_bytes,
+            (max_string_bytes, None),
             &mut style,
         );
         let rules = self.style_properties(&node.tag, node.span.file_id, &style)?;
@@ -1963,7 +1965,7 @@ impl Expansion<'_> {
                     expr = Expr::Direct(id);
                 }
                 expr.set_fallback(fallback);
-                if expr.dependencies().next().is_some() {
+                if expr.dependencies().next().is_some() || expr.self_metrics() != 0 {
                     if let Some(kind) = custom_kind.or(schema_kind) {
                         expr = expr.coerce(kind);
                     }

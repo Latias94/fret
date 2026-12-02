@@ -58,6 +58,7 @@ node_setters! {
     set_transform(transform: Transform2d) -> bool;
     set_viewport_content_size(size: Option<[f32; 2]>) -> ();
     set_viewport_fit(fit: TextureFit) -> bool;
+    set_viewport_stretch_shrink(factor: f32) -> bool;
 }
 
 impl NodeMut<'_> {

@@ -124,7 +124,7 @@ data_records! { [Default] pub(crate) struct MountChanges {
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,
     proposed_parts: FxHashMap<NodeId, UiValue>,
-    sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashSet<NodeId>,
+    sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
 } }
 impl MountChanges {
@@ -143,7 +143,13 @@ impl MountChanges {
         }
     }
     pub(super) fn queue_configuration(&mut self, id: NodeId) {
-        self.configuration.insert(id);
+        self.queue_configuration_from(id, false);
+    }
+    fn queue_configuration_from(&mut self, id: NodeId, layout_feedback: bool) {
+        self.configuration
+            .entry(id)
+            .and_modify(|pending| *pending &= layout_feedback)
+            .or_insert(layout_feedback);
     }
     pub(crate) fn patch_style_binding(
         &self,
@@ -177,25 +183,31 @@ impl MountChanges {
                 self.mark_semantics(id, field);
             }
             if configure {
-                self.configuration.insert(id);
+                self.queue_configuration(id);
             }
             self.values.insert(id, values);
         }
     }
-    pub(crate) fn update_binding(&mut self, id: NodeId, prop: &str, value: &UiValue) {
+    pub(crate) fn update_binding(
+        &mut self,
+        id: NodeId,
+        prop: &str,
+        value: &UiValue,
+        layout_feedback: bool,
+    ) {
         if prop == "part" {
             if self.prop(id, prop).is_some_and(|current| current != value) {
                 self.proposed_parts.insert(id, value.clone());
-                self.configuration.insert(id);
+                self.queue_configuration_from(id, layout_feedback);
             } else if self.proposed_parts.remove(&id).is_some() && !self.proposed_parts.is_empty() {
-                self.configuration.insert(id);
+                self.queue_configuration_from(id, layout_feedback);
             }
             return;
         }
-        self.publish_binding(id, prop, value);
+        self.publish_binding(id, prop, value, layout_feedback);
     }
 
-    fn publish_binding(&mut self, id: NodeId, prop: &str, value: &UiValue) {
+    fn publish_binding(&mut self, id: NodeId, prop: &str, value: &UiValue, layout_feedback: bool) {
         if let Some((_, current)) = self
             .values
             .get_mut(&id)
@@ -208,7 +220,7 @@ impl MountChanges {
             }
             if prop != "part" && self.configuration_property(prop, self.prop(id, "layer").is_some())
             {
-                self.configuration.insert(id);
+                self.queue_configuration_from(id, layout_feedback);
             }
             self.changed(id);
         }
@@ -542,7 +554,7 @@ impl MountedBlueprint {
         let mut pending = std::mem::take(&mut store.mount_changes_mut(self.token).configuration);
         let rtl = tree.root_direction().is_rtl();
         if self.program.rtl_rules && self.rtl != rtl {
-            pending.extend(self.nodes.keys());
+            pending.extend(self.nodes.keys().map(|id| (id, false)));
         }
         self.rtl = rtl;
         let mut layer_changes = SmallVec::<[NodeId; 4]>::new();
@@ -567,10 +579,12 @@ impl MountedBlueprint {
             .is_ok()
             {
                 parts = std::mem::take(&mut changes.proposed_parts);
-                pending.extend(parts.keys().copied());
+                for &id in parts.keys() {
+                    pending.entry(id).or_insert(false);
+                }
             }
         }
-        for id in pending.drain() {
+        for (id, layout_feedback) in pending.drain() {
             if tree.kind(id).is_none() || self.exit_paint.contains(&id) {
                 continue;
             }
@@ -583,7 +597,7 @@ impl MountedBlueprint {
                 &self.program,
                 store,
                 &node.props,
-                node.max_string_bytes,
+                (node.max_string_bytes, Some((tree.id(), id))),
                 &mut state,
             );
             if store
@@ -623,15 +637,23 @@ impl MountedBlueprint {
                     if node.rules != rules {
                         node.rules = rules;
                         let hidden = !tree.eligibility(id).is_painted();
-                        refresh_node(
-                            tree,
-                            store,
-                            id,
-                            node,
-                            (self.token, &self.program),
-                            false,
-                            &mut [],
-                        );
+                        let refresh = |tree: &mut UiTree| {
+                            refresh_node(
+                                tree,
+                                store,
+                                id,
+                                node,
+                                (self.token, &self.program),
+                                false,
+                                &mut [],
+                            );
+                        };
+                        if layout_feedback {
+                            tree.with_layout_feedback(refresh);
+                        } else {
+                            let mut refresh = refresh;
+                            refresh(tree);
+                        }
                         revealed |= hidden && tree.eligibility(id).is_painted();
                     }
                 }
@@ -639,7 +661,7 @@ impl MountedBlueprint {
             if let Some(value) = parts.remove(&id) {
                 let changes = store.mount_changes_mut(self.token);
                 if node.style.part.as_deref() == value.as_str() {
-                    changes.publish_binding(id, "part", &value);
+                    changes.publish_binding(id, "part", &value, layout_feedback);
                 } else {
                     changes.proposed_parts.insert(id, value);
                 }
@@ -1020,7 +1042,7 @@ impl MountedBlueprint {
             changes.proposed_parts.clear();
             changes.selector_attrs = Arc::clone(&program.selector_attrs);
             changes.rtl_rules = program.rtl_rules;
-            changes.configuration.extend(self.layers.keys().copied());
+            changes.configuration.extend(self.layers.keys().map(|&id| (id, false)));
             self.nodes.retain(|id, node| {
                 if tree.kind(id).is_some() { return true; }
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
@@ -1106,7 +1128,7 @@ impl MountedBlueprint {
                     program,
                     expansion.store,
                     &node.props,
-                    node.max_string_bytes,
+                    (node.max_string_bytes, Some((tree.id(), id))),
                     &mut next,
                 );
                 let rules = expansion.style_properties(&node.tag, node.span.file_id, &next)?;
@@ -1189,6 +1211,7 @@ impl MountedBlueprint {
                     id,
                     "part",
                     &state.part.as_deref().map_or(UiValue::Null, UiValue::from),
+                    false,
                 );
             }
             node.style = state;
@@ -1377,7 +1400,7 @@ impl MountedBlueprint {
                     .and_then(|c| c.prop(id, "layer"))
                     .is_some()
             {
-                store.mount_changes_mut(self.token).configuration.insert(id);
+                store.mount_changes_mut(self.token).queue_configuration(id);
             }
             if let Ok(mut target) = tree.node_mut(id) {
                 target.set_source_span(node.span);

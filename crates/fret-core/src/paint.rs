@@ -384,7 +384,12 @@ fn extract(
             index = end;
             continue;
         };
-        let clips = node.has_children && flags.clip_axes() != [false; 2];
+        let clip_axes = if node.has_children {
+            styles.clip_axes(id)
+        } else {
+            [false; 2]
+        };
+        let clips = clip_axes != [false; 2];
         let path = has_clip_paths.then(|| styles.clip_paths.get(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
@@ -461,14 +466,7 @@ fn extract(
             continue;
         }
         let style = PaintStyle::new(tree, id);
-        let mut child_clip = clips.then(|| {
-            ClipBox::padding_box(
-                bounds,
-                style.visual.corners,
-                style.border,
-                flags.clip_axes(),
-            )
-        });
+        let mut child_clip = clips.then(|| tree.padding_clip(id, bounds, clip_axes));
         // The preview's outer transform already includes the source root's local transform.
         let local = (has_transforms && Some(id) != preview_root)
             .then(|| tree.space_for_bounds(id, bounds))

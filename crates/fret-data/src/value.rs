@@ -301,7 +301,7 @@ pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
 
 fn length_payload(length: Length) -> (Option<fret_core::layout::SafeEdge>, f32) {
     match length {
-        Length::Auto => (None, 0.0),
+        Length::Auto | Length::MinContent | Length::MaxContent | Length::Calc(_) => (None, 0.0),
         Length::Px(value)
         | Length::Percent(value)
         | Length::Vw(value)

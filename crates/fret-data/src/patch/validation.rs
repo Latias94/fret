@@ -1119,6 +1119,7 @@ fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool
     match expected {
         Enum(values) => value.as_str().is_some_and(|value| values.contains(&value)),
         Color | Value(ValueKind::Color) => value.as_color().is_some(),
+        Length if super::style::is_layout_length(name) => true,
         Length | Value(ValueKind::Length) if name != "line-height" => value.length().is_some(),
         _ => valid_property_kind(name, expected, value.into()),
     }

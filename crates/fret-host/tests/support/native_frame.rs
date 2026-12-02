@@ -346,7 +346,7 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
             .repainted
     );
     assert_eq!(overlay_payload(&ui), &[0]);
-    assert!(!redraw_after_frame(&mut ui.tree, RedrawPolicy::OnDemand));
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
 
     let event = InputEvent::PointerMove {
         id: PointerId::Mouse,
@@ -374,7 +374,7 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
             .repainted
     );
     assert_eq!(overlay_payload(&ui), &[1]);
-    assert!(!redraw_after_frame(&mut ui.tree, RedrawPolicy::OnDemand));
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
 
     app.payload = 2;
     ui.tree.request_anim_frame(ui.root);
@@ -384,15 +384,59 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
             .repainted
     );
     assert_eq!(overlay_payload(&ui), &[1]);
-    assert!(redraw_after_frame(&mut ui.tree, RedrawPolicy::OnDemand));
+    assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
     assert!(
         ui.step_with_app(SURFACE, input, &mut app)
             .unwrap()
             .repainted
     );
     assert_eq!(overlay_payload(&ui), &[2]);
-    assert!(!redraw_after_frame(&mut ui.tree, RedrawPolicy::OnDemand));
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
     assert!(!redraw_after_input(&ui.tree, false));
+}
+
+#[test]
+fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
+    use fret_data::{
+        DataStore,
+        blueprint::parse_blueprint,
+        patch::{MountedBlueprint, mount_blueprint},
+    };
+
+    struct App(MountedBlueprint);
+    impl HostApp for App {
+        fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+            std::iter::once(&mut self.0)
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(r#"template Main { text id=size width="100vw" "{$self.width}"; }"#)
+            .unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mounted.root();
+    let label = tree.find_by_key(root, "size").unwrap();
+    let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut app = App(mounted);
+
+    for width in [100.0, 200.0] {
+        let input = SurfaceFrameInput::new(root, ViewportMetrics::new([width, 30.0]), 1.0, 0.0);
+        ui.step_with_app(SURFACE, input, &mut app).unwrap();
+        assert!(!ui.tree.has_active_animations());
+        assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
+        ui.step_with_app(SURFACE, input, &mut app).unwrap();
+        assert!(
+            matches!(ui.tree.kind(label), Some(NodeKind::Text(value)) if value.as_str() == width.to_string())
+        );
+        assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
+    }
 }
 
 #[test]

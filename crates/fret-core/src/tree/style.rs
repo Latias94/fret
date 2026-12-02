@@ -8,9 +8,11 @@ use fret_render::{
 use slotmap::SparseSecondaryMap;
 
 use crate::layout::{
-    AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
-    InlineEdgePrecedence, JustifyContent, LayoutDirection, Length, Overflow, OverscrollBehavior,
-    Position, parse_grid_tracks,
+    AlignContent, AlignItems, AlignSelf, CalcId, CalcLengths, Direction, Display, EdgeInsets,
+    FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTrack, InlineEdgePrecedence,
+    JustifyContent, JustifyItems, JustifySelf, LayoutDirection, Length, Line, Overflow,
+    OverflowAnchor, OverscrollBehavior, Position, ScrollMode, TrackSize, parse_auto_tracks,
+    parse_grid_placement, parse_grid_tracks,
 };
 
 use super::{
@@ -101,7 +103,7 @@ impl ClipPath {
 // Each property declares its default, invalidation and storage once. NodeStyle is an authored
 // value. The runtime updates the corresponding retained column directly.
 macro_rules! style_columns {
-    ($value:ident;
+    ($value:ident, $length:ident;
      flags { $($(#[$bdoc:meta])* $bfield:ident: $bit:ident [$bdirty:expr] => $bname:literal $(|| $bderived:ident)?,)+ }
      dense { $($column:ident: $row:ident $([ $bits:ident ])? {
         $($(#[$doc:meta])* $field:ident: $ty:ty [$dirty:expr] = $default:expr
@@ -121,7 +123,11 @@ macro_rules! style_columns {
             $($(#[$odoc])* pub $ofield: Option<$oty>,)+
             pub grid_template_rows: Vec<GridTrack>,
             pub grid_template_columns: Vec<GridTrack>,
+            pub grid_auto_rows: Vec<TrackSize>,
+            pub grid_auto_columns: Vec<TrackSize>,
             pub cursor: Option<CursorIcon>,
+            #[doc(hidden)]
+            pub calcs: CalcLengths,
         }
 
         impl Default for NodeStyle {
@@ -133,7 +139,10 @@ macro_rules! style_columns {
                     $($ofield: None,)+
                     grid_template_rows: Vec::new(),
                     grid_template_columns: Vec::new(),
+                    grid_auto_rows: Vec::new(),
+                    grid_auto_columns: Vec::new(),
                     cursor: None,
+                    calcs: CalcLengths::default(),
                 }
             }
         }
@@ -155,6 +164,7 @@ macro_rules! style_columns {
             $(pub(crate) $scolumn: Column<$sty>,)+
             $(pub(crate) $ocolumn: Column<$oty>,)+
             pub(crate) grid: Column<GridStyle>,
+            pub(crate) calcs: Column<CalcLengths>,
             cursors: Column<NodeCursor>,
         }
 
@@ -166,14 +176,17 @@ macro_rules! style_columns {
             }
 
             fn read_property(&mut self, name: &str, $value: &UiValue) -> Option<()> {
+                let mut $length = || self.calcs.read($value);
                 match name {
                     $($bname => self.$bfield = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? },)+
                     $($($($name => self.$field = if *$value == UiValue::Null { $default } else { $read },)?)*)+
                     $($($sname => self.$sfield = if *$value == UiValue::Null { $sdefault } else { $sread },)?) +
                     $($($oname => self.$ofield = if *$value == UiValue::Null { None } else { $oread },)?) +
                     "cursor" => self.cursor = read_cursor($value)?,
-                    "grid-template-rows" => self.grid_template_rows = parse_grid_tracks($value)?,
-                    "grid-template-columns" => self.grid_template_columns = parse_grid_tracks($value)?,
+                    "grid-template-rows" => self.grid_template_rows = parse_grid_tracks($value, &mut self.calcs)?,
+                    "grid-template-columns" => self.grid_template_columns = parse_grid_tracks($value, &mut self.calcs)?,
+                    "grid-auto-rows" => self.grid_auto_rows = parse_auto_tracks($value, &mut self.calcs)?,
+                    "grid-auto-columns" => self.grid_auto_columns = parse_auto_tracks($value, &mut self.calcs)?,
                     "scroll-axis" => {
                         (self.overflow_x, self.overflow_y) = scroll_overflow($value)?;
                     }
@@ -192,7 +205,7 @@ macro_rules! style_columns {
                             LayoutEdge::Padding => &mut self.padding,
                             LayoutEdge::Margin => &mut self.margin,
                         };
-                        *edges = read_edge(*edges, side, $value)?;
+                        *edges = read_edge(*edges, side, $length()?, *$value == UiValue::Null)?;
                     },
                 }
                 Some(())
@@ -211,6 +224,7 @@ macro_rules! style_columns {
                 $(self.$scolumn.remove(id);)+
                 $(self.$ocolumn.remove(id);)+
                 self.grid.remove(id);
+                self.calcs.remove(id);
                 self.cursors.remove(id);
             }
 
@@ -224,7 +238,10 @@ macro_rules! style_columns {
                     $($ofield: self.$ocolumn.get(id).cloned(),)+
                     grid_template_rows: grid.map_or_else(Vec::new, |grid| grid.grid_template_rows.clone()),
                     grid_template_columns: grid.map_or_else(Vec::new, |grid| grid.grid_template_columns.clone()),
+                    grid_auto_rows: grid.map_or_else(Vec::new, |grid| grid.grid_auto_rows.clone()),
+                    grid_auto_columns: grid.map_or_else(Vec::new, |grid| grid.grid_auto_columns.clone()),
                     cursor: self.authored_cursor(id),
+                    calcs: self.calcs.get(id).cloned().unwrap_or_default(),
                 })
             }
 
@@ -248,20 +265,33 @@ macro_rules! style_columns {
 
             fn write_cold(&mut self, id: NodeId, style: NodeStyle) -> Dirty {
                 let mut flags = Dirty::empty();
+                let style = style.normalized();
                 $(if set_nondefault(&mut self.$scolumn, id, style.$sfield, $sdefault) { flags |= $sdirty; })+
                 $(if update_sparse(&mut self.$ocolumn, id, style.$ofield) { flags |= $odirty; })+
+                self.flags[id].bits.set(NodeBits::SCROLL_DISABLED, style.scroll_mode == ScrollMode::Never);
                 let grid = GridStyle {
                     grid_template_rows: style.grid_template_rows,
                     grid_template_columns: style.grid_template_columns,
+                    grid_auto_rows: style.grid_auto_rows,
+                    grid_auto_columns: style.grid_auto_columns,
                 };
                 if update_sparse(&mut self.grid, id, (!grid.is_empty()).then_some(grid)) {
                     flags |= STYLE_LAYOUT;
                 }
+                if self.store_calcs(id, style.calcs) { flags |= STYLE_LAYOUT; }
                 if self.set_authored_cursor(id, style.cursor) { flags |= Dirty::HIT; }
                 flags
             }
 
             pub(super) fn apply_property(&mut self, id: NodeId, name: &str, $value: &UiValue) -> Option<Dirty> {
+                let mut calcs = self.calcs.remove(id).unwrap_or_default();
+                let dirty = self.apply_style_property(id, name, $value, &mut calcs);
+                self.store_calcs(id, calcs);
+                dirty
+            }
+
+            fn apply_style_property(&mut self, id: NodeId, name: &str, $value: &UiValue, calcs: &mut CalcLengths) -> Option<Dirty> {
+                let mut $length = || calcs.read($value);
                 let (changed, flags) = match name {
                     $($bname => {
                         let value = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? };
@@ -275,7 +305,15 @@ macro_rules! style_columns {
                     $($($oname => (update_sparse(&mut self.$ocolumn, id, if *$value == UiValue::Null { None } else { $oread }), $odirty),)?) +
                     "cursor" => (self.set_authored_cursor(id, read_cursor($value)?), Dirty::HIT),
                     "grid-template-rows" | "grid-template-columns" => (
-                        self.set_grid_tracks(id, name == "grid-template-rows", parse_grid_tracks($value)?),
+                        self.edit_grid(id, |grid| Some(update(if name == "grid-template-rows" {
+                            &mut grid.grid_template_rows
+                        } else { &mut grid.grid_template_columns }, parse_grid_tracks($value, calcs)?)))?,
+                        STYLE_LAYOUT,
+                    ),
+                    "grid-auto-rows" | "grid-auto-columns" => (
+                        self.edit_grid(id, |grid| Some(update(if name == "grid-auto-rows" {
+                            &mut grid.grid_auto_rows
+                        } else { &mut grid.grid_auto_columns }, parse_auto_tracks($value, calcs)?)))?,
                         STYLE_LAYOUT,
                     ),
                     "scroll-axis" => {
@@ -302,10 +340,14 @@ macro_rules! style_columns {
                             LayoutEdge::Padding => (&mut self.padding, EdgeInsets::ZERO),
                             LayoutEdge::Margin => (&mut self.margin, EdgeInsets::ZERO),
                         };
-                        let next = read_edge(column.get(id).copied().unwrap_or(default), side, $value)?;
+                        let next = read_edge(column.get(id).copied().unwrap_or(default), side, $length()?, *$value == UiValue::Null)?;
                         (set_nondefault(column, id, next, default), STYLE_LAYOUT)
                     },
                 };
+                if name == "scroll-mode" {
+                    let disabled = self.scroll_modes.get(id) == Some(&ScrollMode::Never);
+                    self.flags[id].bits.set(NodeBits::SCROLL_DISABLED, disabled);
+                }
                 Some(if changed { flags } else { Dirty::empty() })
             }
         }
@@ -321,6 +363,7 @@ bitflags! {
         const FOCUSABLE = 1 << 1;
         const AUTOFOCUS = 1 << 2;
         const STOP_PROPAGATION = 1 << 3;
+        const SCROLL_DISABLED = 1 << 4;
     }
 }
 
@@ -328,19 +371,16 @@ bitflags! {
 pub(crate) struct GridStyle {
     pub(crate) grid_template_rows: Vec<GridTrack>,
     pub(crate) grid_template_columns: Vec<GridTrack>,
+    pub(crate) grid_auto_rows: Vec<TrackSize>,
+    pub(crate) grid_auto_columns: Vec<TrackSize>,
 }
 
 impl GridStyle {
     fn is_empty(&self) -> bool {
-        self.grid_template_rows.is_empty() && self.grid_template_columns.is_empty()
-    }
-
-    fn tracks_mut(&mut self, rows: bool) -> &mut Vec<GridTrack> {
-        if rows {
-            &mut self.grid_template_rows
-        } else {
-            &mut self.grid_template_columns
-        }
+        self.grid_template_rows.is_empty()
+            && self.grid_template_columns.is_empty()
+            && self.grid_auto_rows.is_empty()
+            && self.grid_auto_columns.is_empty()
     }
 }
 
@@ -355,7 +395,7 @@ fn set_nondefault<T: PartialEq>(column: &mut Column<T>, id: NodeId, value: T, de
 }
 
 style_columns! {
-    v;
+    v, read_length;
     flags {
         clip_children: CLIP [Dirty::ALL] => "clip-children",
         focusable: FOCUSABLE [PAINT_A11Y] => "focusable",
@@ -389,12 +429,12 @@ style_columns! {
                 "subtract" => Subtract, "dst-in" => DstIn),
       }
       layout: LayoutStyle {
-        width: Length [STYLE_LAYOUT] = Length::Auto => "width" => v.length()?,
-        height: Length [STYLE_LAYOUT] = Length::Auto => "height" => v.length()?,
-        min_width: Length [STYLE_LAYOUT] = Length::Auto => "min-width" => v.length()?,
-        min_height: Length [STYLE_LAYOUT] = Length::Auto => "min-height" => v.length()?,
-        max_width: Length [STYLE_LAYOUT] = Length::Auto => "max-width" => v.length()?,
-        max_height: Length [STYLE_LAYOUT] = Length::Auto => "max-height" => v.length()?,
+        width: Length [STYLE_LAYOUT] = Length::Auto => "width" => read_length()?,
+        height: Length [STYLE_LAYOUT] = Length::Auto => "height" => read_length()?,
+        min_width: Length [STYLE_LAYOUT] = Length::Auto => "min-width" => read_length()?,
+        min_height: Length [STYLE_LAYOUT] = Length::Auto => "min-height" => read_length()?,
+        max_width: Length [STYLE_LAYOUT] = Length::Auto => "max-width" => read_length()?,
+        max_height: Length [STYLE_LAYOUT] = Length::Auto => "max-height" => read_length()?,
         direction: LayoutDirection [STYLE_LAYOUT] = LayoutDirection::Inherit => "direction" =>
             parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
         flex_direction: FlexDirection [STYLE_LAYOUT] = FlexDirection::default() => "flex-direction" =>
@@ -413,8 +453,8 @@ style_columns! {
                 "space-between" => SPACE_BETWEEN, "space-around" => SPACE_AROUND,
                 "space-evenly" => SPACE_EVENLY),
         position: Position [STYLE_LAYOUT] = Position::default() => "position" =>
-            parse_enum!(v, Position, "relative" => Relative, "absolute" => Absolute),
-        gap: Length [STYLE_LAYOUT] = Length::Px(0.0) => "gap" => v.length()?,
+            parse_enum!(v, Position, "relative" => Relative, "absolute" => Absolute, "sticky" => Sticky),
+        gap: Length [STYLE_LAYOUT] = Length::Px(0.0) => "gap" => read_length()?,
       }
       visual: VisualStyle {
         background: Color [Dirty::PAINT] = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
@@ -426,6 +466,13 @@ style_columns! {
       }
     }
     sparse {
+        flex_basis in flex_bases: Length [STYLE_LAYOUT] = Length::Auto => "flex-basis" => read_length()?,
+        grid_auto_flow in grid_auto_flows: GridAutoFlow [STYLE_LAYOUT] = GridAutoFlow::Row => "grid-auto-flow" =>
+            parse_enum!(v, GridAutoFlow, "row" => Row, "column" => Column, "row dense" => RowDense, "column dense" => ColumnDense),
+        scroll_mode in scroll_modes: ScrollMode [Dirty::ALL] = ScrollMode::Auto => "scroll-mode" =>
+            parse_enum!(v, ScrollMode, "auto" => Auto, "always" => Always, "never" => Never, "reserve" => Reserve),
+        overflow_anchor in overflow_anchors: OverflowAnchor [STYLE_LAYOUT] = OverflowAnchor::Auto => "overflow-anchor" =>
+            parse_enum!(v, OverflowAnchor, "auto" => Auto, "none" => None),
         /// Paints sprite and icon content horizontally reflected in a right-to-left layout.
         mirror_rtl in rtl_mirrors: bool [PAINT_HIT] = false => "mirror-rtl" =>
             if *v == UiValue::Null { false } else { typed_value!(v, Bool)? },
@@ -439,19 +486,26 @@ style_columns! {
         /// Cascade precedence for the horizontal edges of padding, margin, inset, and border, respectively.
         inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 4] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 4],
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
-        hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(v.length()?),
+        hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(read_length()?),
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
     }
     optional {
+        grid_row in grid_rows: Line<GridPlacement<String>> [STYLE_LAYOUT] => "grid-row" => read_grid_placement(v)?,
+        grid_column in grid_columns: Line<GridPlacement<String>> [STYLE_LAYOUT] => "grid-column" => read_grid_placement(v)?,
+        justify_items in justify_items: JustifyItems [STYLE_LAYOUT] => "justify-items" => read_align_self(v)?,
+        justify_self in justify_selfs: JustifySelf [STYLE_LAYOUT] => "justify-self" => read_align_self(v)?,
+        align_content in align_contents: AlignContent [STYLE_LAYOUT] => "align-content" => read_align_content(v)?,
+        /// Fraction of the natural vertical extent exposed by layout and paint.
+        reveal_height in reveal_heights: f32 [Dirty::ALL] => "reveal-height" => Some(v.pixel_scalar()?.clamp(0.0, 1.0)),
+        /// Fraction of the natural horizontal extent exposed by layout and paint.
+        reveal_width in reveal_widths: f32 [Dirty::ALL] => "reveal-width" => Some(v.pixel_scalar()?.clamp(0.0, 1.0)),
         /// Clips this node and its inline descendants without changing layout.
         clip_path in clip_paths: ClipPath [PAINT_HIT] => "clip-path" => ClipPath::parse(v.as_str()?)?,
         /// Vertical spacing between rows. Falls back to `gap`.
-        row_gap in row_gaps: Length [STYLE_LAYOUT] => "row-gap" => Some(v.length()?),
+        row_gap in row_gaps: Length [STYLE_LAYOUT] => "row-gap" => Some(read_length()?),
         /// Horizontal spacing between columns. Falls back to `gap`.
-        column_gap in column_gaps: Length [STYLE_LAYOUT] => "column-gap" => Some(v.length()?),
-        aspect_ratio in aspect_ratio: f32 [STYLE_LAYOUT] => "aspect-ratio" => if *v == UiValue::Null || v.as_str() == Some("auto") { None } else {
-            Some(v.pixel_scalar().filter(|ratio| ratio.is_finite() && *ratio > 0.0)?)
-        },
+        column_gap in column_gaps: Length [STYLE_LAYOUT] => "column-gap" => Some(read_length()?),
+        aspect_ratio in aspect_ratio: f32 [STYLE_LAYOUT] => "aspect-ratio" => read_aspect_ratio(v)?,
         tab_index in tab_indices: i32 [PAINT_A11Y] => "tab-index" =>
             if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
         /// Paint-only border widths. Layout uses `border_width` and `border_width_overrides`.
@@ -468,11 +522,32 @@ impl NodeStyle {
     }
 
     pub fn clips_children(&self) -> bool {
-        clip_axes(self.clip_children, [self.overflow_x, self.overflow_y]).contains(&true)
+        self.reveal_width.is_some()
+            || self.reveal_height.is_some()
+            || clip_axes(self.clip_children, [self.overflow_x, self.overflow_y]).contains(&true)
     }
 
     pub fn scrolls(&self) -> bool {
-        [self.overflow_x, self.overflow_y].contains(&Overflow::Scroll)
+        self.scroll_mode != ScrollMode::Never
+            && [self.overflow_x, self.overflow_y].contains(&Overflow::Scroll)
+    }
+
+    /// Parses a composite length for use in this style's dimensions, edges, or grid tracks.
+    pub fn calc_length(&mut self, expression: &str) -> Option<Length> {
+        self.calcs.parse(expression)
+    }
+
+    fn normalized(mut self) -> Self {
+        let reveal = |ratio: f32| {
+            if ratio.is_finite() {
+                ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        self.reveal_width = self.reveal_width.map(reveal);
+        self.reveal_height = self.reveal_height.map(reveal);
+        self
     }
 }
 
@@ -490,7 +565,9 @@ impl NodeFlags {
     }
 
     pub(crate) fn scroll_axes(self) -> [bool; 2] {
-        [self.overflow_x, self.overflow_y].map(|overflow| overflow == Overflow::Scroll)
+        [self.overflow_x, self.overflow_y].map(|overflow| {
+            overflow == Overflow::Scroll && !self.bits.contains(NodeBits::SCROLL_DISABLED)
+        })
     }
 }
 
@@ -534,7 +611,7 @@ impl StyleColumns {
     pub(super) fn keys(&self, id: NodeId, direction: Direction) -> StyleKeys {
         let flags = self.flags[id];
         StyleKeys {
-            order: (flags.display, flags.z_index, flags.clip_axes()),
+            order: (flags.display, flags.z_index, self.clip_axes(id)),
             hit: (
                 flags.pointer_filter,
                 self.visual[id].corners,
@@ -577,21 +654,103 @@ impl StyleColumns {
             .unwrap_or_else(|| self.layout_border(id, direction))
     }
 
-    fn set_grid_tracks(&mut self, id: NodeId, rows: bool, tracks: Vec<GridTrack>) -> bool {
+    fn edit_grid(
+        &mut self,
+        id: NodeId,
+        edit: impl FnOnce(&mut GridStyle) -> Option<bool>,
+    ) -> Option<bool> {
         if let Some(grid) = self.grid.get_mut(id) {
-            let changed = update(grid.tracks_mut(rows), tracks);
+            let changed = edit(grid)?;
             if changed && grid.is_empty() {
                 self.grid.remove(id);
             }
-            return changed;
-        }
-        if tracks.is_empty() {
-            return false;
+            return Some(changed);
         }
         let mut grid = GridStyle::default();
-        *grid.tracks_mut(rows) = tracks;
-        self.grid.insert(id, grid);
-        true
+        let changed = edit(&mut grid)?;
+        if changed {
+            self.grid.insert(id, grid);
+        }
+        Some(changed)
+    }
+
+    pub(crate) fn reveal(&self, id: NodeId) -> [Option<f32>; 2] {
+        [
+            self.reveal_widths.get(id).copied(),
+            self.reveal_heights.get(id).copied(),
+        ]
+    }
+
+    pub(crate) fn clip_axes(&self, id: NodeId) -> [bool; 2] {
+        let flags = self.flags[id];
+        let [x, y] = flags.clip_axes();
+        let gutters = x != y
+            && matches!(
+                self.scroll_modes.get(id),
+                Some(ScrollMode::Always | ScrollMode::Reserve)
+            );
+        let [scroll_x, scroll_y] = flags.scroll_axes();
+        [
+            x || gutters && scroll_y || self.reveal_widths.contains_key(id),
+            y || gutters && scroll_x || self.reveal_heights.contains_key(id),
+        ]
+    }
+
+    fn store_calcs(&mut self, id: NodeId, mut calcs: CalcLengths) -> bool {
+        if !calcs.is_empty() {
+            let layout = &self.layout[id];
+            let mut used = smallvec::SmallVec::<[CalcId; 8]>::new();
+            let mut add = |length| {
+                if let Length::Calc(calc) = length {
+                    used.push(calc);
+                }
+            };
+            for length in [
+                layout.width,
+                layout.height,
+                layout.min_width,
+                layout.min_height,
+                layout.max_width,
+                layout.max_height,
+                layout.gap,
+            ] {
+                add(length);
+            }
+            for length in [&self.flex_bases, &self.row_gaps, &self.column_gaps]
+                .into_iter()
+                .filter_map(|map| map.get(id))
+            {
+                add(*length);
+            }
+            for edges in [&self.inset, &self.padding, &self.margin, &self.hit_slops]
+                .into_iter()
+                .filter_map(|map| map.get(id))
+            {
+                [
+                    Some(edges.start),
+                    Some(edges.end),
+                    Some(edges.top),
+                    Some(edges.bottom),
+                    edges.left,
+                    edges.right,
+                ]
+                .into_iter()
+                .flatten()
+                .for_each(&mut add);
+            }
+            if let Some(grid) = self.grid.get(id) {
+                grid.grid_template_rows
+                    .iter()
+                    .chain(&grid.grid_template_columns)
+                    .flat_map(GridTrack::track_sizes)
+                    .chain(&grid.grid_auto_rows)
+                    .chain(&grid.grid_auto_columns)
+                    .flat_map(|size| size.lengths())
+                    .for_each(add);
+            }
+            calcs.retain(&used);
+        }
+        update_sparse(&mut self.calcs, id, (!calcs.is_empty()).then_some(calcs))
     }
 }
 
@@ -603,6 +762,36 @@ fn read_align_self(value: &UiValue) -> Option<Option<AlignSelf>> {
         parse_enum!(value, AlignSelf, "start" => START, "center" => CENTER, "end" => END,
             "stretch" => STRETCH, "baseline" => BASELINE),
     ))
+}
+
+fn read_align_content(value: &UiValue) -> Option<Option<AlignContent>> {
+    if value.as_str() == Some("auto") {
+        return Some(None);
+    }
+    Some(Some(
+        parse_enum!(value, AlignContent, "start" => START, "center" => CENTER,
+        "end" => END, "stretch" => STRETCH, "space-around" => SPACE_AROUND,
+        "space-between" => SPACE_BETWEEN, "space-evenly" => SPACE_EVENLY),
+    ))
+}
+
+fn read_grid_placement(value: &UiValue) -> Option<Option<Line<GridPlacement<String>>>> {
+    let placement = parse_grid_placement(value)?;
+    Some((placement != Line::default()).then_some(placement))
+}
+
+fn read_aspect_ratio(value: &UiValue) -> Option<Option<f32>> {
+    let positive = |value: f32| (value.is_finite() && value > 0.0).then_some(value);
+    let ratio = if let Some(text) = value.as_str() {
+        if text == "auto" {
+            return Some(None);
+        }
+        let (width, height) = text.split_once('/')?;
+        positive(width.trim().parse().ok()?)? / positive(height.trim().parse().ok()?)?
+    } else {
+        value.pixel_scalar()?
+    };
+    Some(Some(positive(ratio)?))
 }
 
 fn optional_pixels(value: &UiValue) -> Option<Option<f32>> {
@@ -669,7 +858,7 @@ enum LayoutEdge {
 fn edge_property(name: &str) -> Option<(LayoutEdge, &str)> {
     let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
     let edge = match group {
-        "inset" if !matches!(side, "-x" | "-y") => LayoutEdge::Inset,
+        "inset" => LayoutEdge::Inset,
         "padding" => LayoutEdge::Padding,
         "margin" => LayoutEdge::Margin,
         _ => return None,
@@ -677,9 +866,11 @@ fn edge_property(name: &str) -> Option<(LayoutEdge, &str)> {
     Some((edge, side))
 }
 
-fn read_edge(mut edges: EdgeInsets, side: &str, value: &UiValue) -> Option<EdgeInsets> {
-    let length = value.length()?;
-    let physical = (!matches!(value, UiValue::Null)).then_some(length);
+fn read_edge(mut edges: EdgeInsets, side: &str, length: Length, clear: bool) -> Option<EdgeInsets> {
+    if matches!(length, Length::MinContent | Length::MaxContent) {
+        return None;
+    }
+    let physical = (!clear).then_some(length);
     match side {
         "" => edges = EdgeInsets::all(length),
         "-start" => edges.start = length,

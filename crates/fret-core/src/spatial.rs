@@ -183,7 +183,11 @@ impl UiTree {
         Some(self.parent_space(id, parent)?.homography())
     }
 
-    fn parent_space(&self, id: NodeId, parent: Option<NodeId>) -> Option<TransformSpace> {
+    pub(crate) fn parent_space(
+        &self,
+        id: NodeId,
+        parent: Option<NodeId>,
+    ) -> Option<TransformSpace> {
         let local = self.local_bounds(id)?;
         let position = if parent == self.layout.parent(id) {
             local
@@ -271,11 +275,11 @@ impl UiTree {
     }
 
     pub(crate) fn space_for_bounds(&self, id: NodeId, bounds: Rect) -> Option<TransformSpace> {
-        let placement = self
-            .layer_offsets
-            .get(id)
-            .copied()
-            .map(|offset| TransformSpace::Affine(Affine2d::translation(offset)));
+        let sticky = self.sticky_offset(id);
+        let offset = self.layer_offsets.get(id).copied().unwrap_or_default();
+        let offset = [offset[0] + sticky[0], offset[1] + sticky[1]];
+        let placement =
+            (offset != [0.0; 2]).then(|| TransformSpace::Affine(Affine2d::translation(offset)));
         let local = self.transform(id).map(|transform| {
             if transform.is_affine() {
                 TransformSpace::Affine(transform.affine(bounds))
@@ -321,17 +325,22 @@ impl UiTree {
     }
 
     pub(crate) fn child_clip_shape(&self, id: NodeId, bounds: Rect) -> Option<ClipBox> {
-        let axes = self.styles.flags[id].clip_axes();
+        let axes = self.styles.clip_axes(id);
         (axes != [false; 2]).then(|| self.padding_clip(id, bounds, axes))
     }
 
     pub(crate) fn padding_clip(&self, id: NodeId, bounds: Rect, axes: [bool; 2]) -> ClipBox {
-        ClipBox::padding_box(
-            bounds,
-            self.styles.visual[id].corners,
-            self.styles.painted_border(id, self.layout.direction(id)),
-            axes,
-        )
+        let gutter = self.scrollbar_insets(id);
+        let mut border = self.styles.painted_border(id, self.layout.direction(id));
+        for (border, gutter) in
+            border
+                .0
+                .iter_mut()
+                .zip([gutter.left, gutter.right, gutter.top, gutter.bottom])
+        {
+            *border += gutter;
+        }
+        ClipBox::padding_box(bounds, self.styles.visual[id].corners, border, axes)
     }
 
     pub(crate) fn space_snap(&self, id: NodeId, world: TransformSpace) -> Option<PixelSnap> {
