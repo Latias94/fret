@@ -19,6 +19,7 @@ const ROW_HEIGHT_PROP: &str = "row-height";
 
 /// Compile with this spec and enable `MountOptions::track_changes` when mounting.
 /// `row-height` accepts a positive logical pixel length and defaults to 24.
+/// A viewport with `role=box` can share its parent table's semantics with a fixed header.
 pub const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
     "data_table",
     &[CustomPropSpec {
@@ -114,15 +115,7 @@ impl Tables {
                     on_remove(tree, node);
                 }
             });
-            if let Some(mut sem) = tree.authored_semantics(root).cloned() {
-                if table.defaulted_role && !keep_role && sem.role == SemanticsRole::Table {
-                    sem.role = SemanticsRole::Auto;
-                }
-                sem.size_of_set = None;
-                tree.node_mut(root)
-                    .and_then(|mut node| node.set_semantics(Some(sem)))
-                    .unwrap_or_default();
-            }
+            table.clear_collection_semantics(tree, keep_role);
         }
     }
 }
@@ -171,6 +164,7 @@ pub struct MountedTable {
     pub table: Table,
     root: NodeId,
     authored_row_height: f32,
+    semantic_root: Option<NodeId>,
     defaulted_role: bool,
     rows: NodePool<TableRowKey>,
     cells: NodePool<CellKey>,
@@ -189,6 +183,7 @@ impl MountedTable {
             table: Table::default(),
             root,
             authored_row_height: DEFAULT_ROW_HEIGHT,
+            semantic_root: None,
             defaulted_role: false,
             rows: NodePool::default(),
             cells: NodePool::default(),
@@ -550,25 +545,53 @@ impl MountedTable {
     }
 
     fn publish_collection_semantics(&mut self, tree: &mut UiTree, row_count: Option<usize>) {
-        let current = tree.authored_semantics(self.root);
-        let role = current.map_or(SemanticsRole::Auto, |sem| sem.role);
-        if !matches!(role, SemanticsRole::Auto | SemanticsRole::Table) {
-            return;
+        use SemanticsRole::{Auto, Box, Table};
+
+        let role = |id| tree.authored_semantics(id).map_or(Auto, |sem| sem.role);
+        let root = match role(self.root) {
+            Auto | Table => Some(self.root),
+            Box => tree
+                .parent(self.root)
+                .filter(|&parent| role(parent) == Table),
+            _ => None,
+        };
+        if self.semantic_root != root {
+            self.clear_collection_semantics(tree, false);
         }
+        let Some(root) = root else {
+            return;
+        };
+        let current = tree.authored_semantics(root);
+        self.semantic_root = Some(root);
+        self.defaulted_role |= current.is_none_or(|sem| sem.role == Auto);
         let count =
             row_count.unwrap_or_else(|| current.and_then(|sem| sem.size_of_set).unwrap_or(0));
-        if current
-            .is_some_and(|sem| sem.role == SemanticsRole::Table && sem.size_of_set == Some(count))
-        {
+        if current.is_some_and(|sem| sem.role == Table && sem.size_of_set == Some(count)) {
             return;
         }
         let mut sem = current.cloned().unwrap_or_default();
-        sem.role = SemanticsRole::Table;
+        sem.role = Table;
         sem.size_of_set = Some(count);
-        tree.node_mut(self.root)
+        tree.node_mut(root)
             .and_then(|mut node| node.set_semantics(Some(sem)))
             .unwrap_or_default();
-        self.defaulted_role |= role == SemanticsRole::Auto;
+    }
+
+    fn clear_collection_semantics(&mut self, tree: &mut UiTree, keep_role: bool) {
+        let defaulted_role = std::mem::take(&mut self.defaulted_role);
+        let Some(root) = self.semantic_root.take() else {
+            return;
+        };
+        let Some(mut sem) = tree.authored_semantics(root).cloned() else {
+            return;
+        };
+        if defaulted_role && !keep_role && sem.role == SemanticsRole::Table {
+            sem.role = SemanticsRole::Auto;
+        }
+        sem.size_of_set = None;
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_semantics(Some(sem)))
+            .unwrap_or_default();
     }
 
     /// Call after `UiTree::dispatch`. On primary down, supply the skin's divider node and

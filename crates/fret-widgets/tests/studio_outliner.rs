@@ -11,10 +11,10 @@ use fret_core::{
     text::{TextLayoutCache, TextOverflow, TextStyle},
 };
 use fret_data::{
-    DataStore,
+    ColorScheme, DataStore, SurfaceEnvironment,
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint},
     frame::{SurfaceFrame, SurfaceFrameInput},
-    patch::{MountOptions, MountedBlueprint},
+    patch::{EnvironmentScope, MountOptions, MountedBlueprint},
 };
 use fret_render::{Color, DrawCmd, DrawList, IconStyle, StrokeLineCap, StrokeLineJoin};
 use fret_widgets::{
@@ -67,12 +67,23 @@ impl Studio {
                 "@fret-ui/studio/themes/dark.fret",
                 include_bytes!("../../../registries/fret-ui-studio/themes/dark.fret").as_slice(),
             ),
+            (
+                "@fret-ui/studio/themes/light.fret",
+                include_bytes!("../../../registries/fret-ui-studio/themes/light.fret").as_slice(),
+            ),
+            (
+                "@fret-ui/studio/themes/high-contrast.fret",
+                include_bytes!("../../../registries/fret-ui-studio/themes/high-contrast.fret")
+                    .as_slice(),
+            ),
         ] {
             assets.insert(uri, AssetBytes::Static(bytes)).unwrap();
         }
         let source = format!(
             r#"
-            import "@fret-ui/studio/themes/dark.fret"
+            theme dark color-scheme=dark {{ import "@fret-ui/studio/themes/dark.fret"; }}
+            theme light color-scheme=light {{ import "@fret-ui/studio/themes/light.fret"; }}
+            theme high-contrast high-contrast=#true {{ import "@fret-ui/studio/themes/high-contrast.fret"; }}
             import "@fret-ui/studio/components/tree_outliner.fret"
             import "@fret-ui/studio/components/split_panel.fret"
             template Fixture {{
@@ -110,6 +121,10 @@ impl Studio {
                 "Fixture",
                 MountOptions {
                     track_changes: true,
+                    environment: EnvironmentScope::Initial(studio_environment(
+                        ColorScheme::Dark,
+                        false,
+                    )),
                     ..Default::default()
                 },
             )
@@ -170,6 +185,14 @@ impl Studio {
                 )
                 .consumed
         );
+    }
+}
+
+fn studio_environment(scheme: ColorScheme, high_contrast: bool) -> SurfaceEnvironment {
+    SurfaceEnvironment {
+        color_scheme: Some(scheme),
+        high_contrast,
+        ..SurfaceEnvironment::new(ViewportMetrics::new(METRICS), 1.0, 1.0)
     }
 }
 
@@ -266,6 +289,52 @@ fn new_and_recycled_outliner_labels_use_the_authored_text_style() {
     for label in labels {
         assert_eq!(ui.tree.text_style(label), Some(&expected));
     }
+}
+
+#[test]
+fn pooled_outliner_labels_follow_the_surface_palette_from_cold_mount() {
+    let mut ui = Studio::mount([row("Scene objects", None, false)], "");
+    let root = ui.mount.root();
+    let label = ui
+        .widgets
+        .tree_row_parts(ui.row("Scene objects"))
+        .unwrap()
+        .label
+        .unwrap();
+    let prototype = ui.widgets.part(ui.node("outline"), "label").unwrap();
+    let prototype_root = ui.node("row-styles");
+    let path = ui
+        .store
+        .find_path(&ui.mount.namespace().qualify("$text.primary"))
+        .unwrap();
+    let check = |ui: &Studio, [r, g, b]: [u8; 3]| {
+        let expected = Color::from_srgb8(r, g, b, 255);
+        assert_eq!(
+            ui.store.get(path).and_then(UiValue::as_color),
+            Some(expected)
+        );
+        assert_eq!(ui.tree.style(label).unwrap().text_color, expected);
+        assert_eq!(ui.tree.style(prototype).unwrap().text_color, expected);
+        assert!(!ui.tree.eligibility(prototype_root).is_painted());
+        assert!(!ui.tree.eligibility(prototype_root).is_pointer_hittable());
+        assert!(
+            ui.tree
+                .semantic_flags(prototype)
+                .contains(SemanticsFlags::HIDDEN)
+        );
+    };
+    check(&ui, [0xe6, 0xea, 0xf0]);
+    ui.store
+        .set_surface_environment(&ui.tree, root, studio_environment(ColorScheme::Dark, true));
+    ui.step();
+    check(&ui, [255; 3]);
+    ui.store.set_surface_environment(
+        &ui.tree,
+        root,
+        studio_environment(ColorScheme::Light, false),
+    );
+    ui.step();
+    check(&ui, [0x18, 0x1b, 0x20]);
 }
 
 #[test]

@@ -1,6 +1,7 @@
+import "overlay_motion.fret"
+
 style ".app-dialog" { width "100%"; flex-direction column; align-items start; gap $space.sm; }
 style ".app-dialog-panel" {
-    width 400
     flex-direction column
     gap $space.md
     padding $space.xl
@@ -9,6 +10,8 @@ style ".app-dialog-panel" {
     border-color $border.default
     rim-color $rim.highlight
     radius $radius.lg
+}
+style ".app-dialog-panel[presentation='modal']" {
     shadow-color $shadow.overlay
     shadow-blur 24
     shadow-offset-y 8
@@ -29,14 +32,22 @@ export style ".app-dialog-button" {
     font-family $font.ui
     font-size $font.size-md
     font-weight 500
+    cursor pointer
+    transition bg "80ms" ease
+    transition border-color "80ms" ease
 }
 export style ".app-dialog-button:hover" { bg $accent.subtle; }
+export style ".app-dialog-button:active" { bg $surface.elevated; }
 export style ".app-dialog-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-export style ".app-dialog-button.primary" { bg $accent.primary; color $text.on-accent; }
-export style ".app-dialog-button.primary:hover" { bg $accent.hover; }
+export style ".app-dialog-button.primary" { bg $accent.primary; border-color $accent.primary; color $text.on-accent; }
+export style ".app-dialog-button.primary:hover" { bg $accent.hover; border-color $accent.hover; }
+export style ".app-dialog-button.primary:active" { bg $accent.active; border-color $accent.active; }
+export style ".app-dialog-button:disabled" { bg $surface.elevated; border-color $border.default; color $text.disabled; cursor auto; }
 
 export template Dialog {
     param open
+    param presentation "modal"
+    param role "dialog"
     param title "Project settings"
     param description ""
     param trigger_label "Open settings"
@@ -44,23 +55,32 @@ export template Dialog {
     param confirm_label "Save changes"
     param on_open #null
     param on_close #null
+    param on_dismiss #null
     param on_confirm #null
     box id=dialog class=app-dialog ...rest {
-        box id=dialog-anchor part=trigger {
-            slot trigger id=custom-trigger {
-                button id=dialog-trigger class=app-dialog-button label="{trigger_label}" on-click="{on_open}"
+        if "{presentation != 'embedded' || has_slot('trigger')}" id=dialog-show-trigger {
+            box id=dialog-anchor part=trigger {
+                slot trigger id=custom-trigger {
+                    button id=dialog-trigger class=app-dialog-button label="{trigger_label}" on-click="{on_open}"
+                }
             }
         }
-        box id=dialog-panel part=panel class=app-dialog-panel role=dialog layer=modal anchor="#dialog-anchor" placement=below-center bind:open="{open}" labelled-by="#dialog-title" described-by="#dialog-description" {
-            text id=dialog-title part=title class=app-dialog-title value="{title}"
-            if "{description != ''}" id=description-visible {
-                text id=dialog-description part=description class=app-dialog-description value="{description}"
-            }
-            slot body id=body
-            box id=dialog-footer part=footer class=app-dialog-footer {
-                slot footer id=custom-footer {
-                    button id=dialog-cancel class=app-dialog-button label="{cancel_label}" on-click="{on_close}"
-                    button id=dialog-confirm class="app-dialog-button primary" label="{confirm_label}" on-click="{on_confirm}"
+        if "{presentation != 'embedded' || open}" id=dialog-present {
+            box id=dialog-panel part=panel class=app-dialog-panel class:app-overlay-motion="{presentation != 'embedded'}" \
+                presentation="{presentation}" width="{presentation == 'embedded' ? '100%' : 400}" role="{role}" \
+                layer="{presentation == 'embedded' ? null : 'modal'}" anchor="{presentation == 'embedded' ? null : '#dialog-anchor'}" \
+                placement=viewport-center scrim-color=$scrim.modal bind:open="{open}" on-dismiss="{on_dismiss ?? on_close}" \
+                labelled-by="#dialog-title" described-by="#dialog-description" {
+                text id=dialog-title part=title class=app-dialog-title value="{title}"
+                if "{description != ''}" id=description-visible {
+                    text id=dialog-description part=description class=app-dialog-description value="{description}"
+                }
+                slot body id=body
+                box id=dialog-footer part=footer class=app-dialog-footer {
+                    slot footer id=custom-footer {
+                        button id=dialog-cancel class=app-dialog-button label="{cancel_label}" on-click="{on_close}" autofocus=#true
+                        button id=dialog-confirm class="app-dialog-button primary" label="{confirm_label}" on-click="{on_confirm}"
+                    }
                 }
             }
         }

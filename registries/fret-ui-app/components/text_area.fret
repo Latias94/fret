@@ -1,0 +1,68 @@
+import "scroll_area.fret"
+
+style ".app-text-area-field" { width "100%"; flex-direction column; gap $space.xs; }
+style ".app-text-area-label" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+}
+style ".app-text-area-frame" {
+    width "100%"
+    min-height 0
+    bg $surface.input
+    border-color $border.default
+    border-width 1
+    rim-color $rim.highlight
+    radius $radius.md
+    clip-children #true
+    transition border-color "80ms" ease-out
+}
+style ".app-text-area-frame:hover" { border-color $border.strong; }
+style ".app-text-area-frame.invalid" { border-color $status.danger; }
+style ".app-text-area-frame:disabled" { bg $surface.raised; border-color $border.default; }
+style ".app-text-area-editor" {
+    width "100%"
+    min-width 0
+    min-height "100%"
+    flex-shrink 0
+    padding $space.sm
+    padding-end $space.lg
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    line-height 20
+    vertical-align top
+    cursor text
+}
+style ".app-text-area-editor:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
+style ".app-text-area-editor:read-only" { color $text.secondary; }
+style ".app-text-area-editor:disabled" { color $text.disabled; cursor auto; }
+style ".app-text-area-hint" { color $text.muted; font-family $font.ui; font-size $font.size-sm; line-height 20; }
+style ".app-text-area-hint.error" { color $status.danger; }
+
+export template TextArea {
+    param value
+    param label: string = "Notes"
+    param placeholder: string = ""
+    param description: string = ""
+    param error: string = ""
+    param height 104
+    param commit: string = "change"
+    param disabled: bool = #false
+    param read_only: bool = #false
+    param invalid: bool = #false
+
+    box id=text-area-field part=root class=app-text-area-field disabled="{disabled}" ...rest {
+        text id=text-area-label part=label class=app-text-area-label value="{label}"
+        box id=text-area-frame part=frame class=app-text-area-frame class:invalid="{invalid || error != ''}" height="{height}" {
+            use ScrollArea id=text-area-scroll label="{label}" visibility=hover overscroll=contain {
+                text_area id=text-area part=input class=app-text-area-editor labelled-by="#text-area-label" described-by="#text-area-hint" \
+                    placeholder="{placeholder}" aria-invalid="{invalid || error != ''}" read-only="{read_only}" bind:value="{value}" commit="{commit}"
+            }
+        }
+        if "{description != '' || error != ''}" id=text-area-hint-visible {
+            text id=text-area-hint part=description class=app-text-area-hint class:error="{error != ''}" value="{error == '' ? description : error}"
+        }
+    }
+}

@@ -1638,7 +1638,7 @@ impl DataStore {
             {
                 let binding = &mut subs.bindings[id];
                 match (binding.prop.as_str(), binding.pending, &binding.previous) {
-                    ("value", None | Some(Unchanged), Some(value)) if binding_can_run(tree, binding) => {
+                    ("value", None | Some(Unchanged), Some(value)) if binding_can_run(tree, binding, &self.mounts) => {
                         let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property("value", value));
                         stats.bindings_patched += usize::from(patched);
                     }
@@ -1654,7 +1654,7 @@ impl DataStore {
                         binding.pending = None;
                         return false;
                     }
-                    if !binding_can_run(tree, binding) {
+                    if !binding_can_run(tree, binding, &self.mounts) {
                         return true;
                     }
                     binding.pending = None;
@@ -2063,7 +2063,7 @@ impl DataStore {
                     if tree.kind(binding.node).is_none() {
                         continue;
                     }
-                    if binding_can_run(tree, binding) {
+                    if binding_can_run(tree, binding, &self.mounts) {
                         return false;
                     }
                     parked = true;
@@ -2084,7 +2084,11 @@ impl DataStore {
     }
 }
 
-fn binding_can_run(tree: &UiTree, binding: &Binding) -> bool {
+fn binding_can_run(
+    tree: &UiTree,
+    binding: &Binding,
+    mounts: &FxHashMap<MountToken, MountRuntime>,
+) -> bool {
     let prop = binding.prop.as_str();
     let reveals_self = matches!(
         prop,
@@ -2094,7 +2098,11 @@ fn binding_can_run(tree: &UiTree, binding: &Binding) -> bool {
     while let Some(node) = current {
         let at_target = node == binding.node;
         let surface = tree.layer_surface(node);
-        if !(tree.eligibility(node).is_painted() || at_target && reveals_self)
+        if !(tree.eligibility(node).is_painted()
+            || at_target && reveals_self
+            // Widget style prototypes provide live input to visible pooled nodes.
+            || mounts.get(&binding.owner).and_then(|mount| mount.changes.prop(node, "part")).and_then(UiValue::as_str)
+                == Some("style-prototype"))
             || binding_exiting(tree, node) && !(at_target && prop == "open" && surface.is_some())
         {
             return false;

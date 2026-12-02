@@ -1,0 +1,80 @@
+import "@fret-ui/icons/index.fret" as=icons
+
+keyframes app-progress-travel {
+    at 0 { origin-x 0; }
+    at 1 { origin-x 1; }
+}
+keyframes app-spinner-turn {
+    at 0 { rotation 0; }
+    at 1 { rotation 6.283185; }
+}
+
+style ".app-progress" { width "100%"; flex-direction column; gap $space.xs; pointer-filter ignore-tree; }
+style ".app-progress-header" { align-items center; justify-content space-between; gap $space.sm; }
+style ".app-progress-label" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+}
+style ".app-progress-reading" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-variant-numeric tabular
+    wrap #false
+}
+style ".app-progress-track" {
+    width "100%"
+    height 6
+    bg $surface.elevated
+    border-width 1
+    border-color $border.subtle
+    radius $radius.pill
+    clip-children #true
+}
+style ".app-progress-fill" {
+    width "100%"
+    height "100%"
+    bg $accent.brand
+    radius $radius.pill
+    origin-x 0
+    transition scale-x "120ms" ease-out
+}
+style ".app-progress-fill:rtl" { origin-x 1; }
+style ".app-progress-fill.indeterminate" { animation app-progress-travel "900ms" ease-in-out iterations=infinite direction=alternate; }
+style ".app-spinner" { align-items center; gap $space.sm; align-self start; pointer-filter ignore-tree; }
+style ".app-spinner-icon" { animation app-spinner-turn "850ms" linear iterations=infinite; }
+
+export template ProgressBar {
+    param value #null
+    param label: string = "Progress"
+    param busy_label: string = "In progress"
+    param show_value: bool = #true
+
+    tokens { progress.percent "{clamp(value ?? 0, 0, 100):.0}%"; }
+    box id=progress-bar part=root class=app-progress role=progressbar aria-valuenow="{value}" \
+        aria-label="{label}{value == null && label != '' ? ': ' : ''}{value == null ? busy_label : ''}" ...rest {
+        box id=progress-header class=app-progress-header when="{label != '' || show_value}" {
+            text id=progress-label part=label class=app-progress-label value="{label}" when="{label != ''}"
+            text id=progress-value part=value class=app-progress-reading value="{value == null ? busy_label : $progress.percent}" when="{show_value}"
+        }
+        box id=progress-track part=track class=app-progress-track {
+            box id=progress-fill part=fill class=app-progress-fill class:indeterminate="{value == null}" \
+                scale-x="{value == null ? 0.32 : clamp(value, 0, 100) / 100}"
+        }
+    }
+}
+
+export template Spinner {
+    param label: string = "Loading"
+    param size: float = 16
+    param show_label: bool = #false
+
+    box id=spinner part=root class=app-spinner role=status aria-live=polite aria-label="{label}" ...rest {
+        box id=spinner-rotation class=app-spinner-icon {
+            use icons::Icon id=spinner-icon part=icon path=$icons::icon.refresh size="{size}" color=$accent.brand
+        }
+        text id=spinner-label part=label class=app-progress-label value="{label}" when="{show_label}"
+    }
+}

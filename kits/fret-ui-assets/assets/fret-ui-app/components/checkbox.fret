@@ -7,11 +7,12 @@ style ".app-checkbox" {
     radius $radius.sm
     cursor pointer
     cue-value-change "@fret-ui/app/cues/click" haptic=light
+    transition bg "80ms" ease
 }
 style ".app-checkbox:hover" { bg $accent.subtle; }
 style ".app-checkbox:active" { bg $surface.elevated; }
 style ".app-checkbox:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-checkbox:disabled" { opacity 0.5; cursor auto; }
+style ".app-checkbox:disabled" { bg "{alpha($surface.base, 0)}"; cursor auto; }
 
 style ".app-checkbox-mark" {
     width 16
@@ -22,18 +23,23 @@ style ".app-checkbox-mark" {
     border-width 1
     border-color $border.strong
     bg $surface.input
-    radius $radius.sm
+    radius "{$radius.md / 2}"
     pointer-filter ignore-tree
 }
 style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
+style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
+style ".app-checkbox-mark.invalid" { border-color $status.danger; }
 style ".app-checkbox-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-checkbox-label:disabled" { color $text.disabled; }
 style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }
+style ".app-checkbox-glyph:disabled" { color $text.disabled; }
 
 export template Checkbox {
     param checked
     param label "Show grid"
-    toggle id=checkbox part=control class=app-checkbox role=checkbox labelled-by="#checkbox-label" bind:checked="{checked}" ...rest {
-        box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{$self.checked != false}" {
+    param aria-invalid #false
+    toggle id=checkbox part=control class=app-checkbox role=checkbox labelled-by="#checkbox-label" aria-invalid="{aria-invalid}" bind:checked="{checked}" ...rest {
+        box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{$self.checked != false}" class:invalid="{aria-invalid}" {
             if "{$self.checked != false}" id=checkbox-mark-visible {
                 icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{$self.checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
             }

@@ -1,10 +1,28 @@
 import "field.fret"
 
-style ".app-slider" { width "100%"; height $control.height; align-items center; }
+style ".app-slider" { width "100%"; height $control.height; align-items center; cursor pointer; }
+style ".app-slider.vertical" { height 120; min-height 120; flex-direction column; }
+style ".app-slider:disabled" { cursor auto; }
 style ".app-slider-track" { width "100%"; height 6; radius $radius.pill; bg $accent.subtle; hit-slop 6; }
+style ".app-slider-track.vertical" { width 6; height "100%"; }
 style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primary; pointer-filter ignore-tree; }
-style ".app-slider-thumb" { width 16; height 16; radius $radius.pill; bg $surface.overlay; border-width 1; border-color $border.strong; }
+style ".app-slider-fill.vertical" { width "100%"; }
+style ".app-slider-fill:disabled" { bg $text.disabled; }
+style ".app-slider-thumb" {
+    width 16
+    height 16
+    radius $radius.pill
+    bg $surface.overlay
+    border-width 1
+    border-color $border.strong
+    cursor pointer
+    transition bg "80ms" ease
+    transition border-color "80ms" ease
+}
+style ".app-slider-thumb:hover" { bg $accent.subtle; border-color $border.focus; }
+style ".app-slider-thumb:active" { bg $accent.primary; border-color $accent.primary; }
 style ".app-slider-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".app-slider-thumb:disabled" { bg $surface.elevated; border-color $border.default; cursor auto; }
 
 export template Slider {
     param label "Level"
@@ -12,10 +30,12 @@ export template Slider {
     param min 0
     param max 100
     param step 1
+    param orientation "horizontal"
     use Field id=slider-field label="{label}" {
-        slider id=slider part=control class=app-slider labelled-by="{label_ref}" bind:value="{value}" min="{min}" max="{max}" step="{step}" {
-            box id=slider-track part=track class=app-slider-track {
-                box id=slider-fill part=fill class=app-slider-fill
+        slider id=slider part=control class=app-slider class:vertical="{orientation == 'vertical'}" labelled-by="{label_ref}" \
+            bind:value="{value}" min="{min}" max="{max}" step="{step}" orientation="{orientation}" ...rest {
+            box id=slider-track part=track class=app-slider-track class:vertical="{orientation == 'vertical'}" {
+                box id=slider-fill part=fill class=app-slider-fill class:vertical="{orientation == 'vertical'}"
                 box id=slider-thumb part=thumb class=app-slider-thumb
             }
         }

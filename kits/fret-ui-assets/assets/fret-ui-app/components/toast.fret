@@ -1,3 +1,6 @@
+import "@fret-ui/icons/index.fret" as=icons
+import "overlay_motion.fret"
+
 style ".app-toast" { width "100%"; flex-direction column; }
 
 style ".app-toast-panel" {
@@ -19,13 +22,12 @@ style ".app-toast-indicator" {
     align-items center
     justify-content center
     radius $radius.pill
-    bg "{alpha($status.info, 0.14)}"
+    bg $status.info-tint
     pointer-filter ignore-tree
 }
 style ".app-toast-indicator[tone='success']" { bg $status.success-tint; }
 style ".app-toast-indicator[tone='warning']" { bg $status.warning-tint; }
 style ".app-toast-indicator[tone='danger']" { bg $status.danger-tint; }
-style ".app-toast-glyph" { width 15; height 15; }
 
 style ".app-toast-content" {
     min-width 0
@@ -40,6 +42,7 @@ style ".app-toast-title" {
     font-size $font.size-md
     font-weight 500
 }
+style ".app-toast-title[tone='success']" { color $status.success; }
 
 style ".app-toast-message" {
     color $text.secondary
@@ -54,12 +57,15 @@ style ".app-toast-dismiss" {
     align-items center
     justify-content center
     radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease
 }
 
 style ".app-toast-dismiss:hover" { bg $accent.subtle; }
+style ".app-toast-dismiss:active" { bg $surface.elevated; }
 style ".app-toast-dismiss:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-toast-close-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
 
+// Pass a queue entry's host key as `payload` to identify it in `on_dismiss`.
 export template Toast {
     param open #false
     param presentation "embedded"
@@ -69,20 +75,21 @@ export template Toast {
     param tone "info"
     param dismiss_label "Dismiss notification"
     param on_dismiss #null
+    param payload #null
     box id=toast part=root class=app-toast ...rest {
         if "{presentation == 'floating' || open}" id=toast-present {
-            box id=toast-panel part=panel class=app-toast-panel presentation="{presentation}" \
+            box id=toast-panel part=panel class=app-toast-panel class:app-overlay-motion="{presentation == 'floating'}" presentation="{presentation}" \
                 width="{presentation == 'floating' ? 320 : '100%'}" role="{tone == 'danger' ? 'alert' : 'status'}" \
                 layer="{presentation == 'floating' ? 'persistent' : null}" open="{open}" \
                 anchor="{presentation == 'floating' ? '#toast' : null}" placement="{placement}" \
                 labelled-by="#toast-title" described-by="#toast-message" {
                 box id=toast-indicator part=indicator class=app-toast-indicator tone="{tone}" {
-                    icon class=app-toast-glyph stroke-width=2 \
-                        path="{tone == 'success' ? 'm5 12 4 4L19 6' : tone == 'warning' || tone == 'danger' ? 'M12 8v4m0 4h.01' : 'M12 16v-4m0-4h.01'}" \
+                    use "icons::Icon" id=toast-glyph size=15 \
+                        path="{tone == 'success' ? $icons::icon.check : tone == 'warning' ? $icons::icon.warning : tone == 'danger' ? $icons::icon.error : $icons::icon.info}" \
                         color="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : $status.info}"
                 }
                 box id=toast-content part=content class=app-toast-content {
-                    text id=toast-title part=title class=app-toast-title value="{title}"
+                    text id=toast-title part=title class=app-toast-title tone="{tone}" value="{title}"
                     slot body id=slot-body {
                         if "{message != ''}" id=toast-has-message {
                             text id=toast-message part=message class=app-toast-message value="{message}"
@@ -91,8 +98,8 @@ export template Toast {
                 }
                 slot actions id=slot-actions {
                     if "{on_dismiss != null}" id=toast-can-dismiss {
-                        button id=toast-dismiss part=close class=app-toast-dismiss aria-label="{dismiss_label}" on-click="{on_dismiss}" {
-                            icon "m18 6-12 12M6 6l12 12" stroke-width=2 class=app-toast-close-icon
+                        button id=toast-dismiss part=close class=app-toast-dismiss aria-label="{dismiss_label}" on-click="{on_dismiss}" arg="{payload}" {
+                            use "icons::Icon" id=toast-close-icon path=$icons::icon.close size=14 color=$text.secondary pointer-filter=ignore-tree
                         }
                     }
                 }

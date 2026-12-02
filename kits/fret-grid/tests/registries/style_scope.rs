@@ -65,7 +65,7 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
 }
 
 #[test]
-fn app_select_and_slotted_command_results_keep_their_chrome() {
+fn app_select_and_command_results_keep_their_chrome() {
     let mut pack = Pack::read("app");
     let tester = mount_gallery(
         revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false),
@@ -88,11 +88,17 @@ fn app_select_and_slotted_command_results_keep_their_chrome() {
             > tree.bounds(trigger).unwrap().x + 1.0
     );
 
-    for key in ["export-png", "export-jpeg"] {
-        let style = tree.style(keyed(&tester, key)).unwrap();
-        assert_eq!(style.min_height, Length::Px(28.0), "{key}");
-        assert!(style.padding.top != Length::Px(0.0), "{key}");
-        assert_eq!(style.text_color, token(&tester, "$text.primary"), "{key}");
+    let snapshot = tester.snapshot();
+    for label in ["Export PNG", "Export JPEG"] {
+        let [result] = Finder::Label(label)
+            .and(Finder::Role(fret_core::semantics::SemanticsRole::Button))
+            .find(&snapshot)
+            .try_into()
+            .unwrap();
+        let style = tree.style(result).unwrap();
+        assert_eq!(style.min_height, Length::Px(28.0), "{label}");
+        assert!(style.padding.top != Length::Px(0.0), "{label}");
+        assert_eq!(style.text_color, token(&tester, "$text.primary"), "{label}");
     }
 }
 

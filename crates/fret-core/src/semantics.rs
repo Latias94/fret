@@ -43,7 +43,8 @@ records! {
         #[default] Auto, Box, Text, TextInput, Button, Image, Viewport, Custom, ScrollView,
         CheckBox, ListBox, Option, Tree, TreeItem, Tabs, Tab, TabPanel, SpinButton, Dialog,
         ComboBox, MultilineTextInput, Switch, Slider, RadioButton, Table, Row, Cell, Alert, Status,
-        Menu, MenuItem, MenuItemCheckBox, Separator, Splitter, ScrollBar,
+        Menu, MenuItem, MenuItemCheckBox, Separator, Splitter, ScrollBar, RadioGroup, AlertDialog,
+        ProgressIndicator, ColumnHeader,
     }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     pub enum LiveRegion { Polite, Assertive }
@@ -212,6 +213,7 @@ impl SemanticsRole {
             "splitter" => Self::Splitter,
             "scrollbar" | "scroll-bar" => Self::ScrollBar,
             "radio" | "radio-button" => Self::RadioButton,
+            "radiogroup" | "radio-group" => Self::RadioGroup,
             "listbox" | "list-box" => Self::ListBox,
             "option" => Self::Option,
             "menu" => Self::Menu,
@@ -224,9 +226,12 @@ impl SemanticsRole {
             "tabpanel" | "tab-panel" => Self::TabPanel,
             "spinbutton" | "spin-button" => Self::SpinButton,
             "dialog" => Self::Dialog,
+            "alertdialog" | "alert-dialog" => Self::AlertDialog,
+            "progressbar" | "progress-indicator" => Self::ProgressIndicator,
             "table" => Self::Table,
             "row" => Self::Row,
             "cell" => Self::Cell,
+            "columnheader" | "column-header" => Self::ColumnHeader,
             "alert" => Self::Alert,
             "status" => Self::Status,
             _ => return None,
@@ -587,11 +592,21 @@ impl UiTree {
             node.actions.remove(A::EDIT_TEXT | NUMERIC_ACTIONS);
         }
         if node.flags.contains(F::SECRET) {
+            let public = |&target: &NodeId| {
+                if target == id || self.kind(target).is_none() {
+                    return false;
+                }
+                let flags = self.semantic_flags(target);
+                crate::NodeEligibility::projects_semantics(flags)
+                    && !flags.intersects(F::SECRET | F::AGENT_HIDDEN)
+            };
             return Some(SemanticsNode {
                 actions: node.actions,
                 role: node.role,
                 flags: node.flags,
                 source_span: node.source_span,
+                labelled_by: node.labelled_by.filter(public),
+                described_by: node.described_by.filter(public),
                 ..Default::default()
             });
         }

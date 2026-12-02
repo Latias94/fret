@@ -140,14 +140,39 @@ impl AuthoredMenu<'_> {
         popup: NodeId,
         listbox: bool,
     ) -> Level {
-        let children: Vec<_> = tree
+        let mut children = Vec::new();
+        let mut pending: Vec<_> = tree
             .children(popup)
             .iter()
-            .filter_map(|&node| {
-                let part = *self.parts.get(&node)?;
-                matches!(part, "option" | "check" | "separator" | "submenu").then_some((node, part))
-            })
+            .rev()
+            .map(|&id| (id, false))
             .collect();
+        while let Some((node, scrolled)) = pending.pop() {
+            let part = if scrolled {
+                self.mount.part(node)
+            } else {
+                self.parts.get(&node).copied()
+            };
+            match part {
+                Some(part @ ("option" | "check" | "separator" | "submenu")) => {
+                    children.push((node, part));
+                }
+                Some("popup") => {}
+                Some("options-scroll") if listbox && self.mount.tag(node) == Some("scroll_bar") => {
+                    // The scrollbar owns its chrome. Its viewport holds the dropdown's rows.
+                    if let Some(viewport) = tree.children(node).iter().copied().find(|&child| {
+                        self.mount.tag(child) == Some("scroll_view")
+                            && self.mount.part(child) == Some("viewport")
+                    }) {
+                        pending.extend(tree.children(viewport).iter().rev().map(|&id| (id, true)));
+                    }
+                }
+                _ if listbox && self.mount.tag(node) == Some("box") => {
+                    pending.extend(tree.children(node).iter().rev().map(|&id| (id, scrolled)));
+                }
+                _ => {}
+            }
+        }
         let size = children
             .iter()
             .filter(|(_, part)| *part != "separator")
@@ -316,10 +341,16 @@ impl Widgets {
     ) -> Option<Menu> {
         let trigger = anatomy.part("trigger").unwrap_or(owner);
         let layer = anatomy.part("popup")?;
+        let listbox = mount.tag(owner) == Some("dropdown");
         let label = anatomy
             .part("label")
+            .or_else(|| {
+                tree.children(trigger)
+                    .iter()
+                    .copied()
+                    .find(|&node| listbox && mount.part(node) == Some("label"))
+            })
             .or_else(|| matches!(tree.kind(trigger), Some(NodeKind::Text(_))).then_some(trigger));
-        let listbox = mount.tag(owner) == Some("dropdown");
         super::authored::attach_focusable(tree, trigger, trigger_keys());
         tree.set_control_keys(layer, popup_keys());
         let _ = tree
@@ -401,14 +432,14 @@ impl Widgets {
         source: ChangeSource,
         seat: SeatId,
     ) -> bool {
-        let Some(layer) = self.dropdown_layer(owner) else {
+        let Some(Control::Menu(menu)) = self.controls.get(&owner) else {
             return false;
         };
         self.set_menu_expanded(
             tree,
             root,
             owner,
-            !tree.layers().contains(layer),
+            !menu.is_open(tree, menu.layer),
             source,
             seat,
         )
@@ -460,14 +491,14 @@ impl Widgets {
         let Some((owner, layer)) = self.menu_popup(tree, target) else {
             return false;
         };
+        let Some(Control::Menu(menu)) = self.controls.get_mut(&owner) else {
+            return false;
+        };
         let changed = if expanded {
-            let Some(Control::Menu(menu)) = self.controls.get_mut(&owner) else {
-                return false;
-            };
             let initial = menu.selected_at(tree, layer);
             menu.open_level(tree, root, layer, initial, source, seat)
         } else {
-            close_popup(tree, layer, source, seat)
+            menu.close_level(tree, layer, source, seat)
         };
         self.sync_dropdown_semantics(tree);
         changed
@@ -636,7 +667,7 @@ impl Widgets {
                 let surface = tree.layer_surface(popup)?;
                 let focus = tree
                     .focused_for_seat(seat)
-                    .filter(|&id| tree.parent(id) == Some(popup))?;
+                    .filter(|&id| routed_targets(tree, id).last() == Some(popup))?;
                 Some((surface, focus))
             })
             .collect();
@@ -658,10 +689,8 @@ impl Widgets {
         let &Target::Option(owner, index) = self.targets.get(&node)? else {
             return None;
         };
-        let address = ItemAddress {
-            layer: tree.parent(node)?,
-            index,
-        };
+        let layer = routed_targets(tree, node).last()?;
+        let address = ItemAddress { layer, index };
         let Control::Menu(menu) = self.controls.get(&owner)? else {
             return None;
         };
@@ -876,14 +905,14 @@ impl Menu {
         let text = self
             .selected
             .and_then(|item| self.row(item))
-            .map(|row| row.label.clone())
-            .unwrap_or_default();
+            .map(|row| row.label.clone());
+        let mut sem = tree.authored_semantics(id).cloned().unwrap_or_default();
         if let Some(label) = self.label {
+            let caption = text.clone().or_else(|| sem.placeholder.clone());
             let _ = tree
                 .node_mut(label)
-                .and_then(|mut node| node.set_text(text.clone()));
+                .and_then(|mut node| node.set_text(caption.unwrap_or_default()));
         }
-        let mut sem = tree.authored_semantics(id).cloned().unwrap_or_default();
         sem.role = if self.listbox { R::ComboBox } else { R::Button };
         sem.has_popup = Some(if self.listbox {
             HasPopup::ListBox
@@ -893,8 +922,12 @@ impl Menu {
         if !sem.controls.contains(&self.layer) {
             sem.controls.push(self.layer);
         }
-        sem.value = Some(text);
-        let open = tree.layers().contains(self.layer);
+        sem.value = if self.listbox {
+            text
+        } else {
+            Some(text.unwrap_or_default())
+        };
+        let open = self.is_open(tree, self.layer);
         let can_open = self.can_open(tree, self.layer);
         sem.actions.set(A::ACTIVATE, open || can_open);
         sem.actions.set(A::EXPAND, !open && can_open);
@@ -905,15 +938,26 @@ impl Menu {
     }
 
     pub(super) fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: &UiValue) -> bool {
-        let selected = if let Some(key) = value.as_str() {
-            let Some(choice) = self.find_choice(tree, self.layer, key) else {
-                return false;
-            };
-            Some(choice)
-        } else if value == &UiValue::Null {
-            None
-        } else {
-            return false;
+        let layer = self.layer;
+        let selected = match value {
+            UiValue::Str(key) => match self.find_choice(tree, layer, key) {
+                Some(choice) => Some(choice),
+                // Keep the visual selection usable until the user commits a replacement.
+                None if self.authored && self.listbox => {
+                    self.levels.get(&layer).and_then(|level| {
+                        level
+                            .rows
+                            .iter()
+                            .position(|row| {
+                                matches!(row.kind, ItemKind::Option) && row.available(tree, layer)
+                            })
+                            .map(|index| ItemAddress { layer, index })
+                    })
+                }
+                None => return false,
+            },
+            UiValue::Null => None,
+            _ => return false,
         };
         self.select(tree, id, selected);
         self.sync_popup_semantics(tree, self.trigger, self.layer);
@@ -925,13 +969,20 @@ impl Menu {
     }
 
     fn find_choice(&self, tree: &UiTree, layer: NodeId, key: &str) -> Option<ItemAddress> {
+        let eligible = |row: &Row| {
+            if self.authored && self.listbox {
+                row.available(tree, layer)
+            } else {
+                tree.parent(row.node) == Some(layer)
+            }
+        };
         self.levels
             .get(&layer)?
             .rows
             .iter()
             .enumerate()
             .find_map(|(index, row)| match row.kind {
-                ItemKind::Option if row.key == key && tree.parent(row.node) == Some(layer) => {
+                ItemKind::Option if row.key == key && eligible(row) => {
                     Some(ItemAddress { layer, index })
                 }
                 ItemKind::Submenu(child) => self.find_choice(tree, child, key),
@@ -953,7 +1004,11 @@ impl Menu {
     }
 
     fn selected_at(&self, tree: &UiTree, layer: NodeId) -> Option<NodeId> {
-        let row = self.row(self.selected?)?;
+        let selected = self.selected?;
+        let row = self.row(selected)?;
+        if selected.layer == layer {
+            return Some(row.node);
+        }
         successors(Some(row.node), |&id| tree.parent(id)).find(|&id| tree.parent(id) == Some(layer))
     }
 
@@ -961,6 +1016,13 @@ impl Menu {
         self.levels
             .get(&layer)
             .is_some_and(|level| level.rows.iter().any(|row| row.available(tree, layer)))
+    }
+
+    fn is_open(&self, tree: &UiTree, layer: NodeId) -> bool {
+        tree.layers().contains(layer)
+            && !(self.listbox
+                && layer == self.layer
+                && tree.pseudo_state(layer).contains(PseudoState::EXITING))
     }
 
     fn open_level(
@@ -972,7 +1034,7 @@ impl Menu {
         source: ChangeSource,
         seat: SeatId,
     ) -> bool {
-        if tree.layers().contains(layer) {
+        if self.is_open(tree, layer) {
             return false;
         }
         let Some(anchor) = (if layer == self.layer {
@@ -999,6 +1061,10 @@ impl Menu {
         let Some(target) = target.map(|row| row.node) else {
             return false;
         };
+        if tree.layers().contains(layer) {
+            tree.cancel_exit(layer);
+            let _ = tree.close_layer(layer);
+        }
         let Some(previous) = tree.style(layer) else {
             return false;
         };
@@ -1018,7 +1084,9 @@ impl Menu {
                 }
             }
         }
-        let parent = (layer != self.layer).then(|| tree.parent(anchor)).flatten();
+        let parent = (layer != self.layer)
+            .then(|| routed_targets(tree, anchor).last())
+            .flatten();
         if let Some(parent) = parent {
             close_child_popup(tree, root, parent, source, seat);
         }
@@ -1061,6 +1129,26 @@ impl Menu {
         true
     }
 
+    fn close_level(
+        &self,
+        tree: &mut UiTree,
+        layer: NodeId,
+        source: ChangeSource,
+        seat: SeatId,
+    ) -> bool {
+        if !self.is_open(tree, layer) {
+            return false;
+        }
+        if self.listbox && layer == self.layer && tree.start_exit_for_seat(layer, source, seat) {
+            tree.set_pseudo_state(layer, PseudoState::OPEN, false);
+            if let Some(anchor) = tree.parent(layer) {
+                control_cue(tree, anchor, CueTrigger::Close, source, seat);
+            }
+            return true;
+        }
+        close_popup(tree, layer, source, seat)
+    }
+
     fn activate_item(
         &mut self,
         tree: &mut UiTree,
@@ -1084,7 +1172,7 @@ impl Menu {
                     return false;
                 }
                 let changed = self.select(tree, owner, Some(address));
-                close_popup(tree, self.layer, source, seat);
+                self.close_level(tree, self.layer, source, seat);
                 emit(
                     tree,
                     if row_path.is_some() { node } else { owner },
@@ -1152,7 +1240,7 @@ impl Menu {
     ) -> bool {
         use KeyCode::{Arrow, Character, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
-        let opened = tree.layers().contains(layer);
+        let opened = self.is_open(tree, layer);
         let source = tree.active_input_device_for_seat(seat).source();
         let rtl = tree.root_direction() == Direction::Rtl;
         if !opened && layer != self.layer {
@@ -1160,7 +1248,7 @@ impl Menu {
         }
         match stroke.key {
             Arrow(Up) if opened && stroke.modifiers.alt => {
-                return close_popup(tree, self.layer, source, seat);
+                return self.close_level(tree, self.layer, source, seat);
             }
             Arrow(Left | Right) if opened => {
                 if (stroke.key == Arrow(Left)) != rtl {
@@ -1218,16 +1306,17 @@ impl Menu {
     }
 
     fn sync_popup_semantics(&mut self, tree: &mut UiTree, anchor: NodeId, layer: NodeId) {
-        let open = tree.layers().contains(layer);
+        let open = self.is_open(tree, layer);
         if !open && let Some(level) = self.levels.get_mut(&layer) {
             level.typeahead = Typeahead::default();
             level.reveal_after_layout = None;
         }
         let active = tree.focused().filter(|&focused| {
-            open && tree.parent(focused) == Some(layer)
-                && tree
-                    .authored_semantics(focused)
-                    .is_some_and(|sem| sem.actions.contains(A::ACTIVATE))
+            open && routed_targets(tree, focused).last() == Some(layer)
+                && tree.authored_semantics(focused).is_some_and(|sem| {
+                    matches!(sem.role, R::Option | R::MenuItem | R::MenuItemCheckBox)
+                        && sem.actions.contains(A::ACTIVATE)
+                })
                 && !tree
                     .semantic_flags(focused)
                     .intersects(F::HIDDEN | F::DISABLED)
@@ -1262,17 +1351,11 @@ impl Menu {
 
 impl Row {
     fn available(&self, tree: &UiTree, parent: NodeId) -> bool {
-        tree.parent(self.node) == Some(parent)
-            && !matches!(self.kind, ItemKind::Separator)
-            && tree
-                .style(self.node)
-                .is_some_and(|style| style.focusable && style.display != Display::None)
-            && !tree
-                .pseudo_state(self.node)
-                .intersects(PseudoState::DISABLED | PseudoState::EXITING)
-            && !tree
-                .authored_semantics(self.node)
-                .is_some_and(|sem| sem.flags.contains(F::HIDDEN))
+        !matches!(self.kind, ItemKind::Separator)
+            && tree.style(self.node).is_some_and(|style| style.focusable)
+            && routed_targets(tree, self.node)
+                .take_while(|&node| node == parent || tree.eligibility(node).is_focus_eligible())
+                .any(|node| node == parent)
     }
 }
 

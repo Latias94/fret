@@ -92,6 +92,29 @@ impl DiskRoot {
 }
 
 impl Files {
+    /// Gives a registry directory the package identity used by its palette and imports.
+    pub(super) fn mount_builtin_registry(&mut self, directory: &Path) -> CliResult<()> {
+        if !self.builtin
+            || self
+                .packages
+                .values()
+                .any(|root| root.relative(directory).is_some())
+        {
+            return Ok(());
+        }
+        let package = match directory.file_name().and_then(|name| name.to_str()) {
+            Some("fret-ui-app") => "@fret-ui/app",
+            Some("fret-ui-studio") => "@fret-ui/studio",
+            _ => return Ok(()),
+        };
+        if !self.packages.contains_key(package) {
+            self.roots.insert(package)?;
+            self.packages
+                .insert(package.into(), DiskRoot::new(directory)?);
+        }
+        Ok(())
+    }
+
     pub fn into_provider(self) -> CliResult<Box<dyn AssetProvider>> {
         if self.builtin {
             Ok(Box::new(CompositeAssetProvider::new(

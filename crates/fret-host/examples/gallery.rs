@@ -1,4 +1,4 @@
-//! Interactive showcase of Fret's official App (18) and Studio (10) `.fret` component registries,
+//! Interactive showcase of Fret's official App and Studio `.fret` component registries,
 //! plus Dual-Registry same-window coexistence with live Dark/Light/High-Contrast and LTR/RTL switching.
 //!
 //! Run from the repository root:
@@ -9,34 +9,55 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use fret_core::{
-    ActionId, ChangeSource, CommandContext, CommandDescriptor, EditMode, EditPhase, InputEvent,
-    InputResponse, UiAction, UiTree, UiValue,
+    ActionId, ChangeSource, CommandContext, CommandDescriptor, EditPhase, InputEvent,
+    InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiAction, UiTree, UiValue,
     behaviors::KeepLifecycle,
+    input::PointerPhase,
+    semantics::LiveRegion,
     text::{Blob, GenericFamily},
 };
 use fret_data::{
-    DataStore, UiBlueprint,
+    BlueprintError, DataStore, UiBlueprint,
     asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
+        MemoryAssetProvider, load_blueprint,
     },
-    patch::{CustomPropSpec, CustomTagSpec, MountOptions, MountedBlueprint},
-    value::ValueKind,
+    frame::SurfaceFrameInput,
+    patch::{CustomTagSpec, MountOptions, MountedBlueprint},
 };
+use fret_grid::DATA_GRID_TAG;
 use fret_host::{
     dock::{HostWindowId, SurfaceId},
     session::{
-        ClipboardService, HostApp, HostCommand, HostConfig, HostEnvironment, HostSession,
-        HostedSurface,
+        ClipboardService, FrameRequests, HostApp, HostCommand, HostConfig, HostEnvironment,
+        HostSession, HostedSurface, RedrawPolicy,
     },
 };
 use fret_render::{Color, UiSurface};
-use fret_widgets::{WIDGET_TAGS, primitives::Widgets};
+use fret_table::DATA_TABLE_TAG;
+use fret_ui_assets::BuiltinAssetProvider;
+use fret_widgets::{
+    Toast, ToastId, ToastQueue, UiSurfaceRuntime, WIDGET_TAGS, primitives::Widgets,
+};
 use winit::window::Theme;
+
+#[path = "gallery/collections.rs"]
+mod collections;
+#[path = "gallery/settings.rs"]
+mod settings;
+#[path = "gallery/verification.rs"]
+mod verification;
+
+use collections::GalleryCollections;
+use settings::SettingsForm;
+use verification::{gallery_key, verify_settings, verify_staples};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -51,37 +72,6 @@ const EXPORT_PNG: &str = "fret-ui-app.command.export-png";
 const EXPORT_JPEG: &str = "fret-ui-app.command.export-jpeg";
 const RENAME_ROW: &str = "fret-ui-studio.outliner.rename";
 
-const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
-    "data_table",
-    &[CustomPropSpec {
-        name: "row-height",
-        kind: ValueKind::Length,
-        required: false,
-    }],
-);
-
-const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec::new(
-    "data_grid",
-    &[
-        opt_prop("tile-width", ValueKind::Length),
-        opt_prop("tile-height", ValueKind::Length),
-        opt_prop("header-height", ValueKind::Length),
-        opt_prop("row-heights", ValueKind::List),
-        opt_prop("column-widths", ValueKind::List),
-        opt_prop("overscan", ValueKind::I64),
-        opt_prop("sticky-headers", ValueKind::Bool),
-        opt_prop("anchor-end", ValueKind::Bool),
-    ],
-);
-
-const fn opt_prop(name: &'static str, kind: ValueKind) -> CustomPropSpec {
-    CustomPropSpec {
-        name,
-        kind,
-        required: false,
-    }
-}
-
 const APP_SHELL_FRET: &str = r#"
 import "@fret-ui/app/gallery.fret"
 
@@ -91,7 +81,7 @@ theme dark color-scheme=dark {
 theme light color-scheme=light {
     import "@fret-ui/app/themes/light.fret"
 }
-theme high-contrast {
+theme high-contrast high-contrast=#true {
     import "@fret-ui/app/themes/high-contrast.fret"
 }
 
@@ -157,8 +147,8 @@ template Showcase {
     box id=showcase-root class=showcase-root direction="{$locale.dir}" {
         box id=showcase-bar class=showcase-bar {
             box class=showcase-group {
-                button id=nav-app class=showcase-pill class:active=#true label="App (18)" on-click="showcase.view" arg="app"
-                button id=nav-studio class=showcase-pill label="Studio (10)" on-click="showcase.view" arg="studio"
+                button id=nav-app class=showcase-pill class:active=#true label="App" on-click="showcase.view" arg="app"
+                button id=nav-studio class=showcase-pill label="Studio" on-click="showcase.view" arg="studio"
                 button id=nav-dual class=showcase-pill label="Dual Coexistence" on-click="showcase.view" arg="dual"
             }
             box class=showcase-sep
@@ -172,7 +162,7 @@ template Showcase {
             text id=showcase-status class=showcase-status value="{showcase.status}"
         }
         scroll_view id=showcase-scroll class=showcase-scroll {
-            use "Gallery" id=gallery
+            use "Gallery" id=gallery hosted_collections=#true selected_render_quality="{gallery.render_quality}"
         }
         use "GalleryCommandPalette" id=palette
     }
@@ -257,16 +247,17 @@ template Showcase {
     box id=showcase-root class=showcase-root direction="{$locale.dir}" {
         box id=showcase-bar class=showcase-bar {
             box class=showcase-group {
-                button id=nav-app class=showcase-pill label="App (18)" on-click="showcase.view" arg="app"
-                button id=nav-studio class=showcase-pill class:active=#true label="Studio (10)" on-click="showcase.view" arg="studio"
+                button id=nav-app class=showcase-pill label="App" on-click="showcase.view" arg="app"
+                button id=nav-studio class=showcase-pill class:active=#true label="Studio" on-click="showcase.view" arg="studio"
                 button id=nav-dual class=showcase-pill label="Dual Coexistence" on-click="showcase.view" arg="dual"
             }
             box class=showcase-sep
             button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
             box class=showcase-sep
             box class=showcase-group {
-                button id=theme-dark class=showcase-pill class:active="{showcase.theme != 'light'}" label="Dark" on-click="showcase.theme" arg="dark"
+                button id=theme-dark class=showcase-pill class:active="{showcase.theme == 'dark'}" label="Dark" on-click="showcase.theme" arg="dark"
                 button id=theme-light class=showcase-pill class:active="{showcase.theme == 'light'}" label="Light" on-click="showcase.theme" arg="light"
+                button id=theme-hc class=showcase-pill class:active="{showcase.theme == 'high-contrast'}" label="High Contrast" on-click="showcase.theme" arg="high-contrast"
             }
             text id=showcase-status class=showcase-status value="{showcase.status}"
         }
@@ -296,8 +287,11 @@ theme high-contrast high-contrast=#true {
 }
 
 state settings_open #false
-state project_name "Atlas"
-state sample_count 8
+state settings_dirty #false
+state settings_stale #false
+state settings_error ""
+state draft_name ""
+state draft_samples ""
 state live_sync #true
 
 style ".showcase-root" {
@@ -375,6 +369,9 @@ style ".showcase-dual-kicker" {
     font-family $app::font.mono
     font-size $app::font.size-sm
 }
+style ".showcase-settings-body" { flex-direction column; gap $app::space.md; }
+style ".showcase-settings-summary" { color $app::text.primary; font-family $app::font.ui; font-size $app::font.size-md; font-variant-numeric tabular; }
+style ".showcase-settings-warning" { color $app::status.warning; font-family $app::font.ui; font-size $app::font.size-md; }
 style ".showcase-dual-studio-pane" {
     width 0
     min-width 0
@@ -391,16 +388,17 @@ template Showcase {
     box id=showcase-root class=showcase-root direction="{$locale.dir}" {
         box id=showcase-bar class=showcase-bar {
             box class=showcase-group {
-                button id=nav-app class=showcase-pill label="App (18)" on-click="showcase.view" arg="app"
-                button id=nav-studio class=showcase-pill label="Studio (10)" on-click="showcase.view" arg="studio"
+                button id=nav-app class=showcase-pill label="App" on-click="showcase.view" arg="app"
+                button id=nav-studio class=showcase-pill label="Studio" on-click="showcase.view" arg="studio"
                 button id=nav-dual class=showcase-pill class:active=#true label="Dual Coexistence" on-click="showcase.view" arg="dual"
             }
             box class=showcase-sep
             button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
             box class=showcase-sep
             box class=showcase-group {
-                button id=theme-dark class=showcase-pill class:active="{showcase.theme != 'light'}" label="Dark" on-click="showcase.theme" arg="dark"
+                button id=theme-dark class=showcase-pill class:active="{showcase.theme == 'dark'}" label="Dark" on-click="showcase.theme" arg="dark"
                 button id=theme-light class=showcase-pill class:active="{showcase.theme == 'light'}" label="Light" on-click="showcase.theme" arg="light"
+                button id=theme-hc class=showcase-pill class:active="{showcase.theme == 'high-contrast'}" label="High Contrast" on-click="showcase.theme" arg="high-contrast"
             }
             text id=showcase-status class=showcase-status value="{showcase.status}"
         }
@@ -409,16 +407,26 @@ template Showcase {
                 text class=showcase-dual-kicker value="@fret-ui/app (36px density)"
                 use "app::Card" id=dual-app-card title="Project settings" description="App tokens and 36px controls live beside Studio (28px) in the same window." {
                     slot default {
-                        use "app::Badge" id=dual-badge label="Zero token bleed" tone=$app::status.success
-                        use "app::Input" id=dual-name label="Project name" description="Shared live state with the modal below." value="{project_name}"
-                        use "app::NumberField" id=dual-samples label="Samples" value="{sample_count}" min=1 max=64
+                        use "app::Badge" id=dual-badge label="Ready" tone="success"
+                        text id=committed-name class=showcase-settings-summary value="Project: {showcase.settings['name']}"
+                        text id=committed-samples class=showcase-settings-summary value="Samples: {showcase.settings['samples']}"
                         use "app::Switch" id=dual-sync label="Live preview sync" checked="{live_sync}"
-                        use "app::Dialog" id=settings open="{settings_open}" title="Project settings" description="App (36px) modal layered over Studio (28px). Press Esc or Cancel to close." trigger_label="Open App Modal Dialog..." on_open="preview.settings.open" on_close="preview.settings.close" on_confirm="preview.settings.save" {
+                        use "app::Dialog" id=settings open="{settings_open}" title="Project settings" trigger_label="Edit project settings" confirm_label="Save" on_open="preview.settings.open" on_close="preview.settings.close" on_confirm="preview.settings.save" {
                             slot body id=settings-form {
-                                use "app::Input" id=settings-name label="Project name" description="Used for the project and export folder." value="{project_name}"
-                                use "app::NumberField" id=settings-samples label="Samples" value="{sample_count}" min=1 max=64
+                                box id=settings-fields class=showcase-settings-body {
+                                    if "{settings_stale}" id=has-conflict {
+                                        text id=settings-conflict role=alert aria-live=assertive class=showcase-settings-warning value="Project settings changed elsewhere. Reload to edit the current values."
+                                        use "app::Button" id=settings-reload label="Reload settings" variant="outline" action="preview.settings.reload" test-id=settings-reload
+                                    }
+                                    use "app::Input" id=settings-name label="Project name" value="{draft_name}" autofocus=#true
+                                    use "app::Input" id=settings-samples label="Samples" description="Range: 1–64 samples." error="{settings_error}" value="{draft_samples}" numeric=#true
+                                    if "{settings_dirty}" id=has-draft-edits {
+                                        text id=settings-dirty role=status class=showcase-settings-summary value="Unsaved changes"
+                                    }
+                                }
                             }
                         }
+                        use "app::Button" id=settings-undo label="Undo settings change" variant="ghost" disabled="{!showcase.settings_can_undo}" action="preview.settings.undo" test-id=settings-undo
                     }
                 }
             }
@@ -431,88 +439,11 @@ template Showcase {
 }
 "#;
 
-struct RegistryAssets {
-    files: BTreeMap<String, Arc<[u8]>>,
-    roots: PackageRoots,
-}
-
-impl RegistryAssets {
-    fn load(registries_dir: &Path) -> Result<Self> {
-        let mut files = BTreeMap::new();
-        let mut roots = PackageRoots::new();
-        for (pkg, folder) in [
-            ("@fret-ui/app", registries_dir.join("fret-ui-app")),
-            ("@fret-ui/studio", registries_dir.join("fret-ui-studio")),
-            ("@fret-ui/icons", registries_dir.join("fret-ui-icons")),
-        ] {
-            roots.insert(pkg)?;
-            collect_fret_files(&folder, &folder, pkg, &mut files)?;
-        }
-        files.insert(
-            "app_showcase.fret".into(),
-            Arc::from(APP_SHELL_FRET.as_bytes()),
-        );
-        files.insert(
-            "studio_showcase.fret".into(),
-            Arc::from(STUDIO_SHELL_FRET.as_bytes()),
-        );
-        files.insert(
-            "dual_showcase.fret".into(),
-            Arc::from(DUAL_SHELL_FRET.as_bytes()),
-        );
-        Ok(Self { files, roots })
+fn blueprint(assets: &mut impl AssetProvider, uri: &str) -> Result<UiBlueprint> {
+    match load_blueprint(assets, &AssetUri::new(uri)?)? {
+        LoadOutcome::Ready(blueprint) => Ok(blueprint),
+        LoadOutcome::Pending { uris, .. } => Err(format!("pending assets: {uris:?}").into()),
     }
-
-    fn blueprint(&mut self, uri: &str) -> Result<UiBlueprint> {
-        let uri = AssetUri::new(uri)?;
-        match load_blueprint(self, &uri)? {
-            LoadOutcome::Ready(blueprint) => Ok(blueprint),
-            LoadOutcome::Pending { uris, .. } => Err(format!("pending assets: {uris:?}").into()),
-        }
-    }
-}
-
-impl AssetProvider for RegistryAssets {
-    fn package_roots(&self) -> &PackageRoots {
-        &self.roots
-    }
-
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        match self.files.get(uri) {
-            Some(bytes) => AssetStatus::Ready {
-                bytes: AssetBytes::Shared(Arc::clone(bytes)),
-                rev: 1,
-            },
-            None => AssetStatus::NotFound,
-        }
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        self.files.contains_key(uri).then_some(1)
-    }
-}
-
-fn collect_fret_files(
-    root: &Path,
-    dir: &Path,
-    pkg: &str,
-    files: &mut BTreeMap<String, Arc<[u8]>>,
-) -> Result<()> {
-    for entry in
-        fs::read_dir(dir).map_err(|error| format!("could not read {}: {error}", dir.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_fret_files(root, &path, pkg, files)?;
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("fret") {
-            let rel = path
-                .strip_prefix(root)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            files.insert(format!("{pkg}/{rel}"), Arc::from(fs::read(&path)?));
-        }
-    }
-    Ok(())
 }
 
 fn text(value: &str) -> UiValue {
@@ -559,6 +490,7 @@ fn initial_log_rows() -> Vec<UiValue> {
 
 fn seed_gallery_store() -> DataStore {
     let mut store = DataStore::new();
+    SettingsForm::seed(&mut store);
     let open = store.path(PALETTE_OPEN_PATH);
     let _ = store.set(open, UiValue::Bool(false));
     set_list(&mut store, PALETTE_RESULTS_PATH, []);
@@ -570,25 +502,69 @@ fn seed_gallery_store() -> DataStore {
     );
     set_list(
         &mut store,
-        "gallery.quality_options",
-        ["Draft", "Balanced", "High"].map(text),
+        "gallery.commands",
+        [(EXPORT_PNG, "Export PNG"), (EXPORT_JPEG, "Export JPEG")]
+            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
     );
+    set_list(
+        &mut store,
+        "gallery.export_columns",
+        [("name", "File"), ("status", "Status")]
+            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+    );
+    let quality = [
+        ("Draft", false),
+        ("Balanced", false),
+        ("High", false),
+        ("Ultra", true),
+    ];
+    set_list(
+        &mut store,
+        "gallery.quality_options",
+        quality.map(|(label, disabled)| {
+            record([
+                ("id", text(label)),
+                ("label", text(label)),
+                ("disabled", disabled.into()),
+            ])
+        }),
+    );
+    set_str(&mut store, "gallery.render_quality", "Balanced");
     set_list(
         &mut store,
         "gallery.menu_items",
         [
-            ("duplicate", "Duplicate", "D", false),
-            ("export", "Export", "E", false),
-            ("archive", "Archive", "A", true),
-        ]
-        .map(|(id, label, shortcut, disabled)| {
             record([
-                ("id", text(id)),
-                ("label", text(label)),
-                ("shortcut", text(shortcut)),
-                ("disabled", UiValue::Bool(disabled)),
-            ])
-        }),
+                ("id", text("duplicate")),
+                ("label", text("Duplicate")),
+                ("shortcut", text("D")),
+            ]),
+            record([("id", text("divider")), ("separator", true.into())]),
+            record([
+                ("id", text("grid")),
+                ("label", text("Include grid")),
+                ("checked", false.into()),
+            ]),
+            record([
+                ("id", text("export")),
+                ("label", text("Export")),
+                (
+                    "items",
+                    UiValue::List(
+                        [
+                            record([("id", text("png")), ("label", text("PNG"))]),
+                            record([("id", text("jpeg")), ("label", text("JPEG"))]),
+                        ]
+                        .into(),
+                    ),
+                ),
+            ]),
+            record([
+                ("id", text("archive")),
+                ("label", text("Archive")),
+                ("disabled", true.into()),
+            ]),
+        ],
     );
     set_list(
         &mut store,
@@ -629,29 +605,6 @@ fn seed_gallery_store() -> DataStore {
                 ("id", text(id)),
                 ("label", text(label)),
                 ("content", text(content)),
-            ])
-        }),
-    );
-    set_list(
-        &mut store,
-        "gallery.exports",
-        [
-            ("review", "Review.png", "Ready"),
-            ("draft", "Draft.jpeg", "Saved"),
-        ]
-        .map(|(id, name, status)| {
-            record([
-                ("id", text(id)),
-                (
-                    "cells",
-                    UiValue::List(
-                        [
-                            record([("id", text("name")), ("label", text(name))]),
-                            record([("id", text("status")), ("label", text(status))]),
-                        ]
-                        .into(),
-                    ),
-                ),
             ])
         }),
     );
@@ -806,17 +759,42 @@ struct GalleryApp {
     mounts: BTreeMap<SurfaceId, MountedBlueprint>,
     palette_contexts: BTreeMap<SurfaceId, Arc<CommandContext>>,
     theme: GalleryTheme,
-    applied_app_hc: bool,
     rtl: bool,
     status: String,
     swatch_index: usize,
     log_cleared: bool,
+    collections: GalleryCollections,
+    settings: SettingsForm,
+    toasts: ToastQueue,
+    toast_panel: Option<NodeId>,
 }
 
 impl GalleryApp {
     fn sync_shared_paths(&mut self, id: SurfaceId, ui: &mut HostedSurface) {
         set_str(&mut ui.store, "showcase.theme", self.theme.name());
         set_str(&mut ui.store, "showcase.status", &self.status);
+        if id == APP_SURFACE {
+            let visible = self.toasts.visible().next();
+            let open = ui.store.path("showcase.toast_open");
+            let _ = ui.store.set(open, visible.is_some().into());
+            let payload = ui.store.path("showcase.toast_id");
+            let _ = ui.store.set(
+                payload,
+                visible.map_or(UiValue::Null, |(id, _)| UiValue::Str(id.to_string().into())),
+            );
+            if let Some((_, toast)) = visible {
+                set_str(&mut ui.store, "showcase.toast_message", &toast.message);
+                set_str(
+                    &mut ui.store,
+                    "showcase.toast_tone",
+                    if toast.live == LiveRegion::Assertive {
+                        "danger"
+                    } else {
+                        "success"
+                    },
+                );
+            }
+        }
         if let Some(context) = self.palette_contexts.get(&id) {
             let rows = ui
                 .tree
@@ -843,20 +821,6 @@ impl GalleryApp {
                 })
                 .collect::<Vec<_>>();
             set_list(&mut ui.store, PALETTE_RESULTS_PATH, rows);
-        }
-        if id == APP_SURFACE {
-            let want_hc = self.theme == GalleryTheme::HighContrast;
-            if want_hc != self.applied_app_hc
-                && let Some(mount) = self.mounts.get_mut(&APP_SURFACE)
-            {
-                let overrides = want_hc.then(|| "high-contrast".into());
-                if mount
-                    .set_themes(&mut ui.tree, &mut ui.store, overrides)
-                    .is_ok()
-                {
-                    self.applied_app_hc = want_hc;
-                }
-            }
         }
     }
 
@@ -916,11 +880,50 @@ impl GalleryApp {
         let _ = store.set(path, UiValue::Bool(next));
         next
     }
+
+    fn tick_toasts(&mut self, ui: &HostedSurface, dt: f32) -> bool {
+        let visible = self.toasts.visible().next().map(|(id, _)| id);
+        let Some(toast) = visible else {
+            return false;
+        };
+        if self
+            .toast_panel
+            .is_none_or(|node| ui.tree.kind(node).is_none())
+        {
+            self.toast_panel = find_node_by_key(&ui.tree, ui.root, "toast-panel");
+        }
+        let hovered = self
+            .toast_panel
+            .is_some_and(|id| ui.tree.pseudo_state(id).contains(PseudoState::HOVERED));
+        let _ = self.toasts.set_hovered(toast, hovered);
+        let _ = self.toasts.tick(Duration::from_secs_f32(dt));
+        self.toasts
+            .visible()
+            .any(|(_, toast)| toast.timeout.is_some())
+    }
 }
 
 impl HostApp for GalleryApp {
     fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         self.mounts.get_mut(&id).into_iter()
+    }
+
+    fn flush_surface_mounts(
+        &mut self,
+        id: SurfaceId,
+        runtime: &mut UiSurfaceRuntime<'_>,
+    ) -> std::result::Result<(), BlueprintError> {
+        let Some(mount) = self.mounts.get_mut(&id) else {
+            return Ok(());
+        };
+        match id {
+            APP_SURFACE => self.collections.flush(runtime, mount),
+            DUAL_SURFACE => {
+                self.settings.refresh(runtime.frame.store, mount);
+                runtime.flush([mount])
+            }
+            _ => runtime.flush([mount]),
+        }
     }
 
     fn environment(&mut self, _id: SurfaceId, preferences: &mut HostEnvironment) {
@@ -935,19 +938,38 @@ impl HostApp for GalleryApp {
         ui: &mut HostedSurface,
         _gpu: &mut fret_host::session::SharedGpuContext,
         _encoder: &mut wgpu::CommandEncoder,
-        _screen: UiSurface,
-        _dt: f32,
-    ) -> fret_host::session::FrameRequests {
+        screen: UiSurface,
+        dt: f32,
+    ) -> FrameRequests {
+        let mut requests = FrameRequests::default();
+        if id == APP_SURFACE {
+            self.collections.frame(
+                SurfaceFrameInput::new(
+                    ui.root,
+                    fret_core::layout::ViewportMetrics::new(screen.logical_size().into()),
+                    screen.scale_factor(),
+                    dt,
+                )
+                .for_surface(screen),
+            );
+            if self.tick_toasts(ui, dt) {
+                requests.redraw = RedrawPolicy::Continuous;
+            }
+        }
         self.sync_shared_paths(id, ui);
-        Default::default()
+        requests
     }
 
     fn intercept_input(
         &mut self,
-        _id: SurfaceId,
+        id: SurfaceId,
         ui: &mut HostedSurface,
         event: &InputEvent,
     ) -> bool {
+        if id == APP_SURFACE && self.collections.input_before(&mut ui.tree, event) {
+            ui.tree.request_anim_frame(ui.root);
+            return true;
+        }
         if matches!(event, InputEvent::KeyDown { .. })
             && let Some(row) = ui.tree.focused_for_seat(event.seat())
             && ui.widgets.tree_row_parts(row).is_some()
@@ -958,15 +980,34 @@ impl HostApp for GalleryApp {
         false
     }
 
+    fn handle_semantic_action(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        request: fret_core::semantics::SemanticActionRequest,
+    ) -> bool {
+        if id == APP_SURFACE && self.collections.semantic_action(&ui.tree, ui.root, request) {
+            ui.tree.request_anim_frame(ui.root);
+            return true;
+        }
+        false
+    }
+
     fn on_actions(
         &mut self,
         id: SurfaceId,
         ui: &mut HostedSurface,
-        _event: Option<&InputEvent>,
-        _response: &mut InputResponse,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
         clipboard: &mut ClipboardService,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
+        if id == APP_SURFACE
+            && let Some(event) = event
+        {
+            self.collections
+                .input_after(&mut ui.tree, ui.root, event, response);
+        }
         let mut actions = ui.store.drain_actions(&mut ui.tree).into_iter();
         while let Some(action) = actions.next().or_else(|| {
             actions = ui.store.drain_actions(&mut ui.tree).into_iter();
@@ -974,21 +1015,33 @@ impl HostApp for GalleryApp {
         }) {
             if let UiAction::SetPath {
                 path,
-                mode: EditMode::Absolute(value),
+                mode,
                 phase: EditPhase::Commit,
+                channel: None,
                 ..
             } = &action
                 && matches!(
                     ui.store.resolve_path(*path),
-                    Some("gallery.outliner_selection" | "gallery.outliner_expanded")
+                    Some(
+                        "gallery.outliner_selection"
+                            | "gallery.outliner_expanded"
+                            | "gallery.render_quality"
+                    )
                 )
             {
-                let _ = ui.store.set(*path, value.clone());
+                if let Some(value) = ui
+                    .store
+                    .get(*path)
+                    .and_then(|baseline| mode.apply_to(baseline))
+                {
+                    let _ = ui.store.set(*path, value);
+                }
                 continue;
             }
             let UiAction::Trigger {
                 action: action_id,
                 payload,
+                source,
                 source_kind,
                 seat,
                 command_context,
@@ -1036,7 +1089,45 @@ impl HostApp for GalleryApp {
                 }
                 "gallery.export.confirm" => {
                     self.set_local(id, &mut ui.store, "export_open", UiValue::Bool(false));
-                    self.status = "Export confirmed!".into();
+                    self.toasts.push(Toast {
+                        message: "Export prepared.".into(),
+                        timeout: Some(Duration::from_secs(5)),
+                        live: LiveRegion::Polite,
+                    });
+                    self.toast_panel = None;
+                    self.status = "Export confirmed".into();
+                }
+                "gallery.toast.dismiss" => {
+                    if let Ok(toast) = arg.parse::<ToastId>()
+                        && self.toasts.dismiss(toast)
+                    {
+                        self.toast_panel = None;
+                    }
+                }
+                "gallery.password.submit" => {
+                    let submitted = ui
+                        .tree
+                        .parent(source)
+                        .and_then(|frame| find_node_by_key(&ui.tree, frame, "password-input"))
+                        .and_then(|input| ui.tree.text_edit(input))
+                        .is_some_and(|editor| !editor.draft().is_empty());
+                    self.status = if submitted {
+                        "Password submitted"
+                    } else {
+                        "Enter a preview password"
+                    }
+                    .into();
+                }
+                "gallery.confirm.open" => {
+                    self.set_local(id, &mut ui.store, "confirm_open", true.into());
+                }
+                "gallery.confirm.cancel" | "gallery.confirm.apply" => {
+                    let confirmed = name == "gallery.confirm.apply";
+                    self.set_local(id, &mut ui.store, "confirm_open", false.into());
+                    if confirmed {
+                        self.set_local(id, &mut ui.store, "workspace_notes", text(""));
+                        self.status = "Review notes cleared".into();
+                    }
                 }
                 "gallery.draft.show" => {
                     let open = self.toggle_local_bool(id, &mut ui.store, "draft_open");
@@ -1097,17 +1188,34 @@ impl HostApp for GalleryApp {
                 RENAME_ROW => {
                     self.status = format!("Rename requested for scene object {arg}");
                 }
-                "preview.settings.open" => {
-                    self.set_local(id, &mut ui.store, "settings_open", UiValue::Bool(true));
-                    self.status = "Opened App Dialog inside Studio window".into();
-                }
-                "preview.settings.close" => {
-                    self.set_local(id, &mut ui.store, "settings_open", UiValue::Bool(false));
-                    self.status = "Closed App Dialog".into();
-                }
-                "preview.settings.save" => {
-                    self.set_local(id, &mut ui.store, "settings_open", UiValue::Bool(false));
-                    self.status = "Saved App Dialog settings".into();
+                "preview.settings.open"
+                | "preview.settings.reload"
+                | "preview.settings.close"
+                | "preview.settings.save"
+                | "preview.settings.undo" => {
+                    if let Some(mount) = self
+                        .mounts
+                        .get(&DUAL_SURFACE)
+                        .filter(|_| id == DUAL_SURFACE)
+                    {
+                        match name {
+                            "preview.settings.open" | "preview.settings.reload" => {
+                                self.settings.open(&mut ui.store, mount)
+                            }
+                            "preview.settings.close" => self.settings.close(&mut ui.store, mount),
+                            "preview.settings.save" => {
+                                if self.settings.save(&mut ui.store, mount) {
+                                    self.status = "Saved project settings".into();
+                                }
+                            }
+                            "preview.settings.undo" => {
+                                if self.settings.undo(&mut ui.store) {
+                                    self.status = "Undid project settings change".into();
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                 }
                 "fret-ui-studio.property.reset" => {
                     let key = if id == DUAL_SURFACE {
@@ -1178,21 +1286,14 @@ impl HostApp for GalleryApp {
                     };
                 }
             }
-            self.sync_shared_paths(id, ui);
         }
+        self.sync_shared_paths(id, ui);
         commands
     }
 
     fn on_error(&mut self, _window: HostWindowId, error: &str) {
         eprintln!("Fret gallery error: {error}");
     }
-}
-
-fn registries_dir() -> PathBuf {
-    std::env::var_os("FRET_REGISTRIES_DIR").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries"),
-        PathBuf::from,
-    )
 }
 
 fn load_mono_font() -> Option<Blob<u8>> {
@@ -1202,24 +1303,32 @@ fn load_mono_font() -> Option<Blob<u8>> {
 }
 
 fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
-    let mut assets = RegistryAssets::load(&registries_dir())?;
+    let mut shells = MemoryAssetProvider::default();
+    for (uri, source) in [
+        ("app_showcase.fret", APP_SHELL_FRET),
+        ("studio_showcase.fret", STUDIO_SHELL_FRET),
+        ("dual_showcase.fret", DUAL_SHELL_FRET),
+    ] {
+        shells.insert(uri, AssetBytes::Static(source.as_bytes()))?;
+    }
+    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
     let tags = custom_tags();
     let mono = load_mono_font();
     let (app_ui, app_mount) = mount_showcase(
         APP_SURFACE,
-        assets.blueprint("app_showcase.fret")?,
+        blueprint(&mut assets, "app_showcase.fret")?,
         &tags,
         mono.as_ref(),
     )?;
     let (studio_ui, studio_mount) = mount_showcase(
         STUDIO_SURFACE,
-        assets.blueprint("studio_showcase.fret")?,
+        blueprint(&mut assets, "studio_showcase.fret")?,
         &tags,
         mono.as_ref(),
     )?;
     let (dual_ui, dual_mount) = mount_showcase(
         DUAL_SURFACE,
-        assets.blueprint("dual_showcase.fret")?,
+        blueprint(&mut assets, "dual_showcase.fret")?,
         &tags,
         mono.as_ref(),
     )?;
@@ -1228,15 +1337,24 @@ fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
     mounts.insert(APP_SURFACE, app_mount);
     mounts.insert(STUDIO_SURFACE, studio_mount);
     mounts.insert(DUAL_SURFACE, dual_mount);
+    let mut toasts = ToastQueue::new(NonZeroUsize::MIN);
+    toasts.push(Toast {
+        message: "Atlas was saved locally.".into(),
+        timeout: None,
+        live: LiveRegion::Polite,
+    });
     let app = GalleryApp {
         mounts,
         palette_contexts: BTreeMap::new(),
         theme: GalleryTheme::Dark,
-        applied_app_hc: false,
         rtl: false,
         status: "Interactive showcase - click any control or switch view/theme/RTL".into(),
         swatch_index: 0,
         log_cleared: false,
+        collections: GalleryCollections::default(),
+        settings: SettingsForm::default(),
+        toasts,
+        toast_panel: None,
     };
     Ok((
         app,
@@ -1396,32 +1514,64 @@ fn click_node(
     id: SurfaceId,
     ui: &mut HostedSurface,
     node: fret_core::NodeId,
+    screen: UiSurface,
 ) -> Result<(Vec<HostCommand>, String)> {
+    let input = headless_frame_input(ui.root, screen);
+    let press = PointerPhase::Down(PointerButton::Primary);
+    ui.prepare_input_layout(id, &press.at(PointerId::Mouse, [0.0; 2]), input, app)?;
     let rect = ui
         .tree
         .visual_bounds(node)
         .ok_or_else(|| format!("node {node:?} has no bounds"))?;
     let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-    let mut all_cmds = Vec::new();
-    let mut clipboard = ClipboardService::default();
-    for event in [
-        InputEvent::PointerDown {
-            id: fret_core::PointerId::Mouse,
-            button: fret_core::PointerButton::Primary,
-            point,
-        },
-        InputEvent::PointerUp {
-            id: fret_core::PointerId::Mouse,
-            button: fret_core::PointerButton::Primary,
-            point,
-        },
-    ] {
-        let mut resp =
-            ui.widgets
-                .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
-        all_cmds.extend(app.on_actions(id, ui, Some(&event), &mut resp, &mut clipboard));
+    let (_, mut commands) = dispatch_gallery_event(app, id, ui, press.at(PointerId::Mouse, point));
+    let release = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
+    ui.prepare_input_layout(id, &release, input, app)?;
+    commands.extend(dispatch_gallery_event(app, id, ui, release).1);
+    Ok((commands, app.status.clone()))
+}
+
+fn dispatch_gallery_event(
+    app: &mut GalleryApp,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    event: InputEvent,
+) -> (InputResponse, Vec<HostCommand>) {
+    if app.intercept_input(id, ui, &event) {
+        return (
+            InputResponse {
+                consumed: true,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
     }
-    Ok((all_cmds, app.status.clone()))
+    let mut response =
+        ui.widgets
+            .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    for attempt in attempts {
+        let accept = app.accept_dismiss_attempt(id, ui, attempt);
+        let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
+    }
+    let commands = app.on_actions(
+        id,
+        ui,
+        Some(&event),
+        &mut response,
+        &mut ClipboardService::default(),
+    );
+    (response, commands)
+}
+
+fn headless_frame_input(root: NodeId, screen: UiSurface) -> SurfaceFrameInput {
+    SurfaceFrameInput::new(
+        root,
+        fret_core::layout::ViewportMetrics::new(screen.logical_size().into()),
+        screen.scale_factor(),
+        0.0,
+    )
+    .for_surface(screen)
 }
 
 fn step_headless(
@@ -1434,10 +1584,11 @@ fn step_headless(
         Theme::Dark => fret_data::ColorScheme::Dark,
         Theme::Light => fret_data::ColorScheme::Light,
     };
-    let viewport = fret_core::layout::ViewportMetrics::new(screen.logical_size().into());
+    let mut input = headless_frame_input(ui.root, screen);
     let scale = screen.scale_factor();
-    let mut environment = fret_data::SurfaceEnvironment::new(viewport, scale, scale);
+    let mut environment = fret_data::SurfaceEnvironment::new(input.viewport, scale, scale);
     environment.color_scheme = Some(scheme);
+    environment.high_contrast = app.theme == GalleryTheme::HighContrast;
     ui.store
         .set_surface_environment(&ui.tree, ui.root, environment);
     ui.store.set_system_locale(
@@ -1448,8 +1599,13 @@ fn step_headless(
             fret_core::layout::Direction::Ltr
         },
     );
+    if id == APP_SURFACE {
+        app.collections.frame(input);
+    }
     app.sync_shared_paths(id, ui);
-    let input = fret_data::frame::SurfaceFrameInput::new(ui.root, viewport, scale, 0.0);
+    ui.step_with_app(id, input, app)?;
+    // Entrance timelines start after overlay placement during the first layout.
+    input.delta_seconds = 0.16;
     ui.step_with_app(id, input, app)?;
     Ok(())
 }
@@ -1476,21 +1632,13 @@ fn run_headless(
             DUAL_SURFACE => "dual",
             _ => "other",
         };
-        let cases: &[(&str, GalleryTheme, bool)] = if *id == APP_SURFACE {
-            &[
-                ("dark", GalleryTheme::Dark, false),
-                ("light", GalleryTheme::Light, false),
-                ("hc", GalleryTheme::HighContrast, false),
-                ("rtl", GalleryTheme::Dark, true),
-            ]
-        } else {
-            &[
-                ("dark", GalleryTheme::Dark, false),
-                ("light", GalleryTheme::Light, false),
-                ("rtl", GalleryTheme::Dark, true),
-            ]
-        };
-        for &(variant, theme, rtl) in cases {
+        let cases = [
+            ("dark", GalleryTheme::Dark, false),
+            ("light", GalleryTheme::Light, false),
+            ("hc", GalleryTheme::HighContrast, false),
+            ("rtl", GalleryTheme::Dark, true),
+        ];
+        for (variant, theme, rtl) in cases {
             app.theme = theme;
             app.rtl = rtl;
             step_headless(&mut app, *id, ui, screen)?;
@@ -1570,7 +1718,7 @@ fn run_headless(
         // 1. Open & close Export Dialog
         let trigger = find_node_by_key(&ui.tree, ui.root, "dialog-trigger")
             .ok_or("missing dialog-trigger")?;
-        click_node(&mut app, *id, ui, trigger)?;
+        click_node(&mut app, *id, ui, trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App dialog-trigger did not open modal layer".into());
@@ -1588,7 +1736,7 @@ fn run_headless(
         }
         let cancel =
             find_node_by_key(&ui.tree, ui.root, "dialog-cancel").ok_or("missing dialog-cancel")?;
-        click_node(&mut app, *id, ui, cancel)?;
+        click_node(&mut app, *id, ui, cancel, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 0 {
             return Err("App dialog-cancel did not close modal layer".into());
@@ -1596,7 +1744,7 @@ fn run_headless(
         // 2. Open & dismiss Popover
         let trigger = find_node_by_key(&ui.tree, ui.root, "popover-trigger")
             .ok_or("missing popover-trigger")?;
-        click_node(&mut app, *id, ui, trigger)?;
+        click_node(&mut app, *id, ui, trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App popover-trigger did not open popover layer".into());
@@ -1612,12 +1760,12 @@ fn run_headless(
                 &dir.join("app-popover-open.png"),
             )?;
         }
-        click_node(&mut app, *id, ui, trigger)?;
+        click_node(&mut app, *id, ui, trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         // 3. Open & dismiss Menu (verify dark shadow fix!)
         let trigger =
             find_node_by_key(&ui.tree, ui.root, "menu-trigger").ok_or("missing menu-trigger")?;
-        click_node(&mut app, *id, ui, trigger)?;
+        click_node(&mut app, *id, ui, trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App menu-trigger did not open menu layer".into());
@@ -1633,12 +1781,12 @@ fn run_headless(
                 &dir.join("app-menu-open.png"),
             )?;
         }
-        click_node(&mut app, *id, ui, trigger)?;
+        click_node(&mut app, *id, ui, trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         // 4. Open Select dropdown
         let trigger = find_node_by_key(&ui.tree, ui.root, "select-trigger")
             .ok_or("missing select-trigger")?;
-        click_node(&mut app, *id, ui, trigger)?;
+        click_node(&mut app, *id, ui, trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App select-trigger did not open select layer".into());
@@ -1654,14 +1802,14 @@ fn run_headless(
                 &dir.join("app-select-open.png"),
             )?;
         }
-        click_node(&mut app, *id, ui, trigger)?;
+        dispatch_gallery_event(&mut app, *id, ui, gallery_key(fret_core::KeyCode::Escape));
         step_headless(&mut app, *id, ui, screen)?;
         // 5. Toggle Accordion second section ("Metadata")
         let toggles = find_nodes_by_key(&ui.tree, ui.root, "accordion-toggle");
         if toggles.len() < 2 {
             return Err("expected at least 2 accordion toggles".into());
         }
-        click_node(&mut app, *id, ui, toggles[1])?;
+        click_node(&mut app, *id, ui, toggles[1], screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if app
             .get_local_str(*id, &ui.store, "accordion_expanded")
@@ -1670,6 +1818,7 @@ fn run_headless(
         {
             return Err("App accordion click did not expand 'metadata'".into());
         }
+        verify_staples(&mut app, ui, screen)?;
     }
     // Verify Studio interactive controls (AssetTile selection, ColorField swatch, LogConsole clear)
     {
@@ -1679,7 +1828,7 @@ fn run_headless(
         if tiles.len() < 2 {
             return Err("expected at least 2 Studio asset tiles".into());
         }
-        click_node(&mut app, *id, ui, tiles[1])?;
+        click_node(&mut app, *id, ui, tiles[1], screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if app
             .get_local_str(*id, &ui.store, "studio_selected_asset")
@@ -1695,7 +1844,7 @@ fn run_headless(
         step_headless(&mut app, *id, ui, screen)?;
         let light_btn =
             find_node_by_key(&ui.tree, ui.root, "theme-light").ok_or("missing theme-light")?;
-        click_node(&mut app, *id, ui, light_btn)?;
+        click_node(&mut app, *id, ui, light_btn, screen)?;
         if app.theme != GalleryTheme::Light {
             return Err("Dual Coexistence topbar theme-light was blocked".into());
         }
@@ -1703,7 +1852,7 @@ fn run_headless(
         step_headless(&mut app, *id, ui, screen)?;
         let dialog_trigger = find_node_by_key(&ui.tree, ui.root, "dialog-trigger")
             .ok_or("missing dual dialog-trigger")?;
-        click_node(&mut app, *id, ui, dialog_trigger)?;
+        click_node(&mut app, *id, ui, dialog_trigger, screen)?;
         step_headless(&mut app, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("Dual Coexistence dialog-trigger did not open modal".into());
@@ -1719,9 +1868,10 @@ fn run_headless(
                 &dir.join("dual-dialog-open.png"),
             )?;
         }
+        verify_settings(&mut app, ui, screen)?;
     }
     println!(
-        "GALLERY_HEADLESS_OK (App 18, Studio 10, Dual Coexistence x Dark/Light/RTL + overlays + interactions)"
+        "GALLERY_HEADLESS_OK (App, Studio, Dual across Dark/Light/High Contrast/RTL; overlays, staples, and Settings)"
     );
     Ok(())
 }
@@ -1767,16 +1917,401 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_core::{KeyChord, KeyCode, KeyStroke, NodeKind, SeatId, semantics::SemanticsFlags};
+    use fret_core::{
+        KeyChord, KeyCode, KeyStroke, NodeKind, SeatId, observe::SnapshotMode,
+        semantics::SemanticsFlags,
+    };
+
+    const SCREEN: UiSurface = UiSurface::Offscreen {
+        width: WINDOW_SIZE[0] as f32,
+        height: WINDOW_SIZE[1] as f32,
+        scale_factor: 1.0,
+    };
+
+    #[test]
+    fn settings_drafts_validate_save_undo_discard_and_detect_stale_revisions() -> Result<()> {
+        let (mut app, [_, _, (id, mut ui)]) = build_all()?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        verify_settings(&mut app, &mut ui, SCREEN)
+    }
+
+    #[test]
+    fn headless_click_lays_out_a_moved_target_before_picking() -> Result<()> {
+        let (mut app, _) = build_all()?;
+        let id = DUAL_SURFACE;
+        let (mut ui, mount) = mount_showcase(
+            id,
+            fret_data::parse_blueprint(
+                r#"
+                template Showcase {
+                    box id=stage {
+                        button id=theme-light position=absolute inset-left="{test.button_x}" inset-top=10 \
+                            width=48 height=28 label="Light" on-click="showcase.theme" arg="light"
+                    }
+                }
+                "#,
+            )?,
+            &[],
+            None,
+        )?;
+        app.mounts.insert(id, mount);
+        let x = ui.store.path("test.button_x");
+        assert!(ui.store.set(x, 10_i64.into()));
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let button = verification::required(&ui, "theme-light")?;
+        let old = ui
+            .tree
+            .visual_bounds(button)
+            .ok_or("missing Light button bounds")?;
+        assert_eq!(old.x, 10.0);
+        assert!(ui.store.set(x, 128_i64.into()));
+        assert_eq!(ui.tree.visual_bounds(button), Some(old));
+
+        click_node(&mut app, id, &mut ui, button, SCREEN)?;
+        assert_eq!(app.theme, GalleryTheme::Light);
+        assert_eq!(ui.tree.visual_bounds(button).unwrap().x, 128.0);
+        Ok(())
+    }
+
+    #[test]
+    fn app_staples_and_pooled_collections_use_the_gallery_paths() -> Result<()> {
+        use fret_core::semantics::SemanticsRole;
+
+        let (mut app, [(id, mut ui), _, _]) = build_all()?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let table = verification::required(&ui, "data-table")?;
+        let headers = verification::required(&ui, "data-table-columns")?;
+        let viewport = verification::required(&ui, "data-table-viewport")?;
+        assert_eq!(
+            ui.tree.semantic_node(table).map(|node| node.role),
+            Some(SemanticsRole::Table)
+        );
+        assert_eq!(ui.tree.parent(headers), Some(table));
+        assert_eq!(ui.tree.parent(viewport), Some(table));
+        assert_eq!(
+            ui.tree.semantic_node(headers).map(|node| node.role),
+            Some(SemanticsRole::Row)
+        );
+        assert_ne!(
+            ui.tree.semantic_node(viewport).map(|node| node.role),
+            Some(SemanticsRole::Table)
+        );
+        assert_eq!(ui.tree.children(headers).len(), 2);
+        let mut rows = 0;
+        let mut pending = ui.tree.children(viewport).to_vec();
+        while let Some(node) = pending.pop() {
+            if ui
+                .tree
+                .semantic_node(node)
+                .is_some_and(|node| node.role == SemanticsRole::Row)
+            {
+                rows += 1;
+            } else {
+                pending.extend_from_slice(ui.tree.children(node));
+            }
+        }
+        assert_eq!(rows, collections::EXPORTS.len());
+        let grid = verification::required(&ui, "data-grid-viewport")?;
+        let tile = verification::required(&ui, "hero-preview")?;
+        assert_eq!(ui.tree.parent(tile), Some(grid));
+        assert_eq!(
+            ui.tree.semantic_node(tile).map(|node| node.role),
+            Some(SemanticsRole::Option)
+        );
+        click_node(&mut app, id, &mut ui, tile, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert!(ui.tree.pseudo_state(tile).contains(PseudoState::SELECTED));
+        let toast = verification::required(&ui, "toast-dismiss")?;
+        click_node(&mut app, id, &mut ui, toast, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert_eq!(app.toasts.visible().count(), 0);
+        verify_staples(&mut app, &mut ui, SCREEN)
+    }
+
+    #[test]
+    fn delayed_toast_dismiss_keeps_the_promoted_notification() -> Result<()> {
+        let (mut app, [(id, mut ui), _, _]) = build_all()?;
+        app.toasts = ToastQueue::new(NonZeroUsize::MIN);
+        let first = app.toasts.push(Toast {
+            message: "First notification".into(),
+            timeout: Some(Duration::from_secs(1)),
+            live: LiveRegion::Polite,
+        });
+        let second = app.toasts.push(Toast {
+            message: "Second notification".into(),
+            timeout: None,
+            live: LiveRegion::Polite,
+        });
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let dismiss = verification::required(&ui, "toast-dismiss")?;
+        assert!(ui.tree.activate_semantic(ui.root, dismiss));
+        let [delayed]: [UiAction; 1] = ui
+            .store
+            .drain_actions(&mut ui.tree)
+            .try_into()
+            .map_err(|_| "expected one Toast dismiss action")?;
+        assert!(
+            matches!(&delayed, UiAction::Trigger { payload: Some(value), .. }
+                if value.as_str().and_then(|id| id.parse().ok()) == Some(first))
+        );
+        assert!(app.toasts.tick(Duration::from_secs(1)));
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        ui.tree.emit_action(delayed);
+        app.on_actions(
+            id,
+            &mut ui,
+            None,
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert_eq!(app.toasts.visible().next().map(|(id, _)| id), Some(second));
+        let payload = ui.store.find_path("showcase.toast_id").unwrap();
+        assert_eq!(
+            ui.store
+                .get(payload)
+                .and_then(UiValue::as_str)
+                .and_then(|id| id.parse().ok()),
+            Some(second)
+        );
+        let message = ui.store.find_path("showcase.toast_message").unwrap();
+        assert_eq!(
+            ui.store.get(message).and_then(UiValue::as_str),
+            Some("Second notification")
+        );
+        let dismiss = verification::required(&ui, "toast-dismiss")?;
+        click_node(&mut app, id, &mut ui, dismiss, SCREEN)?;
+        assert_eq!(app.toasts.visible().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn studio_outliner_commits_host_selection() -> Result<()> {
+        let (mut app, [_, (id, mut ui), _]) = build_all()?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let row = verification::required(&ui, "key")?;
+        click_node(&mut app, id, &mut ui, row, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let path = ui.store.find_path("gallery.outliner_selection").unwrap();
+        assert_eq!(
+            ui.store.get(path).and_then(UiValue::as_list),
+            Some([text("key")].as_slice())
+        );
+        assert!(ui.tree.pseudo_state(row).contains(PseudoState::SELECTED));
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_menu_uses_native_check_submenu_and_tooltip_dwell() -> Result<()> {
+        use fret_core::behaviors::LayerKind;
+
+        let (mut app, [(id, mut ui), _, _]) = build_all()?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let tip = verification::required(&ui, "tooltip-trigger")?;
+        let bounds = ui
+            .tree
+            .visual_bounds(tip)
+            .ok_or("missing tooltip trigger bounds")?;
+        dispatch_gallery_event(
+            &mut app,
+            id,
+            &mut ui,
+            InputEvent::PointerMove {
+                id: fret_core::PointerId::Mouse,
+                point: [bounds.x + 8.0, bounds.y + 8.0],
+                delta: [0.0; 2],
+            },
+        );
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert!(
+            !ui.tree
+                .surface_layers(ui.root)
+                .any(|layer| layer.kind == LayerKind::Tooltip)
+        );
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert!(
+            ui.tree
+                .surface_layers(ui.root)
+                .any(|layer| layer.kind == LayerKind::Tooltip)
+        );
+
+        let trigger = verification::required(&ui, "menu-trigger")?;
+        click_node(&mut app, id, &mut ui, trigger, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let separator = verification::required(&ui, "menu-separator")?;
+        assert_eq!(
+            ui.tree.semantic_node(separator).map(|node| node.role),
+            Some(fret_core::semantics::SemanticsRole::Separator)
+        );
+        let check = verification::required(&ui, "menu-check")?;
+        click_node(&mut app, id, &mut ui, check, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert!(
+            ui.tree
+                .semantic_flags(check)
+                .contains(SemanticsFlags::CHECKED)
+        );
+        assert_eq!(
+            app.get_local_str(id, &ui.store, "menu_selection")
+                .as_deref(),
+            Some("grid")
+        );
+        if ui
+            .tree
+            .surface_layers(ui.root)
+            .all(|layer| layer.kind != LayerKind::Menu)
+        {
+            click_node(&mut app, id, &mut ui, trigger, SCREEN)?;
+            step_headless(&mut app, id, &mut ui, SCREEN)?;
+        }
+        let submenu = verification::required(&ui, "menu-submenu")?;
+        click_node(&mut app, id, &mut ui, submenu, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let child = verification::required(&ui, "menu-submenu-panel")?;
+        assert_eq!(ui.tree.layer_surface(child), Some(ui.root));
+        let choice =
+            find_node_by_key(&ui.tree, child, "menu-option").ok_or("missing submenu option")?;
+        click_node(&mut app, id, &mut ui, choice, SCREEN)?;
+        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert_eq!(
+            app.get_local_str(id, &ui.store, "menu_selection")
+                .as_deref(),
+            Some("png")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn packaged_password_input_keeps_plaintext_out_of_actions_inspector_accesskit_and_clipboard()
+    -> Result<()> {
+        use accesskit::{NodeId as AccessId, Role, TreeId};
+        use fret_a11y::{Accessibility, GraftTarget};
+
+        const SENTINEL: &str = "ExampleDraftOnly9";
+        let mut shell = MemoryAssetProvider::default();
+        shell.insert(
+            "password.fret",
+            AssetBytes::Static(
+                br#"
+            import "@fret-ui/app/index.fret"
+            import "@fret-ui/app/themes/light.fret"
+            template Showcase {
+                use PasswordInput label="Preview password" error="Password is required" on_submit="audit.submit"
+            }
+        "#,
+            ),
+        )?;
+        let mut provider = CompositeAssetProvider::new(shell, BuiltinAssetProvider::new())?;
+        let (mut ui, mut mount) = mount_showcase(
+            APP_SURFACE,
+            blueprint(&mut provider, "password.fret")?,
+            &custom_tags(),
+            None,
+        )?;
+        let frame = SurfaceFrameInput::new(
+            ui.root,
+            fret_core::layout::ViewportMetrics::new([320.0, 160.0]),
+            1.0,
+            0.0,
+        );
+        ui.step(frame, [&mut mount])?;
+        let input = verification::required(&ui, "password-input")?;
+        let submit = verification::required(&ui, "password-submit")?;
+        assert!(ui.tree.set_focus_in(ui.root, input));
+        let response = ui.widgets.dispatch(
+            &mut ui.tree,
+            ui.root,
+            InputEvent::TextCommit(SENTINEL.into()),
+            Default::default(),
+        );
+        assert!(response.consumed);
+        assert!(ui.tree.set_text_selection_utf16(input, [0, SENTINEL.len()]));
+        assert_eq!(ui.tree.copy_selection(ui.root), None);
+        assert_eq!(ui.tree.cut_selection(ui.root, ChangeSource::Keyboard), None);
+        assert!(ui.tree.pending_actions().is_empty());
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        let updates = bridge.update(
+            &ui.tree,
+            ui.root,
+            &mut ui.text,
+            GraftTarget {
+                tree_id: TreeId::ROOT,
+                scale: 1.0,
+            },
+        );
+        let published = |id| {
+            updates
+                .iter()
+                .flat_map(|update| &update.nodes)
+                .find(|(published, _)| *published == id)
+                .map(|(_, node)| node)
+        };
+        let editor = published(AccessId(ui.tree.semantics_id(input))).unwrap();
+        assert_eq!(editor.role(), Role::PasswordInput);
+        assert!(
+            editor.children().is_empty()
+                && editor.value().is_none()
+                && editor.text_selection().is_none()
+        );
+        let label = verification::required(&ui, "field-label")?;
+        let error = verification::required(&ui, "field-hint")?;
+        let label = AccessId(ui.tree.semantics_id(label));
+        let error = AccessId(ui.tree.semantics_id(error));
+        assert_eq!(editor.labelled_by(), &[label]);
+        assert_eq!(editor.described_by(), &[error]);
+        let label = published(label).ok_or("missing public password label")?;
+        let error = published(error).ok_or("missing public password error")?;
+        assert_eq!(label.label().or(label.value()), Some("Preview password"));
+        assert_eq!(
+            error.label().or(error.value()),
+            Some("Password is required")
+        );
+        assert!(!format!("{updates:?}").contains(SENTINEL));
+        let inspector = ui.tree.snapshot(SnapshotMode::Inspector);
+        assert!(inspector.nodes.iter().any(|node| node.id == input));
+        assert!(!format!("{inspector:?}").contains(SENTINEL));
+        assert!(
+            !format!(
+                "{:?}",
+                ui.store.inspect_paths(usize::MAX).collect::<Vec<_>>()
+            )
+            .contains(SENTINEL)
+        );
+
+        let assert_submit = |ui: &mut HostedSurface, expected_source| -> Result<()> {
+            let actions = ui.store.drain_actions(&mut ui.tree);
+            assert!(!serde_json::to_string(&actions)?.contains(SENTINEL));
+            assert!(
+                matches!(actions.as_slice(), [UiAction::Trigger { action, source, payload: None, .. }]
+                if *source == expected_source && ui.store.action_interner().resolve(*action) == Some("audit.submit"))
+            );
+            Ok(())
+        };
+        let response = ui.widgets.dispatch(
+            &mut ui.tree,
+            ui.root,
+            gallery_key(KeyCode::Enter),
+            Default::default(),
+        );
+        assert!(response.consumed);
+        assert_submit(&mut ui, input)?;
+        assert!(ui.tree.activate_semantic(ui.root, submit));
+        assert_submit(&mut ui, submit)?;
+        assert!(
+            ui.tree
+                .text_edit(input)
+                .is_some_and(|draft| draft.draft() == SENTINEL)
+        );
+        Ok(())
+    }
 
     #[test]
     fn native_palette_updates_shortcuts_and_executes_with_the_original_row_focus() -> Result<()> {
         let (mut app, [_, (id, mut ui), _]) = build_all()?;
-        let screen = UiSurface::Offscreen {
-            width: WINDOW_SIZE[0] as f32,
-            height: WINDOW_SIZE[1] as f32,
-            scale_factor: 1.0,
-        };
+        let screen = SCREEN;
         step_headless(&mut app, id, &mut ui, screen)?;
         let root = ui.root;
         let mut modifiers = ui.tree.shortcut_platform().primary_modifiers();
@@ -1814,7 +2349,7 @@ mod tests {
         );
         let close = find_node_by_key(&ui.tree, root, "command-palette-close")
             .ok_or("missing palette close button")?;
-        click_node(&mut app, id, &mut ui, close)?;
+        click_node(&mut app, id, &mut ui, close, screen)?;
         step_headless(&mut app, id, &mut ui, screen)?;
 
         let row = find_node_by_key(&ui.tree, root, "camera").ok_or("missing Camera Rig row")?;
@@ -1827,6 +2362,27 @@ mod tests {
         let search = find_node_by_key(&ui.tree, root, "command-palette-search")
             .ok_or("missing palette search")?;
         assert_eq!(ui.tree.focused(), Some(search));
+        let panel = verification::required(&ui, "command-palette-panel")?;
+        assert!(matches!(
+            ui.tree.layer_placement(panel).map(|layer| layer.target),
+            Some(fret_core::behaviors::PlacementTarget::ViewportTop(_))
+        ));
+        dispatch_gallery_event(
+            &mut app,
+            id,
+            &mut ui,
+            InputEvent::TextCommit("export".into()),
+        );
+        step_headless(&mut app, id, &mut ui, screen)?;
+        assert!(find_node_by_key(&ui.tree, root, "showcase-palette-result").is_none());
+        assert!(ui.tree.set_text_selection_utf16(search, [0, 6]));
+        dispatch_gallery_event(
+            &mut app,
+            id,
+            &mut ui,
+            InputEvent::TextCommit(" REN ".into()),
+        );
+        step_headless(&mut app, id, &mut ui, screen)?;
         let shortcut = find_node_by_key(&ui.tree, root, "showcase-palette-shortcut")
             .ok_or("missing shortcut label")?;
         assert!(
@@ -1847,7 +2403,7 @@ mod tests {
         );
         let result = find_node_by_key(&ui.tree, root, "showcase-palette-result")
             .ok_or("missing Rename result")?;
-        click_node(&mut app, id, &mut ui, result)?;
+        click_node(&mut app, id, &mut ui, result, screen)?;
         assert_eq!(app.status, "Rename requested for scene object camera");
         assert_eq!(ui.tree.focused(), Some(row));
         step_headless(&mut app, id, &mut ui, screen)?;

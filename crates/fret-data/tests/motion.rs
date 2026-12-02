@@ -8,7 +8,7 @@ use fret_data::{
     patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
     store::FlushStats,
 };
-use fret_render::Rect;
+use fret_render::{Color, Rect};
 
 fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
     mount_blueprint(tree, store, parse_blueprint(source).unwrap(), "Main", None).unwrap()
@@ -262,10 +262,31 @@ fn transitions_retarget_both_axes_and_honor_reduced_motion() {
     tree.set_pseudo_state(target, PseudoState::HOVERED, false);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.transform(target).is_none());
-    assert!(tree.tick_animations(0.05));
-    assert_eq!(tree.style(target).unwrap().opacity, 0.5);
-    let _ = tree.tick_animations(0.05);
     assert_eq!(tree.style(target).unwrap().opacity, 1.0);
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn hover_enter_and_leave_before_the_first_tick_cancel_the_color_transition() {
+    let source = r##"
+        style box { bg "#000000"; transition bg "100ms" linear; }
+        style "box:hover" { bg "#ffffff"; }
+        template Main { box id=target; }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let target = tree.children(mounted.root())[0];
+    tree.set_pseudo_state(target, PseudoState::HOVERED, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.has_active_animations());
+    assert_eq!(tree.style(target).unwrap().background, Color::BLACK);
+
+    tree.set_pseudo_state(target, PseudoState::HOVERED, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(!tree.tick_animations(0.05));
+    assert_eq!(tree.style(target).unwrap().background, Color::BLACK);
+    assert!(!tree.has_active_animations());
 }
 
 #[test]
@@ -703,8 +724,9 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
 
     let source = r##"
         state open #false
-        keyframes leave { at 0 { opacity 0.8; }; at 1 { opacity 0; }; }
-        style ".modal" { exit leave "1s"; }
+        keyframes enter { at 0 { opacity 0; scale-x 0.96; }; at 1 { opacity 0.8; scale-x 1; }; }
+        keyframes leave { at 0 { opacity 0.8; scale-x 1; }; at 1 { opacity 0; scale-x 0.96; }; }
+        style ".modal" { animation enter "1s" linear; exit leave "1s" linear; }
         template Main {
             button "Open" id=trigger width=80 height=20
             box id=dialog class=modal layer=modal anchor="#trigger" placement=below-start bind:open="{open}" opacity=0.8 width=80 height=40 {
@@ -721,31 +743,104 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
     let open = store
         .find_path(&mounted.namespace().qualify("open"))
         .unwrap();
-    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    let layout = |tree: &mut UiTree| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    };
+    layout(&mut tree);
     tree.set_focus(Some(trigger));
-    for elapsed in [0.5, 1.0] {
-        assert!(store.set(open, true.into()));
-        mounted.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(tree.focused(), Some(accept));
-        assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
-
-        assert!(store.set(open, false.into()));
-        mounted.flush(&mut tree, &mut store).unwrap();
-        assert!(tree.pseudo_state(dialog).contains(PseudoState::EXITING));
-        assert_eq!(tree.focused(), Some(trigger));
-        let _ = tree.tick_animations(elapsed);
-        assert_eq!(tree.layer_surface(dialog), (elapsed < 1.0).then_some(root));
-    }
     assert!(store.set(open, true.into()));
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        mounted.active_prop(&store, dialog, "open"),
-        Some(true.into())
-    );
+    layout(&mut tree);
+    assert_eq!(tree.focused(), Some(accept));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.0);
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.4);
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
+    assert!(!tree.has_active_animations());
+
+    assert!(store.set(open, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+    assert_eq!(tree.focused(), Some(trigger));
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.4);
+    assert_eq!(tree.layer_surface(dialog), Some(root));
+
+    assert!(store.set(open, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
     assert_eq!(tree.layer_surface(dialog), Some(root));
     assert_eq!(tree.focused(), Some(accept));
-    assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
     assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+    assert!(tree.tick_animations(0.25));
+    tree.set_reduced_motion(true);
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
+    assert!(tree.transform(dialog).is_none());
+    assert!(!tree.has_active_animations());
+
+    tree.set_reduced_motion(false);
+    assert!(store.set(open, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.tick_animations(0.25));
+    tree.set_reduced_motion(true);
+    assert_eq!(tree.layer_surface(dialog), None);
+    assert!(!tree.has_active_animations());
+    assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+
+    assert!(store.set(open, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.layer_surface(dialog), Some(root));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
+    assert!(!tree.has_active_animations());
+    assert!(store.set(open, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(dialog), None);
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn synchronous_modal_exits_restore_base_paint_and_emit_one_end_action() {
+    use fret_core::UiAction;
+
+    for (delay, reduced) in [("0ms", true), ("-100ms", false)] {
+        let source = format!(
+            r#"
+            state open #true
+            keyframes leave {{ at 0 {{ opacity 0.8; }}; at 1 {{ opacity 0; }}; }}
+            style ".modal" {{ exit leave "100ms" delay="{delay}"; }}
+            template Main {{
+                box id=dialog class=modal layer=modal bind:open="{{open}}" opacity=0.8 on-animation-end=ended
+            }}
+            "#
+        );
+        let mut tree = UiTree::new();
+        tree.set_reduced_motion(reduced);
+        let mut store = DataStore::new();
+        let mut mounted = mount(&source, &mut tree, &mut store);
+        let root = mounted.root();
+        let dialog = tree.children(root)[0];
+        assert_eq!(tree.layer_surface(dialog), Some(root));
+        let open = store
+            .find_path(&mounted.namespace().qualify("open"))
+            .unwrap();
+        assert!(store.set(open, false.into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert!(
+            !tree.layers().contains(dialog),
+            "delay={delay}, reduced={reduced}"
+        );
+        assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+        assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
+        assert!(!tree.has_active_animations());
+        let _ = tree.tick_animations(1.0);
+        assert!(matches!(
+            store.drain_actions(&mut tree).as_slice(),
+            [UiAction::Trigger { source, action, .. }]
+                if *source == dialog && store.action_interner().resolve(*action) == Some("ended")
+        ));
+    }
 }
 
 #[test]

@@ -534,6 +534,7 @@ impl RangeControl {
             }
             Self::ScrollBar(track, scroll) if scroll.overlay.is_some() => {
                 tree.set_pseudo_state(track.thumb, PseudoState::FOCUS_VISIBLE, false);
+                tree.set_transitions_suspended(track.thumb, false);
                 tree.set_wheel_scroll_target(track.node, None);
                 tree.set_wheel_scroll_target(track.thumb, None);
             }
@@ -1328,6 +1329,7 @@ impl Track {
         opacity: f32,
         adjustable: bool,
     ) {
+        tree.set_transitions_suspended(self.thumb, opacity == 0.0);
         if !adjustable && tree.pseudo_state(self.node).contains(PseudoState::FOCUSED) {
             tree.suspend_input(self.node);
         }

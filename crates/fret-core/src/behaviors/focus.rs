@@ -10,6 +10,7 @@ use crate::tree::style::NodeFlags;
 use crate::{
     ActionId, ActiveInputDevice, NodeId, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CueTrigger},
+    semantics::SemanticsRole,
     tree::{accessors, records},
 };
 
@@ -44,7 +45,7 @@ records! {
     struct FocusRules {
         scope: Option<FocusScope>, roving_members: FxHashSet<NodeId>,
         recovery: Option<NodeId>, neighbors: Option<NavNeighbors>,
-        nav_trap: NavTrap, forward: Option<NavTarget>,
+        nav_trap: NavTrap, forward: Option<NavTarget>, text_clear_target: Option<NodeId>,
     }
     #[derive(Default)]
     pub(crate) struct FocusState {
@@ -178,6 +179,18 @@ impl UiTree {
                 self.prune_focus_rules(id);
             }
         };
+        /// Sets the editor that `id` clears and focuses on activation.
+        pub fn set_text_clear_target(&mut self, id: NodeId, target: Option<NodeId>) -> () = {
+            let target = target.filter(|&target| target != id);
+            if self.text_clear_target(id) != target
+                && let Some(rules) = self.focus_rules_mut(id, target.is_some())
+            {
+                rules.text_clear_target = target;
+                self.prune_focus_rules(id);
+                self.mark_semantics(id);
+            }
+        };
+        pub(crate) fn text_clear_target(&self, id: NodeId) -> Option<NodeId> = self.focus.rules.get(&id)?.text_clear_target;
         fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = self.focus.rules.get(&id)?.scope.as_ref();
         fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
     }
@@ -198,6 +211,7 @@ impl UiTree {
                 && rules.neighbors.is_none()
                 && rules.nav_trap.is_empty()
                 && rules.forward.is_none()
+                && rules.text_clear_target.is_none()
         }) {
             self.focus.rules.remove(&id);
         }
@@ -285,11 +299,14 @@ impl UiTree {
         if !crate::value::update(&mut focus.device, device) {
             return false;
         }
-        focus.visible = device.focus_visible();
+        let was_visible = focus.visible;
+        let visible = device.focus_visible();
+        focus.visible = visible;
         focus.engaged = false;
         focus.manifold = None;
         if let Some(id) = focus.target {
             self.with_cue_origin((self.cue_origin().0, seat), |tree| {
+                tree.move_visible_focus_within(was_visible.then_some(id), visible.then_some(id));
                 tree.refresh_focus_pseudo(id);
             });
         }
@@ -326,7 +343,9 @@ impl UiTree {
         let old = std::mem::replace(&mut focus.target, id);
         focus.surface = live_root.then_some(root);
         focus.cause = cause;
-        focus.visible = cause != FocusCause::Pointer && focus.device.focus_visible();
+        let was_visible = focus.visible;
+        let visible = cause != FocusCause::Pointer && focus.device.focus_visible();
+        focus.visible = visible;
         let source = if matches!(cause, FocusCause::Pointer | FocusCause::Navigated) {
             focus.device.source()
         } else {
@@ -340,8 +359,11 @@ impl UiTree {
             focus.engaged = false;
         }
         self.with_cue_origin((source, seat), |tree| {
+            if was_visible != visible {
+                tree.move_visible_focus_within(old.filter(|_| was_visible), id.filter(|_| visible));
+            }
             if changed {
-                tree.move_focus_within(old, id, 1);
+                tree.move_focus_within(old, id, was_visible && visible);
                 if primary {
                     tree.reset_key_chord();
                 }
@@ -632,6 +654,17 @@ impl UiTree {
         self.focus.rules.remove(&id);
         self.focus.seats.remove_node(id);
     }
+
+    fn has_role(&self, id: NodeId, role: SemanticsRole) -> bool {
+        self.authored_semantics(id)
+            .is_some_and(|node| node.role == role)
+    }
+
+    fn radio_options(&self, group: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.inline_children(group)
+            .filter(|&id| self.has_role(id, SemanticsRole::RadioButton) && self.can_focus(id))
+    }
+
     fn walk_tab(
         &self,
         id: NodeId,
@@ -645,7 +678,15 @@ impl UiTree {
                 continue;
             }
             let rank = self.tab_rank(id);
-            if let Some(rules) = self.focus.rules.get(&id)
+            if self.has_role(id, SemanticsRole::RadioGroup) {
+                let mut options = self.radio_options(id).filter(|&id| eligible(id));
+                let first = options.next();
+                let active = first
+                    .into_iter()
+                    .chain(options)
+                    .find(|&id| self.pseudo_state(id).contains(PseudoState::CHECKED));
+                visit(id, rank, active.or(first));
+            } else if let Some(rules) = self.focus.rules.get(&id)
                 && let Some(scope) = rules.scope.as_ref()
                 && (scope.roving || !scope.tab_order.is_empty())
             {
@@ -704,6 +745,9 @@ impl UiTree {
                 .take_while(|&node| node != scope)
                 .chain([scope])
                 .filter_map(|node| {
+                    if self.has_role(node, SemanticsRole::RadioGroup) {
+                        return Some((node, node));
+                    }
                     let rules = self.focus_scope(node)?;
                     if rules.roving {
                         Some((node, node))

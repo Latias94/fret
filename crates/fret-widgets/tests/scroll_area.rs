@@ -522,6 +522,7 @@ button id=row label="Clickable row" on-click="row.clicked" width="100%" height="
         assert!((0.0..1.0).contains(&ui.tree.style(track).unwrap().opacity));
         assert!(!ui.frame(0.2).motion_busy);
         assert_eq!(ui.tree.style(track).unwrap().opacity, 0.0);
+        assert!(!ui.frame(0.0).motion_busy);
 
         assert_eq!(
             ui.mouse(PointerPhase::Down(PointerButton::Primary), point)
@@ -548,12 +549,21 @@ fn app_select_popup_matches_the_trigger_width_and_keeps_its_options_interactive(
         options,
         UiValue::List([UiValue::Str("A".into()), UiValue::Str("B".into())].into())
     ));
-    let select = SELECT.split_once('\n').unwrap().1;
+    let select = SELECT.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let select = select
+        .lines()
+        .skip_while(|line| line.starts_with("import "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let overlay_motion =
+        include_str!("../../../registries/fret-ui-app/components/overlay_motion.fret");
     let mut ui = Fixture::new(
         &format!(
             r#"
 {APP_THEME}
 {FIELD}
+{SCROLL_AREA}
+{overlay_motion}
 {select}
 template Main {{
     box id=page width=144 flex-direction=column {{
@@ -578,6 +588,7 @@ template Main {{
         ui.mouse(PointerPhase::Up(PointerButton::Primary), point)
             .consumed
     );
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
     ui.frame(0.0);
 
     let placed = ui.tree.layer_placement(popup).unwrap();
@@ -595,6 +606,7 @@ template Main {{
         if *path == selected && value.as_ref() == "B"),
         "{action:?}"
     );
+    ui.frame(0.12);
     assert!(!ui.tree.layers().contains(popup));
 }
 

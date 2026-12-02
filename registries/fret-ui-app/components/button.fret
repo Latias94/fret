@@ -5,17 +5,15 @@ style ".app-button" {
     align-items center
     justify-content center
     gap $space.xs
+    cursor pointer
     bg $accent.primary
-    color $text.on-accent
     border-width 1
     border-color $accent.primary
     radius $radius.md
-    font-family $font.ui
-    font-size $font.size-md
-    font-weight 500
     rim-color $rim.highlight
-    text-align "center"
     cue-click "@fret-ui/app/cues/click" haptic="light"
+    transition bg "80ms" ease
+    transition border-color "80ms" ease
 }
 style ".app-button:hover" {
     bg $accent.hover
@@ -25,27 +23,75 @@ style ".app-button:active" {
     bg $accent.active
     border-color $accent.active
 }
+style ".app-button[variant='secondary']" { bg $surface.elevated; border-color $border.default; }
+style ".app-button[variant='secondary']:hover" { bg $accent.subtle; border-color $border.strong; }
+style ".app-button[variant='secondary']:active" { bg $surface.raised; border-color $border.strong; }
+style ".app-button[variant='outline']" { bg $surface.input; border-color $border.default; }
+style ".app-button[variant='outline']:hover" { bg $surface.elevated; border-color $border.strong; }
+style ".app-button[variant='outline']:active" { bg $accent.subtle; border-color $border.strong; }
+style ".app-button[variant='ghost']" { bg "{alpha($surface.base, 0)}"; border-color "{alpha($border.default, 0)}"; rim-color "{alpha($rim.highlight, 0)}"; }
+style ".app-button[variant='ghost']:hover" { bg $surface.elevated; border-color "{alpha($border.default, 0)}"; }
+style ".app-button[variant='ghost']:active" { bg $accent.subtle; border-color "{alpha($border.default, 0)}"; }
+style ".app-button[variant='destructive']" { bg $status.danger; border-color $status.danger; }
+style ".app-button[variant='destructive']:hover" { bg "{mix($status.danger, $accent.primary, 0.08)}"; border-color $status.danger; }
+style ".app-button[variant='destructive']:active" { bg "{mix($status.danger, $accent.primary, 0.16)}"; border-color $status.danger; }
+
+style ".app-button[size='sm']" {
+    height "{$control.height - $space.sm}"
+    padding-start $space.md
+    padding-end $space.md
+}
+style ".app-button[size='lg']" {
+    height "{$control.height + $space.xs}"
+    padding-start $space.xl
+    padding-end $space.xl
+}
+style ".app-button[size='icon']" { width $control.height; padding 0; }
+
+style ".app-button:selected" { ring-width 1; ring-color $border.focus; }
 style ".app-button:focus-visible" {
     ring-width 2
     ring-offset 1
     ring-color $border.focus
 }
-style ".app-button[variant='outline']" { bg $surface.raised; color $text.primary; border-color $border.default; }
-style ".app-button[variant='outline']:hover" { bg $surface.elevated; border-color $border.strong; }
 style ".app-button:disabled" {
     bg $surface.elevated
-    color $text.disabled
     border-color $border.default
+    ring-width 0
+    cursor auto
+    transition bg "0ms" linear
+    transition border-color "0ms" linear
 }
+style ".app-button:invalid" { border-color $status.danger; }
 
+style ".app-button-caption" {
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 500
+    color $text.primary
+    text-align center
+    pointer-filter ignore-tree
+}
+style ".app-button-caption[size='sm']" { font-size $font.size-sm; }
+style ".app-button-caption[variant='solid']" { color $text.on-accent; }
+style ".app-button-caption[variant='destructive']" { color $surface.overlay; }
+style ".app-button-caption:disabled" { color $text.disabled; }
+
+// For an icon button, pass the icon in prefix or suffix and give it a label.
 export template "Button" {
     param label "Apply"
     param variant "solid"
+    param size "md"
+    param disabled #false
+    param selected #false
     param action #null
     param payload #null
-    button id=button part=control class=app-button variant="{variant}" aria-label="{label}" on-click="{action}" arg="{payload}" ...rest {
+    button id=button part=control class=app-button variant="{variant}" size="{size}" aria-label="{label}" \
+        disabled="{disabled}" selected="{selected}" on-click="{action}" arg="{payload}" ...rest {
         slot prefix id=prefix
-        text id=caption part=label value="{label}" font-family=$font.ui font-size=$font.size-md font-weight=500 color="{variant == 'outline' ? $text.primary : $text.on-accent}" pointer-filter=ignore-tree
+        if "{size != 'icon' || (!has_slot('prefix') && !has_slot('suffix'))}" id=button-has-caption {
+            text id=caption part=label class=app-button-caption value="{label}" variant="{variant}" size="{size}"
+        }
         slot suffix id=suffix
     }
 }

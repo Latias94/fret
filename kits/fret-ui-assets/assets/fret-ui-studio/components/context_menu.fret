@@ -1,14 +1,33 @@
+import "@fret-ui/icons/index.fret" as=icons
+
+keyframes studio-context-enter {
+    at 0 { opacity 0; scale-x 0.97; scale-y 0.97; }
+    at 1 { opacity 1; scale-x 1; scale-y 1; }
+}
+keyframes studio-context-exit {
+    at 0 { opacity 1; scale-x 1; scale-y 1; }
+    at 1 { opacity 0; scale-x 0.97; scale-y 0.97; }
+}
+
 style ".studio-menu-trigger" {
     height $control.height
     padding-start $space.lg
     padding-end $space.lg
     align-items center
     radius $radius.sm
+    border-width 1
+    border-color "{alpha($border.strong, 0)}"
+    cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
-style ".studio-menu-trigger:hover" { bg $surface.hover; }
-style ".studio-menu-trigger:active" { bg $surface.pressed; }
-style ".studio-menu-trigger:open" { bg $accent.subtle; }
+style ".studio-menu-trigger:hover" { bg $surface.hover; border-color $border.strong; }
+style ".studio-menu-trigger:active" { bg $surface.pressed; border-color $border.strong; }
+style ".studio-menu-trigger:open" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-menu-trigger:open:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
+style ".studio-menu-trigger:open:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
 style ".studio-menu-trigger:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+style ".studio-menu-trigger:disabled" { bg $surface.elevated; border-color "{alpha($border.strong, 0)}"; cursor auto; }
 
 style ".studio-context-panel" {
     min-width 176
@@ -22,19 +41,28 @@ style ".studio-context-panel" {
     shadow-color $shadow.overlay
     shadow-blur 16
     shadow-offset-y 4
+    origin-x 0
+    origin-y 0
+    animation studio-context-enter "120ms" cubic-bezier 0.23 1 0.32 1
+    exit studio-context-exit "100ms" cubic-bezier 0.23 1 0.32 1
 }
+style ".studio-context-panel:rtl" { origin-x 1; }
 style ".studio-context-separator" { height 1; flex-shrink 0; margin $space.xs; bg $border.subtle; }
 style ".studio-context-option" {
     min-height $control.height
-    padding-start $space.sm
-    padding-end $space.sm
+    padding-start $space.lg
+    padding-end $space.lg
     align-items center
     radius $radius.sm
     cursor pointer
+    transition bg "80ms" ease-out
 }
 style ".studio-context-option:hover" { bg $surface.hover; }
 style ".studio-context-option:active" { bg $surface.pressed; }
-style ".studio-context-option:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".studio-context-option:selected" { bg $accent.subtle; }
+style ".studio-context-option:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
+style ".studio-context-option:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
+style ".studio-context-option:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
 style ".studio-context-option:disabled" { bg $surface.overlay; cursor auto; }
 style ".studio-context-caption" { width "100%"; gap $space.sm; align-items center; }
 style ".studio-context-label" {
@@ -44,9 +72,10 @@ style ".studio-context-label" {
     color $text.primary
     wrap #false
 }
-style ".studio-context-shortcut" { font-family $font.mono; font-size $font.size-sm; color $text.muted; wrap #false; }
-style ".studio-context-label:disabled" { color $text.disabled; }
-style ".studio-context-shortcut:disabled" { color $text.disabled; }
+style ".studio-context-shortcut" { font-family $font.mono; font-size $font.size-sm; color $text.secondary; wrap #false; }
+style ".studio-context-icon" { color $text.secondary; }
+style ".studio-context-check" { color $accent.primary; }
+style ".studio-context-ink:disabled" { color $text.disabled; }
 
 template "StudioMenuCaption" {
     param item
@@ -54,15 +83,17 @@ template "StudioMenuCaption" {
     box id=caption class=studio-context-caption pointer-filter=ignore-tree {
         box width=16 flex-shrink=0 {
             if "{item.icon != null}" id=has-icon {
-                icon id=icon part=icon path="{item.icon}" width=16 height=16 stroke-width=1.5 color=$text.secondary
+                icon id=icon part=icon path="{item.icon}" class="studio-context-icon studio-context-ink" \
+                    width=16 height=16 stroke-width=2.25 stroke-linecap=round stroke-linejoin=round
             }
         }
-        text id=label part=caption class=studio-context-label value="{item.label}"
+        text id=label part=caption class="studio-context-label studio-context-ink" value="{item.label}"
         if "{item.checked == true}" id=is-checked {
-            icon "m5 12 4 4L19 6" id=checkmark part=indicator width=14 height=14 stroke-width=1.5 color=$accent.primary
+            icon id=checkmark part=indicator path=$icons::icon.check class="studio-context-check studio-context-ink" \
+                width=14 height=14 stroke-width=2.57 stroke-linecap=round stroke-linejoin=round
         }
         if "{item.shortcut != null && item.shortcut != ''}" id=has-shortcut {
-            text id=shortcut part=shortcut class=studio-context-shortcut value="{item.shortcut}"
+            text id=shortcut part=shortcut class="studio-context-shortcut studio-context-ink" value="{item.shortcut}"
         }
     }
 }

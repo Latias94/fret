@@ -540,7 +540,7 @@ impl Accessibility {
             let semantic = pass.node(id);
             let links = semantic
                 .as_ref()
-                .map_or_else(Vec::new, |sem| link_targets(id, sem));
+                .map_or_else(Vec::new, |sem| link_targets(tree, id, sem));
             self.track_links(
                 id,
                 old.as_ref().map_or(&[], |old| old.links.as_slice()),
@@ -550,7 +550,7 @@ impl Accessibility {
             let changed = old.as_ref().map_or(F::empty(), |old| old.flags) ^ flags;
             if rotated
                 || old.is_some() != semantic.is_some()
-                || changed.intersects(F::SECRET | F::DISABLED)
+                || changed.intersects(F::SECRET | F::DISABLED | F::AGENT_HIDDEN)
             {
                 work.rebuild(self.link_users.get(&id).into_iter().flatten().copied());
             }
@@ -933,11 +933,12 @@ fn ancestors(tree: &UiTree, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     })
 }
 
-fn link_targets(id: NodeId, semantic: &SemanticsNode) -> Vec<NodeId> {
+fn link_targets(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Vec<NodeId> {
     // Track unresolved links too so an eligible target can be published later.
+    let relations = tree.authored_semantics(id).unwrap_or(semantic);
     let mut targets: Vec<_> = [
-        semantic.labelled_by,
-        semantic.described_by,
+        relations.labelled_by,
+        relations.described_by,
         semantic.active_descendant,
     ]
     .into_iter()
@@ -1056,13 +1057,17 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::TabPanel => Role::TabPanel,
         R::SpinButton => Role::SpinButton,
         R::Dialog => Role::Dialog,
+        R::AlertDialog => Role::AlertDialog,
+        R::ProgressIndicator => Role::ProgressIndicator,
         R::ComboBox => Role::ComboBox,
         R::Switch => Role::Switch,
         R::Slider => Role::Slider,
         R::RadioButton => Role::RadioButton,
+        R::RadioGroup => Role::RadioGroup,
         R::Table => Role::Table,
         R::Row => Role::Row,
         R::Cell => Role::Cell,
+        R::ColumnHeader => Role::ColumnHeader,
         R::Alert => Role::Alert,
         R::Status => Role::Status,
         R::Menu => Role::Menu,
@@ -1140,7 +1145,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
         node.set_position_in_set(index);
         match role {
             Role::Row => node.set_row_index(index),
-            Role::Cell => node.set_column_index(index),
+            Role::Cell | Role::ColumnHeader => node.set_column_index(index),
             _ => {}
         }
     }
@@ -1185,6 +1190,9 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
         node.set_min_numeric_value(n.min);
         node.set_max_numeric_value(n.max);
         node.set_numeric_value_step(n.step);
+    } else if role == Role::ProgressIndicator {
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(100.0);
     }
     for (action, cap) in ACTIONS {
         if !caps.contains(cap) || action == Action::SetTextSelection {

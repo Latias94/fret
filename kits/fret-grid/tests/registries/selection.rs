@@ -1,0 +1,489 @@
+use std::{iter, time::Duration};
+
+use fret_core::{
+    EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
+    PseudoState, UiAction, UiTree,
+    layout::Direction,
+    semantics::{SemanticsFlags, SemanticsRole},
+};
+use fret_data::{DataStore, UiValue};
+use fret_test::{Finder, FretTester};
+
+use super::mount_registry_fixture;
+
+const SELECT: &str = r#"
+import "themes/light.fret"
+import "components/select.fret"
+template Main {
+    box width=200 flex-direction=column {
+        tokens { space.xs 5; space.sm 13; space.lg 21; }
+        use Select label="Quality" items="{presets}" value="{chosen}" max_popup_height=112
+        button id=after width=80 height=24 label="After"
+    }
+}
+"#;
+
+const COMBOBOX: &str = r#"
+import "themes/light.fret"
+import "components/combobox.fret"
+template Main {
+    box width=200 flex-direction=column {
+        use Combobox label="Quality" items="{presets}" value="{chosen}"
+    }
+}
+"#;
+
+fn mount(source: &str, store: DataStore) -> FretTester {
+    let mut ui = mount_registry_fixture("app", "Main", source.to_owned(), (260.0, 260.0), store);
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+fn set_presets<'a>(
+    store: &mut DataStore,
+    rows: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+) {
+    let list = rows
+        .into_iter()
+        .map(|(id, label, disabled)| {
+            UiValue::Object(
+                [
+                    ("id".into(), id.into()),
+                    ("label".into(), label.into()),
+                    ("disabled".into(), disabled.into()),
+                ]
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into(),
+            )
+        })
+        .collect();
+    let path = store.path("presets");
+    assert!(store.set(path, UiValue::List(list)));
+}
+
+fn descendants(tree: &UiTree, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let mut pending = vec![root];
+    iter::from_fn(move || {
+        let next = pending.pop()?;
+        pending.extend(tree.children(next).iter().rev().copied());
+        Some(next)
+    })
+}
+
+fn keyed(ui: &FretTester, key: &str) -> NodeId {
+    descendants(&ui.tree, ui.root())
+        .find(|&id| ui.tree.key(id) == Some(key))
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn option(ui: &FretTester, label: &str) -> NodeId {
+    let [id] = Finder::Label(label)
+        .and(Finder::Role(SemanticsRole::Option))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap_or_else(|_| panic!("missing or duplicate option {label}"));
+    id
+}
+
+fn key(ui: &mut FretTester, key: KeyCode, modifiers: Modifiers) {
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, modifiers),
+            repeat: false,
+        })
+        .consumed
+    );
+}
+
+fn alt_down(ui: &mut FretTester) {
+    key(
+        ui,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    ui.pump(Duration::from_millis(120)).unwrap();
+}
+
+fn assert_select_exiting(ui: &FretTester, trigger: NodeId, popup: NodeId) {
+    assert!(ui.tree.layers().contains(popup));
+    assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+    assert!(
+        ui.tree
+            .semantic_flags(popup)
+            .contains(SemanticsFlags::HIDDEN)
+    );
+    assert!(
+        !ui.tree
+            .semantic_flags(trigger)
+            .contains(SemanticsFlags::EXPANDED)
+    );
+    assert_eq!(ui.tree.focused(), Some(trigger));
+}
+
+#[test]
+fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
+    for (locale, direction) in [("en", Direction::Ltr), ("ar", Direction::Rtl)] {
+        let mut store = DataStore::new();
+        store.set_system_locale(Some(locale), direction);
+        let chosen = store.path("chosen");
+        assert!(store.set(chosen, "balanced".into()));
+        set_presets(
+            &mut store,
+            [
+                ("balanced", "Balanced", false),
+                ("disabled", "Disabled", true),
+                ("draft", "Draft", false),
+                ("fast", "Fast", false),
+                ("slow", "Slow", false),
+                ("high", "High", false),
+            ],
+        );
+        let mut ui = mount(SELECT, store);
+        let trigger = keyed(&ui, "select-trigger");
+        let caption = keyed(&ui, "select-value");
+        let popup = keyed(&ui, "select-options");
+        let viewport = keyed(&ui, "scroll-area-viewport");
+        assert!(ui.tree.set_focus_in(ui.root(), trigger));
+        alt_down(&mut ui);
+        let balanced = option(&ui, "Balanced");
+        assert_eq!(ui.tree.focused(), Some(balanced));
+        assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
+        assert_eq!(
+            ui.tree.visual_bounds(trigger).unwrap().width,
+            ui.tree.layer_placement(popup).unwrap().bounds.width
+        );
+        let start = |node| {
+            let bounds = ui.tree.visual_bounds(node).unwrap();
+            match direction {
+                Direction::Ltr => bounds.x,
+                Direction::Rtl => bounds.x + bounds.width,
+            }
+        };
+        let row_text = ui.tree.children(balanced)[0];
+        assert!(
+            (start(caption) - start(row_text)).abs() <= 1.0,
+            "{direction:?}: trigger label at {}, option label at {}",
+            start(caption),
+            start(row_text)
+        );
+        assert_eq!(
+            ui.tree.kind(caption),
+            Some(&NodeKind::Text("Balanced".into()))
+        );
+        let disabled = option(&ui, "Disabled");
+        assert!(
+            ui.tree
+                .semantic_flags(disabled)
+                .contains(SemanticsFlags::DISABLED)
+        );
+        key(
+            &mut ui,
+            KeyCode::Arrow(NavDirection::Down),
+            Modifiers::default(),
+        );
+        assert_eq!(ui.tree.focused(), Some(option(&ui, "Draft")));
+        key(
+            &mut ui,
+            KeyCode::Character("h".into()),
+            Modifiers::default(),
+        );
+        let high = option(&ui, "High");
+        assert_eq!(ui.tree.focused(), Some(high));
+        assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
+        key(
+            &mut ui,
+            KeyCode::Arrow(NavDirection::Up),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        assert_select_exiting(&ui, trigger, popup);
+        alt_down(&mut ui);
+        assert_eq!(ui.tree.focused(), Some(balanced));
+        key(&mut ui, KeyCode::Escape, Modifiers::default());
+        assert_select_exiting(&ui, trigger, popup);
+        ui.pump(Duration::from_millis(120)).unwrap();
+        assert!(!ui.tree.layers().contains(popup));
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        key(&mut ui, KeyCode::Tab, Modifiers::default());
+        assert_eq!(ui.tree.focused(), Some(keyed(&ui, "after")));
+    }
+}
+
+#[test]
+fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
+    let mut store = DataStore::new();
+    let chosen = store.path("chosen");
+    assert!(store.set(chosen, "high".into()));
+    let blocked = ("blocked", "Blocked", true);
+    let fresh = ("balanced", "Balanced", false);
+    set_presets(&mut store, [blocked, fresh, ("high", "High", false)]);
+    let mut ui = mount(SELECT, store);
+    let trigger = keyed(&ui, "select-trigger");
+    let label = keyed(&ui, "select-value");
+    let popup = keyed(&ui, "select-options");
+    let announce = |ui: &FretTester, text: &str| {
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().value.as_deref(),
+            Some(text)
+        );
+        assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text(text.into())));
+    };
+    announce(&ui, "High");
+    assert!(ui.tree.set_focus_in(ui.root(), trigger));
+    for rows in [
+        vec![blocked, fresh, ("high", "High", true)],
+        vec![blocked, fresh],
+    ] {
+        set_presets(&mut ui.store, rows);
+        ui.pump(Duration::ZERO).unwrap();
+        announce(&ui, "Balanced");
+        alt_down(&mut ui);
+        let fallback = option(&ui, "Balanced");
+        assert_eq!(ui.tree.focused(), Some(fallback));
+        assert!(
+            ui.tree
+                .semantic_flags(fallback)
+                .contains(SemanticsFlags::SELECTED)
+        );
+        key(&mut ui, KeyCode::Escape, Modifiers::default());
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert!(ui.take_output().actions.is_empty());
+        ui.pump(Duration::from_millis(120)).unwrap();
+    }
+    alt_down(&mut ui);
+    key(&mut ui, KeyCode::Enter, Modifiers::default());
+    assert_select_exiting(&ui, trigger, popup);
+    assert!(matches!(
+        ui.take_output().actions.as_slice(),
+        [UiAction::SetPath { path, mode: EditMode::Absolute(value), .. }]
+            if *path == chosen && value.as_str() == Some("balanced")
+    ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn select_projects_and_handles_native_accesskit_expansion() {
+    use fret_core::text::TextLayoutCache;
+    use fret_host::a11y::{
+        Accessibility, ActionResult, GraftTarget,
+        accesskit::{Action, ActionRequest, HasPopup, NodeId as AccessId, Role, TreeId},
+    };
+
+    let mut store = DataStore::new();
+    let chosen = store.path("chosen");
+    assert!(store.set(chosen, "high".into()));
+    set_presets(&mut store, [("high", "High", false)]);
+    let mut ui = mount(SELECT, store);
+    let root = ui.root();
+    let trigger = keyed(&ui, "select-trigger");
+    let popup = keyed(&ui, "select-options");
+    let trigger_id = AccessId(ui.tree.semantics_id(trigger));
+    let popup_id = AccessId(ui.tree.semantics_id(popup));
+    let mut a11y = Accessibility::default();
+    a11y.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let target = GraftTarget {
+        tree_id: TreeId::ROOT,
+        scale: 1.0,
+    };
+    for (expanded, action) in [(false, Action::Expand), (true, Action::Collapse)] {
+        let projected = a11y.update(&ui.tree, root, &mut text, target);
+        let projected_node = |id| {
+            projected
+                .iter()
+                .flat_map(|update| &update.nodes)
+                .find_map(|(key, node)| (*key == id).then_some(node))
+                .unwrap()
+        };
+        let node = projected_node(trigger_id);
+        assert_eq!(node.role(), Role::ComboBox);
+        assert_eq!(node.has_popup(), Some(HasPopup::Listbox));
+        assert_eq!(node.value(), Some("High"));
+        assert_eq!(node.is_expanded(), Some(expanded));
+        assert!(node.supports_action(action));
+        if expanded {
+            assert_eq!(node.controls(), &[popup_id]);
+            assert_eq!(projected_node(popup_id).role(), Role::ListBox);
+            assert_eq!(
+                node.active_descendant(),
+                ui.tree
+                    .focused()
+                    .map(|id| AccessId(ui.tree.semantics_id(id)))
+            );
+        }
+        let ActionResult::Widget(request) = a11y.action(
+            &mut ui.tree,
+            ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: trigger_id,
+                data: None,
+            },
+        ) else {
+            panic!("native select action was unavailable");
+        };
+        assert!(ui.widgets.run_semantic_action(&mut ui.tree, root, request));
+        if expanded {
+            assert_select_exiting(&ui, trigger, popup);
+            let delta = a11y.update(&ui.tree, root, &mut text, target);
+            let collapsed = delta
+                .iter()
+                .flat_map(|update| &update.nodes)
+                .find_map(|(key, node)| (*key == trigger_id).then_some(node))
+                .unwrap();
+            assert_eq!(collapsed.is_expanded(), Some(false));
+            assert!(collapsed.controls().is_empty());
+            assert!(collapsed.supports_action(Action::Expand));
+        }
+        ui.pump(Duration::from_millis(120)).unwrap();
+        assert_eq!(ui.tree.layers().contains(popup), !expanded);
+    }
+
+    alt_down(&mut ui);
+    ui.tree.set_reduced_motion(true);
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Up),
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    assert!(!ui.tree.layers().contains(popup));
+    assert!(!ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+}
+
+#[test]
+fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
+    let mut store = DataStore::new();
+    let chosen = store.path("chosen");
+    assert!(store.set(chosen, "draft".into()));
+    set_presets(
+        &mut store,
+        [
+            ("draft", "Draft", false),
+            ("blocked", "High (unavailable)", true),
+            ("high", "High", false),
+            ("very-high", "Very high", false),
+        ],
+    );
+    let mut ui = mount(COMBOBOX, store);
+    let popup = keyed(&ui, "combobox-popup");
+    let search = keyed(&ui, "combobox-search");
+    let trigger = keyed(&ui, "combobox-trigger");
+    ui.click(&Finder::Key("combobox-trigger"), true).unwrap();
+    ui.pump(Duration::from_millis(120)).unwrap();
+    assert_eq!(ui.tree.focused(), Some(search));
+
+    assert!(ui.dispatch(InputEvent::TextCommit("zzz".into())).consumed);
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        Finder::Role(SemanticsRole::Option)
+            .find(&ui.snapshot())
+            .is_empty()
+    );
+    assert_eq!(Finder::Key("combobox-empty").find(&ui.snapshot()).len(), 1);
+    assert!(ui.tree.set_text_selection_utf16(search, [0, 3]));
+    assert!(
+        ui.dispatch(InputEvent::TextCommit(" HIGH ".into()))
+            .consumed
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        Finder::Key("combobox-empty")
+            .find(&ui.snapshot())
+            .is_empty()
+    );
+    assert_eq!(
+        Finder::Role(SemanticsRole::Option)
+            .find(&ui.snapshot())
+            .len(),
+        3
+    );
+    let high = option(&ui, "High");
+
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "あ".into(),
+            selection_utf16: None
+        })
+        .consumed
+    );
+    assert!(ui.tree.marked_range_utf16(search).is_some());
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers::default(),
+    );
+    assert_eq!(ui.tree.focused(), Some(search));
+    key(&mut ui, KeyCode::Escape, Modifiers::default());
+    assert!(ui.tree.marked_range_utf16(search).is_none());
+    assert!(ui.tree.layers().contains(popup));
+
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ui.tree.focused(), Some(search));
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers::default(),
+    );
+    assert_eq!(ui.tree.focused(), Some(high));
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Up),
+        Modifiers::default(),
+    );
+    assert_eq!(ui.tree.focused(), Some(search));
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers::default(),
+    );
+    assert_eq!(ui.tree.focused(), Some(high));
+    key(&mut ui, KeyCode::Enter, Modifiers::default());
+    ui.pump(Duration::from_millis(120)).unwrap();
+    assert!(!ui.tree.layers().contains(popup));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    let actions = ui.take_output().actions;
+    let host_edits: Vec<_> = actions
+        .iter()
+        .filter(|action| matches!(action, UiAction::SetPath { path, .. } if *path == chosen))
+        .collect();
+    assert!(
+        matches!(host_edits.as_slice(), [UiAction::SetPath { mode: EditMode::Absolute(value), .. }] if value.as_str() == Some("high"))
+    );
+
+    let unavailable: Vec<_> = (0..20).map(|i| format!("Unavailable {i}")).collect();
+    set_presets(
+        &mut ui.store,
+        unavailable
+            .iter()
+            .map(|label| (label.as_str(), label.as_str(), true)),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    ui.click(&Finder::Key("combobox-trigger"), true).unwrap();
+    ui.pump(Duration::from_millis(120)).unwrap();
+    let viewport = keyed(&ui, "scroll-area-viewport");
+    assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
+    key(
+        &mut ui,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers::default(),
+    );
+    assert_eq!(ui.tree.focused(), Some(search));
+}

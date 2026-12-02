@@ -1,13 +1,34 @@
 //! Headless notification stacking driven by the caller's clock and hover state.
 
-use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt,
+    num::{NonZeroUsize, ParseIntError},
+    str::FromStr,
+    time::Duration,
+};
 
 use fret_core::semantics::{LiveRegion, SemanticsNode, SemanticsRole};
 use smol_str::SmolStr;
 
 /// Identifies one notification within a queue, including after it becomes visible.
+/// Its decimal representation round-trips through text action payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToastId(u64);
+
+impl fmt::Display for ToastId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl FromStr for ToastId {
+    type Err = ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
@@ -143,4 +164,13 @@ impl ToastQueue {
             self.visible.push(next);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn toast_id_round_trips_as_a_full_width_decimal() {
+    let id = ToastId(u64::MAX);
+    let encoded = id.to_string();
+    assert_eq!(encoded, "18446744073709551615");
+    assert_eq!(encoded.parse(), Ok(id));
 }

@@ -1,9 +1,12 @@
 // `row_height` is a positive pixel Length. `viewport_height` sizes the clipped viewport.
-// Slots: header, row, cell. The bounded preview takes rows [{ id, cells [{ id, label }] }]
-// and optional `selected` row id. The cell slot receives `row` in each preview row.
+// Slots: header (caption), columns (column cells), row, cell. Supply `columns`
+// [{ id, label }] for equal-width headings, or project sized cells with role=columnheader.
+// The preview takes rows [{ id, cells [{ id, label }] }] and a `selected` row id.
+// The cell slot receives `row` in each preview row.
 // Project the row slot instead to customize the whole row collection.
 // For a virtual table, omit the preview rows and register DATA_TABLE_TAG. The kit
 // reconciles pooled nodes. The host positions them from TableWindow and supplies skin content.
+// Give the last logical row the `last-row` class when projecting the row slot.
 
 style ".app-data-table" {
     width "100%"
@@ -11,12 +14,13 @@ style ".app-data-table" {
     clip-children #true
     bg $surface.raised
     border-width 1
-    border-color $border.default
+    border-color $border.subtle
     rim-color $rim.highlight
     radius $radius.lg
 }
 
-style ".app-data-table-header" {
+style ".app-data-table-columns" {
+    width "100%"
     align-items center
     border-bottom-width 1
     border-color $border.subtle
@@ -31,20 +35,22 @@ style ".app-data-table-viewport" {
     bg $surface.base
 }
 
-style ".app-data-table-row" {
+export style ".app-data-table-row" {
     width "100%"
     align-items "center"
     flex-shrink 0
     bg $surface.raised
     border-bottom-width 1
     border-color $border.subtle
+    transition bg "80ms" ease
 }
 
-style ".app-data-table-row:hover" { bg $surface.elevated; }
-style ".app-data-table-row:selected" { bg $accent.subtle; }
-style ".app-data-table-row.preview-selected" { bg $accent.subtle; }
+export style ".app-data-table-row:hover" { bg $surface.elevated; }
+export style ".app-data-table-row:selected" { bg $accent.subtle; }
+export style ".app-data-table-row:selected:hover" { bg $accent.subtle; }
+export style ".app-data-table-row.last-row" { border-bottom-width 0; }
 
-style ".app-data-table-cell" {
+export style ".app-data-table-cell" {
     width 0
     flex-grow 1
     padding $space.xs
@@ -59,29 +65,41 @@ style ".app-data-table-cell" {
     font-variant-numeric tabular
 }
 
-style ".app-data-table-cell.app-data-table-column" {
+export style ".app-data-table-cell.app-data-table-column" {
     color $text.secondary
     font-size $font.size-sm
-    font-weight 500
+    font-weight 600
 }
 
 export template DataTable {
     param label "Data table"
     param row_height 30
     param viewport_height 96
+    param columns #null
     param rows #null
     param selected #null
-    box id=data-table part=root class=app-data-table ...rest {
+    box id=data-table part=root class=app-data-table role=table aria-label="{label}" ...rest {
         if "{has_slot('header')}" id=data-table-has-header {
-            box id=data-table-header part=header class=app-data-table-header {
+            box id=data-table-header part=header align-items=center padding=$space.sm padding-start=$space.md padding-end=$space.md \
+                border-bottom-width=1 border-color=$border.subtle {
                 slot header id=slot-header
             }
         }
-        data_table id=data-table-viewport part=viewport class=app-data-table-viewport role=table aria-label="{label}" \
+        if "{has_slot('columns') || len(columns) > 0}" id=data-table-has-columns {
+            box id=data-table-columns part=columns class=app-data-table-columns role=row {
+                slot columns id=slot-columns {
+                    for item=column in="{columns}" key=id id=columns {
+                        text id=data-table-column part=column class="app-data-table-cell app-data-table-column" role=columnheader value="{column.label}"
+                    }
+                }
+            }
+        }
+        data_table id=data-table-viewport part=viewport class=app-data-table-viewport role=box \
             row-height="{row_height}" height="{viewport_height}" {
             slot row id=slot-row {
                 for item=row in="{rows}" key=id id=rows {
-                    box id=data-table-row part=row class=app-data-table-row class:preview-selected="{row.id == selected}" role=row height="{row_height}" {
+                    box id=data-table-row part=row class=app-data-table-row role=row height="{row_height}" \
+                        selected="{row.id == selected}" class:last-row="{index + 1 == len(rows)}" {
                         slot cell id=slot-cell row="{row}" {
                             for item=cell in="{row.cells}" key=id id=cells {
                                 text id=data-table-cell part=cell class=app-data-table-cell role=cell value="{cell.label}"

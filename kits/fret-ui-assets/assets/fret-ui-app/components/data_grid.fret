@@ -10,20 +10,12 @@ style ".app-data-grid" {
     clip-children #true
     bg $surface.base
     border-width 1
-    border-color $border.default
+    border-color $border.subtle
     rim-color $rim.highlight
     radius $radius.lg
 }
 
-style ".app-data-grid-header" {
-    align-items center
-    padding $space.sm
-    padding-start $space.md
-    padding-end $space.md
-    border-bottom-width 1
-    border-color $border.subtle
-    bg $surface.elevated
-}
+style ".app-data-grid-inset" { width "100%"; flex-direction column; padding $space.sm; }
 
 style ".app-data-grid-viewport" {
     width "100%"
@@ -34,7 +26,7 @@ style ".app-data-grid-viewport" {
     clip-children #true
 }
 
-style ".app-data-grid-category" {
+export style ".app-data-grid-category" {
     width "100%"
     flex-shrink 0
     padding $space.xs
@@ -47,7 +39,7 @@ style ".app-data-grid-category" {
     font-weight 500
 }
 
-style ".app-data-grid-tile" {
+export style ".app-data-grid-tile" {
     flex-shrink 0
     flex-direction "column"
     justify-content "center"
@@ -64,12 +56,14 @@ style ".app-data-grid-tile" {
     font-family $font.ui
     font-size $font.size-md
     font-weight 500
+    transition bg "80ms" ease
+    transition border-color "80ms" ease
 }
 
-style ".app-data-grid-tile:hover" { border-color $border.strong; }
-style ".app-data-grid-tile:focus-visible" { ring-color $border.focus; ring-width 2; }
-style ".app-data-grid-tile:selected" { bg $accent.subtle; border-color $border.focus; }
-style ".app-data-grid-tile:drag-over" { border-color $accent.primary; }
+export style ".app-data-grid-tile:hover" { border-color $border.strong; }
+export style ".app-data-grid-tile:focus-visible" { ring-color $border.focus; ring-width 2; }
+export style ".app-data-grid-tile:selected" { bg $accent.subtle; border-color $border.focus; }
+export style ".app-data-grid-tile:drag-over" { border-color $accent.primary; }
 
 export template DataGrid {
     param label "Data grid"
@@ -84,16 +78,19 @@ export template DataGrid {
     param anchor_end #false
     box id=data-grid part=root class=app-data-grid ...rest {
         if "{has_slot('header')}" id=data-grid-has-header {
-            box id=data-grid-header part=header class=app-data-grid-header {
+            box id=data-grid-header part=header align-items=center padding=$space.sm padding-start=$space.md padding-end=$space.md \
+                border-bottom-width=1 border-color=$border.subtle bg=$surface.elevated {
                 slot header id=slot-header
             }
         }
-        data_grid id=data-grid-viewport part=viewport class=app-data-grid-viewport aria-label="{label}" \
-            height="{viewport_height}" tile-width="{tile_width}" tile-height="{tile_height}" header-height="{header_height}" \
-            row-heights="{row_heights}" column-widths="{column_widths}" \
-            overscan="{overscan}" sticky-headers="{sticky_headers}" anchor-end="{anchor_end}" {
-            slot category id=slot-category
-            slot tile id=slot-tile
+        box id=data-grid-inset class=app-data-grid-inset {
+            data_grid id=data-grid-viewport part=viewport class=app-data-grid-viewport aria-label="{label}" focusable=#true \
+                height="{viewport_height}" tile-width="{tile_width}" tile-height="{tile_height}" header-height="{header_height}" \
+                row-heights="{row_heights}" column-widths="{column_widths}" \
+                overscan="{overscan}" sticky-headers="{sticky_headers}" anchor-end="{anchor_end}" {
+                slot category id=slot-category
+                slot tile id=slot-tile
+            }
         }
     }
 }

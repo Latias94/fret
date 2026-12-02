@@ -2,9 +2,12 @@ use bitflags::bitflags;
 use fret_render::Rect;
 use smallvec::SmallVec;
 
-use crate::{EventKind, NavDirection, NodeId, SeatId, UiTree};
+use crate::{
+    EventKind, NavDirection, NodeId, SeatId, UiTree,
+    semantics::{Orientation, SemanticsRole},
+};
 
-use super::{Interaction, NavNeighbors, NavTarget};
+use super::{FocusDirection, FocusStep, Interaction, NavNeighbors, NavTarget, RovingFocus};
 
 bitflags! {
     /// Axes on which automatic spatial navigation is contained by a node.
@@ -119,6 +122,28 @@ impl UiTree {
             == Some(scope)
     }
 
+    pub(crate) fn focus_list_option(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        popup: NodeId,
+        from: NodeId,
+        direction: NavDirection,
+    ) -> bool {
+        let Some(bounds) = self.visual_bounds(from) else {
+            return false;
+        };
+        let next = self.nearest_focus(
+            |id| {
+                self.has_role(id, SemanticsRole::Option)
+                    && self.is_within(id, popup)
+                    && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
+            },
+            |id| SpatialNav::score(bounds, self.spatial_bounds(id, from)?, direction),
+        );
+        self.navigate_to(root, seat, next)
+    }
+
     pub(crate) fn spatial_focus(
         &mut self,
         root: NodeId,
@@ -149,6 +174,27 @@ impl UiTree {
             return consumed;
         }
 
+        let radio_group = self.route_parent(from).filter(|&group| {
+            self.has_role(from, SemanticsRole::RadioButton)
+                && self.has_role(group, SemanticsRole::RadioGroup)
+        });
+        if let Some(group) = radio_group
+            && let Some(step) = self.radio_focus_step(group, direction)
+        {
+            let enabled: SmallVec<[NodeId; 8]> = self
+                .radio_options(group)
+                .filter(|&id| self.can_interact_for_seat(root, seat, id, Interaction::Focus))
+                .collect();
+            if let Some(next) =
+                RovingFocus::step(&enabled, Some(from), step).filter(|&next| next != from)
+                && self.navigate_focus_for_seat(root, seat, next)
+            {
+                let source = self.active_input_device_for_seat(seat).source();
+                let _ = self.trigger_for_seat(next, &EventKind::Click, source, seat);
+            }
+            return true;
+        }
+
         let from_bounds = self.visual_bounds(from).unwrap_or_default();
         let eligible = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
         let axis = NavTrap::axis(direction);
@@ -163,7 +209,7 @@ impl UiTree {
                 axis,
                 band: SpatialNav::orthogonal_interval(from_bounds, direction),
             });
-        let mut exhausted = None;
+        let mut exhausted = radio_group;
         let mut next = None;
         let mut contained = trap.is_some();
         for group in self.ancestors(from) {
@@ -203,6 +249,27 @@ impl UiTree {
         } else {
             contained
         }
+    }
+
+    fn radio_focus_step(&self, group: NodeId, direction: NavDirection) -> Option<FocusStep> {
+        let orientation = self.authored_semantics(group)?.orientation;
+        let backwards = match (orientation, direction) {
+            (Some(Orientation::Horizontal), NavDirection::Left | NavDirection::Right) => {
+                (direction == NavDirection::Left) != self.layout.direction(group).is_rtl()
+            }
+            (None | Some(Orientation::Vertical), NavDirection::Up | NavDirection::Down) => {
+                direction == NavDirection::Up
+            }
+            _ => return None,
+        };
+        Some(FocusStep {
+            direction: if backwards {
+                FocusDirection::Backward
+            } else {
+                FocusDirection::Forward
+            },
+            wrap: true,
+        })
     }
 
     fn navigate_link(

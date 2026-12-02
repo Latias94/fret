@@ -237,7 +237,7 @@ fn drag_kind_name(name: &str) -> Option<DragKindId> {
 pub(super) fn focus_link(name: &str) -> bool {
     matches!(
         name,
-        "nav-up" | "nav-down" | "nav-left" | "nav-right" | "forward-focus"
+        "nav-up" | "nav-down" | "nav-left" | "nav-right" | "forward-focus" | "clear-text"
     )
 }
 
@@ -251,6 +251,7 @@ pub(super) struct FocusConfig {
     trap: NavTrap,
     neighbors: Option<NavNeighbors>,
     forward: Option<NavTarget>,
+    clear_text: Option<NodeId>,
 }
 
 impl FocusConfig {
@@ -339,6 +340,7 @@ impl FocusConfig {
             trap,
             neighbors,
             forward,
+            clear_text: links.and_then(|links| links.resolve(tree, id, prop("clear-text"))),
         }
     }
 
@@ -351,6 +353,9 @@ impl FocusConfig {
         }
         if self.forward != previous.forward {
             tree.set_forward_focus(id, self.forward.clone());
+        }
+        if self.clear_text != previous.clear_text {
+            tree.set_text_clear_target(id, self.clear_text);
         }
     }
 }

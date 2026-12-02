@@ -4,7 +4,7 @@ style ".app-card" {
     padding $space.lg
     bg $surface.raised
     border-width 1
-    border-color $border.default
+    border-color $border.subtle
     rim-color $rim.highlight
     radius $radius.lg
     pointer-filter ignore-self
@@ -17,7 +17,7 @@ style ".app-card-title" { color $text.primary; font-family $font.ui; font-size $
 style ".app-card-description" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
 export template Card {
-    param title "Workspace"
+    param title ""
     param description ""
     box id=card part=root class=app-card ...rest {
         if "{title != '' || description != '' || has_slot('header')}" id=card-has-header {

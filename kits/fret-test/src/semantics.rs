@@ -115,8 +115,6 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
                 || sem.description.is_some()
                 || sem.test_id.is_some()
                 || sem.numeric.is_some()
-                || sem.labelled_by.is_some()
-                || sem.described_by.is_some()
                 || sem.active_descendant.is_some()
                 || !sem.controls.is_empty()
                 || !sem.owns.is_empty()

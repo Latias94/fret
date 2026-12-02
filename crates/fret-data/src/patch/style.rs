@@ -100,6 +100,7 @@ impl Selector {
                 "focus-visible" => PseudoState::FOCUS_VISIBLE,
                 "engaged" => PseudoState::ENGAGED,
                 "focus-within" => PseudoState::FOCUS_WITHIN,
+                "focus-visible-within" => PseudoState::FOCUS_VISIBLE_WITHIN,
                 "disabled" => PseudoState::DISABLED,
                 "drag-over" => PseudoState::DRAG_OVER,
                 "checked" => PseudoState::CHECKED,

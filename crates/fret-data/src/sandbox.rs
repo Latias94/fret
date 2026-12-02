@@ -123,7 +123,7 @@ impl SandboxTags {
     accessors! {
         fn contains(self, tag: Self) -> bool = self.0 & tag.0 != 0;
         fn allows(self, tag: &str) -> bool = self.contains(match tag {
-            "box" | "scroll_view" | "scroll-view" | "toggle" | "drag_number" | "dropdown"
+            "box" | "scroll_view" | "scroll-view" | "scroll_bar" | "toggle" | "drag_number" | "dropdown"
                 | "tree_view" | "tabs" | "slider" => Self::BOX,
             tag if is_text_tag(tag) => Self::TEXT,
             "sprite" | "nine_slice" | "icon" => Self::SPRITE,

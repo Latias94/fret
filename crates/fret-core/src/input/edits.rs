@@ -271,7 +271,9 @@ impl UiTree {
     }
 
     pub(crate) fn has_node_event(&self, node: NodeId, event: &EventKind) -> bool {
-        self.event_action(node, event).is_some() || self.authored_handler(node, event).is_some()
+        self.event_action(node, event).is_some()
+            || self.authored_handler(node, event).is_some()
+            || *event == EventKind::Click && self.text_clear_target(node).is_some()
     }
 
     fn authored_handler(&self, node: NodeId, event: &EventKind) -> Option<u64> {

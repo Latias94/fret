@@ -93,6 +93,7 @@ impl Node {
             let option = match name {
                 "multiline" => &mut config.multiline,
                 "primary-enter-submit" => &mut config.submit_on_primary_enter,
+                "clear-on-escape" => &mut config.clear_on_escape,
                 _ => continue,
             };
             match (bound, &entry.value) {
@@ -1712,17 +1713,27 @@ impl Expansion<'_> {
         };
         let mut writes = WriteBindings::new();
         let sandbox = self.program.sandbox.as_ref();
-        let commit = effective
-            .iter()
-            .find(|(field, ..)| *field == "commit")
-            .and_then(|(_, _, entry, _)| commit_policy(entry.as_str()?))
-            .unwrap_or_default();
+        let commit = if let Some((_, _, entry, declaring_scope)) =
+            effective.iter().find(|(field, ..)| *field == "commit")
+        {
+            let value = self.read(declaring_scope.scope, entry)?;
+            entry.need(
+                value.as_str().and_then(commit_policy),
+                "expected change, blur, or enter",
+            )?
+        } else {
+            Default::default()
+        };
         let passes_parameters = !component.bound_parameters.is_empty() && forwards_rest(node);
         let mut child_values = SmallVec::<[_; 1]>::new();
         for (prop, binding, entry, declaring_scope) in effective {
             if matches!(prop, "commit" | "theme" | "fallback" | "when")
                 || matches!(prop, "id" | "key") && !self.program.selector_attrs.contains(prop)
-                || text_edit.is_some() && matches!(prop, "multiline" | "primary-enter-submit")
+                || text_edit.is_some()
+                    && matches!(
+                        prop,
+                        "multiline" | "primary-enter-submit" | "clear-on-escape"
+                    )
                 || node.tag == "text" && prop == "selectable"
             {
                 continue;

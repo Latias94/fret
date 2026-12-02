@@ -19,14 +19,16 @@ tokens {
     border.strong "#ffffff"
     border.focus "#ffdf5d"
     rim.highlight "#00000000"
-    shadow.overlay "#00000000"
+    shadow.overlay "#000000cc"
+    scrim.modal "#000000b3"
     status.info "#7cc4ff"
     status.success "#6ee7b7"
     status.warning "#fde047"
     status.danger "#ff8080"
-    status.success-tint "#6ee7b733"
-    status.warning-tint "#fde04733"
-    status.danger-tint "#ff808033"
+    status.info-tint "#7cc4ff18"
+    status.success-tint "#6ee7b71a"
+    status.warning-tint "#fde0471e"
+    status.danger-tint "#ff808017"
     control.height 36
     space.xs 4
     space.sm 8

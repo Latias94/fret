@@ -59,6 +59,7 @@ pub(super) struct Hud {
     cooldown: Option<NodeId>,
     glow: Option<[f32; 3]>,
     fired_at: Option<Instant>,
+    motion_time: Option<Instant>,
     amber_theme: bool,
     visual: Option<Inspector>,
 }
@@ -87,6 +88,7 @@ impl Hud {
             cooldown: None,
             glow: None,
             fired_at: None,
+            motion_time: None,
             amber_theme: false,
             visual: None,
         };
@@ -164,6 +166,7 @@ impl Hud {
         event: InputEvent,
         now: Instant,
     ) -> Result<(InputResponse, Option<UiAction>)> {
+        self.advance_motion_clock(now);
         let consumed = InputResponse {
             consumed: true,
             ..Default::default()
@@ -201,8 +204,19 @@ impl Hud {
             return Ok((consumed, None));
         }
         let response = self.tree.dispatch(root, event, Default::default());
+        let forwarded = self.drain_actions(now)?;
+        self.mounted.flush(&mut self.tree, &mut self.store)?;
+        Ok((response, forwarded))
+    }
+
+    fn drain_actions(&mut self, now: Instant) -> Result<Option<UiAction>> {
         let mut forwarded = None;
-        while !self.tree.pending_actions().is_empty() {
+        loop {
+            self.store
+                .resolve_authored_events(&mut self.tree, |_, _, _| false);
+            if self.tree.pending_actions().is_empty() {
+                break;
+            }
             for action in self.tree.drain_actions().collect::<Vec<_>>() {
                 if let Some(visual) = &mut self.visual {
                     match visual.panel.handle_action(
@@ -244,8 +258,7 @@ impl Hud {
                 }
             }
         }
-        self.mounted.flush(&mut self.tree, &mut self.store)?;
-        Ok((response, forwarded))
+        Ok(forwarded)
     }
 
     fn set_amber_theme(&mut self, enabled: bool) -> Result<()> {
@@ -314,25 +327,35 @@ impl Hud {
 
     pub fn needs_redraw(&self) -> bool {
         self.fired_at.is_some()
+            || self.tree.has_active_animations()
             || self
                 .visual
                 .as_ref()
                 .is_some_and(|visual| visual.stats_pending)
     }
 
+    fn advance_motion_clock(&mut self, now: Instant) {
+        let dt = self.motion_time.replace(now).map_or(0.0, |then| {
+            now.saturating_duration_since(then).as_secs_f32()
+        });
+        let _ = self.tree.tick_animations(dt);
+    }
+
     pub fn extract(&mut self, surface: UiSurface, now: Instant) -> Result<()> {
+        self.advance_motion_clock(now);
+        let _ = self.drain_actions(now)?;
         let progress = if let Some(start) = self.fired_at {
             let progress =
                 now.saturating_duration_since(start).as_secs_f32() / COOLDOWN.as_secs_f32();
             if progress >= 1.0 {
                 self.fired_at = None;
                 set(&mut self.store, "hud.status", UiValue::Str("Ready".into()));
-                self.mounted.flush(&mut self.tree, &mut self.store)?;
             }
             progress.min(1.0)
         } else {
             1.0
         };
+        self.mounted.flush(&mut self.tree, &mut self.store)?;
         if let Some(node) = self.cooldown
             && matches!(self.tree.kind(node), Some(NodeKind::Custom { .. }))
         {
@@ -365,6 +388,9 @@ impl Hud {
             &mut self.list,
         );
         self.tree.clear_dirty();
+        if !self.tree.has_active_animations() {
+            self.motion_time = None;
+        }
         Ok(())
     }
 
@@ -434,6 +460,73 @@ fn panel_insets_keep_left_right_top_bottom_order() {
         store.get(path).and_then(UiValue::as_vec4),
         Some([1.0, 2.0, 3.0, 4.0])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
+    let blueprint = fret_data::parse_blueprint(
+        r#"
+        state finished #false
+        keyframes appear {
+            at 0 { opacity 0; }
+            at 0.5 { emit "hud.scan"; }
+            at 1 { opacity 1; }
+        }
+        style ".enter" { animation appear "120ms" linear; }
+        template PlayerHud {
+            box id=panel class=enter width=80 height=40 {
+                on "animation-end" { set "finished" "{true}"; emit "hud.repair"; }
+            }
+        }
+        "#,
+    )?;
+    let mut hud = Hud::new(
+        blueprint,
+        TextLayoutCache::new(),
+        MaterialId(1),
+        PanelSprite {
+            texture: PANEL_TEXTURE,
+            uv: UvRect::FULL,
+            nine_slice: None,
+        },
+    )?;
+    let panel = hud.node("panel").ok_or("missing HUD panel")?;
+    let surface = UiSurface::Offscreen {
+        width: 160.0,
+        height: 90.0,
+        scale_factor: 1.0,
+    };
+    let now = Instant::now();
+    hud.extract(surface, now)?;
+    let status = hud.store.find_path("hud.status").unwrap();
+    assert_eq!(hud.tree.style(panel).unwrap().opacity, 0.0);
+    assert_eq!(hud.mounted_value("finished"), Some(&false.into()));
+    assert!(hud.needs_redraw());
+    hud.extract(surface, now + Duration::from_millis(60))?;
+    assert!((hud.tree.style(panel).unwrap().opacity - 0.5).abs() < 1e-6);
+    assert_eq!(
+        hud.store.get(status).and_then(UiValue::as_str),
+        Some("Scan started")
+    );
+    assert!(hud.needs_redraw());
+    let end = now + Duration::from_millis(120);
+    hud.extract(surface, end)?;
+    assert_eq!(hud.tree.style(panel).unwrap().opacity, 1.0);
+    assert_eq!(hud.mounted_value("finished"), Some(&true.into()));
+    assert_eq!(
+        hud.store.get(status).and_then(UiValue::as_str),
+        Some("Repair engaged")
+    );
+    assert!(!hud.tree.has_active_animations());
+    assert!(!hud.tree.has_input_output());
+    hud.extract(surface, end + COOLDOWN)?;
+    assert_eq!(
+        hud.store.get(status).and_then(UiValue::as_str),
+        Some("Ready")
+    );
+    assert!(!hud.needs_redraw());
+    Ok(())
 }
 
 pub(super) fn blueprint(assets: &mut FsAssetProvider) -> Result<UiBlueprint> {

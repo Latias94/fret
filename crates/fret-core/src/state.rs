@@ -27,6 +27,7 @@ bitflags! {
         const OPEN          = 1 << 12;
         const EXITING       = 1 << 13;
         const ENGAGED       = 1 << 14;
+        const FOCUS_VISIBLE_WITHIN = 1 << 15;
     }
 }
 
@@ -43,6 +44,12 @@ pub struct PseudoChange {
 pub(crate) struct PseudoWatch {
     pub(crate) states: PseudoState,
     pub(crate) pending: SmallVec<[PseudoChange; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FocusWithin {
+    focused: usize,
+    visible: usize,
 }
 
 pub(crate) const SEMANTIC_STATES: [(P, F); 7] = [
@@ -83,7 +90,7 @@ impl UiTree {
     }
 
     /// Sets local state. Authored semantics and ancestor state can also contribute effective bits.
-    /// `FOCUS_WITHIN` follows the focus of all seats.
+    /// `FOCUS_WITHIN` and `FOCUS_VISIBLE_WITHIN` follow the focus of all seats.
     pub fn set_pseudo_state(&mut self, id: NodeId, flags: P, enabled: bool) {
         self.set_local_pseudo(id, flags, enabled);
     }
@@ -107,7 +114,7 @@ impl UiTree {
             return false;
         }
         let sourced = mask & FROM_SOURCES;
-        let transient = mask - FROM_SOURCES - P::FOCUS_WITHIN;
+        let transient = mask - FROM_SOURCES - P::FOCUS_WITHIN - P::FOCUS_VISIBLE_WITHIN;
         let mut state = (self.pseudo_state(id) - transient) | (enabled & transient);
 
         let mut local_changed = false;
@@ -146,7 +153,7 @@ impl UiTree {
 
     pub(crate) fn state_parent_changed(&mut self, id: NodeId, previous: Option<NodeId>) {
         let count = self.focus_within.get(id).copied().unwrap_or_default();
-        self.move_focus_within(previous, self.state_parent(id), count);
+        self.move_focus_counts(previous, self.state_parent(id), count);
         let changed = self.refresh_pseudo_sources(id);
         if changed.contains(P::READ_ONLY) && self.pseudo_state(id).contains(P::READ_ONLY) {
             self.on_lifecycle_transition(Transition::NodeReadOnly(id));
@@ -273,9 +280,31 @@ impl UiTree {
         &mut self,
         old: Option<NodeId>,
         new: Option<NodeId>,
-        count: usize,
+        visible: bool,
     ) {
-        if old == new || count == 0 {
+        self.move_focus_counts(
+            old,
+            new,
+            FocusWithin {
+                focused: 1,
+                visible: usize::from(visible),
+            },
+        );
+    }
+
+    pub(crate) fn move_visible_focus_within(&mut self, old: Option<NodeId>, new: Option<NodeId>) {
+        self.move_focus_counts(
+            old,
+            new,
+            FocusWithin {
+                focused: 0,
+                visible: 1,
+            },
+        );
+    }
+
+    fn move_focus_counts(&mut self, old: Option<NodeId>, new: Option<NodeId>, count: FocusWithin) {
+        if old == new || count == FocusWithin::default() {
             return;
         }
         let chain = |start| successors(start, |&id| self.state_parent(id));
@@ -289,17 +318,26 @@ impl UiTree {
         for (nodes, add) in [(old, false), (new, true)] {
             for id in nodes {
                 let before = self.focus_within.get(id).copied().unwrap_or_default();
-                let after = if add { before + count } else { before - count };
-                if after == 0 {
+                let after = if add {
+                    FocusWithin {
+                        focused: before.focused + count.focused,
+                        visible: before.visible + count.visible,
+                    }
+                } else {
+                    FocusWithin {
+                        focused: before.focused - count.focused,
+                        visible: before.visible - count.visible,
+                    }
+                };
+                if after == FocusWithin::default() {
                     self.focus_within.remove(id);
                 } else {
                     self.focus_within.insert(id, after);
                 }
-                if (before == 0) != (after == 0) {
-                    let mut state = self.pseudo_state(id);
-                    state.set(P::FOCUS_WITHIN, after > 0);
-                    self.write_pseudo(id, state);
-                }
+                let mut state = self.pseudo_state(id);
+                state.set(P::FOCUS_WITHIN, after.focused > 0);
+                state.set(P::FOCUS_VISIBLE_WITHIN, after.visible > 0);
+                self.write_pseudo(id, state);
             }
         }
     }

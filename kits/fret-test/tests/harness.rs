@@ -152,6 +152,65 @@ fn a11y_checks_the_targets_of_public_relationships() {
 }
 
 #[test]
+fn a11y_allows_public_password_relations_and_rejects_secret_data_and_targets() {
+    let source = r##"
+        template Test {
+            box {
+                text id=label "Passphrase"
+                text id=hint "Enter your passphrase"
+                text_input id=entry value="private draft" secret=#true labelled-by="#label" described-by="#hint"
+            }
+        }
+    "##;
+    let mut ui =
+        FretTester::mount(parse_blueprint(source).unwrap(), "Test", (120.0, 80.0), &[]).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let snapshot = ui.snapshot();
+    let secret = snapshot
+        .nodes
+        .iter()
+        .position(|node| node.semantics.flags.contains(SemanticsFlags::SECRET))
+        .unwrap();
+    let label = Finder::Key("label").find(&snapshot)[0];
+    let hint = Finder::Key("hint").find(&snapshot)[0];
+    let semantics = &snapshot.nodes[secret].semantics;
+    assert_eq!(semantics.labelled_by, Some(label));
+    assert_eq!(semantics.described_by, Some(hint));
+    assert!(!format!("{snapshot:?}").contains("private draft"));
+    check_a11y_invariants(&snapshot).unwrap();
+
+    let mut leaked = snapshot.clone();
+    leaked.nodes[secret].semantics.value = Some("private draft".into());
+    let errors = check_a11y_invariants(&leaked).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("unredacted SECRET"));
+    assert!(!errors[0].contains("private draft"));
+
+    let mut invalid = snapshot;
+    let target = invalid
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == label)
+        .unwrap();
+    target.key = None;
+    target.semantics.label = None;
+    target.semantics.flags.insert(SemanticsFlags::SECRET);
+    invalid.nodes.retain(|node| node.id != hint);
+    let errors = check_a11y_invariants(&invalid).unwrap_err();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("invalid labelled_by"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("invalid described_by"))
+    );
+}
+
+#[test]
 fn a11y_checks_unique_test_ids_and_finite_numeric_ranges() {
     let mut ui = tester();
     ui.pump(Duration::ZERO).unwrap();

@@ -102,6 +102,7 @@ authored_tags! {
         PartSpec::optional("row"), PartSpec::optional("row-group"), PartSpec::optional("children"),
         PartSpec::optional("fold"), PartSpec::optional("label"),
         PartSpec::optional("glyph"), PartSpec::optional("selected-row"), PartSpec::optional("focus-ring"),
+        PartSpec::optional("style-prototype"),
     ];
     "viewport" => Viewport, &[], &[];
     "slider" => Slider, &[NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP, ORIENTATION], &[

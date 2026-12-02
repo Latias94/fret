@@ -2,7 +2,9 @@ use std::cell::LazyCell;
 
 use fret_core::{
     NodeId, RemovalCursor, UiTree,
-    semantics::{LiveRegion, SemanticsFlags, SemanticsNode, SemanticsRole},
+    semantics::{
+        LiveRegion, Orientation, SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole,
+    },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
@@ -19,6 +21,8 @@ pub(super) enum SemanticProperty {
     Invalid,
     Expanded,
     Live,
+    Orientation,
+    ValueNow,
     TestId,
     Placeholder,
     Secret,
@@ -28,12 +32,14 @@ pub(super) enum SemanticProperty {
 
 impl SemanticProperty {
     pub(super) const RELATIONS: [Self; 2] = [Self::LabelledBy, Self::DescribedBy];
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Role,
         Self::Label,
         Self::Invalid,
         Self::Expanded,
         Self::Live,
+        Self::Orientation,
+        Self::ValueNow,
         Self::TestId,
         Self::Placeholder,
         Self::Secret,
@@ -52,6 +58,8 @@ impl SemanticProperty {
             Self::Invalid => "aria-invalid",
             Self::Expanded => "aria-expanded",
             Self::Live => "aria-live",
+            Self::Orientation => "aria-orientation",
+            Self::ValueNow => "aria-valuenow",
             Self::TestId => "test-id",
             Self::Placeholder => "placeholder",
             Self::Secret => "secret",
@@ -243,6 +251,27 @@ pub(super) fn apply(
                     Some("off") => None,
                     _ => defaults.live,
                 },
+            ),
+            SemanticProperty::Orientation => update(
+                &mut node.orientation,
+                match value.and_then(UiValue::as_str) {
+                    Some("horizontal") => Some(Orientation::Horizontal),
+                    Some("vertical") => Some(Orientation::Vertical),
+                    _ => defaults.orientation,
+                },
+            ),
+            SemanticProperty::ValueNow => update(
+                &mut node.numeric,
+                value
+                    .and_then(|value| value.as_f64().or_else(|| value.as_i64().map(|n| n as f64)))
+                    .filter(|value| value.is_finite())
+                    .map(|value| SemanticsNumeric {
+                        value: value.clamp(0.0, 100.0),
+                        min: 0.0,
+                        max: 100.0,
+                        step: 0.0,
+                    })
+                    .or(defaults.numeric),
             ),
             SemanticProperty::TestId => update(
                 &mut node.test_id,

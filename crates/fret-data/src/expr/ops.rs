@@ -85,7 +85,8 @@ instructions!(
     "floor" => Floor(1) = ([value] => I64(*value), finite(value.floor())),
     "ceil" => Ceil(1) = ([value] => I64(*value), finite(value.ceil())),
     "len" => Len(1), "lerp" => Lerp(3), "alpha" => Alpha(2), "mix" => Mix(3),
-    "pct" => Pct(1), "px" => Px(1), "contains" => Contains(2), "lower" => Lower(1), "trim" => Trim(1);
+    "pct" => Pct(1), "px" => Px(1), "contains" => Contains(2), "lower" => Lower(1), "trim" => Trim(1),
+    "filter_contains" => FilterContains(3);
     "-" => Neg = ([value] => value.checked_neg().map_or(Null, I64), finite(-value)), "!" => Not;
     (op @ (Add | Sub | Mul | Div | Rem), [left @ UiValue::Length(_), right] | [left, right @ UiValue::Length(_)]) => {
         length_math(op, left, right).unwrap_or(Null)
@@ -118,6 +119,20 @@ instructions!(
     (Pct, [value]) => number(value).map_or(Null, |value| with_length(Length::Percent, value)),
     (Px, [value]) => number(value).map_or(Null, |value| with_length(Length::Px, value)),
     (Contains, [Str(text), Str(needle)]) => Bool(text.contains(needle.as_ref())),
+    (FilterContains, [UiValue::List(items), Str(field), Str(query)]) => {
+        let query = query.trim();
+        if query.is_empty() {
+            return UiValue::List(items.clone());
+        }
+        let query = query.to_lowercase();
+        let matches = items.iter().filter(|item| {
+            item.as_object()
+                .and_then(|record| record.get(field.as_ref()))
+                .and_then(UiValue::as_str)
+                .is_some_and(|text| text.to_lowercase().contains(&query))
+        });
+        UiValue::List(matches.cloned().collect())
+    },
     (Lower, [Str(text)]) => Str(text.to_lowercase().into()),
     (Trim, [Str(text)]) => {
         let trimmed = text.trim();
@@ -127,7 +142,7 @@ instructions!(
 
 impl ExprOp {
     pub(super) fn result_kind(&self, operands: &[Option<ValueKind>]) -> Option<ValueKind> {
-        use ValueKind::{Bool, Color, F64, I64, Length, Str};
+        use ValueKind::{Bool, Color, F64, I64, Length, List, Str};
 
         match (self, operands) {
             (Add | Sub | Mul | Div | Rem, [left, right]) => match (self, (*left)?, (*right)?) {
@@ -150,6 +165,7 @@ impl ExprOp {
             }
             (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | Contains, _) => Some(Bool),
             (Lower | Trim, _) => Some(Str),
+            (FilterContains, _) => Some(List),
             (Len, _) => Some(I64),
             (Alpha | Mix, _) => Some(Color),
             (Coerce(kind), _) => Some(*kind),

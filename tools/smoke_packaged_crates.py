@@ -20,7 +20,9 @@ DIRECT_DEPS = ("fret-bindgen", "fret-core", "fret-data", "fret-grid", "fret-host
 ACTIONS = {
     "app": {
         "FretUiAppCommandExecute", "GalleryAccordionToggle", "GalleryApply", "GalleryDraftShow",
+        "GalleryConfirmApply", "GalleryConfirmCancel", "GalleryConfirmOpen",
         "GalleryExport", "GalleryExportCancel", "GalleryExportConfirm", "GalleryMenuSelect",
+        "GalleryPasswordSubmit", "GalleryToastDismiss",
         "ShowcasePaletteOpen",
     },
     "studio": {

@@ -1,3 +1,5 @@
+import "@fret-ui/icons/index.fret" as=icons
+
 style ".studio-dock-tab-bar" { width "100%"; flex-shrink 0; flex-direction column; bg $surface.base; }
 style ".studio-dock-line" {
     height 34
@@ -9,7 +11,7 @@ style ".studio-dock-line" {
     border-bottom-width 1
     border-color $border.subtle
 }
-style ".studio-dock-strip" { min-width 0; flex-grow 1; align-items stretch; gap "{$space.xs / 2}"; }
+style ".studio-dock-strip" { min-width 0; flex-grow 1; align-items stretch; gap $space.xs; }
 style ".studio-dock-tab" {
     flex-shrink 0
     align-items center
@@ -18,12 +20,19 @@ style ".studio-dock-tab" {
     padding-start $space.lg
     padding-end $space.lg
     border-bottom-width 2
-    color $text.secondary
+    border-color "{alpha($border.strong, 0)}"
+    cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
-style ".studio-dock-tab:hover" { bg $surface.hover; }
-style ".studio-dock-tab:active" { bg $surface.pressed; }
-style ".studio-dock-tab:selected" { bg $surface.raised; border-color $accent.primary; color $text.primary; }
+style ".studio-dock-tab:hover" { bg $surface.hover; border-color $border.strong; }
+style ".studio-dock-tab:active" { bg $surface.pressed; border-color $border.strong; }
+style ".studio-dock-tab:selected" { bg $surface.raised; border-color $accent.primary; }
+style ".studio-dock-tab:selected:hover" { bg "{mix($surface.raised, $surface.hover, 0.6)}"; border-color $accent.primary; }
+style ".studio-dock-tab:selected:active" { bg $surface.pressed; border-color $accent.primary; }
 style ".studio-dock-tab:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+style ".studio-dock-tab:disabled" { bg $surface.base; border-color "{alpha($border.strong, 0)}"; cursor auto; }
+style ".studio-dock-tab:selected:disabled" { bg $surface.raised; border-color $border.default; }
 style ".studio-dock-label" {
     font-family $font.ui
     font-size $font.size-md
@@ -32,6 +41,7 @@ style ".studio-dock-label" {
     color $text.primary
     wrap #false
 }
+style ".studio-dock-label:disabled" { color $text.disabled; }
 style ".studio-dock-close" {
     width 24
     height 24
@@ -39,10 +49,15 @@ style ".studio-dock-close" {
     align-items center
     justify-content center
     radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease-out
 }
 style ".studio-dock-close:hover" { bg $surface.hover; }
 style ".studio-dock-close:active" { bg $surface.pressed; }
-style ".studio-dock-close:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-dock-close:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+style ".studio-dock-close:disabled" { bg "{alpha($surface.hover, 0)}"; cursor auto; }
+style ".studio-dock-close-icon" { color $text.secondary; }
+style ".studio-dock-close-icon:disabled" { color $text.disabled; }
 
 export template "DockTabBar" {
     param label "Workspace"
@@ -55,12 +70,13 @@ export template "DockTabBar" {
             box id=strip part=strip class=studio-dock-strip aria-label="{label}" {
                 for id=tab-items item=tab in="{tabs}" key=id {
                     box id=tab part=tab class=studio-dock-tab item-key="{tab.id}" aria-label="{tab.label}" \
-                        closable="{tab.closable == true}" {
+                        focusable=#true closable="{tab.closable == true}" disabled="{tab.disabled == true}" {
                         text id=tab-label part=label class=studio-dock-label value="{tab.label}" pointer-filter=ignore-tree
                         if "{tab.closable == true}" id=close-control {
                             button id=close part=close class=studio-dock-close item-key="{tab.id}" \
                                 aria-label="Close {tab.label}" {
-                                icon "M18 6 6 18 M6 6l12 12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-filter=ignore-tree
+                                icon path=$icons::icon.close class=studio-dock-close-icon width=14 height=14 \
+                                    stroke-width=2.57 stroke-linecap=round stroke-linejoin=round pointer-filter=ignore-tree
                             }
                         }
                     }

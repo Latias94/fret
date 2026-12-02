@@ -1,12 +1,45 @@
 import "field.fret"
+import "overlay_motion.fret"
+import "scroll_area.fret"
 
+tokens {
+    select.option-height 30
+}
 style ".app-select" { width "100%"; }
-style ".app-select-trigger" { justify-content space-between; color $text.primary; font-family $font.ui; font-size $font.size-md; }
-style ".app-select-trigger:hover" { border-color $border.strong; }
+style ".app-select-trigger" {
+    justify-content space-between
+    padding-start $space.xs
+    cursor pointer
+    transition bg "80ms" ease
+    transition border-color "80ms" ease
+}
+style ".app-select-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
+style ".app-select-trigger:active" { bg $accent.subtle; }
+style ".app-select-trigger:disabled" { bg $surface.input; border-color $border.default; cursor auto; }
+// The pinned scrollbar sits on the physical right edge in both directions.
+style ".app-select-trigger:rtl" { padding-start $space.lg; }
+style ".app-select-caption" { width 0; min-width 0; flex-grow 1; pointer-filter ignore-tree; }
+// Both labels start at the same gutter plus this indent, inside a one-pixel border.
+style ".app-select-indent" { margin-start "{$space.sm - $space.xs}"; }
+style ".app-select-label" {
+    min-width 0
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    text-overflow ellipsis
+    wrap #false
+    max-lines 1
+    pointer-filter ignore-tree
+}
+style ".app-select-label.placeholder" { color $text.secondary; }
+style ".app-select-label:disabled" { color $text.disabled; }
+style ".app-select-chevron" { width 16; height 16; flex-shrink 0; color $text.secondary; pointer-filter ignore-tree; }
+style ".app-select-chevron:disabled" { color $text.disabled; }
+
 style ".app-select-options" {
-    width 212
     flex-direction column
-    padding $space.xs
+    padding-top $space.xs
+    padding-bottom $space.xs
     bg $surface.overlay
     border-width 1
     border-color $border.default
@@ -14,35 +47,81 @@ style ".app-select-options" {
     shadow-color $shadow.overlay
     shadow-blur 14
     shadow-offset-y 6
-    clip-children #true
+}
+style ".app-select-rows" {
+    width "100%"
+    flex-direction column
+    flex-shrink 0
+    padding-left $space.xs
+    padding-right $space.lg
 }
 style ".app-select-option" {
     width "100%"
-    height 30
+    height $select.option-height
+    flex-shrink 0
     align-items center
-    padding-start $space.sm
-    padding-end $space.sm
+    padding-end $space.xs
     radius $radius.sm
-    color $text.primary
+    cursor pointer
+    transition bg "80ms" ease
 }
 style ".app-select-option:hover" { bg $surface.elevated; }
+style ".app-select-option:active" { bg $surface.raised; }
 style ".app-select-option:selected" { bg $accent.subtle; }
-style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 2; }
+style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
+style ".app-select-option:disabled" { cursor auto; }
 
+template AppSelectOption {
+    param key_value
+    param label
+    param disabled #false
+    box id=select-option part=option class=app-select-option item-key="{key_value}" aria-label="{label}" disabled="{disabled}" {
+        text id=select-option-label class="app-select-label app-select-indent" value="{label}"
+    }
+}
+
+// `options` is the string list. `items` supplies { id, label, disabled } records.
 export template Select {
     param label "Option"
     param value
-    param options
-    use Field id=select-field label="{label}" {
+    param options #null
+    param items #null
+    param placeholder "Choose an option"
+    param max_popup_height 220
+
+    tokens {
+        select.strings "{options[0].id == null ? options : null}"
+        select.records "{items ?? (options[0].id != null ? options : null)}"
+        select.count "{(len($select.strings) ?? 0) + (len($select.records) ?? 0)}"
+    }
+
+    use Field id=select-field label="{label}" ...rest {
         dropdown id=select class=app-select bind:value="{value}" focusable=#false {
-            button id=select-trigger part=trigger class="app-input-group app-select-trigger" labelled-by="{label_ref}" aria-label="{label}: {value ?? 'Choose an option'}" {
-                text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
-                icon "m6 9 6 6 6-6" stroke-width=2 width=16 height=16 color=$text.secondary
+            button id=select-trigger part=trigger class="app-input-group app-select-trigger" class:invalid="{invalid}" \
+                labelled-by="{label_ref}" described-by="{description_ref}" aria-invalid="{invalid}" placeholder="{placeholder}" \
+                disabled="{$select.count == 0}" {
+                text id=select-value part=label class="app-select-caption app-select-label app-select-indent" \
+                    class:placeholder="{value == null || $select.count == 0}"
+                icon "m6 9 6 6 6-6" stroke-width=1.5 class=app-select-chevron
             }
-            box id=select-options part=popup class=app-select-options placement-size=match-anchor-width {
-                for id=select-option-list item=option in="{options}" key=self {
-                    box id=select-option part=option class=app-select-option value="{option}" aria-label="{option}" {
-                        text "{option}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
+
+            box id=select-options part=popup class="app-select-options app-overlay-motion app-overlay-motion-anchored" \
+                labelled-by="{label_ref}" placement-size="match-anchor-width fit-available-main" \
+                height="{$select.count * $select.option-height + 2 * $space.xs + 2}" max-height="{max_popup_height}" {
+                use ScrollArea id=select-scroll part=options-scroll label="{label}" visibility=hover overscroll=contain {
+                    box id=select-rows class=app-select-rows {
+                        for id=select-options-by-value item=option in="{$select.strings}" key=self {
+                            use AppSelectOption id=legacy-option key_value="{option}" label="{option}"
+                        }
+                        for id=select-options-by-id item=item in="{$select.records}" key=id {
+                            // Keep option eligibility current while the popup is parked.
+                            if "{item.disabled == true}" id=disabled-option {
+                                use AppSelectOption id=record-option key_value="{item.id}" label="{item.label}" disabled=#true
+                            }
+                            else {
+                                use AppSelectOption id=record-option key_value="{item.id}" label="{item.label}"
+                            }
+                        }
                     }
                 }
             }

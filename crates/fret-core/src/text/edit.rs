@@ -13,7 +13,7 @@ use super::{
     paint_mark,
 };
 use crate::{
-    DirtyFlags, NodeId, NodeKind, UiTree,
+    DirtyFlags, EventKind, NodeId, NodeKind, UiTree,
     behaviors::Interaction,
     input::{
         ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, Modifiers,
@@ -327,6 +327,15 @@ impl UiTree {
     }
 
     pub(crate) fn cancel_text_draft(&mut self, id: NodeId, source: ChangeSource) -> bool {
+        if source == ChangeSource::Keyboard
+            && self
+                .active_text_edit(id)
+                .and_then(TextEditState::config)
+                .is_some_and(|config| config.clear_on_escape)
+            && self.clear_text(self.interaction_root(id), id, source)
+        {
+            return true;
+        }
         let pending = self.active_text_edit(id).is_some_and(|edit| {
             edit.published
                 || edit
@@ -335,6 +344,41 @@ impl UiTree {
                     .is_some_and(|text| *text != edit.draft)
         });
         pending && self.finish_text(id, None, source)
+    }
+
+    pub(crate) fn clear_linked_text(&mut self, control: NodeId, source: ChangeSource) -> bool {
+        let Some(id) = self
+            .text_clear_target(control)
+            .filter(|&id| self.is_text_input(id))
+        else {
+            return false;
+        };
+        let root = self.interaction_root(control);
+        if !self.can_interact_in(root, control, Interaction::Activate)
+            || !self.can_interact_in(root, id, Interaction::Edit)
+            || !self.set_focus_in(root, id)
+        {
+            return false;
+        }
+        self.clear_text(root, id, source);
+        true
+    }
+
+    fn clear_text(&mut self, root: NodeId, id: NodeId, source: ChangeSource) -> bool {
+        let Some(edit) = self
+            .active_text_edit(id)
+            .filter(|edit| !edit.composing() && !edit.draft.is_empty())
+        else {
+            return false;
+        };
+        self.replace_draft(
+            root,
+            id,
+            0..edit.draft.len(),
+            "",
+            source,
+            EditKind::Isolated,
+        )
     }
 
     accessors! {
@@ -603,7 +647,9 @@ impl UiTree {
                 {
                     edit.history.clear();
                 }
-                return handled;
+                let submit =
+                    mods == Modifiers::default() && self.trigger(id, &EventKind::Submit, source);
+                return handled || submit;
             }
             Backspace | Delete if edit.is_editing() => {
                 if mods.shortcut() && !(word_modifier || mac_command) {

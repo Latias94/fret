@@ -1190,6 +1190,7 @@ dependencies = [
  "fret-data",
  "fret-grid",
  "fret-render",
+ "fret-table",
  "fret-ui-assets",
  "fret-wgpu",
  "fret-widgets",
@@ -1221,6 +1222,17 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "serde",
+]
+
+[[package]]
+name = "fret-table"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-data",
+ "fret-widgets",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

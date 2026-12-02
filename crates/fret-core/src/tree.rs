@@ -415,7 +415,7 @@ tree_columns! {
         pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
         pub(crate) pseudo_watches: SparseSecondaryMap<NodeId, crate::state::PseudoWatch>,
-        pub(crate) focus_within: SparseSecondaryMap<NodeId, usize>,
+        pub(crate) focus_within: SparseSecondaryMap<NodeId, crate::state::FocusWithin>,
         pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
         pub(crate) layer_offsets: SparseSecondaryMap<NodeId, [f32; 2]>,
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
@@ -614,7 +614,7 @@ impl UiTree {
         pub(crate) fn style_mut(&mut self, id: NodeId, edit: impl FnOnce(&mut NodeStyle)) -> Result<(), TreeError> = {
             let mut style = self.style(id).ok_or(TreeError::MissingNode)?;
             edit(&mut style);
-            self.set_style(id, style)
+            self.write_style(id, style, false)
         };
         /// Updates the fill color with paint-only invalidation.
         pub(crate) fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> =
@@ -978,9 +978,19 @@ impl UiTree {
     }
 
     /// Compares the retained style to determine which subsystems need an update.
-    pub(crate) fn set_style(&mut self, id: NodeId, mut style: NodeStyle) -> Result<(), TreeError> {
+    pub(crate) fn set_style(&mut self, id: NodeId, style: NodeStyle) -> Result<(), TreeError> {
+        self.write_style(id, style, true)
+    }
+
+    fn write_style(
+        &mut self,
+        id: NodeId,
+        mut style: NodeStyle,
+        replace: bool,
+    ) -> Result<(), TreeError> {
         self.kind(id).ok_or(TreeError::MissingNode)?;
-        self.motion.retarget_style(id, &mut self.styles, &mut style);
+        self.motion
+            .retarget_style(id, &mut self.styles, &mut style, replace);
         let old = self.styles.keys(id, self.layout.direction(id));
         let flags = self.styles.replace(id, style);
         self.finish_style_change(id, old, flags);

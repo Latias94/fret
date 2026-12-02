@@ -1,3 +1,5 @@
+import "overlay_motion.fret"
+
 style ".app-command-palette" {
     width "100%"
     flex-direction column
@@ -52,9 +54,12 @@ style ".app-command-button" {
     font-family $font.ui
     font-size $font.size-sm
     font-weight 500
+    cursor pointer
+    transition bg "80ms" ease
 }
 
 style ".app-command-button:hover" { bg $accent.subtle; }
+style ".app-command-button:active" { bg $surface.elevated; }
 style ".app-command-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 
 style ".app-command-search" {
@@ -80,28 +85,48 @@ style ".app-command-results" {
     gap "{$space.xs / 2}"
     overscroll-behavior contain
 }
+style ".app-command-empty" {
+    padding $space.sm
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+}
 
 export style ".app-command-result" {
+    width "100%"
     min-height 28
     flex-shrink 0
     padding $space.xs
     padding-start $space.sm
     padding-end $space.sm
     gap $space.sm
+    align-items center
+    justify-content space-between
     radius $radius.sm
     color $text.primary
     font-family $font.ui
     font-size $font.size-md
     text-align start
+    cursor pointer
+    transition bg "80ms" ease
 }
 
 export style ".app-command-result:hover" { bg $accent.subtle; }
 export style ".app-command-result:active" { bg $surface.raised; }
 export style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
+export style ".app-command-result:disabled" { bg "{alpha($surface.overlay, 0)}"; color $text.disabled; cursor auto; }
+style ".app-command-result-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; pointer-filter ignore-tree; }
+style ".app-command-result-shortcut" { color $text.secondary; font-family $font.mono; font-size $font.size-sm; pointer-filter ignore-tree; }
+style ".app-command-result-label:disabled" { color $text.disabled; }
+style ".app-command-result-shortcut:disabled" { color $text.disabled; }
 style ".app-command-icon" { width 16; height 16; color $text.muted; pointer-filter ignore-tree; }
 
+// Omit `query` for instance-local search. Pass a writable string path to control it.
+// `items` takes { id, label, disabled?, shortcut? }. Selecting an item emits its id.
+// A custom `results` slot receives `search_query` and `matches`. Pass `items` to share the built-in filter and empty state.
 export template CommandPalette {
-    param query
+    param query #null
+    param items #null
     param open #false
     param presentation "modal"
     param title "Command palette"
@@ -112,6 +137,10 @@ export template CommandPalette {
     param results_height 96
     param on_open #null
     param on_dismiss #null
+    param on_select #null
+    state local_query: string = ""
+    tokens { command-palette.matches "{filter_contains(items, 'label', query ?? local_query)}"; }
+
     box id=command-palette part=root class=app-command-palette ...rest {
         if "{presentation != 'embedded' || has_slot('trigger')}" id=command-palette-show-trigger {
             box id=command-palette-anchor part=anchor {
@@ -124,11 +153,11 @@ export template CommandPalette {
             }
         }
         if "{presentation != 'embedded' || open}" id=command-palette-present {
-            box id=command-palette-panel part=panel class=app-command-panel presentation="{presentation}" \
+            box id=command-palette-panel part=panel class=app-command-panel class:app-overlay-motion="{presentation != 'embedded'}" presentation="{presentation}" \
                 width="{presentation == 'embedded' ? '100%' : 360}" role="{presentation == 'embedded' ? 'box' : 'dialog'}" \
-                layer="{presentation == 'embedded' ? null : 'modal'}" open="{open}" \
-                anchor="{presentation == 'embedded' ? null : '#command-palette-anchor'}" placement=below-center \
-                labelled-by="#command-palette-title" on-dismiss="{on_dismiss}" {
+                layer="{presentation == 'embedded' ? null : 'modal'}" bind:open="{open}" \
+                anchor="{presentation == 'embedded' ? null : '#command-palette-anchor'}" placement=viewport-top placement-inset=$space.xl \
+                labelled-by="#command-palette-title" scrim-color=$scrim.modal on-dismiss="{on_dismiss}" {
                 box id=command-palette-header part=header class=app-command-header {
                     text id=command-palette-title part=title class=app-command-title value="{title}"
                     if "{on_dismiss != null}" id=command-palette-can-close {
@@ -136,11 +165,28 @@ export template CommandPalette {
                     }
                 }
                 text id=command-palette-search-label part=search-label class=app-command-label value="{search_label}"
-                text_input id=command-palette-search part=search class=app-command-search labelled-by="#command-palette-search-label" \
-                    bind:value="{query}" commit=change autofocus=#true
+                if "{query != null}" id=command-palette-controlled-search {
+                    text_input id=command-palette-search part=search class=app-command-search labelled-by="#command-palette-search-label" \
+                        bind:value="{query}" commit=change autofocus=#true
+                }
+                else {
+                    text_input id=command-palette-search part=search class=app-command-search labelled-by="#command-palette-search-label" \
+                        bind:value="{local_query}" commit=change autofocus=#true
+                }
                 scroll_view id=command-palette-results part=results class=app-command-results height="{results_height}" {
-                    slot results id=slot-results {
-                        text id=command-palette-empty part=empty class=app-command-label value="{empty_label}"
+                    if "{(!has_slot('results') || items != null) && (len($command-palette.matches) ?? 0) == 0}" id=command-palette-no-items {
+                        text id=command-palette-empty part=empty class=app-command-empty value="{empty_label}"
+                    }
+                    slot results id=slot-results search_query="{query ?? local_query}" matches="{$command-palette.matches}" {
+                        for item=item in="{$command-palette.matches}" key=id id=command-palette-items {
+                            button id=command-palette-item class=app-command-result aria-label="{item.label}" \
+                                disabled="{item.disabled == true}" on-click="{on_select}" arg="{item.id}" {
+                                text id=command-palette-item-label class=app-command-result-label value="{item.label}"
+                                if "{item.shortcut != null && item.shortcut != ''}" id=command-palette-item-has-shortcut {
+                                    text id=command-palette-item-shortcut class=app-command-result-shortcut value="{item.shortcut}"
+                                }
+                            }
+                        }
                     }
                 }
                 slot footer id=slot-footer

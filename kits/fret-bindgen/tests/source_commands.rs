@@ -53,6 +53,13 @@ fn disk_and_package_entries_have_the_same_identity() {
 }
 
 #[test]
+fn checks_official_registry_directories_with_their_palette_contract() {
+    for registry in ["registries/fret-ui-app", "registries/fret-ui-studio"] {
+        fret(&["check", registry, "--builtin", "--deny-warnings"]);
+    }
+}
+
+#[test]
 fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
     let body = fret(&[
         "tokens",
@@ -71,7 +78,16 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
             .as_object()
             .map_or(0, |group| group.values().map(count).sum())
     }
-    assert_eq!(count(&tokens["app"]), 43);
+    let app = tokens["app"].as_object().unwrap();
+    let app_theme: usize = app
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "icons" | "select"))
+        .map(|(_, group)| count(group))
+        .sum();
+    assert_eq!(app_theme, 45);
+    let select = count(&app["select"]);
+    assert_eq!(select, 1);
+    assert!(app["select"]["option-height"].get("$value").is_some());
     let studio = tokens["studio"].as_object().unwrap();
     let palette: usize = studio
         .iter()
@@ -79,12 +95,6 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .map(|(_, group)| count(group))
         .sum();
     assert_eq!(palette, 48);
-    let icons = count(&studio["icons"]);
-    assert!(
-        icons >= 58,
-        "expected at least 58 Studio icon tokens, got {icons}"
-    );
-    assert_eq!(studio["icons"]["icon"]["check"]["$type"], "string");
     let icon_catalog: serde_json::Value = serde_json::from_str(&fret(&[
         "tokens",
         "fret-to-dtcg",
@@ -92,8 +102,17 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         "--builtin",
     ]))
     .unwrap();
+    assert_eq!(icon_catalog["icon"]["check"]["$type"], "string");
+    assert_eq!(app["icons"], icon_catalog);
     assert_eq!(studio["icons"], icon_catalog);
-    assert_eq!(count(&tokens), 43 + 48 + icons);
+    let app_icons = count(&app["icons"]);
+    let studio_icons = count(&studio["icons"]);
+    assert_eq!(count(&tokens["app"]), app_theme + select + app_icons);
+    assert_eq!(count(&tokens["studio"]), palette + studio_icons);
+    assert_eq!(
+        count(&tokens),
+        app_theme + select + app_icons + palette + studio_icons
+    );
     assert_eq!(
         tokens["studio"]["shadow"]["overlay"]["$value"]["alpha"],
         0.6

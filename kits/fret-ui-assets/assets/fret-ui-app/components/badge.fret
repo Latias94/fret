@@ -9,7 +9,7 @@ style ".app-badge" {
     radius $radius.pill
 }
 
-style ".app-badge[tone='info']" { bg "{alpha($status.info, 0.14)}"; }
+style ".app-badge[tone='info']" { bg $status.info-tint; }
 style ".app-badge[tone='success']" { bg $status.success-tint; }
 style ".app-badge[tone='warning']" { bg $status.warning-tint; }
 style ".app-badge[tone='danger']" { bg $status.danger-tint; }

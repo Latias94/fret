@@ -574,11 +574,8 @@ impl UiTree {
             }
         }
         self.layers_changed(root);
-        if layer.hide_on_close
-            && let Some(mut style) = self.style(root)
-        {
-            style.display = Display::None;
-            let _ = self.set_style(root, style);
+        if layer.hide_on_close {
+            let _ = self.style_mut(root, |style| style.display = Display::None);
         }
     }
     fn restore_layer_focus(

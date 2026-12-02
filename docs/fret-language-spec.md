@@ -89,9 +89,9 @@ External crates register `TagSpec` descriptors with `PropSpec` and `PartSpec` en
 | --- | --- |
 | `slider` | `track`, `thumb`, optional `fill`; `bind:value`, `min`, `max`, `step`, `orientation` |
 | `drag_number` | `input`, optional `handle`, `decrease`, `increase`, `feedback`; `bind:value`, `min`, `max`, `step`, `precision`, `unit`, `drag-speed` |
-| `dropdown` / `menu` | `trigger`, `popup`, `option`, `check`, `separator`, `submenu`; an option uses `value` as its stable key and a check uses `bind:checked`. A submenu contains its own `popup`. Adjacent top-level menus with the same `menu-group` switch on hover while open. |
+| `dropdown` / `menu` | `trigger`, `popup`, `option`, `check`, `separator`, `submenu`; an option uses `item-key` or `value` as its stable key and a check uses `bind:checked`. A dropdown popup can put options in a `scroll_bar part=options-scroll` with a `viewport` part. A submenu contains its own `popup`. Adjacent top-level menus with the same `menu-group` switch on hover while open. |
 | `tabs` | `strip`, `tab`, `panel`, optional `close`; parts share an `item-key` or `id`, and `bind:value` holds the selected key. `on-close` requests closure rather than removing the tab. |
-| `tree_view` | `row`, optional `row-group`, `children`, `fold`, `label`; rows use stable keys and `bind:selection` / `bind:expanded` hold lists of keys. |
+| `tree_view` | `row`, optional `row-group`, `children`, `fold`, `label`; rows use stable keys and `bind:selection` / `bind:expanded` hold lists of keys. Wrap hidden virtual row style samples in `part=style-prototype display=none` to keep their bindings current. |
 | `split_pane` | Two `pane` parts and a `divider`; `bind:value` is the primary pane's fraction. |
 | `scroll_bar` | `track`, `thumb`; optional `viewport` part, or virtual `content-size` / `viewport-size` and a bound offset in `bind:value`. With a `scroll_view part=viewport`, the track overlays the viewport without taking layout space. `visibility` accepts `scrolling`, `hover`, or `always`. |
 | `viewport` | An optional `texture` supplies paint. Set `interactive=#true` to route surface-local pointer coordinates even without a texture. |
@@ -124,11 +124,13 @@ the links when targets appear, disappear, or change on reload.
 `aria-label` sets the accessible name and `aria-invalid` accepts a boolean. `#true` sets the invalid
 semantics flag and matches `:invalid`. Supported `role` values include `box`, `text`, `textbox`,
 `textarea`, `button`, `img`, `viewport`, `custom`, `scroll-view`, `scrollbar`, `checkbox`, `switch`,
-`radio`, `combobox`, `listbox`, `option`, `menu`, `menuitem`, `menuitemcheckbox`, `separator`, `tree`,
-`treeitem`, `tablist`, `tab`, `tabpanel`, `spinbutton`, `slider`, `splitter`, `dialog`, `table`, `row`,
-`cell`, `alert`, and `status`. `auto`, `#null`, and unknown names leave role inference to the tree.
-All five properties accept one-way expressions. Flush the mount to apply reactive changes to its
-semantic nodes.
+`radio`, `radiogroup`, `combobox`, `listbox`, `option`, `menu`, `menuitem`, `menuitemcheckbox`,
+`separator`, `tree`, `treeitem`, `tablist`, `tab`, `tabpanel`, `spinbutton`, `slider`, `splitter`,
+`dialog`, `alertdialog`, `table`, `row`, `columnheader`, `cell`, `progressbar`, `alert`, and `status`.
+`auto`, `#null`, and unknown names leave role inference to the tree.
+Semantic properties accept one-way expressions. `aria-orientation` sets a radio group's navigation
+axis. `aria-valuenow` sets a progress indicator's numeric value on the 0–100 scale. Flush the mount
+to apply reactive changes to its semantic nodes.
 
 ### Attaching Rust Subtrees
 
@@ -145,6 +147,9 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 - **Events** use `on-click="hud.cast"` or `on-click="{on_click}"`. Use `<pkg>.<action>` namespacing in reusable packages. `arg="{row.id}"` supplies the `UiAction::Trigger` payload. Triggers include the seat, presenting root, and transaction. A container with `pointer-filter="ignore-self"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container. `on-context-menu` handles a secondary press, Context Menu, Shift+F10, and accessible invocation. Its action also carries the opening point.
 - **Drag and drop** uses `draggable=#true` with an application-defined integer `drag-kind`. `drag-handle` accepts a nonnegative integer, a decimal string for the full `u64` range, or a bound list of handles. `drag-effect` defaults to `move` and also accepts `copy` and `link`. `drag-preview="self"` paints the source subtree under the pointer. Use `drag-preview="#preview"` to reference another laid-out subtree in the same template scope. A drop target supplies `drop-kinds` as an integer, comma-separated kinds, or a bound list. Include `external-files` for OS file drops. `drop-zones` accepts `inside`, `horizontal` or `vertical` thirds, `vertical-split` halves, and `vertical-inset` quarters around an `inside` zone. `on-drag-start`, `on-drag-end`, `on-drag-cancel`, and `on-drop` use the normal action routing. `drop-allow-ui-descendant=#true` enables descendant targets for controls whose host validates the model hierarchy.
 - `on-double-click="studio.open"` emits a `UiAction::Trigger` on a primary-button double-click.
+- `on-submit` on a single-line editor runs on Enter and receives only the authored action argument.
+- `clear-text="#query"` activates the linked editor, clears its draft, and applies its write policy.
+  `clear-on-escape=#true` uses the same edit path. Active IME preedit receives Escape first.
 
 ```kdl
 button "Save" {
@@ -199,6 +204,7 @@ point.
   - Arithmetic: `+`, `-`, `*`, `/`, `%`, unary `-`
   - Field, vector component, and index access: `row.stats.hp`, `position.x`, `items[index]`
 - **Built-in Functions** include `clamp`, `min`, `max`, `round`, `len`, `abs`, `floor`, `ceil`, `lerp`, `alpha`, `mix`, `pct`, `px`, `contains`, `lower`, `trim`, and `t('key', domain='inventory', context='toolbar', plural=count, fallback='…')`. Format a number with `{value:.2}` and escape braces with `{{` or `}}`.
+- `filter_contains(items, 'label', query)` returns the records whose named text field contains the trimmed query, ignoring case. It preserves order and returns the original list for an empty query.
 - **No loops, closures, or arbitrary side effects**: All expressions compile to a flat bounded RPN instruction stream (`max_expr_ops`), guaranteeing deterministic sandbox execution.
 
 ---
@@ -229,12 +235,13 @@ point.
 
 Selectors combine tags, classes, IDs, and pseudo-states. `text_input:focus:invalid` matches a text
 input when both states are active. The supported pseudo-states are `:hover`, `:active`, `:focus`,
-`:focus-visible`, `:focus-within`, `:disabled`, `:drag-over`, `:checked`, `:selected`, `:invalid`,
+`:focus-visible`, `:focus-within`, `:focus-visible-within`, `:disabled`, `:drag-over`, `:checked`, `:selected`, `:invalid`,
 `:read-only`, `:indeterminate`, `:open`, and `:exiting`.
 
 `disabled=#true` sets the disabled state for input, focus, and accessibility. It also accepts a
 boolean binding. Descendants match `:disabled` while an ancestor is disabled. A node matches
-`:focus-within` when it or a descendant holds focus. `:engaged` marks a node whose focused gamepad seat has engaged it.
+`:focus-within` when it or a descendant holds focus. `:focus-visible-within` applies when that focus is visible.
+`:engaged` marks a node whose focused gamepad seat has engaged it.
 
 ### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
 - **Animatable properties (`MotionProperty`)** include `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`, and `origin-x`/`origin-y` (normalized to the layout rectangle).

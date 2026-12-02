@@ -32,6 +32,12 @@ use fret_test::golden::{GoldenRenderer, GoldenTolerance, match_golden};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_widgets::WIDGET_TAGS;
 
+#[path = "registries/accessibility.rs"]
+mod accessibility;
+#[path = "registries/component_behavior.rs"]
+mod component_behavior;
+#[path = "registries/selection.rs"]
+mod selection;
 #[path = "registries/style_scope.rs"]
 mod style_scope;
 
@@ -41,6 +47,29 @@ fn tags() -> Vec<CustomTagSpec> {
         .copied()
         .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
         .collect()
+}
+
+fn mount_registry_fixture(
+    registry: &'static str,
+    entry: &str,
+    source: String,
+    size: (f32, f32),
+    store: DataStore,
+) -> FretTester {
+    let mut pack = Pack::read(registry);
+    pack.replace("fixture.fret", source);
+    FretTester::mount_with_options(
+        pack.load("fixture.fret"),
+        entry,
+        size,
+        &tags(),
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 const MONO: &[u8] = include_bytes!("../../fret-test/tests/fixtures/FiraMono-subset.ttf");
 const ICON_CATALOG: &str = "@fret-ui/icons/index.fret";
@@ -85,12 +114,22 @@ const TOKENS: [&str; 36] = [
 ];
 const EXTRA_TOKENS: &[&str] = &[
     "accent.brand",
+    "alert.ink",
     "axis.x",
     "axis.y",
     "axis.z",
     "border.disabled",
     "control.height",
+    "combobox.matches",
+    "command-palette.matches",
+    "progress.percent",
+    "select.count",
+    "select.option-height",
+    "select.records",
+    "select.strings",
+    "radius.checkbox",
     "rim.highlight",
+    "scrim.modal",
     "shadow.overlay",
     "status.danger-tint",
     "status.info-tint",
@@ -99,7 +138,7 @@ const EXTRA_TOKENS: &[&str] = &[
     "surface.hover",
     "surface.pressed",
 ];
-const APP_FILES: [&str; 19] = [
+const APP_FILES: &[&str] = &[
     "button",
     "badge",
     "card",
@@ -119,6 +158,20 @@ const APP_FILES: [&str; 19] = [
     "command_palette",
     "data_table",
     "data_grid",
+    "overlay_motion",
+    "separator",
+    "text_area",
+    "password_input",
+    "segmented_control",
+    "radio_group",
+    "combobox",
+    "search_input",
+    "progress",
+    "alert",
+    "empty_state",
+    "kbd",
+    "tag",
+    "confirm_dialog",
 ];
 const STUDIO_FILES: [&str; 18] = [
     "inspector_section",
@@ -171,8 +224,21 @@ fn gallery_data() -> DataStore {
     let mut store = DataStore::new();
     set_list(
         &mut store,
+        "gallery.commands",
+        [("png", "Export PNG"), ("jpeg", "Export JPEG")]
+            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+    );
+    set_list(
+        &mut store,
+        "gallery.export_columns",
+        [("name", "File"), ("status", "Status")]
+            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+    );
+    set_list(
+        &mut store,
         "gallery.quality_options",
-        ["Draft", "Balanced", "High"].map(text),
+        ["Draft", "Balanced", "High"]
+            .map(|label| record([("id", text(label)), ("label", text(label))])),
     );
     set_list(
         &mut store,
@@ -520,9 +586,9 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             .unwrap();
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [20, 20, 24], [23, 26, 31]),
+        ("dark", [32, 32, 36], [23, 26, 31]),
         ("light", [255, 255, 255], [228, 230, 235]),
-        ("dark", [20, 20, 24], [23, 26, 31]),
+        ("dark", [32, 32, 36], [23, 26, 31]),
     ] {
         let _ = tester.store.set(scheme, text(color_scheme));
         tester.tree.set_focus(Some(project));
@@ -564,7 +630,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
     assert!(tester.take_output().actions.is_empty());
     assert!(tester.tree.resolve_dismiss_attempt(attempt, true));
     assert!(tester.dispatch(InputEvent::KeyUp { stroke }).consumed);
-    tester.pump(Duration::ZERO).unwrap();
+    tester.pump(Duration::from_millis(120)).unwrap();
     assert!(!tester.tree.is_text_editing(project));
     assert!(!tester.tree.layers().contains(dialog));
     assert_eq!(
@@ -584,7 +650,7 @@ fn dual_registry_goldens_keep_both_palettes_in_the_same_surface() {
     let mut renderer = GoldenRenderer::new().unwrap();
     for color_scheme in ["dark", "light"] {
         let _ = tester.store.set(scheme, text(color_scheme));
-        tester.pump(Duration::ZERO).unwrap();
+        tester.pump_until_settled().unwrap();
         assert!(
             tester
                 .draw_list()
@@ -623,9 +689,9 @@ fn is_hex_color(value: &str) -> bool {
 
 fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
     let token = |value: &str| {
-        value
-            .strip_prefix('$')
-            .is_some_and(|name| name.starts_with(group) && TOKENS.contains(&name))
+        value.strip_prefix('$').is_some_and(|name| {
+            name.starts_with(group) && (TOKENS.contains(&name) || EXTRA_TOKENS.contains(&name))
+        })
     };
     match value {
         PropExpr::Token(value) => token(value),
@@ -636,19 +702,51 @@ fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
                 .trim_start_matches('{')
                 .trim_end_matches('}')
                 .trim();
-            if let Some((left, right)) = expr.split_once('+') {
-                token(left.trim()) && token(right.trim())
-            } else if let Some((name, factor)) = expr.split_once(['*', '/']) {
-                token(name.trim()) && factor.trim().parse::<f64>().is_ok_and(f64::is_finite)
-            } else {
-                token(expr)
+            let Some(name) = expr.strip_prefix('$') else {
+                return false;
+            };
+            let end = 1 + name
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(byte))
+                .count();
+            if !token(&expr[..end]) {
+                return false;
+            }
+            let operator = expr[end..].trim_start();
+            let rhs = operator.get(1..).unwrap_or_default().trim();
+            match operator.as_bytes().first() {
+                None => true,
+                Some(b'+' | b'-') => token(rhs),
+                Some(b'*' | b'/') => rhs.parse::<f64>().is_ok_and(f64::is_finite),
+                _ => false,
             }
         }
         _ => false,
     }
 }
 
-fn check_references<'a>(node: &'a BlueprintNode, used: &mut BTreeSet<&'a str>, in_style: bool) {
+#[test]
+fn metric_expressions_keep_hyphenated_token_names_intact() {
+    assert!(tokenized_metric(
+        &PropExpr::Expression("$font.size-lg * 1.5".into()),
+        "font.size-"
+    ));
+    assert!(tokenized_metric(
+        &PropExpr::Expression("$space.sm - $space.xs".into()),
+        "space."
+    ));
+    assert!(!tokenized_metric(
+        &PropExpr::Expression("$font.size-unknown * 1.5".into()),
+        "font.size-"
+    ));
+}
+
+fn check_references<'a>(
+    node: &'a BlueprintNode,
+    used: &mut BTreeSet<&'a str>,
+    in_style: bool,
+    file: &str,
+) {
     for entry in node.entries.iter() {
         let field = entry
             .name
@@ -665,7 +763,7 @@ fn check_references<'a>(node: &'a BlueprintNode, used: &mut BTreeSet<&'a str>, i
             if let Some(group) = group {
                 assert!(
                     tokenized_metric(&entry.value, group),
-                    "{field} must use a {group} token at {:?}",
+                    "{field} must use a {group} token in {file} at {:?}",
                     entry.span
                 );
             }
@@ -699,7 +797,7 @@ fn check_references<'a>(node: &'a BlueprintNode, used: &mut BTreeSet<&'a str>, i
         }
     }
     for child in &node.children {
-        check_references(child, used, node.tag == "style");
+        check_references(child, used, node.tag == "style", file);
     }
 }
 
@@ -709,7 +807,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
     for (kind, files, themes) in [
         (
             "app",
-            APP_FILES.as_slice(),
+            APP_FILES,
             ["light", "dark", "high-contrast"].as_slice(),
         ),
         (
@@ -740,6 +838,10 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                     .map(|token| token.tag.as_str())
                     .collect::<BTreeSet<_>>();
                 assert!(names.is_superset(&expected), "{kind}/{file}");
+                assert!(
+                    names.contains("status.info-tint") && names.contains("shadow.overlay"),
+                    "{kind}/{file}"
+                );
                 assert_eq!(
                     names.len(),
                     decl.children.len(),
@@ -752,19 +854,23 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                 }
             } else {
                 let mut used = BTreeSet::new();
+                let file_path = format!("registries/fret-ui-{kind}/{file}");
                 for node in &blueprint.declarations {
-                    check_references(node, &mut used, false);
+                    check_references(node, &mut used, false, &file_path);
                 }
-                if file.starts_with("components/") {
+                if file.starts_with("components/")
+                    && blueprint
+                        .declarations
+                        .iter()
+                        .any(|node| node.tag == "style")
+                    && file != "components/overlay_motion.fret"
+                {
                     assert!(!used.is_empty(), "{kind}/{file}");
                 }
             }
         }
         let catalog = pack.load(&format!("@fret-ui/{kind}/index.fret"));
-        assert_eq!(
-            catalog.dependencies.len(),
-            files.len() + 1 + usize::from(kind == "studio")
-        );
+        assert_eq!(catalog.dependencies.len(), files.len() + 2);
         for file in files {
             let uri = format!("@fret-ui/{kind}/components/{file}.fret");
             assert!(
@@ -893,6 +999,7 @@ fn all_components_are_live(pack: &Pack, tester: &FretTester, blueprint: &UiBluep
     for dep in &blueprint.dependencies {
         if let Some(uri) = pack.relative(dep.uri.as_str())
             && uri.starts_with("components/")
+            && uri != "components/overlay_motion.fret"
         {
             assert!(
                 active_sources.contains(&dep.file_id),
@@ -994,10 +1101,16 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
     let reads: BTreeSet<_> = manifest
         .read_paths
         .iter()
-        .filter(|entry| !entry.name.starts_with('$'))
+        .filter(|entry| !entry.instance_local && !entry.name.starts_with('$'))
         .map(|entry| entry.name.as_str())
         .collect();
     assert_eq!(reads, BTreeSet::from(expected));
+    let writes: BTreeSet<_> = manifest
+        .write_paths
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(writes, BTreeSet::from(["level", "mode"]));
     let bindings = fret_bindgen::generate(
         &source,
         &fret_bindgen::Options {
@@ -1029,6 +1142,8 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
         "@fret-ui/app/themes/light.fret",
         "@fret-ui/app/components/slider.fret",
         "@fret-ui/app/components/select.fret",
+        "@fret-ui/app/components/scroll_area.fret",
+        "@fret-ui/app/components/overlay_motion.fret",
         "@fret-ui/app/components/field.fret",
     ] {
         policy.allow_asset(asset);
@@ -1051,7 +1166,7 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         let mut pack = Pack::read(kind);
         let prefix = format!("@fret-ui/{kind}/");
         let extra = if kind == "app" {
-            r#"use ScrollArea id=reload-scroll width=160 height=72 visibility=always position=absolute inset-end=16 inset-bottom=16 {
+            r#"use ScrollArea id=reload-scroll test-id=reload-scroll width=160 height=72 visibility=always position=absolute inset-end=16 inset-bottom=16 {
                 box id=reload-scroll-content width=160 height=220 flex-shrink=0
             }"#
         } else {
@@ -1083,7 +1198,7 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         all_components_are_live(&pack, &tester, &blueprint);
         let root = keyed(&tester, "viewport");
         let scroll_port = (kind == "app").then(|| {
-            let viewport = keyed(&tester, "scroll-area-viewport");
+            let viewport = reload_scroll_viewport(&tester);
             assert_eq!(tester.tree.bounds(viewport).unwrap().height, 72.0);
             assert!(tester.tree.set_scroll_offset(viewport, [0.0, 48.0]));
             viewport
@@ -1159,7 +1274,7 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         assert_eq!(keyed(&tester, "viewport"), root);
         assert_eq!(tester.tree.focused(), Some(focus));
         if let Some(viewport) = scroll_port {
-            assert_eq!(keyed(&tester, "scroll-area-viewport"), viewport);
+            assert_eq!(reload_scroll_viewport(&tester), viewport);
             assert_eq!(tester.tree.scroll_offset(viewport), [0.0, 48.0]);
         }
         assert_ne!(tester.tree.style(root).unwrap().background, old_background);
@@ -1178,6 +1293,24 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
     }
 }
 
+fn reload_scroll_viewport(tester: &FretTester) -> NodeId {
+    let [scope] = Finder::TestId("reload-scroll")
+        .find(&tester.snapshot())
+        .try_into()
+        .unwrap();
+    tester
+        .snapshot()
+        .nodes
+        .into_iter()
+        .find(|node| {
+            node.key.as_deref() == Some("scroll-area-viewport")
+                && std::iter::successors(node.parent, |&parent| tester.tree.parent(parent))
+                    .any(|node| node == scope)
+        })
+        .expect("reload scroll viewport")
+        .id
+}
+
 fn mounted_path(tester: &FretTester, name: &str) -> fret_data::PathId {
     tester
         .store
@@ -1191,6 +1324,30 @@ fn token(tester: &FretTester, name: &str) -> Color {
         panic!("missing color token {name}")
     };
     *color
+}
+
+#[test]
+fn app_light_control_border_and_success_ink_meet_linear_light_contrast() {
+    let mut pack = Pack::read("app");
+    let blueprint = revision(&mut pack, "light", APP_SIZE, "", false);
+    let tester = mount_gallery(blueprint, APP_SIZE, false);
+    let border = token(&tester, "$border.default");
+    assert_eq!(border, Color::from_srgb8(0x88, 0x88, 0x88, 0xff));
+    assert_eq!(
+        token(&tester, "$border.subtle"),
+        Color::from_srgb8(0, 0, 0, 0x16)
+    );
+
+    let luma = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    let success = luma(token(&tester, "$status.success"));
+    let tint = token(&tester, "$status.success-tint");
+    for surface in ["$surface.base", "$surface.raised", "$surface.elevated"] {
+        let ground = luma(token(&tester, surface));
+        assert!(contrast(ground, luma(border)) >= 3.0, "{surface}");
+        let composite = luma(tint) * tint.a + ground * (1.0 - tint.a);
+        assert!(contrast(composite, success) >= 4.5, "{surface}");
+    }
 }
 
 #[test]
@@ -1235,7 +1392,9 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
     let switch = keyed(&tester, "switch");
     let indicator = keyed(&tester, "checkbox-mark");
     let thumb = keyed(&tester, "switch-thumb");
-    let checked_x = tester.tree.bounds(thumb).unwrap().x;
+    let rest_x = tester.tree.bounds(thumb).unwrap().x;
+    let checked_x = tester.tree.visual_bounds(thumb).unwrap().x;
+    assert!(checked_x > rest_x);
     assert_eq!(
         tester.tree.style(indicator).unwrap().background,
         token(&tester, "$accent.primary")
@@ -1271,13 +1430,16 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
     );
     // The host owns the action's path and can publish its accepted result independently of A.
     assert!(tester.store.set(b, UiValue::Bool(false)));
-    tester.pump(Duration::ZERO).unwrap();
+    tester.pump(Duration::from_millis(60)).unwrap();
     assert!(
         Finder::Key("checkbox-glyph")
             .find(&tester.snapshot())
             .is_empty()
     );
-    assert!(tester.tree.bounds(thumb).unwrap().x < checked_x);
+    let in_flight = tester.tree.visual_bounds(thumb).unwrap().x;
+    assert!(in_flight > rest_x && in_flight < checked_x);
+    tester.tree.set_reduced_motion(true);
+    assert_eq!(tester.tree.visual_bounds(thumb).unwrap().x, rest_x);
     assert_ne!(
         tester.tree.style(indicator).unwrap().background,
         token(&tester, "$accent.primary")
@@ -1493,22 +1655,30 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
         );
     }
     let mut tester = mount_gallery(source, APP_SIZE, false);
-    let apply = check_pointer_cue(
+    check_pointer_cue(
         &mut tester,
         "Apply settings",
         "gallery.apply",
         "@fret-ui/app/cues/click",
     );
-    tester
-        .tree
-        .set_pseudo_state(apply, PseudoState::DISABLED, true);
-    tester.pump(Duration::ZERO).unwrap();
+    let [publish] = Finder::Label("Publish preview")
+        .and(Finder::Role(SemanticsRole::Button))
+        .find(&tester.snapshot())
+        .try_into()
+        .unwrap();
     assert_eq!(
-        tester.tree.style(apply).unwrap().background,
+        tester.tree.style(publish).unwrap().background,
         token(&tester, "$surface.elevated")
     );
+    let [caption] = tester.tree.children(publish) else {
+        panic!("missing disabled caption")
+    };
+    assert_eq!(
+        tester.tree.style(*caption).unwrap().text_color,
+        token(&tester, "$text.disabled")
+    );
     let root = tester.root();
-    assert!(!tester.tree.activate_semantic(root, apply));
+    assert!(!tester.tree.activate_semantic(root, publish));
 
     let field = Finder::Key("input").and(Finder::Role(SemanticsRole::TextInput));
     tester.click(&field, true).unwrap();
@@ -1558,7 +1728,7 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
             true,
         )
         .unwrap();
-    tester.pump(Duration::ZERO).unwrap();
+    tester.pump_until_settled().unwrap();
     assert_eq!(tester.store.get(quality), Some(&text("High")));
     assert!(
         !tester
@@ -1651,7 +1821,12 @@ fn app_form_projects_affixes_into_one_frame_and_links_the_control() {
     );
     let style = tester.tree.style(frame).unwrap();
     assert_eq!(style.border_color, token(&tester, "$status.danger"));
-    assert_eq!(style.decoration.unwrap().ring_width, 2.0);
+    assert_eq!(
+        style
+            .decoration
+            .map_or(0.0, |decoration| decoration.ring_width),
+        0.0
+    );
     check_a11y_invariants(&tester.snapshot()).unwrap();
 }
 
@@ -1807,6 +1982,97 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
 }
 
 #[test]
+fn app_select_scrolls_records_and_skips_disabled_options() {
+    use fret_core::{EditMode, NavDirection, semantics::SemanticsFlags};
+
+    let mut pack = Pack::read("app");
+    pack.replace(
+        "select_fixture.fret",
+        r#"
+        import "themes/light.fret"
+        import "components/select.fret"
+        template Fixture {
+            box width=200 flex-direction=column {
+                use Select label="Preset" items="{presets}" value="{chosen}" max_popup_height=112
+            }
+        }
+    "#
+        .into(),
+    );
+    let mut store = DataStore::new();
+    let chosen = store.path("chosen");
+    assert!(store.set(chosen, text("p0")));
+    set_list(
+        &mut store,
+        "presets",
+        (0..20).map(|index| {
+            record([
+                ("id", text(&format!("p{index}"))),
+                ("label", text(&format!("Preset {index}"))),
+                ("disabled", (index == 1).into()),
+            ])
+        }),
+    );
+    let mut ui = FretTester::mount_with_options(
+        pack.load("select_fixture.fret"),
+        "Fixture",
+        (260.0, 220.0),
+        &tags(),
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let trigger = keyed(&ui, "select-trigger");
+    ui.click(&Finder::Key("select-trigger"), true).unwrap();
+    ui.pump(Duration::from_millis(120)).unwrap();
+    let popup = keyed(&ui, "select-options");
+    let viewport = keyed(&ui, "scroll-area-viewport");
+    assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
+    let rect = ui.tree.layer_placement(popup).unwrap().bounds;
+    assert_eq!(rect.width, ui.tree.bounds(trigger).unwrap().width);
+    let snapshot = ui.snapshot();
+    let [first] = Finder::Label("Preset 0")
+        .and(Finder::Role(SemanticsRole::Option))
+        .find(&snapshot)
+        .try_into()
+        .unwrap();
+    let [disabled] = Finder::Label("Preset 1")
+        .and(Finder::Role(SemanticsRole::Option))
+        .find(&snapshot)
+        .try_into()
+        .unwrap();
+    let [next] = Finder::Label("Preset 2")
+        .and(Finder::Role(SemanticsRole::Option))
+        .find(&snapshot)
+        .try_into()
+        .unwrap();
+    assert_eq!(ui.tree.focused(), Some(first));
+    assert!(
+        ui.tree
+            .semantic_flags(disabled)
+            .contains(SemanticsFlags::DISABLED)
+    );
+    let trigger_text = keyed(&ui, "select-value");
+    let option_text = ui.tree.children(first)[0];
+    let (x, option_x) = (
+        ui.tree.bounds(trigger_text).unwrap().x,
+        ui.tree.bounds(option_text).unwrap().x,
+    );
+    assert!((x - option_x).abs() <= 1.0, "{x} vs {option_x}");
+    key(&mut ui, KeyCode::Arrow(NavDirection::Down));
+    assert_eq!(ui.tree.focused(), Some(next));
+    key(&mut ui, KeyCode::Enter);
+    assert!(
+        matches!(ui.take_output().actions.as_slice(), [UiAction::SetPath { path, mode: EditMode::Absolute(value), .. }]
+        if *path == chosen && value.as_str() == Some("p2"))
+    );
+}
+
+#[test]
 fn copied_subdirectory_and_namespaced_imports_match_package_imports() {
     for (kind, size) in [("app", APP_SIZE), ("studio", STUDIO_SIZE)] {
         let prefix = format!("@fret-ui/{kind}/");
@@ -1927,6 +2193,112 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
     .unwrap();
     tester.pump(Duration::ZERO).unwrap();
     tester
+}
+
+#[test]
+fn studio_inspector_discloses_locally_and_through_the_host_binding() {
+    use fret_core::semantics::SemanticsFlags;
+
+    let mut store = DataStore::new();
+    let expanded = store.path("inspector.expanded");
+    assert!(store.set(expanded, false.into()));
+    let mut tester = mount_studio_component(
+        "components/inspector_section",
+        r#"
+        use InspectorSection label="Local" default_expanded=#false { text "Local body"; }
+        use InspectorSection label="Controlled" expanded="{inspector.expanded}" { text "Controlled body"; }
+        "#,
+        store,
+    );
+    let find_button = |tester: &FretTester, label| {
+        let [button] = Finder::Label(label)
+            .and(Finder::Role(SemanticsRole::Button))
+            .find(&tester.snapshot())
+            .try_into()
+            .unwrap();
+        button
+    };
+    let local = find_button(&tester, "Local");
+    let host = find_button(&tester, "Controlled");
+    for button in [local, host] {
+        let flags = tester.tree.semantic_flags(button);
+        assert!(flags.contains(SemanticsFlags::COLLAPSED));
+        assert!(!flags.contains(SemanticsFlags::CHECKED));
+    }
+
+    tester
+        .click(
+            &Finder::Label("Local").and(Finder::Role(SemanticsRole::Button)),
+            true,
+        )
+        .unwrap();
+    tester.pump(Duration::from_millis(30)).unwrap();
+    let chevron = tester.tree.children(local)[0];
+    let rotation = tester.tree.transform(chevron).unwrap().rotation;
+    assert!(rotation > 0.0 && rotation < 1.57);
+    tester.tree.set_reduced_motion(true);
+    assert!(
+        (tester.tree.transform(chevron).unwrap().rotation - std::f32::consts::FRAC_PI_2).abs()
+            < 1e-6
+    );
+    assert!(
+        tester
+            .tree
+            .semantic_flags(local)
+            .contains(SemanticsFlags::EXPANDED)
+    );
+    assert!(tester.take_output().actions.is_empty());
+
+    tester
+        .click(
+            &Finder::Label("Controlled").and(Finder::Role(SemanticsRole::Button)),
+            true,
+        )
+        .unwrap();
+    assert!(
+        matches!(tester.take_output().actions.as_slice(), [UiAction::SetPath { path, mode: fret_core::EditMode::Absolute(UiValue::Bool(true)), .. }] if *path == expanded)
+    );
+    assert!(
+        tester
+            .tree
+            .semantic_flags(host)
+            .contains(SemanticsFlags::COLLAPSED)
+    );
+    assert!(tester.store.set(expanded, true.into()));
+    tester.pump(Duration::ZERO).unwrap();
+    assert!(
+        tester
+            .tree
+            .semantic_flags(host)
+            .contains(SemanticsFlags::EXPANDED)
+    );
+}
+
+#[test]
+fn studio_dock_hover_survives_widget_reconciliation() {
+    let mut pack = Pack::read("studio");
+    for palette in ["dark", "light", "high-contrast"] {
+        let mut tester = mount_gallery(
+            revision(&mut pack, palette, STUDIO_SIZE, "", false),
+            STUDIO_SIZE,
+            false,
+        );
+        let finder = Finder::Label("Timeline").and(Finder::Role(SemanticsRole::Tab));
+        let [tab] = finder.find(&tester.snapshot()).try_into().unwrap();
+        let idle = tester.tree.style(tab).unwrap().background;
+        tester.hover(&finder, true).unwrap();
+        tester.pump(Duration::from_millis(30)).unwrap();
+        let hovered = token(&tester, "$surface.hover");
+        let intermediate = tester.tree.style(tab).unwrap().background;
+        assert_ne!(intermediate, idle, "{palette}");
+        assert_ne!(intermediate, hovered, "{palette}");
+        tester.pump(Duration::from_millis(50)).unwrap();
+        assert_eq!(
+            tester.tree.style(tab).unwrap().background,
+            hovered,
+            "{palette}"
+        );
+    }
 }
 
 #[test]
@@ -2528,7 +2900,8 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
     let prefix = format!("@fret-ui/{kind}/");
     for &(case, theme, rtl) in cases {
         let source = revision(&mut pack, theme, size, &prefix, false);
-        let tester = mount_gallery(source, size, rtl);
+        let mut tester = mount_gallery(source, size, rtl);
+        tester.pump_until_settled().unwrap();
         let glyphs = tester.draw_list().glyphs();
         assert!(!glyphs.is_empty());
         assert!(

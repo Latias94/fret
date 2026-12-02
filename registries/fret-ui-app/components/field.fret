@@ -15,13 +15,13 @@ export style ".app-input-group" {
     rim-color $rim.highlight
     radius $radius.md
 }
-export style ".app-input-group:focus-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style ".app-input-group:focus-visible-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 export style ".app-input-group.invalid" { border-color $status.danger; }
 style ".app-field-control" {
     width 0
     height "100%"
     flex-grow 1
-    padding-top $space.sm
+    vertical-align center
     color $text.primary
     font-family $font.ui
     font-size $font.size-md
@@ -68,11 +68,14 @@ export template Input {
     param label "Text"
     param description ""
     param error ""
+    param autofocus #false
+    param numeric #false
     param value
     use Field id=input-field label="{label}" description="{description}" error="{error}" {
         use InputGroup id=input-frame invalid="{invalid}" {
             slot prefix { slot prefix id=input-prefix; }
-            text_input id=input part=input class=app-field-control labelled-by="{label_ref}" described-by="{description_ref}" aria-invalid="{invalid}" bind:value="{value}" commit=change
+            text_input id=input part=input class=app-field-control class:numeric="{numeric}" labelled-by="{label_ref}" described-by="{description_ref}" \
+                aria-invalid="{invalid}" bind:value="{value}" commit=change autofocus="{autofocus}"
             slot suffix { slot suffix id=input-suffix; }
         }
     }

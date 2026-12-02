@@ -1,0 +1,132 @@
+import "field.fret"
+import "overlay_motion.fret"
+import "scroll_area.fret"
+import "@fret-ui/icons/index.fret" as=icons
+
+style ".app-combobox-trigger" {
+    justify-content space-between
+    cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
+}
+style ".app-combobox-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
+style ".app-combobox-trigger:active" { bg $accent.subtle; }
+style ".app-combobox-trigger:disabled" { bg $surface.raised; border-color $border.default; cursor auto; }
+style ".app-combobox-caption" {
+    min-width 0
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    wrap #false
+    text-overflow ellipsis
+    pointer-filter ignore-tree
+}
+style ".app-combobox-caption.placeholder" { color $text.muted; }
+style ".app-combobox-caption:disabled" { color $text.disabled; }
+style ".app-combobox-popup" {
+    flex-direction column
+    min-height 0
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    rim-color $rim.highlight
+    radius $radius.md
+    shadow-color $shadow.overlay
+    shadow-blur 14
+    shadow-offset-y 6
+    clip-children #true
+}
+style ".app-combobox-search" {
+    width "100%"
+    min-height $control.height
+    flex-shrink 0
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.input
+    border-bottom-width 1
+    border-color $border.subtle
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    vertical-align center
+    wrap #false
+    cursor text
+}
+style ".app-combobox-search:focus-visible" { ring-width 1; ring-offset -1; ring-color $border.focus; }
+style ".app-combobox-option" {
+    width "100%"
+    min-height 30
+    flex-shrink 0
+    align-items center
+    justify-content space-between
+    gap $space.sm
+    padding-start $space.xs
+    padding-end $space.sm
+    bg "{alpha($surface.raised, 0)}"
+    radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease-out
+}
+style ".app-combobox-option:hover" { bg $surface.elevated; }
+style ".app-combobox-option:selected" { bg $accent.subtle; }
+style ".app-combobox-option:active" { bg $surface.raised; }
+style ".app-combobox-option:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".app-combobox-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
+style ".app-combobox-empty" {
+    padding $space.xs
+    color $text.muted
+    font-family $font.ui
+    font-size $font.size-sm
+    line-height 22
+}
+
+export template Combobox {
+    param items: list
+    param value
+    param label: string = "Option"
+    param placeholder: string = "Choose an option"
+    param search_label: string = "Filter options"
+    param empty_label: string = "No matching options"
+    param results_height 144
+    param disabled: bool = #false
+
+    state query: string = ""
+    state popup_open: bool = #false
+    tokens { combobox.matches "{filter_contains(items, 'label', query)}"; }
+
+    box id=combobox part=root width="100%" flex-direction=column disabled="{disabled}" ...rest {
+        use Field id=combobox-field label="{label}" {
+            button id=combobox-trigger part=trigger class="app-input-group app-combobox-trigger" role=combobox \
+                labelled-by="{label_ref}" aria-expanded="{popup_open}" {
+                text id=combobox-placeholder class="app-combobox-caption placeholder" value="{placeholder}" when="{value == null || value == ''}"
+                for id=combo-caption item=option in="{items}" key=id {
+                    text id=combobox-value part=label class=app-combobox-caption value="{option.label}" when="{option.id == value}"
+                }
+                use icons::Icon id=combobox-chevron path=$icons::icon.chevron-down \
+                    color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
+                on "click" { set "query" "''"; set "popup_open" "{!popup_open}"; }
+            }
+            box id=combobox-popup part=popup class="app-combobox-popup app-overlay-motion app-overlay-motion-anchored" \
+                layer=popover anchor="#combobox-trigger" placement=below-start placement-size="match-anchor-width fit-available-main" \
+                bind:open="{popup_open}" focus-scope=trap nav-trap=vertical {
+                text_input id=combobox-search part=search class=app-combobox-search aria-label="{search_label}" \
+                    placeholder="{search_label}" bind:value="{query}" commit=change autofocus=#true
+                box id=combobox-list part=list role=listbox labelled-by="{label_ref}" min-height=0 height="{results_height}" {
+                    use ScrollArea id=combobox-results label="{label}" visibility=hover content_padding=xs overscroll=contain {
+                        for id=combobox-options item=option in="{$combobox.matches}" key=id {
+                            button id=combobox-option part=option class=app-combobox-option role=option aria-label="{option.label}" \
+                                selected="{value == option.id}" disabled="{option.disabled == true}" {
+                                text id=combobox-option-label class=app-combobox-caption value="{option.label}"
+                                use icons::Icon id=combobox-option-check path=$icons::icon.check \
+                                    color="{option.disabled == true ? $text.disabled : $accent.brand}" when="{value == option.id}" pointer-filter=ignore-tree
+                                on "click" { set "value" "{option.id}"; set "popup_open" "{false}"; }
+                            }
+                        }
+                        text id=combobox-empty part=empty class=app-combobox-empty role=status value="{empty_label}" \
+                            when="{(len($combobox.matches) ?? 0) == 0}"
+                    }
+                }
+            }
+        }
+    }
+}

@@ -461,6 +461,7 @@ event_kinds! {
     AnimationStart => "animation-start", AnimationCancel => "animation-cancel",
     AnimationEnd => "animation-end", TransitionEnd => "transition-end",
     DragStart => "drag-start", DragEnd => "drag-end", DragCancel => "drag-cancel", Drop => "drop",
+    Submit => "submit",
 }
 
 input_events! {
@@ -777,12 +778,15 @@ impl UiTree {
         pub fn trigger(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource) -> bool =
             self.trigger_for_seat(source, event, source_kind, self.event_seat());
         #[must_use]
-        pub fn trigger_for_seat(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource, seat: SeatId) -> bool =
+        pub fn trigger_for_seat(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource, seat: SeatId) -> bool = {
+            let cleared = *event == EventKind::Click && seat == SeatId::PRIMARY
+                && self.clear_linked_text(source, source_kind);
             self.queue_authored_event(source, event, source_kind, seat, None, None) || self.event_action(source, event).is_some_and(|action| {
                 let payload = self.input.nodes.get(source).and_then(|node| node.event_argument.as_deref()).cloned();
                 self.emit_trigger(source, action, payload, source_kind, seat);
                 true
-            });
+            }) || cleared
+        };
         fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) -> () =
             self.emit_trigger(source, action, None, source_kind, self.event_seat());
         /// Originating seat while handling an input event, or the primary seat outside dispatch.

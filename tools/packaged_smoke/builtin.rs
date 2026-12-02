@@ -31,7 +31,7 @@ extern tile_width float
 template Root {
     box width=960 height=640 flex-direction=column {
         box id=icon-holder { use "icons::Icon" path=$icons::icon.settings size=16; }
-        use "studio::InspectorSection" id=settings-section label="Studio settings" expanded=#true {
+        use "studio::InspectorSection" id=settings-section label="Studio settings" default_expanded=#true {
             slot default {
                 use "app::Dialog" id=settings open="{settings_open}" title="Settings" on_open="settings.open" {
                     slot body { text "Settings body"; }

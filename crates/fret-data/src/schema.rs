@@ -128,7 +128,7 @@ general_properties! {
         "secret", "selected", "stop-propagation", "wrap", "when", "closable", "expanded",
     ],
     Text => [
-        "anchor", "aria-label", "class", "cursor", "described-by", "drag-preview", "fallback", "font-family",
+        "anchor", "aria-label", "class", "clear-text", "cursor", "described-by", "drag-preview", "fallback", "font-family",
         "forward-focus", "grid-template-columns", "grid-template-rows", "id", "item-key", "key", "key-context",
         "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up",
         "on-drag-start", "on-drag-end", "on-drag-cancel", "on-drop", "part",
@@ -147,7 +147,7 @@ general_properties! {
         "padding-right", "padding-start", "padding-top", "padding-x", "padding-y", "row-gap", "width",
     ],
     Scalar => [
-        "backdrop-blur", "border-bottom-width", "border-end-width", "border-left-width",
+        "aria-valuenow", "backdrop-blur", "border-bottom-width", "border-end-width", "border-left-width",
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
         "flex-shrink", "font-weight", "gradient-angle", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
         "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left",
@@ -161,6 +161,7 @@ general_properties! {
     Enum(&["start", "center", "end", "bottom-left", "stretch"]) => ["align-items"],
     Enum(&["auto", "start", "center", "end", "stretch", "baseline"]) => ["align-self"],
     Enum(&["off", "polite", "assertive"]) => ["aria-live"],
+    Enum(&["horizontal", "vertical"]) => ["aria-orientation"],
     Enum(&["src-over", "multiply", "screen", "additive"]) => ["blend-mode"],
     Enum(&["solid", "dashed"]) => ["border-style"],
     Enum(&["change", "blur", "enter"]) => ["commit"],
@@ -187,6 +188,7 @@ general_properties! {
 const TEXT_INPUT_PROPS: &[PropSpec] = &[
     PropSpec::new("multiline", Bool),
     PropSpec::new("primary-enter-submit", Bool),
+    PropSpec::new("clear-on-escape", Bool),
 ];
 const SPRITE_PROPS: &[PropSpec] = &[
     PropSpec::new("texture", Asset),

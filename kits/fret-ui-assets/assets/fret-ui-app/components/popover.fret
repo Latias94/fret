@@ -1,4 +1,5 @@
 import "dialog.fret"
+import "overlay_motion.fret"
 
 style ".app-popover" { width "100%"; flex-direction column; align-items start; }
 style ".app-popover-panel" {
@@ -24,13 +25,16 @@ export template Popover {
     param description ""
     param trigger_label "Show details"
     param on_open #null
+    param on_dismiss #null
     box id=popover class=app-popover ...rest {
         box id=popover-anchor part=trigger {
             slot trigger id=custom-trigger {
                 button id=popover-trigger class=app-dialog-button label="{trigger_label}" on-click="{on_open}"
             }
         }
-        box id=popover-panel part=panel class=app-popover-panel layer=popover anchor="#popover-anchor" placement=below-start bind:open="{open}" labelled-by="#popover-title" described-by="#popover-description" {
+        box id=popover-panel part=panel class="app-popover-panel app-overlay-motion app-overlay-motion-anchored" \
+            layer=popover anchor="#popover-anchor" placement=below-start bind:open="{open}" on-dismiss="{on_dismiss}" \
+            labelled-by="#popover-title" described-by="#popover-description" {
             text id=popover-title part=title class=app-popover-title value="{title}"
             if "{description != ''}" id=description-visible {
                 text id=popover-description part=description class=app-popover-description value="{description}"

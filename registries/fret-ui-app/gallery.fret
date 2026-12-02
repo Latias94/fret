@@ -16,11 +16,18 @@ state "draft_open" #false
 state "menu_selection" "export"
 state "workspace_tab" "overview"
 state "accordion_expanded" "preview"
+state "workspace_notes" "Keep a copy of the approved preview."
+state "preview_mode" "overview"
+state "render_quality" "Balanced"
+state "asset_choice" "Draft"
+state "file_search" "png"
+state "transfer_active" #false
+state "confirm_open" #false
 
 style ".app-gallery" { width "100%"; flex-direction "column"; gap $space.lg; }
 style ".app-gallery-columns" { width "100%"; gap $space.lg; align-items "start"; }
 style ".app-gallery-column" { width 0; flex-grow 1; flex-direction "column"; gap $space.md; }
-style ".app-gallery-section" { flex-direction "column"; gap $space.sm; }
+style ".app-gallery-inline" { align-items center; gap $space.sm; }
 style ".app-gallery-title" { font-family $font.ui; font-size "{$font.size-lg * 1.5}"; font-weight 600; color $text.primary; letter-spacing -0.4; }
 style ".app-gallery-subtitle" { font-family $font.ui; font-size $font.size-md; color $text.secondary; }
 style ".app-gallery-kicker" { font-family $font.mono; font-size $font.size-sm; color $text.muted; }
@@ -36,6 +43,9 @@ style ".app-gallery-tile" {
 }
 
 export template "Gallery" {
+    param hosted_collections #false
+    param selected_render_quality "{render_quality}"
+
     box id="app-gallery" class="app-gallery" {
         text id="gallery-kicker" class="app-gallery-kicker" value="ATLAS / PROJECTS"
         text id="gallery-title" class="app-gallery-title" value="Project workspace"
@@ -44,29 +54,26 @@ export template "Gallery" {
             box id="settings-column" class="app-gallery-column" {
                 use "Card" id="workspace-card" title="Project settings" description="Set up the Atlas preview workspace." {
                     slot "default" {
-                        use "Badge" id="workspace-badge" label="Ready" tone=$status.success
+                        use "Badge" id="workspace-badge" label="Ready" tone="success"
                         use "Input" id="project-name" label="Project name" description="The name shown in exported previews." value="{project_name}"
                         use "NumberField" id="sample-count" label="Samples" value="{samples}"
                         use "Checkbox" id="grid-toggle" label="Show grid" checked="{show_grid}"
                         use "Switch" id="autosave-toggle" label="Auto-save" checked="{autosave}"
                         use "Slider" id="preview-slider" label="Preview scale" value="{preview_scale}" min=25 max=100
-                        use "Select" id="quality-select" label="Quality" value="{quality}" options="{gallery.quality_options}"
+                        use "Select" id="quality-select" label="Quality" value="{quality}" items="{gallery.quality_options}"
                         use "Button" id="apply-settings" label="Apply settings" action="gallery.apply" payload="workspace"
+                        use "Button" label="Publish preview" disabled=#true size=sm
                     }
                 }
                 use "Tabs" id="workspace-tabs" items="{gallery.tabs}" selected="{workspace_tab}"
             }
             box id="navigation-column" class="app-gallery-column" {
-                use "CommandPalette" id="workspace-commands" open=#true presentation=embedded query="{command_query}" results_height=72 {
-                    slot "results" {
-                        button id="export-png" class="app-command-result" label="Export PNG" on-click="fret-ui-app.command.execute" arg="fret-ui-app.command.export-png"
-                        button id="export-jpeg" class="app-command-result" label="Export JPEG" on-click="fret-ui-app.command.execute" arg="fret-ui-app.command.export-jpeg"
-                    }
-                }
+                use "CommandPalette" id="workspace-commands" open=#true presentation=embedded query="{command_query}" items="{gallery.commands}" \
+                    on_select="fret-ui-app.command.execute" results_height=72
                 use "Menu" id="workspace-menu" title="Workspace actions" trigger_label="Actions" \
                     items="{gallery.menu_items}" selected="{menu_selection}" on_select="gallery.menu.select"
                 use "Accordion" id="export-options" items="{gallery.accordion}" expanded="{accordion_expanded}" on_toggle="gallery.accordion.toggle"
-                use "Tooltip" id="preview-help" open=#true presentation=embedded trigger_label="Preview help" \
+                use "Tooltip" id="preview-help" trigger_label="Preview help" \
                     message="Changes appear in the next preview."
             }
             box id="output-column" class="app-gallery-column" {
@@ -74,25 +81,65 @@ export template "Gallery" {
                     description="Create a snapshot for review." confirm_label="Export" on_open="gallery.export" on_close="gallery.export.cancel" on_confirm="gallery.export.confirm"
                 use "Popover" id="draft-popover" open="{draft_open}" title="Live draft" trigger_label="Draft details" on_open="gallery.draft.show" \
                     description="Edits stay in this workspace until you export."
-                use "Toast" id="saved-toast" open=#true title="Version saved" message="Atlas was saved locally." tone="success"
-                use "DataTable" id="exports-table" row_height=28 viewport_height=60 rows="{gallery.exports}" selected="review" {
+                use "Toast" id="saved-toast" open="{showcase.toast_open ?? true}" title="Project updates" \
+                    message="{showcase.toast_message ?? 'Atlas was saved locally.'}" tone="{showcase.toast_tone ?? 'success'}" \
+                    on_dismiss="gallery.toast.dismiss" payload="{showcase.toast_id}"
+                use "DataTable" id="exports-table" row_height=28 viewport_height=56 columns="{gallery.export_columns}" \
+                    rows="{hosted_collections ? null : gallery.exports}" selected="review" {
                     slot "header" {
                         text id="exports-title" class="app-gallery-subtitle" value="Recent exports"
                     }
                 }
-                use "DataGrid" id="preview-grid" tile_width=92 tile_height=54 viewport_height=64 {
+                use "DataGrid" id="preview-grid" tile_width=92 tile_height=54 viewport_height=54 {
                     slot "header" {
                         text id="previews-title" class="app-gallery-subtitle" value="Preview assets"
                     }
                     slot "tile" {
-                        box id="hero-preview" class="app-gallery-tile" {
-                            text class="app-gallery-kicker" value="HERO"
-                        }
-                        box id="detail-preview" class="app-gallery-tile" {
-                            text class="app-gallery-kicker" value="DETAIL"
+                        if "{!hosted_collections}" id=preview-static-tiles {
+                            box id="hero-preview" class="app-gallery-tile" {
+                                text class="app-gallery-kicker" value="HERO"
+                            }
+                            box id="detail-preview" class="app-gallery-tile" {
+                                text class="app-gallery-kicker" value="DETAIL"
+                            }
                         }
                     }
                 }
+            }
+        }
+        box id=gallery-staples class=app-gallery-columns {
+            use Card id=editing-staples width=0 flex-grow=1 title="Workspace inputs" {
+                use SearchInput query="{file_search}" label="Find exports" \
+                    match_count="{(contains('review.png', lower(trim(file_search))) ? 1 : 0) + (contains('draft.jpeg', lower(trim(file_search))) ? 1 : 0)}"
+                use TextArea value="{workspace_notes}" label="Review notes" description="Saved with the workspace."
+                use Separator label="Access"
+                use PasswordInput label="Preview password" on_submit="gallery.password.submit"
+            }
+            use Card id=choice-staples width=0 flex-grow=1 title="Preview choices" {
+                use SegmentedControl items="{gallery.tabs}" selected="{preview_mode}" label="Preview view"
+                use RadioGroup items="{gallery.quality_options}" selected="{selected_render_quality}" label="Render quality"
+                use Combobox items="{gallery.quality_options}" value="{asset_choice}" label="Preview quality"
+                slot footer {
+                    box class=app-gallery-inline {
+                        use Kbd label="Esc"
+                        text class=app-gallery-subtitle value="Dismiss a popup"
+                        use Tag label="Preview"
+                    }
+                }
+            }
+            use Card id=status-staples width=0 flex-grow=1 title="Transfer status" {
+                use ProgressBar label="Preview export" value=64
+                use Switch label="Show transfer activity" checked="{transfer_active}" test-id=transfer-activity
+                if "{transfer_active}" id=show-transfer-spinner {
+                    use Spinner label="Preparing preview" show_label=#true
+                }
+                use ScrollArea id=notice-scroll height=92 visibility=hover {
+                    use Alert title="Local preview" description="Exports use the current display profile." tone="info"
+                    use EmptyState title="No queued exports"
+                }
+                use ConfirmDialog open="{confirm_open}" title="Clear review notes?" description="This removes the notes in this workspace." \
+                    trigger_label="Clear notes" confirm_label="Clear notes" destructive=#true \
+                    on_open="gallery.confirm.open" on_cancel="gallery.confirm.cancel" on_confirm="gallery.confirm.apply"
             }
         }
     }
@@ -102,17 +149,19 @@ export template "GalleryCommandPalette" {
     state palette_query ""
 
     use "CommandPalette" id=showcase-command-palette query="{palette_query}" open="{showcase.palette_open}" \
-        on_dismiss="showcase.palette.dismiss" position=absolute inset-left="50%" inset-top=72 width=0 height=0 {
+        on_dismiss="showcase.palette.dismiss" position=absolute width=0 height=0 {
         slot trigger {
             box width=0 height=0
         }
         slot results {
             for id=showcase-palette-results item=command in="{showcase.palette_results}" key=id {
-                button id=showcase-palette-result class=app-command-result width="100%" align-items=center justify-content=space-between \
-                    disabled="{command.disabled}" aria-label="{command.label}" on-click="showcase.palette.pick" arg="{command.id}" {
-                    text id=showcase-palette-label value="{command.label}" color="{command.disabled ? $text.disabled : $text.primary}" pointer-filter=ignore-tree
-                    text id=showcase-palette-shortcut value="{command.shortcut}" color="{command.disabled ? $text.disabled : $text.secondary}" \
-                        font-family=$font.mono font-size=$font.size-sm pointer-filter=ignore-tree
+                if "{contains(lower(command.label), lower(trim(search_query)))}" id=showcase-palette-match {
+                    button id=showcase-palette-result class=app-command-result width="100%" align-items=center justify-content=space-between \
+                        disabled="{command.disabled}" aria-label="{command.label}" on-click="showcase.palette.pick" arg="{command.id}" {
+                        text id=showcase-palette-label value="{command.label}" color="{command.disabled ? $text.disabled : $text.primary}" pointer-filter=ignore-tree
+                        text id=showcase-palette-shortcut value="{command.shortcut}" color="{command.disabled ? $text.disabled : $text.secondary}" \
+                            font-family=$font.mono font-size=$font.size-sm pointer-filter=ignore-tree
+                    }
                 }
             }
         }

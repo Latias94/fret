@@ -1,0 +1,39 @@
+import "button.fret"
+import "dialog.fret"
+
+export template ConfirmDialog {
+    param open
+    param title: string = "Confirm action"
+    param description: string = ""
+    param trigger_label: string = "Open confirmation"
+    param cancel_label: string = "Cancel"
+    param confirm_label: string = "Confirm"
+    param destructive: bool = #false
+    param on_open: action = #null
+    param on_cancel: action = #null
+    param on_confirm: action = #null
+
+    box id=confirm-dialog part=root width="100%" flex-direction=column ...rest {
+        use Dialog id=confirmation open="{open}" role=alertdialog title="{title}" description="{description}" on_dismiss="{on_cancel}" {
+            slot trigger {
+                slot trigger id=confirm-dialog-trigger {
+                    use Button id=confirm-dialog-open variant=outline label="{trigger_label}" action="{on_open}"
+                }
+            }
+            slot body { slot body id=confirm-dialog-body; }
+            slot footer {
+                slot footer id=confirm-dialog-footer {
+                    if "{on_cancel == null}" id=confirm-dialog-default-cancel {
+                        button id=confirm-dialog-cancel class=app-dialog-button label="{cancel_label}" autofocus=#true {
+                            on "click" { set "open" "{false}"; }
+                        }
+                    }
+                    else {
+                        use Button id=confirm-dialog-cancel variant=outline label="{cancel_label}" action="{on_cancel}" autofocus=#true
+                    }
+                    use Button id=confirm-dialog-confirm variant="{destructive ? 'destructive' : 'solid'}" label="{confirm_label}" action="{on_confirm}"
+                }
+            }
+        }
+    }
+}

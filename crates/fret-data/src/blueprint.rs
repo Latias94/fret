@@ -470,7 +470,7 @@ fn parse_node(
         if (tag, name) == ("extern", Some("read-only")) {
             span.ensure(matches!(value, Literal(V::Bool(_))), "expected a boolean")?;
         }
-        if scope == Template && name == Some("commit") {
+        if scope == Template && name == Some("commit") && !matches!(value, Binding(_)) {
             let valid = matches!(&value, Literal(V::Str(text)) if commit_policy(text).is_some());
             span.ensure(valid, "expected change, blur, or enter")?;
         }

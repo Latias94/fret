@@ -1,0 +1,32 @@
+style ".app-separator" {
+    width "100%"
+    flex-shrink 0
+    align-items center
+    gap $space.sm
+    pointer-filter ignore-tree
+}
+style ".app-separator.vertical" { width auto; align-self stretch; flex-direction column; }
+style ".app-separator-line" { height 1; flex-grow 1; bg $border.subtle; }
+style ".app-separator-line.vertical" { width 1; height 0; }
+style ".app-separator-label" {
+    flex-shrink 0
+    color $text.muted
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+    line-height 20
+}
+
+export template Separator {
+    param orientation: string = "horizontal"
+    param label: string = ""
+
+    box id=separator part=root class=app-separator class:vertical="{orientation == 'vertical'}" \
+        role=separator aria-label="{label == '' ? null : label}" ...rest {
+        box id=separator-start part=line class=app-separator-line class:vertical="{orientation == 'vertical'}"
+        if "{label != ''}" id=label-visible {
+            text id=separator-label part=label class=app-separator-label value="{label}"
+            box id=separator-end part=line class=app-separator-line class:vertical="{orientation == 'vertical'}"
+        }
+    }
+}

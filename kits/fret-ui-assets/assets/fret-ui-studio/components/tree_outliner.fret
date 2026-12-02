@@ -59,8 +59,8 @@ export template "TreeOutliner" {
                 selection-mode="{selection_mode}" bind:selection="{selection}" bind:expanded="{expanded}" \
                 on-select="{on_select}" on-expand="{on_expand}" on-activate="{on_activate}" \
                 on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" {
-                // TreeView copies the styles to its recycled rows.
-                box id=row-styles display=none {
+                // Keep the style inputs live for recycled rows while the prototype stays hidden.
+                box id=row-styles part=style-prototype display=none {
                     box id=row part=row class=studio-outliner-row {
                         box id=fold part=fold class=studio-outliner-fold {
                             use "icons::Icon" id=chevron part=glyph path=$icons::icon.chevron-right color=$text.secondary

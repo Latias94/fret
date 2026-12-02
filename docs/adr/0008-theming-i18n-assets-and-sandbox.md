@@ -27,7 +27,7 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
 - Animations use a pure-data `Curve` enum (`Linear | CubicBezier(f32, f32, f32, f32) | Spring { response, damping } | Steps(u16, bool)`) shared across state `transition`s (with per-edge duration overrides) and timeline `keyframes`.
 - Sparse motion state keeps paint transitions and timeline players on participating nodes. A physical spring advances in real seconds and carries velocity across retargets. Finite timelines release their player on completion.
 - Exiting branches and layers stay available for paint and retire input and accessibility immediately. FLIP layout transitions apply a paint-space transform to the solved destination.
-- When `UiTree::reduced_motion` is true (mirrored to `$env.reduced-motion`), spatial/transform transitions snap immediately (`0ms`), opacity/color transitions clamp to `<= 100ms`, and looping `keyframes` hold at `t = 0.0` unless marked `essential=#true`.
+- When `UiTree::reduced_motion` is true (mirrored to `$env.reduced-motion`), all transitions and springs settle at their target immediately. Finite non-essential timelines settle in the same tick according to their fill mode, including entrances and exits already in flight. They skip markers in the skipped interval. Looping `keyframes` hold at `t = 0.0`. Timelines marked `essential=#true` retain their clock.
 
 ### 4. Sans-IO `AssetProvider` & Canonical `AssetUri` (`fret-data`)
 - Core crates NEVER call `std::fs`, `notify`, `tokio`, or `wasm-bindgen`.

@@ -817,6 +817,46 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
 }
 
 #[test]
+fn password_label_relation_follows_public_target_eligibility() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let password = box_node(&mut tree, Some(root));
+    let label = box_node(&mut tree, Some(root));
+    tree.node_mut(password)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(R::TextInput).with(|sem| {
+                sem.flags = F::SECRET;
+                sem.labelled_by = Some(label);
+            })))
+        })
+        .unwrap();
+    let mut projection = Projection::new(TreeId::ROOT);
+    let initial = projection.update(&mut tree, root);
+    assert_eq!(
+        node(&initial, access_id(password)).labelled_by(),
+        [access_id(label)]
+    );
+
+    for (flags, expected) in [
+        (F::SECRET, None),
+        (F::empty(), Some(access_id(label))),
+        (F::AGENT_HIDDEN, None),
+        (F::empty(), Some(access_id(label))),
+    ] {
+        tree.node_mut(label)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::default().with(|sem| sem.flags = flags)))
+            })
+            .unwrap();
+        let update = projection.update(&mut tree, root);
+        assert_eq!(
+            node(&update, access_id(password)).labelled_by(),
+            expected.as_slice()
+        );
+    }
+}
+
+#[test]
 fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
     let mut tree = UiTree::new();
     let root = box_node(&mut tree, None);

@@ -1,0 +1,74 @@
+style ".app-radio-group" { width "100%"; flex-direction column; gap $space.xs; }
+style ".app-radio-title" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+}
+style ".app-radio-options" { gap $space.xs; align-items start; }
+style ".app-radio-options.vertical" { flex-direction column; }
+style ".app-radio-option" {
+    min-height 28
+    min-width 0
+    gap $space.sm
+    padding-start $space.xs
+    padding-end $space.sm
+    align-items center
+    bg "{alpha($surface.raised, 0)}"
+    radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease-out
+}
+style ".app-radio-option:hover" { bg $surface.elevated; }
+style ".app-radio-option:active" { bg $accent.subtle; transition bg "0ms" linear; }
+style ".app-radio-option:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".app-radio-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
+style ".app-radio-marker" {
+    width 16
+    height 16
+    flex-shrink 0
+    align-items center
+    justify-content center
+    bg $surface.input
+    border-width 1
+    border-color $border.default
+    radius $radius.pill
+    transition border-color "80ms" ease-out
+}
+style ".app-radio-marker.checked" { border-color $accent.primary; }
+style ".app-radio-marker:disabled" { border-color $border.default; }
+style ".app-radio-dot" { width 8; height 8; bg $accent.primary; radius $radius.pill; }
+style ".app-radio-dot:disabled" { bg $text.disabled; }
+style ".app-radio-caption" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    line-height 20
+    pointer-filter ignore-tree
+}
+style ".app-radio-caption:disabled" { color $text.disabled; }
+
+export template RadioGroup {
+    param items: list
+    param selected
+    param label: string = "Options"
+    param orientation: string = "vertical"
+    param disabled: bool = #false
+
+    box id=radio-group part=root class=app-radio-group disabled="{disabled}" ...rest {
+        text id=radio-group-label part=label class=app-radio-title value="{label}"
+        box id=radio-options part=options class=app-radio-options class:vertical="{orientation != 'horizontal'}" \
+            role=radiogroup labelled-by="#radio-group-label" aria-orientation="{orientation}" focus-scope=#true {
+            for id=radio-items item=item in="{items}" key=id {
+                button id=radio-option part=radio class=app-radio-option role=radio labelled-by="#radio-caption" \
+                    checked="{selected == item.id}" disabled="{item.disabled == true}" {
+                    box id=radio-marker part=indicator class=app-radio-marker class:checked="{selected == item.id}" pointer-filter=ignore-tree {
+                        box id=radio-dot part=dot class=app-radio-dot when="{selected == item.id}"
+                    }
+                    text id=radio-caption class=app-radio-caption value="{item.label}"
+                    on "click" { set "selected" "{item.id}"; }
+                }
+            }
+        }
+    }
+}

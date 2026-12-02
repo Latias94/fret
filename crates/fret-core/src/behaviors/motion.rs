@@ -59,7 +59,7 @@ records! {
     struct TransitionTrack { property: MotionProperty, spec: TransitionSpec, running: Option<RunningTransition> }
     #[derive()]
     struct AnimationPlayer {
-        animation: Arc<Animation>, elapsed: f64, sampled: Option<(f32, bool)>, markers: MarkerCursor,
+        animation: Arc<Animation>, elapsed: f64, sampled: Option<f32>, markers: MarkerCursor,
         base: SmallVec<[(MotionProperty, Sample); 4]>, material: Option<Box<MaterialPlayback>>,
         origin: (ChangeSource, SeatId), started: bool,
     }
@@ -71,6 +71,7 @@ records! {
     struct NodeMotion {
         transitions: SmallVec<[TransitionTrack; 2]>, player: Option<AnimationPlayer>,
         entrance: Option<EntranceAnimation>, exit: Option<Arc<Animation>>,
+        transitions_suspended: bool,
     }
     #[derive(Default)]
     pub(crate) struct MotionState {
@@ -287,26 +288,24 @@ impl RunningTransition {
 }
 
 impl TransitionTrack {
-    accessors! {
-        fn duration(&self, reduced: bool) -> f32 = match reduced {
-            false => self.spec.duration,
-            true if self.property.spatial() => 0.0,
-            true => self.spec.duration.min(0.1),
-        };
-    }
     fn retarget(&mut self, from: Sample, to: Sample, reduced: bool) -> bool {
+        if reduced {
+            self.running = None;
+            return false;
+        }
         let to = self.property.clamp(to);
         if self.running.is_some_and(|track| track.target() == to) {
             return true;
         }
-        let spring = !reduced && matches!(self.spec.curve, Curve::Spring { .. });
+        let spring = matches!(self.spec.curve, Curve::Spring { .. });
         self.running = if spring {
             match self.running {
                 Some(RunningTransition::Spring(mut states)) => {
                     for (state, target) in states.iter_mut().zip(to) {
                         state.target = target;
                     }
-                    Some(RunningTransition::Spring(states))
+                    (!states.into_iter().all(SpringState::settled))
+                        .then_some(RunningTransition::Spring(states))
                 }
                 _ if from != to => Some(RunningTransition::Spring(std::array::from_fn(|index| {
                     SpringState::new(from[index], to[index])
@@ -314,7 +313,7 @@ impl TransitionTrack {
                 _ => None,
             }
         } else {
-            (from != to && self.duration(reduced) > 0.0).then_some(RunningTransition::Timed {
+            (from != to).then_some(RunningTransition::Timed {
                 from,
                 to,
                 elapsed: 0.0,
@@ -323,21 +322,14 @@ impl TransitionTrack {
         self.running.is_some()
     }
     fn tick(&mut self, dt: f32, reduced: bool) -> Option<Sample> {
+        if reduced {
+            return self.running.take().map(RunningTransition::target);
+        }
         match self.running? {
             RunningTransition::Spring(mut states) => {
                 let Curve::Spring { response, damping } = self.spec.curve else {
                     return self.running.take().map(RunningTransition::target);
                 };
-                if reduced && self.property.spatial() {
-                    self.running = None;
-                    return Some(states.map(|state| state.target));
-                }
-                let response = if reduced {
-                    response.min(0.03)
-                } else {
-                    response
-                };
-                let damping = if reduced { 1.0 } else { damping };
                 for state in &mut states {
                     state.advance(dt, response, damping);
                 }
@@ -351,7 +343,7 @@ impl TransitionTrack {
             }
             RunningTransition::Timed { from, to, elapsed } => {
                 let elapsed = elapsed + dt;
-                let duration = self.duration(reduced);
+                let duration = self.spec.duration;
                 self.running =
                     (elapsed < duration).then_some(RunningTransition::Timed { from, to, elapsed });
                 Some(self.running.map_or(to, |_| {
@@ -376,6 +368,14 @@ impl Animation {
 }
 
 impl AnimationPlayer {
+    fn snaps(&self, reduced: bool) -> bool {
+        reduced && !self.animation.essential && self.animation.total().is_finite()
+    }
+
+    fn finished(&self, reduced: bool) -> bool {
+        self.elapsed >= self.animation.total() && (self.snaps(reduced) || !self.markers.pending())
+    }
+
     fn held(&self, reduced: bool) -> bool {
         self.animation.iterations == AnimationIterations::Infinite
             && reduced
@@ -438,7 +438,10 @@ impl AnimationPlayer {
     fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32, budget: &mut MarkerBudget) -> bool {
         let held = self.held(tree.motion.reduced);
         let total = self.animation.total();
-        if !held {
+        let snap = self.snaps(tree.motion.reduced);
+        if snap {
+            self.elapsed = total;
+        } else if !held {
             self.elapsed = (self.elapsed + f64::from(dt)).min(total);
         }
         let changed = self.sample(tree, id, held, self.elapsed >= total);
@@ -446,7 +449,7 @@ impl AnimationPlayer {
             self.started = true;
             self.event(tree, id, EventKind::AnimationStart);
         }
-        if self.started {
+        if self.started && !snap {
             self.animation.queue_markers(
                 tree,
                 id,
@@ -461,8 +464,6 @@ impl AnimationPlayer {
 
     fn sample(&mut self, tree: &mut UiTree, id: NodeId, held: bool, finished: bool) -> bool {
         let animation = &self.animation;
-        let reduced = tree.motion.reduced && !animation.essential;
-        let looping = animation.iterations == AnimationIterations::Infinite;
         let duration = f64::from(animation.duration);
         if finished
             && matches!(
@@ -501,14 +502,9 @@ impl AnimationPlayer {
             }
         };
         let mut busy = false;
-        if self.sampled.replace((at, reduced)) != Some((at, reduced)) {
+        if self.sampled.replace(at) != Some(at) {
             for track in &animation.tracks {
-                let progress = if reduced && !looping && track.property.spatial() {
-                    1.0
-                } else {
-                    at
-                };
-                if let Some(value) = track.sample(progress, animation.curve) {
+                if let Some(value) = track.sample(at, animation.curve) {
                     busy |= tree.apply_motion(id, track.property, value, false);
                 }
             }
@@ -538,7 +534,8 @@ impl MotionState {
             .transitions
             .iter_mut()
             .find(|track| track.property == prop);
-        let active = transition.is_some_and(|t| t.retarget(from, to, self.reduced));
+        let snap = self.reduced || node.transitions_suspended;
+        let active = transition.is_some_and(|t| t.retarget(from, to, snap));
         if active {
             self.active.insert(id);
         }
@@ -549,6 +546,7 @@ impl MotionState {
         id: NodeId,
         styles: &mut StyleColumns,
         new: &mut NodeStyle,
+        replace: bool,
     ) {
         new.opacity = finite(new.opacity).clamp(0.0, 1.0);
         self.retarget_all(
@@ -556,6 +554,7 @@ impl MotionState {
             |property| Some(property.retained(styles, id)?.read()),
             new,
             MotionProperty::style,
+            replace,
         );
     }
 
@@ -565,6 +564,7 @@ impl MotionState {
         mut old: impl FnMut(MotionProperty) -> Option<Sample>,
         new: &mut T,
         get: for<'a> fn(MotionProperty, &'a mut T) -> Option<Channel<'a>>,
+        replace: bool,
     ) {
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
@@ -572,13 +572,17 @@ impl MotionState {
         if let Some(player) = &mut node.player {
             for (property, base) in &mut player.base {
                 if let (Some(previous), Some(next)) = (old(*property), get(*property, new)) {
-                    *base = next.read();
+                    let target = next.read();
+                    if replace || target != previous {
+                        *base = target;
+                    }
                     if player.sampled.is_some() {
                         next.write(previous);
                     }
                 }
             }
         }
+        let snap = self.reduced || node.transitions_suspended;
         for transition in &mut node.transitions {
             let prop = transition.property;
             if node.player.as_ref().is_some_and(|player| {
@@ -586,17 +590,19 @@ impl MotionState {
             }) {
                 continue;
             }
-            if let (Some(old), Some(new)) = (old(prop), get(prop, new))
-                && transition.retarget(old, new.read(), self.reduced)
-            {
-                new.write(old);
-                self.active.insert(id);
+            if let (Some(previous), Some(next)) = (old(prop), get(prop, new)) {
+                // Partial edits carry the current sample for untouched channels.
+                let target = next.read();
+                if (replace || target != previous) && transition.retarget(previous, target, snap) {
+                    next.write(previous);
+                }
             }
         }
+        self.prune_idle(id);
     }
     accessors! {
         pub(crate) fn retarget_transform(&mut self, id: NodeId, mut old: Transform2d, new: &mut Transform2d) -> () =
-            self.retarget_all(id, |property| Some(property.transform(&mut old)?.read()), new, MotionProperty::transform);
+            self.retarget_all(id, |property| Some(property.transform(&mut old)?.read()), new, MotionProperty::transform, false);
         pub(crate) fn remove(&mut self, id: NodeId) -> () = {
             self.nodes.remove(&id); self.active.remove(&id); self.flips.remove(id);
         };
@@ -613,6 +619,7 @@ impl NodeMotion {
             && self.transitions.is_empty()
             && self.entrance.is_none()
             && self.exit.is_none()
+            && !self.transitions_suspended
     }
 }
 
@@ -663,15 +670,47 @@ impl UiTree {
         }
         for track in old {
             if let Some(running) = track.running {
-                if let MotionProperty::MaterialParam(param) = track.property {
-                    self.write_underlying_material_sample(id, param, running.target());
-                } else {
-                    self.apply_motion(id, track.property, running.target(), false);
-                }
+                self.write_transition_target(id, track.property, running.target());
             }
         }
         self.motion.prune_idle(id);
     }
+
+    /// Settles style transitions and applies subsequent targets immediately while suspended.
+    /// A widget can use this while its retained part is invisible.
+    pub fn set_transitions_suspended(&mut self, id: NodeId, suspended: bool) {
+        if self.kind(id).is_none() || !suspended && !self.motion.nodes.contains_key(&id) {
+            return;
+        }
+        let node = self.motion.nodes.entry(id).or_default();
+        if !update(&mut node.transitions_suspended, suspended) {
+            return;
+        }
+        let targets: SmallVec<[_; 2]> = node
+            .transitions
+            .iter_mut()
+            .filter_map(|track| Some((track.property, track.running.take()?.target())))
+            .collect();
+        for (property, target) in targets {
+            self.write_transition_target(id, property, target);
+        }
+        self.motion.prune_idle(id);
+    }
+
+    fn write_transition_target(&mut self, id: NodeId, property: MotionProperty, target: Sample) {
+        if let MotionProperty::MaterialParam(param) = property {
+            self.write_underlying_material_sample(id, param, target);
+        } else if !self
+            .motion
+            .nodes
+            .get_mut(&id)
+            .and_then(|node| node.player.as_mut())
+            .is_some_and(|player| player.owns_sample(property, target))
+        {
+            self.apply_motion(id, property, target, false);
+        }
+    }
+
     pub fn set_animation(&mut self, id: NodeId, animation: Option<Animation>) {
         let (source_kind, seat) = self.cue_origin();
         self.set_animation_for_seat(id, animation, source_kind, seat);
@@ -795,7 +834,7 @@ impl UiTree {
         id: NodeId,
         animation: Arc<Animation>,
         origin: (ChangeSource, SeatId),
-    ) {
+    ) -> bool {
         let elapsed = -f64::from(animation.delay);
         let mut player = AnimationPlayer {
             markers: MarkerCursor::new(elapsed, animation.duration),
@@ -808,12 +847,21 @@ impl UiTree {
             started: false,
         };
         player.activate(self, id);
-        self.motion
-            .nodes
-            .get_mut(&id)
-            .expect("registered animation")
-            .player = Some(player);
+        let running = !player.finished(self.motion.reduced);
+        if running {
+            self.motion
+                .nodes
+                .get_mut(&id)
+                .expect("registered animation")
+                .player = Some(player);
+        } else {
+            if self.pseudo_state(id).contains(crate::PseudoState::EXITING) {
+                player.restore(self, id);
+            }
+            player.event(self, id, EventKind::AnimationEnd);
+        }
         self.motion.prune_idle(id);
+        running
     }
 
     fn cancel_animation_player(&mut self, id: NodeId) {
@@ -861,7 +909,7 @@ impl UiTree {
         self.motion.prune_idle(id);
     }
 
-    /// Retires input and starts the configured exit while retaining the node for paint.
+    /// Runs the configured exit, returning true while the node must be retained for paint.
     #[must_use]
     pub fn start_exit(&mut self, id: NodeId) -> bool {
         let (source_kind, seat) = self.cue_origin();
@@ -886,15 +934,15 @@ impl UiTree {
         else {
             return false;
         };
-        if !exit.essential && self.reduced_motion() {
-            return false;
-        }
         let mut animation = (**exit).clone();
         animation.fill = AnimationFill::Forwards;
         self.cancel_animation_player(id);
         self.set_pseudo_state(id, crate::PseudoState::EXITING, true);
-        self.play_animation(id, Arc::new(animation), (source_kind, seat));
-        true
+        let running = self.play_animation(id, Arc::new(animation), (source_kind, seat));
+        if !running {
+            self.set_pseudo_state(id, crate::PseudoState::EXITING, false);
+        }
+        running
     }
 
     pub fn cancel_exit(&mut self, id: NodeId) {
@@ -939,7 +987,7 @@ impl UiTree {
             }
             if let Some(player) = &mut node.player {
                 busy |= player.tick(self, id, dt, &mut budget);
-                if player.elapsed >= player.animation.total() && !player.markers.pending() {
+                if player.finished(reduced) {
                     if self.pseudo_state(id).contains(crate::PseudoState::EXITING)
                         && self.layers().contains(id)
                     {

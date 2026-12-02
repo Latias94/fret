@@ -1,0 +1,64 @@
+style ".app-segments" { min-width 0; flex-direction column; gap $space.xs; }
+style ".app-segments-track" {
+    align-self start
+    max-width "100%"
+    padding $space.xs
+    gap $space.xs
+    bg $surface.input
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+}
+style ".app-segments-item" {
+    min-width 0
+    min-height 28
+    flex-grow 1
+    align-items center
+    justify-content center
+    padding-start $space.md
+    padding-end $space.md
+    bg "{alpha($surface.raised, 0)}"
+    radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease-out
+}
+style ".app-segments-item:hover" { bg $surface.elevated; }
+style ".app-segments-item:selected" {
+    bg $accent.subtle
+    rim-color $rim.highlight
+    shadow-color $shadow.overlay
+    shadow-blur 3
+    shadow-offset-y 1
+}
+style ".app-segments-item:active" { bg $surface.raised; transition bg "0ms" linear; }
+style ".app-segments-item:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".app-segments-item:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
+style ".app-segments-caption" {
+    min-width 0
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+    text-overflow ellipsis
+    wrap #false
+    pointer-filter ignore-tree
+}
+style ".app-segments-caption:disabled" { color $text.disabled; }
+
+export template SegmentedControl {
+    param items: list
+    param selected
+    param label: string = "View"
+    param disabled: bool = #false
+
+    tabs id=segmented-control part=root class=app-segments orientation=horizontal activation=automatic \
+        bind:value="{selected}" disabled="{disabled}" ...rest {
+        box id=segment-track part=strip class=app-segments-track aria-label="{label}" {
+            for id=segments item=item in="{items}" key=id {
+                box id=segment part=tab class=app-segments-item item-key="{item.id}" disabled="{item.disabled == true}" labelled-by="#segment-caption" {
+                    text id=segment-caption part=label class=app-segments-caption value="{item.label}"
+                }
+            }
+        }
+    }
+}

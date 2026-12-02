@@ -1,3 +1,5 @@
+import "@fret-ui/icons/index.fret" as=icons
+
 style ".studio-inspector-section" {
     width "100%"
     flex-direction "column"
@@ -25,33 +27,62 @@ export style ".studio-panel-title" {
     wrap #false
     text-overflow ellipsis
 }
-style ".studio-inspector-toggle" {
+style ".studio-inspector-disclosure" {
     width 0
     height "100%"
     flex-grow 1
     align-items center
     gap $space.sm
     radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease-out
 }
-style ".studio-inspector-toggle:hover" { bg $surface.hover; }
-style ".studio-inspector-toggle:active" { bg $surface.pressed; }
-style ".studio-inspector-toggle:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-inspector-disclosure:hover" { bg $surface.hover; }
+style ".studio-inspector-disclosure:active" { bg $surface.pressed; }
+style ".studio-inspector-disclosure:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+style ".studio-inspector-disclosure:disabled" { bg $surface.elevated; cursor auto; }
+style ".studio-inspector-chevron" {
+    color $text.secondary
+    // A 50ms undamped period settles the full quarter-turn in about 120ms.
+    transition rotation "120ms" spring 0.05 1
+}
+style ".studio-inspector-chevron:disabled" { color $text.disabled; }
+style ".studio-inspector-label:disabled" { color $text.disabled; }
+
+template "StudioInspectorDisclosure" {
+    param label
+    param expanded
+
+    button id=toggle part=toggle class=studio-inspector-disclosure aria-label="{label}" \
+        aria-expanded="{expanded == true}" cue-click="@fret-ui/studio/cues/click" haptic=light {
+        icon id=disclosure path=$icons::icon.chevron-right class=studio-inspector-chevron width=16 height=16 flex-shrink=0 \
+            stroke-width=2.25 stroke-linecap=round stroke-linejoin=round \
+            rotation="{expanded == true ? 1.570796 : 0}" pointer-filter=ignore-tree
+        text id=title part=title class="studio-panel-title studio-inspector-label" value="{label}" pointer-filter=ignore-tree
+        on click {
+            set "expanded" "{expanded != true}"
+        }
+    }
+}
 
 export template "InspectorSection" {
     param label "Inspector"
-    param expanded
+    // Pass a writable boolean path to control expansion from the host.
+    param expanded #null
+    param default_expanded: bool = #true
+    state local_expanded: bool = "{default_expanded}"
 
     box id=section part=section class=studio-inspector-section ...rest {
         box id=header part=header class=studio-panel-header {
-            toggle id=toggle part=toggle class=studio-inspector-toggle role=checkbox aria-label="Show {label}" \
-                bind:checked="{expanded}" cue-click="@fret-ui/studio/cues/click" haptic=light {
-                icon "M9 18l6-6-6-6" id=disclosure stroke-width=2 width=16 height=16 flex-shrink=0 \
-                    rotation="{expanded ? 1.570796 : 0}" color=$text.secondary pointer-filter=ignore-tree
-                text id=title part=title class=studio-panel-title value="{label}" pointer-filter=ignore-tree
+            if "{expanded != null}" id=controlled-disclosure {
+                use "StudioInspectorDisclosure" id=section-disclosure label="{label}" expanded="{expanded}"
+            }
+            else id=local-disclosure {
+                use "StudioInspectorDisclosure" id=section-disclosure label="{label}" expanded="{local_expanded}"
             }
             slot tools id=slot-tools
         }
-        box id=body part=body display="{expanded ? 'flex' : 'none'}" flex-direction=column {
+        box id=body part=body display="{(expanded ?? local_expanded) == true ? 'flex' : 'none'}" flex-direction=column {
             slot default id=slot-default
         }
     }

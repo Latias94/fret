@@ -24,10 +24,12 @@ pub(super) fn run(
     deny_warnings: bool,
     schema_output: Option<Option<PathBuf>>,
 ) -> CliResult<bool> {
-    let (files, path) = sources.resolve(input)?;
+    let (mut files, path) = sources.resolve(input)?;
     let project = !package_path(&path) && path.is_dir();
     let paths = if project {
-        source_files(&files.project_directory(&path)?)?
+        let directory = files.project_directory(&path)?;
+        files.mount_builtin_registry(&directory)?;
+        source_files(&directory)?
     } else {
         vec![path]
     };

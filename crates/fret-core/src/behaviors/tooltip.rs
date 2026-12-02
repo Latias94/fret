@@ -319,19 +319,25 @@ impl UiTree {
         if !self.window_has_focus(root) {
             return None;
         }
-        self.focused_seats().find_map(|(seat, anchor)| {
-            (self.focus_surface(seat) == Some(root)
-                && self.focus_visible_for_seat(seat)
-                && self.has_tooltip(anchor)
-                && self.can_interact_for_seat(root, seat, anchor, Interaction::Focus)
-                && self.visible_anchor_bounds(root, anchor).is_some())
+        self.focused_seats().find_map(|(seat, focus)| {
+            if self.focus_surface(seat) != Some(root) || !self.focus_visible_for_seat(seat) {
+                return None;
+            }
+            let anchor = self.tooltip_anchor_for_focus(focus)?;
+            (self.can_interact_for_seat(root, seat, focus, Interaction::Focus)
+                && self.visible_anchor_bounds(root, focus).is_some()
+                && (anchor == focus || self.visible_anchor_bounds(root, anchor).is_some()))
             .then_some(anchor)
         })
     }
 
+    fn tooltip_anchor_for_focus(&self, focus: NodeId) -> Option<NodeId> {
+        self.ancestors(focus).find(|&id| self.has_tooltip(id))
+    }
+
     fn tooltip_focus_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.focused_seats()
-            .filter(|&(seat, anchor)| self.focus_visible_for_seat(seat) && self.has_tooltip(anchor))
+            .filter(|&(seat, _)| self.focus_visible_for_seat(seat))
             .filter_map(|(seat, _)| self.focus_surface(seat))
     }
 
@@ -480,9 +486,9 @@ impl UiTree {
                 _ => None,
             })
             .or(surface.suppressed_hover);
-        let suppressed_focus = self
-            .tooltip_focus_candidate(root)
-            .filter(|&anchor| Some(anchor) != new_focus);
+        let suppressed_focus = self.tooltip_focus_candidate(root).filter(|&anchor| {
+            Some(anchor) != new_focus.and_then(|id| self.tooltip_anchor_for_focus(id))
+        });
         if let Some(shown) = surface.shown {
             self.close_tooltip(root, shown);
         }

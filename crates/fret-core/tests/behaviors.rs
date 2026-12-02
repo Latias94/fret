@@ -1,8 +1,8 @@
 use fret_core::behaviors::{
-    Animation, AnimationIterations, Curve, FocusCause, FocusDirection, FocusRecovery, FocusScope,
-    FocusStep, KeyframeTrack, MotionProperty, NavNeighbors, NavTarget, Placement, PlacementSide,
-    RovingFocus, SelectionMode, SelectionModel, SelectionOp, SpringState, TransitionSpec,
-    compute_placement,
+    Animation, AnimationFill, AnimationIterations, Curve, FocusCause, FocusDirection,
+    FocusRecovery, FocusScope, FocusStep, KeyframeTrack, MotionProperty, NavNeighbors, NavTarget,
+    Placement, PlacementSide, RovingFocus, SelectionMode, SelectionModel, SelectionOp, SpringState,
+    TransitionSpec, compute_placement,
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{Display, Overflow};
@@ -209,8 +209,8 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
     assert!((tree.transform(node).unwrap().translate[0] - 1.2).abs() < 1e-6);
     tree.set_reduced_motion(true);
     assert_eq!(tree.transform(node).unwrap().translate[0], 12.0);
-    assert!(tree.tick_animations(0.05));
     assert_eq!(tree.style(node).unwrap().opacity, 0.0);
+    assert!(!tree.has_active_animations());
     assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT | DirtyFlags::HIT);
     assert!(!tree.tick_animations(0.1));
     assert!(!tree.has_active_animations());
@@ -523,6 +523,71 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
 }
 
 #[test]
+fn escape_dismisses_a_layer_with_a_synchronous_exit() {
+    use std::sync::Arc;
+
+    use fret_core::{
+        ActionId, ChangeSource, EventKind, UiAction,
+        behaviors::{Layer, LayerKind},
+    };
+
+    for (delay, reduced) in [(0.0, true), (-0.1, false)] {
+        let mut tree = UiTree::new();
+        tree.set_reduced_motion(reduced);
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let trigger = child(&mut tree, surface, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let layer = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let option = child(&mut tree, layer, Rect::new(0.0, 24.0, 20.0, 20.0));
+        let end = ActionId(1);
+        tree.set_event_actions(layer, &[(EventKind::AnimationEnd, end)]);
+        tree.set_exit_animation(
+            layer,
+            Some(Arc::new(Animation {
+                duration: 0.1,
+                delay,
+                tracks: vec![
+                    KeyframeTrack::new(
+                        MotionProperty::Opacity,
+                        vec![(0.0, UiValue::F64(1.0)), (1.0, UiValue::F64(0.0))],
+                    )
+                    .unwrap(),
+                ],
+                ..Default::default()
+            })),
+        );
+        assert!(tree.set_focus_in(surface, trigger));
+        tree.open_layer(
+            surface,
+            Layer::new(layer, LayerKind::Popover).with(|layer| {
+                layer.dismiss_on_escape = true;
+                layer.initial_focus = Some(option);
+            }),
+        )
+        .unwrap();
+        assert_eq!(tree.focused(), Some(option));
+        assert!(
+            tree.dispatch(
+                surface,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+                    repeat: false,
+                },
+                Default::default()
+            )
+            .consumed
+        );
+        assert!(!tree.layers().contains(layer));
+        assert_eq!(tree.focused(), Some(trigger));
+        assert!(!tree.pseudo_state(layer).contains(PseudoState::EXITING));
+        assert_eq!(tree.style(layer).unwrap().opacity, 1.0);
+        let _ = tree.tick_animations(1.0);
+        assert!(matches!(tree.pending_actions(), [UiAction::Trigger {
+            source: node, action, source_kind: ChangeSource::Keyboard, ..
+        }] if *node == layer && *action == end));
+    }
+}
+
+#[test]
 fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_tracks() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
@@ -553,6 +618,7 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
         root,
         Some(Animation {
             duration: 2.0,
+            fill: AnimationFill::Forwards,
             tracks: vec![
                 KeyframeTrack::new(
                     MotionProperty::TranslateX,
@@ -568,6 +634,68 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
     assert_eq!(tree.hit_test(root, [40.0, 5.0]), Some(root));
     tree.set_reduced_motion(true);
     assert_eq!(tree.visual_bounds(root).unwrap().x, 60.0);
+}
+
+#[test]
+fn partial_style_edits_leave_motion_targets_and_keyframe_bases_intact() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_transitions(
+        node,
+        &[(
+            MotionProperty::Opacity,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    tree.node_mut(node).unwrap().set_opacity(0.0).unwrap();
+    tree.node_mut(node)
+        .unwrap()
+        .edit_style(|style| style.flex_grow = 1.0)
+        .unwrap();
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.75);
+
+    tree.set_transitions(node, &[]);
+    tree.set_animation(
+        node,
+        Some(Animation {
+            duration: 1.0,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(0.5)), (1.0, UiValue::F64(0.9))],
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        }),
+    );
+    let sample = tree.style(node).unwrap();
+    assert_eq!(sample.opacity, 0.5);
+    tree.node_mut(node)
+        .unwrap()
+        .edit_style(|style| style.flex_grow = 2.0)
+        .unwrap();
+    let _ = tree.tick_animations(1.0);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.0);
+
+    tree.set_animation(
+        node,
+        Some(Animation {
+            duration: 1.0,
+            tracks: vec![
+                KeyframeTrack::new(MotionProperty::Opacity, vec![(0.0, UiValue::F64(0.5))])
+                    .unwrap(),
+            ],
+            ..Default::default()
+        }),
+    );
+    tree.node_mut(node).unwrap().set_style(sample).unwrap();
+    let _ = tree.tick_animations(1.0);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.5);
 }
 
 #[test]

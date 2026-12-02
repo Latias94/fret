@@ -226,6 +226,7 @@ records! {
     pub struct TextEditConfig {
         pub multiline: bool,
         pub submit_on_primary_enter: bool,
+        pub clear_on_escape: bool,
         pub mask: char,
     }
     #[derive()]
@@ -246,6 +247,7 @@ impl Default for TextEditConfig {
         Self {
             multiline: false,
             submit_on_primary_enter: false,
+            clear_on_escape: false,
             mask: '●',
         }
     }

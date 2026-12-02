@@ -6,6 +6,7 @@ use crate::EventKind;
 use crate::{
     NodeId, UiTree,
     behaviors::{Interaction, LayerKind},
+    semantics::SemanticsRole,
     tree::accessors,
 };
 
@@ -221,6 +222,29 @@ impl UiTree {
                         || self.is_text_input(id)
                         || stroke.primary_letter_for(self.shortcut_platform(), b'a')
                 });
+                // A combobox's single-line search hands vertical arrows to its results.
+                if let Arrow(direction @ (NavDirection::Up | NavDirection::Down)) = stroke.key
+                    && stroke.modifiers == Default::default()
+                    && let Some(from) = owns_text_key.filter(|&id| {
+                        self.text_edit(id)
+                            .and_then(|edit| edit.config())
+                            .is_some_and(|config| !config.multiline)
+                    })
+                    && let Some(popup) = scope.filter(|&id| {
+                        self.layers().layer(id).is_some_and(|layer| {
+                            layer.kind == LayerKind::Popover
+                                && layer
+                                    .anchor
+                                    .and_then(|id| self.authored_semantics(id))
+                                    .is_some_and(|sem| sem.role == SemanticsRole::ComboBox)
+                        })
+                    })
+                    && self.focus_list_option(root, seat, popup, from, direction)
+                {
+                    self.input.navigation = Some(direction);
+                    self.reset_key_chord();
+                    return InputResponse::routed(self.focused_for_seat(seat), true);
+                }
                 if editing.is_some_and(|id| self.edit_history_key(root, id, &stroke)) {
                     self.reset_key_chord();
                     return InputResponse::routed(target, true);
