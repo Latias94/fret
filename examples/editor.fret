@@ -40,23 +40,27 @@ style ".toolbar" {
 style ".spacer" { flex-grow 1; width 0; }
 style ".button" {
     height $control.height
+    align-items center
+    justify-content center
     bg $surface.raised
     color $text.primary
     border-width 1
-    border-color $border.default
+    border-color $border.subtle
     radius $radius.sm
     padding-start $space.lg
     padding-end $space.lg
     font-size $font.size-sm
     wrap #false
     cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
-style ".button:hover" { bg $surface.hover; border-color $border.strong; }
-style ".button:active" { bg $surface.pressed; }
+style ".button:hover" { bg $surface.hover; border-color $border.default; }
+style ".button:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".fill" { height 0; min-height 0; flex-grow 1; }
 style ".panel" { width "100%"; height "100%"; min-width 0; flex-direction column; bg $surface.raised; }
-style ".scene-view" { bg $surface.input; }
+style ".scene-view" { bg "#182129"; }
 style ".curve-layer" {
     position absolute
     inset-start 20
@@ -144,7 +148,7 @@ template "EditorWorkspace" {
                                     }
                                 }
                             }
-                            scroll_view id=inspector_scroll class=fill {
+                            scroll_view id=inspector_scroll class=fill overscroll-behavior=contain {
                                 host_slot id=inspector_fields flex-direction=column width="100%" \
                                     on-context-menu="editor.context" arg=properties
                             }

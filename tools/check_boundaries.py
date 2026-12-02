@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Enforce Fret crate layering, dependency boundaries, and WGSL shader cap.
+"""Enforce Fret crate layering, hostless dependency boundaries, and WGSL shader cap.
 
-Per-crate LOC targets and ADR counts are reported as advisory growth indicators so
-correctness and readability are never sacrificed to arbitrary line-count golf.
+New workspace crates are welcome whenever a subsystem justifies clean isolation:
+register each new crate's allowed internal dependencies and forbidden external
+dependencies below so hostless layering stays strictly unidirectional.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -46,31 +46,7 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 
 ALLOWED_EXTERNAL_DEPS = {"fret-a11y": {"accesskit"}}
 
-LOC_BUDGETS: dict[str, int] = {
-    "fret-render": 2_000,
-    "fret-core": 6_000,
-    "fret-data": 5_000,
-    "fret-wgpu": 6_000,
-    "fret-widgets": 5_000,
-    "fret-a11y": 2_000,
-    "fret-host": 3_500,
-}
-
 MAX_WGSL_FILES = 5
-MAX_ADR_FILES = 12
-
-
-def count_rust_loc(crate_dir: Path) -> int:
-    total = 0
-    src_dir = crate_dir / "src"
-    if not src_dir.exists():
-        return 0
-    for root, _, files in os.walk(src_dir):
-        for name in files:
-            if name.endswith(".rs"):
-                with open(Path(root) / name, "rb") as fp:
-                    total += sum(1 for _ in fp)
-    return total
 
 
 def main() -> int:
@@ -86,19 +62,23 @@ def main() -> int:
 
     unknown = sorted(set(packages) - set(ALLOWED_INTERNAL_DEPS))
     if unknown:
-        errors.append(f"Unexpected workspace crates outside 7-crate topology: {unknown}")
+        errors.append(
+            f"Unregistered workspace crate(s): {unknown}. "
+            "Register each new crate in ALLOWED_INTERNAL_DEPS and FORBIDDEN_EXTERNAL_DEPS "
+            "in tools/check_boundaries.py."
+        )
 
     missing = sorted(set(ALLOWED_INTERNAL_DEPS) - set(packages))
     if missing:
-        errors.append(f"Missing core crates: {missing}")
+        errors.append(f"Registered crate(s) missing from workspace: {missing}")
 
-    total_loc = 0
-    print("Fret Boundary & Budget Report:")
+    print("Fret Layering & Boundary Report:")
     for name in sorted(ALLOWED_INTERNAL_DEPS):
         pkg = packages.get(name)
         if not pkg:
             continue
 
+        error_count = len(errors)
         normal_deps = {
             dep["name"]
             for dep in pkg["dependencies"]
@@ -119,35 +99,16 @@ def main() -> int:
                 f"{name}: forbidden external dependencies {sorted(disallowed_external)}"
             )
 
-        crate_dir = Path(pkg["manifest_path"]).parent
-        loc = count_rust_loc(crate_dir)
-        total_loc += loc
-        budget = LOC_BUDGETS[name]
-        if loc > budget:
-            status = "OVER TARGET (ADVISORY)"
-        else:
-            status = "NEAR TARGET" if loc * 10 > budget * 9 else "OK"
-        print(f"  {name:14s}  {loc:5d} / {budget:5d} LOC  [{status}]")
-
-    print(f"  {'TOTAL':14s}  {total_loc:5d} / {sum(LOC_BUDGETS.values()):5d} LOC")
+        status = "OK" if len(errors) == error_count else "FAILED"
+        print(f"  {name:16s}  [{status}]")
 
     # Enforce built-in WGSL file cap in fret-wgpu
     wgsl_files = list((ROOT / "crates" / "fret-wgpu").rglob("*.wgsl"))
-    print(f"  {'WGSL shaders':14s}  {len(wgsl_files):5d} / {MAX_WGSL_FILES:5d} files")
+    print(f"  {'WGSL shaders':16s}  {len(wgsl_files):2d} / {MAX_WGSL_FILES} files")
     if len(wgsl_files) > MAX_WGSL_FILES:
         errors.append(
             f"fret-wgpu has {len(wgsl_files)} .wgsl files (cap is {MAX_WGSL_FILES})"
         )
-
-    # Report ADR count (advisory only so independent decisions are never crammed together)
-    adr_dir = ROOT / "docs" / "adr"
-    adr_files = (
-        [p for p in adr_dir.glob("*.md") if p.name.lower() != "readme.md"]
-        if adr_dir.exists()
-        else []
-    )
-    adr_status = "NOTE: CONSIDER CONSOLIDATING" if len(adr_files) > MAX_ADR_FILES else "OK"
-    print(f"  {'ADRs':14s}  {len(adr_files):5d} / {MAX_ADR_FILES:5d} files  [{adr_status}]")
 
     if errors:
         print("\nBoundary checks FAILED:", file=sys.stderr)
@@ -155,7 +116,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("\nAll Fret layering and budget checks passed.")
+    print("\nAll Fret layering and boundary checks passed.")
     return 0
 
 

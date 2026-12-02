@@ -218,7 +218,7 @@ impl TextShaper {
             .map_while(Result::ok)
             .collect();
         // Fontique tries every family in a generic before consulting script fallbacks.
-        let slot = families
+        let general_slot = families
             .iter()
             .position(|name| {
                 matches!(
@@ -231,11 +231,25 @@ impl TextShaper {
                 )
             })
             .unwrap_or(families.len());
-        families.insert_many(slot, general.iter().map(|name| FontFamilyName::named(name)));
+        families.insert_many(
+            general_slot,
+            general.iter().map(|name| FontFamilyName::named(name)),
+        );
         builder.push_default(StyleProperty::FontFamily(families.as_slice().into()));
         if !regional.is_empty() {
+            let regional_slot = families[..general_slot]
+                .iter()
+                .position(|name| {
+                    matches!(
+                        name,
+                        FontFamilyName::Generic(
+                            GenericFamily::UiMonospace | GenericFamily::Monospace
+                        )
+                    )
+                })
+                .unwrap_or(general_slot);
             families.insert_many(
-                slot,
+                regional_slot,
                 regional.iter().map(|name| FontFamilyName::named(name)),
             );
             apply_regional_families(&mut builder, text, &families);

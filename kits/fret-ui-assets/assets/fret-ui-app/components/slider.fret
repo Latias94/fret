@@ -3,8 +3,14 @@ import "field.fret"
 style ".app-slider" { width "100%"; height $control.height; align-items center; cursor pointer; }
 style ".app-slider.vertical" { height 120; min-height 120; flex-direction column; }
 style ".app-slider:disabled" { cursor auto; }
-style ".app-slider-track" { width "100%"; height 6; radius $radius.pill; bg $accent.subtle; hit-slop 6; }
-style ".app-slider-track.vertical" { width 6; height "100%"; }
+style ".app-slider-track" {
+    width "100%"
+    height 5
+    radius $radius.pill
+    bg $slider.track
+    hit-slop 8
+}
+style ".app-slider-track.vertical" { width 5; height "100%"; }
 style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primary; pointer-filter ignore-tree; }
 style ".app-slider-fill.vertical" { width "100%"; }
 style ".app-slider-fill:disabled" { bg $text.disabled; }
@@ -15,12 +21,20 @@ style ".app-slider-thumb" {
     bg $surface.overlay
     border-width 1
     border-color $border.strong
+    shadow-color $shadow.overlay
+    shadow-blur 4
+    shadow-offset-y 1
     cursor pointer
     transition bg "80ms" ease
     transition border-color "80ms" ease
 }
-style ".app-slider-thumb:hover" { bg $accent.subtle; border-color $border.focus; }
-style ".app-slider-thumb:active" { bg $accent.primary; border-color $accent.primary; }
+style ".app-slider-thumb:hover" { bg $accent.subtle; }
+style ".app-slider-thumb:active" {
+    bg $accent.primary
+    border-color $accent.primary
+    transition bg "0ms" linear
+    transition border-color "0ms" linear
+}
 style ".app-slider-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".app-slider-thumb:disabled" { bg $surface.elevated; border-color $border.default; cursor auto; }
 

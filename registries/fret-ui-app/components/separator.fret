@@ -10,7 +10,7 @@ style ".app-separator-line" { height 1; flex-grow 1; bg $border.subtle; }
 style ".app-separator-line.vertical" { width 1; height 0; }
 style ".app-separator-label" {
     flex-shrink 0
-    color $text.muted
+    color $text.secondary
     font-family $font.ui
     font-size $font.size-sm
     font-weight 500

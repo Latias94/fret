@@ -1,22 +1,31 @@
 style ".app-field" { width "100%"; flex-direction column; gap $space.xs; pointer-filter ignore-self; }
 style ".app-field-label" { color $text.primary; font-family $font.ui; font-size $font.size-sm; font-weight 500; }
-style ".app-field-hint" { color $text.muted; font-family $font.ui; font-size $font.size-sm; }
+style ".app-field-hint" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
 style ".app-field-hint.invalid" { color $status.danger; }
 export style ".app-input-group" {
     width "100%"
     height $control.height
     align-items center
-    padding-start $space.sm
+    padding-start $space.md
     padding-end $space.sm
     gap $space.xs
     bg $surface.input
     border-width 1
     border-color $border.default
-    rim-color $rim.highlight
     radius $radius.md
+    clip-children #true
+    transition border-color "80ms" ease-out
 }
-export style ".app-input-group:focus-visible-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-export style ".app-input-group.invalid" { border-color $status.danger; }
+export style ".app-input-group:hover" { border-color $border.strong; }
+export style ".app-input-group:focus-visible-within" {
+    border-color $border.focus
+    ring-width 2
+    ring-offset 1
+    ring-color $border.focus
+}
+export style ".app-input-group.invalid" { border-color $status.danger; transition border-color "0ms" linear; }
+export style ".app-input-group.invalid:hover" { border-color $status.danger; transition border-color "0ms" linear; }
+export style ".app-input-group.invalid:focus-visible-within" { border-color $status.danger; transition border-color "0ms" linear; }
 style ".app-field-control" {
     width 0
     height "100%"
@@ -26,6 +35,7 @@ style ".app-field-control" {
     font-family $font.ui
     font-size $font.size-md
     wrap #false
+    clip-children #true
 }
 style ".app-field-control.numeric" { font-variant-numeric tabular; }
 style ".app-number-step" {
@@ -36,9 +46,10 @@ style ".app-number-step" {
     justify-content center
     color $text.secondary
     radius $radius.sm
+    transition bg "80ms" ease-out
 }
-style ".app-number-step:hover" { bg $surface.elevated; }
-style ".app-number-step:active" { bg $accent.subtle; }
+style ".app-number-step:hover" { bg $surface.elevated; cursor pointer; }
+style ".app-number-step:active" { bg $accent.subtle; transition bg "0ms" linear; }
 style ".app-number-step:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
 export template Field {

@@ -15,7 +15,6 @@ style ".app-data-table" {
     bg $surface.raised
     border-width 1
     border-color $border.subtle
-    rim-color $rim.highlight
     radius $radius.lg
 }
 
@@ -32,6 +31,7 @@ style ".app-data-table-viewport" {
     flex-direction "column"
     flex-shrink 0
     clip-children #true
+    overscroll-behavior contain
     bg $surface.base
 }
 

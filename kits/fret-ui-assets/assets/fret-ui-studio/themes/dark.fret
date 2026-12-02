@@ -1,11 +1,11 @@
 tokens {
-    surface.base "#171a1f"
-    surface.raised "#1d2128"
-    surface.elevated "#252b34"
-    surface.overlay "#282f39"
-    surface.input "#14171b"
-    surface.hover "#2a323c"
-    surface.pressed "#34404b"
+    surface.base "#15181e"
+    surface.raised "#1c2028"
+    surface.elevated "#232833"
+    surface.overlay "#262c38"
+    surface.input "#12151a"
+    surface.hover "#2b3240"
+    surface.pressed "#343d4e"
     text.primary "#e6eaf0"
     text.secondary "#a4adb9"
     text.muted "#8c96a5"
@@ -15,23 +15,24 @@ tokens {
     accent.hover "#78b8ff"
     accent.active "#3e87e1"
     accent.subtle "#253b59"
-    border.subtle "#ffffff14"
-    border.default "#ffffff2b"
-    border.strong "#ffffff3d"
-    border.focus "#78b8ff"
-    rim.highlight "#ffffff12"
+    scrub.fill "#4c9aff3d"
+    border.subtle "#ffffff12"
+    border.default "#ffffff24"
+    border.strong "#ffffff44"
+    border.focus "#60a5fa"
+    rim.highlight "#ffffff0e"
     shadow.overlay "#00000099"
     status.info "#87b5ec"
     status.success "#91c99a"
     status.warning "#e4bf7b"
     status.danger "#f08f95"
     status.info-tint "#253b59"
-    status.success-tint "#91c99a24"
-    status.warning-tint "#e4bf7b24"
-    status.danger-tint "#f08f9524"
-    axis.x "#e89797"
-    axis.y "#a2d09c"
-    axis.z "#96baed"
+    status.success-tint "#91c99a16"
+    status.warning-tint "#e4bf7b16"
+    status.danger-tint "#f08f950e"
+    axis.x "#ef7676"
+    axis.y "#6fd078"
+    axis.z "#63a8fa"
     control.height 28
     space.xs 2
     space.sm 4
@@ -42,8 +43,8 @@ tokens {
     radius.md 4
     radius.lg 6
     radius.pill 999
-    font.ui "sans-serif"
-    font.mono "monospace"
+    font.ui "system-ui, sans-serif"
+    font.mono "ui-monospace, monospace"
     font.size-sm 12
     font.size-md 13
     font.size-lg 16

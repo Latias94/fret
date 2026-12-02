@@ -6,7 +6,7 @@ style ".studio-color-panel" {
     flex-direction column
     align-items start
     gap $space.lg
-    bg $surface.elevated
+    bg $surface.overlay
     border-width 1
     border-color $border.default
     rim-color $rim.highlight
@@ -30,14 +30,24 @@ style ".studio-color-cursor" {
 }
 // The 234 px track places the 30-degree sample at a pixel center at 1x.
 style ".studio-color-hue-track" { width 234; height 8; flex-shrink 0; radius $radius.pill; clip-children #true; bg $surface.input; }
-style ".studio-color-hue-thumb" { width 14; height 14; radius $radius.pill; bg $surface.elevated; border-width 1; border-color $border.strong; }
+style ".studio-color-hue-thumb" {
+    width 14
+    height 14
+    radius $radius.pill
+    bg $surface.elevated
+    border-width 1
+    border-color $border.strong
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
+}
 style ".studio-color-hue-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-color-hue-thumb:hover" { border-color $accent.primary; }
-style ".studio-color-hue-thumb:active" { bg $surface.pressed; }
+style ".studio-color-hue-thumb:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".studio-color-hue-thumb:disabled" { border-color $border.subtle; }
 style ".studio-color-label" { font-family $font.ui; font-size $font.size-sm; color $text.secondary; }
 style ".studio-color-hex" {
     width 0
+    min-width 0
     flex-grow 1
     height 24
     padding-start $space.md
@@ -50,6 +60,7 @@ style ".studio-color-hex" {
     font-size $font.size-sm
     font-variant-numeric tabular
     text-direction ltr
+    vertical-align center
     color $text.primary
 }
 style ".studio-color-hex:hover" { border-color $border.strong; }
@@ -114,13 +125,13 @@ export template ColorPickerPopover {
             }
             box width=239 gap=$space.sm {
                 use ScrubNumber id=color-picker-r target="{r}" label=R accessible_name="sRGB red" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" width=56
+                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
                 use ScrubNumber id=color-picker-g target="{g}" label=G accessible_name="sRGB green" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" width=56
+                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
                 use ScrubNumber id=color-picker-b target="{b}" label=B accessible_name="sRGB blue" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" width=56
+                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
                 use ScrubNumber id=color-picker-a target="{a}" label=A accessible_name="Alpha" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only || !has_alpha}" \
+                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only || !has_alpha}" compact=#true \
                     display="{has_alpha ? 'flex' : 'none'}" width=56
             }
             box width=239 gap=$space.lg align-items=center {

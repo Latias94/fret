@@ -50,7 +50,7 @@ use thiserror::Error;
 use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use self::driver::{Driver, MouseDrag};
+use self::driver::{Driver, MouseDrag, MouseMotionBatch};
 use self::gpu::GpuOwnership;
 use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
@@ -205,14 +205,23 @@ impl HostedSurface {
     pub fn layout_with_app(
         &mut self,
         surface: SurfaceId,
+        input: SurfaceFrameInput,
+        app: &mut impl HostApp,
+    ) {
+        self.solve_layout_with_app(surface, input, app);
+        if self.widgets.sync_layout(&mut self.tree) {
+            self.solve_layout_with_app(surface, input, app);
+        }
+    }
+
+    fn solve_layout_with_app(
+        &mut self,
+        surface: SurfaceId,
         mut input: SurfaceFrameInput,
         app: &mut impl HostApp,
     ) {
         input.root = self.root;
         input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
-        if self.widgets.sync_layout(&mut self.tree) {
-            input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
-        }
     }
 
     pub fn draw_list(&self) -> &DrawList {
@@ -567,7 +576,7 @@ pub trait HostApp {
 records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
-        dock: Dockspace, drag: MouseDrag,
+        dock: Dockspace, drag: MouseDrag, mouse_motion: MouseMotionBatch,
         restored_windows: Vec<(HostWindowId, WindowGeometry)>,
         clipboard: ClipboardService,
         #[cfg(target_os = "linux")]
@@ -670,7 +679,7 @@ impl HostSession {
         ) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
-            drag: MouseDrag::default(), restored_windows: Vec::new(),
+            drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(), restored_windows: Vec::new(),
             clipboard: ClipboardService::default(),
             #[cfg(target_os = "linux")]
             x11: files::X11::default(),

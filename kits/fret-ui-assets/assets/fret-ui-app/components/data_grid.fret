@@ -11,7 +11,6 @@ style ".app-data-grid" {
     bg $surface.base
     border-width 1
     border-color $border.subtle
-    rim-color $rim.highlight
     radius $radius.lg
 }
 
@@ -24,6 +23,7 @@ style ".app-data-grid-viewport" {
     align-items "start"
     gap $space.xs
     clip-children #true
+    overscroll-behavior contain
 }
 
 export style ".app-data-grid-category" {
@@ -36,7 +36,7 @@ export style ".app-data-grid-category" {
     color $text.secondary
     font-family $font.ui
     font-size $font.size-sm
-    font-weight 500
+    font-weight 600
 }
 
 export style ".app-data-grid-tile" {
@@ -50,7 +50,6 @@ export style ".app-data-grid-tile" {
     bg $surface.raised
     border-width 1
     border-color $border.subtle
-    rim-color $rim.highlight
     radius $radius.md
     color $text.primary
     font-family $font.ui
@@ -60,9 +59,10 @@ export style ".app-data-grid-tile" {
     transition border-color "80ms" ease
 }
 
-export style ".app-data-grid-tile:hover" { border-color $border.strong; }
+export style ".app-data-grid-tile:hover" { bg $surface.elevated; border-color $border.strong; }
 export style ".app-data-grid-tile:focus-visible" { ring-color $border.focus; ring-width 2; }
 export style ".app-data-grid-tile:selected" { bg $accent.subtle; border-color $border.focus; }
+export style ".app-data-grid-tile:selected:hover" { bg $accent.subtle; border-color $border.focus; }
 export style ".app-data-grid-tile:drag-over" { border-color $accent.primary; }
 
 export template DataGrid {

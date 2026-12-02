@@ -27,10 +27,10 @@ state "confirm_open" #false
 style ".app-gallery" { width "100%"; flex-direction "column"; gap $space.lg; }
 style ".app-gallery-columns" { width "100%"; gap $space.lg; align-items "start"; }
 style ".app-gallery-column" { width 0; flex-grow 1; flex-direction "column"; gap $space.md; }
-style ".app-gallery-inline" { align-items center; gap $space.sm; }
+style ".app-gallery-inline" { align-items center; flex-wrap wrap; gap $space.sm; }
 style ".app-gallery-title" { font-family $font.ui; font-size "{$font.size-lg * 1.5}"; font-weight 600; color $text.primary; letter-spacing -0.4; }
 style ".app-gallery-subtitle" { font-family $font.ui; font-size $font.size-md; color $text.secondary; }
-style ".app-gallery-kicker" { font-family $font.mono; font-size $font.size-sm; color $text.muted; }
+style ".app-gallery-kicker" { font-family $font.mono; font-size $font.size-sm; color $text.secondary; }
 style ".app-gallery-tile" {
     width 92
     height 54
@@ -61,8 +61,10 @@ export template "Gallery" {
                         use "Switch" id="autosave-toggle" label="Auto-save" checked="{autosave}"
                         use "Slider" id="preview-slider" label="Preview scale" value="{preview_scale}" min=25 max=100
                         use "Select" id="quality-select" label="Quality" value="{quality}" items="{gallery.quality_options}"
-                        use "Button" id="apply-settings" label="Apply settings" action="gallery.apply" payload="workspace"
-                        use "Button" label="Publish preview" disabled=#true size=sm
+                        box class=app-gallery-inline {
+                            use "Button" id="apply-settings" label="Apply settings" variant=solid action="gallery.apply" payload="workspace"
+                            use "Button" label="Publish preview" variant=secondary disabled=#true
+                        }
                     }
                 }
                 use "Tabs" id="workspace-tabs" items="{gallery.tabs}" selected="{workspace_tab}"
@@ -133,7 +135,7 @@ export template "Gallery" {
                 if "{transfer_active}" id=show-transfer-spinner {
                     use Spinner label="Preparing preview" show_label=#true
                 }
-                use ScrollArea id=notice-scroll height=92 visibility=hover {
+                use ScrollArea id=notice-scroll height=92 visibility=hover overscroll=contain {
                     use Alert title="Local preview" description="Exports use the current display profile." tone="info"
                     use EmptyState title="No queued exports"
                 }

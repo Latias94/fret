@@ -38,52 +38,54 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 
 | Token | Dark (`dark.fret`) | Light (`light.fret`) | High-Contrast (`high-contrast.fret`) |
 | --- | --- | --- | --- |
-| `surface.base` / `raised` | `#09090b` / `#111114` | `#ffffff` / `#fafafa` | `#000000` / `#0a0a0a` |
-| `surface.elevated` / `overlay` | `#18181b` / `#202024` | `#f4f4f5` / `#ffffff` | `#141414` / `#000000` |
-| `surface.input` | `#ffffff0c` | `#ffffff` | `#000000` |
-| `text.primary` / `secondary` | `#fafafa` / `#d4d4d8` | `#09090b` / `#3f3f46` | `#ffffff` / `#f4f4f5` |
-| `text.muted` / `disabled` | `#a1a1aa` / `#8f8f99` | `#71717a` / `#686873` | `#d4d4d8` / `#8f8f99` |
+| `surface.base` / `raised` | `#09090b` / `#111216` | `#f5f6f8` / `#ffffff` | `#000000` / `#0a0a0a` |
+| `surface.elevated` / `overlay` | `#1b1c22` / `#1f2027` | `#eef0f4` / `#ffffff` | `#141414` / `#000000` |
+| `surface.input` | `#0c0d10` | `#ffffff` | `#000000` |
+| `text.primary` / `secondary` | `#fafafa` / `#d4d4d8` | `#09090b` / `#4b5563` | `#ffffff` / `#f4f4f5` |
+| `text.muted` / `disabled` | `#a1a1aa` / `#8f8f99` | `#64748b` / `#6b7280` | `#d4d4d8` / `#8f8f99` |
 | `text.on-accent` | `#09090b` | `#fafafa` | `#000000` |
 | `accent.primary` / `hover` / `active` | `#fafafa` / `#e4e4e7` / `#d4d4d8` | `#18181b` / `#27272a` / `#09090b` | `#ffffff` / `#e5e5e5` / `#cccccc` |
 | `accent.subtle` / `brand` | `#27272a` / `#60a5fa` | `#e8effc` / `#2563eb` | `#262626` / `#7cc4ff` |
-| `border.subtle` / `default` / `strong` | `#ffffff12` / `#ffffff22` / `#ffffff2e` | `#00000016` / `#888888` / `#52525b` | `#ffffff66` / `#ffffffb3` / `#ffffff` |
-| `border.focus` / `rim.highlight` | `#a1a1aa80` / `#ffffff14` | `#2563eb` / `#ffffffcc` | `#ffdf5d` / `#00000000` |
+| `border.subtle` / `default` / `strong` | `#ffffff12` / `#ffffff22` / `#ffffff44` | `#e4e7ec` / `#cfd5df` / `#64748b` | `#ffffff66` / `#ffffffb3` / `#ffffff` |
+| `border.focus` / `rim.highlight` | `#60a5fa` / `#ffffff10` | `#2563eb` / `#00000000` | `#ffdf5d` / `#00000000` |
 | `status.info` / `success` / `warning` / `danger` | `#60a5fa` / `#34d399` / `#fbbf24` / `#f87171` | `#1d4ed8` / `#166534` / `#92400e` / `#b91c1c` | `#7cc4ff` / `#6ee7b7` / `#fde047` / `#ff8080` |
-| `status.info-tint` / `shadow.overlay` | `#60a5fa0f` / `#00000080` | `#2563eb14` / `#09090b24` | `#7cc4ff18` / `#000000cc` |
+| `status.info-tint` / `shadow.overlay` | `#60a5fa0f` / `#00000099` | `#2563eb14` / `#09090b1f` | `#7cc4ff18` / `#000000cc` |
+| `font.ui` / `font.mono` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` |
 
 > [!NOTE]
-> **Linear-Light Border Contrast Law (`ADR-0012`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), translucent black borders over white lose perceptual contrast sharply (e.g., `#0000006e` over `#ffffff` yields `1.697:1`). Interactive control borders in Light theme MUST use **opaque** calibrated neutrals (`#888888` yields `3.55 / 3.40 / 3.23:1` across all 3 light surfaces, verified by straight-edge GPU pixel readback), reserving translucent `#00000016` strictly for decorative structural dividers (`border.subtle`).
+> **Resting Chrome vs Contrast Affordance Separation (`ADR-0012`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), modern Light and Dark themes separate quiet resting chrome (`border.subtle` / `border.default` — refined `#e4e7ec` / `#cfd5df` on Light, `#ffffff12` / `#ffffff22` on Dark, zero light-mode `rim-color` bevels, whisper `5%` card shadows) from high-contrast interactive affordances (`border.strong` `#64748b` / `#ffffff44` on checkboxes, radios, switches, slider thumbs, and hover states, vivid `border.focus` rings, and strict `>= 3:1` / `>= 7:1` guarantees across High-Contrast themes), verified by GPU pixel readback.
 
 ### 3.2 Form Spine & Priority Components
 - **Metrics**: `xs=12px (lh 1.35)`, `sm=13px (lh 1.45)`, `md=14px (lh 1.45)`, `lg=16px (lh 1.35, -0.015em)`, `xl=18px (lh 1.3, -0.02em)`. Weights: `400` body, **`500`** controls/labels/tabs/card titles, `600` page titles. Control heights `sm=28, md=34–36, lg=40`; radii `sm=6, md=8, lg=12, pill=999`.
 - **Priority #1 — `Field` (A11y-Wired Form Container)**: Composes `label`, control slot (`Input`, `Select`, `NumberField`), optional `description`, and consistent below-control `error` slot — **automatically wiring `labelled-by` (label -> control), `described-by` (description/error -> control), and `aria-invalid`** inside `.fret` with zero host Rust wiring!
-- **Priority #2 — `InputGroup` (Shared Outer Frame).** Wraps `[prefix | input | unit | suffix-buttons]` in one rounded frame with a `border.default` boundary and an outer ring when a child has visible focus.
+- **Priority #2 — `InputGroup` (Shared Outer Frame).** Wraps `[prefix | input | unit | suffix-buttons]` in one rounded frame with a `border.default` boundary, `clip-children #true`, instant `:invalid` border feedback (preserved under `:hover`), and an outer focus ring when a child has visible focus. Embedded action suffixes (`PasswordInput` `Submit`) maintain symmetric top/bottom/trailing insets and optically centered captions.
 - **Priority #3 — Editable `NumberField`** uses `Field` and `InputGroup` with an editable numeric box in tabular figures and compact `−` / `+` icon stepper buttons labeled `"Decrease {label}"` and `"Increase {label}"`. It preserves invalid drafts (`"1.20"`) with an inline error (`"Maximum is 1"`).
-- **Anti-"Border Soup" Rules**: No borders around checkbox rows, switch rows, select options, menu items, or command items; continuous `Slider` (6px pill track + fill + 16px thumb); Lucide vector icons throughout; elevated Level-2/3 popovers & dialogs with rounded child clipping.
+- **Anti-"Border Soup" & Scroll Containment Rules**: No borders around checkbox rows, switch rows, select options, menu items, or command items; borderless `5px` pill `Slider` rail (`hit-slop 8`, full-height fill + `16px` thumb with soft elevation); `ScrollArea` defaults to `overscroll=contain` paired with phased trackpad gesture locking; Lucide vector icons throughout; elevated Level-2/3 popovers & dialogs with rounded child clipping.
 
 ---
 
 ## 4. `fret-ui-studio` Spec (Graphite Pro-Editor — Anchored on `PropertyRow` & Multi-Selection)
 
-Absorbs the best structural discipline from **Nara Design Kit v0.4**, **Zed**, and **Blender**, while keeping accent tokens brand-neutral by default (so Nara or any downstream engine can rebrand in 5 token lines!).
+Absorbs the best structural discipline from **Blender 4.x**, **Godot 4**, **Dear ImGui**, **Zed**, and **Nara Design Kit v0.4**, while keeping accent tokens brand-neutral by default (so Nara or any downstream engine can rebrand in 5 token lines!).
 
 ### 4.1 Color Tokens (`$studio::*`)
 
 | Token | Studio Dark (`dark.fret`) | Studio Light (`light.fret`) | Studio High-Contrast (`high-contrast.fret`) | Role |
 | --- | --- | --- | --- | --- |
-| `surface.base` / `raised` | `#171a1f` / `#1d2128` | `#e4e6eb` / `#eff1f5` | `#05070a` / `#11151b` | Canvas and docked panels |
-| `surface.elevated` / `overlay` | `#252b34` / `#282f39` | `#f8f9fb` / `#ffffff` | `#19202a` / `#202833` | Raised toolbars and floating surfaces |
-| `surface.input` | `#14171b` | `#ffffff` | `#0b0e13` | Recessed inputs, tree and log wells |
-| `surface.hover` / `pressed` | `#2a323c` / `#34404b` | `#dfe3ea` / `#d2d8e2` | `#242d38` / `#303946` | Interactive hover and press |
-| `border.subtle` / `default` / `strong` | `#ffffff14` / `#ffffff2b` / `#ffffff3d` | `#00000014` / `#797979` / `#525a66` | `#95a4b5` / `#c1cddd` / `#f4f7fb` | Structural dividers, control outlines and hover borders |
-| `border.focus` / `rim.highlight` | `#78b8ff` / `#ffffff12` | `#2563eb` / `#ffffffcc` | `#ffdf5d` / `#ffffff40` | Outer focus ring and top rim |
+| `surface.base` / `raised` | `#15181e` / `#1c2028` | `#e8ebf0` / `#f3f5f8` | `#05070a` / `#11151b` | Canvas and docked panels |
+| `surface.elevated` / `overlay` | `#232833` / `#262c38` | `#ffffff` / `#ffffff` | `#19202a` / `#202833` | Raised toolbars and floating surfaces |
+| `surface.input` | `#12151a` | `#ffffff` | `#0b0e13` | Recessed inputs, tree and log wells |
+| `surface.hover` / `pressed` | `#2b3240` / `#343d4e` | `#e2e6ee` / `#d4dbe7` | `#242d38` / `#303946` | Interactive hover and press |
+| `border.subtle` / `default` / `strong` | `#ffffff12` / `#ffffff24` / `#ffffff44` | `#00000012` / `#c5cbd6` / `#5c6675` | `#95a4b5` / `#c1cddd` / `#f4f7fb` | Structural dividers, control outlines and hover borders |
+| `border.focus` / `rim.highlight` | `#60a5fa` / `#ffffff0e` | `#2563eb` / `#00000000` | `#ffdf5d` / `#ffffff40` | Outer focus ring and dark top rim |
 | `shadow.overlay` | `#00000099` | `#09090b24` | `#000000cc` | Floating shadow |
-| `text.primary` / `secondary` / `muted` / `disabled` | `#e6eaf0` / `#a4adb9` / `#8c96a5` / `#8e98a7` | `#181b20` / `#525a66` / `#687485` / `#5e6877` | `#ffffff` / `#e9edf4` / `#d2dae7` / `#c8d3e2` | Neutral ink |
+| `text.primary` / `secondary` / `muted` / `disabled` | `#e6eaf0` / `#a4adb9` / `#8c96a5` / `#8e98a7` | `#181b20` / `#525a66` / `#555f6e` / `#5e6877` | `#ffffff` / `#e9edf4` / `#d2dae7` / `#c8d3e2` | Neutral ink |
 | `text.on-accent` | `#101822` | `#ffffff` | `#000000` | Ink on accent fills |
-| `accent.primary` / `hover` / `active` / `subtle` | `#4c9aff` / `#78b8ff` / `#3e87e1` / `#253b59` | `#2563eb` / `#3b82f6` / `#1d4ed8` / `#dbeafe` | `#b4ddff` / `#d0edff` / `#a4d3ff` / `#23364b` | Accent, interaction and selection |
-| `axis.x` / `axis.y` / `axis.z` | `#e89797` / `#a2d09c` / `#96baed` | `#d94848` / `#2f9e44` / `#228be6` | `#ffbcc9` / `#acf0aa` / `#afd9ff` | Axis caps paired with `X`, `Y` and `Z` |
-| `status.info` / `success` / `warning` / `danger` | `#87b5ec` / `#91c99a` / `#e4bf7b` / `#f08f95` | `#1d4ed8` / `#15803d` / `#b45309` / `#dc2626` | `#b4ddff` / `#abf2bd` / `#ffe092` / `#ffbdc3` | Status and log severity ink |
-| `status.info-tint` / `success-tint` / `warning-tint` / `danger-tint` | `#253b59` / `#91c99a24` / `#e4bf7b24` / `#f08f9524` | `#dbeafe` / `#15803d20` / `#b4530920` / `#dc262620` | `#182b3d` / `#182820` / `#2d2516` / `#301c23` | Status and log severity fills |
+| `accent.primary` / `hover` / `active` / `subtle` | `#4c9aff` / `#78b8ff` / `#3e87e1` / `#253b59` | `#2563eb` / `#2d6aee` / `#1d4ed8` / `#dbeafe` | `#b4ddff` / `#d0edff` / `#a4d3ff` / `#23364b` | Accent, interaction and selection |
+| `axis.x` / `axis.y` / `axis.z` | `#ef7676` / `#6fd078` / `#63a8fa` | `#ac343e` / `#236b36` / `#165eae` | `#ffbcc9` / `#acf0aa` / `#afd9ff` | Axis caps paired with `X`, `Y` and `Z` |
+| `status.info` / `success` / `warning` / `danger` | `#87b5ec` / `#91c99a` / `#e4bf7b` / `#f08f95` | `#1d4ed8` / `#166534` / `#92400e` / `#b91c1c` | `#b4ddff` / `#abf2bd` / `#ffe092` / `#ffbdc3` | Status and log severity ink |
+| `status.info-tint` / `success-tint` / `warning-tint` / `danger-tint` | `#253b59` / `#91c99a16` / `#e4bf7b16` / `#f08f950e` | `#dbeafe` / `#16653420` / `#92400e20` / `#b91c1c20` | `#182b3d` / `#182820` / `#2d2516` / `#301c23` | Status and log severity fills |
+| `font.ui` / `font.mono` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | Native system sans and tabular mono |
 
 ### 4.2 Inspector Skeleton, Metrics & Studio Iconography
 - **Metrics**: Controls `28px` (compact `24px`), `PropertyRow` `26–28px`, `DockTabBar` `34px` (tabs left-aligned per `DockGroup`, single-tab groups keep draggable bar), `ViewportToolbar` `32px`, `StatusBar` `24px`, radius `4px` (popovers `6px`), icons `16px` (`1.5px` stroke), tree indent `16px`, `hit_slop`: `1px/6px` splitters, `6px/12px` scrollbars, `24×24px` min hit target. The typography uses `13/20px` for body text and labels and `12/18px` for secondary text and tabular figures.
@@ -108,8 +110,8 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 
 ## 6. Visual Craft Standards, Micro-Interaction Matrix & Official Catalog (`ADR-0012`)
 
-1. **4-Tier Surface Elevation Ladder** uses surface fills, crisp `1px` borders, subtle top `rim-color` highlights, and `shadow.overlay` to distinguish `canvas/recessed`, `panel/base`, `raised/control`, and `overlay/floating`. In App Light, `surface.base` and `surface.overlay` both use `#ffffff`. A `1px` `#888888` border and `shadow.overlay` distinguish the floating surface. Modals also use `scrim.modal`.
-2. **Typography, First-Line Baseline & Tabular Figures** use three ink tiers (`primary`, `secondary`, `muted`). Single-line inputs and buttons center a shared text origin on the physical pixel grid. Mixed-font Studio rows use `align-self: baseline` to align Parley's first baselines. Live numeric readouts (`ScrubNumber`, `Vec3Row`, `StatusBar`, `DataTable`) use `font-variant-numeric: tabular` to keep digits aligned during scrubbing.
+1. **4-Tier Surface Elevation Ladder** uses subtle surface tone steps, quiet resting `1px` borders, dark-only top `rim-color` highlights, and whisper `shadow.overlay` to distinguish `canvas/recessed`, `panel/base`, `raised/control`, and `overlay/floating`. In App Light, `#f5f6f8` canvas elevates crisp `#ffffff` cards with `#e4e7ec` hairline borders and a subtle 5% shadow; modals add `shadow.overlay` and `scrim.modal`.
+2. **Typography, First-Line Baseline & Tabular Figures** use three ink tiers (`primary`, `secondary`, `muted`) over native system fonts (`system-ui` / `ui-monospace` in interactive apps, deterministic bundled fallback in headless/golden tests). Single-line inputs and buttons center a shared text origin on the physical pixel grid and self-clip within their padding-box via shader `clip_rect`. Mixed-font Studio rows use `align-self: baseline` to align Parley's first baselines. Live numeric readouts (`ScrubNumber` with inline bounded range fill bars, `Vec3Row`, `StatusBar`, `DataTable`) use `font-variant-numeric: tabular` to keep digits aligned during scrubbing.
 3. **Unified Iconography (`@fret-ui/icons`)** uses a `view-box="0 0 24 24"`, a `1.5px` stroke, round caps and joins, and physical-pixel snapping.
 
 ### 6.1 Eight-state micro-interaction matrix
@@ -118,19 +120,19 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 | --- | --- | --- | --- | --- | --- |
 | Default | Use the variant's input, raised or accent fill. | Use `border.default` on outlined controls. | `Pointer` for actions, `Text` for editors and the axis-specific resize cursor for handles. | Resting pose. | Expose the role, accessible name and supported actions. |
 | Hover | Use the hover fill and retain selection. | Use `border.strong` where a control has a border. Retain any focus ring. | Keep the control's action cursor. | Ease color over `80ms`. | Keep the current focus, value and selection. |
-| Active | Apply the pressed fill. | Retain selection, focus and validation indicators. | Keep the action or captured drag cursor. | `Button` transitions color over `80ms`. `SegmentedControl` and `RadioGroup` change the pressed fill in `0ms`. | Route the press or drag through the control's existing action. |
+| Active | Apply the pressed fill. | Retain selection, focus and validation indicators. | Keep the action or captured drag cursor (hidden while scrubbing `DragNumber` with `hide-scrub-cursor`). | Instant `0ms` press feedback across buttons, toggles, segmented controls, and radio items. | Route the press or drag through the control's existing action. |
 | Focus-Visible | Keep the current fill. | The standard `border.focus` ring is `2px` wide with a `1px` gap. `Select` options use a `1px` ring with `ring-offset -1`. Keep the error border visible. | Keep the control's action cursor. | Show the ring immediately. | Expose keyboard or gamepad focus and scroll the focused item into view. |
-| Selected | Use `accent.subtle` or a checked accent fill. | Use an accent indicator, such as the `2px` inline-start bar in the outliner. Retain the focus ring. | Keep the control's action cursor. | Move a checked thumb with its spring. | Publish selected or checked state for the role. |
+| Selected | Use `accent.subtle` or a checked accent fill. | Use an accent indicator, such as the `2px` inline-start bar in the outliner. Retain the focus ring. | Keep the control's action cursor. | Move a checked `Switch` thumb with its spring; checkboxes snap in `0ms`. | Publish selected or checked state for the role. |
 | Mixed | Show a dash, mixed label or centered thumb. | Retain the control border and any focus ring. | Keep the control's action cursor. | Move a thumb to its mixed position with the same spring. | Publish indeterminate or mixed state for the role. |
 | Disabled | Use a neutral fill and readable `text.disabled` ink. Disabled button captions meet `3:1`. | Use the disabled variant's border and suppress the focus ring. | Use the default cursor, or `NotAllowed` to indicate an unavailable operation. | Apply disabled styling immediately. | Publish disabled state, skip the control during Tab navigation and expose a reason when available. |
-| Invalid | Preserve the field and its draft. | Use `status.danger` for the border and keep the outer focus ring independent. | Retain the text or edit cursor. | Show validation feedback immediately. | Publish invalid state and associate the inline error with the control. |
+| Invalid | Preserve the field and its draft. | Use `status.danger` for the border (preserved under `:hover`) and keep the outer focus ring independent. | Retain the text or edit cursor. | Snap validation border and feedback in `0ms`. | Publish invalid state and associate the inline error with the control. |
 
 ### 6.2 Restrained motion and `reduced_motion`
 
 | Interaction | Regular motion | With `reduced_motion` |
 | --- | --- | --- |
 | Hover colors | `80ms` easing | Apply the target in `0ms`. |
-| Active press | `Button` eases fill and border color over `80ms`. `SegmentedControl` and `RadioGroup` apply the pressed fill in `0ms`. | Apply pressed styling in `0ms`. |
+| Active press & checkboxes | Instant `0ms` snap across `Button`, `Checkbox`, Studio checkboxes, `SegmentedControl`, and `RadioGroup`. | Apply target styling in `0ms`. |
 | `Switch` thumb and Studio `InspectorSection` chevron | `120ms` spring | Apply the target position or rotation in `0ms`. |
 | App `Accordion` chevron | Apply the target rotation in `0ms`. | Apply the target rotation in `0ms`. |
 | Overlay entrance and exit | `100–140ms` opacity and scale. An interrupted exit may reopen the same layer. | Finite non-essential animations reach their terminal state on the same tick, including an exit already in flight. |

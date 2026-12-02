@@ -14,6 +14,7 @@ style ".app-search-editor" {
     font-size $font.size-md
     vertical-align center
     wrap #false
+    clip-children #true
     cursor text
 }
 style ".app-search-editor:disabled" { color $text.disabled; cursor auto; }
@@ -40,7 +41,7 @@ style ".app-search-clear" {
     transition bg "80ms" ease-out
 }
 style ".app-search-clear:hover" { bg $surface.elevated; }
-style ".app-search-clear:active" { bg $accent.subtle; }
+style ".app-search-clear:active" { bg $accent.subtle; transition bg "0ms" linear; }
 style ".app-search-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".app-search-clear:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
 

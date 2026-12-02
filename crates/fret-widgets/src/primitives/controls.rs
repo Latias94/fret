@@ -154,8 +154,9 @@ impl Widgets {
                         .coerce(&number.value)
                         .unwrap_or_else(|| number.range.zero());
                 }
-                tree.node_mut(id)
-                    .and_then(|mut node| node.set_text(number.label()))?;
+                let mut node = tree.node_mut(id)?;
+                node.set_text(number.label())?;
+                node.edit_style(|style| style.overflow_x = Overflow::Clip)?;
                 set_scrub_cursor(tree, id);
                 Control::Number(number, Default::default())
             }
@@ -752,7 +753,7 @@ impl Widgets {
                     return false;
                 }
                 number.value = next;
-                number.show(tree, id);
+                number.show(tree, id, interaction.fill);
                 emit(
                     tree,
                     id,

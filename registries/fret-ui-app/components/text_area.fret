@@ -13,7 +13,6 @@ style ".app-text-area-frame" {
     bg $surface.input
     border-color $border.default
     border-width 1
-    rim-color $rim.highlight
     radius $radius.md
     clip-children #true
     transition border-color "80ms" ease-out
@@ -38,7 +37,7 @@ style ".app-text-area-editor" {
 style ".app-text-area-editor:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
 style ".app-text-area-editor:read-only" { color $text.secondary; }
 style ".app-text-area-editor:disabled" { color $text.disabled; cursor auto; }
-style ".app-text-area-hint" { color $text.muted; font-family $font.ui; font-size $font.size-sm; line-height 20; }
+style ".app-text-area-hint" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; line-height 20; }
 style ".app-text-area-hint.error" { color $status.danger; }
 
 export template TextArea {

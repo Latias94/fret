@@ -1,8 +1,8 @@
 use fret_core::{
     ChangeSource, CursorIcon, EditMode, EditPhase, InputEvent, InputResponse, NavDirection, NodeId,
     NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree, UiValue,
-    input::{GestureSlop, KeyCode, KeyStroke, Modifiers, PointerPhase},
-    layout::{FlexDirection, LayoutPass, Length, ViewportMetrics},
+    input::{GestureSlop, KeyCode, KeyStroke, Modifiers, PointerCapture, PointerPhase},
+    layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNumeric, SemanticsRole},
 };
 use fret_data::{
@@ -94,9 +94,7 @@ impl NumberUi {
         max: Option<UiValue>,
         bare: bool,
     ) -> (Self, DataStore, MountedBlueprint, NodeId) {
-        let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let mut widgets = Widgets::default();
         let path = store.path("amount");
         assert!(store.set(path, value));
         for (name, value) in [("minimum", min), ("maximum", max)] {
@@ -110,7 +108,9 @@ impl NumberUi {
         } else {
             r#"
                 drag_number bind:value="{amount}" min="{minimum}" max="{maximum}" \
-                    step=2 unit=px width=160 height=30 focusable=#false {
+                    step=2 unit=px width=160 height=30 focusable=#false \
+                    hide-scrub-cursor="{hide_scrub_cursor}" {
+                    box id=fill part=fill position=absolute width=0 height=30 pointer-filter=ignore-tree
                     box id=handle part=handle width=40 height=30
                     text id=input part=input width=120 height=30
                 }
@@ -126,7 +126,45 @@ impl NumberUi {
             }}
         "#,
         );
-        let mount = parse_blueprint(&source)
+        Self::mount_source(&source, store, path)
+    }
+
+    fn studio_scrub_number() -> (Self, DataStore, MountedBlueprint, NodeId) {
+        let source = concat!(
+            include_str!("../../../registries/fret-ui-studio/themes/dark.fret"),
+            "\n",
+            include_str!("../../../registries/fret-ui-studio/components/scrub_number.fret"),
+            "\n",
+            r#"
+            template Number {
+                box width=200 height=80 flex-direction=column {
+                    use ScrubNumber target="{amount}" min=0 max="{maximum}" label="{scrub_label}" drag_speed=1
+                    button "Next" id=next width=160 height=30
+                }
+            }
+            "#,
+        );
+        let mut store = DataStore::new();
+        for (name, value) in [
+            ("amount", 25.0.into()),
+            ("maximum", 100.0.into()),
+            ("scrub_label", "Drag".into()),
+        ] {
+            let path = store.path(name);
+            assert!(store.set(path, value));
+        }
+        let path = store.find_path("amount").unwrap();
+        Self::mount_source(source, store, path)
+    }
+
+    fn mount_source(
+        source: &str,
+        mut store: DataStore,
+        path: PathId,
+    ) -> (Self, DataStore, MountedBlueprint, NodeId) {
+        let mut tree = UiTree::new();
+        let mut widgets = Widgets::default();
+        let mount = parse_blueprint(source)
             .unwrap()
             .compile(WIDGET_TAGS)
             .unwrap()
@@ -160,6 +198,16 @@ impl NumberUi {
             mount,
             handle,
         )
+    }
+
+    fn flush_authored(&mut self, store: &mut DataStore, mount: &mut MountedBlueprint) {
+        mount.flush(&mut self.tree, store).unwrap();
+        let delta = mount.take_delta(store);
+        self.widgets
+            .sync_mount(&mut self.tree, store, mount, &delta);
+        self.widgets.sync_store(&mut self.tree, store);
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([200.0, 80.0])));
     }
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
@@ -761,6 +809,174 @@ fn authored_handle_scrubs_with_the_capture_targets_cursor_and_relative_motion() 
     assert_eq!(response.pointer_lock, Some(false));
     assert_eq!(ui.actions(), [edit(EditPhase::Commit, 14)]);
     ui.assert_label("14 px");
+}
+
+#[test]
+fn authored_number_projects_its_range_fill_and_can_hide_the_scrub_cursor() {
+    let (mut ui, mut store, mut mount, _) =
+        NumberUi::authored(0.25.into(), Some(0.0.into()), Some(1.0.into()));
+    let fill = ui.tree.find_by_key(ui.root, "fill").unwrap();
+    let width = |ui: &NumberUi| ui.tree.style(fill).unwrap().width;
+    assert_eq!(width(&ui), Length::Percent(25.0));
+    assert_eq!(ui.tree.style(ui.id).unwrap().overflow_x, Overflow::Clip);
+
+    assert!(ui.widgets.set_value(&mut ui.tree, ui.id, UiValue::Null));
+    assert_eq!(width(&ui), Length::Percent(0.0));
+    assert!(ui.widgets.set_value(&mut ui.tree, ui.id, 0.25.into()));
+
+    let hide = store.path("hide_scrub_cursor");
+    assert!(store.set(hide, UiValue::Bool(true)));
+    mount.flush(&mut ui.tree, &mut store).unwrap();
+    let delta = mount.take_delta(&mut store);
+    ui.widgets.sync_mount(&mut ui.tree, &store, &mount, &delta);
+    ui.widgets.sync_store(&mut ui.tree, &store);
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([200.0, 80.0])));
+
+    ui.mouse(PointerPhase::Down(PointerButton::Primary), 10.0);
+    assert_eq!(
+        ui.mouse(PointerPhase::Move([20.0, 0.0]), 30.0).pointer_lock,
+        Some(true)
+    );
+    assert!(ui.tree.pointer_lock_hides_cursor(PointerId::Mouse));
+    assert_eq!(width(&ui), Length::Percent(100.0));
+    assert_eq!(ui.key(KeyCode::Escape).pointer_lock, Some(false));
+    assert!(!ui.tree.pointer_lock_hides_cursor(PointerId::Mouse));
+    assert_eq!(width(&ui), Length::Percent(25.0));
+
+    let maximum = store.find_path("maximum").unwrap();
+    assert!(store.set(maximum, UiValue::Null));
+    mount.flush(&mut ui.tree, &mut store).unwrap();
+    let delta = mount.take_delta(&mut store);
+    ui.widgets.sync_mount(&mut ui.tree, &store, &mount, &delta);
+    ui.widgets.sync_store(&mut ui.tree, &store);
+    assert_eq!(width(&ui), Length::Percent(0.0));
+}
+
+#[test]
+fn studio_scrub_continues_when_the_authored_fill_is_removed_and_readded() {
+    let (mut ui, mut store, mut mount, _) = NumberUi::studio_scrub_number();
+    let scrub = ui.tree.find_by_key(ui.root, "scrub").unwrap();
+    let original_fill = ui.widgets.part(scrub, "fill").unwrap();
+    assert_eq!(
+        ui.tree.style(original_fill).unwrap().width,
+        Length::Percent(25.0)
+    );
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    ui.mouse(PointerPhase::Down(button), 60.0);
+    assert_eq!(
+        ui.mouse(PointerPhase::Move([20.0, 0.0]), 80.0).pointer_lock,
+        Some(true)
+    );
+    assert!(ui.tree.pointer_lock_hides_cursor(pointer));
+    assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, ui.id);
+    assert_eq!(
+        ui.actions(),
+        [
+            (
+                EditPhase::Begin,
+                EditMode::Absolute(25.0.into()),
+                ChangeSource::Mouse
+            ),
+            (
+                EditPhase::Live,
+                EditMode::Absolute(41.0.into()),
+                ChangeSource::Mouse
+            ),
+        ]
+    );
+
+    let maximum = store.find_path("maximum").unwrap();
+    assert!(store.set(maximum, UiValue::Null));
+    ui.flush_authored(&mut store, &mut mount);
+    assert!(ui.tree.kind(original_fill).is_none());
+    assert!(ui.widgets.part(scrub, "fill").is_none());
+    assert!(ui.tree.pointer_lock_hides_cursor(pointer));
+    assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, ui.id);
+    assert_eq!(ui.tree.take_pointer_lock_request(), None);
+    assert!(ui.actions().is_empty());
+
+    ui.mouse(PointerPhase::Move([10.0, 0.0]), 80.0);
+    assert_eq!(
+        ui.actions(),
+        [(
+            EditPhase::Live,
+            EditMode::Absolute(51.0.into()),
+            ChangeSource::Mouse
+        )]
+    );
+    assert!(store.set(maximum, 100.0.into()));
+    ui.flush_authored(&mut store, &mut mount);
+    let replacement = ui.widgets.part(scrub, "fill").unwrap();
+    assert_ne!(replacement, original_fill);
+    assert_eq!(
+        ui.tree.style(replacement).unwrap().width,
+        Length::Percent(51.0)
+    );
+    assert_eq!(
+        ui.mouse(PointerPhase::Up(button), 80.0).pointer_lock,
+        Some(false)
+    );
+    ui.assert_commit(51.0.into(), ChangeSource::Mouse);
+    assert!(ui.tree.pointer_capture(pointer).is_none());
+}
+
+#[test]
+fn rebuilding_an_authored_number_releases_only_its_own_hidden_capture() {
+    for transfer_capture in [false, true] {
+        let (mut ui, mut store, mut mount, handle) = NumberUi::studio_scrub_number();
+        let pointer = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        ui.mouse(PointerPhase::Down(button), 60.0);
+        assert_eq!(
+            ui.mouse(PointerPhase::Move([20.0, 0.0]), 80.0).pointer_lock,
+            Some(true)
+        );
+        assert!(ui.tree.pointer_lock_hides_cursor(pointer));
+        assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, ui.id);
+        ui.actions();
+
+        let scrub_label = store.find_path("scrub_label").unwrap();
+        assert!(store.set(scrub_label, "".into()));
+        mount.flush(&mut ui.tree, &mut store).unwrap();
+        assert!(ui.tree.kind(handle).is_none());
+        assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, ui.id);
+
+        let next = ui.tree.find_by_key(ui.root, "next").unwrap();
+        if transfer_capture {
+            assert!(ui.tree.release_pointer_capture(pointer, ui.id));
+            assert!(ui.tree.capture_pointer(PointerCapture {
+                id: pointer,
+                button,
+                target: next,
+                pointer_lock: true,
+                cancel_on_escape: false,
+            }));
+            assert_eq!(ui.tree.take_pointer_lock_request(), Some(true));
+        }
+
+        let delta = mount.take_delta(&mut store);
+        ui.widgets.sync_mount(&mut ui.tree, &store, &mount, &delta);
+        assert_eq!(
+            ui.actions(),
+            [(
+                EditPhase::Cancel,
+                EditMode::Absolute(25.0.into()),
+                ChangeSource::Programmatic
+            )]
+        );
+        if transfer_capture {
+            assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, next);
+            assert_eq!(ui.tree.take_pointer_lock_request(), None);
+        } else {
+            assert!(ui.tree.pointer_capture(pointer).is_none());
+            assert!(!ui.tree.pointer_lock_hides_cursor(pointer));
+            assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
+            ui.mouse(PointerPhase::Up(button), 80.0);
+            assert!(ui.actions().is_empty());
+        }
+    }
 }
 
 #[test]

@@ -525,6 +525,7 @@ impl Preview {
         skin: UiBlueprint,
         font: fret_core::text::Blob<u8>,
         document: &Document,
+        interactive: bool,
     ) -> Result<(Self, HostedSurface)> {
         let mut store = DataStore::new();
         set_label(
@@ -532,7 +533,7 @@ impl Preview {
             "editor.preview_status",
             "Drop a Mesh from the Asset Browser",
         );
-        let (mut ui, mount) = mount_surface(blueprint, "EditorPreview", store, font)?;
+        let (mut ui, mount) = mount_surface(blueprint, "EditorPreview", store, font, interactive)?;
         for command in [UNDO, REDO] {
             let action = ui.store.action_interner_mut().intern(command.name);
             ui.tree

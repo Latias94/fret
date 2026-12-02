@@ -58,6 +58,45 @@ const DEFAULT_LAYOUT_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_PLACEHOLDER_BUDGET: usize = 256 * 1024;
 const ELLIPSIS: &str = "…";
 const TABULAR_NUMS: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
+const FALLBACK_GENERICS: [GenericFamily; 5] = [
+    GenericFamily::SystemUi,
+    GenericFamily::UiSansSerif,
+    GenericFamily::SansSerif,
+    GenericFamily::UiMonospace,
+    GenericFamily::Monospace,
+];
+
+fn install_system_ui_aliases(fonts: &mut Collection) {
+    let mono_names: &[&str] = if cfg!(target_os = "macos") {
+        &[".SF NS Mono", "SF Mono"]
+    } else if cfg!(target_os = "windows") {
+        &["Cascadia Mono"]
+    } else {
+        &[]
+    };
+    for (generic, fallback, names) in [
+        (
+            GenericFamily::SystemUi,
+            GenericFamily::SansSerif,
+            &["SF Pro"][..],
+        ),
+        (GenericFamily::UiSansSerif, GenericFamily::SystemUi, &[][..]),
+        (
+            GenericFamily::UiMonospace,
+            GenericFamily::Monospace,
+            mono_names,
+        ),
+    ] {
+        if fonts.generic_families(generic).next().is_some() {
+            continue;
+        }
+        if let Some(preferred) = names.iter().find_map(|name| fonts.family_id(name)) {
+            fonts.append_generic_families(generic, std::iter::once(preferred));
+        }
+        let fallback_ids: SmallVec<[_; 4]> = fonts.generic_families(fallback).collect();
+        fonts.append_generic_families(generic, fallback_ids.into_iter());
+    }
+}
 
 records! {
     #[derive(Clone)]
@@ -281,12 +320,16 @@ struct TextShaper {
 
 impl TextShaper {
     fn new(system_fonts: bool) -> Self {
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts,
+        });
+        if system_fonts {
+            install_system_ui_aliases(&mut collection);
+        }
         Self {
             fonts: FontContext {
-                collection: Collection::new(CollectionOptions {
-                    shared: false,
-                    system_fonts,
-                }),
+                collection,
                 source_cache: SourceCache::new_shared(),
             },
             scratch: LayoutContext::new(),
@@ -753,7 +796,7 @@ impl TextLayoutCache {
     #[cfg(feature = "bundled-fonts")]
     pub fn with_bundled_fonts() -> Self {
         let mut cache = Self::new();
-        cache.register_font_bytes(ttf_noto_sans::REGULAR);
+        cache.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
         cache
     }
 
@@ -881,24 +924,31 @@ impl TextLayoutCache {
         true
     }
 
-    /// Registers bundled fonts as sans-serif fallbacks and returns the number of accepted faces.
+    /// Copies and registers fonts as UI, sans-serif, and monospace fallbacks.
     pub fn register_font_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.register_font_blob(Blob::new(Arc::new(bytes.to_vec())))
+    }
+
+    /// Registers shared font data after existing generic families and returns the accepted face count.
+    pub fn register_font_blob(&mut self, data: Blob<u8>) -> usize {
         let fonts = &mut self.shaper.fonts.collection;
-        let registered = fonts.register_fonts(Blob::new(Arc::new(bytes.to_vec())), None);
+        let registered = fonts.register_fonts(data, None);
         let count = registered.iter().map(|(_, faces)| faces.len()).sum();
         if count == 0 {
             return 0;
         }
-        let families: SmallVec<[_; 4]> = registered
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| {
-                !fonts
-                    .generic_families(GenericFamily::SansSerif)
-                    .any(|known| known == *id)
-            })
-            .collect();
-        fonts.append_generic_families(GenericFamily::SansSerif, families.into_iter());
+        for generic in FALLBACK_GENERICS {
+            let mut families = SmallVec::<[_; 4]>::new();
+            for id in fonts
+                .generic_families(generic)
+                .chain(registered.iter().map(|(id, _)| *id))
+            {
+                if !families.contains(&id) {
+                    families.push(id);
+                }
+            }
+            fonts.set_generic_families(generic, families.into_iter());
+        }
         self.shaper.bump_font_revision();
         count
     }
@@ -1383,7 +1433,8 @@ impl TextLayoutCache {
         let presentation =
             TextPresentation::resolve(id, &tree.links, &tree.semantics, semantic, edit);
         let align = tree.text_alignment(id, edit, semantic);
-        let axes = tree.styles.flags[id].clip_axes();
+        let mut axes = tree.styles.flags[id].clip_axes();
+        let edit_viewport = edit.is_some_and(|edit| edit.config().is_some() || edit.is_editing());
         let color = tree.styles.visual[id].text_color.modulate_alpha(opacity);
         let entry = self.shape(
             (tree.id(), id),
@@ -1397,6 +1448,16 @@ impl TextLayoutCache {
                 ShapePurpose::Display
             },
         );
+        let text_overflows = entry.ellipsis.is_some()
+            || entry.layout.full_width() / entry.layout.scale() > bounds.width
+            || entry.layout.height() / entry.layout.scale() > bounds.height;
+        let display_viewport = text_overflows
+            && (style.max_lines.is_some()
+                || (!style.wrap || style.text_overflow == TextOverflow::Ellipsis)
+                    && line_count(&entry.layout, None) == 1);
+        if edit_viewport || (axes == [false; 2] && display_viewport) {
+            axes = [true; 2];
+        }
         if edit.is_none() && axes == [false; 2] && entry.runs.is_empty() {
             if color.a > 0.0 && !entry.glyphs.is_empty() {
                 out.push_glyph_run_at(
@@ -1419,26 +1480,16 @@ impl TextLayoutCache {
             .map_or([0.0; 2], |(_, _, scroll)| *scroll);
         let origin = entry.origin(align, bounds, [sx, sy], snap, edit.is_some());
         let placeholder = TextPresentation::placeholder(edit, semantic);
-        let overflow_styled =
-            style.max_lines.is_some() || style.text_overflow == TextOverflow::Ellipsis;
-        let editor_overflow = placeholder.is_some()
-            || edit.is_some_and(|edit| {
-                (edit.config().is_some() || show_selection || overflow_styled)
-                    && ([sx, sy] != [0.0; 2]
-                        || entry.layout.full_width() / entry.layout.scale() > bounds.width
-                        || entry.layout.height() / entry.layout.scale() > bounds.height)
-            });
-        let outer_clip = if editor_overflow {
-            Some(tree.padding_clip(id, outer, [true; 2]))
-        } else if axes != [false; 2] {
-            tree.child_clip_shape(id, outer)
-        } else {
-            None
-        };
+        let content_overflow = placeholder.is_some()
+            || edit_viewport
+                && ([sx, sy] != [0.0; 2]
+                    || entry.layout.full_width() / entry.layout.scale() > bounds.width
+                    || entry.layout.height() / entry.layout.scale() > bounds.height);
+        let outer_clip = (axes != [false; 2]).then(|| tree.padding_clip(id, outer, axes));
         if let Some(shape) = outer_clip {
             out.push(DrawCmd::PushClip(shape));
         }
-        let content_clip = editor_overflow
+        let content_clip = content_overflow
             .then(|| tree.text_content_clip(id, outer))
             .flatten();
         if let Some(shape) = content_clip {
@@ -1526,8 +1577,126 @@ mod tests {
     use super::*;
     use crate::{
         NodeKind, NodeStyle,
+        layout::{LayoutPass, ViewportMetrics},
         paint::{PaintCache, extract_draw_list},
     };
+
+    #[test]
+    fn registered_fonts_shape_ui_and_monospace_stacks_without_system_fonts() {
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+        for family in [
+            "system-ui",
+            "ui-sans-serif",
+            "sans-serif",
+            "ui-monospace",
+            "monospace",
+            "system-ui, sans-serif",
+            "ui-monospace, monospace",
+        ] {
+            let mut tree = UiTree::new();
+            let node = tree.spawn(NodeKind::Text("0.67".into()), NodeStyle::default());
+            assert_eq!(
+                tree.apply_property(node, "font-family", &family.into()),
+                family != "sans-serif",
+                "{family}"
+            );
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([100.0, 24.0])).with_text(&mut cache, 1.0),
+            );
+            let mut list = DrawList::new();
+            extract_draw_list(
+                &tree,
+                node,
+                &mut cache,
+                &mut PaintCache::new(),
+                1.0,
+                &mut list,
+            );
+            assert_eq!(list.glyphs().len(), 4, "{family}");
+            for glyph in list.glyphs() {
+                assert_ne!(glyph.key.glyph_id, 0, "{family}");
+                assert_eq!(
+                    cache.font(glyph.key.font_id).unwrap().face.data.data(),
+                    font_test_data::AHEM
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+    #[test]
+    fn bundled_fallback_preserves_system_generic_priority() {
+        let mut cache = TextLayoutCache::with_system_fonts();
+        let fonts = &mut cache.shaper.fonts.collection;
+        let before = FALLBACK_GENERICS.map(|genre| fonts.generic_families(genre).next());
+        let native_mono = if cfg!(target_os = "macos") {
+            fonts
+                .family_id(".SF NS Mono")
+                .or_else(|| fonts.family_id("SF Mono"))
+        } else if cfg!(target_os = "windows") {
+            fonts.family_id("Cascadia Mono")
+        } else {
+            None
+        };
+        if let Some(native_mono) = native_mono {
+            assert_eq!(
+                fonts.generic_families(GenericFamily::UiMonospace).next(),
+                Some(native_mono)
+            );
+        }
+        assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+        let fonts = &mut cache.shaper.fonts.collection;
+        let fallback = fonts.family_id("Ahem").unwrap();
+        for (genre, first) in FALLBACK_GENERICS.into_iter().zip(before) {
+            assert_eq!(
+                fonts.generic_families(genre).next(),
+                first.or(Some(fallback))
+            );
+            assert!(fonts.generic_families(genre).any(|id| id == fallback));
+        }
+    }
+
+    #[test]
+    fn an_unfocused_editable_text_leaf_pushes_its_padding_clip_even_when_the_draft_fits() {
+        use fret_render::{BorderWidths, ClipShape};
+
+        let mut tree = UiTree::new();
+        let field = tree.spawn(
+            NodeKind::Text("1".into()),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(54.0);
+                style.height = Length::Px(24.0);
+                style.border_width = 2.0;
+            }),
+        );
+        tree.set_text_input(field, Some(Default::default()));
+        let mut cache = TextLayoutCache::new();
+        cache.register_font_bytes(font_test_data::AHEM);
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([100.0, 24.0])).with_text(&mut cache, 1.0),
+        );
+        let bounds = tree.bounds(field).unwrap();
+        let expected = ClipShape::padding_box(
+            bounds,
+            Default::default(),
+            BorderWidths::all(2.0),
+            [true; 2],
+        );
+        let mut list = DrawList::new();
+        extract_draw_list(
+            &tree,
+            field,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut list,
+        );
+        assert!(matches!(
+            list.commands(),
+            [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if *clip == expected
+        ));
+    }
 
     #[test]
     fn resizing_height_and_changing_vertical_align_reuse_draft_and_placeholder_shapes() {

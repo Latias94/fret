@@ -19,6 +19,7 @@ use fret_data::{
     UiValue as Value,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint, patch_blueprint},
     reflect::ReflectedWrite,
+    store::StoreId,
 };
 use smol_str::{SmolStr, format_smolstr};
 
@@ -42,6 +43,7 @@ static NEXT_INSPECTOR: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(super) struct Selection {
     mount: MountedBlueprint,
+    store_id: StoreId,
     skin: UiBlueprint,
     schema: UiSchema,
     ids: Vec<TargetId>,
@@ -51,11 +53,20 @@ pub(super) struct Selection {
     asset_controls: HashMap<NodeId, usize>,
     collections: HashMap<SmolStr, CollectionKind>,
     label_width: PathId,
+    color_swatch_action: PathId,
+    label_heading: NodeId,
     divider: NodeId,
-    resize: Option<(PointerId, f64)>,
+    resize: Option<LabelResize>,
     edit: TransactionCoalescer<EditOwner, Vec<FieldState>>,
     color_preview: Option<color::ColorPreview>,
     color_hints: HashMap<SmolStr, HashMap<TargetId, Hsv>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LabelResize {
+    pointer: PointerId,
+    start: f64,
+    width: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +81,7 @@ impl BuiltInspector {
     /// Mounts the fields shared by `ids` with a caller-resolved Studio `PropertyRow` skin.
     /// The blueprint must expose `PropertyRow`, `PropertyGroup`, and `AssetReferenceField`
     /// from the official Studio component and supply its theme tokens. An exported
+    /// `ScrubNumber` and `Vec3Row` supply the full numeric skin. An exported
     /// `AssetPickerPopover` adds a searchable popover to each assignable asset field.
     pub fn from_targets(
         tree: &mut UiTree,
@@ -125,7 +137,15 @@ impl BuiltInspector {
             )?;
         let root = mount.root();
         let setup = (|| {
+            tree.node_mut(root)?.edit_style(|style| {
+                style.width = Length::Percent(100.0);
+                style.min_width = Length::Px(0.0);
+            })?;
             let label_width = rows::local_path(&mount, store, rows::LABEL_WIDTH)?;
+            let color_swatch_action = rows::local_path(&mount, store, rows::COLOR_SWATCH_ACTION)?;
+            let label_heading = tree
+                .find_by_key(root, "inspector-label-heading")
+                .ok_or(InspectorError::Skin)?;
             let divider = tree
                 .find_by_key(root, "inspector-divider")
                 .ok_or(InspectorError::Skin)?;
@@ -136,16 +156,16 @@ impl BuiltInspector {
             ))?;
             tree.node_mut(divider)?.edit_style(|style| {
                 style.hit_slop = EdgeInsets {
-                    start: Length::Px(3.0),
-                    end: Length::Px(3.0),
+                    start: Length::Px(4.0),
+                    end: Length::Px(4.0),
                     ..Default::default()
                 };
             })?;
             tree.node_mut(divider)?
                 .set_cursor(Some(CursorIcon::ColResize))?;
-            Ok::<_, InspectorError>((label_width, divider))
+            Ok::<_, InspectorError>((label_width, color_swatch_action, label_heading, divider))
         })();
-        let (label_width, divider) = match setup {
+        let (label_width, color_swatch_action, label_heading, divider) = match setup {
             Ok(parts) => parts,
             Err(error) => {
                 mount.unmount(tree, store);
@@ -161,6 +181,7 @@ impl BuiltInspector {
             editors: HashMap::new(),
             selection: Some(Selection {
                 mount,
+                store_id: store.id(),
                 skin,
                 schema,
                 ids: ids.to_vec(),
@@ -170,6 +191,8 @@ impl BuiltInspector {
                 asset_controls: HashMap::new(),
                 collections,
                 label_width,
+                color_swatch_action,
+                label_heading,
                 divider,
                 resize: None,
                 edit: TransactionCoalescer::default(),
@@ -191,6 +214,18 @@ impl BuiltInspector {
     /// Includes the authored skin in the presenting surface's normal widget flush.
     pub fn skin_mount(&mut self) -> Option<&mut MountedBlueprint> {
         Some(&mut self.selection.as_mut()?.mount)
+    }
+
+    /// Routes editable selection swatches to a host action after the next skin flush.
+    /// The trigger payload contains the reflected field path. `None` leaves swatches display-only.
+    pub fn set_color_swatch_action(&self, store: &mut DataStore, action: Option<&str>) -> bool {
+        self.selection.as_ref().is_some_and(|selection| {
+            selection.store_id == store.id()
+                && store.set(
+                    selection.color_swatch_action,
+                    action.map_or(Value::Null, Value::from),
+                )
+        })
     }
 
     /// Settles queued commits and cancels unfinished previews against the old IDs
@@ -1111,13 +1146,9 @@ impl BuiltInspector {
         let Some(selection) = &mut self.selection else {
             return Ok(false);
         };
-        if selection.mount.tree_id() != tree.id() {
+        if selection.mount.tree_id() != tree.id() || selection.store_id != store.id() {
             return Ok(false);
         }
-        let current = store
-            .get(selection.label_width)
-            .and_then(Value::as_f64)
-            .unwrap_or(rows::DEFAULT_LABEL_WIDTH);
         if let InputEvent::PointerDown {
             id,
             button: PointerButton::Primary,
@@ -1125,6 +1156,7 @@ impl BuiltInspector {
         } = *event
             && response.target == Some(selection.divider)
             && selection.resize.is_none()
+            && let Some(heading) = tree.local_bounds(selection.label_heading)
             && tree.capture_pointer(PointerCapture {
                 id,
                 button: PointerButton::Primary,
@@ -1133,14 +1165,24 @@ impl BuiltInspector {
                 cancel_on_escape: true,
             })
         {
-            selection.resize = Some((id, current));
+            let width = f64::from(heading.width);
+            selection.resize = Some(LabelResize {
+                pointer: id,
+                start: width,
+                width,
+            });
             response.consumed = true;
             return Ok(true);
         }
-        let Some((pointer, original)) = selection.resize else {
+        let Some(LabelResize {
+            pointer,
+            start,
+            width,
+        }) = selection.resize
+        else {
             return Ok(false);
         };
-        let width = if tree
+        let (base, delta) = if tree
             .pointer_capture(pointer)
             .is_none_or(|capture| capture.target != selection.divider)
         {
@@ -1149,7 +1191,7 @@ impl BuiltInspector {
             {
                 return Ok(true);
             }
-            original
+            (start, 0.0)
         } else if let InputEvent::PointerMove {
             id,
             delta: [delta, _],
@@ -1163,10 +1205,22 @@ impl BuiltInspector {
             } else {
                 delta
             };
-            (current + f64::from(delta)).clamp(48.0, 640.0)
+            (width, f64::from(delta))
         } else {
             return Ok(false);
         };
+        let Some(track) = tree
+            .parent(selection.divider)
+            .and_then(|track| tree.content_bounds(track))
+        else {
+            return Ok(false);
+        };
+        let max = f64::from(track.width).max(0.0) * f64::from(rows::LABEL_MAX_PERCENT) / 100.0;
+        let min = 48.0_f64.min(max);
+        let width = (base.min(max) + delta).clamp(min, max);
+        if let Some(resize) = &mut selection.resize {
+            resize.width = width;
+        }
         if store.set(selection.label_width, Value::F64(width)) {
             selection.mount.flush(tree, store)?;
         }

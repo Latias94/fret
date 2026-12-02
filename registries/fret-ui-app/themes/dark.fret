@@ -1,9 +1,11 @@
 tokens {
     surface.base "#09090b"
-    surface.raised "#111114"
-    surface.elevated "#18181b"
-    surface.overlay "#202024"
-    surface.input "#ffffff0c"
+    surface.raised "#111216"
+    surface.elevated "#1b1c22"
+    surface.overlay "#1f2027"
+    surface.input "#0c0d10"
+    surface.pressed "#484952"
+    slider.track "#272830"
     text.primary "#fafafa"
     text.secondary "#d4d4d8"
     text.muted "#a1a1aa"
@@ -16,10 +18,10 @@ tokens {
     accent.brand "#60a5fa"
     border.subtle "#ffffff12"
     border.default "#ffffff22"
-    border.strong "#ffffff2e"
-    border.focus "#a1a1aa80"
-    rim.highlight "#ffffff14"
-    shadow.overlay "#00000080"
+    border.strong "#ffffff44"
+    border.focus "#60a5fa"
+    rim.highlight "#ffffff10"
+    shadow.overlay "#00000099"
     scrim.modal "#00000099"
     status.info "#60a5fa"
     status.success "#34d399"
@@ -39,8 +41,8 @@ tokens {
     radius.md 8
     radius.lg 12
     radius.pill 999
-    font.ui "sans-serif"
-    font.mono "monospace"
+    font.ui "system-ui, sans-serif"
+    font.mono "ui-monospace, monospace"
     font.size-sm 13
     font.size-md 14
     font.size-lg 16

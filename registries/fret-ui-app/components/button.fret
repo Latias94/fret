@@ -10,7 +10,6 @@ style ".app-button" {
     border-width 1
     border-color $accent.primary
     radius $radius.md
-    rim-color $rim.highlight
     cue-click "@fret-ui/app/cues/click" haptic="light"
     transition bg "80ms" ease
     transition border-color "80ms" ease
@@ -22,14 +21,16 @@ style ".app-button:hover" {
 style ".app-button:active" {
     bg $accent.active
     border-color $accent.active
+    transition bg "0ms" linear
+    transition border-color "0ms" linear
 }
-style ".app-button[variant='secondary']" { bg $surface.elevated; border-color $border.default; }
-style ".app-button[variant='secondary']:hover" { bg $accent.subtle; border-color $border.strong; }
+style ".app-button[variant='secondary']" { bg $surface.elevated; border-color $border.subtle; }
+style ".app-button[variant='secondary']:hover" { bg $accent.subtle; border-color $border.default; }
 style ".app-button[variant='secondary']:active" { bg $surface.raised; border-color $border.strong; }
 style ".app-button[variant='outline']" { bg $surface.input; border-color $border.default; }
 style ".app-button[variant='outline']:hover" { bg $surface.elevated; border-color $border.strong; }
 style ".app-button[variant='outline']:active" { bg $accent.subtle; border-color $border.strong; }
-style ".app-button[variant='ghost']" { bg "{alpha($surface.base, 0)}"; border-color "{alpha($border.default, 0)}"; rim-color "{alpha($rim.highlight, 0)}"; }
+style ".app-button[variant='ghost']" { bg "{alpha($surface.base, 0)}"; border-color "{alpha($border.default, 0)}"; }
 style ".app-button[variant='ghost']:hover" { bg $surface.elevated; border-color "{alpha($border.default, 0)}"; }
 style ".app-button[variant='ghost']:active" { bg $accent.subtle; border-color "{alpha($border.default, 0)}"; }
 style ".app-button[variant='destructive']" { bg $status.danger; border-color $status.danger; }

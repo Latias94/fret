@@ -1,8 +1,9 @@
 import "icon_button.fret"
 import "@fret-ui/icons/index.fret" as=icons
 
-style ".studio-icon-button:checked" { bg $accent.subtle; }
-style ".studio-icon-button:checked:hover" { bg "{mix($accent.subtle, $surface.hover, 0.3)}"; }
+style ".studio-icon-button:checked" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-icon-button:checked:hover" { bg "{mix($accent.subtle, $surface.hover, 0.3)}"; border-color $accent.primary; }
+style ".studio-icon-button:checked:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
 
 export template "ToggleButton" {
     param label

@@ -2,7 +2,7 @@ import "inspector_section.fret"
 import "@fret-ui/icons/index.fret" as=icons
 
 style ".studio-outliner" { width "100%"; min-height 0; flex-direction column; bg $surface.raised; }
-style ".studio-outline-scroll" { width "100%"; min-height 0; flex-direction column; bg $surface.input; }
+style ".studio-outline-scroll" { width "100%"; min-height 0; flex-direction column; bg $surface.input; overscroll-behavior contain; }
 style ".studio-outline-branch" { width "100%"; flex-direction column; }
 style ".studio-outliner-row" {
     width "100%"
@@ -15,7 +15,9 @@ style ".studio-outliner-row" {
     border-left-width 2
 }
 style ".studio-outliner-row:rtl" { border-left-width 0; border-right-width 2; }
+style ".studio-outliner-row.hovered" { bg $surface.hover; }
 style ".studio-outliner-row.selected" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-outliner-row.selected.hovered" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
 style ".studio-outliner-focus-ring" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-outliner-fold" { width 24; height 24; flex-shrink 0; align-items center; justify-content center; }
 style ".studio-outliner-label" {
@@ -63,11 +65,13 @@ export template "TreeOutliner" {
                 box id=row-styles part=style-prototype display=none {
                     box id=row part=row class=studio-outliner-row {
                         box id=fold part=fold class=studio-outliner-fold {
-                            use "icons::Icon" id=chevron part=glyph path=$icons::icon.chevron-right color=$text.secondary
+                            use "icons::Icon" id=chevron part=glyph path=$icons::icon.chevron-right size=14 color=$text.secondary
                         }
                         text "" id=label part=label class=studio-outliner-label
                     }
                     box id=selected-row part=selected-row class="studio-outliner-row selected"
+                    box id=hover-row part=hover-row class="studio-outliner-row hovered"
+                    box id=selected-hover-row part=selected-hover-row class="studio-outliner-row selected hovered"
                     box part=focus-ring class=studio-outliner-focus-ring
                 }
             }

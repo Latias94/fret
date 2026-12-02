@@ -11,7 +11,7 @@ style ".app-switch" {
     transition bg "80ms" ease
 }
 style ".app-switch:hover" { bg $accent.subtle; }
-style ".app-switch:active" { bg $surface.elevated; }
+style ".app-switch:active" { bg $surface.elevated; transition bg "0ms" linear; }
 style ".app-switch:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".app-switch:disabled" { bg "{alpha($surface.base, 0)}"; cursor auto; }
 
@@ -37,6 +37,9 @@ style ".app-switch-thumb" {
     height 14
     radius $radius.pill
     bg $text.muted
+    shadow-color $shadow.overlay
+    shadow-blur 3
+    shadow-offset-y 1
     transition translate-x "120ms" spring 0.043 1
 }
 // Track width minus thumb width, both borders, and combined inline padding.

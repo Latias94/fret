@@ -5,6 +5,7 @@ mod input;
 mod redraw;
 
 pub(super) use drag::MouseDrag;
+pub(super) use input::MouseMotionBatch;
 
 use std::time::Instant;
 
@@ -611,6 +612,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
+        self.flush_mouse_motion(event_loop);
         match event {
             HostEvent::Accessibility(event) => {
                 let Some(&id) = self.session.native.get(&event.window_id) else {

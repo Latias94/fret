@@ -22,9 +22,11 @@ use crate::{
 
 pub(super) const LABEL_WIDTH: &str = "label_width";
 pub(super) const DEFAULT_LABEL_WIDTH: f64 = 112.0;
+pub(super) const COLOR_SWATCH_ACTION: &str = "color_swatch_action";
 pub(super) const TEMPLATE: &str = "FretInspectorRows";
 pub(super) const RESET: &str = "fret.inspector.reset";
 pub(super) const KEYFRAME: &str = "fret.inspector.keyframe";
+pub(super) const LABEL_MAX_PERCENT: u32 = 44;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Row {
@@ -341,11 +343,17 @@ pub(super) fn row_parts(
     epoch: u64,
 ) -> Result<Vec<(NodeId, Field, RowPaths)>, InspectorError> {
     let mut nodes = HashMap::new();
+    let mut numbers = HashMap::new();
     let mut pending = vec![mount.root()];
     while let Some(node) = pending.pop() {
         pending.extend_from_slice(tree.children(node));
         if let Some(key) = tree.key(node) {
             nodes.entry(SmolStr::new(key)).or_insert(node);
+        }
+        if mount.tag(node) == Some("drag_number")
+            && let Some(binding) = mount.write_binding(node, "value")
+        {
+            numbers.insert(binding.path, node);
         }
     }
     rows.iter()
@@ -359,6 +367,7 @@ pub(super) fn row_parts(
                 .ok_or(InspectorError::Skin)?;
             let control = find_part(tree, mount, skin, "control").ok_or(InspectorError::Skin)?;
             let path = |prop: &str| local_path(mount, store, &format!("{prop}_{id}"));
+            let field_path = path("field")?;
             let channels = if row.meta.read_only {
                 &[]
             } else {
@@ -366,17 +375,19 @@ pub(super) fn row_parts(
             };
             let editor_count = channels.len().max(1);
             let asset = !row.meta.read_only && matches!(row.meta.kind, FieldKind::Asset { .. });
-            let vec3: Option<[NodeId; 3]> = find_part(tree, mount, control, "axes")
-                .and_then(|axes| tree.children(axes).try_into().ok());
             let mut editors = Vec::with_capacity(editor_count);
             let mut axis_paths = Vec::with_capacity(channels.len());
             let mut picker = None;
             for axis in 0..editor_count {
-                let node = if let Some(scrubs) = vec3 {
-                    scrubs
-                        .get(axis)
-                        .and_then(|&scrub| find_part(tree, mount, scrub, "input"))
-                        .ok_or(InspectorError::Skin)?
+                let editor_path = if channels.is_empty() {
+                    field_path
+                } else {
+                    let axis_path = local_path(mount, store, &format!("field_{id}_{axis}"))?;
+                    axis_paths.push(axis_path);
+                    axis_path
+                };
+                let node = if let Some(&number) = numbers.get(&editor_path) {
+                    find_part(tree, mount, number, "input").unwrap_or(number)
                 } else {
                     get(&format!("editor-{id}-{axis}"))?
                 };
@@ -410,13 +421,10 @@ pub(super) fn row_parts(
                     label_control(tree, editor, label, row.meta.tooltip.as_ref())?;
                 }
                 editors.push(editor);
-                if !channels.is_empty() {
-                    axis_paths.push(local_path(mount, store, &format!("field_{id}_{axis}"))?);
-                }
             }
             label_control(tree, skin, label, row.meta.tooltip.as_ref())?;
             let field = Field {
-                path: path("field")?,
+                path: field_path,
                 meta: row.meta.clone(),
                 editors,
                 axis_paths,
@@ -472,6 +480,7 @@ pub(super) fn selection_source(
     };
     let mut source = Source {
         asset_picker: has_template("AssetPickerPopover"),
+        scrub_number: has_template("ScrubNumber"),
         vec3_row: has_template("Vec3Row"),
         ..Default::default()
     };
@@ -503,16 +512,18 @@ pub(super) fn selection_source(
     }
     let _ = writeln!(
         source.code,
-        "state {LABEL_WIDTH} {DEFAULT_LABEL_WIDTH:.1}\ntemplate {TEMPLATE} {{"
+        "state {LABEL_WIDTH} {DEFAULT_LABEL_WIDTH:.1}\nstate {COLOR_SWATCH_ACTION} #null\ntemplate {TEMPLATE} {{"
     );
-    source.code.push_str(
-        r##"
-        box width="100%" flex-direction=column {
-            box id=divider-track {
-                box width="{label_width}" flex-shrink=0 height=10
-                box id=inspector-divider width=1 height=10 background="#687080"
-            }
-    "##,
+    let _ = writeln!(
+        source.code,
+        r#"
+        box width="100%" min-width=0 flex-direction=column {{
+            box id=divider-track class=studio-inspector-columns {{
+                text "PROPERTY" id=inspector-label-heading class=studio-inspector-heading width="{{label_width}}" max-width="{LABEL_MAX_PERCENT}%" flex-shrink=0
+                box id=inspector-divider class=studio-inspector-divider
+                text "VALUE" class=studio-inspector-heading width=0 flex-grow=1
+            }}
+        "#
     );
     let mut groups = Vec::<(&SmolStr, Vec<&Row>)>::new();
     for row in rows {
@@ -552,6 +563,7 @@ struct Source {
     code: String,
     literals: Vec<Value>,
     asset_picker: bool,
+    scrub_number: bool,
     vec3_row: bool,
 }
 
@@ -594,8 +606,8 @@ impl Source {
             let _ = writeln!(
                 self.code,
                 r#"
-            box id=row-{id} width="100%" {{
-                use Vec3Row id=skin-{id} label={label} label_width="{{label_width}}" reason={reason} \
+            box id=row-{id} width="100%" min-width=0 {{
+                use Vec3Row id=skin-{id} label={label} label_width="{{label_width}}" label_max_width="{LABEL_MAX_PERCENT}%" reason={reason} \
                     mixed="{{mixed_{id}}}" overridden="{{overridden_{id}}}" keyframed="{{keyframed_{id}}}" \
                     on_reset="{RESET}" on_keyframe="{{keyframe_action_{id}}}" drag_speed={speed} precision={precision} step={step} \
                     x="{{field_{id}_0}}" y="{{field_{id}_1}}" z="{{field_{id}_2}}"
@@ -603,22 +615,34 @@ impl Source {
             );
             return;
         }
+        let reflow = !read_only && !row.meta.kind.channels().is_empty();
         let _ = writeln!(
             self.code,
             r#"
-            box id=row-{id} width="100%" {{
-                use PropertyRow id=skin-{id} label={label} label_width="{{label_width}}" read_only=#{read_only} reason={reason} \
+            box id=row-{id} width="100%" min-width=0 {{
+                use PropertyRow id=skin-{id} label={label} label_width="{{label_width}}" label_max_width="{LABEL_MAX_PERCENT}%" \
+                    read_only=#{read_only} reason={reason} reflow=#{reflow} \
                     mixed="{{mixed_{id}}}" overridden="{{overridden_{id}}}" keyframed="{{keyframed_{id}}}" \
                     on_reset="{RESET}" on_keyframe="{{keyframe_action_{id}}}" {{
                     slot control {{
-                        box align-items=center gap=4 min-width=0 flex-shrink=0 {{
+                        box class=studio-inspector-editors class:reflow=#{reflow} width="100%" min-width=0 align-items=center gap=4 {{
         "#
         );
         if is_color(&row.meta.kind) {
-            let _ = writeln!(
-                self.code,
-                "box width=18 height=18 flex-shrink=0 bg=\"{{field_{id} == null ? empty_swatch : field_{id}}}\""
+            let appearance = format!(
+                r#"id=color-swatch class=studio-inspector-swatch bg="{{field_{id} == null ? empty_swatch : field_{id}}}""#
             );
+            if read_only {
+                let _ = writeln!(self.code, "box {appearance}");
+            } else {
+                let path = self.literal(row.meta.path.as_str().into());
+                let name = self.literal(format_smolstr!("Edit {}", field_label(&row.meta)).into());
+                let _ = writeln!(
+                    self.code,
+                    r#"button {appearance} aria-label={name} disabled="{{{COLOR_SWATCH_ACTION} == null}}" \
+                        on-click="{{{COLOR_SWATCH_ACTION}}}" arg={path}"#
+                );
+            }
         }
         self.editors(row, &id);
         self.code.push_str("}\n}\n}\n}\n");
@@ -626,34 +650,40 @@ impl Source {
 
     fn editors(&mut self, row: &Row, id: &str) {
         const A11Y: &str = r#"labelled-by="{label_ref}" described-by="{reason_ref}""#;
+        const FULL_WIDTH: &str = r#"width="100%" min-width=0 flex-grow=1"#;
         let meta = &row.meta;
         let key = format!("editor-{id}-0");
         let value = format!("{{field_{id}}}");
         if meta.read_only {
             let _ = writeln!(
                 self.code,
-                "text id={key} {A11Y} read-only=#true selectable=#true focusable=#true value=\"{{caption_{id}}}\""
+                "text id={key} class=studio-property-readonly {A11Y} read-only=#true selectable=#true focusable=#true value=\"{{caption_{id}}}\""
             );
             return;
         }
-        let size = "height=24 flex-shrink=0";
         match &meta.kind {
             FieldKind::Bool => {
                 let _ = writeln!(
                     self.code,
-                    "toggle id={key} {A11Y} bind:checked=\"{value}\" width=32 {size}"
+                    r#"
+                    toggle id={key} class=studio-inspector-checkbox {A11Y} bind:checked="{value}" {{
+                        if "{{$self.checked != false}}" {{
+                            icon id=check class=studio-inspector-check stroke-width=2 \
+                                path="{{$self.checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}}"
+                        }}
+                    }}"#
                 );
             }
             FieldKind::String => {
                 let _ = writeln!(
                     self.code,
-                    "text_input id={key} {A11Y} bind:value=\"{value}\" commit=blur width=144 {size}"
+                    "text_input id={key} class=studio-inspector-input {A11Y} bind:value=\"{value}\" commit=blur {FULL_WIDTH}"
                 );
             }
             FieldKind::Asset { .. } => {
                 let label = self.literal(field_label(meta).as_str().into());
                 let path = self.literal(meta.path.as_str().into());
-                let _ = writeln!(self.code, "box id={key} width=144 {{");
+                let _ = writeln!(self.code, "box id={key} {FULL_WIDTH} {{");
                 if self.asset_picker {
                     let _ = writeln!(
                         self.code,
@@ -673,70 +703,147 @@ impl Source {
             FieldKind::Enum(options) => {
                 let _ = writeln!(
                     self.code,
-                    r#"dropdown id={key} {A11Y} bind:value="{value}" width=120 {size} {{
-                    text part=label value="{value}" width=120 {size}
-                    box part=popup width=120 flex-direction=column {{"#
+                    r#"dropdown id={key} class="studio-inspector-input studio-inspector-select" {A11Y} bind:value="{value}" {FULL_WIDTH} {{
+                    text part=label class=studio-inspector-choice value="{value}" pointer-filter=ignore-tree
+                    icon "M6 9l6 6 6-6" class=studio-inspector-chevron stroke-width=2
+                    box part=popup class=studio-inspector-options {{"#
                 );
                 for (index, option) in options.iter().enumerate() {
                     let option = self.literal(option.as_str().into());
                     let _ = writeln!(
                         self.code,
-                        "text id=option-{index} part=option value={option} aria-label={option} height=24"
+                        "text id=option-{index} part=option class=studio-inspector-option value={option} aria-label={option}"
                     );
                 }
                 self.code.push_str("}\n}\n");
             }
             FieldKind::Int { min, max } => {
-                let min = min.map(Value::I64);
-                let max = max.map(Value::I64);
-                let props = self.number_props(meta, 1.0, min, max);
-                self.number(&key, &value, 104, true, &props);
+                self.number(
+                    &key,
+                    &value,
+                    meta,
+                    min.map(Value::I64),
+                    max.map(Value::I64),
+                    None,
+                );
             }
-            FieldKind::Float {
-                min,
-                max,
-                drag_speed,
-            } => {
-                let props =
-                    self.number_props(meta, *drag_speed, min.map(Value::F64), max.map(Value::F64));
-                self.number(&key, &value, 104, false, &props);
+            FieldKind::Float { min, max, .. } => {
+                self.number(
+                    &key,
+                    &value,
+                    meta,
+                    min.map(Value::F64),
+                    max.map(Value::F64),
+                    None,
+                );
             }
             kind if !kind.channels().is_empty() => {
                 let color = is_color(kind);
-                let min = color.then_some(Value::F64(0.0));
-                let max = color.then_some(Value::F64(1.0));
-                let props = self.number_props(meta, drag_speed(kind).unwrap_or(1.0), min, max);
                 for (axis, channel) in kind.channels().iter().enumerate() {
-                    let _ = writeln!(
-                        self.code,
-                        r#"
-                        box gap=3 align-items=center flex-shrink=0 {{
-                            text "{}" width=12 flex-shrink=0"#,
-                        channel.label
-                    );
                     self.number(
                         &format!("editor-{id}-{axis}"),
                         &format!("{{field_{id}_{axis}}}"),
-                        54,
-                        false,
-                        &props,
+                        meta,
+                        color.then_some(Value::F64(0.0)),
+                        color.then_some(Value::F64(1.0)),
+                        Some(channel.label),
                     );
-                    self.code.push_str("}\n");
                 }
             }
             _ => {
-                let _ = writeln!(self.code, "text id={key} {A11Y} value=\"{value}\"");
+                let _ = writeln!(
+                    self.code,
+                    "text id={key} class=studio-property-readonly {A11Y} value=\"{value}\""
+                );
             }
         }
     }
 
-    fn number(&mut self, id: &str, value: &str, width: u32, integer: bool, props: &str) {
-        // Keep the model's number binding on the control. Its input part owns the text draft.
+    fn number(
+        &mut self,
+        id: &str,
+        value: &str,
+        meta: &FieldMeta,
+        min: Option<Value>,
+        max: Option<Value>,
+        channel: Option<&str>,
+    ) {
+        let integer = matches!(meta.kind, FieldKind::Int { .. });
+        let precision = meta.precision.unwrap_or(if integer { 0 } else { 2 });
+        let speed = match meta.kind {
+            FieldKind::Float { drag_speed, .. } => drag_speed,
+            _ => drag_speed(&meta.kind).unwrap_or(1.0),
+        };
+        let color = is_color(&meta.kind);
+        let bounded = min.is_some() && max.is_some();
+        let width = match channel {
+            None => "\"100%\"",
+            Some(_) if color => "38",
+            Some(_) => "50",
+        };
+        let cap = if color {
+            ""
+        } else {
+            channel.unwrap_or_default()
+        };
+        let tint = match channel {
+            Some("X" | "R") => "$axis.x",
+            Some("Y" | "G") => "$axis.y",
+            Some("Z" | "B") => "$axis.z",
+            _ => "$text.muted",
+        };
+        let accessible_name = self.literal(
+            channel
+                .map_or_else(
+                    || field_label(meta),
+                    |channel| format_smolstr!("{} {channel}", field_label(meta)),
+                )
+                .into(),
+        );
+        let speed_prop = if self.scrub_number {
+            "drag_speed"
+        } else {
+            "drag-speed"
+        };
+        let props = self.number_props(meta, speed_prop, speed, min, max);
+        if self.scrub_number {
+            let axis = cap.to_ascii_lowercase();
+            let indicator = if color { tint } else { "#null" };
+            let _ = writeln!(
+                self.code,
+                r#"use ScrubNumber id=number-{id} target="{value}" width={width} min-width=0 flex-grow=1 \
+                    label="{cap}" axis="{axis}" indicator={indicator} compact=#true feedback=#false \
+                    accessible_name={accessible_name} label_ref="{{label_ref}}" reason_ref="{{reason_ref}}" \
+                    integer=#{integer} precision={precision} {props}"#
+            );
+            return;
+        }
+        let grow = u8::from(channel.is_none());
         let _ = writeln!(
             self.code,
             r#"
-            drag_number id=number-{id} bind:value="{value}" width={width} height=24 flex-shrink=0 focusable=#false integer=#{integer} {props} {{
-                text id={id} part=input width="100%" height="100%" focusable=#true labelled-by="{{label_ref}}" described-by="{{reason_ref}}"
+            drag_number id=number-{id} class=studio-inspector-number bind:value="{value}" \
+                width={width} min-width=0 max-width="100%" flex-grow={grow} focusable=#false hide-scrub-cursor=#true integer=#{integer} precision={precision} {props} {{"#
+        );
+        if bounded {
+            self.code
+                .push_str("box part=fill class=studio-inspector-number-fill\n");
+        }
+        if color {
+            let _ = writeln!(
+                self.code,
+                "box class=studio-inspector-channel-indicator bg={tint}"
+            );
+        } else if !cap.is_empty() {
+            let _ = writeln!(
+                self.code,
+                r#"text "{cap}" part=handle class=studio-inspector-number-cap color={tint}"#
+            );
+        }
+        let _ = writeln!(
+            self.code,
+            r#"text id={id} part=input class=studio-inspector-number-input aria-label={accessible_name} \
+                labelled-by="{{label_ref}}" described-by="{{reason_ref}}"
             }}"#
         );
     }
@@ -744,6 +851,7 @@ impl Source {
     fn number_props(
         &mut self,
         meta: &FieldMeta,
+        speed_prop: &str,
         speed: f32,
         min: Option<Value>,
         max: Option<Value>,
@@ -751,15 +859,11 @@ impl Source {
         let mut props = String::new();
         let properties = [
             (
-                "drag-speed",
+                speed_prop,
                 speed.is_finite().then_some(Value::F64(speed.into())),
             ),
             ("min", min),
             ("max", max),
-            (
-                "precision",
-                meta.precision.map(|value| Value::I64(value.into())),
-            ),
             ("unit", meta.unit.as_ref().map(|unit| unit.as_str().into())),
             ("step", meta.step.map(Value::F64)),
         ];

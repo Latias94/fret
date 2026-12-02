@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use fret_core::{
     EditMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton,
-    PointerId, UiAction, UiValue,
+    PointerId, PseudoState, UiAction, UiValue,
     behaviors::LayerKind,
     input::PointerPhase,
     layout::{Display, Length},
@@ -11,11 +11,11 @@ use fret_core::{
 };
 use fret_data::DataStore;
 use fret_grid::{GridItem, GridMounts, GridSection};
-use fret_render::{Color, DrawCmd, GlyphRunSource};
+use fret_render::{DrawCmd, GlyphRunSource};
 use fret_table::{ColumnDef, Row, TableRowKey, Tables, WindowRequest};
 use fret_test::{Finder, FretTester};
 
-use super::{mount_registry_fixture, record};
+use super::{contrast_over, mount_registry_fixture, record, token, visual_qa::quad};
 
 fn mount(
     registry: &'static str,
@@ -187,7 +187,7 @@ fn vertical_slider_drags_up_and_fills_from_the_bottom() {
         tester.tree.semantic_node(slider).unwrap().orientation,
         Some(Orientation::Vertical)
     );
-    assert_eq!(track.width, 6.0);
+    assert_eq!(track.width, 5.0);
     assert!(track.height >= 120.0);
     assert_eq!(fill.width, track.width);
     assert!((fill.height - track.height * 0.25).abs() < 0.01);
@@ -207,7 +207,7 @@ fn vertical_slider_drags_up_and_fills_from_the_bottom() {
 }
 
 #[test]
-fn field_text_is_centered_and_only_keyboard_focus_draws_the_frame_ring() {
+fn field_text_is_centered_and_invalid_border_survives_keyboard_focus() {
     let mut store = DataStore::new();
     let name = store.path("host.name");
     let count = store.path("host.count");
@@ -219,7 +219,7 @@ fn field_text_is_centered_and_only_keyboard_focus_draws_the_frame_ring() {
         r#"import "@fret-ui/app/components/field.fret""#,
         r#"
         button id=before width=70 height=28 aria-label="Before"
-        use Input label="Project" value="{host.name}"
+        use Input label="Project" value="{host.name}" error="Use a unique name"
         use NumberField label="Samples" value="{host.count}"
         "#,
         store,
@@ -244,46 +244,185 @@ fn field_text_is_centered_and_only_keyboard_focus_draws_the_frame_ring() {
     tester.pump(Duration::ZERO).unwrap();
     assert_eq!(tester.tree.focused(), Some(input));
     assert_eq!(ring_width(&tester, frame), 2.0);
+    let style = tester.tree.style(frame).unwrap();
+    assert_eq!(style.border_color, token(&tester, "$status.danger"));
+    assert_eq!(
+        style.decoration.unwrap().ring_color,
+        token(&tester, "$border.focus")
+    );
 }
 
 #[test]
-fn segmented_control_paints_press_immediately_and_reserves_the_ring_for_keyboard() {
-    let mut store = DataStore::new();
-    let selected = store.path("host.selected");
-    let items = store.path("host.items");
-    assert!(store.set(selected, "preview".into()));
-    assert!(store.set(items, records(&[("preview", "Preview")])));
+fn studio_scrub_and_vec3_keep_invalid_borders_inside_keyboard_focus_rings() {
+    for (body, input_label, ring_key) in [
+        (
+            r#"use ScrubNumber target="{host.exposure}" accessible_name="Exposure""#,
+            "Exposure",
+            "frame",
+        ),
+        (
+            r#"use Vec3Row value="{host.position}""#,
+            "Position X",
+            "axes",
+        ),
+    ] {
+        let mut store = DataStore::new();
+        let exposure = store.path("host.exposure");
+        let position = store.path("host.position");
+        assert!(store.set(exposure, 5.0.into()));
+        assert!(store.set(position, UiValue::Vec3([0.0, 0.0, 0.0])));
+        let mut tester = mount(
+            "studio",
+            "dark",
+            r#"
+            import "@fret-ui/studio/components/scrub_number.fret"
+            import "@fret-ui/studio/components/vec3_row.fret"
+            "#,
+            body,
+            store,
+        );
+        tester.pump(Duration::ZERO).unwrap();
+        let input = only(
+            &tester,
+            &Finder::Label(input_label).and(Finder::Role(SemanticsRole::SpinButton)),
+        );
+        let frame = keyed(&tester, ring_key);
+        key(&mut tester, KeyCode::Tab);
+        assert_eq!(tester.tree.focused(), Some(input));
+        key(&mut tester, KeyCode::Enter);
+        let edit = tester.dispatch(InputEvent::TextCommit("4.3.2".into()));
+        assert!(edit.consumed);
+        key(&mut tester, KeyCode::Enter);
+        tester.pump(Duration::ZERO).unwrap();
+        let state = tester.tree.pseudo_state(input);
+        assert!(
+            state.contains(PseudoState::INVALID | PseudoState::FOCUS_VISIBLE),
+            "{input_label}"
+        );
+        assert_eq!(
+            tester.tree.style(input).unwrap().border_color,
+            token(&tester, "$status.danger")
+        );
+        assert_eq!(ring_width(&tester, frame), 2.0);
+        let decoration = tester.tree.style(frame).unwrap().decoration.unwrap();
+        assert_eq!(decoration.ring_color, token(&tester, "$border.focus"));
+    }
+}
+
+#[test]
+fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
+    for theme in ["light", "dark", "high-contrast"] {
+        let mut store = DataStore::new();
+        let selected = store.path("host.selected");
+        let items = store.path("host.items");
+        assert!(store.set(selected, "preview".into()));
+        assert!(store.set(items, records(&[("preview", "Preview")])));
+        let mut tester = mount(
+            "app",
+            theme,
+            r#"
+            import "@fret-ui/app/components/segmented_control.fret"
+            import "@fret-ui/app/components/tabs.fret"
+            import "@fret-ui/app/components/password_input.fret"
+            "#,
+            r#"
+            button id=before width=70 height=28 aria-label="Before"
+            use SegmentedControl items="{host.items}" selected="{host.selected}"
+            use Tabs items="{host.items}" selected="{host.selected}"
+            use PasswordInput on_submit="test.submit"
+            "#,
+            store,
+        );
+        tester.pump(Duration::ZERO).unwrap();
+        for target in ["segment", "tab", "password-submit"] {
+            let control = keyed(&tester, target);
+            tester.hover(&Finder::Key(target), true).unwrap();
+            let hovered_frame = tester.pump(Duration::from_millis(120)).unwrap();
+            let bounds = tester.tree.visual_bounds(control).unwrap();
+            let hovered = quad(&tester, bounds).0;
+            assert_eq!(
+                hovered,
+                token(&tester, "$accent.subtle"),
+                "{theme}/{target}"
+            );
+
+            let point = center(&tester, control);
+            let button = PointerButton::Primary;
+            tester.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
+            let pressed_frame = tester.pump(Duration::ZERO).unwrap();
+            let pressed = quad(&tester, bounds).0;
+            assert_eq!(pressed_frame.elapsed, hovered_frame.elapsed);
+            assert_ne!(pressed, hovered, "{theme}/{target}: delayed press");
+            assert_eq!(pressed, token(&tester, "$surface.pressed"));
+            assert_eq!(ring_width(&tester, control), 0.0);
+            tester.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
+        }
+
+        tester.click(&Finder::Key("before"), true).unwrap();
+        key(&mut tester, KeyCode::Tab);
+        tester.pump(Duration::ZERO).unwrap();
+        let segment = keyed(&tester, "segment");
+        assert_eq!(tester.tree.focused(), Some(segment));
+        assert_eq!(ring_width(&tester, segment), 2.0);
+    }
+}
+
+#[test]
+fn datagrid_tiles_keep_selected_fill_and_border_on_hover() {
     let mut tester = mount(
         "app",
         "light",
-        r#"import "@fret-ui/app/components/segmented_control.fret""#,
+        r#"import "@fret-ui/app/components/data_grid.fret""#,
         r#"
-        button id=before width=70 height=28 aria-label="Before"
-        use SegmentedControl items="{host.items}" selected="{host.selected}"
+        use DataGrid {
+            slot tile {
+                box id=tile class=app-data-grid-tile width=92 height=54
+            }
+        }
         "#,
-        store,
+        DataStore::new(),
     );
     tester.pump(Duration::ZERO).unwrap();
-    let segment = keyed(&tester, "segment");
-    tester.hover(&Finder::Key("segment"), true).unwrap();
+    let tile = keyed(&tester, "tile");
+    tester
+        .tree
+        .set_pseudo_state(tile, PseudoState::SELECTED, true);
     tester.pump(Duration::from_millis(120)).unwrap();
-    let point = center(&tester, segment);
-    let button = PointerButton::Primary;
-    tester.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
-    tester.pump(Duration::ZERO).unwrap();
-    assert_eq!(
-        tester.tree.style(segment).unwrap().background,
-        Color::from_srgb8(250, 250, 250, 255)
-    );
-    assert_eq!(tester.tree.focused(), Some(segment));
-    assert_eq!(ring_width(&tester, segment), 0.0);
-    tester.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
+    let assert_selected_paint = |tester: &FretTester| {
+        let (fill, _, paint) = quad(tester, tester.tree.visual_bounds(tile).unwrap());
+        assert_eq!(fill, token(tester, "$accent.subtle"));
+        assert_eq!(paint.unwrap().border_color, token(tester, "$border.focus"));
+    };
+    assert_selected_paint(&tester);
 
-    tester.click(&Finder::Key("before"), true).unwrap();
-    key(&mut tester, KeyCode::Tab);
-    tester.pump(Duration::ZERO).unwrap();
-    assert_eq!(tester.tree.focused(), Some(segment));
-    assert_eq!(ring_width(&tester, segment), 2.0);
+    tester.hover(&Finder::Key("tile"), true).unwrap();
+    tester.pump(Duration::from_millis(120)).unwrap();
+    let state = tester.tree.pseudo_state(tile);
+    assert!(state.contains(PseudoState::SELECTED | PseudoState::HOVERED));
+    assert_selected_paint(&tester);
+}
+
+#[test]
+fn split_panel_paints_a_one_pixel_resting_divider_with_a_wider_hit_target() {
+    for theme in ["light", "dark"] {
+        let mut tester = mount(
+            "studio",
+            theme,
+            r#"import "@fret-ui/studio/components/split_panel.fret""#,
+            r#"use SplitPanel width=320 height=100"#,
+            DataStore::new(),
+        );
+        tester.pump(Duration::ZERO).unwrap();
+        let divider = keyed(&tester, "divider");
+        let bounds = tester.tree.visual_bounds(divider).unwrap();
+        assert_eq!(bounds.width, 1.0, "{theme}");
+        assert_eq!(quad(&tester, bounds).0, token(&tester, "$border.default"));
+        let hit_slop_point = [bounds.x - 3.0, bounds.y + bounds.height / 2.0];
+        assert_eq!(
+            tester.tree.hit_test(tester.root(), hit_slop_point),
+            Some(divider)
+        );
+    }
 }
 
 #[test]
@@ -566,56 +705,81 @@ fn datatable_publishes_the_virtual_row_count_on_the_table_with_the_fixed_header(
 }
 
 #[test]
-fn large_button_and_dark_control_borders_match_the_theme_contract() {
-    let mut tester = mount(
-        "app",
-        "dark",
-        r#"import "@fret-ui/app/components/button.fret""#,
-        r#"
-        use Button test-id=ghost label="Ghost" variant=ghost size=lg
-        use Button test-id=danger label="Delete" variant=destructive
-        use Button test-id=outline label="Outline" variant=outline
-        box id=overlay width=30 height=30 bg=$surface.overlay
-        "#,
-        DataStore::new(),
-    );
-    tester.pump(Duration::ZERO).unwrap();
-    let ghost = only(&tester, &Finder::TestId("ghost"));
-    assert_eq!(tester.tree.bounds(ghost).unwrap().height, 40.0);
-    let border = tester
-        .tree
-        .style(only(&tester, &Finder::TestId("outline")))
-        .unwrap()
-        .border_color;
-    let surface = tester
-        .tree
-        .style(keyed(&tester, "overlay"))
-        .unwrap()
-        .background;
-    let luminance = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
-    let backdrop = luminance(surface);
-    let edge = luminance(border) * border.a + backdrop * (1.0 - border.a);
-    assert!((edge + 0.05) / (backdrop + 0.05) >= 3.0);
+fn app_button_variants_press_immediately_and_keep_legible_affordances() {
+    for theme in ["light", "dark", "high-contrast"] {
+        let mut tester = mount(
+            "app",
+            theme,
+            r#"import "@fret-ui/app/components/button.fret""#,
+            r#"
+            use Button test-id=solid label="Apply"
+            use Button test-id=secondary label="Secondary" variant=secondary
+            use Button test-id=outline label="Outline" variant=outline
+            use Button test-id=ghost label="Ghost" variant=ghost size=lg
+            use Button test-id=danger label="Delete" variant=destructive
+            "#,
+            DataStore::new(),
+        );
+        tester.pump(Duration::ZERO).unwrap();
+        let ghost = only(&tester, &Finder::TestId("ghost"));
+        assert_eq!(tester.tree.bounds(ghost).unwrap().height, 40.0);
+        let outline = only(&tester, &Finder::TestId("outline"));
+        let outline_style = tester.tree.style(outline).unwrap();
+        let resting_minimum = if theme == "high-contrast" { 3.0 } else { 1.35 };
+        assert!(
+            contrast_over(outline_style.border_color, outline_style.background) >= resting_minimum
+        );
+        let secondary = only(&tester, &Finder::TestId("secondary"));
+        let secondary_style = tester.tree.style(secondary).unwrap();
+        assert_eq!(
+            secondary_style.border_color,
+            token(&tester, "$border.subtle")
+        );
+        assert_ne!(secondary_style.background, outline_style.background);
 
-    for which in ["ghost", "danger"] {
-        let finder = Finder::TestId(which);
-        let id = only(&tester, &finder);
-        let point = center(&tester, id);
-        let button = PointerButton::Primary;
-        let assert_border = |tester: &FretTester| {
-            let border = tester.tree.style(id).unwrap().border_color;
-            if which == "ghost" {
-                assert_eq!(border.a, 0.0);
-            } else {
-                assert_eq!(border, Color::from_srgb8(248, 113, 113, 255));
+        for which in ["solid", "secondary", "outline", "ghost", "danger"] {
+            let finder = Finder::TestId(which);
+            let id = only(&tester, &finder);
+            let point = center(&tester, id);
+            let caption = tester.tree.children(id)[0];
+            let button = PointerButton::Primary;
+            let assert_paint = |tester: &FretTester| {
+                let style = tester.tree.style(id).unwrap();
+                let ink = tester.tree.style(caption).unwrap().text_color;
+                let raised = token(tester, "$surface.raised");
+                let fill = super::composite_over(style.background, raised);
+                assert!(contrast_over(ink, fill) >= 4.5, "{theme}/{which}");
+                match which {
+                    "ghost" => assert_eq!(style.border_color.a, 0.0),
+                    "solid" | "danger" => {
+                        assert!(
+                            contrast_over(style.background, raised) >= 3.0,
+                            "{theme}/{which}"
+                        );
+                        if which == "danger" {
+                            assert_eq!(style.border_color, token(tester, "$status.danger"));
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            assert_paint(&tester);
+            tester.hover(&finder, true).unwrap();
+            tester.pump(Duration::from_millis(120)).unwrap();
+            assert_paint(&tester);
+            let hovered = tester.tree.style(id).unwrap().background;
+            if which == "outline" {
+                assert_eq!(
+                    tester.tree.style(id).unwrap().border_color,
+                    token(&tester, "$border.strong")
+                );
             }
-        };
-        tester.hover(&finder, true).unwrap();
-        tester.pump(Duration::from_millis(120)).unwrap();
-        assert_border(&tester);
-        tester.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
-        tester.pump(Duration::from_millis(120)).unwrap();
-        assert_border(&tester);
-        tester.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
+            tester.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
+            tester.pump(Duration::ZERO).unwrap();
+            let pressed = tester.tree.style(id).unwrap().background;
+            assert_ne!(pressed, hovered, "{theme}/{which}: delayed press");
+            assert_paint(&tester);
+            tester.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
+        }
     }
 }

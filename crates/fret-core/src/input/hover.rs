@@ -190,7 +190,11 @@ impl UiTree {
             } else {
                 None
             };
+            let hit = previous.hit.filter(|_| {
+                same_surface && previous.point == point && previous.filtered == filtered
+            });
             *previous = PointerPosition {
+                hit,
                 submenu_hover,
                 ..value
             };

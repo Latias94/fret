@@ -1114,6 +1114,7 @@ impl UiTree {
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
+                    let scrolled = self.cancel_smooth_wheel(root, id);
                     if self.pointer_owned_elsewhere(root, id)
                         || self
                             .input
@@ -1126,11 +1127,12 @@ impl UiTree {
                                 && press.surface.is_some_and(|surface| surface != root)
                         })
                     {
-                        InputResponse::default()
+                        InputResponse::routed(None, scrolled)
                     } else {
                         self.forget_pointer(id);
-                        let response = self.cancel_pointer(id, false);
+                        let mut response = self.cancel_pointer(id, false);
                         self.release_buttons(id);
+                        response.consumed |= scrolled;
                         response
                     }
                 }

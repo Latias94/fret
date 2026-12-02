@@ -84,7 +84,8 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| !matches!(name.as_str(), "icons" | "select"))
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(app_theme, 45);
+    assert_eq!(app_theme, 47);
+    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#272830");
     let select = count(&app["select"]);
     assert_eq!(select, 1);
     assert!(app["select"]["option-height"].get("$value").is_some());
@@ -94,7 +95,8 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| name.as_str() != "icons")
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(palette, 48);
+    assert_eq!(palette, 49);
+    assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#4c9aff");
     let icon_catalog: serde_json::Value = serde_json::from_str(&fret(&[
         "tokens",
         "fret-to-dtcg",

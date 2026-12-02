@@ -9,7 +9,8 @@ style ".studio-property-row" {
     border-color $border.subtle
     bg $surface.raised
 }
-style ".studio-property-label-column" { height "100%"; flex-shrink 0; align-items center; gap $space.sm; }
+style ".studio-property-row.reflow" { height auto; min-height $control.height; padding-y $space.xs; }
+style ".studio-property-label-column" { align-self stretch; flex-shrink 0; align-items center; gap $space.sm; }
 style ".studio-property-label" {
     width 0
     flex-grow 1
@@ -22,7 +23,15 @@ style ".studio-property-label" {
 }
 style ".studio-property-label:disabled" { color $text.disabled; }
 style ".studio-property-control" { width 0; min-width 0; flex-grow 1; align-items center; }
-style ".studio-property-reason" { font-family $font.ui; font-size $font.size-sm; color $text.muted; wrap #false; }
+style ".studio-property-reason" {
+    min-width 0
+    max-width "24%"
+    font-family $font.ui
+    font-size $font.size-sm
+    color $text.muted
+    wrap #false
+    text-overflow ellipsis
+}
 style ".studio-property-action" {
     width 24
     height 24
@@ -30,24 +39,233 @@ style ".studio-property-action" {
     align-items center
     justify-content center
     radius $radius.sm
+    transition bg "80ms" ease-out
 }
 style ".studio-property-action:hover" { bg $surface.hover; }
-style ".studio-property-action:active" { bg $surface.pressed; }
+style ".studio-property-action:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".studio-property-action:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-property-group" { width "100%"; flex-direction column; }
+style ".studio-property-group-band" {
+    width "100%"
+    height 24
+    flex-shrink 0
+    align-items center
+    padding-x $space.lg
+    bg $surface.elevated
+    border-bottom-width 1
+    border-color $border.subtle
+}
 style ".studio-property-group-label" {
-    padding-top $space.sm
-    padding-bottom $space.xs
     font-family $font.ui
     font-size $font.size-sm
+    font-weight 600
     color $text.secondary
+    wrap #false
+    text-overflow ellipsis
 }
+
+export style ".studio-inspector-columns" {
+    width "100%"
+    height 22
+    flex-shrink 0
+    align-items center
+    padding-end $space.md
+    bg $surface.base
+    border-bottom-width 1
+    border-color $border.subtle
+}
+export style ".studio-inspector-heading" {
+    min-width 0
+    padding-start $space.lg
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 600
+    letter-spacing 0.6
+    wrap #false
+    text-overflow ellipsis
+}
+export style ".studio-inspector-divider" {
+    width 1
+    align-self stretch
+    flex-shrink 0
+    bg $border.default
+}
+export style ".studio-inspector-divider:hover" { bg $accent.primary; }
+export style ".studio-inspector-editors.reflow" { flex-wrap wrap; }
+
+export style ".studio-property-readonly" {
+    width 0
+    min-width 0
+    flex-grow 1
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    wrap #false
+    text-overflow ellipsis
+    clip-children #true
+}
+export style ".studio-inspector-checkbox" {
+    width 18
+    height 18
+    flex-shrink 0
+    align-items center
+    justify-content center
+    bg $surface.input
+    border-width 1
+    border-color $border.strong
+    radius $radius.sm
+    cursor pointer
+}
+export style ".studio-inspector-checkbox:hover" { bg $surface.hover; }
+export style ".studio-inspector-checkbox:active" { bg $surface.pressed; }
+export style ".studio-inspector-checkbox:checked" { bg $accent.primary; border-color $accent.primary; }
+export style ".studio-inspector-checkbox:checked:hover" { bg "{mix($accent.primary, $accent.hover, 0.25)}"; border-color $accent.primary; }
+export style ".studio-inspector-checkbox:checked:active" { bg $accent.active; border-color $accent.primary; }
+export style ".studio-inspector-checkbox:indeterminate" { bg $accent.primary; border-color $accent.primary; }
+export style ".studio-inspector-checkbox:indeterminate:hover" { bg "{mix($accent.primary, $accent.hover, 0.25)}"; border-color $accent.primary; }
+export style ".studio-inspector-checkbox:indeterminate:active" { bg $accent.active; border-color $accent.primary; }
+export style ".studio-inspector-checkbox:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style ".studio-inspector-check" { width 12; height 12; color $text.on-accent; pointer-filter ignore-tree; }
+
+export style ".studio-inspector-input" {
+    height 24
+    padding-x $space.sm
+    bg $surface.input
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    line-height 20
+    wrap #false
+    clip-children #true
+}
+export style ".studio-inspector-input:hover" { border-color $border.strong; }
+export style ".studio-inspector-input:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style ".studio-inspector-select" { align-items center; gap $space.xs; }
+export style ".studio-inspector-choice" {
+    width 0
+    min-width 0
+    flex-grow 1
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    wrap #false
+    text-overflow ellipsis
+}
+export style ".studio-inspector-chevron" {
+    width 12
+    height 12
+    flex-shrink 0
+    color $text.secondary
+    pointer-filter ignore-tree
+}
+export style ".studio-inspector-options" {
+    width 144
+    flex-direction column
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+}
+export style ".studio-inspector-option" {
+    height 24
+    padding-x $space.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    line-height 22
+    wrap #false
+    text-overflow ellipsis
+}
+export style ".studio-inspector-option:hover" { bg $surface.hover; }
+export style ".studio-inspector-option:focus-visible" { bg $accent.subtle; }
+
+export style ".studio-inspector-number" {
+    height 24
+    align-items stretch
+    bg $surface.input
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+    clip-children #true
+    transition border-color "80ms" ease-out
+}
+export style ".studio-inspector-number:hover" { border-color $border.strong; }
+export style ".studio-inspector-number:active" { border-color $border.strong; transition border-color "0ms" linear; }
+export style ".studio-inspector-number:focus-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style ".studio-inspector-number-fill" {
+    position absolute
+    inset-start 0
+    inset-top 0
+    width 0
+    height "100%"
+    bg $scrub.fill
+    pointer-filter ignore-tree
+}
+export style ".studio-inspector-channel-indicator" {
+    position absolute
+    inset-start 0
+    inset-top 0
+    width 2
+    height "100%"
+    pointer-filter ignore-tree
+}
+export style ".studio-inspector-number-cap" {
+    width 18
+    flex-shrink 0
+    border-end-width 1
+    border-color $border.subtle
+    bg $surface.elevated
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 600
+    line-height 18
+    text-align center
+    vertical-align center
+    wrap #false
+}
+export style ".studio-inspector-number-input" {
+    width 0
+    min-width 0
+    flex-grow 1
+    padding-x $space.xs
+    border-width 1
+    radius $radius.sm
+    color $text.primary
+    font-family $font.mono
+    font-size $font.size-sm
+    font-variant-numeric tabular
+    line-height 18
+    text-direction ltr
+    text-align end
+    vertical-align center
+    wrap #false
+    clip-children #true
+}
+export style ".studio-inspector-number-input:invalid" { border-color $status.danger; }
+export style ".studio-inspector-number-input:indeterminate" { color $text.secondary; }
+export style ".studio-inspector-number-input:disabled" { color "{mix($text.disabled, $text.primary, 0.5)}"; }
+export style ".studio-inspector-swatch" {
+    width 18
+    height 18
+    flex-shrink 0
+    radius $radius.sm
+    border-width 1
+    border-color $border.default
+}
+export style ".studio-inspector-swatch:hover" { border-color $border.strong; }
+export style ".studio-inspector-swatch:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
 export template "PropertyGroup" {
     param label
 
     box id=property-group part=group class=studio-property-group role=group aria-label="{label}" {
-        text id=group-label part=group-label class=studio-property-group-label value="{label}"
+        box class=studio-property-group-band {
+            text id=group-label part=group-label class=studio-property-group-label value="{label}"
+        }
         slot default
     }
 }
@@ -55,6 +273,8 @@ export template "PropertyGroup" {
 export template "PropertyRow" {
     param label "Property"
     param label_width "34%"
+    param label_max_width #null
+    param reflow #false
     param overridden #false
     param keyframed #false
     param read_only #false
@@ -66,8 +286,9 @@ export template "PropertyRow" {
     param on_copy #null
     param action_arg #null
 
-    box id=property part=property class=studio-property-row disabled="{disabled}" ...rest {
-        box id=label-column part=label-column class=studio-property-label-column width="{label_width}" aria-label="{label}" {
+    box id=property part=property class=studio-property-row class:reflow="{reflow}" disabled="{disabled}" ...rest {
+        box id=label-column part=label-column class=studio-property-label-column width="{label_width}" \
+            max-width="{label_max_width}" aria-label="{label}" {
             box id=override part=override width=2 height=14 flex-shrink=0 \
                 bg="{overridden ? $accent.primary : null}" pointer-filter=ignore-tree
             slot label id=slot-label {
@@ -123,14 +344,17 @@ style ".studio-property-picker" {
     border-color $border.default
     radius $radius.sm
     bg $surface.input
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
 style ".studio-property-picker.empty" { border-style dashed; border-color $border.strong; }
 style ".studio-property-picker:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-property-picker:active" { bg $surface.pressed; }
+style ".studio-property-picker:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".studio-property-picker:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-property-picker:disabled" { bg $surface.raised; border-color $border.subtle; }
 style ".studio-property-choice" {
     width 0
+    min-width 0
     flex-grow 1
     font-family $font.ui
     font-size $font.size-sm

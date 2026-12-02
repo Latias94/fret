@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use fret_core::behaviors::Interaction;
 use fret_core::input::{PointerPhase as Mouse, ScrollPhase};
+use fret_core::layout::LayoutPass;
 use fret_core::{CursorIcon, InputEvent, InputResponse, KeyCode, PointerButton, PointerId};
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
@@ -42,6 +44,133 @@ accessors! {
         Ime::Disabled => InputEvent::ImePreedit { text: Default::default(), selection_utf16: None },
         Ime::Enabled => return None,
     });
+}
+
+const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WheelDirection {
+    axis: usize,
+    positive: bool,
+}
+
+impl WheelDirection {
+    fn from_delta(delta: [f32; 2]) -> Option<Self> {
+        let delta = delta.map(|step| if step.is_finite() { step } else { 0.0 });
+        let axis = usize::from(delta[1].abs() > delta[0].abs());
+        (delta[axis] != 0.0).then_some(Self {
+            axis,
+            positive: delta[axis] > 0.0,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EndedWheel {
+    at: Instant,
+    point: [f32; 2],
+    direction: WheelDirection,
+}
+
+impl EndedWheel {
+    fn near(self, point: [f32; 2]) -> bool {
+        let [dx, dy] = [point[0] - self.point[0], point[1] - self.point[1]];
+        dx * dx + dy * dy <= 1e-6
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum TrackpadState {
+    #[default]
+    Idle,
+    Fingers(Option<WheelDirection>),
+    Ended(EndedWheel),
+    AwaitingDirection(EndedWheel),
+    Momentum,
+    Restart,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TrackpadHandoff(TrackpadState);
+
+impl TrackpadHandoff {
+    pub(super) fn reset(&mut self) {
+        self.0 = match self.0 {
+            TrackpadState::Ended(_)
+            | TrackpadState::AwaitingDirection(_)
+            | TrackpadState::Restart => TrackpadState::Restart,
+            _ => TrackpadState::Idle,
+        };
+    }
+
+    pub(super) fn cursor_moved(
+        &mut self,
+        position: PhysicalPosition<f64>,
+        coordinates: SurfaceCoordinates,
+    ) {
+        if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.0
+            && !ended.near(coordinates.logical([position.x, position.y]))
+        {
+            self.reset();
+        }
+    }
+
+    pub(super) fn phase(
+        &mut self,
+        phase: ScrollPhase,
+        delta: [f32; 2],
+        point: [f32; 2],
+        now: Instant,
+    ) -> ScrollPhase {
+        use TrackpadState::*;
+        let direction = WheelDirection::from_delta(delta);
+        match (phase, self.0) {
+            (
+                ScrollPhase::Started | ScrollPhase::Moved,
+                Ended(ended) | AwaitingDirection(ended),
+            ) if now.saturating_duration_since(ended.at) < MOMENTUM_HANDOFF_WINDOW
+                && ended.near(point)
+                && direction.is_none_or(|direction| direction == ended.direction) =>
+            {
+                self.0 = if direction.is_some() {
+                    Momentum
+                } else {
+                    AwaitingDirection(ended)
+                };
+                ScrollPhase::Moved
+            }
+            (ScrollPhase::Started, _)
+            | (ScrollPhase::Moved, Ended(_) | AwaitingDirection(_) | Restart) => {
+                self.0 = Fingers(direction);
+                ScrollPhase::Started
+            }
+            (ScrollPhase::Moved, Idle | Fingers(_)) => {
+                if direction.is_some() {
+                    self.0 = Fingers(direction);
+                }
+                phase
+            }
+            (ScrollPhase::Moved, Momentum) => phase,
+            (ScrollPhase::Ended, Fingers(last)) => {
+                self.0 = direction.or(last).map_or(Restart, |direction| {
+                    Ended(EndedWheel {
+                        at: now,
+                        point,
+                        direction,
+                    })
+                });
+                phase
+            }
+            (ScrollPhase::Ended, _) => {
+                self.0 = Restart;
+                phase
+            }
+            (ScrollPhase::Cancelled, _) => {
+                self.0 = Idle;
+                phase
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -110,9 +239,31 @@ impl HostedSurface {
             } if *delta != [0.0; 2])
         {
             self.flush_mounts_with_app(surface, app)?;
-            self.layout_with_app(surface, input, app);
+            let focused_editor = self
+                .tree
+                .focused()
+                .is_some_and(|id| self.tree.text_edit(id).is_some());
+            if focused_editor || self.input_layout_pending(input) {
+                self.solve_layout_with_app(surface, input, app);
+            } else {
+                self.tree.reconcile_active_pointer_hover();
+            }
+            if self.widgets.sync_layout(&mut self.tree) || self.input_layout_pending(input) {
+                self.solve_layout_with_app(surface, input, app);
+            }
         }
         Ok(())
+    }
+
+    fn input_layout_pending(&mut self, input: SurfaceFrameInput) -> bool {
+        let mut pass = LayoutPass::new(input.viewport)
+            .for_surface(input.render_surface())
+            .for_root(self.root, input.root_sizing)
+            .with_text(&mut self.text, input.scale_factor());
+        if let Some(mapping) = input.mapping() {
+            pass = pass.with_mapping(mapping);
+        }
+        self.tree.needs_layout(&pass)
     }
 }
 
@@ -172,6 +323,144 @@ pub(super) fn cancel_intercepted_key_chord(ui: &mut HostedSurface, event: &Input
 
 #[cfg(test)]
 use super::NativeKey;
+
+#[cfg(test)]
+#[test]
+fn input_layout_tracks_pending_geometry_independent_of_paint_invalidation() {
+    use fret_core::layout::Length;
+    use fret_core::{DirtyFlags, NodeKind, NodeStyle, UiTree};
+    use fret_widgets::UiSurfaceRuntime;
+
+    #[derive(Default)]
+    struct App {
+        flushes: usize,
+    }
+    impl HostApp for App {
+        fn flush_surface_mounts(
+            &mut self,
+            _: SurfaceId,
+            runtime: &mut UiSurfaceRuntime<'_>,
+        ) -> Result<(), fret_data::BlueprintError> {
+            self.flushes += 1;
+            runtime.flush(std::iter::empty())
+        }
+    }
+
+    let mut app = App::default();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Vw(100.0);
+        }),
+    );
+    let child = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(24.0);
+            style.height = Length::Px(24.0);
+        }),
+    );
+    tree.append_child(root, child).unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let movement = Mouse::Move([1.0, 0.0]).at(PointerId::Mouse, [10.0, 10.0]);
+    let frame = |coordinates: SurfaceCoordinates| {
+        super::frame_input(root, coordinates.surface(), 0.0).with_mapping(coordinates.mapping())
+    };
+    let normal = frame(SurfaceCoordinates::new([320, 180], 1.0, 1.0));
+
+    assert!(ui.input_layout_pending(normal));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut app)
+        .unwrap();
+    assert_eq!(ui.tree.bounds(root).unwrap().width, 320.0);
+    assert_eq!(ui.tree.bounds(child).unwrap().width, 24.0);
+    assert!(!ui.input_layout_pending(normal));
+
+    ui.tree.mark_dirty(child, DirtyFlags::PAINT);
+    assert!(!ui.input_layout_pending(normal));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut app)
+        .unwrap();
+    assert_eq!(app.flushes, 2);
+
+    ui.tree
+        .node_mut(child)
+        .unwrap()
+        .edit_style(|style| style.width = Length::Px(48.0))
+        .unwrap();
+    ui.tree.clear_dirty();
+    assert!(ui.input_layout_pending(normal));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut app)
+        .unwrap();
+    assert_eq!(ui.tree.bounds(child).unwrap().width, 48.0);
+    assert!(!ui.input_layout_pending(normal));
+
+    let resized = frame(SurfaceCoordinates::new([400, 180], 1.0, 1.0));
+    assert!(ui.input_layout_pending(resized));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, resized, &mut app)
+        .unwrap();
+    assert_eq!(ui.tree.bounds(root).unwrap().width, 400.0);
+
+    let retina = frame(SurfaceCoordinates::new([800, 360], 2.0, 1.0));
+    assert_eq!(retina.viewport, resized.viewport);
+    assert!(ui.input_layout_pending(retina));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, retina, &mut app)
+        .unwrap();
+    assert_eq!(ui.tree.surface_mapping(root), retina.mapping());
+    assert!(!ui.input_layout_pending(retina));
+}
+
+#[cfg(test)]
+#[test]
+fn input_layout_synchronizes_virtual_rows_after_scroll_without_a_dirty_solve() {
+    use fret_core::behaviors::SelectionMode;
+    use fret_core::layout::Length;
+    use fret_core::{NodeKind, NodeStyle, UiTree};
+    use fret_widgets::primitives::{Primitive, TreeModel, TreeRow, TreeView, Widgets};
+
+    struct App;
+    impl HostApp for App {}
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut widgets = Widgets::default();
+    let rows = (0..100).map(|index| {
+        let key = format!("row-{index}");
+        TreeRow::new(key.as_str(), key.as_str())
+    });
+    let outline = widgets
+        .spawn(
+            &mut tree,
+            Some(root),
+            Primitive::TreeView(TreeView::virtualized(
+                TreeModel::new(rows).unwrap(),
+                SelectionMode::Multiple,
+            )),
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(100.0);
+            }),
+        )
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let input = super::frame_input(
+        root,
+        SurfaceCoordinates::new([320, 180], 1.0, 1.0).surface(),
+        0.0,
+    );
+    let motion = Mouse::Move([0.0, 1.0]).at(PointerId::Mouse, [10.0, 10.0]);
+    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut App)
+        .unwrap();
+    assert!(ui.widgets.tree_row(outline, "row-0").is_some());
+    assert_eq!(ui.widgets.tree_row(outline, "row-80"), None);
+
+    let offset = ui.tree.scroll_limit(outline);
+    assert!(ui.tree.set_scroll_offset(outline, offset));
+    assert!(!ui.input_layout_pending(input));
+    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut App)
+        .unwrap();
+    assert_eq!(ui.widgets.tree_row(outline, "row-0"), None);
+    let last = ui.widgets.tree_row(outline, "row-99").unwrap();
+    assert!(ui.tree.bounds(last).unwrap().height > 0.0);
+}
 
 #[cfg(test)]
 #[test]

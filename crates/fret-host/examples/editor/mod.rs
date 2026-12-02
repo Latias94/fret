@@ -17,7 +17,7 @@ use std::{
 
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::layout::Length;
-use fret_core::text::{Blob, GenericFamily};
+use fret_core::text::{Blob, TextLayoutCache};
 use fret_core::{
     EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, SeatId, UiAction,
     UiTree, UiValue,
@@ -160,6 +160,13 @@ impl Workspace {
             }
         }
         self.update_history_label(ui);
+        if self.scene_dirty
+            && !commands
+                .iter()
+                .any(|command| matches!(command, HostCommand::Redraw(SCENE)))
+        {
+            commands.push(HostCommand::Redraw(SCENE));
+        }
         Ok(commands)
     }
 
@@ -644,7 +651,7 @@ struct Editor {
 }
 
 impl Editor {
-    fn new() -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
+    fn new(interactive: bool) -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
         let (blueprint, skin) = load_editor_sources()?;
         let font = Blob::new(Arc::new(ttf_noto_sans::REGULAR));
 
@@ -676,8 +683,13 @@ impl Editor {
             let _ = store.set(path, UiValue::Texture(id));
         }
         set_label(&mut store, "editor.undo_label", "Undo");
-        let (mut primary, mut mount) =
-            mount_surface(blueprint.clone(), "EditorWorkspace", store, font.clone())?;
+        let (mut primary, mut mount) = mount_surface(
+            blueprint.clone(),
+            "EditorWorkspace",
+            store,
+            font.clone(),
+            interactive,
+        )?;
         let viewport = find(&primary, "viewport")?;
         primary
             .tree
@@ -686,7 +698,7 @@ impl Editor {
                 node.set_viewport_content_size(Some(scene::EXTENT.map(|n| n as f32)))
             })
             .unwrap_or_default();
-        let inspector = BuiltInspector::from_targets_with_environment(
+        let mut inspector = BuiltInspector::from_targets_with_environment(
             &mut primary.tree,
             &mut primary.store,
             &mut primary.widgets,
@@ -697,8 +709,12 @@ impl Editor {
         )?;
         let fields = find(&primary, "inspector_fields")?;
         primary.tree.append_child(fields, inspector.root)?;
+        inspector.set_color_swatch_action(&mut primary.store, Some("editor.color_show"));
         let studio = Studio::new(&mut primary, &mount, &inspector, &document)?;
-        primary.flush_with_mount_deltas([&mut mount], |_, _, _, _| {})?;
+        primary.flush_with_mount_deltas(
+            std::iter::once(&mut mount).chain(inspector.skin_mount()),
+            |_, _, _, _| {},
+        )?;
         primary.layout(screen(SIZE));
         let outline = find(&primary, "outline")?;
         let panel = find(&primary, "rows")?;
@@ -745,8 +761,13 @@ impl Editor {
         set_label(&mut store, "editor.log_count", "100000 entries");
         set_label(&mut store, "editor.row_mode", "Uniform rows");
         set_label(&mut store, "editor.window_action", "Tear Out");
-        let (mut console_ui, console_mount) =
-            mount_surface(blueprint.clone(), "EditorConsole", store, font.clone())?;
+        let (mut console_ui, console_mount) = mount_surface(
+            blueprint.clone(),
+            "EditorConsole",
+            store,
+            font.clone(),
+            interactive,
+        )?;
         let dock_grip = find(&console_ui, "console_window")?;
         console_ui.set_dock_drag_handle(dock_grip, CONSOLE);
         let console = Console::new(
@@ -755,7 +776,8 @@ impl Editor {
             find(&console_ui, "console_list")?,
         )?;
         console_ui.layout(screen(SIZE));
-        let (preview, preview_ui) = Preview::new(blueprint, skin, font, &workspace.document)?;
+        let (preview, preview_ui) =
+            Preview::new(blueprint, skin, font, &workspace.document, interactive)?;
 
         Ok((
             Self {
@@ -1145,6 +1167,7 @@ fn load_editor_sources() -> Result<(UiBlueprint, UiBlueprint)> {
     const SKIN: &[u8] = br#"
         import "@fret-ui/studio/components/property_row.fret"
         import "@fret-ui/studio/components/vec3_row.fret"
+        import "@fret-ui/studio/components/scrub_number.fret"
         import "@fret-ui/studio/components/asset_picker_popover.fret"
         import "@fret-ui/studio/themes/dark.fret"
         theme dark color-scheme=dark { import "@fret-ui/studio/themes/dark.fret"; }
@@ -1176,6 +1199,7 @@ fn mount_surface(
     template: &str,
     mut store: DataStore,
     font: Blob<u8>,
+    interactive: bool,
 ) -> Result<(HostedSurface, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let tags = [WIDGET_TAGS, &[fret_grid::DATA_GRID_TAG]].concat();
@@ -1189,12 +1213,14 @@ fn mount_surface(
         },
     )?;
     let mut ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
-    let fonts = ui.text.font_collection_mut();
-    let families = fonts.register_fonts(font, None);
-    fonts.set_generic_families(
-        GenericFamily::SansSerif,
-        families.into_iter().map(|(id, _)| id),
-    );
+    if !interactive {
+        ui.text = TextLayoutCache::new();
+    }
+    #[cfg(all(feature = "bundled-fonts", feature = "system-fonts"))]
+    if interactive {
+        ui.text = TextLayoutCache::with_system_fonts();
+    }
+    ui.text.register_font_blob(font);
     ui.flush_with_mount_deltas([&mut mount], |_, _, _, _| {})?;
     Ok((ui, mount))
 }
@@ -1263,29 +1289,39 @@ fn dock_back() -> HostCommand {
 }
 
 pub(super) fn run() -> Result<()> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (mode, headless, enforce) = match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [] => (None, false, false),
-        ["--smoke"] => (Some(SmokeMode::Commands), false, false),
-        ["--smoke-drag"] => (Some(SmokeMode::Drag), false, false),
-        ["--headless"] => (None, true, false),
-        ["--headless", "--enforce-budget"] | ["--enforce-budget", "--headless"] => {
-            (None, true, true)
+    let mut mode = None;
+    let mut headless = false;
+    let mut enforce = false;
+    let mut dump_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--smoke" if mode.is_none() && !headless => mode = Some(SmokeMode::Commands),
+            "--smoke-drag" if mode.is_none() && !headless => mode = Some(SmokeMode::Drag),
+            "--headless" if mode.is_none() => headless = true,
+            "--enforce-budget" if mode.is_none() => enforce = true,
+            "--dump-dir" if mode.is_none() => {
+                let path = args.next().ok_or("--dump-dir requires a path")?;
+                dump_dir = Some(std::path::PathBuf::from(path));
+                headless = true;
+            }
+            _ => {
+                return Err(
+                    "usage: editor [--smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>]]"
+                        .into(),
+                );
+            }
         }
-        _ => {
-            return Err(
-                "usage: editor [--smoke | --smoke-drag | --headless [--enforce-budget]]".into(),
-            );
-        }
-    };
-    let (mut editor, primary, console, preview) = Editor::new()?;
+    }
+    if enforce && !headless {
+        return Err(
+            "usage: editor [--smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>]]"
+                .into(),
+        );
+    }
+    let (mut editor, primary, console, preview) = Editor::new(!headless)?;
     if headless {
-        return headless::run(editor, primary, console, preview, enforce);
+        return headless::run(editor, primary, console, preview, enforce, dump_dir);
     }
     let mut host = HostSession::new(config("Fret Editor", SIZE), primary);
     if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {

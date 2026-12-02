@@ -10,7 +10,7 @@ style ".app-checkbox" {
     transition bg "80ms" ease
 }
 style ".app-checkbox:hover" { bg $accent.subtle; }
-style ".app-checkbox:active" { bg $surface.elevated; }
+style ".app-checkbox:active" { bg $surface.elevated; transition bg "0ms" linear; }
 style ".app-checkbox:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".app-checkbox:disabled" { bg "{alpha($surface.base, 0)}"; cursor auto; }
 

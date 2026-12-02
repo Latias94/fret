@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>v0.2.0</code> | <code>7 core crates</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>5 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
+  <code>v0.2.0</code> | <code>Hostless modular workspace</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>5 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
 </p>
 
 **Fret** brings the **Unity UI Toolkit / NoesisGUI / RmlUi** paradigm to pure Rust: a single persistent SoA scene graph (`UiTree`), declarative `.fret` (KDL v2) assets, static-DAG reactive bindings (`DataStore`), and a lean `wgpu` instanced renderer that plugs straight into your engine's existing `wgpu::RenderPass` — or runs standalone with multi-window `dockspace` via optional `fret-host`.
@@ -31,7 +31,7 @@ One core runtime powers both:
   - **B4 — 100k-row list and dual-axis grid, including the completed offscreen GPU frame:** 1.065 ms median / 1.365 ms p95, 2 draws.
   - **B7 — parse and apply a one-line `.fret` edit to 500 keyed nodes:** 0.569 ms median / 0.814 ms p95. Invalid source edits leave the live UI intact.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (standard-Z `LessEqual` and Reverse-Z `GreaterEqual` depth occlusion, XR multi-eye stereo) — supporting 4× MSAA, HDR `Rgba16Float`, and zero-upload steady frames out of the box.
-- **Mechanically Enforced Core Discipline**: seven core crates with advisory LOC targets, ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
+- **Mechanically Enforced Layering Discipline**: unidirectional hostless crate boundaries, ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
 
 ### Official `.fret` Registries (Zero Rust Design-System Code)
 
@@ -105,15 +105,15 @@ Keep a `fret_core::paint::PaintCache` with the retained draw list and text cache
 
 ## Workspace Topology
 
-| Crate | Advisory LOC Target | Responsibility |
-| --- | --- | --- |
-| [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ~2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
-| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ~6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
-| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ~5,000 LOC | `.fret` KDL v2 parser, mount-scoped `DataStore` declarations, static-DAG bindings, localization, assets, reflection, sandboxed patches and hot-reload |
-| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ~6,000 LOC | Hostless `wgpu` backend with per-surface instance reuse, five built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
-| [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ~5,000 LOC | ~12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
-| [`fret-a11y`](https://github.com/Latias94/fret/tree/main/crates/fret-a11y) | ~2,000 LOC | Hostless incremental AccessKit projection, logical surface grafts, and semantic action routing |
-| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ~3,500 LOC | Optional `winit` multi-window shell, atomic tear-out docking, native accessibility adapter, and hot-reload watcher |
+| Crate | Responsibility |
+| --- | --- |
+| [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
+| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
+| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | `.fret` KDL v2 parser, mount-scoped `DataStore` declarations, static-DAG bindings, localization, assets, reflection, sandboxed patches and hot-reload |
+| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | Hostless `wgpu` backend with per-surface instance reuse, five built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
+| [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | Orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
+| [`fret-a11y`](https://github.com/Latias94/fret/tree/main/crates/fret-a11y) | Hostless incremental AccessKit projection, logical surface grafts, and semantic action routing |
+| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | Optional `winit` multi-window shell, atomic tear-out docking, native accessibility adapter, and hot-reload watcher |
 
 Use the `.fret` app and studio packs for themed components and the companion kits for headless
 tables, asset grids, testing, reflection derives, binding generation, and Fluent localization:

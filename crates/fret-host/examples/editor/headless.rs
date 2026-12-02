@@ -219,6 +219,20 @@ impl Gpu {
             .collect();
         Ok(pixels)
     }
+
+    fn dump_png(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let rgba = self.pixels()?;
+        let file = std::fs::File::create(path)?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIZE[0], SIZE[1]);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+        Ok(())
+    }
 }
 
 fn dispatch(
@@ -478,6 +492,68 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
         changed_pixels(&before, &gpu.pixels()?, fit) > 1_000,
         "camera orbit changed scene pixels"
     );
+    Ok(())
+}
+
+#[test]
+fn camera_orbit_and_zoom_each_schedule_one_scene_redraw() -> Result<()> {
+    use fret_core::input::{PointerPhase, ScrollPhase};
+    use fret_host::session::HostCommand;
+
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    let [x, y] = center(&ui, editor.workspace.viewport);
+    let dispatch = |editor: &mut Editor, ui: &mut HostedSurface, phase: PointerPhase, point| {
+        let event = phase.at(PointerId::Mouse, point);
+        let mut response =
+            ui.widgets
+                .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+        editor
+            .workspace
+            .actions(ui, Some(&event), &mut response, &mut Default::default())
+    };
+    let _ = dispatch(
+        &mut editor,
+        &mut ui,
+        PointerPhase::Down(PointerButton::Primary),
+        [x, y],
+    )?;
+    let yaw = editor.workspace.camera.yaw;
+    editor.workspace.scene_dirty = false;
+    let commands = dispatch(
+        &mut editor,
+        &mut ui,
+        PointerPhase::Move([16.0, 4.0]),
+        [x + 16.0, y + 4.0],
+    )?;
+    assert_ne!(editor.workspace.camera.yaw, yaw);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command, HostCommand::Redraw(SCENE)))
+            .count(),
+        1
+    );
+    let _ = dispatch(
+        &mut editor,
+        &mut ui,
+        PointerPhase::Up(PointerButton::Primary),
+        [x + 16.0, y + 4.0],
+    )?;
+
+    for phase in [
+        PointerPhase::Wheel([0.0, 40.0], Default::default()),
+        PointerPhase::TrackpadScroll([0.0, 24.0], Default::default(), ScrollPhase::Moved),
+    ] {
+        editor.workspace.scene_dirty = false;
+        let commands = dispatch(&mut editor, &mut ui, phase, [x, y])?;
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(command, HostCommand::Redraw(SCENE)))
+                .count(),
+            1
+        );
+    }
     Ok(())
 }
 
@@ -916,8 +992,69 @@ fn color_readback(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) ->
 }
 
 #[test]
+fn inspector_tint_swatch_opens_picker_without_crowding_the_channel_editors() -> Result<()> {
+    use fret_core::{
+        NodeKind,
+        layout::{AvailableSpace, Direction},
+    };
+
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    let inspector = &editor.workspace.inspector;
+    let swatch = ui
+        .tree
+        .find_by_key(inspector.root, "color-swatch")
+        .ok_or("Tint swatch")?;
+    let editors = ui.tree.parent(swatch).ok_or("Tint editors")?;
+    let control = ui
+        .tree
+        .visual_bounds(editors)
+        .ok_or("Tint control bounds")?;
+    let swatch_bounds = ui.tree.visual_bounds(swatch).ok_or("Tint swatch bounds")?;
+    assert_eq!(swatch_bounds.width, 18.0);
+    let mut right = swatch_bounds.x + swatch_bounds.width;
+    let mut channel_width = None;
+    for (channel, expected) in [
+        (VectorChannel::X, "0.67"),
+        (VectorChannel::Y, "0.07"),
+        (VectorChannel::Z, "0.06"),
+        (VectorChannel::W, "1.00"),
+    ] {
+        let node = inspector
+            .editor_node(model::TINT, Some(channel))
+            .ok_or("Tint channel editor")?;
+        assert!(matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == expected));
+        let boxes = ui.tree.box_model(node).ok_or("Tint channel bounds")?;
+        let bounds = boxes.border;
+        assert!(bounds.x >= right);
+        right = bounds.x + bounds.width;
+        assert!(control.contains(right, bounds.y + bounds.height));
+        assert!((bounds.width - *channel_width.get_or_insert(bounds.width)).abs() < 0.01);
+        let text_style = ui
+            .tree
+            .text_style(node)
+            .ok_or("Tint channel text style")?
+            .resolve(Direction::Ltr, None, 16.0);
+        let (width, _) = ui.text.measure_intrinsic(
+            (ui.tree.id(), node),
+            expected,
+            text_style,
+            AvailableSpace::MaxContent,
+            1.0,
+        );
+        assert!(width <= boxes.content.width, "{channel:?} clips {expected}");
+    }
+    click(&mut editor, SCENE, &mut ui, swatch);
+    assert!(
+        ui.tree
+            .layers()
+            .contains(editor.workspace.studio.color.panel())
+    );
+    Ok(())
+}
+
+#[test]
 fn fractional_sv_pixel_agrees_with_pointer_sampling_at_the_physical_center() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new()?;
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
     editor.workspace.document.targets.objects[0].tint = Color::from_srgb8(255, 0, 0, 255);
     editor.workspace.refresh_inspector(&mut ui)?;
     let launch = find(&ui, "edit-tint")?;
@@ -1358,6 +1495,7 @@ pub(super) fn run(
     mut logs: HostedSurface,
     mut preview: HostedSurface,
     enforce_budget: bool,
+    dump_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let enforce = enforce_budget || !cfg!(debug_assertions);
     let instance = wgpu::Instance::default();
@@ -1382,6 +1520,17 @@ pub(super) fn run(
         },
     );
     let mut gpu = Gpu::new(&adapter)?;
+    if let Some(dir) = &dump_dir {
+        let (_, sub) = gpu.frame(&mut editor, SCENE, &mut scene)?;
+        gpu.wait(sub)?;
+        gpu.dump_png(&dir.join("editor-scene.png"))?;
+        let (_, sub) = gpu.frame(&mut editor, CONSOLE, &mut logs)?;
+        gpu.wait(sub)?;
+        gpu.dump_png(&dir.join("editor-console.png"))?;
+        let (_, sub) = gpu.frame(&mut editor, PREVIEW, &mut preview)?;
+        gpu.wait(sub)?;
+        gpu.dump_png(&dir.join("editor-preview.png"))?;
+    }
     viewport(&mut editor, &mut scene, &mut gpu)?;
     hierarchy_and_undo(&mut editor, &mut scene)?;
     color_actions(&mut editor, &mut scene)?;
@@ -1401,7 +1550,7 @@ pub(super) fn run(
 
 #[test]
 fn color_picker_keyboard_opens_on_hue_tabs_inside_and_restores_trigger() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new()?;
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
     let trigger = find(&ui, "edit-tint")?;
     assert!(ui.tree.set_focus_in(ui.root, trigger));
     native_key(
@@ -1452,7 +1601,7 @@ fn color_picker_keyboard_opens_on_hue_tabs_inside_and_restores_trigger() -> Resu
 
 #[test]
 fn asset_picker_keyboard_opens_on_search_filters_tabs_and_restores_trigger() -> Result<()> {
-    let (mut editor, _, _, mut ui) = Editor::new()?;
+    let (mut editor, _, _, mut ui) = Editor::new(false)?;
     let trigger = editor
         .preview
         .inspector
@@ -1502,7 +1651,7 @@ fn asset_picker_keyboard_opens_on_search_filters_tabs_and_restores_trigger() -> 
 
 #[test]
 fn outliner_benchmark_requires_scroll_motion() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new()?;
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
     let panel = editor.workspace.hierarchy.panel;
     let error = benchmark_scroll(&mut editor, SCENE, &mut ui, panel, -24.0, 1).unwrap_err();
     assert!(error.to_string().contains("Outliner did not scroll"));
@@ -1515,7 +1664,7 @@ fn outliner_benchmark_requires_scroll_motion() -> Result<()> {
 
 #[test]
 fn editor_studio_routes_headless_cpu_interactions() -> Result<()> {
-    let (mut editor, mut scene, _, mut preview) = Editor::new()?;
+    let (mut editor, mut scene, _, mut preview) = Editor::new(false)?;
     hierarchy_and_undo(&mut editor, &mut scene)?;
     color_actions(&mut editor, &mut scene)?;
     asset_assignments(&mut editor, &mut scene, &mut preview)?;
@@ -1524,7 +1673,7 @@ fn editor_studio_routes_headless_cpu_interactions() -> Result<()> {
 
 #[test]
 fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Result<()> {
-    let (mut editor, mut ui, _, mut preview) = Editor::new()?;
+    let (mut editor, mut ui, _, mut preview) = Editor::new(false)?;
     let root = ui.root;
     let outline = editor.workspace.hierarchy.outline;
     let row = editor.workspace.hierarchy.row(&ui, 4).unwrap();
@@ -1613,7 +1762,7 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
 
 #[test]
 fn editor_batch_delete_updates_the_tree_and_document() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new()?;
+    let (mut editor, mut ui, _, _) = Editor::new(false)?;
     editor
         .workspace
         .delete(&mut ui, &["1".into(), "3".into(), "12".into()])?;
@@ -1635,7 +1784,7 @@ fn editor_batch_delete_updates_the_tree_and_document() -> Result<()> {
 
 #[test]
 fn editor_log_console_filters_the_virtual_source() -> Result<()> {
-    let (mut editor, _, mut ui, _) = Editor::new()?;
+    let (mut editor, _, mut ui, _) = Editor::new(false)?;
     editor.prepare_console(&mut ui);
     ui.layout(SURFACE);
     assert_eq!(editor.console.rows.axis.item_count(), LOG_COUNT);

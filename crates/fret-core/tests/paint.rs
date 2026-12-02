@@ -617,7 +617,7 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
     let root = tree.spawn(NodeKind::Box, clip.clone());
     let hidden = tree.spawn(NodeKind::Box, clip);
     let label = tree.spawn(
-        NodeKind::Text("AAAAA".into()),
+        NodeKind::Text("AAA\nAA".into()),
         NodeStyle::default().with(|style| {
             style.background = Color::WHITE;
         }),

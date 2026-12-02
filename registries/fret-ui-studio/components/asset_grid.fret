@@ -8,6 +8,7 @@ style ".studio-asset-viewport" {
     gap $space.sm
     padding $space.sm
     clip-children #true
+    overscroll-behavior contain
     bg $surface.input
 }
 style ".studio-asset-card" {
@@ -18,10 +19,15 @@ style ".studio-asset-card" {
     border-color $border.subtle
     radius $radius.sm
     bg $surface.raised
+    clip-children #true
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
 style ".studio-asset-card:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-asset-card:active" { bg $surface.pressed; }
+style ".studio-asset-card:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".studio-asset-card:selected" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-asset-card:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
+style ".studio-asset-card:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
 style ".studio-asset-card:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
 style ".studio-asset-preview" {
     height 0
@@ -29,18 +35,33 @@ style ".studio-asset-preview" {
     align-items center
     justify-content center
     gap $space.sm
+    padding-x $space.sm
+    border-bottom-width 1
+    border-color $border.subtle
     bg $surface.input
+}
+style ".studio-asset-type" {
+    min-width 0
+    padding-x $space.sm
+    radius $radius.sm
+    bg $surface.elevated
+    font-family $font.ui
+    font-size $font.size-sm
+    line-height 16
+    color $text.muted
+    wrap #false
+    text-overflow ellipsis
 }
 style ".studio-asset-caption" {
     width "100%"
     height 22
     flex-shrink 0
-    padding-top $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
+    padding-x $space.md
     font-family $font.ui
     font-size $font.size-sm
+    font-weight 500
     line-height 18
+    vertical-align center
     color $text.primary
     wrap #false
     text-overflow ellipsis
@@ -78,8 +99,8 @@ export template "AssetTile" {
         box id=preview part=preview class=studio-asset-preview pointer-filter=ignore-tree {
             slot preview id=slot-preview {
                 icon "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7" \
-                    stroke-width=2 width=16 height=16 color=$text.secondary
-                text id=type part=type value="{kind_label}" font-family=$font.ui font-size=$font.size-sm color=$text.muted wrap=#false
+                    stroke-width=2 width=16 height=16 flex-shrink=0 color=$text.secondary
+                text id=type part=type class=studio-asset-type value="{kind_label}"
             }
         }
         text id=caption part=caption class=studio-asset-caption value="{label}" pointer-filter=ignore-tree

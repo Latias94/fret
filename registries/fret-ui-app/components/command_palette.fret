@@ -13,11 +13,16 @@ style ".app-command-panel" {
     padding $space.lg
     bg $surface.overlay
     border-width 1
-    border-color $border.default
-    rim-color $rim.highlight
+    border-color $border.subtle
     radius $radius.lg
 }
-style ".app-command-panel[presentation='modal']" { shadow-color $shadow.overlay; shadow-blur 24; shadow-offset-y 8; }
+style ".app-command-panel[presentation='modal']" {
+    border-color $border.default
+    rim-color $rim.highlight
+    shadow-color $shadow.overlay
+    shadow-blur 24
+    shadow-offset-y 8
+}
 
 style ".app-command-header" {
     align-items center
@@ -29,7 +34,7 @@ style ".app-command-title" {
     color $text.primary
     font-family $font.ui
     font-size $font.size-lg
-    font-weight 500
+    font-weight 600
 }
 
 style ".app-command-label" {
@@ -48,7 +53,6 @@ style ".app-command-button" {
     bg $surface.raised
     border-width 1
     border-color $border.default
-    rim-color $rim.highlight
     radius $radius.sm
     color $text.primary
     font-family $font.ui
@@ -59,7 +63,7 @@ style ".app-command-button" {
 }
 
 style ".app-command-button:hover" { bg $accent.subtle; }
-style ".app-command-button:active" { bg $surface.elevated; }
+style ".app-command-button:active" { bg $surface.elevated; transition bg "0ms" linear; }
 style ".app-command-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 
 style ".app-command-search" {
@@ -112,7 +116,7 @@ export style ".app-command-result" {
 }
 
 export style ".app-command-result:hover" { bg $accent.subtle; }
-export style ".app-command-result:active" { bg $surface.raised; }
+export style ".app-command-result:active" { bg $surface.raised; transition bg "0ms" linear; }
 export style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
 export style ".app-command-result:disabled" { bg "{alpha($surface.overlay, 0)}"; color $text.disabled; cursor auto; }
 style ".app-command-result-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; pointer-filter ignore-tree; }

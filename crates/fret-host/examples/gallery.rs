@@ -21,7 +21,7 @@ use fret_core::{
     behaviors::KeepLifecycle,
     input::PointerPhase,
     semantics::LiveRegion,
-    text::{Blob, GenericFamily},
+    text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
@@ -94,12 +94,12 @@ style ".showcase-root" {
 }
 style ".showcase-bar" {
     width "100%"
-    height 46
+    height 48
     flex-shrink 0
     align-items center
-    gap 10
-    padding-start 16
-    padding-end 16
+    gap $space.md
+    padding-start $space.lg
+    padding-end $space.lg
     bg $surface.raised
     border-bottom-width 1
     border-color $border.subtle
@@ -108,22 +108,32 @@ style ".showcase-group" { align-items center; gap 6; }
 style ".showcase-sep" { width 1; height 18; bg $border.subtle; margin-start 2; margin-end 2; }
 style ".showcase-pill" {
     height 28
-    padding-start 10
-    padding-end 10
+    padding-start $space.md
+    padding-end $space.md
     align-items center
     justify-content center
+    vertical-align center
     radius $radius.sm
     bg $surface.elevated
     border-width 1
-    border-color $border.default
+    border-color $border.subtle
     color $text.primary
     font-family $font.ui
-    font-size 12
+    font-size $font.size-sm
     font-weight 500
     cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
 style ".showcase-pill:hover" { border-color $border.strong; bg $accent.subtle; }
 style ".showcase-pill.active" { bg $accent.primary; border-color $accent.primary; color $text.on-accent; }
+style ".showcase-pill:active" {
+    bg $surface.raised
+    border-color $border.strong
+    transition bg "0ms" linear
+    transition border-color "0ms" linear
+}
+style ".showcase-pill.active:active" { bg $accent.active; border-color $accent.active; }
 style ".showcase-pill:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".showcase-status" {
     width 0
@@ -195,10 +205,10 @@ style ".showcase-root" {
 }
 style ".showcase-bar" {
     width "100%"
-    height 46
+    height 48
     flex-shrink 0
     align-items center
-    gap 10
+    gap $space.lg
     padding-start 16
     padding-end 16
     bg $surface.raised
@@ -213,18 +223,28 @@ style ".showcase-pill" {
     padding-end 10
     align-items center
     justify-content center
+    vertical-align center
     radius $radius.sm
     bg $surface.elevated
     border-width 1
-    border-color $border.default
+    border-color $border.subtle
     color $text.primary
     font-family $font.ui
-    font-size 12
+    font-size $font.size-sm
     font-weight 500
     cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
 style ".showcase-pill:hover" { border-color $border.strong; bg $surface.hover; }
 style ".showcase-pill.active" { bg $accent.primary; border-color $accent.primary; color $text.on-accent; }
+style ".showcase-pill:active" {
+    bg $surface.pressed
+    border-color $border.strong
+    transition bg "0ms" linear
+    transition border-color "0ms" linear
+}
+style ".showcase-pill.active:active" { bg $accent.active; border-color $accent.active; }
 style ".showcase-pill:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".showcase-status" {
     width 0
@@ -303,10 +323,10 @@ style ".showcase-root" {
 }
 style ".showcase-bar" {
     width "100%"
-    height 46
+    height 48
     flex-shrink 0
     align-items center
-    gap 10
+    gap $studio::space.lg
     padding-start 16
     padding-end 16
     bg $studio::surface.raised
@@ -321,18 +341,28 @@ style ".showcase-pill" {
     padding-end 10
     align-items center
     justify-content center
+    vertical-align center
     radius $studio::radius.sm
     bg $studio::surface.elevated
     border-width 1
-    border-color $studio::border.default
+    border-color $studio::border.subtle
     color $studio::text.primary
     font-family $studio::font.ui
-    font-size 12
+    font-size $studio::font.size-sm
     font-weight 500
     cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
 style ".showcase-pill:hover" { border-color $studio::border.strong; bg $studio::surface.hover; }
 style ".showcase-pill.active" { bg $studio::accent.primary; border-color $studio::accent.primary; color $studio::text.on-accent; }
+style ".showcase-pill:active" {
+    bg $studio::surface.pressed
+    border-color $studio::border.strong
+    transition bg "0ms" linear
+    transition border-color "0ms" linear
+}
+style ".showcase-pill.active:active" { bg $studio::accent.active; border-color $studio::accent.active; }
 style ".showcase-pill:focus-visible" { ring-color $studio::border.focus; ring-width 2; ring-offset 1; }
 style ".showcase-status" {
     width 0
@@ -666,7 +696,7 @@ fn mount_showcase(
     id: SurfaceId,
     blueprint: UiBlueprint,
     tags: &[CustomTagSpec],
-    mono: Option<&Blob<u8>>,
+    headless: bool,
 ) -> Result<(HostedSurface, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let mut store = seed_gallery_store();
@@ -702,26 +732,31 @@ fn mount_showcase(
         },
     )?;
     let mut ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
-    let fonts = ui.text.font_collection_mut();
-    let sans_ids: Vec<_> = fonts
-        .register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    fonts.set_generic_families(GenericFamily::SansSerif, sans_ids.iter().copied());
-    if let Some(mono) = mono {
-        let mono_ids = fonts.register_fonts(mono.clone(), None);
-        fonts.set_generic_families(
-            GenericFamily::Monospace,
-            mono_ids
-                .into_iter()
-                .map(|(id, _)| id)
-                .chain(sans_ids.iter().copied()),
-        );
-    } else {
-        fonts.set_generic_families(GenericFamily::Monospace, sans_ids.iter().copied());
-    }
+    ui.text = showcase_fonts(headless);
     Ok((ui, mount))
+}
+
+fn showcase_fonts(headless: bool) -> TextLayoutCache {
+    let mut text = TextLayoutCache::new();
+    #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+    if !headless {
+        text = TextLayoutCache::with_system_fonts();
+    }
+    text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
+    if headless {
+        let fonts = text.font_collection_mut();
+        let mono: &[u8] =
+            include_bytes!("../../../kits/fret-test/tests/fixtures/FiraMono-subset.ttf");
+        let registered = fonts.register_fonts(Blob::new(Arc::new(mono)), None);
+        for generic in [GenericFamily::UiMonospace, GenericFamily::Monospace] {
+            let fallback: Vec<_> = fonts.generic_families(generic).collect();
+            fonts.set_generic_families(
+                generic,
+                registered.iter().map(|(id, _)| *id).chain(fallback),
+            );
+        }
+    }
+    text
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1296,13 +1331,7 @@ impl HostApp for GalleryApp {
     }
 }
 
-fn load_mono_font() -> Option<Blob<u8>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../kits/fret-test/tests/fixtures/FiraMono-subset.ttf");
-    fs::read(path).ok().map(|bytes| Blob::new(Arc::new(bytes)))
-}
-
-fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
+fn build_all(headless: bool) -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
     let mut shells = MemoryAssetProvider::default();
     for (uri, source) in [
         ("app_showcase.fret", APP_SHELL_FRET),
@@ -1313,24 +1342,23 @@ fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
     }
     let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
     let tags = custom_tags();
-    let mono = load_mono_font();
     let (app_ui, app_mount) = mount_showcase(
         APP_SURFACE,
         blueprint(&mut assets, "app_showcase.fret")?,
         &tags,
-        mono.as_ref(),
+        headless,
     )?;
     let (studio_ui, studio_mount) = mount_showcase(
         STUDIO_SURFACE,
         blueprint(&mut assets, "studio_showcase.fret")?,
         &tags,
-        mono.as_ref(),
+        headless,
     )?;
     let (dual_ui, dual_mount) = mount_showcase(
         DUAL_SURFACE,
         blueprint(&mut assets, "dual_showcase.fret")?,
         &tags,
-        mono.as_ref(),
+        headless,
     )?;
 
     let mut mounts = BTreeMap::new();
@@ -1818,6 +1846,30 @@ fn run_headless(
         {
             return Err("App accordion click did not expand 'metadata'".into());
         }
+        if let Some(dir) = &dump_dir
+            && let Some(scroll) = find_node_by_key(&ui.tree, ui.root, "showcase-scroll")
+        {
+            for (name, theme) in [
+                ("app-dark-scrolled.png", GalleryTheme::Dark),
+                ("app-light-scrolled.png", GalleryTheme::Light),
+            ] {
+                app.theme = theme;
+                let _ = ui.tree.set_scroll_offset(scroll, [0.0, 620.0]);
+                step_headless(&mut app, *id, ui, screen)?;
+                render_png(
+                    &device,
+                    &queue,
+                    &mut renderer,
+                    ui,
+                    target,
+                    screen,
+                    &dir.join(name),
+                )?;
+            }
+            let _ = ui.tree.set_scroll_offset(scroll, [0.0, 0.0]);
+            app.theme = GalleryTheme::Dark;
+            step_headless(&mut app, *id, ui, screen)?;
+        }
         verify_staples(&mut app, ui, screen)?;
     }
     // Verify Studio interactive controls (AssetTile selection, ColorField swatch, LogConsole clear)
@@ -1892,7 +1944,7 @@ fn main() -> Result<()> {
             _ => {}
         }
     }
-    let (app, surfaces) = build_all()?;
+    let (app, surfaces) = build_all(headless)?;
     if headless {
         return run_headless(app, surfaces, dump_dir);
     }
@@ -1929,15 +1981,29 @@ mod tests {
     };
 
     #[test]
+    fn headless_font_generics_are_fixed_to_bundled_faces() {
+        let mut text = showcase_fonts(true);
+        let fonts = text.font_collection_mut();
+        let sans = fonts.family_id("Noto Sans").unwrap();
+        let mono = fonts.family_id("Fira Mono").unwrap();
+        for generic in [GenericFamily::SystemUi, GenericFamily::SansSerif] {
+            assert!(fonts.generic_families(generic).eq([sans]));
+        }
+        for generic in [GenericFamily::UiMonospace, GenericFamily::Monospace] {
+            assert!(fonts.generic_families(generic).eq([mono, sans]));
+        }
+    }
+
+    #[test]
     fn settings_drafts_validate_save_undo_discard_and_detect_stale_revisions() -> Result<()> {
-        let (mut app, [_, _, (id, mut ui)]) = build_all()?;
+        let (mut app, [_, _, (id, mut ui)]) = build_all(true)?;
         step_headless(&mut app, id, &mut ui, SCREEN)?;
         verify_settings(&mut app, &mut ui, SCREEN)
     }
 
     #[test]
     fn headless_click_lays_out_a_moved_target_before_picking() -> Result<()> {
-        let (mut app, _) = build_all()?;
+        let (mut app, _) = build_all(true)?;
         let id = DUAL_SURFACE;
         let (mut ui, mount) = mount_showcase(
             id,
@@ -1952,7 +2018,7 @@ mod tests {
                 "#,
             )?,
             &[],
-            None,
+            true,
         )?;
         app.mounts.insert(id, mount);
         let x = ui.store.path("test.button_x");
@@ -1977,7 +2043,7 @@ mod tests {
     fn app_staples_and_pooled_collections_use_the_gallery_paths() -> Result<()> {
         use fret_core::semantics::SemanticsRole;
 
-        let (mut app, [(id, mut ui), _, _]) = build_all()?;
+        let (mut app, [(id, mut ui), _, _]) = build_all(true)?;
         step_headless(&mut app, id, &mut ui, SCREEN)?;
         let table = verification::required(&ui, "data-table")?;
         let headers = verification::required(&ui, "data-table-columns")?;
@@ -2030,7 +2096,7 @@ mod tests {
 
     #[test]
     fn delayed_toast_dismiss_keeps_the_promoted_notification() -> Result<()> {
-        let (mut app, [(id, mut ui), _, _]) = build_all()?;
+        let (mut app, [(id, mut ui), _, _]) = build_all(true)?;
         app.toasts = ToastQueue::new(NonZeroUsize::MIN);
         let first = app.toasts.push(Toast {
             message: "First notification".into(),
@@ -2086,7 +2152,7 @@ mod tests {
 
     #[test]
     fn studio_outliner_commits_host_selection() -> Result<()> {
-        let (mut app, [_, (id, mut ui), _]) = build_all()?;
+        let (mut app, [_, (id, mut ui), _]) = build_all(true)?;
         step_headless(&mut app, id, &mut ui, SCREEN)?;
         let row = verification::required(&ui, "key")?;
         click_node(&mut app, id, &mut ui, row, SCREEN)?;
@@ -2104,7 +2170,7 @@ mod tests {
     fn gallery_menu_uses_native_check_submenu_and_tooltip_dwell() -> Result<()> {
         use fret_core::behaviors::LayerKind;
 
-        let (mut app, [(id, mut ui), _, _]) = build_all()?;
+        let (mut app, [(id, mut ui), _, _]) = build_all(true)?;
         step_headless(&mut app, id, &mut ui, SCREEN)?;
         let tip = verification::required(&ui, "tooltip-trigger")?;
         let bounds = ui
@@ -2206,7 +2272,7 @@ mod tests {
             APP_SURFACE,
             blueprint(&mut provider, "password.fret")?,
             &custom_tags(),
-            None,
+            true,
         )?;
         let frame = SurfaceFrameInput::new(
             ui.root,
@@ -2310,7 +2376,7 @@ mod tests {
 
     #[test]
     fn native_palette_updates_shortcuts_and_executes_with_the_original_row_focus() -> Result<()> {
-        let (mut app, [_, (id, mut ui), _]) = build_all()?;
+        let (mut app, [_, (id, mut ui), _]) = build_all(true)?;
         let screen = SCREEN;
         step_headless(&mut app, id, &mut ui, screen)?;
         let root = ui.root;

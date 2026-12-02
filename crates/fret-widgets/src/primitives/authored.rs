@@ -74,12 +74,13 @@ authored_tags! {
     "drag_number" => DragNumber, &[
         NUMERIC_VALUE, NUMERIC_MIN, NUMERIC_MAX, NUMERIC_STEP,
         PropSpec::new("integer", Bool),
+        PropSpec::new("hide-scrub-cursor", Bool),
         PropSpec::new("drag-speed", Scalar),
         PropSpec::new("precision", Value(ValueKind::I64)),
         PropSpec::new("unit", Text),
     ], &[
         PartSpec::optional("input"), PartSpec::optional("handle"), PartSpec::optional("decrease"),
-        PartSpec::optional("increase"), PartSpec::optional("feedback"),
+        PartSpec::optional("increase"), PartSpec::optional("feedback"), PartSpec::optional("fill"),
     ];
     "toggle" => Toggle, &[PropSpec::new("value", Bool)], &[];
     "dropdown" => Dropdown, MENU_PROPS, MENU_PARTS;
@@ -102,6 +103,7 @@ authored_tags! {
         PartSpec::optional("row"), PartSpec::optional("row-group"), PartSpec::optional("children"),
         PartSpec::optional("fold"), PartSpec::optional("label"),
         PartSpec::optional("glyph"), PartSpec::optional("selected-row"), PartSpec::optional("focus-ring"),
+        PartSpec::optional("hover-row"), PartSpec::optional("selected-hover-row"),
         PartSpec::optional("style-prototype"),
     ];
     "viewport" => Viewport, &[], &[];
@@ -233,6 +235,15 @@ impl Attachment {
         self.parts
             .iter()
             .filter_map(move |(part, node)| (part == name).then_some(*node))
+    }
+
+    fn same_number_controls(&self, other: &Self) -> bool {
+        self.controller == other.controller
+            && self
+                .parts
+                .iter()
+                .filter(|(name, _)| name != "fill")
+                .eq(other.parts.iter().filter(|(name, _)| name != "fill"))
     }
 }
 
@@ -401,9 +412,16 @@ impl Widgets {
         if widget == Some(WidgetKind::DragNumber) {
             anatomy.controller = anatomy.part("input").unwrap_or(root);
         }
-        let previous = self.authored.attached.get(&root);
-        let incremental = matches!(widget, Some(WidgetKind::Tabs | WidgetKind::TreeView));
-        if reset || !incremental && previous != Some(&anatomy) || self.kind(root) != widget {
+        let compatible_parts = match widget {
+            Some(WidgetKind::Tabs | WidgetKind::TreeView) => true,
+            Some(WidgetKind::DragNumber) => self
+                .authored
+                .attached
+                .get(&root)
+                .is_some_and(|previous| previous.same_number_controls(&anatomy)),
+            _ => self.authored.attached.get(&root) == Some(&anatomy),
+        };
+        if reset || !compatible_parts || self.kind(root) != widget {
             self.detach_authored(tree, root);
         }
         let id = anatomy.controller;
@@ -426,6 +444,8 @@ impl Widgets {
                     };
                 let range = range.normalized();
                 let speed = numeric("drag-speed", 1.0) as f32;
+                let fill = anatomy.part("fill");
+                let hide_scrub_cursor = prop("hide-scrub-cursor") == UiValue::Bool(true);
                 let format = NumberFormat {
                     precision: match prop("precision") {
                         UiValue::I64(value) => u8::try_from(value).ok(),
@@ -449,7 +469,7 @@ impl Widgets {
                     attach_focusable(tree, id, NUMBER_KEYS);
                     if !tree.is_text_editing(id) {
                         set_scrub_cursor(tree, id);
-                        config.show(tree, id);
+                        config.show(tree, id, fill);
                     }
                 } else {
                     let _ = tree.node_mut(id).and_then(|mut node| {
@@ -475,6 +495,13 @@ impl Widgets {
                     }
                     set_role(tree, id, SemanticsRole::SpinButton);
                 }
+                if let Some(Control::Number(_, interaction)) = self.controls.get_mut(&id) {
+                    interaction.fill = fill;
+                    interaction.hide_scrub_cursor = hide_scrub_cursor;
+                }
+                let _ = tree.node_mut(id).and_then(|mut node| {
+                    node.edit_style(|style| style.overflow_x = Overflow::Clip)
+                });
                 self.kinds.insert(id, WidgetKind::DragNumber);
                 if let Some(handle) = anatomy.part("handle").filter(|&handle| handle != id) {
                     tree.set_control_activation(handle, true);
@@ -883,6 +910,8 @@ fn virtual_row_style(tree: &UiTree, parts: &Attachment) -> TreeRowStyle {
     let mut resolved = TreeRowStyle::default();
     resolved.row = style("row").unwrap_or(resolved.row);
     resolved.selected = style("selected-row");
+    resolved.hovered = style("hover-row");
+    resolved.selected_hovered = style("selected-hover-row");
     resolved.focus_ring = style("focus-ring").and_then(|style| style.decoration);
     resolved.fold = style("fold").unwrap_or(resolved.fold);
     resolved.label = style("label").unwrap_or(resolved.label);

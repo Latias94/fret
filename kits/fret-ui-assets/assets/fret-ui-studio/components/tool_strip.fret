@@ -35,7 +35,7 @@ style ".studio-tool-button" {
     transition border-color "80ms" ease-out
 }
 style ".studio-tool-button:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-tool-button:active" { bg $surface.pressed; border-color $border.strong; }
+style ".studio-tool-button:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".studio-tool-button:selected" { bg $accent.subtle; border-color $accent.primary; }
 style ".studio-tool-button:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
 style ".studio-tool-button:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }

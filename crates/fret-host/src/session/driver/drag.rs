@@ -341,7 +341,12 @@ impl<A: HostApp> Driver<A> {
         }
 
         if moving && self.session.drag.is_transferable() {
-            let hit = native_drop_target(&self.session, id);
+            let hit = if released {
+                None
+            } else {
+                self.session.single_window_transfer_hit(id)
+            }
+            .or_else(|| native_drop_target(&self.session, id));
             self.route_transfer(event_loop, event, hit);
             if released {
                 self.cancel_drag(event_loop);
@@ -523,6 +528,19 @@ pub(super) const MOUSE_CANCEL: InputEvent = InputEvent::PointerCancel {
 };
 
 impl HostSession {
+    fn single_window_transfer_hit(
+        &self,
+        id: HostWindowId,
+    ) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
+        let window = self.windows.get(&id).filter(|window| !window.retiring)?;
+        let cursor = window.cursor?;
+        window.point(cursor)?;
+        self.windows
+            .iter()
+            .all(|(&other, window)| other == id || window.retiring)
+            .then_some((id, cursor))
+    }
+
     records! {
         pub(super) fn drag_has_window(&self) -> bool {
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]

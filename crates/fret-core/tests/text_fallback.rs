@@ -179,6 +179,48 @@ fn custom_order_respects_authored_families_latin_and_actual_glyph_coverage() {
 }
 
 #[test]
+fn regional_cjk_precedes_automatic_monospace_fallback_without_reordering_latin() {
+    let mut cache = TextLayoutCache::new();
+    let node = text_node();
+    let generic = Blob::new(Arc::new(AHEM));
+    let latin = generic.id();
+    assert_eq!(cache.register_font_blob(generic), 1);
+    let (_, regional) = register(&mut cache, "Studio Han", CJK);
+    let (_, brand) = register(&mut cache, "Brand", AHEM);
+    let (_, general) = register(&mut cache, "General", AHEM);
+    cache.set_fallback_families(CjkLocale::Ja, &["Studio Han"]);
+    cache.set_default_fallback_families(&["General"]);
+
+    for stack in ["ui-monospace", "monospace", "ui-monospace, sans-serif"] {
+        assert_eq!(
+            faces(&mut cache, node, "A一é", stack, Some("ja-JP")),
+            [latin, regional, latin],
+            "{stack}"
+        );
+        assert_eq!(
+            faces(&mut cache, node, "A一é", stack, None),
+            [latin; 3],
+            "{stack}"
+        );
+        assert_eq!(
+            faces(
+                &mut cache,
+                node,
+                "A一丁é",
+                &format!("Brand, {stack}"),
+                Some("ja-JP")
+            ),
+            [brand, brand, regional, brand],
+            "{stack}"
+        );
+    }
+    assert_eq!(
+        faces(&mut cache, node, "A一é", "sans-serif", Some("ja-JP")),
+        [general, regional, general]
+    );
+}
+
+#[test]
 fn names_follow_font_registration_collection_clear_and_reregistration() {
     let mut cache = TextLayoutCache::new();
     let node = text_node();

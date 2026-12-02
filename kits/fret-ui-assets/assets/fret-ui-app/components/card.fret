@@ -5,15 +5,17 @@ style ".app-card" {
     bg $surface.raised
     border-width 1
     border-color $border.subtle
-    rim-color $rim.highlight
+    shadow-color "{alpha($shadow.overlay, 0.05)}"
+    shadow-blur 4
+    shadow-offset-y 1
     radius $radius.lg
     pointer-filter ignore-self
 }
 
 style ".app-card-header" { flex-direction column; gap $space.xs; }
-style ".app-card-body" { flex-direction column; gap $space.sm; }
+style ".app-card-body" { flex-direction column; gap $space.md; }
 style ".app-card-footer" { align-items center; justify-content end; flex-wrap wrap; gap $space.sm; }
-style ".app-card-title" { color $text.primary; font-family $font.ui; font-size $font.size-lg; font-weight 500; }
+style ".app-card-title" { color $text.primary; font-family $font.ui; font-size $font.size-lg; font-weight 600; letter-spacing -0.2; }
 style ".app-card-description" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
 export template Card {

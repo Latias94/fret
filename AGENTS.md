@@ -6,8 +6,9 @@ Toolkit / NoesisGUI / RmlUi paradigm).
 Start here before editing code:
 - Architecture: `docs/architecture.md`
 - Core Contracts (0.x — Pre-1.0): `docs/contracts.md`
-- ADRs (advisory target ≤ 12): `docs/adr/README.md`
+- ADRs: `docs/adr/README.md`
 - Execution Roadmap & Work Units: `docs/development-plan.md`
+- Future Roadmap (Version-Agnostic): `docs/roadmap.md`
 
 ---
 
@@ -16,8 +17,8 @@ Start here before editing code:
 1. **Hostless core**: `fret-render`, `fret-core`, `fret-data`, and `fret-widgets` MUST NEVER depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine (`nara`, `bevy_*`).
 2. **Pure renderer boundary**: `fret-wgpu` depends ONLY on `fret-render` and `wgpu` (plus small atlas/buffer helpers and optional `vello_gpu` behind `--features vello`). It never creates windows or owns an event loop; callers supply `wgpu::Device`, `wgpu::Queue`, and `wgpu::RenderPass`.
 3. **Data-first, zero generic explosion**: Keep retained UI state in compact SoA arenas (`slotmap`) + interned `PathId(u32)` bindings + static-DAG `CompiledExpr` + serializable `UiAction` queues. Never introduce closure-heavy generic builder trees, `Entity<V>` dual models, `unsafe` code (`unsafe_code = "forbid"`), or binary hot-patching (`Subsecond`).
-4. **No component-library bloat**: Do not hardcode `shadcn`, `Material 3`, or web marketing component suites in Rust. `fret-widgets` stays restricted to ≤ 12 orthogonal primitives plus virtualization and reflection-driven editor helpers; styled themes live in external `.fret` assets.
-5. **Strict crate layering & shader caps (advisory LOC targets)**: Obey all dependency, zero-proc-macro, and WGSL caps enforced mechanically by `tools/check_boundaries.py`. Per-crate LOC numbers are advisory complexity targets — keep code clean and avoid bloat, but never sacrifice correctness, edge-case handling, or readability just to stay under a line count.
+4. **No component-library bloat**: Do not hardcode `shadcn`, `Material 3`, or web marketing component suites in Rust. Keep `fret-widgets` focused on orthogonal headless primitives, virtualization, and reflection-driven editor helpers; styled themes live in external `.fret` assets.
+5. **Modular crate layering & shader discipline**: Obey all unidirectional dependency boundaries, zero-proc-macro core rules, and built-in WGSL caps enforced mechanically by `tools/check_boundaries.py`. There is NO fixed crate count cap or arbitrary per-crate line-count ceiling — create focused new workspace crates whenever a subsystem justifies clean isolation, and register their dependency boundaries in `tools/check_boundaries.py`.
 6. **Hostless accessibility**: `fret-a11y` depends only on `fret-core`, `fret-render`, and `accesskit`. The application owns the native adapter and chooses which surface to project.
 
 ## Hard Anti-Pattern Prohibitions
@@ -32,23 +33,25 @@ Never introduce any of the following regressions:
 
 ## Layering & Automated Checks
 
-| Crate | Advisory LOC Target | Allowed Internal Deps |
+| Crate | Allowed Internal Deps | Notes |
 | --- | --- | --- |
-| `fret-render` | ~2,000 | none |
-| `fret-core` | ~6,000 | `fret-render` |
-| `fret-data` | ~5,000 | `fret-core`, `fret-render` |
-| `fret-wgpu` | ~6,000 (hard cap ≤ 5 `.wgsl`) | `fret-render` |
-| `fret-widgets` | ~5,000 | `fret-core`, `fret-data`, `fret-render` |
-| `fret-a11y` | ~2,000 | `fret-core`, `fret-render` |
-| `fret-host` | ~3,500 | `fret-a11y`, `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` |
+| `fret-render` | none | Pure backend-neutral render ABI |
+| `fret-core` | `fret-render` | Hostless retained UI tree, layout, text, input, semantics |
+| `fret-data` | `fret-core`, `fret-render` | `.fret` parser/compiler, reactive store, themes, i18n, reflection |
+| `fret-wgpu` | `fret-render` | Pure `wgpu` renderer (hard cap ≤ 5 built-in `.wgsl`) |
+| `fret-widgets` | `fret-core`, `fret-data`, `fret-render` | Headless widget primitives, virtualization, inspector, devtools |
+| `fret-a11y` | `fret-core`, `fret-render` | Hostless AccessKit projection |
+| `fret-host` | `fret-a11y`, `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` | Optional desktop/multi-window shell |
+
+New focused crates can be added to the workspace whenever a subsystem warrants isolation; declare each new crate's allowed/forbidden dependency rules in `tools/check_boundaries.py`.
 
 ## Agent / Codex Workflow
 
 1. **Trunk-based development**: Work directly on `main`. Do not create feature branches or worktrees unless explicitly requested.
-2. Implement **one Milestone Unit at a time** from `docs/development-plan.md` (e.g., `M1`, `M2`).
-3. Read the owning ADR(s) and stay strictly within the unit's declared target files and LOC delta.
+2. Implement **one Milestone Unit or Roadmap Track at a time** from `docs/development-plan.md` or `docs/roadmap.md`.
+3. Read the owning ADR(s) and keep edits cohesive, cleanly layered, and free of legacy compatibility shims (pre-1.0).
 4. Write focused unit/integration tests verifying every acceptance criterion in that unit.
-5. Keep the seven-crate topology in ADR-0001 and enforce the clippy, Rust, and boundary lints.
+5. Enforce unidirectional hostless layering in `tools/check_boundaries.py` along with formatting, clippy, and Rust safety lints.
 6. Run all 4 required checks before finishing:
 
 ```bash

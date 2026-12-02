@@ -1,12 +1,31 @@
 import "property_row.fret"
 import "scrub_number.fret"
 
-style ".studio-vec3-row" { width "100%"; }
-style ".studio-vec3-axes" { width "100%"; min-width 0; align-items center; gap $space.sm; }
+style ".studio-vec3-row" { width "100%"; min-width 0; }
+style ".studio-vec3-axes" {
+    width "100%"
+    min-width 0
+    align-items center
+    flex-wrap wrap
+    gap "{$space.xs / 2}"
+    bg $border.default
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+    clip-children #true
+    transition border-color "80ms" ease-out
+}
+style ".studio-vec3-axes:hover" { border-color $border.strong; }
+style ".studio-vec3-axes:active" { border-color $border.strong; transition border-color "0ms" linear; }
+style ".studio-vec3-axes:focus-within" { border-color $border.focus; }
+style ".studio-vec3-axes:focus-within:hover" { border-color $border.focus; }
+style ".studio-vec3-axes:focus-within:active" { border-color $border.focus; }
+style ".studio-vec3-axes:focus-visible-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
 export template "Vec3Row" {
     param label "Position"
     param label_width "34%"
+    param label_max_width #null
     param value: vec3
     param x "{value[0]}"
     param y "{value[1]}"
@@ -26,17 +45,17 @@ export template "Vec3Row" {
     param action_arg #null
 
     box id=vec3-row part=vector class=studio-vec3-row ...rest {
-        use "PropertyRow" id=property-row label="{label}" label_width="{label_width}" \
+        use "PropertyRow" id=property-row label="{label}" label_width="{label_width}" label_max_width="{label_max_width}" reflow=#true \
             overridden="{overridden}" keyframed="{keyframed}" read_only="{read_only}" disabled="{disabled}" \
             reason="{reason}" mixed="{mixed}" on_reset="{on_reset}" on_keyframe="{on_keyframe}" \
             on_copy="{on_copy}" action_arg="{action_arg}" {
             slot control {
                 box id=axes part=axes class=studio-vec3-axes {
-                    use "ScrubNumber" id=scrub-x label="X" axis=x width=0 flex-grow=1 \
+                    use "ScrubNumber" id=scrub-x label="X" axis=x width=50 flex-grow=1 compact=#true joined=#true \
                         accessible_name="{label} X" target="{x}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
-                    use "ScrubNumber" id=scrub-y label="Y" axis=y width=0 flex-grow=1 \
+                    use "ScrubNumber" id=scrub-y label="Y" axis=y width=50 flex-grow=1 compact=#true joined=#true \
                         accessible_name="{label} Y" target="{y}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
-                    use "ScrubNumber" id=scrub-z label="Z" axis=z width=0 flex-grow=1 \
+                    use "ScrubNumber" id=scrub-z label="Z" axis=z width=50 flex-grow=1 compact=#true joined=#true \
                         accessible_name="{label} Z" target="{z}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
                 }
             }

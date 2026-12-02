@@ -9,8 +9,21 @@ use super::{
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
     behaviors::{DismissReason, FocusCause, Interaction, LayerKind},
+    layout::scroll::WheelRoute,
     tree::accessors,
 };
+
+fn wheel_delta(phase: PointerPhase) -> Option<[f32; 2]> {
+    use PointerPhase::{TrackpadScroll, Wheel};
+    let delta = match phase {
+        Wheel([0.0, y], modifiers) | TrackpadScroll([0.0, y], modifiers, _) if modifiers.shift => {
+            [y, 0.0]
+        }
+        Wheel(delta, _) | TrackpadScroll(delta, _, _) => delta,
+        _ => return None,
+    };
+    Some(delta.map(|step| if step.is_finite() { step } else { 0.0 }))
+}
 
 impl UiTree {
     accessors! {
@@ -307,6 +320,7 @@ impl UiTree {
                 }
             }
             self.cancel_captures(|tree, capture| !tree.capture_available(capture), false);
+            self.retire_unavailable_wheel_targets();
         };
         fn capture_available(&self, capture: Capture) -> bool = {
             self.can_interact_in(capture.surface, capture.spec.target, Interaction::Pointer)
@@ -330,6 +344,7 @@ impl UiTree {
         }
         self.retire_drag_sources(root, subtree);
         self.cancel_captures(|tree, c| matches(tree, c.spec.target), false);
+        self.retire_wheel_targets_in(root, subtree);
         self.clear_file_hover_in(matches);
         self.clear_hovers(Some(root));
     }
@@ -341,14 +356,15 @@ impl UiTree {
         filters: InputFilters<'_>,
     ) -> InputResponse {
         let PointerInput { id, point, phase } = event;
-        let PointerPhase::TrackpadScroll(delta, _, phase) = phase else {
+        let PointerPhase::TrackpadScroll(_, _, scroll_phase) = phase else {
+            if matches!(phase, PointerPhase::Wheel(..)) {
+                self.finish_smooth_wheel(root, id, false);
+            }
             return self.route_pointer(root, event, path, filters);
         };
-        let mut settled = phase == ScrollPhase::Started && self.begin_smooth_wheel(root, id);
-        let route = phase != ScrollPhase::Cancelled
-            && delta
-                .into_iter()
-                .any(|value| value.is_finite() && value != 0.0);
+        let mut settled = scroll_phase == ScrollPhase::Started && self.begin_smooth_wheel(root, id);
+        let route = scroll_phase != ScrollPhase::Cancelled
+            && wheel_delta(phase).is_some_and(|delta| delta != [0.0; 2]);
         let mut response = if route {
             self.route_pointer(root, event, path, filters)
         } else {
@@ -358,8 +374,10 @@ impl UiTree {
                 .is_some();
             InputResponse::routed(None, shielded)
         };
-        if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
-            settled |= self.finish_smooth_wheel(root, id);
+        match scroll_phase {
+            ScrollPhase::Ended => settled |= self.finish_smooth_wheel(root, id, true),
+            ScrollPhase::Cancelled => settled |= self.cancel_smooth_wheel(root, id),
+            _ => {}
         }
         response.consumed |= settled;
         response
@@ -453,6 +471,37 @@ impl UiTree {
                     .unwrap_or_else(|| InputResponse::routed(None, true));
             }
         }
+        let wheel = wheel_delta(phase);
+        if matches!(phase, TrackpadScroll(..))
+            && let Some(delta) = wheel
+            && let Some(route) = self.smooth_wheel_route(root, id)
+        {
+            if filters.hover == HoverTracking::Candidate && !track_position {
+                self.remember_pointer(root, id, point, filters.hit.is_some());
+            }
+            if filters.hover != HoverTracking::Preserve && previous != Some(point) {
+                self.invalidate_pointer_geometry();
+            }
+            let (WheelRoute::Locked(target) | WheelRoute::Exhausted(target)) = route;
+            self.route(root, target, path);
+            self.stop_pointer_bubble(path);
+            if let Some(intercepted) =
+                self.capture_route(path, CaptureIntercept::WHEEL, id.source())
+            {
+                self.refresh_smooth_wheel(root, id);
+                return InputResponse::routed(Some(intercepted), true);
+            }
+            let consumed = match route {
+                WheelRoute::Locked(_) => {
+                    self.apply_smooth_wheel(root, id, target, delta);
+                    true
+                }
+                WheelRoute::Exhausted(_) => {
+                    self.route_smooth_wheel(root, id, path.get(1..).unwrap_or_default(), delta)
+                }
+            };
+            return InputResponse::routed(Some(target), consumed);
+        }
         let source = id.source();
         let (mut hit, mut shield) = self.layer_hit::<false>(root, point, filters.hit);
         if matches!(phase, Move(_))
@@ -519,15 +568,6 @@ impl UiTree {
         {
             self.break_click_sequence_in(root);
         }
-        let wheel = match phase {
-            Wheel([x, y], modifiers) | TrackpadScroll([x, y], modifiers, _)
-                if modifiers.shift && x == 0.0 =>
-            {
-                Some([y, 0.0])
-            }
-            Wheel(delta, _) | TrackpadScroll(delta, _, _) => Some(delta),
-            _ => None,
-        };
         let mut response = InputResponse::routed(target, shield);
         if passthrough {
             response.consumed = shield || capture.is_some();
@@ -571,6 +611,11 @@ impl UiTree {
                     .iter()
                     .rposition(|id| self.locally_disabled(*id))
                     .map_or(0, |i| i + 1);
+                if let Some(intercepted) =
+                    self.capture_route(&path[enabled..], CaptureIntercept::WHEEL, source)
+                {
+                    return InputResponse::routed(Some(intercepted), true);
+                }
                 response.consumed |= self.route_wheel(root, id, &path[enabled..], delta, phase);
             } else if matches!(phase, Down(PointerButton::Primary)) {
                 self.break_click_sequence_in(root);
@@ -763,7 +808,6 @@ impl UiTree {
         if matches!(phase, PointerPhase::TrackpadScroll(..)) {
             return self.route_smooth_wheel(root, pointer, path, delta);
         }
-        delta = delta.map(|step| if step.is_finite() { step } else { 0.0 });
         let mut consumed = false;
         for &hit in path {
             let id = self.wheel_scroll_target(hit);

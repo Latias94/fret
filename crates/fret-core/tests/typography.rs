@@ -498,6 +498,107 @@ fn multiline_editor_still_paints_and_positions_the_caret_in_full_text() {
 }
 
 #[test]
+fn single_line_display_text_self_clips_with_or_without_ellipsis() {
+    use fret_core::text::TextOverflow;
+    use fret_render::{BorderWidths, ClipShape};
+
+    let mut cache = font_cache(AHEM);
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Text("ABCDEF".into()),
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(54.0);
+            style.height = Length::Px(26.0);
+            style.border_width = 2.0;
+        }),
+    );
+    let mut paint = PaintCache::new();
+    let mut draw = DrawList::new();
+    for (overflow, glyph_count) in [(TextOverflow::Clip, 6), (TextOverflow::Ellipsis, 3)] {
+        tree.node_mut(node)
+            .unwrap()
+            .set_text_style(Some(TextStyle::default().with(|style| {
+                style.wrap = false;
+                style.text_overflow = overflow;
+            })))
+            .unwrap();
+        solve(&mut tree, &mut cache);
+        extract_draw_list(&tree, node, &mut cache, &mut paint, 1.0, &mut draw);
+        let expected = ClipShape::padding_box(
+            tree.bounds(node).unwrap(),
+            Default::default(),
+            BorderWidths::all(2.0),
+            [true; 2],
+        );
+        assert_eq!(draw.glyphs().len(), glyph_count);
+        assert!(matches!(
+            draw.commands(),
+            [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if *clip == expected
+        ));
+    }
+
+    // Non-overflowing single-line display labels stay on the zero-clip fast path.
+    let short = tree.spawn(
+        NodeKind::Text("A".into()),
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(54.0);
+            style.height = Length::Px(26.0);
+        }),
+    );
+    tree.node_mut(short)
+        .unwrap()
+        .set_text_style(Some(TextStyle::default().with(|style| {
+            style.wrap = false;
+        })))
+        .unwrap();
+    solve(&mut tree, &mut cache);
+    extract_draw_list(&tree, short, &mut cache, &mut paint, 1.0, &mut draw);
+    assert!(matches!(draw.commands(), [DrawCmd::GlyphRun { .. }]));
+}
+
+#[test]
+fn selectable_multiline_prose_keeps_visible_overflow_even_with_a_selection() {
+    use fret_core::layout::EdgeInsets;
+
+    let mut cache = font_cache(AHEM);
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Text("AA\nAA\nAA".into()),
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(54.0);
+            style.height = Length::Px(26.0);
+            style.padding = EdgeInsets::all(Length::Px(4.0));
+            style.focusable = true;
+        }),
+    );
+    tree.set_text_selectable(node, true);
+    let mut paint = PaintCache::new();
+    let mut draw = DrawList::new();
+    for focused in [false, true] {
+        if focused {
+            assert!(tree.set_focus_in(node, node));
+            assert!(tree.set_text_selection_utf16(node, [0, 2]));
+        }
+        solve(&mut tree, &mut cache);
+        extract_draw_list(&tree, node, &mut cache, &mut paint, 1.0, &mut draw);
+        assert_eq!(draw.glyphs().len(), 6);
+        assert!(draw.glyphs().last().unwrap().y > tree.bounds(node).unwrap().height);
+        assert!(
+            !draw
+                .commands()
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::PushClip(_)))
+        );
+        assert_eq!(
+            draw.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { .. })),
+            focused
+        );
+    }
+}
+
+#[test]
 fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
     use fret_core::layout::Overflow;
     let mut cache = font_cache(AHEM);
@@ -535,5 +636,59 @@ fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
         assert!(
             matches!(draw.commands(), [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !clip.resolve(None).contains([24.1, 8.0]) && clip.resolve(None).contains([23.9, 25.0]) && !clip.bounds.contains(23.9, 25.0))
         );
+    }
+}
+
+#[test]
+fn long_text_in_a_54px_leaf_clips_to_its_own_padding_box() {
+    use fret_core::layout::Overflow;
+    use fret_render::{BorderWidths, ClipShape};
+
+    let mut cache = font_cache(AHEM);
+    for (horizontal, vertical, clip_children) in [
+        (Overflow::Clip, Overflow::Visible, false),
+        (Overflow::Hidden, Overflow::Visible, false),
+        (Overflow::Scroll, Overflow::Visible, false),
+        (Overflow::Visible, Overflow::Hidden, false),
+        (Overflow::Visible, Overflow::Visible, true),
+    ] {
+        let mut tree = UiTree::new();
+        let field = tree.spawn(
+            NodeKind::Text("ABCDEFGHIJKLMNOPQRSTUVWXYZ".into()),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(54.0);
+                style.height = Length::Px(26.0);
+                style.border_width = 2.0;
+                style.overflow_x = horizontal;
+                style.overflow_y = vertical;
+                style.clip_children = clip_children;
+            }),
+        );
+        assert!(
+            tree.node_mut(field)
+                .unwrap()
+                .apply_property("wrap", &false.into())
+        );
+        solve(&mut tree, &mut cache);
+        let bounds = tree.bounds(field).unwrap();
+        assert_eq!(bounds.width, 54.0);
+        let axes =
+            [horizontal, vertical].map(|overflow| clip_children || overflow != Overflow::Visible);
+        let expected =
+            ClipShape::padding_box(bounds, Default::default(), BorderWidths::all(2.0), axes);
+        let mut draw = DrawList::new();
+        extract_draw_list(
+            &tree,
+            field,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
+        assert_eq!(draw.glyphs().len(), 26);
+        assert!(matches!(
+            draw.commands(),
+            [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if *clip == expected
+        ));
     }
 }

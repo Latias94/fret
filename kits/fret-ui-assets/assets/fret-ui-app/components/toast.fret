@@ -10,7 +10,6 @@ style ".app-toast-panel" {
     bg $surface.overlay
     border-width 1
     border-color $border.default
-    rim-color $rim.highlight
     radius $radius.lg
 }
 style ".app-toast-panel[presentation='floating']" { shadow-color $shadow.overlay; shadow-blur 16; shadow-offset-y 4; }
@@ -62,7 +61,7 @@ style ".app-toast-dismiss" {
 }
 
 style ".app-toast-dismiss:hover" { bg $accent.subtle; }
-style ".app-toast-dismiss:active" { bg $surface.elevated; }
+style ".app-toast-dismiss:active" { bg $surface.elevated; transition bg "0ms" linear; }
 style ".app-toast-dismiss:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 
 // Pass a queue entry's host key as `payload` to identify it in `on_dismiss`.

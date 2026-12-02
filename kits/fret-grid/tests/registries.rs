@@ -125,10 +125,12 @@ const EXTRA_TOKENS: &[&str] = &[
     "combobox.matches",
     "command-palette.matches",
     "progress.percent",
+    "scrub.fill",
     "select.count",
     "select.option-height",
     "select.records",
     "select.strings",
+    "slider.track",
     "radius.checkbox",
     "rim.highlight",
     "scrim.modal",
@@ -588,9 +590,9 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             .unwrap();
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [32, 32, 36], [23, 26, 31]),
-        ("light", [255, 255, 255], [228, 230, 235]),
-        ("dark", [32, 32, 36], [23, 26, 31]),
+        ("dark", [31, 32, 39], [21, 24, 30]),
+        ("light", [255, 255, 255], [232, 235, 240]),
+        ("dark", [31, 32, 39], [21, 24, 30]),
     ] {
         let _ = tester.store.set(scheme, text(color_scheme));
         tester.tree.set_focus(Some(project));
@@ -716,10 +718,11 @@ fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
             }
             let operator = expr[end..].trim_start();
             let rhs = operator.get(1..).unwrap_or_default().trim();
+            let scalar = rhs.parse::<f64>().is_ok_and(f64::is_finite);
             match operator.as_bytes().first() {
                 None => true,
-                Some(b'+' | b'-') => token(rhs),
-                Some(b'*' | b'/') => rhs.parse::<f64>().is_ok_and(f64::is_finite),
+                Some(b'+' | b'-') => token(rhs) || (group == "radius." && scalar),
+                Some(b'*' | b'/') => scalar,
                 _ => false,
             }
         }
@@ -736,6 +739,10 @@ fn metric_expressions_keep_hyphenated_token_names_intact() {
     assert!(tokenized_metric(
         &PropExpr::Expression("$space.sm - $space.xs".into()),
         "space."
+    ));
+    assert!(tokenized_metric(
+        &PropExpr::Expression("$radius.md - 3".into()),
+        "radius."
     ));
     assert!(!tokenized_metric(
         &PropExpr::Expression("$font.size-unknown * 1.5".into()),
@@ -936,11 +943,43 @@ fn register_mono(tester: &mut FretTester) {
     let fonts = tester.text_cache().font_collection_mut();
     let registered = fonts.register_fonts(Blob::new(Arc::new(MONO)), None);
     assert_eq!(registered.len(), 1);
-    let fallback: Vec<_> = fonts.generic_families(GenericFamily::SansSerif).collect();
-    fonts.set_generic_families(
-        GenericFamily::Monospace,
-        registered.into_iter().map(|(id, _)| id).chain(fallback),
-    );
+    for generic in [GenericFamily::UiMonospace, GenericFamily::Monospace] {
+        let fallback: Vec<_> = fonts.generic_families(generic).collect();
+        fonts.set_generic_families(
+            generic,
+            registered.iter().map(|(id, _)| *id).chain(fallback),
+        );
+    }
+}
+
+#[test]
+fn studio_gallery_monospace_label_paints_fira_mono_for_both_generics() {
+    let mut pack = Pack::read("studio");
+    let palette = "themes/dark.fret";
+    let source = std::str::from_utf8(&pack.assets[palette].0)
+        .unwrap()
+        .to_owned();
+    for family in ["ui-monospace", "monospace"] {
+        pack.replace(palette, source.replace("ui-monospace, monospace", family));
+        let tester = mount_gallery(
+            revision(&mut pack, "dark", STUDIO_SIZE, "", false),
+            STUDIO_SIZE,
+            false,
+        );
+        let kicker = keyed(&tester, "gallery-kicker");
+        let bounds = tester.tree.visual_bounds(kicker).unwrap();
+        let glyphs = visual_qa::text_glyphs(&tester)
+            .filter(|(_, glyph)| bounds.contains(glyph.x, glyph.y))
+            .collect::<Vec<_>>();
+        assert_eq!(glyphs.len(), "FRET / STUDIO".len(), "{family}");
+        for (_, glyph) in glyphs {
+            let font = tester.glyph_font(glyph.key.font_id).unwrap();
+            assert!(
+                font.face.data.as_ref() == MONO,
+                "{family} did not paint Fira Mono"
+            );
+        }
+    }
 }
 
 fn keyed(tester: &FretTester, key: &str) -> NodeId {
@@ -1328,28 +1367,230 @@ fn token(tester: &FretTester, name: &str) -> Color {
     *color
 }
 
-#[test]
-fn app_light_control_border_and_success_ink_meet_linear_light_contrast() {
-    let mut pack = Pack::read("app");
-    let blueprint = revision(&mut pack, "light", APP_SIZE, "", false);
-    let tester = mount_gallery(blueprint, APP_SIZE, false);
-    let border = token(&tester, "$border.default");
-    assert_eq!(border, Color::from_srgb8(0x88, 0x88, 0x88, 0xff));
-    assert_eq!(
-        token(&tester, "$border.subtle"),
-        Color::from_srgb8(0, 0, 0, 0x16)
-    );
+fn luminance(color: Color) -> f32 {
+    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+}
 
-    let luma = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
-    let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
-    let success = luma(token(&tester, "$status.success"));
-    let tint = token(&tester, "$status.success-tint");
-    for surface in ["$surface.base", "$surface.raised", "$surface.elevated"] {
-        let ground = luma(token(&tester, surface));
-        assert!(contrast(ground, luma(border)) >= 3.0, "{surface}");
-        let composite = luma(tint) * tint.a + ground * (1.0 - tint.a);
-        assert!(contrast(composite, success) >= 4.5, "{surface}");
+fn composite_over(foreground: Color, background: Color) -> Color {
+    let alpha = foreground.a;
+    Color::from_linear(
+        foreground.r * alpha + background.r * (1.0 - alpha),
+        foreground.g * alpha + background.g * (1.0 - alpha),
+        foreground.b * alpha + background.b * (1.0 - alpha),
+        1.0,
+    )
+}
+
+fn contrast_over(foreground: Color, background: Color) -> f32 {
+    let ink = luminance(composite_over(foreground, background));
+    let ground = luminance(background);
+    (ink.max(ground) + 0.05) / (ink.min(ground) + 0.05)
+}
+
+#[test]
+fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
+    for registry in ["app", "studio"] {
+        for theme in ["light", "dark", "high-contrast"] {
+            let tester = mount_registry_fixture(
+                registry,
+                "Fixture",
+                format!(
+                    r#"
+                    import "@fret-ui/{registry}/themes/{theme}.fret"
+                    template Fixture {{ box bg=$surface.base; }}
+                    "#
+                ),
+                (160.0, 32.0),
+                DataStore::new(),
+            );
+            let paint = |name| token(&tester, name);
+            let check = |name, ground, surface: &str, minimum| {
+                let ratio = contrast_over(paint(name), ground);
+                assert!(
+                    ratio >= minimum,
+                    "{registry}/{theme}: {name} over {surface} is {ratio:.2}:1, expected {minimum}:1"
+                );
+            };
+            let input = paint("$surface.input");
+            let raised = paint("$surface.raised");
+            let high_contrast = theme == "high-contrast";
+            match theme {
+                "light" => assert!(
+                    luminance(paint("$surface.base")) < luminance(raised),
+                    "{registry}: light panel must stand above the canvas"
+                ),
+                "dark" => assert!(
+                    luminance(input) < luminance(raised),
+                    "{registry}: dark inputs must be recessed"
+                ),
+                _ => {}
+            }
+            check(
+                "$border.default",
+                input,
+                "$surface.input",
+                if high_contrast { 3.0 } else { 1.35 },
+            );
+            for surface in ["$surface.input", "$surface.raised", "$surface.overlay"] {
+                let ground = paint(surface);
+                for affordance in ["$border.strong", "$border.focus"] {
+                    check(affordance, ground, surface, 3.0);
+                }
+                if high_contrast {
+                    check("$border.default", ground, surface, 3.0);
+                }
+                for ink in ["$text.primary", "$text.secondary", "$text.muted"] {
+                    check(ink, ground, surface, if high_contrast { 7.0 } else { 4.5 });
+                }
+            }
+            for surface in [
+                "$surface.base",
+                "$surface.raised",
+                "$surface.elevated",
+                "$surface.overlay",
+                "$accent.subtle",
+            ] {
+                let ground = paint(surface);
+                for ink in ["$text.primary", "$text.secondary"] {
+                    check(ink, ground, surface, if high_contrast { 7.0 } else { 4.5 });
+                }
+            }
+            for surface in [
+                "$surface.base",
+                "$surface.raised",
+                "$surface.elevated",
+                "$surface.overlay",
+                "$surface.input",
+            ] {
+                let ground = paint(surface);
+                for (ink, tint) in [
+                    ("$status.info", "$status.info-tint"),
+                    ("$status.success", "$status.success-tint"),
+                    ("$status.warning", "$status.warning-tint"),
+                    ("$status.danger", "$status.danger-tint"),
+                ] {
+                    let tinted = composite_over(paint(tint), ground);
+                    let background = format!("{tint} on {surface}");
+                    check(ink, tinted, &background, 4.5);
+                    if registry == "app" {
+                        for content in ["$text.primary", "$text.secondary"] {
+                            check(content, tinted, &background, 4.5);
+                        }
+                    }
+                }
+            }
+            check(
+                "$text.disabled",
+                paint("$surface.elevated"),
+                "$surface.elevated",
+                3.0,
+            );
+            for accent in ["$accent.primary", "$accent.hover", "$accent.active"] {
+                check(
+                    "$text.on-accent",
+                    paint(accent),
+                    accent,
+                    if high_contrast { 7.0 } else { 4.5 },
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn studio_high_contrast_keeps_number_text_legible_over_full_fills() {
+    let mut store = DataStore::new();
+    let value = store.path("value");
+    assert!(store.set(value, 100.into()));
+    let mut tester = mount_registry_fixture(
+        "studio",
+        "Fixture",
+        r#"
+        import "@fret-ui/studio/themes/high-contrast.fret"
+        import "@fret-ui/studio/components/scrub_number.fret"
+        import "@fret-ui/studio/components/property_row.fret"
+        template Fixture {
+            box flex-direction=column gap=8 {
+                use ScrubNumber label="" target="{value}" min=0 max=100 feedback=#false
+                drag_number id=inspector bind:value="{value}" min=0 max=100 focusable=#false {
+                    box id=inspector-frame part=frame class=studio-inspector-number width="100%" {
+                        box id=inspector-fill part=fill class=studio-inspector-number-fill
+                        text id=inspector-input part=input class=studio-inspector-number-input
+                    }
+                }
+            }
+        }
+        "#
+        .to_owned(),
+        (220.0, 100.0),
+        store,
+    );
+    tester.pump(Duration::ZERO).unwrap();
+    let bounds = |name| tester.tree.visual_bounds(keyed(&tester, name)).unwrap();
+    for (frame, fill, input) in [
+        ("frame", "fill", "input"),
+        ("inspector-frame", "inspector-fill", "inspector-input"),
+    ] {
+        let fill_bounds = bounds(fill);
+        let input_bounds = bounds(input);
+        assert!(
+            fill_bounds.width >= input_bounds.width,
+            "{input} is not fully filled"
+        );
+        let background = visual_qa::quad(&tester, bounds(frame)).0;
+        let painted_fill = visual_qa::quad(&tester, fill_bounds).0;
+        let (ink, _) = visual_qa::text_glyphs(&tester)
+            .find(|(_, glyph)| input_bounds.contains(glyph.x, glyph.y))
+            .expect("visible number");
+        assert_eq!(ink, Color::WHITE);
+        assert_eq!(painted_fill, token(&tester, "$scrub.fill"));
+        let painted_background = composite_over(painted_fill, background);
+        let contrast = contrast_over(ink, painted_background);
+        assert!(contrast >= 7.0, "{input}: {contrast:.2}:1 at full fill");
+    }
+}
+
+#[test]
+fn app_high_contrast_separates_slider_fill_track_and_card() {
+    let mut store = DataStore::new();
+    let value = store.path("value");
+    assert!(store.set(value, 50.into()));
+    let mut tester = mount_registry_fixture(
+        "app",
+        "Fixture",
+        r#"
+        import "@fret-ui/app/themes/high-contrast.fret"
+        import "@fret-ui/app/components/card.fret"
+        import "@fret-ui/app/components/slider.fret"
+        template Fixture {
+            use Card width=240 {
+                use Slider value="{value}"
+            }
+        }
+        "#
+        .to_owned(),
+        (240.0, 100.0),
+        store,
+    );
+    tester.pump(Duration::ZERO).unwrap();
+    let bounds = |name| tester.tree.visual_bounds(keyed(&tester, name)).unwrap();
+    let track = bounds("slider-track");
+    let fill = bounds("slider-fill");
+    assert!(fill.width > 0.0 && fill.width < track.width);
+    let card = visual_qa::quad(&tester, bounds("card")).0;
+    let painted_track = visual_qa::quad(&tester, track).0;
+    let painted_fill = visual_qa::quad(&tester, fill).0;
+    assert_eq!(painted_fill, Color::WHITE);
+    let track_contrast = contrast_over(painted_track, card);
+    assert!(
+        track_contrast >= 3.0,
+        "track over card: {track_contrast:.2}:1"
+    );
+    let fill_contrast = contrast_over(painted_fill, composite_over(painted_track, card));
+    assert!(
+        fill_contrast >= 3.0,
+        "fill over track: {fill_contrast:.2}:1"
+    );
 }
 
 #[test]
@@ -2165,6 +2406,52 @@ fn studio_outliner_indentation_follows_the_theme_spacing() {
     assert_eq!(indent(&tester), 23.0);
 }
 
+#[test]
+fn studio_outliner_applies_hover_prototypes_to_resident_rows() {
+    let mut pack = Pack::read("studio");
+    let mut tester = mount_gallery(
+        revision(&mut pack, "dark", STUDIO_SIZE, "", false),
+        STUDIO_SIZE,
+        false,
+    );
+    let outline = keyed(&tester, "outline");
+    let [normal, selected] =
+        ["scene", "camera"].map(|key| tester.widgets.tree_row(outline, key).unwrap());
+    let cursor_at = |tester: &mut FretTester, row| {
+        let bounds = tester.tree.visual_bounds(row).unwrap();
+        tester.dispatch(PointerPhase::Move([0.0, 0.0]).at(
+            PointerId::Mouse,
+            [
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            ],
+        ));
+        tester.pump(Duration::ZERO).unwrap();
+    };
+    let fill_of = |tester: &FretTester, row| tester.tree.style(row).unwrap().background;
+    let unselected_fill = fill_of(&tester, normal);
+    let selected_fill = token(&tester, "$accent.subtle");
+    assert_eq!(fill_of(&tester, selected), selected_fill);
+
+    cursor_at(&mut tester, normal);
+    assert_eq!(fill_of(&tester, normal), token(&tester, "$surface.hover"));
+    cursor_at(&mut tester, selected);
+    assert_eq!(fill_of(&tester, normal), unselected_fill);
+    let (fill, _, paint) = visual_qa::quad(&tester, tester.tree.visual_bounds(selected).unwrap());
+    assert_ne!(fill, selected_fill);
+    assert_ne!(fill, token(&tester, "$surface.hover"));
+    assert_eq!(
+        paint.unwrap().border_color,
+        token(&tester, "$accent.primary")
+    );
+    let state = tester.tree.pseudo_state(selected);
+    assert!(state.contains(PseudoState::SELECTED));
+
+    tester.dispatch(PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, [1.0, 1.0]));
+    tester.pump(Duration::ZERO).unwrap();
+    assert_eq!(fill_of(&tester, selected), selected_fill);
+}
+
 fn mount_studio_component(component: &str, body: &str, store: DataStore) -> FretTester {
     let mut pack = Pack::read("studio");
     pack.replace(
@@ -2797,7 +3084,7 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     ));
     assert!(tester.store.set(checked, true.into()));
     tester.hover(&Finder::Key("segment"), true).unwrap();
-    tester.pump(Duration::ZERO).unwrap();
+    tester.pump_until_settled().unwrap();
     assert_eq!(
         tester.tree.style(snap).unwrap().background,
         token(&tester, "$accent.subtle")

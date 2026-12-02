@@ -14,7 +14,7 @@ style ".app-select-trigger" {
     transition border-color "80ms" ease
 }
 style ".app-select-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
-style ".app-select-trigger:active" { bg $accent.subtle; }
+style ".app-select-trigger:active" { bg $accent.subtle; transition bg "0ms" linear; }
 style ".app-select-trigger:disabled" { bg $surface.input; border-color $border.default; cursor auto; }
 // The pinned scrollbar sits on the physical right edge in both directions.
 style ".app-select-trigger:rtl" { padding-start $space.lg; }
@@ -66,7 +66,7 @@ style ".app-select-option" {
     transition bg "80ms" ease
 }
 style ".app-select-option:hover" { bg $surface.elevated; }
-style ".app-select-option:active" { bg $surface.raised; }
+style ".app-select-option:active" { bg $surface.raised; transition bg "0ms" linear; }
 style ".app-select-option:selected" { bg $accent.subtle; }
 style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
 style ".app-select-option:disabled" { cursor auto; }

@@ -579,6 +579,12 @@ impl LayoutState {
         }
     }
 
+    fn has_pending(&self, scope: &LayoutScope) -> bool {
+        self.pending
+            .keys()
+            .any(|&node| scope.includes(&self.nodes, node))
+    }
+
     pub(crate) fn dirty_surface(&mut self, id: NodeId, layers: &crate::behaviors::LayerStack) {
         if !self.surfaces.is_empty() {
             let root = self.root_of(id);
@@ -1026,18 +1032,75 @@ impl<'a> LayoutPass<'a> {
         self.measure = Some(measure);
         self
     }
+
+    fn pixel_snap(&self) -> Option<(f32, [f32; 2])> {
+        let clip_scale = match self.snap {
+            LayoutSnap::TextScale => Some(self.text.as_ref().map_or(1.0, |(_, scale)| *scale)),
+            LayoutSnap::Surface(scale) => scale,
+        };
+        clip_scale.map(|scale| {
+            (
+                layout_scale(scale),
+                self.mapping
+                    .map_or([0.0; 2], |mapping| mapping.physical_point([0.0; 2])),
+            )
+        })
+    }
+}
+
+fn layout_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 impl UiTree {
+    /// Reports whether this pass would update the surface's layout or coordinate mapping.
+    /// This does not track editor reveal or application-owned virtual rows.
+    pub fn needs_layout(&self, pass: &LayoutPass<'_>) -> bool {
+        let layout = &self.layout;
+        let root = pass.root.map(|(root, _)| root);
+        let previous = if let Some((root, sizing)) = pass.root {
+            if self.kind(root).is_none() {
+                return false;
+            }
+            if layout.root_sizing.get(root) != Some(&sizing) {
+                return true;
+            }
+            let Some(previous) = layout.surfaces.get(layout.root_of(root)) else {
+                return true;
+            };
+            previous
+        } else {
+            &layout.default_surface
+        };
+        let snap = pass.pixel_snap();
+        let text_input = pass.text.as_ref().map(|(cache, scale)| {
+            (
+                cache.font_scope(),
+                layout_scale(pass.mapping.map_or(*scale, SurfaceMapping::scale)),
+                snap.map(|(scale, _)| scale),
+            )
+        });
+        previous.viewport != Some(pass.metrics.normalized())
+            || previous.direction != self.root_direction
+            || (previous.snap, previous.mapping, previous.text_input)
+                != (snap, pass.mapping, text_input)
+            || !layout.pending.is_empty() && layout.has_pending(&LayoutScope::new(self, root))
+    }
+
     /// Lays out pending branches and publishes the resulting input geometry.
     pub fn layout(&mut self, pass: LayoutPass<'_>) {
+        let snap = pass.pixel_snap();
         let LayoutPass {
             metrics,
             root,
             text,
-            snap,
             mapping,
             mut measure,
+            ..
         } = pass;
         if let Some((root, sizing)) = root
             && self.set_root_sizing(root, sizing).is_err()
@@ -1045,23 +1108,6 @@ impl UiTree {
             return;
         }
         let scope = LayoutScope::new(self, root.map(|(id, _)| id));
-        let clip_scale = match snap {
-            LayoutSnap::TextScale => Some(text.as_ref().map_or(1.0, |(_, scale)| *scale)),
-            LayoutSnap::Surface(scale) => scale,
-        }
-        .map(|scale| {
-            if scale.is_finite() && scale > 0.0 {
-                scale
-            } else {
-                1.0
-            }
-        });
-        let snap = clip_scale.map(|scale| {
-            (
-                scale,
-                mapping.map_or([0.0; 2], |mapping| mapping.physical_point([0.0; 2])),
-            )
-        });
         let surface = self.layout.surface_mut(&scope);
         if (surface.snap, surface.mapping) != (snap, mapping) {
             surface.snap = snap;
@@ -1128,11 +1174,7 @@ fn layout_with_text(
         Size<AvailableSpace>,
     ) -> Size<f32>,
 ) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
+    let scale = layout_scale(scale);
     text.bind_tree(tree, scale);
     tree.set_layout_text_input(scope, Some((text.font_scope(), scale)));
     let tree_id = tree.id();
@@ -1208,10 +1250,7 @@ fn layout_surface(
     let layout = &mut tree.layout;
     let previous = *layout.surface_mut(scope);
     if previous.viewport == Some(metrics)
-        && !layout
-            .pending
-            .keys()
-            .any(|&node| scope.includes(&layout.nodes, node))
+        && !layout.has_pending(scope)
         && tree.root_direction == previous.direction
     {
         tree.reconcile_active_pointer_hover();

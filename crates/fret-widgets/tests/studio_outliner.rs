@@ -5,7 +5,7 @@ use fret_core::{
     PseudoState, UiAction, UiTree, UiValue,
     behaviors::RowKey,
     input::{DropZone, Modifiers, PointerButton, PointerId, PointerPhase, ShortcutPlatform},
-    layout::ViewportMetrics,
+    layout::{Length, ViewportMetrics},
     paint::PaintCache,
     semantics::{SemanticsFlags, SemanticsRole},
     text::{TextLayoutCache, TextOverflow, TextStyle},
@@ -248,6 +248,75 @@ fn deselected_outliner_row_paints_its_keyboard_focus_ring() {
     assert_eq!(ui.tree.focused(), Some(second));
     assert!(ui.tree.style(first).unwrap().decoration.is_none());
     assert_eq!(ui.tree.style(second).unwrap().decoration, Some(expected));
+}
+
+#[test]
+fn official_outliner_virtual_rows_switch_between_hover_and_selected_hover() {
+    let mut ui = Studio::mount([row("first", None, false), row("second", None, false)], "");
+    let root = ui.mount.root();
+    let outline = ui.node("outline");
+    let first = ui.row("first");
+    let second = ui.row("second");
+    let style = |name| {
+        ui.tree
+            .style(ui.widgets.part(outline, name).unwrap())
+            .unwrap()
+    };
+    let rest = style("row");
+    let hovered = style("hover-row");
+    let selected = style("selected-row");
+    let selected_hovered = style("selected-hover-row");
+    assert_ne!(rest.background, hovered.background);
+    assert_ne!(selected.background, selected_hovered.background);
+    assert_eq!(selected.border_color, selected_hovered.border_color);
+    assert!(selected.border_color.a > 0.0);
+
+    let center = |row| {
+        let rect = ui.tree.visual_bounds(row).unwrap();
+        [rect.x + rect.width * 0.75, rect.y + rect.height * 0.5]
+    };
+    let first_point = center(first);
+    let second_point = center(second);
+    let pointer = PointerId::Mouse;
+    let dispatch = |ui: &mut Studio, event| {
+        ui.widgets
+            .dispatch(&mut ui.tree, root, event, Default::default())
+    };
+    assert_eq!(ui.tree.style(first).unwrap().background, rest.background);
+    dispatch(
+        &mut ui,
+        PointerPhase::Move([8.0, 0.0]).at(pointer, first_point),
+    );
+    assert_eq!(ui.tree.style(first).unwrap().background, hovered.background);
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        dispatch(&mut ui, phase.at(pointer, first_point));
+    }
+    assert!(
+        ui.tree
+            .pseudo_state(first)
+            .contains(PseudoState::SELECTED | PseudoState::HOVERED)
+    );
+    let style = ui.tree.style(first).unwrap();
+    assert_eq!(style.background, selected_hovered.background);
+    assert_eq!(style.border_color, selected.border_color);
+
+    dispatch(
+        &mut ui,
+        PointerPhase::Move([0.0, ROW_HEIGHT]).at(pointer, second_point),
+    );
+    assert_eq!(
+        ui.tree.style(first).unwrap().background,
+        selected.background
+    );
+    assert_eq!(
+        ui.tree.style(second).unwrap().background,
+        hovered.background
+    );
+    dispatch(&mut ui, InputEvent::PointerLeave { id: pointer });
+    assert_eq!(ui.tree.style(second).unwrap().background, rest.background);
 }
 
 #[test]
@@ -541,7 +610,13 @@ fn official_outliner_expands_a_fourth_level_branch_and_uses_the_expanded_binding
         .and_then(UiValue::as_str)
         .expect("the official icon token is available");
     assert_eq!(stroke.data, expected);
-    assert_eq!(stroke.style, IconStyle::Stroke { width: 2.25 });
+    assert_eq!(ui.tree.style(glyph).unwrap().width, Length::Px(14.0));
+    assert_eq!(
+        stroke.style,
+        IconStyle::Stroke {
+            width: 1.5 * 24.0 / 14.0,
+        }
+    );
     assert_eq!(stroke.line_cap, StrokeLineCap::Round);
     assert_eq!(stroke.line_join, StrokeLineJoin::Round);
     assert_eq!(ui.tree.semantic_node(branch).unwrap().level, Some(3));

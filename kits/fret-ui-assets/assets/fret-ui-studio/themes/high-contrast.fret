@@ -15,6 +15,7 @@ tokens {
     accent.hover "#d0edff"
     accent.active "#a4d3ff"
     accent.subtle "#23364b"
+    scrub.fill "#23364b"
     border.subtle "#95a4b5"
     border.default "#c1cddd"
     border.strong "#f4f7fb"
@@ -42,8 +43,8 @@ tokens {
     radius.md 4
     radius.lg 6
     radius.pill 999
-    font.ui "sans-serif"
-    font.mono "monospace"
+    font.ui "system-ui, sans-serif"
+    font.mono "ui-monospace, monospace"
     font.size-sm 12
     font.size-md 13
     font.size-lg 16

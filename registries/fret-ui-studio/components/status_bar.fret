@@ -12,6 +12,7 @@ style ".studio-status-bar" {
 }
 style ".studio-status-label" {
     width 0
+    min-width 0
     flex-grow 1
     font-family $font.ui
     font-size $font.size-sm
@@ -24,6 +25,7 @@ style ".studio-status-metric" {
     flex-shrink 0
     font-family $font.mono
     font-size $font.size-sm
+    line-height 18
     color $text.muted
     font-variant-numeric tabular
     text-direction ltr

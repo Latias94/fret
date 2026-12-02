@@ -10,7 +10,7 @@ style ".app-combobox-trigger" {
     transition border-color "80ms" ease-out
 }
 style ".app-combobox-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
-style ".app-combobox-trigger:active" { bg $accent.subtle; }
+style ".app-combobox-trigger:active" { bg $accent.subtle; transition bg "0ms" linear; }
 style ".app-combobox-trigger:disabled" { bg $surface.raised; border-color $border.default; cursor auto; }
 style ".app-combobox-caption" {
     min-width 0
@@ -21,7 +21,7 @@ style ".app-combobox-caption" {
     text-overflow ellipsis
     pointer-filter ignore-tree
 }
-style ".app-combobox-caption.placeholder" { color $text.muted; }
+style ".app-combobox-caption.placeholder" { color $text.secondary; }
 style ".app-combobox-caption:disabled" { color $text.disabled; }
 style ".app-combobox-popup" {
     flex-direction column
@@ -50,6 +50,7 @@ style ".app-combobox-search" {
     font-size $font.size-md
     vertical-align center
     wrap #false
+    clip-children #true
     cursor text
 }
 style ".app-combobox-search:focus-visible" { ring-width 1; ring-offset -1; ring-color $border.focus; }
@@ -69,12 +70,12 @@ style ".app-combobox-option" {
 }
 style ".app-combobox-option:hover" { bg $surface.elevated; }
 style ".app-combobox-option:selected" { bg $accent.subtle; }
-style ".app-combobox-option:active" { bg $surface.raised; }
+style ".app-combobox-option:active" { bg $surface.raised; transition bg "0ms" linear; }
 style ".app-combobox-option:focus-visible" { ring-width 2; ring-color $border.focus; }
 style ".app-combobox-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
 style ".app-combobox-empty" {
     padding $space.xs
-    color $text.muted
+    color $text.secondary
     font-family $font.ui
     font-size $font.size-sm
     line-height 22

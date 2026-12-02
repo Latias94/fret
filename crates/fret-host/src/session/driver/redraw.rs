@@ -328,6 +328,7 @@ impl<A: HostApp> Driver<A> {
             return Ok(());
         }
         let surface = window.pending.map(|(id, _)| id).or(window.active);
+        window.configure_surface(gpu);
         let Some(graphics) = &window.gpu else {
             let instance = host.instance.as_ref().expect("active GPU instance");
             let surface = instance
@@ -363,7 +364,8 @@ impl<A: HostApp> Driver<A> {
                     window.gpu = None;
                     window.window.request_redraw();
                 } else {
-                    window.resize(Some(gpu), window.window.inner_size());
+                    window.refresh_surface(gpu);
+                    window.configure_surface(gpu);
                 }
                 return Ok(());
             }
@@ -372,6 +374,9 @@ impl<A: HostApp> Driver<A> {
         };
         let Some(surface) = surface else {
             present_clear(window, gpu, frame, graphics.clear_color);
+            if suboptimal {
+                window.refresh_surface(gpu);
+            }
             return Ok(());
         };
         let (ui, _) = host.surfaces.get_mut(&surface).ok_or(HostError::Dock)?;
@@ -527,7 +532,7 @@ impl<A: HostApp> Driver<A> {
         }
         let stats = ui.frame_stats;
         if suboptimal {
-            window.resize(Some(gpu), window.window.inner_size());
+            window.refresh_surface(gpu);
         }
         if redraw_after_frame(&mut ui.tree, redraw) {
             window.window.request_redraw();
@@ -635,6 +640,7 @@ impl<A: HostApp> Driver<A> {
     }
 
     pub(super) fn wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_mouse_motion(event_loop);
         // A popup can gain focus in the same event batch that its owner loses it.
         if std::mem::take(&mut self.check_popup_lifetimes) {
             self.dismiss_inactive_popups(event_loop);

@@ -4,6 +4,8 @@ tokens {
     surface.elevated "#141414"
     surface.overlay "#000000"
     surface.input "#000000"
+    surface.pressed "#545454"
+    slider.track "#626266"
     text.primary "#ffffff"
     text.secondary "#f4f4f5"
     text.muted "#d4d4d8"
@@ -39,8 +41,8 @@ tokens {
     radius.md 8
     radius.lg 12
     radius.pill 999
-    font.ui "sans-serif"
-    font.mono "monospace"
+    font.ui "system-ui, sans-serif"
+    font.mono "ui-monospace, monospace"
     font.size-sm 13
     font.size-md 14
     font.size-lg 16

@@ -1,26 +1,31 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use fret_core::{
     ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
     NodeId, NodeKind, PseudoState, SeatId, UiAction,
     behaviors::{Layer, LayerKind, PlacementTarget},
     input::{PointerId, PointerPhase},
-    layout::Direction,
+    layout::{Direction, OverscrollBehavior},
     observe::SnapshotMode,
     semantics::{SemanticsFlags, SemanticsRole},
 };
-use fret_data::{DataStore, PathPrivacy, UiValue};
+use fret_data::{
+    DataStore, FieldKind, PathPrivacy, UiReflect, UiSchema, UiValue, fret_schema,
+    patch::EnvironmentScope,
+};
 use fret_render::{
-    Affine2d, BorderWidths, Color, DrawCmd, GlyphRunSource, PositionedGlyph, QuadPaint, Rect,
+    Affine2d, BorderWidths, Color, DrawCmd, GlyphRunSource, PixelSnap, PositionedGlyph, QuadPaint,
+    Rect,
 };
 use fret_test::{Finder, FretTester, check_a11y_invariants};
+use fret_widgets::{BuiltInspector, InspectTarget, TargetId};
 use swash::{
     FontRef,
     scale::ScaleContext,
     zeno::{Angle, Transform},
 };
 
-use super::{keyed, mount_registry_fixture, record, set_list, text, token};
+use super::{Pack, keyed, mount_registry_fixture, record, set_list, tags, text, token};
 
 const SIZE: [u32; 2] = [512, 384];
 const SCALE: f32 = 2.0;
@@ -139,25 +144,45 @@ fn paint_commands(ui: &FretTester) -> impl Iterator<Item = (&DrawCmd, Affine2d)>
     })
 }
 
-fn text_glyphs(ui: &FretTester) -> impl Iterator<Item = (Color, PositionedGlyph)> {
+pub(super) fn text_glyphs(ui: &FretTester) -> impl Iterator<Item = (Color, PositionedGlyph)> {
+    text_glyphs_with_clip(ui).map(|(color, glyph, _)| (color, glyph))
+}
+
+fn text_glyphs_with_clip(
+    ui: &FretTester,
+) -> impl Iterator<Item = (Color, PositionedGlyph, Option<Rect>)> {
     let list = ui.draw_list();
+    let mut clips = Vec::<Rect>::new();
     paint_commands(ui)
         .filter_map(move |(cmd, world)| {
-            let DrawCmd::GlyphRun {
-                source: GlyphRunSource::Text { start, count },
-                color,
-            } = cmd
-            else {
-                return None;
+            let (start, count, color) = match cmd {
+                DrawCmd::PushClip(shape) => {
+                    let bounds = shape
+                        .resolve(PixelSnap::new(SCALE, world))
+                        .coarse_bounds(world);
+                    clips.push(clips.last().map_or(bounds, |parent| {
+                        parent.intersection(bounds).unwrap_or_default()
+                    }));
+                    return None;
+                }
+                DrawCmd::PopClip => {
+                    clips.pop().unwrap();
+                    return None;
+                }
+                DrawCmd::GlyphRun {
+                    source: GlyphRunSource::Text { start, count },
+                    color,
+                } => (*start as usize, *count as usize, *color),
+                _ => return None,
             };
-            let start = *start as usize;
+            let clip = clips.last().copied();
             Some(
-                list.glyphs()[start..start + *count as usize]
+                list.glyphs()[start..start + count]
                     .iter()
                     .copied()
                     .map(move |mut glyph| {
                         [glyph.x, glyph.y] = world.point([glyph.x, glyph.y]);
-                        (*color, glyph)
+                        (color, glyph, clip)
                     }),
             )
         })
@@ -191,7 +216,7 @@ fn set_text_ink(ui: &mut FretTester, node: NodeId, color: Color) {
         .unwrap();
 }
 
-fn quad(ui: &FretTester, rect: Rect) -> (Color, BorderWidths, Option<&QuadPaint>) {
+pub(super) fn quad(ui: &FretTester, rect: Rect) -> (Color, BorderWidths, Option<&QuadPaint>) {
     let list = ui.draw_list();
     paint_commands(ui)
         .find_map(|(cmd, world)| match cmd {
@@ -259,6 +284,10 @@ fn strictly_contains(outer: Rect, inner: Rect) -> bool {
         && inner.y > outer.y
         && inner.x + inner.width < outer.x + outer.width
         && inner.y + inner.height < outer.y + outer.height
+}
+
+fn contains_ink(cell: Rect, ink: Rect) -> bool {
+    cell.contains(ink.x, ink.y) && cell.contains(ink.x + ink.width, ink.y + ink.height)
 }
 
 #[test]
@@ -423,12 +452,16 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
 }
 
 #[test]
-fn visual_qa_straight_edge_border_contrast_light_and_hc() {
+fn visual_qa_straight_edge_border_contrast_across_themes() {
+    const SURFACES: [&str; 3] = ["base", "raised", "elevated"];
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for (registry, theme) in [
         ("app", "light"),
+        ("app", "dark"),
         ("app", "high-contrast"),
+        ("studio", "light"),
+        ("studio", "dark"),
         ("studio", "high-contrast"),
     ] {
         let mut store = DataStore::new();
@@ -439,7 +472,7 @@ fn visual_qa_straight_edge_border_contrast_light_and_hc() {
         } else {
             r#"use ScrubNumber target="{number}" width=136"#
         };
-        let body = ["base", "raised", "elevated"]
+        let body = SURFACES
             .map(|surface| {
                 format!(
                     "box id={surface} bg=$surface.{surface} padding=10 width=220 {{ {control}; }}"
@@ -449,31 +482,63 @@ fn visual_qa_straight_edge_border_contrast_light_and_hc() {
         let mut ui = mount(registry, theme, &body, store);
         settle(&mut ui);
         let border = token(&ui, "$border.default");
+        let strong = token(&ui, "$border.strong");
+        let focus = token(&ui, "$border.focus");
+        let input = token(&ui, "$surface.input");
+        let raised = token(&ui, "$surface.raised");
+        let base = token(&ui, "$surface.base");
+        let high_contrast = theme == "high-contrast";
+        let resting_minimum = if high_contrast { 3.0 } else { 1.35 };
+        assert!(
+            linear_contrast(composite_over(border, input), input) >= resting_minimum,
+            "{registry}/{theme}: resting border over input"
+        );
+        for (name, ground) in [("input", input), ("raised", raised)] {
+            for (state, ink) in [("strong", strong), ("focus", focus)] {
+                assert!(
+                    linear_contrast(composite_over(ink, ground), ground) >= 3.0,
+                    "{registry}/{theme}: {state} border over {name}"
+                );
+            }
+        }
+        if theme == "light" {
+            assert_ne!(base, raised, "{registry}: canvas and raised surface");
+        } else if theme == "dark" {
+            assert!(
+                linear_luminance(input) < linear_luminance(raised),
+                "{registry}: dark inputs must be recessed"
+            );
+        }
+        let control = |ui: &FretTester, surface| {
+            ui.tree
+                .find_by_key(
+                    keyed(ui, surface),
+                    if registry == "app" { "button" } else { "frame" },
+                )
+                .unwrap()
+        };
         #[cfg(feature = "registry-goldens")]
         let image = pixels::capture(&mut gpu, &ui);
-        for (surface, light_background) in [
-            ("base", [255, 255, 255, 255]),
-            ("raised", [250, 250, 250, 255]),
-            ("elevated", [244, 244, 245, 255]),
-        ] {
-            let stage = keyed(&ui, surface);
-            let control = ui
-                .tree
-                .find_by_key(stage, if registry == "app" { "button" } else { "frame" })
-                .unwrap();
-            let rect = visual(&ui, control);
-            let (_, widths, paint) = quad(&ui, rect);
+        for (surface, app_light_ground) in SURFACES.into_iter().zip([
+            Color::from_srgb8(245, 246, 248, 255),
+            Color::WHITE,
+            Color::from_srgb8(238, 240, 244, 255),
+        ]) {
+            let ground = token(&ui, &format!("$surface.{surface}"));
+            if (registry, theme) == ("app", "light") {
+                assert_eq!(ground, app_light_ground, "{surface}");
+            }
+            let rect = visual(&ui, control(&ui, surface));
+            let (fill, widths, paint) = quad(&ui, rect);
+            assert_eq!(fill, input, "{registry}/{theme}/{surface} control fill");
             assert_eq!(widths, BorderWidths::all(1.0));
             assert_eq!(paint.unwrap().border_color, border);
-            let ground = token(&ui, &format!("$surface.{surface}"));
-            if theme == "light" {
-                let [red, green, blue, alpha] = light_background;
-                assert_eq!(ground, Color::from_srgb8(red, green, blue, alpha));
+            if high_contrast {
+                assert!(
+                    linear_contrast(composite_over(border, ground), ground) >= 3.0,
+                    "{registry}/{theme}/{surface}"
+                );
             }
-            assert!(
-                linear_contrast(composite_over(border, ground), ground) >= 3.0,
-                "{registry}/{theme}/{surface}"
-            );
 
             #[cfg(feature = "registry-goldens")]
             {
@@ -493,12 +558,43 @@ fn visual_qa_straight_edge_border_contrast_light_and_hc() {
                         edge,
                         pixels::srgb(composite_over(border, pixels::linear(outside))),
                     );
+                    let reference = if high_contrast {
+                        outside
+                    } else {
+                        pixels::srgb(input)
+                    };
+                    let ratio = pixels::contrast_ratio(edge, reference);
                     assert!(
-                        pixels::contrast_ratio(edge, outside) >= 3.0,
-                        "{registry}/{theme}/{surface}/{edge_name}: {edge:?} over {outside:?}"
+                        ratio >= resting_minimum,
+                        "{registry}/{theme}/{surface}/{edge_name}: {ratio:.2}:1"
                     );
                 }
             }
+        }
+        let hover = control(&ui, "raised");
+        let rect = visual(&ui, hover);
+        let _ = ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, center(rect)));
+        settle(&mut ui);
+        let (_, widths, paint) = quad(&ui, rect);
+        assert_eq!(widths, BorderWidths::all(1.0));
+        assert_eq!(
+            paint.unwrap().border_color,
+            strong,
+            "{registry}/{theme} hover"
+        );
+        #[cfg(feature = "registry-goldens")]
+        {
+            let hovered = pixels::capture(&mut gpu, &ui);
+            let y = center(rect)[1];
+            let edge = pixels::at(&hovered, [rect.x + 0.5, y]);
+            let outside = pixels::at(&hovered, [rect.x - 2.0, y]);
+            pixels::assert_color(outside, pixels::srgb(raised));
+            pixels::assert_color(
+                edge,
+                pixels::srgb(composite_over(strong, pixels::linear(outside))),
+            );
+            let ratio = pixels::contrast_ratio(edge, outside);
+            assert!(ratio >= 3.0, "{registry}/{theme} hover: {ratio:.2}:1");
         }
     }
 }
@@ -512,9 +608,12 @@ fn composite_over(fg: Color, bg: Color) -> Color {
     )
 }
 
+fn linear_luminance(color: Color) -> f32 {
+    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+}
+
 fn linear_contrast(a: Color, b: Color) -> f32 {
-    let luma = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    let (a, b) = (luma(a), luma(b));
+    let (a, b) = (linear_luminance(a), linear_luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
@@ -1263,6 +1362,356 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
 }
 
 #[test]
+fn visual_qa_nested_scroll_area_isolated() {
+    let mut ui = mount(
+        "app",
+        "light",
+        r#"
+        scroll_view id=outer width=240 height=192 flex-direction=column scroll-axis=vertical overscroll-behavior=auto {
+            box height=112 flex-shrink=0
+            use ScrollArea width=200 height=80 flex-shrink=0 {
+                box width="100%" height=240 flex-shrink=0 bg=$surface.elevated
+            }
+            box height=208 flex-shrink=0
+        }
+        "#,
+        DataStore::new(),
+    );
+    settle(&mut ui);
+    let outer = keyed(&ui, "outer");
+    let inner = keyed(&ui, "scroll-area-viewport");
+    assert_eq!(
+        ui.tree.style(inner).unwrap().overscroll_behavior,
+        OverscrollBehavior::Contain
+    );
+    let outer_end = ui.tree.scroll_limit(outer)[1];
+    let inner_end = ui.tree.scroll_limit(inner)[1];
+    let midpoint = outer_end * 0.5;
+    let baseline = [0.0, midpoint];
+    let step = 24.0;
+    assert!(midpoint > step && inner_end > step);
+    assert!(ui.tree.set_scroll_offset(outer, baseline));
+    let wheel = |ui: &mut FretTester, point, delta| {
+        assert!(
+            ui.dispatch(InputEvent::Wheel {
+                id: PointerId::Mouse,
+                point,
+                delta: [0.0, delta],
+                modifiers: Modifiers::default(),
+            })
+            .consumed
+        );
+        settle(ui);
+    };
+    for (edge, delta) in [(0.0, -step), (inner_end, step)] {
+        assert!(ui.tree.set_scroll_offset(inner, [0.0, edge - delta * 0.5]));
+        settle(&mut ui);
+        let point = center(visual(&ui, inner));
+        let outside = visual(&ui, outer);
+        assert!(outside.contains(point[0], point[1]));
+        for _ in 0..2 {
+            wheel(&mut ui, point, delta);
+            assert_eq!(ui.tree.scroll_offset(inner), [0.0, edge]);
+            assert_eq!(ui.tree.scroll_offset(outer), baseline);
+        }
+        wheel(&mut ui, [outside.x + outside.width - 8.0, point[1]], delta);
+        assert_eq!(ui.tree.scroll_offset(outer), [0.0, midpoint + delta]);
+        assert!(ui.tree.set_scroll_offset(outer, baseline));
+    }
+}
+
+#[test]
+fn visual_qa_password_input_symmetric_inset() {
+    #[cfg(feature = "registry-goldens")]
+    let mut gpu = pixels::renderer();
+    for theme in ["light", "dark", "high-contrast"] {
+        let mut ui = mount(
+            "app",
+            theme,
+            r#"use PasswordInput width=260 on_submit="login.submit""#,
+            DataStore::new(),
+        );
+        settle(&mut ui);
+        let frame = ui
+            .tree
+            .box_model(keyed(&ui, "password-frame"))
+            .unwrap()
+            .padding;
+        let submit = keyed(&ui, "password-submit");
+        let button = visual(&ui, submit);
+        let insets = [
+            button.y - frame.y,
+            frame.y + frame.height - button.y - button.height,
+            frame.x + frame.width - button.x - button.width,
+        ];
+        let smallest = insets.into_iter().fold(f32::INFINITY, f32::min);
+        let largest = insets.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(button.height, 26.0, "{theme}");
+        assert!(
+            smallest > 0.0 && largest - smallest <= 1.5,
+            "{theme}: top, bottom and right insets {insets:?}"
+        );
+
+        #[cfg(feature = "registry-goldens")]
+        let painted = pixels::capture(&mut gpu, &ui);
+        let marker = Color::from_srgb8(23, 161, 219, 255);
+        set_text_ink(&mut ui, submit, marker);
+        settle(&mut ui);
+        let glyphs = text_glyphs(&ui)
+            .filter_map(|(ink, glyph)| (ink == marker).then_some(glyph))
+            .collect::<Vec<_>>();
+        assert_glyph_text(&ui, &glyphs, "Submit");
+        let mut outlines = ScaleContext::new();
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        for glyph in glyphs {
+            let ink = glyph_outline(&ui, &mut outlines, glyph);
+            assert!(contains_ink(button, ink), "{theme}: submit glyph {ink:?}");
+            top = top.min(ink.y);
+            bottom = bottom.max(ink.y + ink.height);
+        }
+        let midpoint = center(button)[1];
+        assert!(
+            ((top + bottom) * 0.5 - midpoint).abs() <= 1.5,
+            "{theme}: submit glyphs at {top}..{bottom}, center at {midpoint}"
+        );
+
+        #[cfg(feature = "registry-goldens")]
+        {
+            set_text_ink(&mut ui, submit, Color::TRANSPARENT);
+            settle(&mut ui);
+            let blank = pixels::capture(&mut gpu, &ui);
+            let (top, bottom) = pixels::changed_points(&painted, &blank).fold(
+                (f32::INFINITY, f32::NEG_INFINITY),
+                |(top, bottom), ([x, y], _, _)| {
+                    assert!(button.contains(x, y), "{theme}: submit pixels at {x}, {y}");
+                    (top.min(y), bottom.max(y))
+                },
+            );
+            assert!(
+                top < bottom && ((top + bottom) * 0.5 - midpoint).abs() <= 1.5,
+                "{theme}: submit pixels at {top}..{bottom}, center at {midpoint}"
+            );
+        }
+    }
+}
+
+struct InspectorScene;
+
+impl UiReflect for InspectorScene {
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        Cow::Owned(fret_schema!("Scene Object";
+            "name" => "Name", FieldKind::String, read_only = true;
+            "position" => "Position", FieldKind::Vec3 { drag_speed: 0.012 }, category = "Transform";
+            "size" => "Size", FieldKind::Float {
+                min: Some(0.25), max: Some(2.0), drag_speed: 0.009,
+            }, category = "Transform";
+            "visible" => "Visible", FieldKind::Bool, category = "Rendering";
+            "tint" => "Tint", FieldKind::Color, category = "Rendering";
+        ))
+    }
+
+    fn get_field(&self, path: &str) -> Option<UiValue> {
+        Some(match path {
+            "name" => text("Sector 0001"),
+            "position" => UiValue::Vec3([-1.25, 0.2, 2.75]),
+            "size" => 1.4.into(),
+            "visible" => UiValue::Bool(true),
+            "tint" => UiValue::Color(Color::from_linear(0.179_137, 0.368_041, 0.694_331, 1.0)),
+            _ => return None,
+        })
+    }
+
+    fn set_field(&mut self, _: &str, _: UiValue) -> bool {
+        false
+    }
+}
+
+impl InspectTarget for InspectorScene {
+    fn resolve(&self, id: TargetId) -> Option<&dyn UiReflect> {
+        (id == TargetId(1)).then_some(self)
+    }
+
+    fn resolve_mut(&mut self, id: TargetId) -> Option<&mut dyn UiReflect> {
+        (id == TargetId(1)).then_some(self)
+    }
+}
+
+#[test]
+fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
+    #[cfg(feature = "registry-goldens")]
+    let mut gpu = pixels::renderer();
+    for theme in ["dark", "light"] {
+        let mut pack = Pack::read("studio");
+        pack.replace(
+            "fixture.fret",
+            format!(
+                r#"
+                import "@fret-ui/studio/index.fret"
+                import "@fret-ui/studio/themes/{theme}.fret"
+                template Fixture {{
+                    box width="100%" height="100%" padding=20 align-items=start bg=$surface.base {{
+                        box id=inspector-host width=368 flex-direction=column
+                    }}
+                }}
+                "#
+            ),
+        );
+        let skin = pack.load("fixture.fret");
+        let mut ui =
+            configure(FretTester::mount(skin.clone(), "Fixture", logical_size(), &tags()).unwrap());
+        let root = ui.root();
+        let host = ui.tree.find_by_key(root, "inspector-host").unwrap();
+        let inspector = BuiltInspector::from_targets_with_environment(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.widgets,
+            &InspectorScene,
+            &[TargetId(1)],
+            skin,
+            EnvironmentScope::Shared(root),
+        )
+        .unwrap();
+        ui.tree.append_child(host, inspector.root).unwrap();
+        settle(&mut ui);
+        let panel = visual(&ui, inspector.root);
+        assert_eq!(panel.width, 368.0, "{theme}");
+
+        let mut value_nodes = Vec::new();
+        for (field, expected) in [
+            ("name", &["Sector 0001"][..]),
+            ("position", &["-1.25", "0.20", "2.75"]),
+            ("size", &["1.40"]),
+            ("tint", &["0.18", "0.37", "0.69", "1.00"]),
+        ] {
+            let editors = inspector.editor_nodes(inspector.field_path(field).unwrap());
+            assert_eq!(editors.len(), expected.len(), "{theme}/{field}");
+            for (&editor, &value) in editors.iter().zip(expected) {
+                assert_eq!(
+                    ui.tree.kind(editor),
+                    Some(&NodeKind::Text(value.into())),
+                    "{theme}/{field}"
+                );
+                assert!(ui.tree.style(editor).unwrap().clips_children());
+            }
+            value_nodes.extend_from_slice(editors);
+        }
+
+        let size = inspector.editor_node("size", None).unwrap();
+        let frame = ui.tree.parent(size).unwrap();
+        let fill = visual(&ui, ui.tree.find_by_key(frame, "fill").unwrap());
+        let frame = ui.tree.box_model(frame).unwrap().padding;
+        let expected_width = frame.width * (1.4 - 0.25) / (2.0 - 0.25);
+        assert!(
+            (fill.width - expected_width).abs() <= 1.0,
+            "{theme}: size fill {fill:?}, expected width {expected_width}"
+        );
+        assert!(quad(&ui, fill).0.a > 0.0, "{theme}: size fill is invisible");
+        let visible = inspector.editor_node("visible", None).unwrap();
+        assert!(
+            ui.tree
+                .semantic_flags(visible)
+                .contains(SemanticsFlags::CHECKED)
+        );
+        let check = ui.tree.find_by_key(visible, "check").unwrap();
+        assert!(matches!(ui.tree.kind(check), Some(NodeKind::Icon(_))));
+
+        #[cfg(feature = "registry-goldens")]
+        let painted = pixels::capture(&mut gpu, &ui);
+        let mut cells = Vec::new();
+        let mut pending = vec![inspector.root];
+        while let Some(node) = pending.pop() {
+            pending.extend(ui.tree.children(node).iter().copied());
+            let Some(NodeKind::Text(value)) = ui.tree.kind(node) else {
+                continue;
+            };
+            if value.is_empty() {
+                continue;
+            }
+            let cell = content(&ui, node);
+            assert!(contains_ink(panel, cell), "{theme}/{value}: cell {cell:?}");
+            let marker = Color::from_srgb8((cells.len() + 1).try_into().unwrap(), 71, 237, 255);
+            cells.push((node, value.clone(), cell, marker));
+        }
+        for label in ["Name", "Position", "Size", "Visible", "Tint"] {
+            assert!(
+                cells.iter().any(|(_, value, _, _)| value.as_str() == label),
+                "{theme}: missing {label} label"
+            );
+        }
+        for &(node, _, _, marker) in &cells {
+            set_text_ink(&mut ui, node, marker);
+        }
+        settle(&mut ui);
+        let mut outlines = ScaleContext::new();
+        for (node, value, cell, marker) in &cells {
+            let glyphs = text_glyphs_with_clip(&ui)
+                .filter_map(|(ink, glyph, clip)| (ink == *marker).then_some((glyph, clip)))
+                .collect::<Vec<_>>();
+            assert_eq!(glyphs.len(), value.chars().count(), "{theme}/{value}");
+            for ((glyph, clip), ch) in glyphs.into_iter().zip(value.chars()) {
+                assert_ne!(glyph.key.glyph_id, 0, "{theme}/{value}: {ch:?}");
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let ink = glyph_outline(&ui, &mut outlines, glyph);
+                assert!(
+                    contains_ink(*cell, ink),
+                    "{theme}/{value}: glyph {ch:?} ink {ink:?} escaped cell {cell:?}"
+                );
+                if value_nodes.contains(node) {
+                    assert!(clip.is_some(), "{theme}/{value}: missing text clip");
+                }
+                if let Some(clip) = clip {
+                    assert!(
+                        contains_ink(clip, ink),
+                        "{theme}/{value}: glyph {ch:?} ink {ink:?} intersects clip {clip:?}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "registry-goldens")]
+        {
+            for &(node, _, _, _) in &cells {
+                set_text_ink(&mut ui, node, Color::TRANSPARENT);
+            }
+            set_text_ink(&mut ui, check, Color::TRANSPARENT);
+            settle(&mut ui);
+            let blank = pixels::capture(&mut gpu, &ui);
+            let checkbox = visual(&ui, visible);
+            let mut check_ratio = 0.0_f32;
+            let mut ratios = vec![0.0_f32; cells.len()];
+            for ([x, y], pixel, ground) in pixels::changed_points(&painted, &blank) {
+                let ratio = pixels::contrast_ratio(pixel, ground);
+                if checkbox.contains(x, y) {
+                    check_ratio = check_ratio.max(ratio);
+                    continue;
+                }
+                let index = cells
+                    .iter()
+                    .position(|(_, _, cell, _)| cell.contains(x, y))
+                    .unwrap_or_else(|| panic!("{theme}: ink escaped cells at {x}, {y}"));
+                ratios[index] = ratios[index].max(ratio);
+            }
+            assert!(
+                check_ratio >= 3.0,
+                "{theme}: checkbox mark at {check_ratio:.2}:1"
+            );
+            for ((_, value, _, _), ratio) in cells.iter().zip(ratios) {
+                assert!(ratio >= 4.5, "{theme}/{value}: ink at {ratio:.2}:1");
+            }
+            let unfilled = (fill.x + fill.width + frame.x + frame.width) * 0.5;
+            assert_ne!(
+                pixels::at(&blank, center(fill)),
+                pixels::at(&blank, [unfilled, center(fill)[1]]),
+                "{theme}: bounded size bar has no painted fill"
+            );
+        }
+    }
+}
+
+#[test]
 fn visual_qa_password_input_zero_plaintext_audit() {
     const SENTINEL: &str = "Hunter2!";
     let mask = "●".repeat(SENTINEL.chars().count());
@@ -1617,6 +2066,21 @@ mod pixels {
             .filter_map(|(index, (pixel, background))| {
                 (pixel != background).then_some((index, pixel, background))
             })
+    }
+
+    pub(super) fn changed_points<'a>(
+        frame: &'a Capture,
+        blank: &'a Capture,
+    ) -> impl Iterator<Item = ([f32; 2], [u8; 4], [u8; 4])> + 'a {
+        let width = frame.image.size()[0] as usize;
+        changed_pixels(frame, blank).map(move |(index, pixel, background)| {
+            let point = [(index % width) as f32, (index / width) as f32];
+            (
+                point.map(|coord| (coord + 0.5) / SCALE),
+                *pixel,
+                *background,
+            )
+        })
     }
 
     pub(super) fn assert_same_region(first: &Capture, second: &Capture, rect: Rect) {

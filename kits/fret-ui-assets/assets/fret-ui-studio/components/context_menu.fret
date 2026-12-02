@@ -14,6 +14,8 @@ style ".studio-menu-trigger" {
     padding-start $space.lg
     padding-end $space.lg
     align-items center
+    justify-content center
+    gap $space.sm
     radius $radius.sm
     border-width 1
     border-color "{alpha($border.strong, 0)}"
@@ -22,7 +24,7 @@ style ".studio-menu-trigger" {
     transition border-color "80ms" ease-out
 }
 style ".studio-menu-trigger:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-menu-trigger:active" { bg $surface.pressed; border-color $border.strong; }
+style ".studio-menu-trigger:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
 style ".studio-menu-trigger:open" { bg $accent.subtle; border-color $accent.primary; }
 style ".studio-menu-trigger:open:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
 style ".studio-menu-trigger:open:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
@@ -58,7 +60,7 @@ style ".studio-context-option" {
     transition bg "80ms" ease-out
 }
 style ".studio-context-option:hover" { bg $surface.hover; }
-style ".studio-context-option:active" { bg $surface.pressed; }
+style ".studio-context-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".studio-context-option:selected" { bg $accent.subtle; }
 style ".studio-context-option:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
 style ".studio-context-option:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }

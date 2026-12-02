@@ -681,5 +681,12 @@ style ".plain-button:hover" {{ bg $accent.subtle; }}
             .pseudo_state(thumb)
             .contains(PseudoState::FOCUS_VISIBLE)
     );
-    assert!(ui.tree.style(thumb).unwrap().decoration.is_none());
+    assert_eq!(
+        ui.tree
+            .style(thumb)
+            .unwrap()
+            .decoration
+            .map_or(0.0, |decoration| decoration.ring_width),
+        0.0
+    );
 }

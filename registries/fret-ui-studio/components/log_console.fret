@@ -1,7 +1,7 @@
 import "inspector_section.fret"
 
 style ".studio-console" { width "100%"; flex-direction column; bg $surface.raised; }
-style ".studio-console-well" { width "100%"; flex-direction column; bg $surface.input; }
+style ".studio-console-well" { width "100%"; flex-direction column; bg $surface.input; overscroll-behavior contain; }
 style ".studio-console-meta" {
     flex-shrink 0
     font-family $font.mono
@@ -15,21 +15,25 @@ style ".studio-console-clear" {
     height 24
     flex-shrink 0
     align-items center
+    justify-content center
     gap $space.sm
     padding-start $space.sm
     padding-end $space.sm
     radius $radius.sm
     color $text.secondary
+    transition bg "80ms" ease-out
 }
 style ".studio-console-clear:hover" { bg $surface.hover; color $text.primary; }
-style ".studio-console-clear:active" { bg $surface.pressed; }
+style ".studio-console-clear:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".studio-console-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-console-filters" {
     min-height $control.height
     flex-shrink 0
     align-items center
+    flex-wrap wrap
     gap $space.sm
-    padding $space.sm
+    padding-x $space.lg
+    padding-y $space.sm
     border-bottom-width 1
     border-color $border.subtle
     bg $surface.elevated
@@ -54,14 +58,21 @@ style ".studio-console-filter" {
     height 24
     flex-shrink 0
     align-items center
+    justify-content center
     padding-start $space.sm
     padding-end $space.sm
     radius $radius.sm
+    border-width 1
+    border-color "{alpha($border.default, 0)}"
     cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
-style ".studio-console-filter:checked" { bg $accent.subtle; }
-style ".studio-console-filter:hover" { bg $surface.hover; }
-style ".studio-console-filter:active" { bg $surface.pressed; }
+style ".studio-console-filter:hover" { bg $surface.hover; border-color $border.default; }
+style ".studio-console-filter:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
+style ".studio-console-filter:checked" { bg $accent.subtle; border-color $border.default; }
+style ".studio-console-filter:checked:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
+style ".studio-console-filter:checked:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
 style ".studio-console-filter:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-console-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".studio-console-entry" {
@@ -103,7 +114,7 @@ template "LogSeverityFilter" {
 
     toggle id=severity-toggle part=filter class=studio-console-filter aria-label="Show {label}" bind:checked="{checked}" ...rest {
         text value="{label}" font-family=$font.ui font-size=$font.size-sm wrap=#false \
-            color="{$self.checked ? $text.primary : $text.muted}" pointer-filter=ignore-tree
+            color="{$self.checked ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
     }
 }
 

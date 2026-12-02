@@ -31,7 +31,7 @@ style ".app-radio-marker" {
     justify-content center
     bg $surface.input
     border-width 1
-    border-color $border.default
+    border-color $border.strong
     radius $radius.pill
     transition border-color "80ms" ease-out
 }

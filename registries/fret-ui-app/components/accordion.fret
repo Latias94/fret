@@ -17,10 +17,12 @@ style ".app-accordion-toggle" {
 style ".app-accordion-toggle:hover" { bg $accent.subtle; }
 style ".app-accordion-toggle:active" { bg $surface.elevated; }
 style ".app-accordion-toggle:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-accordion-toggle:disabled" { opacity 0.5; }
+style ".app-accordion-toggle:disabled" { cursor auto; }
 
 style ".app-accordion-title" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-accordion-title:disabled" { color $text.disabled; }
 style ".app-accordion-icon" { width 16; height 16; flex-shrink 0; color $text.muted; pointer-filter ignore-tree; }
+style ".app-accordion-icon:disabled" { color $text.disabled; }
 style ".app-accordion-icon.expanded" { rotation 3.1415927; }
 style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }

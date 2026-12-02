@@ -14,7 +14,7 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
     paint::{PaintCache, extract_draw_list_unobserved},
-    text::{Blob, GenericFamily, GlyphFont, TextLayoutCache},
+    text::{Blob, GlyphFont, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore, SurfaceEnvironment, UiBlueprint,
@@ -141,12 +141,7 @@ impl FretTester {
         tree.set_observer(Some(Arc::new(Observer(Arc::clone(&observed)))));
         tree.set_cue_capacity(256);
         let mut text = TextLayoutCache::new();
-        let fonts = text.font_collection_mut();
-        let registered = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            registered.into_iter().map(|(id, _)| id),
-        );
+        text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
         let input_time_origin = tree.input_time();
         let framed_store_revision = store.value_revision();
         Self {

@@ -2,7 +2,8 @@ use fret_core::{
     ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NodeId,
     NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
     input::{KeyCode, KeyStroke, Modifiers},
-    layout::{Display, LayoutPass, Length, ViewportMetrics},
+    layout::{AvailableSpace, Display, LayoutPass, Length, Overflow, ViewportMetrics},
+    text::TextLayoutCache,
     value::VectorChannel,
 };
 use fret_data::{
@@ -94,6 +95,16 @@ impl UiReflect for Object {
             value => value,
         };
         true
+    }
+}
+
+impl InspectTarget for Object {
+    fn resolve(&self, id: TargetId) -> Option<&dyn UiReflect> {
+        (id == A).then_some(self)
+    }
+
+    fn resolve_mut(&mut self, id: TargetId) -> Option<&mut dyn UiReflect> {
+        (id == A).then_some(self)
     }
 }
 
@@ -1196,17 +1207,29 @@ const ROW_SKIN: &[u8] =
 const STUDIO_LIGHT: &[u8] = include_bytes!("../../../registries/fret-ui-studio/themes/light.fret");
 
 fn studio_skin() -> UiBlueprint {
+    load_studio_skin(STUDIO_LIGHT, false)
+}
+
+fn load_studio_skin(theme: &'static [u8], numbers: bool) -> UiBlueprint {
+    const SCRUB: &[u8] =
+        include_bytes!("../../../registries/fret-ui-studio/components/scrub_number.fret");
+    const VEC3: &[u8] =
+        include_bytes!("../../../registries/fret-ui-studio/components/vec3_row.fret");
     let mut roots = PackageRoots::new();
     roots.insert("@fret-ui/studio").unwrap();
     let mut assets = MemoryAssetProvider::new(roots);
     let entry = "@fret-ui/studio/inspector-test.fret";
+    let imports = if numbers {
+        &b"import \"components/vec3_row.fret\"\nimport \"themes/test.fret\"\n"[..]
+    } else {
+        &b"import \"components/property_row.fret\"\nimport \"themes/test.fret\"\n"[..]
+    };
     for (uri, source) in [
         ("@fret-ui/studio/components/property_row.fret", ROW_SKIN),
-        ("@fret-ui/studio/themes/light.fret", STUDIO_LIGHT),
-        (
-            entry,
-            &b"import \"components/property_row.fret\"\nimport \"themes/light.fret\"\n"[..],
-        ),
+        ("@fret-ui/studio/components/scrub_number.fret", SCRUB),
+        ("@fret-ui/studio/components/vec3_row.fret", VEC3),
+        ("@fret-ui/studio/themes/test.fret", theme),
+        (entry, imports),
     ] {
         assets.insert(uri, AssetBytes::Static(source)).unwrap();
     }
@@ -1766,6 +1789,20 @@ fn official_row_divider_moves_every_authored_editor_by_twenty_four_pixels() {
         .map(|&field| fixture.tree.box_model(field).unwrap().border.x)
         .collect::<Vec<_>>();
     let divider = fixture.inspector.label_divider().unwrap();
+    let header = fixture.tree.parent(divider).unwrap();
+    let [property, hairline, value] = fixture.tree.children(header) else {
+        panic!("expected two headings separated by the label divider");
+    };
+    assert_eq!(*hairline, divider);
+    assert_eq!(
+        fixture.tree.kind(*property),
+        Some(&NodeKind::Text("PROPERTY".into()))
+    );
+    assert_eq!(
+        fixture.tree.kind(*value),
+        Some(&NodeKind::Text("VALUE".into()))
+    );
+    assert_eq!(fixture.tree.box_model(header).unwrap().border.height, 22.0);
     let [x, y] = fixture.center(divider);
     let press = fixture.send(InputEvent::PointerDown {
         id: PointerId::Mouse,
@@ -1796,6 +1833,249 @@ fn official_row_divider_moves_every_authored_editor_by_twenty_four_pixels() {
     fixture.close();
     assert!(fixture.store.find_path(&path_name).is_none());
     assert!(fixture.store.get(field).is_none());
+}
+
+#[test]
+fn narrow_inspector_divider_reverses_immediately_from_the_rendered_width_and_cap() {
+    let mut fixture = SelectionFixture::new();
+    fixture
+        .tree
+        .layout(LayoutPass::new(ViewportMetrics::new([200.0, 480.0])));
+    let width = fixture.inspector.label_width_path().unwrap();
+    let divider = fixture.inspector.label_divider().unwrap();
+    let track = fixture.tree.parent(divider).unwrap();
+    let heading = fixture
+        .tree
+        .find_by_key(track, "inspector-label-heading")
+        .unwrap();
+    let rendered = f64::from(fixture.tree.local_bounds(heading).unwrap().width);
+    let cap = f64::from(fixture.tree.content_bounds(track).unwrap().width) * 0.44;
+    assert!((rendered - cap).abs() < 0.6);
+    assert!(fixture.store.get(width).unwrap().as_f64().unwrap() > cap);
+
+    let pointer = PointerId::Mouse;
+    let [x, y] = fixture.center(divider);
+    let press = fixture.send(InputEvent::PointerDown {
+        id: pointer,
+        button: PointerButton::Primary,
+        point: [x, y],
+    });
+    assert_eq!(press.target, Some(divider));
+    assert!(press.consumed);
+
+    let mut x = x;
+    for (delta, expected) in [
+        (-6.0, rendered.min(cap) - 6.0),
+        (200.0, cap),
+        (-8.0, cap - 8.0),
+        (-200.0, 48.0),
+    ] {
+        x += delta;
+        assert!(
+            fixture
+                .send(InputEvent::PointerMove {
+                    id: pointer,
+                    delta: [delta, 0.0],
+                    point: [x, y],
+                })
+                .consumed
+        );
+        let stored = fixture.store.get(width).unwrap().as_f64().unwrap();
+        assert!((stored - expected).abs() < 0.01, "{stored} != {expected}");
+    }
+    fixture.release([x, y]);
+}
+
+#[test]
+fn studio_selection_fits_rgba_ink_and_themed_editors_in_narrow_columns() {
+    const DARK: &[u8] = include_bytes!("../../../registries/fret-ui-studio/themes/dark.fret");
+    const HIGH_CONTRAST: &[u8] =
+        include_bytes!("../../../registries/fret-ui-studio/themes/high-contrast.fret");
+    let mut text = TextLayoutCache::new();
+    let font = include_bytes!("../../../kits/fret-test/tests/fixtures/FiraMono-subset.ttf");
+    assert_eq!(text.register_font_bytes(font), 1);
+    let mono_family = smol_str::SmolStr::new_inline("Fira Mono");
+    for (theme, primary, input) in [
+        (DARK, [230, 234, 240], [18, 21, 26]),
+        (STUDIO_LIGHT, [24, 27, 32], [255, 255, 255]),
+        (HIGH_CONTRAST, [255, 255, 255], [11, 14, 19]),
+    ] {
+        let (mut tree, mut store, mut widgets) =
+            (UiTree::new(), DataStore::new(), Widgets::default());
+        let mut object = Object::new();
+        object.values.insert("gain", Value::F64(0.4090000000000001));
+        object.values.insert(
+            "tint",
+            Value::Color(Color::from_linear(0.66538733, 0.06662595, 0.0632, 1.0)),
+        );
+        let inspector = BuiltInspector::from_targets(
+            &mut tree,
+            &mut store,
+            &mut widgets,
+            &object,
+            &[A],
+            load_studio_skin(theme, true),
+        )
+        .unwrap();
+        let editor = |field, channel| inspector.editor_node(field, channel).unwrap();
+        let row = |field: &str| {
+            inspector
+                .field_nodes
+                .iter()
+                .find(|(key, _)| key == field)
+                .unwrap()
+                .1
+        };
+        let opaque = |[red, green, blue]: [u8; 3]| Color::from_srgb8(red, green, blue, 255);
+        let tint_row = row("tint");
+        let tint_control = tree.find_by_key(tint_row, "control").unwrap();
+        let swatch = tree.find_by_key(tint_row, "color-swatch").unwrap();
+        let gain = editor("gain", None);
+        let fill = tree.find_by_key(row("gain"), "fill").unwrap();
+        assert_eq!(tree.kind(gain), Some(&NodeKind::Text("0.41".into())));
+        assert_eq!(tree.style(fill).unwrap().width, Length::Percent(40.9));
+        let serial = editor("serial", None);
+        assert_eq!(tree.style(serial).unwrap().text_color, opaque(primary));
+        assert!(tree.style(serial).unwrap().clip_children);
+        for field in ["enabled", "name", "mode"] {
+            let control = editor(field, None);
+            assert_eq!(tree.style(control).unwrap().background, opaque(input));
+        }
+        for surface_width in [368.0, 220.0] {
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([surface_width, 600.0]))
+                    .with_text(&mut text, 1.0),
+            );
+            let control = tree.box_model(tint_control).unwrap().content;
+            let mut occupied = vec![tree.box_model(swatch).unwrap().border];
+            let mut y_positions = Vec::new();
+            for (channel, label) in [
+                (VectorChannel::X, "0.67"),
+                (VectorChannel::Y, "0.07"),
+                (VectorChannel::Z, "0.06"),
+                (VectorChannel::W, "1.00"),
+            ] {
+                let node = editor("tint", Some(channel));
+                let style = tree.style(node).unwrap();
+                let typography = tree.text_style(node).unwrap();
+                assert_eq!(tree.kind(node), Some(&NodeKind::Text(label.into())));
+                assert_eq!(style.overflow_x, Overflow::Clip);
+                assert_eq!(style.text_color, opaque(primary));
+                assert_eq!(typography.font_family.as_str(), "ui-monospace, monospace");
+                assert!(typography.tabular_nums);
+                let frame = tree.parent(node).unwrap();
+                let bounds = tree.box_model(frame).unwrap().border;
+                assert!(tree.style(frame).unwrap().clip_children);
+                assert_eq!(tree.style(frame).unwrap().background, opaque(input));
+                assert!(
+                    occupied
+                        .iter()
+                        .all(|area| area.intersection(bounds).is_none())
+                );
+                occupied.push(bounds);
+                y_positions.push(bounds.y.to_bits());
+                let mut font_style = typography.resolve(tree.root_direction(), None, 16.0);
+                font_style.font_family = &mono_family;
+                let (ink, _) = text.measure_intrinsic(
+                    (tree.id(), node),
+                    label,
+                    font_style,
+                    AvailableSpace::MaxContent,
+                    1.0,
+                );
+                let room = tree.box_model(node).unwrap().content.width;
+                assert!(
+                    ink > 25.0 && ink <= room,
+                    "{label} at {surface_width}: {ink} > {room}"
+                );
+            }
+            assert!(occupied.into_iter().all(|rect| {
+                control.contains(rect.x, rect.y)
+                    && control.contains(rect.x + rect.width, rect.y + rect.height)
+            }));
+            y_positions.dedup();
+            assert_eq!(
+                y_positions.len(),
+                if surface_width == 368.0 { 1 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn studio_color_swatch_forwards_the_field_path_without_editing_channels() {
+    let mut fixture = SelectionFixture::new();
+    let action_name = "inspector.edit_color";
+    assert!(
+        fixture
+            .inspector
+            .set_color_swatch_action(&mut fixture.store, Some(action_name))
+    );
+    fixture
+        .inspector
+        .refresh_targets(
+            &mut fixture.tree,
+            &mut fixture.store,
+            &mut fixture.widgets,
+            &fixture.document,
+        )
+        .unwrap();
+    fixture.layout();
+    let row = fixture.row("tint");
+    let swatch = fixture.tree.find_by_key(row, "color-swatch").unwrap();
+    let point = fixture.center(swatch);
+    let button = PointerButton::Primary;
+    let pointer = PointerId::Mouse;
+    let press = fixture.dispatch(InputEvent::PointerDown {
+        id: pointer,
+        button,
+        point,
+    });
+    assert_eq!(press.target, Some(swatch));
+    let mut release = fixture.dispatch(InputEvent::PointerUp {
+        id: pointer,
+        button,
+        point,
+    });
+    let actions = fixture.drain(&mut release).unwrap();
+    assert!(matches!(actions.as_slice(),
+        [InspectorAction::Forward(UiAction::Trigger { source, action, payload: Some(payload), .. })]
+            if *source == swatch
+                && fixture.store.action_interner().resolve(*action) == Some(action_name)
+                && payload.as_str() == Some("tint")
+    ));
+    assert_eq!(fixture.history.undo_len(), 0);
+}
+
+#[test]
+fn studio_color_swatch_rejects_a_foreign_store_with_a_colliding_path_id() {
+    let mut fixture = SelectionFixture::new();
+    let mut foreign = SelectionFixture::new();
+    let swatch_path = |fixture: &mut SelectionFixture| {
+        let name = fixture
+            .inspector
+            .skin_mount()
+            .unwrap()
+            .namespace()
+            .qualify("color_swatch_action");
+        fixture.store.find_path(&name).unwrap()
+    };
+    let path = swatch_path(&mut fixture);
+    assert_eq!(path, swatch_path(&mut foreign));
+    let original = Value::from("foreign.original");
+    assert!(foreign.store.set(path, original.clone()));
+    assert!(
+        !fixture
+            .inspector
+            .set_color_swatch_action(&mut foreign.store, Some("inspector.edit_color"))
+    );
+    assert!(
+        !fixture
+            .inspector
+            .set_color_swatch_action(&mut foreign.store, None)
+    );
+    assert_eq!(foreign.store.get(path), Some(&original));
+    assert_eq!(fixture.store.get(path), Some(&Value::Null));
 }
 
 #[test]

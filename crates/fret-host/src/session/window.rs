@@ -21,7 +21,7 @@ use winit::window::{
 
 use super::files::FileDrag;
 use super::gpu::gpu_error;
-use super::input::{TouchPositions, cursor_icon};
+use super::input::{TouchPositions, TrackpadHandoff, cursor_icon};
 use super::key::input_modifiers;
 use super::popup::PopupWindow;
 use super::{
@@ -359,6 +359,7 @@ impl ImeCache {
 records! {
     pub(super) struct NativeWindow {
         pub(super) window: Arc<Window>, pub(super) gpu: Option<WindowGpu>, inner_size: PhysicalSize<u32>,
+        surface_dirty: bool,
         pub(super) options: WindowOptions,
         pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
         pub(super) environment: HostEnvironment,
@@ -367,6 +368,8 @@ records! {
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         pub(super) semantic_flush: bool,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
+        pub(super) mouse_press: Option<PhysicalPosition<f64>>,
+        pub(super) trackpad: TrackpadHandoff,
         pub(super) caret_clock: CaretClock,
         ime: ImeCache,
         pub(super) transfer_blur: bool,
@@ -395,10 +398,11 @@ impl NativeWindow {
                 environment, options,
                 safe_area: Default::default(),
                 revealed: false, occluded: false,
-                window, gpu: None, inner_size, coordinates, accesskit,
+                window, gpu: None, inner_size, surface_dirty: false, coordinates, accesskit,
                 a11y: Accessibility::default(),
                 semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
+                mouse_press: None, trackpad: TrackpadHandoff::default(),
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 transfer_blur: false,
                 ui_cursor: CursorIcon::Default,
@@ -455,6 +459,8 @@ impl NativeWindow {
         }
         self.a11y.reset();
         self.touches.clear();
+        self.mouse_press = None;
+        self.trackpad.reset();
         self.files = FileDrag::default();
         self.transfer_blur = false;
         self.disable_ime();
@@ -491,18 +497,38 @@ impl NativeWindow {
     pub(super) fn resize(&mut self, gpu: Option<&SharedGpuContext>, size: PhysicalSize<u32>) {
         self.inner_size = size;
         let limit = gpu.map_or(u32::MAX, |gpu| gpu.device.limits().max_texture_dimension_2d);
-        let [width, height] = clamped_pixels(size, limit);
-        self.coordinates.pixels = [width, height];
-        self.extracted = None;
-        if let Some((gpu, graphics)) = gpu.zip(self.gpu.as_mut())
-            && width > 0
-            && height > 0
-            && !gpu.errors.is_lost()
-        {
-            graphics.config.width = width;
-            graphics.config.height = height;
-            graphics.surface.configure(&gpu.device, &graphics.config);
+        let pixels = clamped_pixels(size, limit);
+        if self.coordinates.pixels != pixels {
+            self.coordinates.pixels = pixels;
+            self.extracted = None;
+            self.surface_dirty = true;
+        }
+        if !pixels.contains(&0) {
             self.window.request_redraw();
+        }
+    }
+
+    pub(super) fn refresh_surface(&mut self, gpu: &SharedGpuContext) {
+        self.surface_dirty = true;
+        self.resize(Some(gpu), self.window.inner_size());
+    }
+
+    pub(super) fn configure_surface(&mut self, gpu: &SharedGpuContext) {
+        let [width, height] = self.coordinates.pixels;
+        if self.surface_dirty
+            && width != 0
+            && height != 0
+            && let Some(graphics) = &mut self.gpu
+            && gpu
+                .errors
+                .if_live(|| {
+                    graphics.config.width = width;
+                    graphics.config.height = height;
+                    graphics.surface.configure(&gpu.device, &graphics.config);
+                })
+                .is_some()
+        {
+            self.surface_dirty = false;
         }
     }
 
@@ -538,6 +564,7 @@ impl NativeWindow {
         self.inner_size = size;
         self.coordinates.pixels = configured_pixels(size, &graphics.config);
         self.gpu = Some(graphics);
+        self.surface_dirty = false;
         self.extracted = None;
         self.window.request_redraw();
     }

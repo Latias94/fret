@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use fret_core::input::{DragKindId, PointerPhase as Mouse, ScrollPhase};
-use fret_core::{InputEvent, InputResponse, Modifiers, PointerId, UiTree};
+use fret_core::{InputEvent, InputResponse, Modifiers, PointerButton, PointerId, UiTree};
+use winit::dpi::PhysicalPosition;
 use winit::event::{
     DeviceEvent, ElementState, Ime, Modifiers as NativeModifiers, MouseScrollDelta, TouchPhase,
     WindowEvent,
@@ -16,13 +17,81 @@ use winit::window::WindowId;
 use super::super::input::{cancel_intercepted_key_chord, ime_input, mouse_button, surface_input};
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
-use super::super::{HostApp, HostEnvironment, HostError, LockOwner, NativeKey};
+use super::super::{HostApp, HostEnvironment, HostError, HostedSurface, LockOwner, NativeKey};
 use super::drag::{ActiveDrag, Drag, MOUSE_CANCEL};
 use super::{Driver, drain_actions};
-use crate::dock::HostWindowId;
+use crate::dock::{HostWindowId, SurfaceId};
 use crate::session::SurfaceCoordinates;
 
 const PRIMARY_DEVICE_BUTTON: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
+
+#[derive(Debug)]
+struct MouseMotion {
+    window: HostWindowId,
+    owner: LockOwner,
+    delta: [f64; 2],
+}
+
+#[derive(Debug, Default)]
+pub(in crate::session) struct MouseMotionBatch(Option<MouseMotion>);
+
+impl MouseMotionBatch {
+    fn targets_another_window(&self, window: HostWindowId) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|motion| motion.window != window)
+    }
+
+    fn precedes_window_event(&self, window: HostWindowId, event: &WindowEvent) -> bool {
+        self.targets_another_window(window) || !matches!(event, WindowEvent::CursorMoved { .. })
+    }
+
+    fn cursor_retracts(
+        &self,
+        press: Option<PhysicalPosition<f64>>,
+        cursor: Option<PhysicalPosition<f64>>,
+        next: PhysicalPosition<f64>,
+    ) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|motion| motion.owner == LockOwner::None)
+            && press.zip(cursor).is_some_and(|(press, cursor)| {
+                let distance = |point: PhysicalPosition<f64>| {
+                    (point.x - press.x).powi(2) + (point.y - press.y).powi(2)
+                };
+                distance(next) < distance(cursor)
+            })
+    }
+
+    fn cursor_moved(
+        &mut self,
+        window: HostWindowId,
+        owner: LockOwner,
+        cursor: &mut Option<PhysicalPosition<f64>>,
+        position: PhysicalPosition<f64>,
+    ) {
+        let prior = cursor.replace(position).unwrap_or(position);
+        if owner == LockOwner::None {
+            self.push(window, owner, [position.x - prior.x, position.y - prior.y]);
+        }
+    }
+
+    fn push(&mut self, window: HostWindowId, owner: LockOwner, delta: [f64; 2]) {
+        let motion = self.0.get_or_insert(MouseMotion {
+            window,
+            owner,
+            delta: [0.0; 2],
+        });
+        debug_assert_eq!((motion.window, motion.owner), (window, owner));
+        for (total, step) in motion.delta.iter_mut().zip(delta) {
+            *total += step;
+        }
+    }
+
+    fn take(&mut self) -> Option<MouseMotion> {
+        self.0.take()
+    }
+}
 
 fn wheel_phase(
     delta: MouseScrollDelta,
@@ -72,9 +141,110 @@ fn precise_wheel_preserves_native_phases_and_logical_distance() {
     ));
 }
 
+#[cfg(test)]
+#[test]
+fn momentum_handoff_keeps_the_inner_scroll_lock_only_while_stationary_and_recent() {
+    use std::time::Duration;
+
+    use fret_core::layout::{LayoutPass, Length, Overflow, ViewportMetrics};
+    use fret_core::{NodeKind, NodeStyle};
+
+    use super::super::input::TrackpadHandoff;
+
+    let mut tree = UiTree::new();
+    let box_style = |width, height| {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
+            style.flex_shrink = 0.0;
+        })
+    };
+    let scroller =
+        |width, height| box_style(width, height).with(|style| style.overflow_y = Overflow::Scroll);
+    let root = tree.spawn(NodeKind::Box, scroller(120.0, 100.0));
+    let content = tree
+        .spawn_child(root, NodeKind::Box, box_style(120.0, 200.0))
+        .unwrap();
+    let inner = tree
+        .spawn_child(content, NodeKind::Box, scroller(90.0, 60.0))
+        .unwrap();
+    tree.spawn_child(inner, NodeKind::Box, box_style(90.0, 90.0))
+        .unwrap();
+    tree.set_reduced_motion(true);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 100.0])));
+
+    let coordinates = SurfaceCoordinates::new([120, 100], 1.0, 1.0);
+    let start = Instant::now();
+    let point = [20.0, 20.0];
+    for (position, gap, reset, expected_outer) in [
+        (point, 4, false, 0.0),
+        ([100.0, 20.0], 4, false, 17.0),
+        (point, 200, false, 17.0),
+        (point, 4, true, 17.0),
+    ] {
+        let _ = tree.set_scroll_offset(root, [0.0; 2]);
+        let _ = tree.set_scroll_offset(inner, [0.0; 2]);
+        let mut handoff = TrackpadHandoff::default();
+        let mut send = |handoff: &mut TrackpadHandoff, phase, delta, point, millis| {
+            let phase = handoff.phase(
+                phase,
+                [0.0, delta],
+                point,
+                start + Duration::from_millis(millis),
+            );
+            tree.dispatch(
+                root,
+                Mouse::TrackpadScroll([0.0, delta], Modifiers::default(), phase)
+                    .at(PointerId::Mouse, point),
+                Default::default(),
+            )
+        };
+        send(&mut handoff, ScrollPhase::Started, 5.0, point, 0);
+        send(&mut handoff, ScrollPhase::Moved, 25.0, point, 5);
+        send(&mut handoff, ScrollPhase::Ended, 0.0, point, 10);
+        if reset {
+            handoff.cursor_moved(PhysicalPosition::new(25.0, 20.0), coordinates);
+            handoff.cursor_moved(PhysicalPosition::new(20.0, 20.0), coordinates);
+        }
+        send(&mut handoff, ScrollPhase::Started, 0.0, position, 10 + gap);
+        send(&mut handoff, ScrollPhase::Moved, 17.0, position, 11 + gap);
+        send(&mut handoff, ScrollPhase::Ended, 0.0, position, 12 + gap);
+        assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+        assert_eq!(tree.scroll_offset(root), [0.0, expected_outer]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn zero_delta_momentum_start_waits_for_direction_and_respects_input_reset() {
+    use super::super::input::TrackpadHandoff;
+
+    let now = Instant::now();
+    let point = [20.0, 20.0];
+    for (next, reset, expected) in [
+        ([0.0, 8.0], false, ScrollPhase::Moved),
+        ([0.0, -8.0], false, ScrollPhase::Started),
+        ([8.0, 0.0], false, ScrollPhase::Started),
+        ([0.0, 8.0], true, ScrollPhase::Started),
+    ] {
+        let mut handoff = TrackpadHandoff::default();
+        handoff.phase(ScrollPhase::Started, [0.0, 6.0], point, now);
+        handoff.phase(ScrollPhase::Ended, [0.0; 2], point, now);
+        let start = handoff.phase(ScrollPhase::Started, [0.0; 2], point, now);
+        assert_eq!(start, ScrollPhase::Moved);
+        if reset {
+            handoff.reset();
+        }
+        assert_eq!(
+            handoff.phase(ScrollPhase::Moved, next, point, now),
+            expected
+        );
+    }
+}
+
 fn locked_motion(
     owner: LockOwner,
-    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
+    cursor: Option<PhysicalPosition<f64>>,
     coordinates: SurfaceCoordinates,
     delta: [f64; 2],
 ) -> Option<InputEvent> {
@@ -86,6 +256,8 @@ fn locked_motion(
             },
             |cursor| coordinates.logical([cursor.x, cursor.y]),
         );
+        #[cfg(target_os = "macos")]
+        let delta = delta.map(|points| points * coordinates.dpi());
         Mouse::Move(coordinates.logical_delta(delta)).at(PointerId::Mouse, point)
     })
 }
@@ -95,6 +267,29 @@ fn mouse_lock_hides_cursor(tree: &UiTree) -> bool {
     tree.pointer_capture(PointerId::Mouse)
         .is_none_or(|capture| !capture.pointer_lock)
         || tree.pointer_lock_hides_cursor(PointerId::Mouse)
+}
+
+fn settle_input_lock(
+    app: &mut impl HostApp,
+    surface: SurfaceId,
+    ui: &mut HostedSurface,
+    revision: u64,
+    response: &mut InputResponse,
+    apply: impl FnOnce(bool, bool) -> bool,
+) -> (Result<(), HostError>, bool) {
+    let flushed = if ui.store.value_revision() != revision {
+        ui.flush_mounts_with_app(surface, app)
+    } else {
+        Ok(())
+    };
+    response.pointer_lock = ui
+        .tree
+        .take_pointer_lock_request()
+        .or(response.pointer_lock);
+    let applied = response
+        .pointer_lock
+        .is_none_or(|lock| apply(lock, mouse_lock_hides_cursor(&ui.tree)));
+    (flushed, applied)
 }
 
 #[cfg(test)]
@@ -152,17 +347,262 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
 
 #[cfg(test)]
 #[test]
+fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+    use fret_core::{PathId, UiValue};
+    use fret_data::patch::{MountOptions, MountedBlueprint};
+    use fret_data::{DataStore, parse_blueprint};
+    use fret_widgets::WIDGET_TAGS;
+    use winit::window::CursorGrabMode;
+
+    use super::super::window::apply_cursor_lock;
+    use crate::session::{ClipboardService, HostCommand};
+
+    struct DisableOnAction {
+        disabled: PathId,
+        mount: MountedBlueprint,
+    }
+
+    impl HostApp for DisableOnAction {
+        fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+            std::iter::once(&mut self.mount)
+        }
+
+        fn on_actions(
+            &mut self,
+            _: SurfaceId,
+            ui: &mut HostedSurface,
+            _: Option<&InputEvent>,
+            _: &mut InputResponse,
+            _: &mut ClipboardService,
+        ) -> Vec<HostCommand> {
+            assert!(ui.store.set(self.disabled, UiValue::Bool(true)));
+            Vec::new()
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let disabled = store.path("disabled");
+    assert!(store.set(disabled, UiValue::Bool(false)));
+    let amount = store.path("amount");
+    assert!(store.set(amount, UiValue::from(20.0)));
+    let mount = parse_blueprint(
+        r#"
+        template Scrubber {
+            box width=120 height=32 {
+                drag_number bind:value="{amount}" min=0 max=100 width=120 height=32 \
+                    disabled="{disabled}" hide-scrub-cursor=#true
+            }
+        }
+        "#,
+    )
+    .unwrap()
+    .compile(WIDGET_TAGS)
+    .unwrap()
+    .mount(
+        &mut tree,
+        &mut store,
+        "Scrubber",
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let root = mount.root();
+    let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut app = DisableOnAction { disabled, mount };
+    ui.flush_mounts_with_app(SurfaceId::ROOT, &mut app).unwrap();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 32.0])));
+    let _ = ui.widgets.dispatch(
+        &mut ui.tree,
+        root,
+        Mouse::Down(PointerButton::Primary).at(PointerId::Mouse, [10.0, 10.0]),
+        Default::default(),
+    );
+    let mut response = ui.widgets.dispatch(
+        &mut ui.tree,
+        root,
+        Mouse::Move([8.0, 0.0]).at(PointerId::Mouse, [18.0, 10.0]),
+        Default::default(),
+    );
+    assert_eq!(response.pointer_lock, Some(true));
+    assert!(ui.tree.pointer_lock_hides_cursor(PointerId::Mouse));
+    let revision = ui.store.value_revision();
+    drain_actions(
+        &mut app,
+        &mut ClipboardService::default(),
+        SurfaceId::ROOT,
+        &mut ui,
+        None,
+        &mut response,
+    );
+    let mut lock_owner = LockOwner::FretWidget;
+    let mut visible = false;
+    let (flushed, applied) = settle_input_lock(
+        &mut app,
+        SurfaceId::ROOT,
+        &mut ui,
+        revision,
+        &mut response,
+        |lock, hide_cursor| {
+            assert!(!lock);
+            apply_cursor_lock(
+                &mut lock_owner,
+                LockOwner::None,
+                hide_cursor,
+                |mode| mode == CursorGrabMode::None,
+                |show| visible = show,
+            )
+        },
+    );
+    flushed.unwrap();
+    assert!(applied && visible);
+    assert_eq!(lock_owner, LockOwner::None);
+    assert_eq!(response.pointer_lock, Some(false));
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert_eq!(ui.tree.take_pointer_lock_request(), None);
+}
+
+#[cfg(test)]
+#[test]
 fn locked_motion_without_a_native_cursor_still_delivers_fps_delta() {
     let coordinates = SurfaceCoordinates::new([800, 400], 2.0, 1.25);
     assert!(locked_motion(LockOwner::None, None, coordinates, [10.0, -5.0]).is_none());
+    let expected = if cfg!(target_os = "macos") {
+        [8.0, -4.0]
+    } else {
+        [4.0, -2.0]
+    };
     assert!(matches!(
         locked_motion(LockOwner::EngineFpsLook, None, coordinates, [10.0, -5.0]),
         Some(InputEvent::PointerMove {
             id: PointerId::Mouse,
             point: [160.0, 80.0],
-            delta: [4.0, -2.0]
+            delta,
+        }) if delta == expected
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn locked_relative_motion_matches_absolute_motion_under_reference_scaling() {
+    use fret_core::{UiScalePolicy, UiScaleSnap};
+
+    let coordinates = SurfaceCoordinates::new([800, 400], 2.0, 1.5).with_policy(
+        UiScalePolicy::MatchReference {
+            reference: [200.0, 100.0],
+            match_height: 0.0,
+        },
+        UiScaleSnap::Continuous,
+    );
+    assert_eq!(coordinates.scale(), 6.0);
+    let physical = [24.0, -12.0];
+    let native = if cfg!(target_os = "macos") {
+        physical.map(|pixels| pixels / coordinates.dpi())
+    } else {
+        physical
+    };
+    assert_eq!(coordinates.logical_delta(physical), [4.0, -2.0]);
+    assert!(matches!(
+        locked_motion(LockOwner::FretWidget, None, coordinates, native),
+        Some(InputEvent::PointerMove {
+            delta: [4.0, -2.0],
+            ..
         })
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_burst_coalesces_into_one_move_before_window_barriers() {
+    use winit::event::DeviceId;
+
+    let id = HostWindowId::PRIMARY;
+    let other = HostWindowId(2);
+    let mut batch = MouseMotionBatch::default();
+    let mut cursor = Some(PhysicalPosition::new(5.0, 40.0));
+    let device_id = DeviceId::dummy();
+    for index in 1..=10 {
+        let step = f64::from(index);
+        let position = PhysicalPosition::new(5.0 + 2.0 * step, 40.0 - step);
+        let event = WindowEvent::CursorMoved {
+            device_id,
+            position,
+        };
+        assert!(!batch.precedes_window_event(id, &event));
+        batch.cursor_moved(id, LockOwner::None, &mut cursor, position);
+        assert!(batch.precedes_window_event(other, &event));
+    }
+    for event in [
+        WindowEvent::RedrawRequested,
+        WindowEvent::Focused(false),
+        WindowEvent::CursorLeft { device_id },
+    ] {
+        assert!(batch.precedes_window_event(id, &event));
+    }
+    let motion = batch.take().unwrap();
+    assert_eq!(motion.window, id);
+    assert_eq!(motion.owner, LockOwner::None);
+    assert_eq!(motion.delta, [20.0, -10.0]);
+    assert_eq!(cursor, Some(PhysicalPosition::new(25.0, 30.0)));
+    assert!(batch.take().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn pressed_cursor_reversal_flushes_the_excursion_before_it_can_be_coalesced_away() {
+    let id = HostWindowId::PRIMARY;
+    let press = Some(PhysicalPosition::new(5.0, 40.0));
+    let mut cursor = press;
+    let mut batch = MouseMotionBatch::default();
+    let peak = PhysicalPosition::new(11.0, 40.0);
+    let returned = PhysicalPosition::new(7.0, 40.0);
+    batch.cursor_moved(id, LockOwner::None, &mut cursor, peak);
+    assert!(!batch.cursor_retracts(None, cursor, returned));
+    assert!(batch.cursor_retracts(press, cursor, returned));
+    assert_eq!(batch.take().unwrap().delta, [6.0, 0.0]);
+    assert_eq!(cursor, Some(peak));
+    batch.cursor_moved(id, LockOwner::None, &mut cursor, returned);
+    assert_eq!(batch.take().unwrap().delta, [-4.0, 0.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn locked_relative_burst_coalesces_without_counting_absolute_cursor_events() {
+    let id = HostWindowId::PRIMARY;
+    let mut batch = MouseMotionBatch::default();
+    let mut cursor = None;
+    let owner = LockOwner::FretWidget;
+    for index in 1..=10 {
+        let step = f64::from(index);
+        batch.push(id, owner, [1.25, -2.5]);
+        batch.cursor_moved(
+            id,
+            owner,
+            &mut cursor,
+            PhysicalPosition::new(25.0 * step, 12.5 * step),
+        );
+    }
+    let motion = batch.take().unwrap();
+    assert_eq!(motion.delta, [12.5, -25.0]);
+    let expected = if cfg!(target_os = "macos") {
+        [10.0, -20.0]
+    } else {
+        [5.0, -10.0]
+    };
+    let coordinates = SurfaceCoordinates::new([800, 400], 2.0, 1.25);
+    assert!(matches!(
+        locked_motion(motion.owner, cursor, coordinates, motion.delta),
+        Some(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: [100.0, 50.0],
+            delta,
+        }) if delta == expected
+    ));
+    assert!(batch.take().is_none());
 }
 
 pub(super) fn redraw_after_input(tree: &UiTree, changed: bool) -> bool {
@@ -173,6 +613,41 @@ pub(super) fn redraw_after_input(tree: &UiTree, changed: bool) -> bool {
 }
 
 impl<A: HostApp> Driver<A> {
+    pub(super) fn flush_mouse_motion(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(MouseMotion {
+            window: id,
+            owner,
+            delta,
+        }) = self.session.mouse_motion.take()
+        else {
+            return;
+        };
+        let Some(window) = live_window(&mut self.session.windows, id) else {
+            return;
+        };
+        if window.lock != owner {
+            return;
+        }
+        if owner == LockOwner::None {
+            let delta = window.coordinates.logical_delta(delta);
+            self.mouse(event_loop, id, Mouse::Move(delta));
+        } else if let Some(movement) =
+            locked_motion(owner, window.cursor, window.coordinates, delta)
+        {
+            if owner == LockOwner::FretWidget {
+                self.dispatch(event_loop, id, movement);
+            } else {
+                self.actions(event_loop, id, Some(&movement), InputResponse::default());
+            }
+        }
+    }
+
+    fn locked_window(&self) -> Option<(HostWindowId, LockOwner)> {
+        self.session.windows.iter().find_map(|(&id, window)| {
+            (!window.retiring && window.lock != LockOwner::None).then_some((id, window.lock))
+        })
+    }
+
     pub(super) fn advance_window_shortcut_clock(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -199,6 +674,15 @@ impl<A: HostApp> Driver<A> {
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
         };
+        if matches!(
+            event,
+            Some(InputEvent::PointerCancel {
+                id: PointerId::Mouse
+            })
+        ) {
+            window.trackpad.reset();
+            window.mouse_press = None;
+        }
         let Some((surface, ui)) = window.active_surface(&mut host.surfaces) else {
             return InputResponse::default();
         };
@@ -214,9 +698,21 @@ impl<A: HostApp> Driver<A> {
             event,
             &mut response,
         );
-        if let Some(lock) = response.pointer_lock
-            && !window.pointer_lock(lock, mouse_lock_hides_cursor(&ui.tree))
-        {
+        let (flushed, applied) = settle_input_lock(
+            &mut self.app,
+            surface,
+            ui,
+            revision,
+            &mut response,
+            |lock, hide_cursor| window.pointer_lock(lock, hide_cursor),
+        );
+        if let Err(error) = flushed {
+            self.app.on_error(id, &error.to_string());
+        }
+        if !applied {
+            window.trackpad.reset();
+            window.mouse_press = None;
+            let revision = ui.store.value_revision();
             response = ui
                 .widgets
                 .dispatch(&mut ui.tree, ui.root, MOUSE_CANCEL, Default::default());
@@ -228,14 +724,17 @@ impl<A: HostApp> Driver<A> {
                 Some(&MOUSE_CANCEL),
                 &mut response,
             ));
-            if response.pointer_lock == Some(false) {
-                window.pointer_lock(false, true);
+            let (flushed, _) = settle_input_lock(
+                &mut self.app,
+                surface,
+                ui,
+                revision,
+                &mut response,
+                |lock, _| lock || window.pointer_lock(false, true),
+            );
+            if let Err(error) = flushed {
+                self.app.on_error(id, &error.to_string());
             }
-        }
-        if ui.store.value_revision() != revision
-            && let Err(error) = ui.flush_mounts_with_app(surface, &mut self.app)
-        {
-            self.app.on_error(id, &error.to_string());
         }
         let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
         if redraw_after_input(&ui.tree, cursor_changed) {
@@ -258,6 +757,15 @@ impl<A: HostApp> Driver<A> {
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
         };
+        if matches!(
+            event,
+            InputEvent::PointerCancel {
+                id: PointerId::Mouse
+            }
+        ) {
+            window.trackpad.reset();
+            window.mouse_press = None;
+        }
         let Some((surface, ui)) = window.active_surface(&mut host.surfaces) else {
             return InputResponse::default();
         };
@@ -270,6 +778,17 @@ impl<A: HostApp> Driver<A> {
                 window.window.request_redraw();
             }
             self.app.on_error(id, &error.to_string());
+            if let Some(lock) = ui.tree.take_pointer_lock_request() {
+                self.actions(
+                    event_loop,
+                    id,
+                    None,
+                    InputResponse {
+                        pointer_lock: Some(lock),
+                        ..Default::default()
+                    },
+                );
+            }
             return InputResponse::default();
         }
         if self.app.intercept_input(surface, ui, &event)
@@ -286,6 +805,18 @@ impl<A: HostApp> Driver<A> {
                 })
         {
             cancel_intercepted_key_chord(ui, &event);
+            if let Some(lock) = ui.tree.take_pointer_lock_request() {
+                return self.actions(
+                    event_loop,
+                    id,
+                    None,
+                    InputResponse {
+                        consumed: true,
+                        pointer_lock: Some(lock),
+                        ..Default::default()
+                    },
+                );
+            }
             let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
             if redraw_after_input(&ui.tree, caret_changed || cursor_changed) {
                 window.window.request_redraw();
@@ -372,6 +903,8 @@ impl<A: HostApp> Driver<A> {
         if !focused {
             window.set_modifiers(NativeModifiers::default(), &mut self.session.surfaces);
             window.touches.clear();
+            window.mouse_press = None;
+            window.trackpad.reset();
             window.files.leave();
             window.set_lock(LockOwner::None);
             window.disable_ime();
@@ -457,6 +990,13 @@ impl<A: HostApp> Driver<A> {
         let Some(&id) = self.session.native.get(&native) else {
             return;
         };
+        let retracts = matches!(&event, WindowEvent::CursorMoved { position, .. }
+        if self.session.windows.get(&id).is_some_and(|window|
+            self.session.mouse_motion.cursor_retracts(window.mouse_press, window.cursor, *position)
+        ));
+        if self.session.mouse_motion.precedes_window_event(id, &event) || retracts {
+            self.flush_mouse_motion(event_loop);
+        }
         let Some(window) = live_window(&mut self.session.windows, id) else {
             return;
         };
@@ -535,15 +1075,16 @@ impl<A: HostApp> Driver<A> {
                 {
                     self.session.cursor_window = Some(id);
                 }
-                let prior = window.cursor.replace(position).unwrap_or(position);
-                let delta = window
-                    .coordinates
-                    .logical_delta([position.x - prior.x, position.y - prior.y]);
-                if window.lock == LockOwner::None {
-                    self.mouse(event_loop, id, Mouse::Move(delta));
-                }
+                window.trackpad.cursor_moved(position, window.coordinates);
+                self.session.mouse_motion.cursor_moved(
+                    id,
+                    window.lock,
+                    &mut window.cursor,
+                    position,
+                );
             }
             WindowEvent::CursorLeft { .. } => {
+                window.trackpad.reset();
                 if window.lock != LockOwner::None {
                     return;
                 }
@@ -588,13 +1129,25 @@ impl<A: HostApp> Driver<A> {
                 self.leave_drag_window(event_loop, id);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.mouse(event_loop, id, mouse_button(button, state))
+                let input = mouse_button(button, state);
+                if matches!(input, Mouse::Down(_)) {
+                    window.trackpad.reset();
+                }
+                match input {
+                    Mouse::Down(PointerButton::Primary) => window.mouse_press = window.cursor,
+                    Mouse::Up(PointerButton::Primary) => window.mouse_press = None,
+                    _ => {}
+                }
+                self.mouse(event_loop, id, input);
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let cursor = window.cursor;
                 let modifiers = input_modifiers(window.modifiers);
                 let coordinates = window.coordinates;
                 let phase = wheel_phase(delta, phase, coordinates, modifiers);
+                if matches!(phase, Mouse::Wheel(..)) {
+                    window.trackpad.reset();
+                }
                 let point = match cursor {
                     Some(cursor) => window.point(cursor),
                     None => self.session.file_pointer(id).or_else(|| {
@@ -603,6 +1156,18 @@ impl<A: HostApp> Driver<A> {
                     }),
                 };
                 if let Some(point) = point {
+                    let phase = match phase {
+                        Mouse::TrackpadScroll(delta, modifiers, phase)
+                            if cfg!(target_os = "macos") =>
+                        {
+                            let Some(window) = live_window(&mut self.session.windows, id) else {
+                                return;
+                            };
+                            let phase = window.trackpad.phase(phase, delta, point, Instant::now());
+                            Mouse::TrackpadScroll(delta, modifiers, phase)
+                        }
+                        phase => phase,
+                    };
                     self.dispatch(event_loop, id, phase.at(PointerId::Mouse, point));
                 } else if let Mouse::TrackpadScroll(
                     _,
@@ -610,6 +1175,9 @@ impl<A: HostApp> Driver<A> {
                     phase @ (ScrollPhase::Ended | ScrollPhase::Cancelled),
                 ) = phase
                 {
+                    if let Some(window) = live_window(&mut self.session.windows, id) {
+                        window.trackpad.reset();
+                    }
                     self.dispatch(
                         event_loop,
                         id,
@@ -631,11 +1199,17 @@ impl<A: HostApp> Driver<A> {
                 }
             }
             WindowEvent::Touch(touch) => {
+                if matches!(touch.phase, TouchPhase::Started | TouchPhase::Cancelled) {
+                    window.trackpad.reset();
+                }
                 if let Some(event) = window.touches.route(window.coordinates, touch) {
                     self.dispatch(event_loop, id, event);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
+                if window.modifiers != modifiers {
+                    window.trackpad.reset();
+                }
                 self.modifiers_changed(id, modifiers);
             }
             WindowEvent::KeyboardInput {
@@ -643,6 +1217,7 @@ impl<A: HostApp> Driver<A> {
                 is_synthetic,
                 ..
             } => {
+                window.trackpad.reset();
                 let key = NativeKey::from_winit(&event, window.modifiers, is_synthetic);
                 if key.cancels_drag()
                     && window
@@ -680,34 +1255,28 @@ impl<A: HostApp> Driver<A> {
     }
 
     pub(super) fn route_device_event(&mut self, event_loop: &ActiveEventLoop, event: DeviceEvent) {
-        if let DeviceEvent::Button {
-            button: PRIMARY_DEVICE_BUTTON,
-            state: ElementState::Released,
-        } = event
-        {
+        if let DeviceEvent::Button { button, state } = event {
+            self.flush_mouse_motion(event_loop);
             // A native window can receive the same release later in this event batch.
-            self.session.drag.note_release();
+            if button == PRIMARY_DEVICE_BUTTON && state == ElementState::Released {
+                self.session.drag.note_release();
+            }
+            return;
         }
         let DeviceEvent::MouseMotion { delta: (x, y) } = event else {
             return;
         };
-        let Some((&id, window)) = self
-            .session
-            .windows
-            .iter()
-            .find(|(_, w)| w.lock != LockOwner::None)
-        else {
+        let Some((mut id, mut owner)) = self.locked_window() else {
             return;
         };
-        let Some(movement) = locked_motion(window.lock, window.cursor, window.coordinates, [x, y])
-        else {
-            return;
-        };
-        if window.lock == LockOwner::FretWidget {
-            self.dispatch(event_loop, id, movement);
-        } else {
-            self.actions(event_loop, id, Some(&movement), InputResponse::default());
+        if self.session.mouse_motion.targets_another_window(id) {
+            self.flush_mouse_motion(event_loop);
+            let Some(target) = self.locked_window() else {
+                return;
+            };
+            (id, owner) = target;
         }
+        self.session.mouse_motion.push(id, owner, [x, y]);
     }
 
     pub(super) fn sync_environment(

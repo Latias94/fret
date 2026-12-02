@@ -158,8 +158,7 @@ fn wheel_over_a_sibling_track_uses_the_viewport_without_moving_the_track() {
     assert!(!tree.dispatch(root, discrete, Default::default()).consumed);
 }
 
-#[test]
-fn precise_wheel_chains_through_nested_viewports_and_unphased_bounce_settles() {
+fn nested_viewports(behavior: OverscrollBehavior) -> (UiTree, NodeId, NodeId, NodeId) {
     let mut tree = UiTree::new();
     let root = viewport(&mut tree, 145.0, 100.0);
     let content = tree
@@ -171,6 +170,7 @@ fn precise_wheel_chains_through_nested_viewports_and_unphased_bounce_settles() {
             NodeKind::Box,
             box_size(120.0, 70.0).with(|style| {
                 style.overflow_y = Overflow::Scroll;
+                style.overscroll_behavior = behavior;
             }),
         )
         .unwrap();
@@ -178,21 +178,318 @@ fn precise_wheel_chains_through_nested_viewports_and_unphased_bounce_settles() {
         .spawn_child(inner, NodeKind::Box, box_size(120.0, 100.0))
         .unwrap();
     layout(&mut tree);
+    (tree, root, inner, row)
+}
 
-    let step = |delta| {
-        PointerPhase::TrackpadScroll([0.0, delta], Modifiers::default(), ScrollPhase::Moved)
-            .at(PointerId::Mouse, [20.0, 20.0])
-    };
-    assert!(tree.dispatch(root, step(45.0), Default::default()).consumed);
+fn trackpad(phase: ScrollPhase, delta: f32, point: [f32; 2]) -> InputEvent {
+    PointerPhase::TrackpadScroll([0.0, delta], Modifiers::default(), phase)
+        .at(PointerId::Mouse, point)
+}
+
+#[test]
+fn wheel_chains_through_nested_viewports_and_implied_trackpad_bounce_settles() {
+    let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Auto);
+    let wheel =
+        PointerPhase::Wheel([0.0, 45.0], Modifiers::default()).at(PointerId::Mouse, [20.0, 20.0]);
+    assert!(tree.dispatch(root, wheel, Default::default()).consumed);
     assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
     assert_eq!(tree.scroll_offset(root), [0.0, 15.0]);
     assert_eq!(tree.visual_bounds(row).unwrap().y, -45.0);
+    let content = tree.parent(inner).unwrap();
     assert!(tree.set_scroll_offset(root, [0.0, 200.0]));
-    assert!(tree.dispatch(root, step(25.0), Default::default()).consumed);
+    assert!(
+        tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Moved, 25.0, [20.0, 20.0]),
+            Default::default()
+        )
+        .consumed
+    );
     assert!(tree.visual_bounds(content).unwrap().y < -200.0);
     let _ = tree.tick_animations(1.0);
     assert_eq!(tree.visual_bounds(content).unwrap().y, -200.0);
     assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn trackpad_stays_on_the_inner_viewport_at_its_edge_even_when_the_cursor_leaves_it() {
+    for (initial_phase, reduced) in [(ScrollPhase::Started, false), (ScrollPhase::Moved, true)] {
+        let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Auto);
+        tree.set_reduced_motion(reduced);
+        for (phase, delta, point) in [
+            (initial_phase, 24.0, [20.0, 20.0]),
+            (ScrollPhase::Moved, 20.0, [20.0, 20.0]),
+            (ScrollPhase::Moved, 25.0, [130.0, 20.0]),
+        ] {
+            let response = tree.dispatch(root, trackpad(phase, delta, point), Default::default());
+            assert!(response.consumed);
+        }
+        assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+        assert_eq!(tree.scroll_offset(root), [0.0, 0.0]);
+        assert_eq!(tree.visual_bounds(row).unwrap().y < -30.0, !reduced);
+
+        let _ = tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Ended, 0.0, [160.0, 20.0]),
+            Default::default(),
+        );
+        let _ = tree.tick_animations(1.0);
+        assert_eq!(tree.visual_bounds(row).unwrap().y, -30.0);
+        assert!(!tree.has_active_animations());
+    }
+}
+
+#[test]
+fn trackpad_at_the_inner_boundary_chooses_the_outer_viewport_unless_contained() {
+    for (behavior, expected) in [
+        (OverscrollBehavior::Auto, 24.0),
+        (OverscrollBehavior::Contain, 0.0),
+    ] {
+        let (mut tree, root, inner, _) = nested_viewports(behavior);
+        let point = [20.0, 20.0];
+        for (phase, delta) in [
+            (ScrollPhase::Started, 0.0),
+            (ScrollPhase::Moved, 30.0),
+            (ScrollPhase::Ended, 0.0),
+            (ScrollPhase::Started, 0.0),
+            (ScrollPhase::Moved, 24.0),
+        ] {
+            let _ = tree.dispatch(root, trackpad(phase, delta, point), Default::default());
+        }
+        assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+        assert_eq!(tree.scroll_offset(root), [0.0, expected]);
+    }
+}
+
+#[test]
+fn trackpad_reacquires_after_cancel_blur_and_unavailable_target() {
+    for change in [
+        "cancel",
+        "pointer-cancel",
+        "discrete-wheel",
+        "animation-idle",
+        "input-idle",
+        "blur",
+        "remove",
+        "hide",
+        "stop-scrolling",
+    ] {
+        let (mut tree, root, inner, _) = nested_viewports(OverscrollBehavior::Auto);
+        let point = [20.0, 20.0];
+        let _ = tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Started, 30.0, point),
+            Default::default(),
+        );
+        assert_eq!(tree.scroll_offset(inner)[1], 30.0);
+        match change {
+            "cancel" => {
+                let _ = tree.dispatch(
+                    root,
+                    trackpad(ScrollPhase::Cancelled, 90.0, point),
+                    Default::default(),
+                );
+            }
+            "pointer-cancel" => {
+                let _ = tree.dispatch(
+                    root,
+                    InputEvent::PointerCancel {
+                        id: PointerId::Mouse,
+                    },
+                    Default::default(),
+                );
+            }
+            "discrete-wheel" => {
+                let _ = tree.dispatch(
+                    root,
+                    PointerPhase::Wheel([0.0, 1.0], Modifiers::default())
+                        .at(PointerId::Mouse, point),
+                    Default::default(),
+                );
+            }
+            "animation-idle" => {
+                let _ = tree.tick_animations(2.1);
+            }
+            "input-idle" => {
+                let _ = tree.tick_caret(2.1);
+            }
+            "blur" => {
+                let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+                let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
+            }
+            "remove" => assert!(tree.remove_subtree(inner)),
+            "hide" => tree
+                .node_mut(inner)
+                .unwrap()
+                .edit_style(|style| style.display = fret_core::layout::Display::None)
+                .unwrap(),
+            "stop-scrolling" => tree
+                .node_mut(inner)
+                .unwrap()
+                .edit_style(|style| style.overflow_y = Overflow::Visible)
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        layout(&mut tree);
+        let _ = tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Moved, 12.0, point),
+            Default::default(),
+        );
+        let expected = if change == "discrete-wheel" {
+            13.0
+        } else {
+            12.0
+        };
+        assert_eq!(tree.scroll_offset(root), [0.0, expected], "{change}");
+    }
+}
+
+#[test]
+fn locked_trackpad_runs_ancestor_wheel_captures_before_scrolling() {
+    let (mut tree, root, inner, _) = nested_viewports(OverscrollBehavior::Auto);
+    for (phase, stop, expected) in [
+        (ScrollPhase::Started, false, 8.0),
+        (ScrollPhase::Moved, false, 16.0),
+        (ScrollPhase::Moved, true, 16.0),
+    ] {
+        tree.set_capture_rules(
+            root,
+            &[CaptureRule {
+                events: CaptureIntercept::WHEEL,
+                action: Some(ActionId(42)),
+                stop,
+            }],
+        );
+        let point = if phase == ScrollPhase::Started {
+            [20.0, 20.0]
+        } else {
+            [130.0, 20.0]
+        };
+        let response = tree.dispatch(root, trackpad(phase, 8.0, point), Default::default());
+        assert!(response.consumed);
+        if phase == ScrollPhase::Moved {
+            assert_eq!(response.target, Some(if stop { root } else { inner }));
+        }
+        assert_eq!(tree.scroll_offset(inner)[1], expected);
+        assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+        let actions: Vec<_> = tree.drain_actions().collect();
+        assert!(matches!(
+            actions.as_slice(),
+            [UiAction::Trigger {
+                action: ActionId(42),
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn diagonal_trackpad_prefers_the_dominant_axis_before_a_minor_axis_child() {
+    for (delta, reduced, expected, child) in [
+        ([1.0, 24.0], false, [0.0, 24.0], [0.0, 0.0]),
+        ([24.0, 1.0], false, [0.0, 0.0], [24.0, 0.0]),
+        ([1.0, -24.0], false, [0.0, 0.0], [0.0, 0.0]),
+        ([1.0, -24.0], true, [0.0, 0.0], [1.0, 0.0]),
+    ] {
+        let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Auto);
+        tree.node_mut(inner)
+            .unwrap()
+            .edit_style(|style| {
+                style.overflow_x = Overflow::Scroll;
+                style.overflow_y = Overflow::Clip;
+            })
+            .unwrap();
+        tree.node_mut(row)
+            .unwrap()
+            .edit_style(|style| style.width = Length::Px(200.0))
+            .unwrap();
+        tree.set_reduced_motion(reduced);
+        layout(&mut tree);
+        let response = tree.dispatch(
+            root,
+            PointerPhase::TrackpadScroll(delta, Modifiers::default(), ScrollPhase::Started)
+                .at(PointerId::Mouse, [20.0, 20.0]),
+            Default::default(),
+        );
+        assert!(response.consumed);
+        assert_eq!(tree.scroll_offset(root), expected);
+        assert_eq!(tree.scroll_offset(inner), child);
+    }
+}
+
+#[test]
+fn locked_auto_trackpad_yields_when_its_axis_has_no_scroll_range_left() {
+    for (behavior, expected) in [
+        (OverscrollBehavior::Auto, 15.0),
+        (OverscrollBehavior::Contain, 0.0),
+    ] {
+        let (mut tree, root, inner, row) = nested_viewports(behavior);
+        let point = [20.0, 20.0];
+        let _ = tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Started, 20.0, point),
+            Default::default(),
+        );
+        assert_eq!(tree.scroll_offset(inner)[1], 20.0);
+        tree.node_mut(row)
+            .unwrap()
+            .edit_style(|style| style.height = Length::Px(60.0))
+            .unwrap();
+        layout(&mut tree);
+        assert_eq!(tree.scroll_limit(inner), [0.0; 2]);
+        assert!(
+            tree.dispatch(
+                root,
+                trackpad(ScrollPhase::Moved, 15.0, [180.0, 150.0]),
+                Default::default(),
+            )
+            .consumed
+        );
+        assert_eq!(tree.scroll_offset(root)[1], expected);
+        assert_eq!(tree.scroll_offset(inner), [0.0; 2]);
+    }
+}
+
+#[test]
+fn reduced_motion_edge_only_consumes_a_new_trackpad_gesture_when_contained() {
+    for behavior in [OverscrollBehavior::Auto, OverscrollBehavior::Contain] {
+        let (mut tree, root, _, _) = nested_viewports(behavior);
+        tree.set_reduced_motion(true);
+        assert!(tree.set_scroll_offset(root, [0.0, 200.0]));
+        tree.node_mut(root)
+            .unwrap()
+            .edit_style(|style| style.overscroll_behavior = behavior)
+            .unwrap();
+        let response = tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Started, 18.0, [130.0, 20.0]),
+            Default::default(),
+        );
+        assert_eq!(response.consumed, behavior == OverscrollBehavior::Contain);
+        assert_eq!(tree.scroll_offset(root)[1], 200.0);
+    }
+}
+
+#[test]
+fn stationary_locked_trackpad_at_an_edge_preserves_the_hover_cursor() {
+    use fret_core::CursorIcon;
+
+    let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Auto);
+    tree.set_reduced_motion(true);
+    tree.node_mut(row)
+        .unwrap()
+        .edit_style(|style| style.cursor = Some(CursorIcon::Pointer))
+        .unwrap();
+    let point = [20.0, 20.0];
+    for (phase, delta) in [(ScrollPhase::Started, 30.0), (ScrollPhase::Moved, 10.0)] {
+        assert!(
+            tree.dispatch(root, trackpad(phase, delta, point), Default::default())
+                .consumed
+        );
+        assert_eq!(tree.scroll_offset(inner)[1], 30.0);
+        assert_eq!(tree.cursor_icon(PointerId::Mouse), CursorIcon::Pointer);
+    }
 }
 
 #[test]

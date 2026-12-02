@@ -18,7 +18,7 @@ style ".app-scroll-area-thumb" {
     transition bg "80ms" ease-out
 }
 style ".app-scroll-area-thumb:hover" { bg $text.secondary; }
-style ".app-scroll-area-thumb:active" { bg $text.primary; }
+style ".app-scroll-area-thumb:active" { bg $text.primary; transition bg "0ms" linear; }
 style ".app-scroll-area-thumb:focus-visible" { ring-width 2; ring-color $border.focus; }
 style ".app-scroll-area-viewport:focus-visible" { ring-width 2; ring-color $border.focus; }
 
@@ -28,7 +28,7 @@ export template ScrollArea {
     param visibility "scrolling"
     param reverse #false
     param content_padding "none"
-    param overscroll "auto"
+    param overscroll "contain"
 
     // A pinned scrollbar owns one axis. The both-axis viewport also accepts keyboard scrolling.
     scroll_bar id=scroll-area class=app-scroll-area orientation="{orientation == 'horizontal' ? 'horizontal' : 'vertical'}" visibility="{visibility}" ...rest {

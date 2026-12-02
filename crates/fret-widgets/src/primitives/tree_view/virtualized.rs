@@ -55,6 +55,8 @@ impl Default for TreeVirtualOptions {
 pub struct TreeRowStyle {
     pub row: NodeStyle,
     pub selected: Option<NodeStyle>,
+    pub hovered: Option<NodeStyle>,
+    pub selected_hovered: Option<NodeStyle>,
     /// Ring fields applied when the row has visible focus, including when selected.
     pub focus_ring: Option<QuadDecoration>,
     pub fold: NodeStyle,
@@ -70,6 +72,8 @@ impl Default for TreeRowStyle {
         Self {
             row: NodeStyle::default().with(|style| style.align_items = AlignItems::CENTER),
             selected: None,
+            hovered: None,
+            selected_hovered: None,
             focus_ring: None,
             fold: NodeStyle::default().with(|style| {
                 style.width = Length::Px(18.0);
@@ -90,16 +94,29 @@ impl Default for TreeRowStyle {
 }
 
 impl TreeRowStyle {
-    fn row(&self, selected: bool) -> &NodeStyle {
-        if selected {
-            self.selected.as_ref().unwrap_or(&self.row)
+    fn row(&self, state: PseudoState) -> &NodeStyle {
+        let hovered = state.contains(PseudoState::HOVERED);
+        if state.contains(PseudoState::SELECTED) {
+            if hovered && let Some(style) = &self.selected_hovered {
+                return style;
+            }
+            if let Some(style) = &self.selected {
+                return style;
+            }
+        }
+        if hovered {
+            self.hovered.as_ref().unwrap_or(&self.row)
         } else {
             &self.row
         }
     }
 
-    fn decoration(&self, selected: bool, focused: bool) -> Option<QuadDecoration> {
-        let base = self.row(selected).decoration;
+    fn decoration(
+        &self,
+        state: PseudoState,
+        base: Option<QuadDecoration>,
+    ) -> Option<QuadDecoration> {
+        let focused = state.contains(PseudoState::FOCUS_VISIBLE);
         if let Some(ring) = self.focus_ring.filter(|_| focused) {
             Some(QuadDecoration {
                 ring_width: ring.ring_width,
@@ -153,6 +170,7 @@ pub(super) struct VirtualTree {
     activate_on_click: bool,
     seats: HashMap<SeatId, SeatState>,
     focus_ring_rows: Vec<NodeId>,
+    hovered_rows: Vec<NodeId>,
     renaming: Option<RowKey>,
     pending_scroll: Option<f64>,
     handle_by_key: HashMap<RowKey, u64>,
@@ -209,6 +227,7 @@ impl Widgets {
             activate_on_click: false,
             seats: HashMap::new(),
             focus_ring_rows: Vec::new(),
+            hovered_rows: Vec::new(),
             renaming: None,
             pending_scroll: None,
             handle_by_key: HashMap::new(),
@@ -505,10 +524,20 @@ impl Outline {
                 .and_then(|key| list.model.visible_index(key)),
         );
         let mut missing = false;
+        let tracks_hover =
+            list.row_style.hovered.is_some() || list.row_style.selected_hovered.is_some();
+        if !tracks_hover {
+            list.hovered_rows.clear();
+        }
         for (key, &row) in &self.rows {
             if tree.kind(row).is_none() {
                 missing = true;
-            } else if tree.drag_source_active(row) || tree.marked_range_utf16(row).is_some()
+                continue;
+            }
+            if tracks_hover {
+                list.sync_row_hover(tree, key, row);
+            }
+            if tree.drag_source_active(row) || tree.marked_range_utf16(row).is_some()
                 || targets.get(&row).is_some_and(|target| {
                     matches!(target, Target::Row(branch) if branch.parts.label.is_some_and(|id| tree.marked_range_utf16(id).is_some()))
                 })
@@ -546,6 +575,7 @@ impl Outline {
             .indices()
             .map(|index| RecycleKey(list.model.visible()[index].clone()));
         let mut bound = HashSet::new();
+        let hovered_rows = &mut list.hovered_rows;
         list.pool.reconcile(tree, keys, |tree, event| match event {
             PoolChange::Bind {
                 key,
@@ -553,6 +583,7 @@ impl Outline {
                 previous,
             } => {
                 if let Some(previous) = previous {
+                    hovered_rows.retain(|&hovered| hovered != node);
                     self.rows.remove(&previous.0);
                     if let Some(Target::Row(branch)) = targets.get(&node) {
                         reset_parts(tree, node, branch.parts);
@@ -568,6 +599,7 @@ impl Outline {
                 bound.insert(node);
             }
             PoolChange::Remove { key, node } => {
+                hovered_rows.retain(|&hovered| hovered != node);
                 self.rows.remove(&key.0);
                 unregister(targets, node);
             }
@@ -654,10 +686,11 @@ impl Outline {
             if selected != tree.pseudo_state(row).contains(PseudoState::SELECTED) {
                 tree.set_pseudo_state(row, PseudoState::SELECTED, selected);
                 if let Some(list) = &self.virtualized
-                    && list.row_style.selected.is_some()
+                    && (list.row_style.selected.is_some()
+                        || list.row_style.selected_hovered.is_some())
                     && let Some(index) = list.model.visible_index(key)
                 {
-                    list.style_row(tree, row, index, selected);
+                    list.style_row(tree, row, index);
                 }
             }
         }
@@ -750,10 +783,26 @@ impl VirtualTree {
         );
     }
 
-    fn style_row(&self, tree: &mut UiTree, row: NodeId, index: usize, selected: bool) {
-        let mut style = self.row_style.row(selected).clone();
-        let focused = tree.pseudo_state(row).contains(PseudoState::FOCUS_VISIBLE);
-        style.decoration = self.row_style.decoration(selected, focused);
+    fn sync_row_hover(&mut self, tree: &mut UiTree, key: &RowKey, row: NodeId) {
+        let hovered = tree.pseudo_state(row).contains(PseudoState::HOVERED);
+        let previous = self.hovered_rows.iter().position(|&node| node == row);
+        if hovered == previous.is_some() {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.hovered_rows.swap_remove(previous);
+        } else {
+            self.hovered_rows.push(row);
+        }
+        if let Some(index) = self.model.visible_index(key) {
+            self.style_row(tree, row, index);
+        }
+    }
+
+    fn style_row(&self, tree: &mut UiTree, row: NodeId, index: usize) {
+        let state = tree.pseudo_state(row);
+        let mut style = self.row_style.row(state).clone();
+        style.decoration = self.row_style.decoration(state, style.decoration);
         style.position = Position::Absolute;
         style.inset.top = Length::Px(self.axis.prefix(index) as f32);
         style.inset.bottom = Length::Auto;
@@ -775,9 +824,10 @@ impl VirtualTree {
             self.focus_ring_rows.clear();
             return;
         }
-        let update = |tree: &mut UiTree, row, focused| {
-            let selected = tree.pseudo_state(row).contains(PseudoState::SELECTED);
-            let decoration = self.row_style.decoration(selected, focused);
+        let update = |tree: &mut UiTree, row| {
+            let state = tree.pseudo_state(row);
+            let decoration = self.row_style.row(state).decoration;
+            let decoration = self.row_style.decoration(state, decoration);
             let _ = tree
                 .node_mut(row)
                 .and_then(|mut node| node.edit_style(|style| style.decoration = decoration));
@@ -788,7 +838,7 @@ impl VirtualTree {
             }
             let focused = tree.pseudo_state(row).contains(PseudoState::FOCUS_VISIBLE);
             if !focused {
-                update(tree, row, false);
+                update(tree, row);
             }
             focused
         });
@@ -802,7 +852,7 @@ impl VirtualTree {
             }
         }
         for &row in &self.focus_ring_rows[prior_count..] {
-            update(tree, row, true);
+            update(tree, row);
         }
     }
 
@@ -825,9 +875,9 @@ impl VirtualTree {
             .children(Some(key))
             .is_some_and(|children| !children.is_empty());
         let open = expandable && item.expanded;
-        self.style_row(tree, row, index, selected);
-        tree.set_control_activation(row, true);
         tree.set_pseudo_state(row, PseudoState::SELECTED, selected);
+        self.style_row(tree, row, index);
+        tree.set_control_activation(row, true);
         tree.set_pseudo_state(row, PseudoState::OPEN, open);
         let _ = tree.node_mut(row).and_then(|mut node| {
             node.set_semantics(Some(SemanticsNode::new(SemanticsRole::TreeItem).with(

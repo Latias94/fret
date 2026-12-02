@@ -7,12 +7,16 @@ export style ".studio-icon-button" {
     align-items center
     justify-content center
     radius $radius.sm
+    border-width 1
+    border-color "{alpha($border.subtle, 0)}"
     cursor pointer
+    transition bg "80ms" ease-out
+    transition border-color "80ms" ease-out
 }
-export style ".studio-icon-button:hover" { bg $surface.hover; }
-export style ".studio-icon-button:active" { bg $surface.pressed; }
+export style ".studio-icon-button:hover" { bg $surface.hover; border-color $border.default; }
+export style ".studio-icon-button:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
 export style ".studio-icon-button:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-export style ".studio-icon-button:disabled" { bg $surface.raised; cursor auto; }
+export style ".studio-icon-button:disabled" { bg $surface.raised; border-color "{alpha($border.subtle, 0)}"; cursor auto; }
 
 export template "IconButton" {
     param label
