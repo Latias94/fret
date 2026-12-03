@@ -110,7 +110,9 @@ fn native_ime_restores_the_same_candidate_area_after_refocus() {
 
 #[test]
 fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_area() {
-    use crate::dock::{Dockspace, HostWindowId, PresentationReceipt, SurfaceId};
+    use crate::dock::{
+        Dockspace, HandoffPolicy, HostWindowId, PresentationReceipt, SurfaceId, SurfaceMoveReceipt,
+    };
     use crate::session::input::ime_input;
     use fret_core::{CommitPolicy, PathId, UiScalePolicy, UiScaleSnap, WriteBinding};
     use fret_data::frame::SurfaceFrameInput;
@@ -193,19 +195,30 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
         let source = dock.window(surface).unwrap();
         let ticket = dock.begin_presentation(surface, destination).unwrap();
         assert!(dock.transferring_from(source, surface));
-        ui.pause_for_window_transfer();
-        assert_eq!(
-            sync(&mut ui, &mut caches[from], coordinates[from]),
-            [ImeUpdate::Allowed(false)]
+        assert!(
+            caches[from]
+                .input_event(Ime::Preedit(String::new(), None), true)
+                .is_none()
         );
-        assert!(!caches[from].accepts_event(&Ime::Disabled));
-        assert!(!caches[from].accepts_event(&Ime::Commit("late".into())));
         verify_edit(&ui);
 
-        assert!(
-            dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
-                .is_some()
+        let (_, handoffs) = dock
+            .acknowledge_with_handoffs(ticket, PresentationReceipt::Presented(destination))
+            .unwrap();
+        assert_eq!(
+            handoffs,
+            [SurfaceMoveReceipt {
+                surface,
+                source,
+                target: destination,
+                policy: HandoffPolicy::TransferComposition,
+            }]
         );
+        let mut source_updates = Vec::new();
+        caches[from].sync_for_window(None, coordinates[from], |event| source_updates.push(event));
+        assert_eq!(source_updates, [ImeUpdate::Allowed(false)]);
+        assert!(!caches[from].accepts_event(&Ime::Disabled));
+        assert!(!caches[from].accepts_event(&Ime::Commit("late".into())));
         ui.suspend_for_transfer();
         assert_ne!(ui.tree_id, initial_tree_id);
         initial_tree_id = ui.tree_id;
@@ -258,6 +271,54 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
     assert!(dispatch(&mut ui, ime_input(commit).unwrap()).consumed);
     assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "中午 beta draft");
     assert!(ui.tree.marked_range_utf16(node).is_none());
+}
+
+#[test]
+fn ime_commit_during_a_pending_transfer_survives_rollback() {
+    use crate::dock::{Dockspace, HostWindowId, PresentationReceipt, SurfaceId};
+    use winit::event::Ime;
+
+    let mut dock = Dockspace::default();
+    let source = HostWindowId::PRIMARY;
+    let destination = HostWindowId(2);
+    let surface = SurfaceId::ROOT;
+    assert!(dock.register(surface, source));
+    let mut ui = editor();
+    let node = ui.root;
+    let coordinates = SurfaceCoordinates::new([240, 60], 1.0, 1.0);
+    let mut ime = ImeCache::default();
+    ime.sync_for_window(ui.tree.ime_query(node, &mut ui.text), coordinates, |_| {});
+    assert!(ime.input_event(Ime::Enabled, false).is_none());
+    let preedit = ime
+        .input_event(Ime::Preedit("中".into(), None), false)
+        .unwrap();
+    assert!(surface_input(&mut ui, &preedit, |_| None).consumed);
+
+    let ticket = dock.begin_presentation(surface, destination).unwrap();
+    let transferring = dock.transferring_from(source, surface);
+    assert!(transferring);
+    let commit = ime
+        .input_event(Ime::Commit("中文".into()), transferring)
+        .unwrap();
+    assert!(surface_input(&mut ui, &commit, |_| None).consumed);
+    dock.acknowledge(ticket, PresentationReceipt::Dropped(destination))
+        .unwrap();
+    assert_eq!(dock.window(surface), Some(source));
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta中文");
+    assert!(ui.tree.marked_range_utf16(node).is_none());
+
+    let ticket = dock.begin_presentation(surface, destination).unwrap();
+    dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
+        .unwrap();
+    ime.sync_for_window(None, coordinates, |_| {});
+    assert!(
+        ime.input_event(
+            Ime::Commit("late".into()),
+            dock.transferring_from(source, surface)
+        )
+        .is_none()
+    );
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta中文");
 }
 
 #[test]

@@ -2,7 +2,10 @@ use super::{
     HostEnvironment, HostedSurface, NativePopup, anchor_bounds, measurement_coordinates,
     popup_dismissals, popup_frame,
 };
-use crate::dock::{Dockspace, HostWindowId, PresentationOutcome, PresentationReceipt, SurfaceId};
+use crate::dock::{
+    ActiveDocumentPane, DockPlacement, Dockspace, HostWindowId, PresentationOutcome,
+    PresentationReceipt, SurfaceId, SurfaceRole,
+};
 use crate::session::{
     HostApp, HostError, SurfaceCoordinates, UiSurfaceRuntime, driver::suspend_surface, frame_input,
 };
@@ -281,7 +284,9 @@ fn dropped_popup_first_frame_does_not_admit_a_window_or_reserve_its_surface() {
     let surface = SurfaceId(4);
     let first = HostWindowId(2);
     let retry = HostWindowId(3);
-    let ticket = dock.begin_presentation(surface, first).unwrap();
+    let ticket = dock
+        .begin_presentation_with_role(surface, first, DockPlacement::Tab, SurfaceRole::Utility)
+        .unwrap();
     assert!(dock.begin_retirement(first).is_none());
     assert!(matches!(
         dock.acknowledge(ticket, PresentationReceipt::Dropped(first)),
@@ -300,6 +305,37 @@ fn dropped_popup_first_frame_does_not_admit_a_window_or_reserve_its_surface() {
         })
     ));
     assert_eq!(dock.window(surface), Some(retry));
+    assert_eq!(
+        dock.active_document_context(),
+        Some(ActiveDocumentPane {
+            window: retry,
+            surface
+        })
+    );
+}
+
+#[test]
+fn accepted_native_popup_frames_keep_the_document_context() {
+    let mut dock = Dockspace::default();
+    let owner = HostWindowId::PRIMARY;
+    let document = SurfaceId::ROOT;
+    let popup = SurfaceId(2);
+    let window = HostWindowId(2);
+    let context = Some(ActiveDocumentPane {
+        window: owner,
+        surface: document,
+    });
+    assert!(dock.register(document, owner));
+    let ticket = dock
+        .begin_presentation_with_role(popup, window, DockPlacement::Tab, SurfaceRole::Utility)
+        .unwrap();
+    assert_eq!(dock.active_document_context(), context);
+    dock.acknowledge(ticket, PresentationReceipt::Presented(window))
+        .unwrap();
+    assert_eq!(dock.active_document_context(), context);
+    assert!(dock.activate(window, popup));
+    assert_eq!(dock.active_surface(window), Some(popup));
+    assert_eq!(dock.active_document_context(), context);
 }
 
 #[test]

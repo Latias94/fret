@@ -28,10 +28,10 @@ accesskit = { workspace = true }
 fret-a11y = { workspace = true }
 fret-core = { workspace = true }
 fret-data = { workspace = true, features = ["atlas"] }
+fret-dock = { workspace = true }
 fret-render = { workspace = true }
 fret-wgpu = { workspace = true }
 fret-widgets = { workspace = true }
-serde = { workspace = true }
 thiserror = { workspace = true }
 winit = { workspace = true }
 

@@ -29,8 +29,8 @@ use super::{
     HostedSurface, Surfaces, restore_surface,
 };
 use crate::dock::{
-    CloseDecision, CloseOutcome, ClosePlan, DockPlacement, HostWindowId, MonitorBounds,
-    PresentationReceipt, SurfaceId, records,
+    CloseDecision, CloseOutcome, ClosePlan, DockPlacement, DockRect, HostWindowId, MonitorBounds,
+    PresentationReceipt, SurfaceId, SurfaceRole, records,
 };
 
 pub(super) struct Driver<A> {
@@ -44,6 +44,7 @@ struct StartupWindow {
     id: HostWindowId,
     active: Option<SurfaceId>,
     attributes: WindowAttributes,
+    container: Option<DockRect>,
 }
 
 impl HostSession {
@@ -57,6 +58,7 @@ impl HostSession {
                 id: HostWindowId::PRIMARY,
                 active: Some(SurfaceId::ROOT),
                 attributes: window_attributes(&self.config),
+                container: None,
             }];
         }
         self.restored_windows
@@ -68,6 +70,10 @@ impl HostSession {
                     id,
                     active: self.dock.active_surface(id),
                     attributes: restored_window_attributes(&self.config, geometry, monitor),
+                    container: Some(DockRect::new(
+                        [0.0; 2],
+                        geometry.size.map(|extent| extent as f32),
+                    )),
                 }
             })
             .collect()
@@ -185,8 +191,12 @@ impl<A: HostApp> Driver<A> {
             id,
             active,
             attributes,
+            container,
         } in windows
         {
+            if let Some(container) = container {
+                self.session.dock.clamp_contained(id, container);
+            }
             self.session.open(event_loop, id, attributes, options)?;
             opened.push((id, active));
         }
@@ -197,9 +207,17 @@ impl<A: HostApp> Driver<A> {
                 .register(SurfaceId::ROOT, HostWindowId::PRIMARY);
         }
         self.session.restored_windows.clear();
+        for &surface in self.session.surfaces.keys() {
+            self.session
+                .dock
+                .set_surface_role(surface, self.app.surface_role(surface));
+        }
         let now = Instant::now();
         for (id, active) in opened {
             let window = self.session.windows.get_mut(&id).expect("opened window");
+            self.session
+                .dock
+                .clamp_contained(id, window.dock_container());
             window.show(active, &mut self.session.surfaces, now);
             // An empty window has no panel frame to trigger the normal reveal.
             if active.is_none() {
@@ -211,6 +229,7 @@ impl<A: HostApp> Driver<A> {
             self.sync_window_input(event_loop, id);
             self.report_layout(id);
         }
+        self.publish_document_context();
         Ok(())
     }
 
@@ -244,6 +263,7 @@ impl<A: HostApp> Driver<A> {
                         surface,
                         id,
                         DockPlacement::Tab,
+                        None,
                         Some((
                             window_attributes(&config),
                             zoom,
@@ -257,7 +277,7 @@ impl<A: HostApp> Driver<A> {
                     window,
                     placement,
                 } => self
-                    .present_at(event_loop, surface, window, placement, None)
+                    .present_at(event_loop, surface, window, placement, None, None)
                     .map(|_| ()),
                 CloseTab(surface) => self.close_tab(event_loop, surface),
                 OpenPopup(popup) => self.open_popup(event_loop, popup),
@@ -267,7 +287,7 @@ impl<A: HostApp> Driver<A> {
                 }
                 Show(surface) => {
                     let window = host.dock.window(surface).unwrap_or(HostWindowId::PRIMARY);
-                    self.present_at(event_loop, surface, window, DockPlacement::Tab, None)
+                    self.present_at(event_loop, surface, window, DockPlacement::Tab, None, None)
                         .map(|_| ())
                 }
                 Zoom { window: id, factor } => {
@@ -279,6 +299,7 @@ impl<A: HostApp> Driver<A> {
                         window.coordinates.set_zoom(zoom);
                         window.extracted = None;
                         window.window.request_redraw();
+                        self.sync_dock_container(id);
                     }
                     self.sync_environment(id, None);
                     Ok(())
@@ -353,24 +374,26 @@ impl<A: HostApp> Driver<A> {
     records! {
         pub(super) fn present_at(
             &mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, id: HostWindowId,
-            placement: DockPlacement, create: Option<(WindowAttributes, f64, WindowOptions)>,
+            placement: DockPlacement, role: Option<SurfaceRole>,
+            create: Option<(WindowAttributes, f64, WindowOptions)>,
         ) -> Result<Option<crate::dock::PresentationTicket>, HostError> {
+            let source = self.session.dock.window(surface);
+            if !self.presentation_available(source, id, create.is_some()) {
+                return Err(HostError::Dock);
+            }
+            let role = role.or_else(|| source.is_none().then(|| self.app.surface_role(surface)));
             let host = &mut self.session;
-            let source = host.dock.window(surface);
-            if host.exiting || host.exit_pending.is_some() || host.deferred_close.contains_key(&id)
-                || source.and_then(|id| host.windows.get(&id)).is_some_and(|w| w.popup.is_some())
-                || host.windows.get(&id).map_or(create.is_none(), |w| {
-                    w.retiring || w.occluded || w.popup.is_some() || matches!(w.pending, Some((_, Some(_))))
-                })
-                || !host.surfaces.contains_key(&surface)
+            if !host.surfaces.contains_key(&surface)
                     && (source.is_none()
                         || !restore_surface(&mut self.app, &mut host.surfaces, surface))
             {
                 return Err(HostError::Dock);
             }
-            let transfer = (source != Some(id) || placement != DockPlacement::Tab).then(|| {
-                    host.dock
-                        .begin_presentation_at(surface, id, placement).ok_or(HostError::Dock)
+            let transfer = (source != Some(id) || placement != DockPlacement::Tab || role.is_some()).then(|| {
+                    match role {
+                        Some(role) => host.dock.begin_presentation_with_role(surface, id, placement, role),
+                        None => host.dock.begin_presentation_at(surface, id, placement),
+                    }.ok_or(HostError::Dock)
                 })
                 .transpose()?;
             if let Some((attributes, zoom, options)) = create {
@@ -383,7 +406,9 @@ impl<A: HostApp> Driver<A> {
                     }
                     return Err(error);
                 }
-                host.windows.get_mut(&id).ok_or(HostError::Dock)?.coordinates.set_zoom(zoom);
+                let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
+                window.coordinates.set_zoom(zoom);
+                host.dock.clamp_contained(id, window.dock_container());
             }
             let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
             if window.active != Some(surface) || transfer.is_some() {
@@ -414,6 +439,7 @@ impl<A: HostApp> Driver<A> {
                 return;
             };
             self.session.deferred_close.remove(&plan.window());
+            self.publish_document_context();
             self.session.clear_drag(event_loop, Some(plan.window()));
             self.session.retire(event_loop, plan.window());
             let commands = surfaces.into_iter().flat_map(|surface| self.destroy_surface(event_loop, surface)).collect();
@@ -424,6 +450,27 @@ impl<A: HostApp> Driver<A> {
             let commands = self.suspend_tab(event_loop, surface);
             self.commands(event_loop, commands);
         }
+    }
+
+    fn presentation_available(
+        &self,
+        source: Option<HostWindowId>,
+        id: HostWindowId,
+        creating: bool,
+    ) -> bool {
+        let host = &self.session;
+        !host.exiting
+            && host.exit_pending.is_none()
+            && !host.deferred_close.contains_key(&id)
+            && !source
+                .and_then(|id| host.windows.get(&id))
+                .is_some_and(|w| w.popup.is_some())
+            && host.windows.get(&id).map_or(creating, |w| {
+                !w.retiring
+                    && !w.occluded
+                    && w.popup.is_none()
+                    && !matches!(w.pending, Some((_, Some(_))))
+            })
     }
 
     fn suspend_tab(
@@ -496,6 +543,7 @@ impl<A: HostApp> Driver<A> {
             host.retire(event_loop, id);
         }
         let commands = self.destroy_surface(event_loop, surface);
+        self.publish_document_context();
         self.report_layout(id);
         self.sync_popups(event_loop, id);
         self.commands(event_loop, commands);
@@ -505,6 +553,22 @@ impl<A: HostApp> Driver<A> {
     fn report_layout(&mut self, id: HostWindowId) {
         if let Some(layout) = self.session.dock.layout(id) {
             self.app.dock_layout(id, layout);
+        }
+    }
+
+    fn publish_document_context(&mut self) {
+        self.app
+            .active_document_context(self.session.active_document_context());
+    }
+
+    fn sync_dock_container(&mut self, id: HostWindowId) {
+        if let Some(window) = self.session.windows.get(&id)
+            && self
+                .session
+                .dock
+                .clamp_contained(id, window.dock_container())
+        {
+            self.report_layout(id);
         }
     }
 
@@ -570,6 +634,7 @@ impl<A: HostApp> Driver<A> {
         self.session.exit_pending = None;
         self.session.deferred_close.clear();
         self.session.shutdown(event_loop);
+        self.publish_document_context();
         let surfaces: Vec<_> = self.session.surfaces.keys().copied().collect();
         for surface in surfaces {
             self.destroy_surface(event_loop, surface);

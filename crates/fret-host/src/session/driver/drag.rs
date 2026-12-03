@@ -14,8 +14,8 @@ use super::super::{HostApp, HostSession, HostedSurface, LockOwner, Surfaces};
 use super::super::{key::input_modifiers, window::native_drop_target};
 use super::Driver;
 use crate::dock::{
-    DockPlacement, Dockspace, HostWindowId, PointerClearance, PointerPassthrough,
-    PointerPassthroughAck, PresentationOutcome, PresentationReceipt, PresentationTicket, SurfaceId,
+    DockRect, Dockspace, DropViewport, HostWindowId, PointerClearance, PointerPassthroughAck,
+    PresentationOutcome, PresentationReceipt, PresentationTicket, SurfaceId, SurfaceMoveReceipt,
     records,
 };
 
@@ -33,6 +33,42 @@ records! {
     pub(in crate::session) struct MouseDrag {
         pub(super) active: Option<ActiveDrag>, pub(super) released: bool,
         docking: HashMap<PresentationTicket, (DragSession, DropReceipt)>,
+    }
+}
+
+struct FloatingDropHit {
+    point: [f32; 2],
+    viewport: DropViewport,
+    clearance: PointerClearance,
+    active: Option<SurfaceId>,
+}
+
+impl FloatingDropHit {
+    fn new(
+        dock: &Dockspace,
+        window: HostWindowId,
+        container: DockRect,
+        point: [f32; 2],
+        floating_bounds: DockRect,
+        clearance: PointerClearance,
+        active: Option<SurfaceId>,
+    ) -> Option<Self> {
+        let pane = dock.layout(window)?.pane_hit(container, point);
+        Some(Self {
+            point,
+            viewport: DropViewport {
+                window,
+                container,
+                pane,
+                floating_bounds,
+            },
+            clearance,
+            active,
+        })
+    }
+
+    fn hover(&self, dock: &mut Dockspace) {
+        dock.hover_drag(self.point, self.viewport, self.clearance);
     }
 }
 
@@ -133,6 +169,30 @@ impl MouseDrag {
         session.is_live().then_some(session)
     }
 
+    fn stage_floating_drop(
+        &mut self,
+        dock: &mut Dockspace,
+        surfaces: &mut Surfaces,
+        source: HostWindowId,
+        surface: SurfaceId,
+        hit: FloatingDropHit,
+    ) -> Option<PresentationTicket> {
+        let ticket = (|| {
+            let session = self.take_live_floating(source)?;
+            let (ui, _) = surfaces.get_mut(&hit.active.unwrap_or(surface))?;
+            let destination =
+                ui.tree
+                    .capture_drop_destination(ui.root, ui.root, DropZone::Inside)?;
+            let ticket = dock.drop_drag(hit.point, hit.viewport, hit.clearance)?;
+            self.docking.insert(ticket, (session, destination));
+            Some(ticket)
+        })();
+        if ticket.is_none() {
+            dock.cancel_drag();
+        }
+        ticket
+    }
+
     fn attach_transfer(
         &mut self,
         window: HostWindowId,
@@ -199,15 +259,15 @@ impl MouseDrag {
         dock: &mut Dockspace,
         ticket: PresentationTicket,
         presented: bool,
-    ) -> Option<PresentationOutcome> {
+    ) -> Option<(PresentationOutcome, Vec<SurfaceMoveReceipt>)> {
         let receipt = if presented && !self.expired_dock(ticket) {
             PresentationReceipt::Presented(ticket.target())
         } else {
             PresentationReceipt::Dropped(ticket.target())
         };
-        let moved = dock.acknowledge(ticket, receipt);
+        let moved = dock.acknowledge_with_handoffs(ticket, receipt);
         if let Some((session, destination)) = self.docking.remove(&ticket)
-            && matches!(moved, Some(PresentationOutcome::Presented { .. }))
+            && matches!(moved, Some((PresentationOutcome::Presented { .. }, _)))
         {
             session.complete(destination);
         }
@@ -252,68 +312,111 @@ impl<A: HostApp> Driver<A> {
                 surface,
                 state: Drag::Transfer(drag),
             });
-        } else if id != HostWindowId::PRIMARY && drag.payload().handles.as_slice() == [surface.0] {
+        } else if id != HostWindowId::PRIMARY
+            && drag.payload().handles.as_slice() == [surface.0]
+            && host.dock.begin_drag(surface)
+        {
             host.drag.active = Some(ActiveDrag {
                 window: id,
                 surface,
                 state: Drag::Floating(drag),
             });
-            if !host.passthrough(id, true) {
-                let wayland_handoff = {
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    {
-                        host.windows.get(&id).is_some_and(|window| {
-                            matches!(
-                                window.window.window_handle().map(|handle| handle.as_raw()),
-                                Ok(RawWindowHandle::Wayland(_))
-                            ) && window.window.drag_window().is_ok()
-                        })
-                    }
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    {
-                        false
-                    }
-                };
-                if !wayland_handoff {
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            if let Some(window) = host.windows.get(&id)
+                && matches!(
+                    window.window.window_handle().map(|handle| handle.as_raw()),
+                    Ok(RawWindowHandle::Wayland(_))
+                )
+            {
+                if window.window.drag_window().is_err() {
                     host.clear_drag(event_loop, Some(id));
                 }
+                return;
+            }
+            if !host.passthrough(id, true) {
+                host.clear_drag(event_loop, Some(id));
             }
         } else {
             host.clear_drag(event_loop, Some(id));
         }
     }
     // Check the candidate against the client bounds and UI drop policy.
+    fn drag_clearance(&mut self, id: HostWindowId, point: [f32; 2]) -> PointerClearance {
+        let host = &self.session;
+        let window = &host.windows[&id];
+        if window.lock != LockOwner::None || window.occluded || window.popup.is_some() {
+            return PointerClearance::Obstructed;
+        }
+        if let Some(surface) = window.active {
+            let Some((ui, _)) = host.surfaces.get(&surface) else {
+                return PointerClearance::Unknown;
+            };
+            if has_active_overlay(ui) {
+                return PointerClearance::Obstructed;
+            }
+            self.app.pointer_clearance(surface, ui, point)
+        } else {
+            PointerClearance::Unobstructed
+        }
+    }
+
     fn drag_destination(
         &mut self,
         id: HostWindowId,
         cursor: PhysicalPosition<f64>,
     ) -> Option<[f32; 2]> {
-        let host = &self.session;
-        let window = host.windows.get(&id)?;
-        let point = window.point(cursor)?;
-        if window.lock != LockOwner::None || window.occluded || window.popup.is_some() {
+        let point = self.session.windows.get(&id)?.point(cursor)?;
+        let clearance = self.drag_clearance(id, point);
+        self.session
+            .dock
+            .destination_window(id, clearance)
+            .map(|_| point)
+    }
+
+    fn floating_drop_hit(
+        &mut self,
+        source: HostWindowId,
+        hit: Option<(HostWindowId, PhysicalPosition<f64>)>,
+    ) -> Option<FloatingDropHit> {
+        let (id, cursor) = hit?;
+        if id == source || !self.presentation_available(Some(source), id, false) {
             return None;
         }
-        let clearance = if let Some(surface) = window.active {
-            let (ui, _) = host.surfaces.get(&surface)?;
-            if has_active_overlay(ui) {
-                return None;
+        let window = self.session.windows.get(&id)?;
+        let point = window.point(cursor)?;
+        let container = window.dock_container();
+        let active = window.active;
+        let size = self.session.windows.get(&source)?.dock_container().size;
+        let bounds = DockRect::new(
+            std::array::from_fn(|axis| point[axis] - size[axis] / 2.0),
+            size,
+        );
+        let clearance = self.drag_clearance(id, point);
+        FloatingDropHit::new(
+            &self.session.dock,
+            id,
+            container,
+            point,
+            bounds,
+            clearance,
+            active,
+        )
+    }
+
+    pub(super) fn refresh_floating_hover(&mut self) {
+        if let Some(ActiveDrag {
+            window: source,
+            state: Drag::Floating(_),
+            ..
+        }) = self.session.drag.active
+        {
+            let hit = native_drop_target(&self.session, source);
+            if let Some(hit) = self.floating_drop_hit(source, hit) {
+                hit.hover(&mut self.session.dock);
+            } else {
+                self.session.dock.clear_drag_hover();
             }
-            self.app.pointer_clearance(surface, ui, point)
-        } else {
-            PointerClearance::Unobstructed
-        };
-        let destination = match &host.drag.active {
-            Some(ActiveDrag {
-                window: source,
-                state: Drag::Floating(_),
-                ..
-            }) if host.dock.pointer_passthrough(*source) == Some(PointerPassthrough::Enabled) => {
-                host.dock.destination_window_through(*source, id, clearance)
-            }
-            _ => host.dock.destination_window(id, clearance),
-        };
-        (destination == Some(id)).then_some(point)
+        }
     }
 
     pub(super) fn mouse(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, event: Mouse) {
@@ -334,8 +437,10 @@ impl<A: HostApp> Driver<A> {
                     self.session.drag.note_release();
                     return;
                 }
-                let hit = native_drop_target(&self.session, id);
+                let hit = native_drop_target(&self.session, source);
                 self.drop_floating(event_loop, source, surface, hit);
+            } else if moving {
+                self.refresh_floating_hover();
             }
             return;
         }
@@ -381,38 +486,21 @@ impl<A: HostApp> Driver<A> {
         surface: SurfaceId,
         hit: Option<(HostWindowId, PhysicalPosition<f64>)>,
     ) {
-        let hit =
-            hit.filter(|&(id, cursor)| source != id && self.drag_destination(id, cursor).is_some());
-        let Some((id, _)) = hit else {
+        let Some(hit) = self.floating_drop_hit(source, hit) else {
             self.cancel_drag(event_loop);
             return;
         };
+        let id = hit.viewport.window;
         event_loop.listen_device_events(DeviceEvents::WhenFocused);
-        self.session.passthrough(source, false);
-        let Some(session) = self.session.drag.take_live_floating(source) else {
-            return;
-        };
-        let target = self
-            .session
-            .windows
-            .get(&id)
-            .and_then(|window| window.active)
-            .unwrap_or(surface);
-        let Some(destination) = self.session.surfaces.get_mut(&target).and_then(|(ui, _)| {
-            ui.tree
-                .capture_drop_destination(ui.root, ui.root, DropZone::Inside)
-        }) else {
-            return;
-        };
-        match self.present_at(event_loop, surface, id, DockPlacement::Tab, None) {
-            Ok(Some(ticket)) => {
-                self.session
-                    .drag
-                    .docking
-                    .insert(ticket, (session, destination));
-            }
-            Ok(None) => {}
-            Err(error) => self.app.on_error(id, &error.to_string()),
+        let host = &mut self.session;
+        let ticket =
+            host.drag
+                .stage_floating_drop(&mut host.dock, &mut host.surfaces, source, surface, hit);
+        host.passthrough(source, false);
+        if let Some(ticket) = ticket {
+            let window = host.windows.get_mut(&id).expect("validated drop window");
+            window.pending = Some((surface, Some(ticket)));
+            window.window.request_redraw();
         }
     }
 
@@ -559,6 +647,7 @@ impl HostSession {
             let attached = matches!(drag.state, Drag::Attached { .. });
             event_loop.listen_device_events(DeviceEvents::WhenFocused);
             if matches!(drag.state, Drag::Floating(_)) {
+                self.dock.cancel_drag();
                 self.passthrough(id, false);
             }
             let response = drag.cancel(&mut self.surfaces);

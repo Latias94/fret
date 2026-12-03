@@ -72,6 +72,107 @@ fn request(id: NodeId, action: Action, data: Option<ActionData>) -> ActionReques
 }
 
 #[test]
+fn dock_center_drop_preserves_focus_actions_and_accessibility_with_replacement_chrome() {
+    use fret_core::{
+        input::{PointerButton, PointerId, PointerPhase},
+        layout::{LayoutPass, ViewportMetrics},
+    };
+    use fret_data::{DataStore, parse_blueprint};
+    use fret_host::dock::{
+        DockRect, Dockspace, DropTarget, DropViewport, HostWindowId, PaneHit, PointerClearance,
+        PresentationReceipt,
+    };
+
+    for (source, template, id) in [
+        (
+            r#"template TabRail { button "Document" id=tab class="rail-tab" width=80 height=24 on-click=select; }"#,
+            "TabRail",
+            "tab",
+        ),
+        (
+            r#"template PanelBar { box class="panel-bar" padding=12 {
+                box class="button-wrap" { button "Document" id=entry class="panel-entry" width=120 height=36 on-click=select; }
+            } }"#,
+            "PanelBar",
+            "entry",
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mount = parse_blueprint(source)
+            .unwrap()
+            .compile(fret_widgets::WIDGET_TAGS)
+            .unwrap()
+            .mount(&mut tree, &mut store, template, Default::default())
+            .unwrap();
+        let root = mount.root();
+        let tab = tree.find_by_key(root, id).unwrap();
+        let mut text = TextLayoutCache::new();
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([400.0, 300.0])).with_text(&mut text, 1.0),
+        );
+        let button = tree.bounds(tab).unwrap();
+        let point = [
+            button.x + button.width * 0.5,
+            button.y + button.height * 0.5,
+        ];
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let _ = tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default());
+        }
+        assert_eq!(tree.focused(), Some(tab));
+        let actions = store.drain_actions(&mut tree);
+        assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == tab));
+
+        let primary = HostWindowId::PRIMARY;
+        let detached = HostWindowId(2);
+        let base = SurfaceId::ROOT;
+        let document = SurfaceId(2);
+        let mut dock = Dockspace::default();
+        assert!(dock.register(base, primary));
+        let opening = dock.begin_presentation(document, detached).unwrap();
+        assert!(
+            dock.acknowledge(opening, PresentationReceipt::Presented(detached))
+                .is_some()
+        );
+        assert!(dock.begin_drag(document));
+        let bounds = DockRect::new([0.0; 2], [400.0, 300.0]);
+        let viewport = DropViewport {
+            window: primary,
+            container: bounds,
+            floating_bounds: bounds,
+            pane: Some(PaneHit {
+                anchor: base,
+                bounds,
+            }),
+        };
+        let center = [200.0, 150.0];
+        let clearance = PointerClearance::Unobstructed;
+        assert_eq!(
+            dock.hover_drag(center, viewport, clearance).unwrap().target,
+            Some(DropTarget::CenterTab)
+        );
+        let ticket = dock.drop_drag(center, viewport, clearance).unwrap();
+        assert!(
+            dock.acknowledge(ticket, PresentationReceipt::Presented(primary))
+                .is_some()
+        );
+        assert_eq!(dock.active_surface(primary), Some(document));
+        assert_eq!(tree.focused(), Some(tab));
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        let projected = update(&mut bridge, &tree, root, &mut text);
+        assert_eq!(projected.focus, access_id(tab));
+        assert_eq!(
+            node(&projected, access_id(tab)).role(),
+            accesskit::Role::Button
+        );
+    }
+}
+
+#[test]
 fn property_row_custom_slot_keeps_the_control_labelled() {
     use fret_core::layout::{LayoutPass, ViewportMetrics};
     use fret_data::{DataStore, parse_blueprint};

@@ -22,7 +22,7 @@ use winit::window::{
 
 use super::files::FileDrag;
 use super::gpu::gpu_error;
-use super::input::{TouchPositions, TrackpadHandoff, cursor_icon};
+use super::input::{TouchPositions, TrackpadHandoff, cursor_icon, ime_input};
 use super::key::input_modifiers;
 use super::popup::PopupWindow;
 use super::{
@@ -31,8 +31,8 @@ use super::{
 };
 use crate::a11y::{Accessibility, GraftTarget};
 use crate::dock::{
-    HostWindowId, MonitorBounds, PresentationTicket, SurfaceId, WindowGeometry, WindowMode,
-    accessors, records,
+    DockRect, HostWindowId, MonitorBounds, PresentationTicket, SurfaceId, WindowGeometry,
+    WindowMode, accessors, records,
 };
 
 records! {
@@ -356,6 +356,14 @@ impl ImeCache {
             Ime::Preedit(..) | Ime::Commit(_) => self.enabled,
         }
     }
+
+    fn input_event(&mut self, event: Ime, transferring: bool) -> Option<fret_core::InputEvent> {
+        let accepts = self.accepts_event(&event);
+        if accepts && (!transferring || matches!(event, Ime::Commit(_))) {
+            return ime_input(event);
+        }
+        None
+    }
 }
 
 records! {
@@ -588,6 +596,10 @@ impl NativeWindow {
             .hit_point([cursor.x as f32, cursor.y as f32])
     }
 
+    pub(super) fn dock_container(&self) -> DockRect {
+        DockRect::new([0.0; 2], self.coordinates.mapping().logical_size())
+    }
+
     pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) -> bool {
         if self.ui_cursor == icon {
             return false;
@@ -634,6 +646,9 @@ impl NativeWindow {
     }
 
     pub(super) fn update_ime(&mut self, ui: &mut HostedSurface) {
+        if self.transfer_blur {
+            return;
+        }
         self.sync_ime(ui.tree.ime_query(ui.root, &mut ui.text));
     }
 
@@ -641,8 +656,12 @@ impl NativeWindow {
         self.sync_ime(None);
     }
 
-    pub(super) fn accepts_ime_event(&mut self, event: &Ime) -> bool {
-        self.ime.accepts_event(event)
+    pub(super) fn ime_event(
+        &mut self,
+        event: Ime,
+        transferring: bool,
+    ) -> Option<fret_core::InputEvent> {
+        self.ime.input_event(event, transferring)
     }
 
     pub(super) fn invalidate_ime_area(&mut self) -> bool {

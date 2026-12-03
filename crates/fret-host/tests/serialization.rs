@@ -118,7 +118,7 @@ fn workspace_json_restores_committed_splits_tabs_and_window_geometry_with_fresh_
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&json).unwrap(),
         serde_json::json!({
-            "schema_version": 1,
+            "schema_version": WORKSPACE_LAYOUT_SCHEMA_VERSION,
             "windows": [
                 {"mode": "windowed", "size": [1280, 720], "position": [-1000, 60], "active": "inspector", "layout": {
                     "kind": "split", "axis": "horizontal", "ratio": 0.625,
@@ -180,13 +180,16 @@ fn workspace_json_restores_committed_splits_tabs_and_window_geometry_with_fresh_
 
 #[test]
 fn future_workspace_version_is_a_typed_restore_error() {
-    let future: SavedWorkspaceLayout =
-        serde_json::from_str(r#"{"schema_version":2,"windows":[]}"#).unwrap();
+    let version = WORKSPACE_LAYOUT_SCHEMA_VERSION + 1;
+    let future: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
+        "schema_version": version, "windows": []
+    }))
+    .unwrap();
     let mut dock = Dockspace::default();
     assert_eq!(
         dock.restore(&future, |_| None, &[]),
         Err(WorkspaceLayoutError::UnsupportedVersion {
-            found: 2,
+            found: version,
             supported: WORKSPACE_LAYOUT_SCHEMA_VERSION,
         })
     );

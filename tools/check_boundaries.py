@@ -19,6 +19,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": set(),
     "fret-core": {"fret-render"},
     "fret-data": {"fret-core", "fret-render"},
+    "fret-dock": set(),
     "fret-base": {"fret-core", "fret-data", "fret-render"},
     "fret-wgpu": {"fret-render"},
     "fret-widgets": {"fret-core", "fret-data", "fret-render"},
@@ -27,6 +28,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "fret-a11y",
         "fret-core",
         "fret-data",
+        "fret-dock",
         "fret-render",
         "fret-wgpu",
         "fret-widgets",
@@ -39,6 +41,7 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-core": {"wgpu", "winit", "accesskit", "kdl"} | PROC_MACRO_DEPS,
     "fret-data": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
+    "fret-dock": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-base": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-widgets": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
@@ -49,6 +52,7 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 ALLOWED_EXTERNAL_DEPS = {
     "fret-a11y": {"accesskit"},
     "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str"},
+    "fret-dock": {"serde", "thiserror"},
 }
 
 MAX_WGSL_FILES = 5

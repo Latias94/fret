@@ -14,7 +14,7 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
-use super::super::input::{cancel_intercepted_key_chord, ime_input, mouse_button, surface_input};
+use super::super::input::{cancel_intercepted_key_chord, mouse_button, surface_input};
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
 use super::super::{HostApp, HostEnvironment, HostError, HostedSurface, LockOwner, NativeKey};
@@ -983,21 +983,28 @@ impl<A: HostApp> Driver<A> {
             window.trackpad.reset();
             window.files.leave();
             window.set_lock(LockOwner::None);
-            window.disable_ime();
-            if let Some((surface, ui)) = window.active_surface(&mut self.session.surfaces)
-                && self.session.dock.transferring_from(id, surface)
+            if window
+                .active
+                .is_some_and(|surface| self.session.dock.transferring_from(id, surface))
             {
                 // Showing a staged destination can take focus away before its frame is accepted.
                 window.transfer_blur = true;
-                ui.pause_for_window_transfer();
                 self.actions(event_loop, id, None, InputResponse::default());
                 return;
             }
+            window.disable_ime();
         } else {
             window.transfer_blur = false;
+            let previous = self.session.dock.active_document_context();
+            if let Some(surface) = window.active {
+                self.session.dock.activate(id, surface);
+            }
             if !dragging && let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {
                 ui.tree
                     .set_input_modifiers(input_modifiers(window.modifiers));
+            }
+            if self.session.dock.active_document_context() != previous {
+                self.publish_document_context();
             }
         }
         self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
@@ -1103,6 +1110,7 @@ impl<A: HostApp> Driver<A> {
                 if size.width == 0 || size.height == 0 {
                     self.cancel_presentation(event_loop, id);
                 } else {
+                    self.sync_dock_container(id);
                     self.sync_environment(id, None);
                 }
             }
@@ -1117,6 +1125,7 @@ impl<A: HostApp> Driver<A> {
                     .filter(|gpu| !gpu.errors.is_lost())
                     .map(|gpu| gpu.device.limits().max_texture_dimension_2d);
                 window.scale_factor_changed(scale_factor, inner_size_writer, limit);
+                self.sync_dock_container(id);
                 self.sync_environment(id, None);
                 self.sync_popups(event_loop, id);
             }
@@ -1203,6 +1212,7 @@ impl<A: HostApp> Driver<A> {
                     },
                 );
                 self.leave_drag_window(event_loop, id);
+                self.refresh_floating_hover();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let input = mouse_button(button, state);
@@ -1327,20 +1337,17 @@ impl<A: HostApp> Driver<A> {
                 key.dispatch(|event| self.dispatch(event_loop, id, event));
             }
             WindowEvent::Ime(ime) => {
-                let accepts = window.accepts_ime_event(&ime);
                 let transferring = window
                     .active
                     .is_some_and(|surface| self.session.dock.transferring_from(id, surface));
-                if transferring {
-                    return;
-                }
-                if matches!(ime, Ime::Enabled) {
+                let enabled = matches!(ime, Ime::Enabled);
+                if let Some(event) = window.ime_event(ime, transferring) {
+                    self.dispatch(event_loop, id, event);
+                } else if enabled {
                     // Wayland can activate text input after the first cursor area was sent.
                     if let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {
                         window.update_ime(ui);
                     }
-                } else if accepts && let Some(event) = ime_input(ime) {
-                    self.dispatch(event_loop, id, event);
                 }
             }
             _ => {}

@@ -1,6 +1,6 @@
 use super::{
-    ActiveDrag, Drag, HostApp, HostWindowId, HostedSurface, Mouse, MouseDrag, PointerButton,
-    PointerId, SurfaceId, Surfaces, has_active_overlay,
+    ActiveDrag, Drag, FloatingDropHit, HostApp, HostWindowId, HostedSurface, Mouse, MouseDrag,
+    PointerButton, PointerId, SurfaceId, Surfaces, has_active_overlay,
 };
 use crate::dock::{Dockspace, PresentationOutcome, PresentationReceipt};
 use crate::session::driver::suspend_surface;
@@ -254,6 +254,122 @@ fn expired_floating_drag_is_rejected_before_staging_a_presentation() {
 }
 
 #[test]
+fn floating_drag_preview_and_release_share_dock_guides_and_recheck_clearance() {
+    use crate::dock::{
+        DockEdge, DockPlacement, DockRect, DropTarget, PointerClearance, PointerPassthroughAck,
+        WorkspaceLayout,
+    };
+
+    let primary = HostWindowId::PRIMARY;
+    let right_panel = SurfaceId(3);
+    let container = DockRect::new([0.0; 2], [800.0, 600.0]);
+    for (point, expected, obstructed) in [
+        ([200.0, 300.0], DropTarget::CenterTab, false),
+        ([360.0, 300.0], DropTarget::Split(DockEdge::Right), false),
+        ([20.0, 300.0], DropTarget::OuterEdge(DockEdge::Left), false),
+        ([200.0, 300.0], DropTarget::CenterTab, true),
+    ] {
+        let (origin, session) = floating_session();
+        let mut surfaces = Surfaces::from([
+            (ORIGIN, (origin, KeepLifecycle::Keep)),
+            (RECEIVER, (surface(), KeepLifecycle::Keep)),
+            (right_panel, (surface(), KeepLifecycle::Keep)),
+        ]);
+        let mut mouse = MouseDrag {
+            active: Some(ActiveDrag {
+                window: CHILD,
+                surface: ORIGIN,
+                state: Drag::Floating(session),
+            }),
+            ..Default::default()
+        };
+        let mut dock = Dockspace::default();
+        assert!(dock.register(RECEIVER, primary));
+        let split = dock
+            .begin_presentation_at(
+                right_panel,
+                primary,
+                DockPlacement::Split {
+                    anchor: RECEIVER,
+                    edge: DockEdge::Right,
+                    ratio: 0.5,
+                },
+            )
+            .unwrap();
+        dock.acknowledge(split, PresentationReceipt::Presented(primary))
+            .unwrap();
+        let tear_out = dock.begin_presentation(ORIGIN, CHILD).unwrap();
+        dock.acknowledge(tear_out, PresentationReceipt::Presented(CHILD))
+            .unwrap();
+        assert!(dock.begin_drag(ORIGIN));
+        let effect = dock.set_pointer_passthrough(CHILD, true).unwrap();
+        assert!(dock.acknowledge_pointer_passthrough(effect, PointerPassthroughAck::Applied));
+
+        let hit = |dock: &Dockspace, point| {
+            FloatingDropHit::new(
+                dock,
+                primary,
+                container,
+                point,
+                container,
+                PointerClearance::Unobstructed,
+                Some(right_panel),
+            )
+            .unwrap()
+        };
+        hit(&dock, [200.0, 300.0]).hover(&mut dock);
+        let first = *dock.drag_session().unwrap().ghost();
+        assert_eq!(first.target, Some(DropTarget::CenterTab));
+        assert!(first.visible);
+        let mut hit = hit(&dock, point);
+        hit.hover(&mut dock);
+        let ghost = dock.drag_session().unwrap().ghost();
+        assert_eq!(ghost.generation, first.generation);
+        assert_eq!(ghost.target, Some(expected));
+        assert_eq!(dock.window(ORIGIN), Some(CHILD));
+        if obstructed {
+            hit.clearance = PointerClearance::Obstructed;
+        }
+        let ticket = mouse.stage_floating_drop(&mut dock, &mut surfaces, CHILD, ORIGIN, hit);
+        assert!(dock.drag_session().is_none());
+        assert_eq!(dock.window(ORIGIN), Some(CHILD));
+        if obstructed {
+            assert!(ticket.is_none());
+            assert!(mouse.docking.is_empty());
+            continue;
+        }
+        let ticket = ticket.unwrap();
+        assert!(matches!(
+            mouse.settle_dock(&mut dock, ticket, true),
+            Some((PresentationOutcome::Presented { .. }, _))
+        ));
+        let layout = dock.layout(primary).unwrap();
+        let WorkspaceLayout::Split { first, second, .. } = layout else {
+            panic!("existing split must survive")
+        };
+        let panes = |layout: &WorkspaceLayout| layout.surfaces().collect::<Vec<_>>();
+        match expected {
+            DropTarget::CenterTab => {
+                assert!(
+                    matches!(first.as_ref(), WorkspaceLayout::Tabs { surfaces, active: Some(ORIGIN) } if surfaces == &[RECEIVER, ORIGIN])
+                );
+                assert_eq!(panes(second), [right_panel]);
+            }
+            DropTarget::Split(_) => {
+                assert!(matches!(first.as_ref(), WorkspaceLayout::Split { .. }));
+                assert_eq!(panes(first), [RECEIVER, ORIGIN]);
+                assert_eq!(panes(second), [right_panel]);
+            }
+            DropTarget::OuterEdge(_) => {
+                assert_eq!(panes(first), [ORIGIN]);
+                assert_eq!(panes(second), [RECEIVER, right_panel]);
+            }
+            DropTarget::Float => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
     use fret_core::semantics::SemanticsFlags;
 
@@ -290,7 +406,7 @@ fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
         }
         let expired = source_expires || target_expires;
         assert_eq!(mouse.expired_dock(ticket), expired);
-        let presented = mouse.settle_dock(&mut dock, ticket, true).unwrap();
+        let (presented, handoffs) = mouse.settle_dock(&mut dock, ticket, true).unwrap();
         assert!(mouse.docking.is_empty());
         assert_eq!(
             dock.window(ORIGIN),
@@ -298,6 +414,7 @@ fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
         );
         if expired {
             assert_eq!(presented, PresentationOutcome::Dropped);
+            assert!(handoffs.is_empty());
             assert_eq!(dock.surfaces(primary).collect::<Vec<_>>(), [RECEIVER]);
             assert_eq!(dock.active_surface(CHILD), Some(ORIGIN));
             assert!(matches!(
@@ -307,6 +424,7 @@ fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
             assert!(dock.begin_presentation(ORIGIN, primary).is_some());
         } else {
             assert!(matches!(presented, PresentationOutcome::Presented { .. }));
+            assert_eq!(handoffs[0].surface, ORIGIN);
             assert!(matches!(
                 origin.tree.drain_actions().next(),
                 Some(UiAction::DragEnd { .. })

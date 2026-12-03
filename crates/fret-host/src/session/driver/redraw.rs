@@ -17,7 +17,7 @@ use super::super::{
 use super::Driver;
 use super::drag::{ActiveDrag, Drag};
 use super::input::redraw_after_input;
-use crate::dock::{HostWindowId, PresentationOutcome, RetirementTicket, SurfaceId};
+use crate::dock::{HandoffPolicy, HostWindowId, PresentationOutcome, RetirementTicket, SurfaceId};
 
 fn validate_submission(
     errors: &DeviceErrorState,
@@ -120,11 +120,12 @@ impl<A: HostApp> Driver<A> {
                 .drag
                 .settle_dock(&mut self.session.dock, ticket, true)
         });
-        if ticket.is_some() && !matches!(moved, Some(PresentationOutcome::Presented { .. })) {
+        if ticket.is_some() && !matches!(moved, Some((PresentationOutcome::Presented { .. }, _))) {
             self.discard_frame(event_loop, id, surface);
             return false;
         }
         self.session.dock.activate(id, surface);
+        self.publish_document_context();
         if self.session.windows[&id].active != Some(surface) {
             self.session.clear_drag(event_loop, Some(id));
         }
@@ -137,23 +138,25 @@ impl<A: HostApp> Driver<A> {
             .show(Some(surface), &mut self.session.surfaces, now);
         let mut sources = Vec::new();
         let mut transferred = Vec::new();
-        if let Some(PresentationOutcome::Presented { bindings, .. }) = moved {
-            for binding in bindings {
-                let Some(source) = binding.source.filter(|source| *source != id) else {
+        if let Some((PresentationOutcome::Presented { .. }, handoffs)) = moved {
+            for handoff in handoffs {
+                if handoff.policy == HandoffPolicy::KeepComposition {
                     continue;
-                };
+                }
+                let source = handoff.source;
+                let moving = handoff.surface;
                 let host = &mut self.session;
                 let retained_drag = if host.drag.attached_to(source)
                     && host.drag.is_transferable()
                     && host
                         .windows
                         .get(&source)
-                        .is_some_and(|window| window.active == Some(binding.surface))
+                        .is_some_and(|window| window.active == Some(moving))
                 {
                     let window = &host.windows[&source];
                     let point = window.cursor.and_then(|cursor| window.point(cursor));
                     point.and_then(|point| {
-                        let (ui, _) = host.surfaces.get_mut(&binding.surface)?;
+                        let (ui, _) = host.surfaces.get_mut(&moving)?;
                         Some((ui.tree.take_drag_session()?, point))
                     })
                 } else {
@@ -162,11 +165,11 @@ impl<A: HostApp> Driver<A> {
                 if host
                     .windows
                     .get(&source)
-                    .is_some_and(|window| window.active == Some(binding.surface))
+                    .is_some_and(|window| window.active == Some(moving))
                 {
-                    if binding.surface != surface
+                    if moving != surface
                         || host.drag.attached_to(source) && retained_drag.is_none()
-                        || !host.drag.rebind(source, id, binding.surface)
+                        || !host.drag.rebind(source, id, moving)
                     {
                         host.clear_drag(event_loop, Some(source));
                     }
@@ -176,7 +179,7 @@ impl<A: HostApp> Driver<A> {
                     window.pending = None;
                     sources.push(source);
                 }
-                transferred.push((binding.surface, retained_drag));
+                transferred.push((moving, retained_drag));
             }
         }
         let mut commands = Vec::new();
@@ -274,7 +277,7 @@ impl<A: HostApp> Driver<A> {
             host.retire(event_loop, id);
         }
         if let Some(source) = blurred_source {
-            self.focus_changed(event_loop, source, false);
+            self.sync_window_input(event_loop, source);
         }
     }
 

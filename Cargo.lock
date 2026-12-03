@@ -1191,6 +1191,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-dock"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fret-grid"
 version = "0.2.0"
 dependencies = [
@@ -1213,6 +1222,7 @@ dependencies = [
  "fret-a11y",
  "fret-core",
  "fret-data",
+ "fret-dock",
  "fret-grid",
  "fret-render",
  "fret-table",
@@ -1226,7 +1236,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png",
  "pollster",
- "serde",
  "serde_json",
  "sys-locale",
  "tempfile",

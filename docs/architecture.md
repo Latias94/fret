@@ -2,7 +2,7 @@
 
 Fret is a pure-Rust, hostless, data-driven retained UI framework designed to run identically inside
 a `wgpu` game/3D engine render pass (desktop & WASM/WebGPU) and as a zero-copy multi-viewport
-desktop editor (`fret-host` + `dockspace`).
+desktop editor (`fret-host` + `fret-dock`).
 
 ## Pipeline Overview
 
@@ -21,7 +21,7 @@ flowchart LR
 
 ### 1. Hostless `wgpu` Embedding & Multi-Window Sharing ([ADR-0001](./adr/0001-hostless-topology-and-budgets.md), [ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md))
 - **Embedded mode**. Callers feed `InputEvent`s and `dt` into `fret-core`, call `DataStore::flush`, extract into a capacity-retaining `DrawList`, prepare a per-surface `UiPassState`, and record UI directly into an existing `wgpu::RenderPass` (including MSAA and HDR targets). Applications can use `fret-a11y` with their own platform adapter.
-- **Standalone / editor mode**: Optional `fret-host` layers `winit` multi-window hosting, `dockspace` atomic tear-out docking, incremental `accesskit`, and `.fret` file watching on top of the exact same core and shared `WgpuUiRenderer`.
+- **Standalone / editor mode**: Optional `fret-host` layers `winit` multi-window hosting, `fret-dock` atomic tear-out docking, incremental `accesskit`, and `.fret` file watching on top of the exact same core and shared `WgpuUiRenderer`. Embedded hosts can use `fret-dock` directly and supply their own chrome, hit testing, and presentation receipts.
 
 ### 2. Three First-Class `UiSurface` Modes ([ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md))
 1. **ScreenOverlay**: Orthographic pixel-aligned HUD/editor overlay (`0..width`, `0..height`).

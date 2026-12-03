@@ -16,7 +16,7 @@ use super::window::NativeWindow;
 use super::{
     HostApp, HostEnvironment, HostError, HostedSurface, SurfaceCoordinates, restore_surface,
 };
-use crate::dock::{DockPlacement, HostWindowId, SurfaceId};
+use crate::dock::{DockPlacement, HostWindowId, SurfaceId, SurfaceRole};
 
 /// Presents an application-supplied popup surface in a borderless native window.
 /// It closes when its owner minimizes or focus leaves the owner and its popups.
@@ -174,6 +174,7 @@ impl<A: HostApp> Driver<A> {
                 request.surface,
                 id,
                 DockPlacement::Tab,
+                Some(SurfaceRole::Utility),
                 Some((
                     popup_attributes(
                         frame,

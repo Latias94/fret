@@ -57,9 +57,10 @@ use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
-    CloseDecision, ClosePlan, DockPlacement, Dockspace, HostWindowId, MonitorBounds,
-    PointerClearance, RetirementTicket, SavedWorkspaceLayout, SplitBranch, SurfaceId,
-    WindowGeometry, WorkspaceLayout, WorkspaceLayoutError, accessors, records,
+    ActiveDocumentPane, CloseDecision, ClosePlan, DockPlacement, Dockspace, HostWindowId,
+    MonitorBounds, PointerClearance, RetirementTicket, SavedWorkspaceLayout, SplitBranch,
+    SurfaceId, SurfaceRole, WindowGeometry, WorkspaceLayout, WorkspaceLayoutError, accessors,
+    records,
 };
 
 records! {
@@ -345,13 +346,9 @@ impl HostedSurface {
     }
 
     fn suspend_for_transfer(&mut self) {
-        self.pause_for_window_transfer();
-        self.tree_id = TreeId(uuid::Uuid::new_v4());
-    }
-
-    fn pause_for_window_transfer(&mut self) {
         self.widgets
             .suspend_for_window_transfer(&mut self.tree, self.root);
+        self.tree_id = TreeId(uuid::Uuid::new_v4());
     }
 
     accessors! {
@@ -563,6 +560,10 @@ pub trait HostApp {
         fn on_close(&mut self, _plan: &ClosePlan, _reason: CloseReason) -> CloseDecision = CloseDecision::Allow;
         /// Receives the committed ordered layout after docking or resizing a split.
         fn dock_layout(&mut self, _window: HostWindowId, _layout: &WorkspaceLayout) -> () = ();
+        /// Classifies application surfaces when they first enter or are restored into the workspace.
+        fn surface_role(&self, _surface: SurfaceId) -> SurfaceRole = SurfaceRole::Document;
+        /// Supplies the committed document fallback for command contexts, including detached tools.
+        fn active_document_context(&mut self, _document: Option<ActiveDocumentPane>) -> () = ();
         /// Supplies a stable key for a persistent panel when capturing the workspace.
         fn workspace_panel_key(&self, _surface: SurfaceId) -> Option<&str> = None;
         /// Receives the snapshot requested by [`HostCommand::SnapshotWorkspace`].
@@ -616,6 +617,11 @@ accessors! {
 }
 
 impl HostSession {
+    /// Returns the most recently active committed document, excluding utility surfaces.
+    pub fn active_document_context(&self) -> Option<ActiveDocumentPane> {
+        self.dock.active_document_context()
+    }
+
     /// Accesses the shared clipboard before handing the session to the native event loop.
     pub fn clipboard(&mut self) -> &mut ClipboardService {
         &mut self.clipboard
