@@ -23,9 +23,15 @@ flush settles shared computed paths and drains bindings for its target tree;
 a mount flush drains bindings only for that mount.
 
 Route host-bound edits as actions for host settlement; UI-local writes update
-their declared local paths. Snapshot initialized public source values, and apply
-compatible values on hydration through ordinary change notifications. See
-[Core Contracts](../contracts.md) for write permissions and snapshot scope.
+their declared local paths. For bound controls, store observations and host
+receipts share revision ordering: a late receipt settles its matching edit while
+the latest observed value retains precedence. Compatible local ports preserve
+edited values and refresh authored defaults while pristine. See
+[ADR-0011](0011-host-settled-edits.md) for edit settlement.
+
+Snapshot initialized public source values, and apply compatible values on
+hydration through ordinary change notifications. See [Core Contracts](../contracts.md)
+for write permissions and snapshot scope.
 
 ## Consequences & Trade-offs
 

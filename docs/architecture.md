@@ -41,8 +41,8 @@ The host supplies frame time, input, and platform services, and settles domain e
 | Hostless kernel | [`fret-render`](../crates/fret-render) | Backend-neutral `DrawList`, `UiSurface`, `DamageRegion`, and texture/material ABI. | [ADR-0021](adr/0021-shared-drawlist.md) |
 | Hostless kernel | [`fret-core`](../crates/fret-core) | Retained SoA `UiTree`, incremental layout and text, hit testing, motion, input, and semantics. | [ADR-0015](adr/0015-incremental-layout.md), [ADR-0016](adr/0016-retained-text-editing.md), [ADR-0018](adr/0018-unified-input-routing.md) |
 | Hostless kernel | [`fret-data`](../crates/fret-data) | KDL v2 `.fret` compiler and reconciler, reactive `DataStore`, lexical theming, l10n, and sandboxed patches. | [ADR-0003](adr/0003-fret-source-model.md), [ADR-0005](adr/0005-keyed-reconciliation.md), [ADR-0006](adr/0006-reactive-state.md) |
-| Headless controls | [`fret-base`](../crates/fret-base) | `BaseRuntime`, `CONTROL_TAGS`, skin-agnostic control protocols, and collection virtualization. | [ADR-0012](adr/0012-skin-agnostic-controls.md), [ADR-0014](adr/0014-keyed-virtualization.md) |
-| Workbench | [`fret-dock`](../crates/fret-dock) | Docking graph and viewport presentation protocol (scheduled to migrate to `dockspace` in Plan 14a). | [ADR-0002](adr/0002-capability-placement.md) |
+| Headless controls | [`fret-base`](../crates/fret-base) | `BaseRuntime`, `ControlSpec` and `CONTROL_TAGS`, public controller authoring interfaces, and collection virtualization. | [ADR-0012](adr/0012-skin-agnostic-controls.md), [ADR-0014](adr/0014-keyed-virtualization.md) |
+| Workbench | [`fret-dock`](../crates/fret-dock) | Docking graph and viewport presentation protocol. | [ADR-0002](adr/0002-capability-placement.md) |
 | Workbench | [`fret-canvas`](../crates/fret-canvas) | Hostless 2D vector painting, feathered stroke meshes, curves, hit-testing, and viewport navigation. | [ADR-0002](adr/0002-capability-placement.md) |
 | Workbench | [`fret-inspector`](../crates/fret-inspector) | Reflection-driven field editing, multi-selection, color controls, and host edit transactions. | [ADR-0011](adr/0011-host-settled-edits.md) |
 | Workbench | [`fret-devtools`](../crates/fret-devtools) | On-demand element, cascade, store, event, and frame inspection. | [ADR-0017](adr/0017-semantic-projection.md) |
@@ -69,7 +69,16 @@ Shared device resources (`WgpuUiRenderer`) stay separate from per-surface frame 
 
 ## Retained State, Interaction, and Verification
 
-- **State and styling**: `DataStore` resolves host, local, and token bindings through static dependency graphs; selectors match one node with explicit instance-scoped visual projections; compatible hot reloads reconcile in place. [ADR-0004](adr/0004-single-node-cascade.md) | [ADR-0005](adr/0005-keyed-reconciliation.md) | [ADR-0006](adr/0006-reactive-state.md) | [ADR-0007](adr/0007-lexical-themes.md)
-- **Controls and lifecycle**: Headless controllers bind skins through semantic parts; closing retires input and semantics immediately while preserving exit visuals; virtualized pools decouple item identity from reused slots. [ADR-0012](adr/0012-skin-agnostic-controls.md) | [ADR-0013](adr/0013-retained-lifecycle.md) | [ADR-0014](adr/0014-keyed-virtualization.md)
-- **Input and commands**: Retained ownership governs pointer capture, 3D picking, IME key ownership, logical layers, and snapshot-validated scoped commands. [ADR-0018](adr/0018-unified-input-routing.md) | [ADR-0019](adr/0019-scoped-commands.md) | [ADR-0020](adr/0020-data-driven-motion.md)
-- **Enforcement**: The workspace forbids `unsafe` code and enforces unidirectional dependency edges and `BUILTIN_WGSL_MANIFEST` mechanically via [check_boundaries.py](../tools/check_boundaries.py).
+- **State and styling**: `DataStore` resolves host, local, and token bindings through static dependency graphs. Selectors match one node; instance-scoped `visual-from` supplies read-only visual state. Compatible hot reloads reconcile in place. [ADR-0004](adr/0004-single-node-cascade.md) | [ADR-0005](adr/0005-keyed-reconciliation.md) | [ADR-0006](adr/0006-reactive-state.md) | [ADR-0007](adr/0007-lexical-themes.md)
+- **Controls and lifecycle**: Headless controllers bind skins through semantic parts and route value proposals to the winning port. Presence retires input and semantics at close while preserving exit visuals. Virtualized pools decouple item identity from reused slots. [ADR-0011](adr/0011-host-settled-edits.md) | [ADR-0012](adr/0012-skin-agnostic-controls.md) | [ADR-0013](adr/0013-retained-lifecycle.md) | [ADR-0014](adr/0014-keyed-virtualization.md)
+- **Input and commands**: Retained ownership governs pointer capture, 3D picking, IME key ownership, and per-seat focus. `LayerStack` tracks logical overlay ancestry and opening identity for dismissal and scoped commands. [ADR-0018](adr/0018-unified-input-routing.md) | [ADR-0019](adr/0019-scoped-commands.md) | [ADR-0020](adr/0020-data-driven-motion.md)
+- **Enforcement**: Safe Rust, unidirectional dependency edges, and `BUILTIN_WGSL_MANIFEST` are checked mechanically by [check_boundaries.py](../tools/check_boundaries.py).
+
+Control verification spans forms and ranges; collections and selection; overlays and feedback;
+menus and toolbars; disclosure and choice groups; and virtual trees, tables, and grids.
+L1 exercises interaction across structurally independent skins. L2 applies incremental
+updates to a live `accesskit_consumer::Tree` and inspects the resulting state and focus.
+L3 replays shrinkable `UiOp` or family-specific sequences against stateful invariants.
+The shared stateful harness uses `ddmin` to reduce a replay while preserving its failure
+signature. Family suites exercise these checks through a mix of dual-skin fixtures and
+focused controller or geometry tests.

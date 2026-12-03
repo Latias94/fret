@@ -12,14 +12,24 @@
 ## Decision Outcome
 
 Identify collection items by stable logical keys and use reusable retained slots
-to present the active window. Preserve local row state for keys that survive a
-window update. When a slot is reassigned, reset its template-local state and
-controller sessions and project the new occupant into the reused nodes.
+to present the active window. Base supplies the shared primitives in
+[`virtual_axis.rs`](../../crates/fret-base/src/virtual_axis.rs). `VirtualAxis`
+merges visible bands, overscan, and pins within the slot budget and appends
+variable-height bands incrementally. `ReadingAnchor` preserves a keyed reading
+position across geometry changes. Table and Grid pin active editor cells;
+`TreeView` pins a row during rename.
 
-Tie deferred work to the slot occupancy that produced it. Capture a generation
-with the intent and validate it against the current live occupancy immediately
-before routing or applying the work. Parking or reassigning a slot retires the
-previous occupancy and its interaction state.
+`NodePool` can refresh a surviving key's projection while retaining its slot
+generation and semantic identity. Template row pools preserve local state for
+surviving keys and reset it and its controller sessions on reassignment. Parking
+or reassigning a slot retires its occupancy and interaction state. Deferred work
+carries the occupancy generation, so a Grid cell that leaves and then returns
+under the same key receives a distinct lease.
+
+Resolve virtual focus in two phases: request a logical key for a seat and reveal
+it, then focus or publish the active descendant after its current slot has been
+bound and laid out. A superseding request, focus ownership change, or surface
+presentation change cancels stale work for the affected seat.
 
 Rotate the subtree's external accessibility identity when its slot leaves the
 window. Consumers see the old row retire and the next occupant appear as a

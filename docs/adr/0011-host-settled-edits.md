@@ -18,6 +18,19 @@ Validate the whole block before publishing UI-local changes, then forward host
 intents. Give each bound property one effective write owner, and drive UI changes
 that depend on approval from host-owned state.
 
+For headless controls, `ControlledPort` routes data-only edit proposals through
+the winning value port. `ChangeSource` identifies the input device or origin;
+`ChangeReason` identifies the cause, such as typing, IME commit, Escape, or
+capture loss. A late receipt retires its matching edit while accepted state
+follows the latest accepted or observed revision. `Field` resolves async
+validation only for the current `ValidationKey`, which identifies the control,
+binding generation, and validation generation.
+
+Controlled `Tabs` submits a replacement selection through the value transaction
+when the selected tab retires. `RadioGroup` and `ToggleGroup` commit selection
+gestures through the same write path; roving focus repair and `ToggleGroup`'s
+local selection normalization are separate from host settlement.
+
 The host settles domain edits against stable targets and groups continuous edits
 by gesture, seat, and surface. For reflected edits, a host-provided transaction
 sink applies the edit atomically and returns canonical values or a structured
@@ -26,8 +39,9 @@ domain changes.
 
 Treat visual masking and data privacy separately. Trusted Rust code can read a
 secret draft for submission; public projections and submit intents redact the
-secret value. See [Core Contracts](../contracts.md) for publication, settlement,
-and privacy guarantees.
+secret value. See [ADR-0012](0012-skin-agnostic-controls.md) for the controller
+protocol and [Core Contracts](../contracts.md) for publication, settlement, and
+privacy guarantees.
 
 ## Consequences & Trade-offs
 

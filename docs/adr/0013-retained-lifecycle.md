@@ -12,14 +12,21 @@
 
 ## Decision Outcome
 
-Separate the interactive lifetime of a retained instance from its visual
-lifetime. At retirement, the tree withdraws input and semantic eligibility,
-releases affected capture, and reconciles focus with the remaining live scope.
-An exiting modal releases its input shield at the same boundary.
+Use one Presence lifecycle for conditional branches, declarative layers, and
+headless overlays: a retained instance enters, stays open, and exits. At exit
+start, the tree withdraws input and semantic eligibility, releases affected
+capture, and reconciles focus with the remaining live scope. An exiting modal
+releases its input shield at the same boundary.
 
-When exit motion applies, preserve the outgoing presentation for paint and
-reclaim it when the exit finishes. For mounted controls, distinguish a session
-reset from removal: cancel affected sessions before rebinding and release
+Settle structural and open-state changes before applying ordinary payload
+bindings, so a close and payload clear in the same batch preserve the last
+valid presentation on the first exit frame. Retain paint while exit motion runs.
+Reopening during exit resumes from the active sample; `transition_epoch` ties
+completion to the current exit. Popup motion uses the resolved placement pivot,
+including after a flip. Normal retirement retains eligible exit visuals; forced
+unmount terminates the branch and its logical descendants immediately.
+
+For mounted controls, cancel reset sessions before rebinding and release
 controller state when its owning instance is removed.
 
 Publish lifecycle changes for incremental consumers. A consumer that falls behind

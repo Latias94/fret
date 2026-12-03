@@ -24,7 +24,8 @@ that provides it. Domain-bound values agree with the route and one another. Expl
 shared fallback values can represent workspace-wide context.
 
 Layers inherit their opening context for display and capture a selection snapshot for
-execution, tied to the presentation's identity. Evaluation and execution share argument
+execution, tied to the current `LayerStack` opening generation. This applies to the
+logical layer chain as well as standalone overlays. Evaluation and execution share argument
 resolution and availability rules. Before dispatch, recheck route and focus identity,
 fallback lifetimes, domain consistency, and host authorization. A closing selection
 also validates post-close eligibility before dismissal, focus restoration, or enqueue.

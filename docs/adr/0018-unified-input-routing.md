@@ -18,11 +18,24 @@ or cancellation. Captured motion on a world panel projects onto its plane.
 
 `UiTree` dispatches within the presenting root in surface-local coordinates. Picking
 uses node eligibility, pointer filters, and the active logical layers. Each seat owns
-its focus and navigation state. Active IME preedit takes priority over shortcuts.
+its focus and navigation state. Core and Base share hover eligibility, with input
+origin and pen identity retained through routing. IME composition owns its confirm
+and cancel keys, including when the host delivers a commit before the key event.
+
+`LayerStack` tracks logical ancestry across overlay kinds. Opening generations
+scope dismissal and deferred input to a single presentation. Descendant hover and
+focus hold `active_descendant_lock` up the chain, and the open-child count drives
+`data-nested-open`. Mouse dismissal uses an intentional press and release outside
+the protected chain by default; touch uses press-time dismissal. Trigger, descendant,
+and exempt regions remain part of the hit policy. Wheel dismissal is opt-in, and
+safe-corridor hover tracking leaves wheel events available to scroll targets.
 
 Controllers hold capture while their interaction remains eligible and cancel it when
 that eligibility ends. Modal dismissal takes effect on acceptance, with the initiating
-gesture consumed through release. Focus restoration uses a still-eligible return target.
+gesture consumed through release. Focus restoration follows the seat's eligible
+return targets from explicit target and opener through logical item, nearby item,
+and parent scope. Virtual collections reveal a key before completing focus on
+its realized slot.
 
 Deferred host drops carry a destination receipt checked against the receiving tree.
 The host drains sensory `UiCue`s separately from application `UiAction`s. Routing and

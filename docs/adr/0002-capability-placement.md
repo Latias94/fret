@@ -11,10 +11,21 @@
 
 ## Decision Outcome
 
-Place declarative templates, skins, icons, and tokens in [registries](../../registries/README.md).
-Place shared retained primitives, reusable headless control behavior, and common
-integration facilities in their owning root crates, as mapped in [Architecture](../architecture.md).
-Keep the behavior contract usable across independent skins.
+Place shared capabilities at the layer that owns their state:
+
+- **Core** owns retained visual-state fan-out, Presence, and the logical
+  `LayerStack`. Layer ancestry supplies `data-nested-open` and
+  `active_descendant_lock`; the input router applies device-aware outside-press
+  policies.
+- **Data** compiles `.fret`, binds instance-local `visual-from` endpoints, and
+  shares descriptor validation between authoring tools and mounts.
+- **Base** owns headless controllers and their `ControlSpec` descriptors, the
+  clocked `Typeahead` shared by collections, menus, and `TreeView`, and the
+  reusable `NodePool`, `ReadingAnchor`, and `VirtualAxis` primitives.
+- **Skins** in [registries](../../registries/README.md) supply templates, icons,
+  tokens, and local styles that read controller projections.
+
+[Architecture](../architecture.md) maps these layers to their owning crates.
 
 Use [companion kits](../../kits/README.md) for opt-in capabilities with narrower
 application or dependency needs. Civil-date logic belongs in a companion kit;

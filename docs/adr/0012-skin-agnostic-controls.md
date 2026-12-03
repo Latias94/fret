@@ -14,18 +14,33 @@
 
 A headless controller owns interaction state, focus behavior, and control
 semantics. A skin supplies structure and presentation through the shared `.fret`
-control authoring model. The control descriptor defines semantic parts, their
-required cardinality, and the value ports through which the control edits state.
+control authoring model. Each control or cohesive family has one module that owns
+its behavior and static `ControlSpec`. The descriptor declares parts, cardinality,
+ports, projections, focus ownership, active-descendant targets, keyed parts,
+visual outputs, and parked-input keepalive. `fret-data` validates the shared
+descriptor at compile, mount, and reconciliation time; `fret-tooling` supplies
+the same descriptors to `fret-cli` for `fret check`.
 
-Validate part bindings when mounting or reconciling the skin. Rebind against the
-updated parts and retire sessions whose binding contract changes. Give skins
-read-only visual projections on bound nodes; decorative parts gain visual state
-independently of focus, activation, and accessibility ownership.
+The authoring pattern is `SPEC`, a pure-data `step(state, event, view)`, and
+`project`. `ControlReadView` supplies accepted and displayed values and write
+eligibility. `StepOutput` carries state changes, `EffectOp`s, and an optional
+`EditProposal`. The runtime owns mounting, dispatch, timers, edit settlement,
+and cleanup. External controllers can use the same protocol: `MountedParts`
+queries bound parts and consumes mount deltas, `ControlProjector` applies
+`Projection` values, and `ControlledPort` settles edits. Controllers cancel
+sessions whose binding contract changes before using rebound parts.
 
-Verify applicable L1-L3 behavior against two structurally independent skins:
-L1 exercises multimodal interaction, L2 replays updates into a live AccessKit
-consumer, and L3 checks stateful invariants with shrinkable operation sequences.
-See [Core Contracts](../contracts.md) for runtime interfaces.
+App composes `Field`, `Form`, `ScrollArea`, `Combobox`, `CommandPalette`,
+`Dialog`, `AlertDialog`, `Popover`, and `ContextMenu` around Base controllers.
+Studio uses the same controller model for `CommandPalette`, `MenuBar`,
+`ToolStrip` (toolbar), `InspectorSection` (collapsible), and `ContextMenu`.
+Named slots place caller content, single-node hooks style parts, and read-only
+`visual-from` supplies local visual state where a part needs it.
+
+Verify equivalent behavior across structurally independent skins at the applicable
+L1-L3 levels. See [Architecture](../architecture.md#retained-state-interaction-and-verification)
+for the verification layers and [Core Contracts](../contracts.md) for the public
+interfaces.
 
 ## Consequences & Trade-offs
 

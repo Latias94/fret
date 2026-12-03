@@ -16,9 +16,13 @@ part, attributes, and resolved pseudo-states. Runtime-provided states, such as
 focus-within, are predicates on that node. Index rules and subscriptions so a
 change reaches the nodes and rules that read the changed state.
 
-Controllers publish the visual facts that skins need to declared control or
-semantic-part endpoints. A skin reads those projections through local selector
-predicates. Runtime attribute channels own their entries independently, so
+Controllers publish visual facts on declared control or part endpoints. An
+inline `visual-from` binds selected pseudo-states from a fixed source to a
+fixed target in the same template instance or keyed row. The mount maintains
+the links as instances reconcile, recycle, or unmount. A source state change
+dirties only subscribed targets, and selectors read the projected flags as
+local predicates. Focus, activation, and semantics stay with their designated
+owners. Runtime attribute channels own their entries independently, so
 clearing one channel preserves state supplied by another.
 
 Resolve stylesheet rules by layer, specificity, caller-class precedence, and
