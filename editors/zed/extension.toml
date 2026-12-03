@@ -1,0 +1,17 @@
+id = "fret"
+name = "Fret"
+version = "0.1.0"
+schema_version = 1
+authors = ["Fret contributors"]
+description = "Syntax highlighting and optional language server support for Fret UI files."
+repository = "https://github.com/Latias94/fret"
+
+[grammars.kdl]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-kdl"
+commit = "e8ff98a113e175b84b92ec2096820517c1e10a66"
+
+[language_servers.fret-lsp]
+name = "Fret Language Server"
+languages = ["Fret"]
+opt_in_languages = ["Fret"]
+language_ids = { Fret = "fret" }

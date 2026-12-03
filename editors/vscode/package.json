@@ -1,0 +1,68 @@
+{
+  "name": "fret",
+  "displayName": "Fret",
+  "description": "Syntax highlighting and optional language server support for Fret UI files.",
+  "version": "0.1.0",
+  "publisher": "Latias94",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Latias94/fret.git",
+    "directory": "editors/vscode"
+  },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onLanguage:fret"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The Fret language server runs only in trusted workspaces."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "fret",
+        "aliases": ["Fret", "fret"],
+        "extensions": [".fret"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "fret",
+        "scopeName": "source.fret",
+        "path": "./syntaxes/fret.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Fret",
+      "properties": {
+        "fret.lsp.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Start the Fret language server for .fret files in trusted workspaces. Reload the window after changing this setting."
+        },
+        "fret.lsp.path": {
+          "type": "string",
+          "default": "fret-lsp",
+          "scope": "machine",
+          "description": "Path or command name for the fret-lsp executable."
+        },
+        "fret.lsp.args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "machine",
+          "description": "Arguments passed to fret-lsp."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  }
+}
