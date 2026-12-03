@@ -3,7 +3,7 @@
 - **Priority**: P1, before 1.0. Builds on the shared runtime from Plan 10.
 - **Status**: In Progress ([execution index](README.md#active-sub-tracks))
 - **Owning ADRs**: [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0016](../adr/0016-cross-boundary-tooling-ai-loop-and-open-registries.md)
-- **Crates & Paths**: `crates/fret-data`, `kits/fret-bindgen`, `kits/fret-cli`, `kits/fret-lsp` (new), `registries/`, `editors/`, `llms.txt`, `benches/fret-bench`, `README.md`, `docs/why-fret.md`, `docs/fret-language-spec.md`, `tools/check_boundaries.py`
+- **Crates & Paths**: `crates/fret-data`, `kits/fret-bindgen`, `kits/fret-tooling` (new), `kits/fret-cli`, `kits/fret-lsp` (new), `registries/`, `editors/`, `skills/fret-authoring/SKILL.md`, `docs/ai/AGENTS-snippet.md`, `benches/fret-bench`, `README.md`, `docs/why-fret.md`, `docs/fret-language-spec.md`, `tools/check_boundaries.py`
 
 ---
 
@@ -119,11 +119,11 @@ an output file use `-o` / `--output`, with `--out` as an alias for the same flag
     and verify all candidates and restore the original files if publication fails.
   - `SetLocalState` edits an authored `state` declaration. Preview mock values use a separate
     data input and never become source edits.
-- **Explicit Agent Routing (`SKILL.md` + `AGENTS.md` Templates) & CI-Pinned `llms.txt`**:
-  - Ship repo-root `llms.txt` (`< 300` lines) paired with drop-in **`SKILL.md` & `AGENTS.md` routing templates** (`docs/ai/fret-skill.md`, `docs/ai/AGENTS-snippet.md`) for Claude Code, Codex CLI, Cursor, and Gemini CLI so agents explicitly route to `llms.txt` + CLI tools rather than letting `llms.txt` sit unread.
+- **Single-Authority Agent Skill (`skills/fret-authoring/SKILL.md`) & Drop-In `AGENTS.md` Snippet**:
+  - Maintain ONE canonical, CI-pinned Agent Skill at `skills/fret-authoring/SKILL.md` (`< 300` lines, natively discovered by Claude Code, Codex CLI, Cursor, and Gemini CLI — zero passive standalone `llms.txt` duplication), paired with a tiny (~20-line) drop-in `docs/ai/AGENTS-snippet.md` for downstream repositories to route agents to `SKILL.md` + CLI tools.
   - Include a KDL v2 pitfall card, canonical syntax and O(1) cross-level styling patterns.
-    Keep runnable Game HUD, Studio Inspector, and App Settings snippets in the routing docs.
-  - **Zero-Drift CI Enforcement**: automated tests in `kits/fret-cli/tests/` extract and run `fret check --deny-warnings` + `fret preview --check` on EVERY fenced `.fret` template in `llms.txt`, and verify the embedded enum/property reference matches `fret check --schema-json` (CI fails immediately if compiler and `llms.txt` diverge!).
+    Keep runnable Game HUD, Studio Inspector, and App Settings snippets in `skills/fret-authoring/SKILL.md`.
+  - **Zero-Drift CI Enforcement**: automated tests in `kits/fret-cli/tests/` extract and run `fret check --deny-warnings` + `fret preview --check` on EVERY fenced `.fret` template in `skills/fret-authoring/SKILL.md`, and verify its embedded enum/property reference matches `fret check --schema-json` (CI fails immediately if compiler and `SKILL.md` diverge!).
   - From a downstream checkout, follow the routes to the pinned tool and schema version.
     Exercise one modification through preview and commit or rollback.
 - **Ultra-Thin, Security-Hardened Local `fret mcp` Bridge**:
@@ -166,8 +166,8 @@ else.” [Showcases and trade-offs](../why-fret.md)
 
 - `11a` passes grammar and row-template tests and the bindgen byte, mtime, and contract checks.
 - `11b` passes the deterministic CLI, source transaction, coverage, composed skin, registry,
-  and runtime localization tests above. CI verifies the under-300-line `llms.txt` and its
-  routed snippets. The downstream smoke validates the five MCP operations and workspace scope,
+  and runtime localization tests above. CI verifies the under-300-line `skills/fret-authoring/SKILL.md`
+  and its routed snippets. The downstream smoke validates the five MCP operations and workspace scope,
   and the standalone starter and both empirical baselines have reproduction receipts.
 - `11c` passes in-process LSP tests for diagnostics, quick fixes, completion, hover, navigation,
   references, rename, and formatting, plus the VS Code and Zed launch checks.
