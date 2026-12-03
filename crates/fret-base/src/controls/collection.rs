@@ -25,7 +25,7 @@ use crate::{
     ControlState, DismissAttempt, EditKey, OverlayOpenState, PartCardinality as Count, PartId,
     PartOwner, PortKind, Typeahead,
     controls::Behavior,
-    fuzzy::{FuzzyMatch, fuzzy_match},
+    fuzzy::{FuzzyMatch, fuzzy_is_match, fuzzy_match_aliases},
     projector::{Projection, activatable, activation},
     registry::{CONTENT, INPUT, TRIGGER, project, schema_parts, value_ports},
 };
@@ -37,6 +37,8 @@ const VALUE_LABEL: PartId = PartId("value-label");
 const RESULTS: PartId = PartId("results");
 const SHORTCUT: PartId = PartId("shortcut");
 const DISABLED_REASON: PartId = PartId("disabled-reason");
+const EMPTY: PartId = PartId("empty");
+const CLOSE: PartId = PartId("close");
 
 const STATUS: &[&str] = &[
     "data-state",
@@ -45,6 +47,8 @@ const STATUS: &[&str] = &[
     "data-value",
     "data-query",
     "data-count",
+    "data-empty",
+    "data-open",
 ];
 const ROW_STATUS: &[&str] = &[
     "data-state",
@@ -55,6 +59,8 @@ const ROW_STATUS: &[&str] = &[
     "data-shortcut",
     "data-disabled-reason",
     "data-match-graphemes",
+    "data-member-edge",
+    "data-selected",
 ];
 const OPEN: P = P::OPEN.union(P::INVALID).union(P::READ_ONLY);
 const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
@@ -78,18 +84,29 @@ const LIST_PARTS: [ControlPartSpec; 4] = [
     GROUP_PART,
     LABEL_PART,
 ];
-const SELECT_PARTS: [ControlPartSpec; 6] = [
+const EMPTY_PART: ControlPartSpec = ControlPartSpec::new(EMPTY.0, Count::ZeroOrOne);
+const TRIGGER_PART: ControlPartSpec = ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne);
+const SELECT_PARTS: [ControlPartSpec; 7] = [
     ControlPartSpec::new(TRIGGER.0, Count::One),
     POPUP_PART,
     OPTION_PART,
     GROUP_PART,
     LABEL_PART,
     ControlPartSpec::new(VALUE_LABEL.0, Count::ZeroOrOne),
+    EMPTY_PART,
 ];
-const EDITOR_PARTS: [ControlPartSpec; 5] =
-    [EDITOR_PART, POPUP_PART, OPTION_PART, GROUP_PART, LABEL_PART];
-const PALETTE_PARTS: [ControlPartSpec; 8] = [
-    ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne),
+const EDITOR_PARTS: [ControlPartSpec; 8] = [
+    EDITOR_PART,
+    POPUP_PART,
+    OPTION_PART,
+    GROUP_PART,
+    LABEL_PART,
+    TRIGGER_PART,
+    ControlPartSpec::new(VALUE_LABEL.0, Count::ZeroOrOne),
+    EMPTY_PART,
+];
+const PALETTE_PARTS: [ControlPartSpec; 10] = [
+    TRIGGER_PART,
     POPUP_PART,
     EDITOR_PART,
     OPTION_PART,
@@ -97,6 +114,17 @@ const PALETTE_PARTS: [ControlPartSpec; 8] = [
     ControlPartSpec::new(RESULTS.0, Count::ZeroOrOne),
     ControlPartSpec::new(SHORTCUT.0, Count::ZeroOrMore),
     ControlPartSpec::new(DISABLED_REASON.0, Count::ZeroOrMore),
+    EMPTY_PART,
+    ControlPartSpec::new(CLOSE.0, Count::ZeroOrOne),
+];
+const PALETTE_PROPERTIES: &[PropSpec] = &[
+    PropSpec::new("open", PropType::Bool),
+    PropSpec::new("query", PropType::Text),
+    PropSpec::new("presentation", PropType::Text),
+    PropSpec::new("placement-inset", PropType::Length),
+    PropSpec::new("authored-results", PropType::Bool),
+    PropSpec::new("scrim-color", PropType::Color),
+    PropSpec::new("backdrop-blur", PropType::Length),
 ];
 
 pub(crate) const LISTBOX: ControlSpec = ControlSpec {
@@ -135,7 +163,7 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
-        project(Some(CONTENT), Role::ListBox, P::empty(), &["data-state"]),
+        project(Some(CONTENT), Role::ListBox, OPEN, STATUS),
         OPTION_PROJECTION,
         GROUP_PROJECTION,
     ],
@@ -156,8 +184,9 @@ pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
     parked_input_keepalive: true,
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
+        project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
         project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
-        project(Some(CONTENT), Role::ListBox, P::empty(), &[]),
+        project(Some(CONTENT), Role::ListBox, OPEN, STATUS),
         OPTION_PROJECTION,
         GROUP_PROJECTION,
     ],
@@ -176,7 +205,7 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
     parts: &PALETTE_PARTS,
     ports: &[],
     schema_parts: &schema_parts(PALETTE_PARTS),
-    properties: &[],
+    properties: PALETTE_PROPERTIES,
     focus_owner: Some(INPUT),
     active_descendant_target: Some(OPTION),
     keyed_parts: &[OPTION],
@@ -185,9 +214,9 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::Button, OPEN, STATUS),
-        project(Some(CONTENT), Role::Dialog, P::empty(), &[]),
+        project(Some(CONTENT), Role::Auto, OPEN, STATUS),
         project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
-        project(Some(RESULTS), Role::ListBox, P::empty(), &[]),
+        project(Some(RESULTS), Role::ListBox, OPEN, STATUS),
         OPTION_PROJECTION,
     ],
 };
@@ -234,6 +263,29 @@ enum QueryUpdate {
     Preedit,
     Edited,
     Committed,
+}
+
+#[derive(Debug, Default)]
+struct CollectionParts {
+    input: Option<NodeId>,
+    trigger: Option<NodeId>,
+    content: Option<NodeId>,
+    results: Option<NodeId>,
+    empty: Option<NodeId>,
+    value_label: Option<NodeId>,
+    close: Option<NodeId>,
+}
+
+#[derive(Debug)]
+struct CollectionReveal {
+    focus: ItemFocusRequest,
+    range: Option<RangeExtension>,
+}
+
+#[derive(Debug)]
+struct RangeExtension {
+    anchor: SmolStr,
+    source: ChangeSource,
 }
 
 #[derive(Debug)]
@@ -288,26 +340,48 @@ impl ItemFocusRequest {
 #[derive(Debug)]
 pub struct Collection {
     kind: ControlKind,
+    parts: CollectionParts,
     multiple: bool,
     external: bool,
     items: Vec<CollectionItem>,
+    deferred_items: Option<Vec<CollectionItem>>,
     indices: FxHashMap<SmolStr, usize>,
     rows: Vec<Row>,
+    mounted: FxHashMap<usize, Row>,
+    row_nodes: FxHashMap<NodeId, usize>,
+    positions: FxHashMap<usize, usize>,
     selected: FxHashSet<SmolStr>,
     selection_stamp: Option<UiValue>,
     anchor: Option<usize>,
+    pending_anchor: Option<(EditKey, SmolStr)>,
+    free_text: Option<SmolStr>,
+    pending_text: Option<(EditKey, SmolStr, bool)>,
     active: Option<usize>,
-    focus_request: Option<ItemFocusRequest>,
+    reveals: FxHashMap<SeatId, CollectionReveal>,
     visible: Option<Vec<usize>>,
     typeahead: Typeahead,
     open: OverlayOpenState,
     content: Option<NodeId>,
     opening_seat: SeatId,
+    focus_seat: Option<SeatId>,
+    exiting: bool,
+    authored_palette: bool,
+    embedded: bool,
+    authored_open: Option<bool>,
+    observed_open: Option<bool>,
+    open_binding: Option<fret_core::input::WriteBinding>,
+    bound_query: Option<SmolStr>,
+    query_read_pending: bool,
+    embedded_context: Option<Arc<fret_core::CommandContext>>,
+    placement_inset: f32,
+    scrim_color: Option<fret_render::Color>,
+    backdrop_blur: f32,
     querying: bool,
     explicit_highlight: bool,
     inline_input_value: SmolStr,
     filter_query: SmolStr,
     results: Vec<CommandMatch>,
+    command_aliases: FxHashMap<ActionId, Vec<SmolStr>>,
     result_offset: usize,
     result_slots: FxHashMap<NodeId, ActionId>,
 }
@@ -319,26 +393,48 @@ impl Collection {
     pub(crate) fn new(kind: ControlKind) -> Self {
         Self {
             kind,
+            parts: CollectionParts::default(),
             multiple: false,
             external: false,
             items: Vec::new(),
+            deferred_items: None,
             indices: FxHashMap::default(),
             rows: Vec::new(),
+            mounted: FxHashMap::default(),
+            row_nodes: FxHashMap::default(),
+            positions: FxHashMap::default(),
             selected: FxHashSet::default(),
             selection_stamp: None,
             anchor: None,
+            pending_anchor: None,
+            free_text: None,
+            pending_text: None,
             active: None,
-            focus_request: None,
+            reveals: FxHashMap::default(),
             visible: None,
             typeahead: Typeahead::default(),
             open: OverlayOpenState::default(),
             content: None,
             opening_seat: SeatId::PRIMARY,
+            focus_seat: None,
+            exiting: false,
+            authored_palette: false,
+            embedded: false,
+            authored_open: None,
+            observed_open: None,
+            open_binding: None,
+            bound_query: None,
+            query_read_pending: false,
+            embedded_context: None,
+            placement_inset: 0.0,
+            scrim_color: None,
+            backdrop_blur: 0.0,
             querying: false,
             explicit_highlight: false,
             inline_input_value: SmolStr::default(),
             filter_query: SmolStr::default(),
             results: Vec::new(),
+            command_aliases: FxHashMap::default(),
             result_offset: 0,
             result_slots: FxHashMap::default(),
         }
@@ -347,6 +443,24 @@ impl Collection {
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.multiple = matches!(self.kind, ControlKind::Listbox | ControlKind::Select)
             && prop("multiple") == UiValue::Bool(true);
+        if self.palette() {
+            let query = prop("query").as_str().map(SmolStr::new);
+            if query != self.bound_query {
+                self.query_read_pending = query.is_some();
+                self.bound_query = query;
+            }
+            self.embedded = prop("presentation").as_str() == Some("embedded");
+            self.authored_open = match prop("open") {
+                UiValue::Bool(open) => Some(open),
+                _ => None,
+            };
+            self.placement_inset = pixels(prop("placement-inset"));
+            self.scrim_color = match prop("scrim-color") {
+                UiValue::Color(color) => Some(color),
+                _ => None,
+            };
+            self.backdrop_blur = pixels(prop("backdrop-blur"));
+        }
     }
 
     pub(crate) fn default_value(&self) -> UiValue {
@@ -380,7 +494,21 @@ impl Collection {
     /// Logical item index to reveal in a caller-owned virtual window.
     /// The request is consumed when the window binds that item to a live row.
     pub fn pending_focus_index(&self, tree: &UiTree) -> Option<usize> {
-        let request = self.focus_request.as_ref()?;
+        self.next_reveal(tree).map(|(_, index)| index)
+    }
+
+    /// Stable logical key the window owner should realize before keyboard activation.
+    pub fn pending_reveal_key(&self, tree: &UiTree) -> Option<&str> {
+        let (seat, _) = self.next_reveal(tree)?;
+        self.pending_reveal_key_for_seat(tree, seat)
+    }
+
+    /// Logical index awaiting realization for this seat.
+    pub fn pending_focus_index_for_seat(&self, tree: &UiTree, seat: SeatId) -> Option<usize> {
+        self.reveal_index(tree, &self.reveals.get(&seat)?.focus)
+    }
+
+    fn reveal_index(&self, tree: &UiTree, request: &ItemFocusRequest) -> Option<usize> {
         if !request.is_current(tree, request.owner)
             || self.popup()
                 && self.content.and_then(|node| tree.layer_surface(node)) != Some(request.surface)
@@ -388,6 +516,19 @@ impl Collection {
             return None;
         }
         self.focus_index(&request.key)
+    }
+
+    /// Stable logical key awaiting realization for this seat.
+    pub fn pending_reveal_key_for_seat(&self, tree: &UiTree, seat: SeatId) -> Option<&str> {
+        self.pending_focus_index_for_seat(tree, seat)?;
+        Some(self.reveals.get(&seat)?.focus.key.as_str())
+    }
+
+    fn next_reveal(&self, tree: &UiTree) -> Option<(SeatId, usize)> {
+        self.reveals
+            .keys()
+            .filter_map(|&seat| Some((seat, self.pending_focus_index_for_seat(tree, seat)?)))
+            .min_by_key(|&(seat, _)| seat)
     }
 
     /// The stable option key at the highlight. Palette entries use [`Self::command_results`].
@@ -414,7 +555,7 @@ impl Collection {
     pub fn open_state(&self, tree: &UiTree) -> OverlayOpenState {
         let mut open = self.open;
         open.set_presented(self.content.is_some_and(|content| {
-            tree.layer_surface(content).is_some()
+            (self.embedded || tree.layer_surface(content).is_some())
                 && !tree.pseudo_state(content).contains(P::EXITING)
         }));
         open
@@ -422,6 +563,52 @@ impl Collection {
 
     fn palette(&self) -> bool {
         self.kind == ControlKind::CommandPalette
+    }
+
+    fn registered_palette(&self) -> bool {
+        self.palette() && !self.authored_palette
+    }
+
+    fn popup_search(&self) -> bool {
+        self.kind == ControlKind::Combobox && self.parts.trigger.is_some()
+    }
+
+    fn layer_live(&self, tree: &UiTree) -> bool {
+        self.content.is_some_and(|node| {
+            tree.layer_surface(node).is_some() && !tree.pseudo_state(node).contains(P::EXITING)
+        })
+    }
+
+    fn contains_focus(&self, tree: &UiTree, control_root: NodeId, focus: NodeId) -> bool {
+        if within(tree, focus, control_root) {
+            return true;
+        }
+        let Some(content) = self.content else {
+            return false;
+        };
+        let Some(mut layer_root) = tree
+            .layers()
+            .paint_order()
+            .rev()
+            .find(|layer| within(tree, focus, layer.root))
+            .map(|layer| layer.root)
+        else {
+            return false;
+        };
+        while let Some(layer) = tree
+            .layers()
+            .paint_order()
+            .find(|layer| layer.root == layer_root)
+        {
+            if layer.root == content {
+                return true;
+            }
+            let Some(parent) = layer.parent_layer else {
+                break;
+            };
+            layer_root = parent;
+        }
+        false
     }
 
     fn editable(&self) -> bool {
@@ -438,8 +625,8 @@ impl Collection {
     fn editor_owner(&self, control: &ControlState) -> Option<NodeId> {
         match self.kind {
             ControlKind::Listbox => Some(control.root),
-            ControlKind::Select => control.part(TRIGGER),
-            _ => control.part(INPUT),
+            ControlKind::Select => self.parts.trigger,
+            _ => self.parts.input,
         }
     }
 
@@ -459,20 +646,78 @@ impl Collection {
         self.filter_options();
     }
 
+    fn replace_external_items(
+        &mut self,
+        tree: &mut UiTree,
+        items: Vec<CollectionItem>,
+        focus_owner: Option<NodeId>,
+        owners: &mut FxHashMap<NodeId, PartOwner>,
+    ) {
+        let previous: SmallVec<[_; 32]> = self
+            .rows
+            .drain(..)
+            .map(|row| (row, self.items.get(row.index).map(|item| item.key.clone())))
+            .collect();
+        self.replace_items(items);
+        let mut reset = SmallVec::<[NodeId; 4]>::new();
+        let mut retired = SmallVec::<[NodeId; 32]>::new();
+        for (mut row, key) in previous {
+            if !self.live_row(tree, row) {
+                owners.remove(&row.node);
+                continue;
+            }
+            let index = key
+                .as_ref()
+                .and_then(|key| self.indices.get(key).copied())
+                .filter(|&index| self.position(index).is_some());
+            if let Some(index) = index {
+                row.index = index;
+                self.rows.push(row);
+                if !self.enabled(index) {
+                    reset.push(row.node);
+                }
+                if let (Some(owner), Some(key)) = (focus_owner, key) {
+                    tree.set_logical_focus_item(row.node, owner, key, index);
+                }
+            } else {
+                reset.push(row.node);
+                retired.push(row.node);
+            }
+        }
+        tree.reset_interactive_subtrees(reset);
+        for node in retired {
+            owners.remove(&node);
+            tree.clear_logical_focus_item(node);
+            tree.set_control_pointer_focus(node, None);
+            tree.set_control_hidden(node, true);
+        }
+        self.index_rows();
+    }
+
     fn filter_options(&mut self) {
+        self.positions.clear();
         self.visible = (!self.filter_query.is_empty()).then(|| {
             self.items
                 .iter()
                 .enumerate()
                 .filter_map(|(index, item)| {
-                    fuzzy_match(&item.label, &self.filter_query).map(|_| index)
+                    fuzzy_is_match(&item.label, self.filter_query.trim()).then_some(index)
                 })
                 .collect()
         });
+        if let Some(visible) = &self.visible {
+            self.positions.extend(
+                visible
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(position, index)| (index, position)),
+            );
+        }
     }
 
     fn len(&self) -> usize {
-        if self.palette() {
+        if self.registered_palette() {
             self.results.len()
         } else {
             self.visible.as_ref().map_or(self.items.len(), Vec::len)
@@ -488,15 +733,15 @@ impl Collection {
     }
 
     fn position(&self, index: usize) -> Option<usize> {
-        if let Some(visible) = &self.visible {
-            visible.binary_search(&index).ok()
+        if self.visible.is_some() {
+            self.positions.get(&index).copied()
         } else {
             (index < self.len()).then_some(index)
         }
     }
 
     fn row_index(&self, row: Row) -> usize {
-        if self.palette() {
+        if self.registered_palette() {
             self.result_offset + row.index
         } else {
             row.index
@@ -515,11 +760,19 @@ impl Collection {
     }
 
     fn bound_node(&self, tree: &UiTree, index: usize) -> Option<NodeId> {
-        let row = self
-            .rows
-            .iter()
-            .find(|&&row| self.row_index(row) == index && self.live_row(tree, row))?;
-        Some(row.node)
+        let row = *self.mounted.get(&index)?;
+        self.live_row(tree, row).then_some(row.node)
+    }
+
+    fn index_rows(&mut self) {
+        self.mounted.clear();
+        self.row_nodes.clear();
+        for offset in 0..self.rows.len() {
+            let row = self.rows[offset];
+            let index = self.row_index(row);
+            self.mounted.insert(index, row);
+            self.row_nodes.insert(row.node, index);
+        }
     }
 
     fn focus_index(&self, key: &str) -> Option<usize> {
@@ -527,17 +780,18 @@ impl Collection {
         (self.enabled(index) && self.position(index).is_some()).then_some(index)
     }
 
-    fn resolve_item_focus(&mut self, tree: &UiTree) -> Option<(NodeId, NodeId)> {
-        let index = self.pending_focus_index(tree)?;
-        let node = self.bound_node(tree, index)?;
-        let request = self.focus_request.take()?;
-        self.active = Some(index);
-        self.explicit_highlight = true;
-        Some((request.surface, node))
+    fn resolve_item_focus(
+        &mut self,
+        tree: &UiTree,
+        seat: SeatId,
+    ) -> Option<(CollectionReveal, usize)> {
+        let index = self.pending_focus_index_for_seat(tree, seat)?;
+        self.bound_node(tree, index)?;
+        Some((self.reveals.remove(&seat)?, index))
     }
 
     fn enabled(&self, index: usize) -> bool {
-        if self.palette() {
+        if self.registered_palette() {
             self.results
                 .get(index)
                 .is_some_and(|result| result.availability == CommandAvailability::Enabled)
@@ -547,6 +801,9 @@ impl Collection {
     }
 
     fn selected_index(&self, value: &UiValue) -> Option<usize> {
+        if self.kind == ControlKind::Autocomplete && self.free_text.as_deref() == value.as_str() {
+            return None;
+        }
         selected_keys(value).find_map(|key| {
             self.indices
                 .get(key)
@@ -556,16 +813,15 @@ impl Collection {
     }
 
     fn initial_active(&self) -> Option<usize> {
-        let mut indices = (0..self.len()).filter_map(|position| self.visible_index(position));
-        indices
+        (0..self.len())
+            .filter_map(|position| self.visible_index(position))
             .find(|&index| self.enabled(index))
-            .or_else(|| self.palette().then(|| self.visible_index(0)).flatten())
     }
 
-    fn move_active(&self, tree: &UiTree, key: &KeyCode) -> Option<usize> {
+    fn move_active(&self, tree: &UiTree, key: &KeyCode, seat: SeatId) -> Option<usize> {
         let len = self.len();
         let current = self
-            .pending_focus_index(tree)
+            .pending_focus_index_for_seat(tree, seat)
             .or(self.active)
             .and_then(|index| self.position(index));
         let (start, reverse) = match key {
@@ -584,7 +840,7 @@ impl Collection {
                 }
             })
             .map_while(|position| self.visible_index(position))
-            .find(|&index| self.palette() || self.enabled(index))
+            .find(|&index| self.enabled_live(tree, index))
     }
 
     fn enabled_live(&self, tree: &UiTree, index: usize) -> bool {
@@ -596,10 +852,7 @@ impl Collection {
 
     fn typeahead_match(&self, tree: &UiTree, seat: SeatId) -> Option<usize> {
         let current = self
-            .focus_request
-            .as_ref()
-            .filter(|request| request.seat == seat)
-            .and_then(|_| self.pending_focus_index(tree))
+            .pending_focus_index_for_seat(tree, seat)
             .or(self.active)
             .and_then(|index| self.position(index));
         self.typeahead
@@ -613,17 +866,17 @@ impl Collection {
     }
 
     fn proposed_value(
-        &mut self,
+        &self,
         accepted: &UiValue,
         index: usize,
-        extend: bool,
+        anchor: Option<usize>,
     ) -> Option<UiValue> {
         let item = self.items.get(index)?;
         if !self.multiple {
             return Some(UiValue::from(item.key.as_str()));
         }
         let mut model = SelectionModel::new(SelectionMode::Multiple);
-        if let Some(anchor) = self.anchor.filter(|_| extend) {
+        if let Some(anchor) = anchor {
             model.select(self.items[anchor].key.clone(), &[], SelectionOp::Replace);
             let range = self.items[anchor.min(index)..=anchor.max(index)]
                 .iter()
@@ -631,9 +884,8 @@ impl Collection {
                 .map(|item| item.key.clone());
             model.extend_to(item.key.clone(), range);
         } else {
-            self.anchor = Some(index);
             for key in selected_keys(accepted) {
-                if !model.contains(key) {
+                if self.focus_index(key).is_some() && !model.contains(key) {
                     model.select(key.into(), &[], SelectionOp::Toggle);
                 }
             }
@@ -656,28 +908,40 @@ impl Collection {
     }
 
     fn reset_search(&mut self) {
-        self.focus_request = None;
+        self.reveals.clear();
         self.querying = false;
         self.explicit_highlight = false;
         self.inline_input_value = SmolStr::default();
         self.filter_query = SmolStr::default();
         self.visible = None;
+        self.positions.clear();
         self.typeahead.clear();
         self.active = None;
         self.result_offset = 0;
         self.results.clear();
     }
 
-    fn reset_closed_search(&mut self, tree: &mut UiTree, input: Option<NodeId>) {
-        if self.palette()
-            && self
-                .content
-                .is_some_and(|content| tree.pseudo_state(content).contains(P::EXITING))
-            && let Some(input) = input
-        {
-            set_text(tree, input, self.inline_input_value.as_str());
+    fn apply_query(&mut self, tree: &UiTree, query: SmolStr) {
+        self.querying = true;
+        self.explicit_highlight = false;
+        self.filter_query = query;
+        self.active = None;
+        if self.registered_palette() {
+            self.refresh_commands(tree);
+        } else {
+            self.filter_options();
         }
-        self.reset_search();
+    }
+
+    fn sync_bound_query(&mut self, tree: &UiTree) {
+        if std::mem::take(&mut self.query_read_pending)
+            && let Some(query) = self.bound_query.clone()
+        {
+            self.inline_input_value = query.clone();
+            if self.filter_query != query {
+                self.apply_query(tree, query);
+            }
+        }
     }
 
     fn refresh_commands(&mut self, tree: &UiTree) {
@@ -689,14 +953,26 @@ impl Collection {
         let Some(content) = self.content else {
             return;
         };
-        let Some(context) = tree.layer_command_context(content, self.opening_seat) else {
+        let Some(context) = self
+            .embedded_context
+            .as_ref()
+            .or_else(|| tree.layer_command_context(content, self.opening_seat))
+        else {
             return;
         };
         self.results
             .extend(tree.commands().iter().filter_map(|command| {
-                let matched = fuzzy_match(&command.label, &self.filter_query)?;
-                let availability =
-                    tree.evaluate_overlay_command(content, command.action, context, None);
+                let aliases = self
+                    .command_aliases
+                    .get(&command.action)
+                    .map_or(&[][..], Vec::as_slice);
+                let matched =
+                    fuzzy_match_aliases(&command.label, self.filter_query.trim(), aliases)?;
+                let availability = if self.embedded {
+                    tree.evaluate_command(command.action, context, None)
+                } else {
+                    tree.evaluate_overlay_command(content, command.action, context, None)
+                };
                 if availability == CommandAvailability::Hidden {
                     return None;
                 }
@@ -720,6 +996,7 @@ impl Collection {
         });
         self.active = previous
             .and_then(|action| self.results.iter().position(|entry| entry.action == action))
+            .filter(|&index| self.enabled(index))
             .or_else(|| self.initial_active());
     }
 }
@@ -739,35 +1016,77 @@ impl Collection {
         tree: &mut UiTree,
         control: &ControlState,
     ) {
-        let open = self.open.presented;
-        let exiting_palette = self.palette()
-            && self
-                .content
-                .is_some_and(|content| tree.pseudo_state(content).contains(P::EXITING));
         let owner = self.editor_owner(control);
-        if !exiting_palette {
+        if !self.exiting {
             for &row in &self.rows {
                 if !self.external || self.live_row(tree, row) {
                     self.project_row(projector, tree, control, owner, row);
                 }
             }
         }
+        self.project_owner(projector, tree, control);
+        if self.exiting {
+            return;
+        }
+        if let Some(empty) = self.parts.empty {
+            tree.set_control_hidden(empty, self.len() != 0);
+        }
+        for part in control
+            .parts
+            .iter()
+            .filter(|part| matches!(part.owner.part, GROUP | CONTENT | RESULTS))
+        {
+            let mut projection = Projection::default();
+            projection.semantics.multiselectable = part.owner.part == CONTENT && self.multiple;
+            self.project_status(&mut projection);
+            projector.project(
+                tree,
+                control.spec,
+                part.node,
+                Some(part.owner.part),
+                projection,
+            );
+        }
+        if let Some(label) = self.parts.value_label {
+            set_text(tree, label, &self.value_label(&control.accepted));
+        }
+        if let Some(close) = self.parts.close {
+            activation(tree, close, FocusMode::All, ControlKeys::empty());
+        }
+    }
+
+    fn project_status(&self, projection: &mut Projection) {
+        projection.pseudo.set(P::OPEN, self.open.presented);
+        projection.state = Some(if self.open.presented {
+            "open"
+        } else if self.popup() {
+            "closed"
+        } else {
+            "idle"
+        });
+        projection.attr(
+            "data-open",
+            if self.open.presented { "true" } else { "false" },
+        );
+        projection.attr("data-empty", if self.len() == 0 { "true" } else { "false" });
+        projection.attr("data-count", self.len().to_string());
+        projection.attr("data-query", self.filter_query.clone());
+    }
+
+    fn project_owner(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+    ) {
+        let open = self.open.presented;
         let mut root = Projection {
             pseudo: control.projected_state(),
-            state: Some(if open {
-                "open"
-            } else if self.popup() {
-                "closed"
-            } else {
-                "idle"
-            }),
             ..Default::default()
         };
-        root.pseudo.set(P::OPEN, open);
+        self.project_status(&mut root);
         root.pseudo
             .set(P::READ_ONLY, !self.editable() && !control.writable());
-        root.attr("data-count", self.len().to_string());
-        root.attr("data-query", self.filter_query.clone());
         if let Some(value) = control.accepted.as_str() {
             root.attr("data-value", value);
         }
@@ -782,7 +1101,21 @@ impl Collection {
         }
         projector.project(tree, control.spec, control.root, None, root);
 
-        if let Some(input) = control.part(INPUT).filter(|_| !exiting_palette) {
+        let frozen_input = self.parts.input.filter(|&input| {
+            self.exiting
+                && self
+                    .content
+                    .is_some_and(|content| within(tree, input, content))
+        });
+        if let Some(input) = frozen_input {
+            set_text(tree, input, &self.inline_input_value);
+            self.project_opener(projector, tree, control, input, INPUT, None);
+        }
+        if let Some(input) = self
+            .parts
+            .input
+            .filter(|&input| Some(input) != frozen_input)
+        {
             if !matches!(tree.kind(input), Some(NodeKind::Text(_))) {
                 set_text(tree, input, "");
             }
@@ -797,7 +1130,9 @@ impl Collection {
                     config.clear_on_escape = false;
                 })),
             );
-            tree.set_write_bindings(input, &[]);
+            if !self.palette() {
+                tree.set_write_bindings(input, &[]);
+            }
             activation(tree, input, FocusMode::All, self.keys());
             if tree.marked_range_utf16(input).is_none() {
                 set_text(tree, input, self.inline_input_value.as_str());
@@ -807,28 +1142,16 @@ impl Collection {
                 tree.set_text_editing(input, true);
             }
         }
-        if let Some(trigger) = control.part(TRIGGER) {
-            activation(tree, trigger, FocusMode::All, self.keys());
-            self.project_opener(projector, tree, control, trigger, TRIGGER, active);
-        }
-        for part in control
-            .parts
-            .iter()
-            .filter(|part| !exiting_palette && matches!(part.owner.part, GROUP | CONTENT | RESULTS))
-        {
-            let mut projection = Projection::default();
-            projection.semantics.multiselectable = part.owner.part == CONTENT && self.multiple;
-            projection.state = Some(if open { "open" } else { "closed" });
-            projector.project(
+        if let Some(trigger) = self.parts.trigger {
+            activation(tree, trigger, FocusMode::All, self.navigation_keys());
+            self.project_opener(
+                projector,
                 tree,
-                control.spec,
-                part.node,
-                Some(part.owner.part),
-                projection,
+                control,
+                trigger,
+                TRIGGER,
+                (!self.editable()).then_some(active).flatten(),
             );
-        }
-        if let Some(label) = control.part(VALUE_LABEL) {
-            set_text(tree, label, &self.value_label(&control.accepted));
         }
     }
 
@@ -842,19 +1165,17 @@ impl Collection {
         part: PartId,
         active: Option<NodeId>,
     ) {
-        let open = self.open.presented;
         let mut projection = Projection {
             pseudo: control.projected_state(),
-            state: Some(if open { "open" } else { "closed" }),
             ..Default::default()
         };
-        projection.pseudo.set(P::OPEN, open);
+        self.project_status(&mut projection);
         projection.pseudo.set(
             P::READ_ONLY,
             part != INPUT && !self.palette() && !control.writable(),
         );
         let results = (self.palette() && part == INPUT)
-            .then(|| control.part(RESULTS))
+            .then_some(self.parts.results)
             .flatten();
         projection.semantics.has_popup = Some(if self.palette() && results.is_none() {
             HasPopup::Dialog
@@ -869,7 +1190,7 @@ impl Collection {
             projection.semantics.active_descendant = active;
         }
         let mut actions = activatable(part == TRIGGER);
-        if part == TRIGGER && self.popup() {
+        if self.popup() && (part == TRIGGER || self.parts.trigger.is_none() && !self.palette()) {
             actions.set(
                 fret_core::semantics::SemanticsActions::EXPAND,
                 !self.open.presented,
@@ -880,8 +1201,6 @@ impl Collection {
             );
         }
         projection.semantics.actions = actions;
-        projection.attr("data-query", self.filter_query.clone());
-        projection.attr("data-count", self.len().to_string());
         if let Some(value) = control.accepted.as_str() {
             projection.attr("data-value", value);
         }
@@ -897,22 +1216,46 @@ impl Collection {
         row: Row,
     ) {
         let index = self.row_index(row);
-        let command = self.palette().then(|| self.results.get(index)).flatten();
-        let option = (!self.palette()).then(|| self.items.get(index)).flatten();
+        let command = self
+            .registered_palette()
+            .then(|| self.results.get(index))
+            .flatten();
+        let option = (!self.registered_palette())
+            .then(|| self.items.get(index))
+            .flatten();
         let position = self.position(index);
         let visible = position.is_some() && (command.is_some() || option.is_some());
         tree.set_control_hidden(row.node, !visible);
-        activation(tree, row.node, FocusMode::None, ControlKeys::empty());
+        if self.popup_search() && self.enabled(index) {
+            activation(tree, row.node, FocusMode::Click, ControlKeys::VERTICAL);
+        } else {
+            activation(tree, row.node, FocusMode::None, ControlKeys::empty());
+        }
         tree.set_control_pointer_focus(row.node, owner);
-        let selected = option.is_some_and(|item| self.selected.contains(&item.key));
         let highlighted = (!self.popup() || self.open.presented) && self.active == Some(index);
         let enabled = self.enabled(index);
+        let selected = enabled
+            && if self.palette() {
+                highlighted
+            } else {
+                option.is_some_and(|item| self.selected.contains(&item.key))
+            };
         let mut projection = Projection {
             active: highlighted,
             state: Some(if selected { "selected" } else { "idle" }),
             ..Default::default()
         };
         projection.pseudo.set(P::SELECTED, selected);
+        projection.attr("data-selected", if selected { "true" } else { "false" });
+        if let Some(position) = position {
+            let edge = match (position == 0, position + 1 == self.len()) {
+                (true, true) => "only",
+                (true, false) => "first",
+                (false, true) => "last",
+                _ => "middle",
+            };
+            projection.attr("data-member-edge", edge);
+        }
         projection.semantics.actions =
             activatable(visible && enabled && (self.palette() || control.writable()));
         projection.semantics.position_in_set = position.map(|index| index + 1);
@@ -974,8 +1317,19 @@ impl Collection {
 
     fn keys(&self) -> ControlKeys {
         if self.editable() {
-            return ControlKeys::VERTICAL | ControlKeys::ENTER | ControlKeys::EDITING;
+            return ControlKeys::VERTICAL
+                | ControlKeys::ENTER
+                | ControlKeys::EDITING
+                | if self.palette() {
+                    ControlKeys::EDGES
+                } else {
+                    ControlKeys::empty()
+                };
         }
+        self.navigation_keys()
+    }
+
+    fn navigation_keys(&self) -> ControlKeys {
         let mut keys = ControlKeys::VERTICAL | ControlKeys::EDGES | Typeahead::KEYS;
         if self.multiple {
             keys |= ControlKeys::SELECT_ALL;
@@ -985,6 +1339,9 @@ impl Collection {
 
     fn value_label(&self, value: &UiValue) -> SmolStr {
         let label = |key: &str| {
+            if self.free_text.as_deref() == Some(key) {
+                return key.into();
+            }
             self.indices
                 .get(key)
                 .map_or_else(|| key.into(), |&index| self.items[index].label.clone())
@@ -998,6 +1355,18 @@ impl Collection {
         } else {
             value.as_str().map_or_else(SmolStr::default, label)
         }
+    }
+
+    fn sync_selection(&mut self, accepted: &UiValue) {
+        if self.free_text.as_deref() != accepted.as_str() {
+            self.free_text = None;
+        }
+        self.selected.clear();
+        if self.free_text.is_none() {
+            self.selected
+                .extend(selected_keys(accepted).map(SmolStr::new));
+        }
+        self.selection_stamp = Some(accepted.clone());
     }
 }
 
@@ -1016,6 +1385,13 @@ fn match_ranges(ranges: &[Range<usize>]) -> String {
 fn set_text(tree: &mut UiTree, node: NodeId, text: &str) {
     if !matches!(tree.kind(node), Some(NodeKind::Text(current)) if current == text) {
         let _ = tree.node_mut(node).and_then(|mut node| node.set_text(text));
+    }
+}
+
+fn pixels(value: UiValue) -> f32 {
+    match value {
+        UiValue::Length(fret_core::layout::Length::Px(value)) => value,
+        value => value.as_f64().unwrap_or_default() as f32,
     }
 }
 
@@ -1043,14 +1419,39 @@ impl BaseRuntime {
         id: ControlId,
     ) {
         let control = &mut self.controls[id];
-        let content = control.part(CONTENT);
         let Behavior::Collection(collection) = &mut control.behavior else {
             return;
         };
+        let mut parts = CollectionParts::default();
+        for binding in &control.parts {
+            let slot = match binding.owner.part {
+                INPUT => &mut parts.input,
+                TRIGGER => &mut parts.trigger,
+                CONTENT => &mut parts.content,
+                RESULTS => &mut parts.results,
+                EMPTY => &mut parts.empty,
+                VALUE_LABEL => &mut parts.value_label,
+                CLOSE => &mut parts.close,
+                _ => continue,
+            };
+            slot.get_or_insert(binding.node);
+        }
+        collection.parts = parts;
         if collection.external {
             return;
         }
-        let boundary = content
+        if collection.palette() {
+            collection.open_binding = mount.write_binding(control.root, "open");
+            collection.authored_palette =
+                control.parts.iter().any(|part| {
+                    part.owner.part == OPTION
+                        && mount.active_prop(store, part.node, "item-key").is_some()
+                }) || mount.active_prop(store, control.root, "authored-results")
+                    == Some(UiValue::Bool(true));
+        }
+        let boundary = collection
+            .parts
+            .content
             .filter(|_| collection.popup())
             .unwrap_or(control.root);
         let mut items = Vec::new();
@@ -1073,14 +1474,15 @@ impl BaseRuntime {
                 index,
                 ..Default::default()
             };
-            if !collection.palette() {
+            if !collection.registered_palette() {
                 let key = mount
                     .active_prop(store, node, "item-key")
                     .as_ref()
                     .and_then(UiValue::as_str)
                     .map(SmolStr::new)
                     .or_else(|| tree.key(node).map(SmolStr::new));
-                let Some(key) = key.filter(|key| keys.insert(key.clone())) else {
+                let Some(key) = key.filter(|key| !key.is_empty() && keys.insert(key.clone()))
+                else {
                     tree.set_control_hidden(node, true);
                     continue;
                 };
@@ -1145,15 +1547,34 @@ impl BaseRuntime {
                 _ => {}
             }
         }
+        collection
+            .result_slots
+            .retain(|node, _| row_index.contains_key(node));
         collection.rows = rows;
-        if !collection.palette() && collection.items != items {
-            collection.replace_items(items);
+        if !collection.registered_palette() {
+            if collection.exiting {
+                collection.deferred_items = (collection.items != items).then_some(items);
+            } else if collection.items != items {
+                collection.replace_items(items);
+            }
         }
+        collection.index_rows();
     }
 
     pub(super) fn sync_collection(&mut self, tree: &mut UiTree, id: ControlId) {
+        if self.collection(id).is_some_and(|collection| {
+            collection.open.presented
+                && (!collection.embedded && !collection.layer_live(tree)
+                    || !collection.palette()
+                        && tree
+                            .focused_for_seat(collection.opening_seat)
+                            .is_none_or(|focus| {
+                                !collection.contains_focus(tree, self.controls[id].root, focus)
+                            }))
+        }) {
+            self.retire_collection_presentation(tree, id, ChangeSource::Programmatic);
+        }
         let control = &mut self.controls[id];
-        let content = control.part(CONTENT);
         let focus_owner = match &control.behavior {
             Behavior::Collection(collection) => collection.editor_owner(control),
             _ => None,
@@ -1161,61 +1582,87 @@ impl BaseRuntime {
         let Behavior::Collection(collection) = &mut control.behavior else {
             return;
         };
+        let content = collection.parts.content;
         if collection.content != content {
             if collection.popup() {
                 if let Some(previous) = collection.content {
                     tree.unregister_layer(previous);
                 }
                 collection.open.retire();
-                if let Some(content) = content {
+                collection.end_exit(tree, &mut self.owners);
+                if !collection.embedded
+                    && let Some(content) = content
+                {
                     let _ = tree.park_layer(content);
                 }
             }
             collection.content = content;
-            collection.focus_request = None;
+            collection.reveals.clear();
         }
-        if collection.open.presented
-            && !content.is_some_and(|node| {
-                tree.layer_surface(node).is_some() && !tree.pseudo_state(node).contains(P::EXITING)
-            })
+        if collection.exiting
+            && !content.is_some_and(|node| tree.pseudo_state(node).contains(P::EXITING))
         {
-            collection.open.retire();
-            collection.reset_closed_search(tree, focus_owner);
+            collection.end_exit(tree, &mut self.owners);
         }
-        if collection.focus_request.as_ref().is_some_and(|request| {
-            Some(request.owner) != focus_owner || collection.pending_focus_index(tree).is_none()
-        }) {
-            collection.focus_request = None;
+        let open_changed = collection.observed_open != collection.authored_open;
+        if open_changed {
+            collection.observed_open = collection.authored_open;
+            if collection.authored_open == Some(false) {
+                collection.close(tree, &mut self.owners);
+            }
         }
+        if collection.embedded
+            && let Some(content) = content
+        {
+            tree.set_control_hidden(content, !collection.open.presented);
+        }
+        let open_requested = open_changed && collection.authored_open == Some(true);
+        if collection.exiting && !open_requested {
+            return;
+        }
+        collection.sync_bound_query(tree);
+        let mut reveals = std::mem::take(&mut collection.reveals);
+        reveals.retain(|_, reveal| {
+            let request = &reveal.focus;
+            Some(request.owner) == focus_owner && collection.reveal_index(tree, request).is_some()
+        });
+        collection.reveals = reveals;
         if collection
             .selection_stamp
             .as_ref()
             .is_none_or(|old| !same_selection(old, &control.value_state.accepted))
         {
-            collection.selected.clear();
-            collection
-                .selected
-                .extend(selected_keys(&control.value_state.accepted).map(SmolStr::new));
-            collection.selection_stamp = Some(control.value_state.accepted.clone());
+            collection.anchor = None;
+            collection.sync_selection(&control.value_state.accepted);
         }
         if !collection.palette() && !collection.querying {
             collection.inline_input_value = if collection.editable() {
-                collection.value_label(&control.value_state.accepted)
+                if collection.parts.trigger.is_some() {
+                    SmolStr::default()
+                } else {
+                    collection.value_label(&control.value_state.accepted)
+                }
             } else {
                 SmolStr::default()
             };
         }
-        if collection.palette() && collection.open.presented {
-            let slots = collection.rows.len();
-            if let Some(active) = collection.active {
-                if active < collection.result_offset {
-                    collection.result_offset = active;
-                } else if slots > 0 && active >= collection.result_offset + slots {
-                    collection.result_offset = active + 1 - slots;
-                }
+        if !collection.popup()
+            && let Some(owner) = focus_owner
+        {
+            let seat = collection.focus_seat.unwrap_or(SeatId::PRIMARY);
+            if tree.focused_for_seat(seat) == Some(owner) {
+                collection.focus_seat = Some(seat);
+            } else if collection.focus_seat.is_some()
+                && !tree
+                    .focused_for_seat(seat)
+                    .is_some_and(|focus| within(tree, focus, owner))
+            {
+                collection.leave_focus(tree, owner, seat);
             }
-        } else if !collection.palette()
-            && (!collection.popup() || collection.open.presented)
+        }
+        if !collection.registered_palette()
+            && (collection.focus_seat.is_some() || collection.open.presented)
+            && collection.pending_focus_index(tree).is_none()
             && collection.active.is_none_or(|index| {
                 collection.position(index).is_none() || !collection.enabled(index)
             })
@@ -1225,8 +1672,14 @@ impl BaseRuntime {
                 .filter(|&index| collection.position(index).is_some())
                 .or_else(|| collection.initial_active());
         }
-        if collection.palette() {
+        if collection.registered_palette() {
+            collection.fit_command_window();
             collection.sync_command_slots(tree);
+            collection.index_rows();
+        }
+        if open_requested {
+            let surface = tree.interaction_root(control.root);
+            self.present_collection(tree, surface, id, SeatId::PRIMARY, false);
         }
     }
 
@@ -1255,6 +1708,19 @@ impl BaseRuntime {
 }
 
 impl Collection {
+    fn fit_command_window(&mut self) -> bool {
+        let previous = self.result_offset;
+        if let Some(active) = self.active {
+            let slots = self.rows.len();
+            if active < self.result_offset {
+                self.result_offset = active;
+            } else if slots > 0 && active >= self.result_offset + slots {
+                self.result_offset = active + 1 - slots;
+            }
+        }
+        previous != self.result_offset
+    }
+
     fn sync_command_slots(&mut self, tree: &mut UiTree) {
         for row in &mut self.rows {
             let next = self
@@ -1301,6 +1767,12 @@ impl BaseRuntime {
         let Some(collection) = self.collection(id) else {
             return;
         };
+        if collection
+            .pending_focus_index_for_seat(tree, request.seat)
+            .is_some()
+        {
+            return;
+        }
         let index = collection.focus_index(&request.key).or_else(|| {
             let start = request.previous_index.min(collection.items.len());
             (start..collection.items.len())
@@ -1327,6 +1799,40 @@ impl BaseRuntime {
             return false;
         }
         self.sync_collection_if_live(tree, id);
+        if self
+            .collection(id)
+            .is_some_and(|collection| collection.open.presented)
+        {
+            return self.collection(id).is_some_and(|collection| {
+                collection.embedded
+                    || collection
+                        .content
+                        .and_then(|content| tree.layer_surface(content))
+                        == Some(surface)
+            });
+        }
+        self.cancel(tree, id, false);
+        if !self.present_collection(tree, surface, id, seat, true) {
+            return false;
+        }
+        self.project(tree, id);
+        if let Some(index) = self.collection(id).and_then(Collection::active_index) {
+            self.highlight(tree, surface, id, index, seat, true);
+            if let Some(collection) = self.collection_mut(id) {
+                collection.explicit_highlight = false;
+            }
+        }
+        true
+    }
+
+    fn present_collection(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        seat: SeatId,
+        capture_context: bool,
+    ) -> bool {
         let Some(control) = self.state(id) else {
             return false;
         };
@@ -1337,32 +1843,45 @@ impl BaseRuntime {
             return false;
         };
         if collection.open.presented {
-            return tree.layer_surface(content) == Some(surface);
+            return collection.embedded || tree.layer_surface(content) == Some(surface);
         }
         if !tree.can_interact_for_seat(surface, seat, control.root, Interaction::Restore) {
             return false;
         }
         let palette = collection.palette();
+        let embedded = collection.embedded;
         let owner = collection.editor_owner(control);
-        let anchor = owner.filter(|&node| !within(tree, node, content));
-        let input = control.part(INPUT);
-        let initial = collection
-            .selected_index(&control.accepted)
-            .or_else(|| collection.initial_active());
+        let anchor = collection
+            .parts
+            .trigger
+            .or(owner)
+            .filter(|&node| !within(tree, node, content));
+        let input = collection.parts.input;
+        let embedded_context = embedded
+            .then(|| {
+                tree.capture_command_context(surface, seat, None)
+                    .map(Arc::new)
+            })
+            .flatten();
         let layer = if palette {
             let Some(input) = input.filter(|&node| within(tree, node, content)) else {
                 return false;
             };
-            let Some(context) = tree.capture_command_context(surface, seat, None) else {
-                return false;
-            };
-            if !tree.set_next_layer_command_context(content, Arc::new(context)) {
-                return false;
+            if capture_context
+                && !embedded
+                && let Some(context) = tree.capture_command_context(surface, seat, None)
+            {
+                tree.set_next_layer_command_context(content, Arc::new(context));
             }
             Layer::new(content, LayerKind::Modal).with(|layer| {
-                layer.placement_target = Some(PlacementTarget::ViewportTop(0.0));
+                layer.placement_target =
+                    Some(PlacementTarget::ViewportTop(collection.placement_inset));
                 layer.initial_focus = Some(input);
                 layer.block_shortcuts = true;
+                if let Some(color) = collection.scrim_color {
+                    layer.scrim_color = color;
+                }
+                layer.backdrop_blur = collection.backdrop_blur;
             })
         } else {
             let Some(anchor) = anchor.filter(|&node| {
@@ -1374,29 +1893,56 @@ impl BaseRuntime {
                 layer.anchor = Some(anchor);
                 layer.placement = Some(Placement::default());
                 layer.placement_size =
-                    PlacementSize::MIN_ANCHOR_WIDTH | PlacementSize::FIT_AVAILABLE_MAIN;
+                    PlacementSize::MATCH_ANCHOR_WIDTH | PlacementSize::FIT_AVAILABLE_MAIN;
                 layer.hide_when_detached = true;
+                layer.initial_focus = input.filter(|&node| within(tree, node, content));
             })
         }
         .with(|layer| {
             layer.dismiss_on_escape = true;
             layer.dismiss_on_backdrop = true;
         });
-        let Some(collection) = self.collection_mut(id) else {
+        let control = &mut self.controls[id];
+        let Behavior::Collection(collection) = &mut control.behavior else {
             return false;
         };
+        if collection.exiting {
+            collection.end_exit(tree, &mut self.owners);
+        }
         collection.open.set_requested_open(true);
-        if collection.open.present(tree, surface, layer).is_err() {
+        if embedded {
+            tree.set_control_hidden(content, false);
+            collection.open.set_presented(true);
+        } else if collection.open.present(tree, surface, layer).is_err() {
             collection.open.set_requested_open(false);
             return false;
         }
-        collection.opening_seat = seat;
-        collection.active = initial;
-        if palette {
+        collection.embedded_context = embedded_context;
+        collection.opening_seat = if palette && !embedded && !capture_context {
+            tree.focused_seats()
+                .find(|(seat, focus)| {
+                    *seat != SeatId::PRIMARY
+                        && Some(*focus) == owner
+                        && tree.layer_command_context(content, *seat).is_some()
+                })
+                .map_or(seat, |(seat, _)| seat)
+        } else {
+            seat
+        };
+        collection.sync_bound_query(tree);
+        collection.active = collection
+            .selected_index(&control.value_state.accepted)
+            .filter(|&index| collection.position(index).is_some())
+            .or_else(|| collection.initial_active());
+        if collection.registered_palette() {
             collection.refresh_commands(tree);
+            collection.fit_command_window();
+            collection.sync_command_slots(tree);
+            collection.index_rows();
         }
-        self.project(tree, id);
-        if let Some(owner) = owner.filter(|&node| tree.focused_for_seat(seat) != Some(node)) {
+        if (capture_context || embedded || !palette)
+            && let Some(owner) = owner.filter(|&node| tree.focused_for_seat(seat) != Some(node))
+        {
             let _ = tree.set_focus_for_seat(surface, seat, owner);
         }
         true
@@ -1425,9 +1971,6 @@ impl BaseRuntime {
         else {
             return false;
         };
-        let input = self
-            .state(owner.control)
-            .and_then(|control| control.part(INPUT));
         let Some(collection) = self
             .collection_mut(owner.control)
             .filter(|collection| collection.content == Some(attempt.root))
@@ -1438,10 +1981,38 @@ impl BaseRuntime {
             return false;
         }
         if accept && !collection.open.requested_open {
-            collection.reset_closed_search(tree, input);
-            self.cancel(tree, owner.control, false);
-            self.project(tree, owner.control);
+            self.close_collection(
+                tree,
+                owner.control,
+                tree.active_input_device_for_seat(attempt.seat).source(),
+            );
         }
+        true
+    }
+
+    /// Re-evaluates visible commands after a caller changes registry bindings or availability.
+    pub fn set_command_palette_aliases(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        action: ActionId,
+        aliases: Vec<SmolStr>,
+    ) -> bool {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return false;
+        }
+        let Some(collection) = self
+            .collection_mut(id)
+            .filter(|collection| collection.registered_palette())
+        else {
+            return false;
+        };
+        if aliases.is_empty() {
+            collection.command_aliases.remove(&action);
+        } else {
+            collection.command_aliases.insert(action, aliases);
+        }
+        self.refresh_command_palette(tree, id);
         true
     }
 
@@ -1452,7 +2023,7 @@ impl BaseRuntime {
         }
         let Some(collection) = self
             .collection_mut(id)
-            .filter(|collection| collection.palette() && collection.open.presented)
+            .filter(|collection| collection.registered_palette() && collection.open.presented)
         else {
             return false;
         };
@@ -1462,11 +2033,114 @@ impl BaseRuntime {
     }
 
     pub(super) fn collection_accepted(&mut self, tree: &mut UiTree, key: EditKey) {
-        let Some(collection) = self.collection_mut(key.control) else {
+        let Some(control) = self.controls.get_mut(key.control) else {
             return;
         };
+        let Behavior::Collection(collection) = &mut control.behavior else {
+            return;
+        };
+        if let Some((_, anchor)) = collection
+            .pending_anchor
+            .take_if(|(pending, _)| *pending == key)
+        {
+            collection.anchor = collection.focus_index(&anchor);
+        }
+        if let Some((_, text, free)) = collection
+            .pending_text
+            .take_if(|(pending, _, _)| *pending == key)
+        {
+            collection.free_text = (free
+                && control.value_state.accepted.as_str() == Some(text.as_str()))
+            .then_some(text);
+        }
+        collection.sync_selection(&control.value_state.accepted);
         if collection.popup() && !collection.multiple {
-            collection.close(tree);
+            collection.close(tree, &mut self.owners);
+        }
+    }
+
+    fn close_collection(&mut self, tree: &mut UiTree, id: ControlId, source: ChangeSource) {
+        self.retire_collection_presentation(tree, id, source);
+        self.project(tree, id);
+    }
+
+    fn retire_collection_presentation(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        source: ChangeSource,
+    ) {
+        let Some(control) = self.controls.get_mut(id) else {
+            return;
+        };
+        let Behavior::Collection(collection) = &mut control.behavior else {
+            return;
+        };
+        collection.close(tree, &mut self.owners);
+        self.write_collection_open(tree, id, false, source);
+        self.cancel(tree, id, false);
+    }
+
+    /// Settles collection popups after the host changes focus programmatically.
+    pub fn settle_collection_focus(&mut self, tree: &mut UiTree, surface: NodeId, seat: SeatId) {
+        if self.owner.is_some_and(|owner| owner.0 == tree.id()) {
+            self.settle_collection_popups(tree, surface, seat, ChangeSource::Programmatic);
+        }
+    }
+
+    fn settle_collection_popups(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+    ) {
+        let focused = tree.focused_for_seat(seat);
+        let closing: SmallVec<[ControlId; 2]> = tree
+            .surface_layers(surface)
+            .filter_map(|layer| {
+                let owner = self.part_owner(layer.root)?;
+                let collection = self.collection(owner.control)?;
+                (collection.open.presented
+                    && collection.opening_seat == seat
+                    && (!collection.layer_live(tree)
+                        || !collection.palette()
+                            && focused.is_none_or(|focus| {
+                                !collection.contains_focus(
+                                    tree,
+                                    self.controls[owner.control].root,
+                                    focus,
+                                )
+                            })))
+                .then_some(owner.control)
+            })
+            .collect();
+        for id in closing {
+            self.close_collection(tree, id, source);
+        }
+    }
+
+    fn write_collection_open(
+        &self,
+        tree: &mut UiTree,
+        id: ControlId,
+        open: bool,
+        source: ChangeSource,
+    ) {
+        if let Some(binding) = self
+            .collection(id)
+            .and_then(|collection| collection.open_binding)
+        {
+            let _ = tree.edit_bound_value(
+                self.controls[id].root,
+                "open",
+                fret_core::input::ValueEdit {
+                    mode: EditMode::Absolute(UiValue::Bool(open)),
+                    phase: fret_core::input::EditPhase::Commit,
+                    trigger: binding.commit,
+                    source_kind: source,
+                },
+            );
         }
     }
 
@@ -1483,40 +2157,61 @@ impl BaseRuntime {
     ) -> Option<EditKey> {
         let control = self.state(id)?;
         let collection = self.collection(id)?;
-        let trigger = control.part(TRIGGER) == Some(target);
-        let opener = trigger || control.part(INPUT) == Some(target);
-        let dismiss = trigger
+        if collection.parts.close == Some(target) && collection.open.presented {
+            let _ =
+                tree.trigger_for_seat(target, &fret_core::input::EventKind::Click, source, seat);
+            self.close_collection(tree, id, source);
+            return self.collection_event_key(id, seat);
+        }
+        let trigger = collection.parts.trigger == Some(target);
+        let opener = trigger || collection.parts.input == Some(target);
+        let dismiss = (trigger
+            || opener && !collection.palette() && source == ChangeSource::Programmatic)
             && collection.open.presented
-            && (collection.palette()
+            && (collection.editable()
                 || !matches!(source, ChangeSource::Keyboard | ChangeSource::Gamepad));
         if dismiss || opener && !collection.open.presented {
             if dismiss {
-                self.cancel(tree, id, false);
-                self.collection_mut(id)?.close(tree);
-                self.project(tree, id);
+                self.close_collection(tree, id, source);
             } else if !self.open_collection(tree, surface, id, seat) {
                 return None;
+            } else if trigger {
+                let _ = tree.trigger_for_seat(
+                    target,
+                    &fret_core::input::EventKind::Click,
+                    source,
+                    seat,
+                );
+                self.write_collection_open(tree, id, true, source);
             }
             return self.collection_event_key(id, seat);
         }
         if collection.popup() && !collection.open.presented {
             return None;
         }
-        let row = collection
-            .rows
-            .iter()
-            .find(|&&row| row.node == target && collection.live_row(tree, row));
-        let index = match row {
-            Some(&row) => collection.row_index(row),
+        if Some(target) == collection.editor_owner(control)
+            && collection.kind == ControlKind::Autocomplete
+            && !collection.explicit_highlight
+        {
+            return self.submit_autocomplete_text(tree, store, surface, id, target, seat, source);
+        }
+        let index = match collection.row_nodes.get(&target).copied() {
+            Some(index) if collection.bound_node(tree, index) == Some(target) => index,
             None if Some(target) == collection.editor_owner(control)
-                && collection.pending_focus_index(tree).is_none() =>
+                && !collection.reveals.contains_key(&seat) =>
             {
-                collection.active?
+                let index = collection.active?;
+                if collection.external && collection.bound_node(tree, index).is_none() {
+                    return None;
+                }
+                index
             }
-            None => return None,
+            _ => return None,
         };
-        let extend = tree.input_modifiers().shift;
-        self.choose_collection_item(tree, store, surface, seat, source, id, index, extend)
+        let anchor = collection
+            .anchor
+            .filter(|&anchor| tree.input_modifiers().shift && collection.enabled(anchor));
+        self.choose_collection_item(tree, store, surface, seat, source, id, index, anchor)
     }
 
     fn collection_event_key(&self, id: ControlId, seat: SeatId) -> Option<EditKey> {
@@ -1538,45 +2233,82 @@ impl BaseRuntime {
         source: ChangeSource,
         id: ControlId,
         index: usize,
-        extend: bool,
+        anchor: Option<usize>,
     ) -> Option<EditKey> {
         let control = self.controls.get_mut(id)?;
-        let input = control.part(INPUT);
-        let trigger = control.part(TRIGGER);
         let Behavior::Collection(collection) = &mut control.behavior else {
             return None;
         };
+        let input = collection.parts.input;
+        let trigger = collection.parts.trigger;
         if collection.position(index).is_none()
             || collection.popup() && !collection.open.presented
-            || !collection.palette() && !collection.enabled_live(tree, index)
+            || !collection.enabled_live(tree, index)
+            || collection.external && collection.bound_node(tree, index).is_none()
             || input.is_some_and(|node| tree.marked_range_utf16(node).is_some())
         {
             return None;
         }
-        if collection.pending_focus_index(tree) != Some(index) {
-            collection.focus_request = None;
-            collection.active = Some(index);
-        }
-        collection.explicit_highlight = true;
         if collection.palette() {
-            let action = collection.results.get(index)?.action;
+            if collection.authored_palette {
+                if tree.trigger_for_seat(
+                    collection.bound_node(tree, index)?,
+                    &fret_core::input::EventKind::Click,
+                    source,
+                    seat,
+                ) {
+                    return self.collection_event_key(id, seat);
+                }
+                return None;
+            }
             let content = collection.content?;
-            let context = tree.layer_command_context(content, seat)?.clone();
-            if seat == collection.opening_seat
-                && tree.execute_overlay_command(content, action, &context, None, source)
-            {
-                collection.open.set_requested_open(false);
-                collection.reset_closed_search(tree, input);
-                self.project(tree, id);
+            let action = collection.results.get(index)?.action;
+            let context = collection
+                .embedded_context
+                .as_ref()
+                .or_else(|| tree.layer_command_context(content, seat))?
+                .clone();
+            let executed = if collection.embedded {
+                tree.execute_command(action, &context, None, source)
+            } else {
+                tree.execute_overlay_command(content, action, &context, None, source)
+            };
+            if executed {
+                self.close_collection(tree, id, source);
                 return self.collection_event_key(id, seat);
             }
-            collection.refresh_commands(tree);
-            self.project(tree, id);
+            self.refresh_command_palette(tree, id);
             return None;
         }
         let target = input.or(trigger).unwrap_or(control.root);
-        let value = collection.proposed_value(&control.value_state.accepted, index, extend)?;
-        self.submit_collection_value(tree, store, surface, id, target, seat, source, value)
+        let value = collection.proposed_value(&control.value_state.accepted, index, anchor)?;
+        self.highlight(tree, surface, id, index, seat, false);
+        self.submit_collection_value(
+            tree,
+            store,
+            surface,
+            id,
+            target,
+            seat,
+            source,
+            value,
+            Some(anchor.unwrap_or(index)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_autocomplete_text(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        id: ControlId,
+        target: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+    ) -> Option<EditKey> {
+        let value = UiValue::from(self.collection(id)?.inline_input_value.as_str());
+        self.submit_collection_value(tree, store, surface, id, target, seat, source, value, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1590,6 +2322,7 @@ impl BaseRuntime {
         seat: SeatId,
         source: ChangeSource,
         value: UiValue,
+        selection: Option<usize>,
     ) -> Option<EditKey> {
         let control = self.state(id)?;
         if !control.writable()
@@ -1602,7 +2335,7 @@ impl BaseRuntime {
             ChangeSource::Keyboard | ChangeSource::Gamepad => fret_core::ChangeReason::StepKey,
             _ => fret_core::ChangeReason::TriggerToggle,
         };
-        self.begin_edit(
+        let key = self.begin_edit(
             tree,
             id,
             crate::EditOrigin {
@@ -1613,6 +2346,21 @@ impl BaseRuntime {
             },
             reason,
         )?;
+        if let Some(collection) = self.collection_mut(id) {
+            if collection.multiple
+                && let Some(anchor) = selection
+            {
+                collection.pending_anchor = collection
+                    .items
+                    .get(anchor)
+                    .map(|item| (key, item.key.clone()));
+            }
+            if collection.kind == ControlKind::Autocomplete
+                && let Some(text) = value.as_str()
+            {
+                collection.pending_text = Some((key, text.into(), selection.is_none()));
+            }
+        }
         let draft = self.controls[id].draft.as_mut()?;
         draft.reason = reason;
         draft.mode = EditMode::Absolute(value.clone());
@@ -1622,15 +2370,59 @@ impl BaseRuntime {
 
     pub(super) fn route_collection(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let seat = input.event.seat();
+        for focus in [input.before, input.tree.focused_for_seat(seat)]
+            .into_iter()
+            .flatten()
+        {
+            let Some((id, _)) = self.target(input.tree, focus) else {
+                continue;
+            };
+            let Some(collection) = self.collection(id) else {
+                continue;
+            };
+            let control = &self.controls[id];
+            let focused = input.tree.focused_for_seat(seat);
+            if !collection.popup() {
+                let entered = focused.is_some_and(|node| within(input.tree, node, control.root));
+                if entered && collection.focus_seat.is_none() {
+                    let collection = self.collection_mut(id).expect("collection exists");
+                    collection.focus_seat = Some(seat);
+                    self.project(input.tree, id);
+                } else if !entered && input.before == Some(focus) {
+                    let owner = control.root;
+                    let collection = self.collection_mut(id).expect("collection exists");
+                    collection.leave_focus(input.tree, owner, seat);
+                    self.project(input.tree, id);
+                }
+            } else if collection.open.presented
+                && collection.opening_seat == seat
+                && !collection.palette()
+                && focused
+                    .is_none_or(|node| !collection.contains_focus(input.tree, control.root, node))
+            {
+                self.close_collection(input.tree, id, input.source());
+            }
+        }
+        let source = input.source();
+        self.settle_collection_popups(input.tree, input.surface, seat, source);
+        let attempts = input.tree.take_matching_dismiss_attempts(|attempt| {
+            self.part_owner(attempt.root)
+                .and_then(|owner| self.collection(owner.control))
+                .is_some_and(|collection| collection.authored_open.is_some())
+        });
+        for attempt in attempts {
+            self.resolve_collection_dismissal(input.tree, input.store, attempt, true);
+        }
         if let Some((id, _)) = input
             .before
             .and_then(|target| self.target(input.tree, target))
             && let Some(collection) = self.collection_mut(id)
-            && collection.focus_request.as_ref().is_some_and(|request| {
-                request.seat == seat && collection.pending_focus_index(input.tree).is_none()
-            })
+            && collection.reveals.contains_key(&seat)
+            && collection
+                .pending_focus_index_for_seat(input.tree, seat)
+                .is_none()
         {
-            collection.focus_request = None;
+            collection.reveals.remove(&seat);
         }
         let pointer = matches!(
             input.event,
@@ -1650,37 +2442,69 @@ impl BaseRuntime {
             if !input.composing
                 && input.tree.pointer_hovers(pointer, target)
                 && (!collection.popup() || collection.open.presented)
-                && let Some(&row) = successors(Some(target), |&node| input.tree.parent(node))
-                    .take_while(|node| *node != self.controls[id].root)
-                    .find(|&node| {
-                        self.part_owner(node)
-                            == Some(PartOwner {
-                                control: id,
-                                part: OPTION,
+                && let Some(index) =
+                    successors(Some(target), |&node| input.tree.parent(node))
+                        .take_while(|node| *node != self.controls[id].root)
+                        .find_map(|node| {
+                            collection.row_nodes.get(&node).copied().filter(|&index| {
+                                collection.bound_node(input.tree, index) == Some(node)
                             })
-                    })
-                    .and_then(|node| {
-                        collection
-                            .rows
-                            .iter()
-                            .find(|&&row| row.node == node && collection.live_row(input.tree, row))
-                    })
+                        })
+                && collection.active != Some(index)
+                && collection.position(index).is_some()
+                && collection.enabled_live(input.tree, index)
             {
-                let index = collection.row_index(row);
-                if collection.active != Some(index)
-                    && collection.position(index).is_some()
-                    && (collection.palette() || collection.enabled(index))
-                {
-                    self.highlight(input.tree, input.surface, id, index, seat, false);
-                }
+                self.highlight(input.tree, input.surface, id, index, seat, false);
             }
             return false;
         }
-        if Some(target) != collection.editor_owner(&self.controls[id]) {
+        if collection.popup_search()
+            && collection.open.presented
+            && input.tree.input_control_key() == Some(target)
+            && let Some(KeyCode::Arrow(direction @ (NavDirection::Up | NavDirection::Down))) =
+                input.key()
+        {
+            if !input.composing && !input.tree.input_modifiers().shift {
+                let editor = collection.parts.input;
+                let next = if editor == Some(target) {
+                    match direction {
+                        NavDirection::Down => collection.initial_active(),
+                        _ => collection.move_active(input.tree, &KeyCode::End, seat),
+                    }
+                } else {
+                    collection.move_active(input.tree, &KeyCode::Arrow(direction), seat)
+                };
+                if let Some(index) = next {
+                    if let Some(row) = collection.bound_node(input.tree, index) {
+                        self.highlight(input.tree, input.surface, id, index, seat, true);
+                        let _ = input.tree.set_focus_for_seat(input.surface, seat, row);
+                    }
+                } else if direction == NavDirection::Up
+                    && let Some(editor) = editor
+                {
+                    let _ = input
+                        .tree
+                        .navigate_focus_for_seat(input.surface, seat, editor);
+                }
+            }
+            return true;
+        }
+        let editor = Some(target) == collection.editor_owner(&self.controls[id]);
+        let trigger = collection.parts.trigger == Some(target);
+        if !editor && !trigger {
             return false;
         }
-        let editable = collection.editable();
+        let editable = editor && collection.editable();
         let palette = collection.palette();
+        if palette
+            && collection.embedded
+            && collection.open.presented
+            && matches!(input.key(), Some(KeyCode::Escape))
+            && !input.composing
+        {
+            self.close_collection(input.tree, id, input.source());
+            return true;
+        }
         if editable && input.tree.semantic_flags(target).contains(F::SECRET) {
             return false;
         }
@@ -1778,8 +2602,7 @@ impl BaseRuntime {
                 return false;
             };
             if collection.kind == ControlKind::Autocomplete && !collection.explicit_highlight {
-                let value = UiValue::from(collection.inline_input_value.as_str());
-                self.submit_collection_value(
+                self.submit_autocomplete_text(
                     input.tree,
                     input.store,
                     input.surface,
@@ -1787,7 +2610,6 @@ impl BaseRuntime {
                     target,
                     seat,
                     source,
-                    value,
                 );
             } else if let Some(index) = collection.active {
                 self.choose_collection_item(
@@ -1798,7 +2620,14 @@ impl BaseRuntime {
                     source,
                     id,
                     index,
-                    false,
+                    None,
+                );
+            } else if palette {
+                let _ = input.tree.trigger_for_seat(
+                    target,
+                    &fret_core::input::EventKind::Submit,
+                    source,
+                    seat,
                 );
             }
             return true;
@@ -1824,16 +2653,36 @@ impl BaseRuntime {
                             .selected_index(self.controls[id].accepted_value())
                             .is_none()
                     {
-                        collection.move_active(input.tree, &KeyCode::End)
+                        collection.move_active(input.tree, &KeyCode::End, seat)
                     } else {
                         collection.active
                     }
                 } else {
-                    collection.move_active(input.tree, key)
+                    collection.move_active(input.tree, key, seat)
                 };
                 if let Some(index) = next {
+                    let anchor = (modifiers.shift && collection.multiple).then(|| {
+                        collection
+                            .anchor
+                            .or(collection.active)
+                            .filter(|&anchor| collection.enabled(anchor))
+                            .unwrap_or(index)
+                    });
+                    let range = anchor.and_then(|anchor| {
+                        Some(RangeExtension {
+                            anchor: collection.items.get(anchor)?.key.clone(),
+                            source,
+                        })
+                    });
                     self.highlight(input.tree, input.surface, id, index, seat, true);
-                    if modifiers.shift && collection_is_multiple(self, id) {
+                    if let Some(range) = range {
+                        if let Some(reveal) = self
+                            .collection_mut(id)
+                            .and_then(|collection| collection.reveals.get_mut(&seat))
+                        {
+                            reveal.range = Some(range);
+                            return true;
+                        }
                         self.choose_collection_item(
                             input.tree,
                             input.store,
@@ -1842,7 +2691,7 @@ impl BaseRuntime {
                             source,
                             id,
                             index,
-                            true,
+                            anchor,
                         );
                     }
                 }
@@ -1868,6 +2717,7 @@ impl BaseRuntime {
                     seat,
                     source,
                     value,
+                    None,
                 );
             }
             _ => return false,
@@ -1906,7 +2756,7 @@ impl BaseRuntime {
 
     fn read_collection_editor(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         id: ControlId,
         input: NodeId,
         update: QueryUpdate,
@@ -1916,10 +2766,21 @@ impl BaseRuntime {
         else {
             return false;
         };
-        let Some(collection) = self.collection_mut(id) else {
+        let Some(control) = self.controls.get_mut(id) else {
+            return false;
+        };
+        let Behavior::Collection(collection) = &mut control.behavior else {
             return false;
         };
         let changed = collection.inline_input_value != text;
+        if collection.exiting {
+            if matches!(update, QueryUpdate::Preedit)
+                || !changed && !matches!(update, QueryUpdate::Committed)
+            {
+                return false;
+            }
+            collection.end_exit(tree, &mut self.owners);
+        }
         collection.inline_input_value = text.clone();
         if matches!(update, QueryUpdate::Preedit)
             || collection.querying && collection.filter_query == text
@@ -1927,15 +2788,7 @@ impl BaseRuntime {
         {
             return false;
         }
-        collection.querying = true;
-        collection.explicit_highlight = false;
-        collection.filter_query = text;
-        collection.active = None;
-        if collection.palette() {
-            collection.refresh_commands(tree);
-        } else {
-            collection.filter_options();
-        }
+        collection.apply_query(tree, text);
         true
     }
 
@@ -1970,16 +2823,32 @@ impl BaseRuntime {
         let Some(collection) = self.collection_mut(id) else {
             return;
         };
-        if reveal && collection.external {
+        if reveal && collection.external && collection.bound_node(tree, index).is_none() {
             if let Some(key) = collection.items.get(index).map(|item| item.key.clone()) {
                 self.focus_collection_item(tree, surface, id, &key, seat);
             }
             return;
         }
-        collection.focus_request = None;
+        let previous = collection.active;
+        collection.reveals.remove(&seat);
         collection.active = Some(index);
         collection.explicit_highlight |= reveal;
-        self.project(tree, id);
+        if collection.registered_palette() && collection.fit_command_window() {
+            self.project(tree, id);
+        } else if previous != Some(index)
+            && let (Some(projector), Some(control), Some(collection)) =
+                (&self.projector, self.controls.get(id), self.collection(id))
+        {
+            let owner = collection.editor_owner(control);
+            for index in previous.into_iter().chain([index]) {
+                if let Some(&row) = collection.mounted.get(&index)
+                    && collection.live_row(tree, row)
+                {
+                    collection.project_row(projector, tree, control, owner, row);
+                }
+            }
+            collection.project_owner(projector, tree, control);
+        }
         if reveal
             && let Some(node) = self
                 .collection(id)
@@ -1991,13 +2860,56 @@ impl BaseRuntime {
 }
 
 impl Collection {
-    fn close(&mut self, tree: &mut UiTree) {
+    fn leave_focus(&mut self, tree: &UiTree, owner: NodeId, seat: SeatId) {
+        self.reveals.remove(&seat);
+        if self.focus_seat == Some(seat) {
+            self.focus_seat = tree.focused_seats().find_map(|(other, focus)| {
+                (other != seat && within(tree, focus, owner)).then_some(other)
+            });
+            if self.focus_seat.is_none() {
+                self.clear_focus();
+            }
+        }
+    }
+
+    fn clear_focus(&mut self) {
+        self.active = None;
+        self.reveals.clear();
+        self.focus_seat = None;
+        self.explicit_highlight = false;
+        self.typeahead.clear();
+    }
+
+    fn end_exit(&mut self, tree: &mut UiTree, owners: &mut FxHashMap<NodeId, PartOwner>) {
+        self.exiting = false;
+        self.reset_search();
+        self.query_read_pending = self.bound_query.is_some();
+        if let Some(items) = self.deferred_items.take() {
+            if self.external {
+                self.replace_external_items(tree, items, self.parts.trigger, owners);
+            } else {
+                self.replace_items(items);
+            }
+        }
+    }
+
+    fn close(&mut self, tree: &mut UiTree, owners: &mut FxHashMap<NodeId, PartOwner>) {
         if let Some(content) = self.content {
-            let _ = tree.retire_layer(content);
+            if self.embedded {
+                tree.set_control_hidden(content, true);
+            } else {
+                let _ = tree.retire_layer(content);
+            }
+            self.exiting = tree.pseudo_state(content).contains(P::EXITING);
         }
         self.open.set_requested_open(false);
-        self.open.retire();
-        self.reset_search();
+        self.clear_focus();
+        self.pending_anchor = None;
+        self.pending_text = None;
+        self.embedded_context = None;
+        if !self.exiting {
+            self.end_exit(tree, owners);
+        }
     }
 }
 
@@ -2037,14 +2949,24 @@ impl BaseRuntime {
         let Some(request) = ItemFocusRequest::begin(tree, surface, owner, seat, key.into()) else {
             return false;
         };
-        let Some(collection) = self.collection_mut(id) else {
-            return false;
-        };
-        collection.focus_request = Some(request);
-        if let Some((surface, node)) = collection.resolve_item_focus(tree) {
-            self.project(tree, id);
-            let _ = tree.scroll_into_view(surface, node);
+        let collection = self.collection_mut(id).expect("attached collection");
+        let index = collection.focus_index(key).expect("valid collection key");
+        collection.focus_seat.get_or_insert(seat);
+        if collection.bound_node(tree, index).is_some() {
+            self.highlight(tree, surface, id, index, seat, true);
         } else {
+            collection.reveals.insert(
+                seat,
+                CollectionReveal {
+                    focus: request,
+                    range: None,
+                },
+            );
+            if let (Some(projector), Some(control), Some(collection)) =
+                (&self.projector, self.controls.get(id), self.collection(id))
+            {
+                collection.project_owner(projector, tree, control);
+            }
             tree.request_anim_frame(surface);
         }
         true
@@ -2073,57 +2995,35 @@ impl BaseRuntime {
         {
             return false;
         }
+        let focus_owner = match &control.behavior {
+            Behavior::Collection(collection) => collection.editor_owner(control),
+            _ => None,
+        };
         let Behavior::Collection(collection) = &mut control.behavior else {
             return false;
         };
         let mut unique = FxHashSet::default();
-        if !items.iter().all(|item| unique.insert(&item.key)) {
+        if !items
+            .iter()
+            .all(|item| !item.key.is_empty() && unique.insert(&item.key))
+        {
             return false;
         }
         if collection.external && collection.items == items {
+            collection.deferred_items = None;
             return true;
         }
-        let previous: SmallVec<[_; 32]> = collection
-            .rows
-            .drain(..)
-            .map(|row| {
-                (
-                    row,
-                    collection.items.get(row.index).map(|item| item.key.clone()),
-                )
-            })
-            .collect();
-        collection.external = true;
-        collection.replace_items(items);
-        let mut reset = SmallVec::<[NodeId; 4]>::new();
-        let mut retired = SmallVec::<[NodeId; 32]>::new();
-        for (mut row, key) in previous {
-            if !collection.live_row(tree, row) {
-                self.owners.remove(&row.node);
-                continue;
-            }
-            let index = key
-                .and_then(|key| collection.indices.get(&key).copied())
-                .filter(|&index| collection.position(index).is_some());
-            match index {
-                Some(index) => {
-                    row.index = index;
-                    collection.rows.push(row);
-                    if !collection.enabled(index) {
-                        reset.push(row.node);
-                    }
-                }
-                None => {
-                    reset.push(row.node);
-                    retired.push(row.node);
-                }
-            }
+        if collection.exiting {
+            collection.deferred_items = Some(items);
+            return true;
         }
-        tree.reset_interactive_subtrees(reset);
-        for node in retired {
-            self.owners.remove(&node);
-            tree.set_control_pointer_focus(node, None);
-            tree.set_control_hidden(node, true);
+        let first_window = !collection.external;
+        collection.external = true;
+        collection.replace_external_items(tree, items, focus_owner, &mut self.owners);
+        if first_window && !collection.popup() {
+            collection.active = collection
+                .selected_index(&control.value_state.accepted)
+                .or_else(|| collection.initial_active());
         }
         self.project(tree, id);
         true
@@ -2151,6 +3051,13 @@ impl BaseRuntime {
         let Some(content) = collection.content else {
             return Ok(false);
         };
+        if collection.exiting && tree.pseudo_state(content).contains(P::EXITING) {
+            return Ok(true);
+        }
+        if collection.exiting {
+            self.sync_collection(tree, id);
+        }
+        let collection = self.collection(id).expect("attached collection");
         let mut pinned = SmallVec::<[_; 4]>::new();
         let mut window = SmallVec::<[_; 32]>::new();
         for (index, values) in rows {
@@ -2247,7 +3154,9 @@ impl BaseRuntime {
             part: OPTION,
         };
         let active: SmallVec<[NodeId; 32]> = collection.rows.iter().map(|row| row.node).collect();
-        collection.resolve_item_focus(tree);
+        collection.index_rows();
+        let mut seats: SmallVec<[_; 2]> = collection.reveals.keys().copied().collect();
+        seats.sort_unstable();
         for row in previous {
             tree.clear_logical_focus_item(row.node);
             self.owners.remove(&row.node);
@@ -2259,6 +3168,32 @@ impl BaseRuntime {
         self.owners
             .extend(active.into_iter().map(|node| (node, owner)));
         self.project(tree, id);
+        for seat in seats {
+            let Some((reveal, index)) = self
+                .collection_mut(id)
+                .and_then(|collection| collection.resolve_item_focus(tree, seat))
+            else {
+                continue;
+            };
+            let surface = reveal.focus.surface;
+            self.highlight(tree, surface, id, index, seat, true);
+            if let Some(range) = reveal.range
+                && let Some(anchor) = self
+                    .collection(id)
+                    .and_then(|collection| collection.focus_index(&range.anchor))
+            {
+                self.choose_collection_item(
+                    tree,
+                    store,
+                    surface,
+                    seat,
+                    range.source,
+                    id,
+                    index,
+                    Some(anchor),
+                );
+            }
+        }
         self.settle_logical_focus(tree);
         Ok(true)
     }

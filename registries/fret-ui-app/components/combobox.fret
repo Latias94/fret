@@ -1,6 +1,5 @@
 import "field.fret"
 import "overlay_motion.fret"
-import "scroll_area.fret"
 import "@fret-ui/icons/index.fret" as=icons
 
 style ".app-combobox-trigger" {
@@ -10,6 +9,7 @@ style ".app-combobox-trigger" {
     transition border-color "80ms" ease-out
 }
 style ".app-combobox-trigger:hover:not(:disabled)" { bg $surface.hover; }
+style ".app-combobox-trigger[data-open='true']" { border-color $border.focus; }
 style ".app-combobox-trigger:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-combobox-trigger:disabled" { bg $surface.raised; border-color $border.default; cursor auto; }
 style ".app-combobox-caption" {
@@ -85,6 +85,7 @@ style ".app-combobox-empty" {
     font-size $font.size-sm
     line-height 22
 }
+style ".app-combobox-results" { width "100%"; min-height 0; flex-direction column; padding $space.xs; overscroll-behavior contain; }
 
 export template Combobox {
     param items: list
@@ -96,43 +97,32 @@ export template Combobox {
     param results_height 144
     param disabled: bool = #false
 
-    state query: string = ""
-    state popup_open: bool = #false
-    tokens { combobox.matches "{filter_contains(items, 'label', query)}"; }
-
     box id=combobox part=root width="100%" flex-direction=column disabled="{disabled}" ...rest {
         use Field id=combobox-field label="{label}" {
-            button id=combobox-trigger part=trigger class="app-input-group app-combobox-trigger" role=combobox \
-                labelled-by="{label_ref}" aria-expanded="{popup_open}" {
+          combobox id=combobox-control bind:value="{value}" width="100%" {
+            button id=combobox-trigger part=trigger class="app-input-group app-combobox-trigger" labelled-by="{label_ref}" {
                 text id=combobox-placeholder class="app-combobox-caption placeholder" value="{placeholder}" when="{value == null || value == ''}"
                 for id=combo-caption item=option in="{items}" key=id {
                     text id=combobox-value part=label class=app-combobox-caption value="{option.label}" when="{option.id == value}"
                 }
                 use icons::Icon id=combobox-chevron path=$icons::icon.chevron-down \
                     color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
-                on "click" { set "query" "''"; set "popup_open" "{!popup_open}"; }
             }
-            box id=combobox-popup part=popup class="app-combobox-popup app-overlay-motion app-overlay-motion-anchored" \
-                layer=popover anchor="#combobox-trigger" placement=below-start placement-size="match-anchor-width fit-available-main" \
-                bind:open="{popup_open}" focus-scope=trap nav-trap=vertical {
-                text_input id=combobox-search part=search class=app-combobox-search aria-label="{search_label}" \
-                    placeholder="{search_label}" bind:value="{query}" commit=change autofocus=#true
-                box id=combobox-list part=list role=listbox labelled-by="{label_ref}" min-height=0 height="{results_height}" {
-                    use ScrollArea id=combobox-results label="{label}" visibility=hover content_padding=xs overscroll=contain {
-                        for id=combobox-options item=option in="{$combobox.matches}" key=id {
-                            button id=combobox-option part=option class=app-combobox-option role=option aria-label="{option.label}" \
-                                selected="{value == option.id}" disabled="{option.disabled == true}" {
-                                text id=combobox-option-label class=app-combobox-caption value="{option.label}"
-                                use icons::Icon id=combobox-option-check path=$icons::icon.check \
-                                    color="{option.disabled == true ? $text.disabled : $accent.brand}" when="{value == option.id}" pointer-filter=ignore-tree
-                                on "click" { set "value" "{option.id}"; set "popup_open" "{false}"; }
-                            }
+            box id=combobox-popup part=content class="app-combobox-popup app-overlay-motion app-overlay-motion-anchored" labelled-by="{label_ref}" {
+                text_input id=combobox-search part=input class=app-combobox-search aria-label="{search_label}" placeholder="{search_label}"
+                scroll_view id=scroll-area-viewport class=app-combobox-results height="{results_height}" scroll-axis=vertical focusable=#false {
+                    for id=combobox-options item=option in="{items}" key=id {
+                        box id=combobox-option part=option class=app-combobox-option item-key="{option.id}" \
+                            aria-label="{option.label}" disabled="{option.disabled == true}" {
+                            text id=combobox-option-label part=option-label class=app-combobox-caption value="{option.label}"
+                            use icons::Icon id=combobox-option-check path=$icons::icon.check \
+                                color="{option.disabled == true ? $text.disabled : $accent.brand}" when="{value == option.id}" pointer-filter=ignore-tree
                         }
-                        text id=combobox-empty part=empty class=app-combobox-empty role=status value="{empty_label}" \
-                            when="{(len($combobox.matches) ?? 0) == 0}"
                     }
+                    text id=combobox-empty part=empty class=app-combobox-empty role=status aria-live=polite value="{empty_label}"
                 }
             }
+          }
         }
     }
 }
@@ -145,6 +135,7 @@ export template Autocomplete {
     param placeholder "Start typing"
     param results_height 140
     param disabled #false
+    param empty_label "No matching options"
 
     use Field id=autocomplete-field label="{label}" disabled="{disabled}" {
         autocomplete id=autocomplete part=root bind:value="{value}" width="100%" ...rest {
@@ -152,13 +143,14 @@ export template Autocomplete {
                 labelled-by="{label_ref}" described-by="{description_ref}" aria-invalid="{invalid}" placeholder="{placeholder}"
             box id=autocomplete-popup part=content class="app-combobox-popup app-overlay-motion app-overlay-motion-anchored" \
                 labelled-by="{label_ref}" height="{results_height}" {
-                use ScrollArea id=autocomplete-scroll label="{label}" visibility=hover content_padding=xs {
+                scroll_view id=autocomplete-scroll class=app-combobox-results height="100%" scroll-axis=vertical focusable=#false {
                     for id=autocomplete-options item=item in="{items}" key=id {
                         box id=autocomplete-option part=option class=app-combobox-option item-key="{item.id}" \
                             aria-label="{item.label}" disabled="{item.disabled == true}" {
                             text id=autocomplete-option-label part=option-label class=app-combobox-caption value="{item.label}"
                         }
                     }
+                    text id=autocomplete-empty part=empty class=app-combobox-empty role=status aria-live=polite value="{empty_label}"
                 }
             }
         }

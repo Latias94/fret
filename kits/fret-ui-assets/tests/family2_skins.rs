@@ -1,0 +1,524 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{sync::Arc, time::Duration};
+
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{Accessibility, GraftTarget, accesskit};
+use fret_core::{
+    CommandDescriptor, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PseudoState, SeatId,
+    UiAction, text::TextLayoutCache,
+};
+use fret_data::{
+    UiValue,
+    asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    },
+};
+use fret_test::{FretTester, ddmin};
+use fret_ui_assets::BuiltinAssetProvider;
+
+struct FixtureAssets {
+    source: Arc<[u8]>,
+    builtin: BuiltinAssetProvider,
+}
+
+impl AssetProvider for FixtureAssets {
+    fn package_roots(&self) -> &PackageRoots {
+        self.builtin.package_roots()
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if uri == "fixture.fret" {
+            return AssetStatus::Ready {
+                bytes: AssetBytes::Shared(self.source.clone()),
+                rev: 1,
+            };
+        }
+        self.builtin.fetch(uri)
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        if uri == "fixture.fret" {
+            Some(1)
+        } else {
+            self.builtin.revision(uri)
+        }
+    }
+}
+
+struct DiscardChanges;
+
+impl TreeChangeHandler for DiscardChanges {
+    fn node_added(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn node_removed(&mut self, _: &NodeRef) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Listbox,
+    Select,
+    Combobox,
+    Autocomplete,
+    Palette,
+    StudioPalette,
+}
+
+impl Kind {
+    fn parts(self, official: bool) -> (&'static str, &'static str) {
+        match (self, official) {
+            (Self::Listbox, _) => ("custom-list", "custom-list"),
+            (Self::Select, true) => ("select-trigger", "select-trigger"),
+            (Self::Combobox, true) => ("combobox-trigger", "combobox-search"),
+            (Self::Autocomplete, true) => ("autocomplete-input", "autocomplete-input"),
+            (Self::Palette, true) => ("command-palette-trigger", "command-palette-search"),
+            (Self::StudioPalette, true) => ("palette-open", "palette-query"),
+            (Self::Select, false) => ("launcher", "launcher"),
+            (Self::Palette | Self::StudioPalette, false) => ("launcher", "search"),
+            _ => ("search", "search"),
+        }
+    }
+
+    fn source(self, official: bool) -> String {
+        if official && !matches!(self, Self::Listbox) {
+            let (package, template, params) = match self {
+                Self::Select => ("app", "Select", "items=\"{options}\" value=\"{selected}\""),
+                Self::Combobox => (
+                    "app",
+                    "Combobox",
+                    "items=\"{options}\" value=\"{selected}\"",
+                ),
+                Self::Autocomplete => (
+                    "app",
+                    "Autocomplete",
+                    "items=\"{options}\" value=\"{selected}\"",
+                ),
+                Self::Palette => ("app", "CommandPalette", ""),
+                Self::StudioPalette => (
+                    "studio",
+                    "CommandPalette",
+                    "open=#false query=\"{query}\" commands=#null on_open=#null on_close=#null on_select=#null on_submit=#null",
+                ),
+                Self::Listbox => unreachable!(),
+            };
+            return format!(
+                r#"
+                import "@fret-ui/{package}/index.fret" as=official
+                import "@fret-ui/{package}/themes/dark.fret"
+                template Main {{
+                    state selected: string = ""
+                    state query: string = ""
+                    box flex-direction=column width="100%" height="100%" {{
+                        use official::{template} id=widget {params}
+                        button "After" id=after height=24;
+                    }}
+                }}
+            "#
+            );
+        }
+        let rows = r#"
+            text "Aster" id=first part=option height=24;
+            text "Birch" id=blocked part=option disabled=#true height=24;
+            text "Cedar" id=last part=option height=24;
+        "#;
+        let input = r#"text_input id=search part=input height=24 width=140;"#;
+        let trigger = r#"box id=launcher part=trigger height=24 width=140;"#;
+        let control = match self {
+            Self::Listbox if official => format!(
+                "listbox id=custom-list {{ box part=content flex-direction=column {{ {rows} }} }}"
+            ),
+            Self::Listbox => format!("listbox id=custom-list flex-direction=column {{ {rows} }}"),
+            Self::Select => format!(
+                "select {{ {trigger} box part=content flex-direction=column {{ {rows} }} }}"
+            ),
+            Self::Combobox => format!(
+                "combobox {{ {input} box part=content flex-direction=column {{ {rows} }} }}"
+            ),
+            Self::Autocomplete => format!(
+                "autocomplete {{ {input} box part=content flex-direction=column {{ {rows} }} }}"
+            ),
+            Self::Palette | Self::StudioPalette => format!(
+                r#"
+                command_palette {{ {trigger} box part=content flex-direction=column {{
+                    {input}
+                    box part=results flex-direction=column {{
+                        text "" part=option height=24;
+                        text "" part=option height=24;
+                        text "" part=option height=24;
+                    }}
+                }} }}
+            "#
+            ),
+        };
+        format!(
+            r#"template Main {{ box width="100%" height="100%" flex-direction=column {{
+            {control}
+            button "After" id=after height=24;
+        }} }}"#
+        )
+    }
+}
+
+fn mount(kind: Kind, official: bool) -> FretTester {
+    let mut assets = FixtureAssets {
+        source: Arc::from(kind.source(official).into_bytes()),
+        builtin: BuiltinAssetProvider::new(),
+    };
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut assets, &AssetUri::new("fixture.fret").unwrap()).unwrap()
+    else {
+        panic!("missing fixture")
+    };
+    let mut store = fret_data::DataStore::new();
+    let options = store.path("options");
+    let rows = [
+        ("aster", "Aster", false),
+        ("birch", "Birch", true),
+        ("cedar", "Cedar", false),
+    ]
+    .map(|(key, label, disabled)| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), key.into()),
+                ("label".into(), label.into()),
+                ("disabled".into(), UiValue::Bool(disabled)),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    });
+    assert!(store.set(options, UiValue::List(rows.into())));
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Main",
+        (520.0, 420.0),
+        fret_base::CONTROL_TAGS,
+        store,
+    )
+    .unwrap();
+    for label in ["Aster", "Birch", "Cedar"] {
+        let action = ui.store.action_interner_mut().intern(label);
+        ui.tree.commands_mut().register(
+            CommandDescriptor::new(action, label).with_enablement(move |_, _, _| label != "Birch"),
+        );
+    }
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+fn node(ui: &FretTester, key: &str) -> NodeId {
+    ui.mounted()
+        .unwrap()
+        .live_nodes()
+        .find(|&node| ui.tree.key(node) == Some(key))
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn key(ui: &mut FretTester, key: KeyCode) {
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(key, Default::default()),
+        repeat: false,
+    });
+}
+
+fn update(
+    bridge: &mut Accessibility,
+    ui: &FretTester,
+    text: &mut TextLayoutCache,
+) -> Vec<accesskit::TreeUpdate> {
+    bridge.update(
+        &ui.tree,
+        ui.root(),
+        text,
+        GraftTarget {
+            tree_id: accesskit::TreeId::ROOT,
+            scale: 1.0,
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UiOp {
+    Next,
+    Previous,
+    First,
+    Last,
+    Filter,
+    Accept,
+    Escape,
+    FocusLauncher,
+    FocusOutside,
+    Frame,
+}
+
+fn replay(
+    kind: Kind,
+    official: bool,
+    operations: &[UiOp],
+    check_commit: bool,
+) -> Result<(), &'static str> {
+    let mut ui = mount(kind, official);
+    let (launcher, owner) = kind.parts(official);
+    let launcher = node(&ui, launcher);
+    let owner = node(&ui, owner);
+    let root = ui.root();
+    assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, launcher));
+    let mut bridge = Accessibility::default();
+    let mut text = TextLayoutCache::new();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &ui, &mut text).pop().unwrap();
+    let mut consumer = Tree::new(initial, true);
+    if matches!(kind, Kind::Listbox) {
+        key(&mut ui, KeyCode::Home);
+    } else if matches!(kind, Kind::Autocomplete) || matches!(kind, Kind::Combobox) && !official {
+        key(&mut ui, KeyCode::Arrow(NavDirection::Down));
+    } else {
+        key(&mut ui, KeyCode::Enter);
+    }
+    ui.pump(Duration::from_millis(200)).unwrap();
+    for delta in update(&mut bridge, &ui, &mut text) {
+        consumer.update_and_process_changes(delta, &mut DiscardChanges);
+    }
+    let active_label = |consumer: &Tree, ui: &FretTester| {
+        let owner = consumer.state().node_by_tree_local_id(
+            accesskit::NodeId(ui.tree.semantics_id(owner)),
+            accesskit::TreeId::ROOT,
+        )?;
+        owner.active_descendant()?.label()
+    };
+    if active_label(&consumer, &ui).as_deref() != Some("Aster") {
+        return Err("opening derives the same initial native highlight");
+    }
+    let control = ui
+        .base
+        .control(owner)
+        .or_else(|| ui.base.part_owner(owner).map(|part| part.control))
+        .unwrap();
+    let palette = matches!(kind, Kind::Palette | Kind::StudioPalette);
+    let cedar_action = ui.store.action_interner_mut().intern("Cedar");
+    let cedar_key = if palette {
+        cedar_action.0.to_string()
+    } else if official && !matches!(kind, Kind::Listbox) {
+        "cedar".into()
+    } else {
+        "last".into()
+    };
+    let popup = ui.tree.surface_layers(root).next().map(|layer| layer.root);
+    if check_commit {
+        assert_eq!(
+            ui.tree.focused(),
+            Some(owner),
+            "{kind:?} official={official}"
+        );
+        assert_eq!(
+            consumer
+                .state()
+                .focus()
+                .and_then(|node| node.label())
+                .as_deref(),
+            Some("Aster")
+        );
+        assert!(ui.take_output().actions.is_empty());
+    }
+    for operation in operations {
+        match operation {
+            UiOp::Next => {
+                if check_commit && official && matches!(kind, Kind::Combobox) {
+                    key(&mut ui, KeyCode::Arrow(NavDirection::Down));
+                }
+                key(&mut ui, KeyCode::Arrow(NavDirection::Down));
+            }
+            UiOp::Previous => key(&mut ui, KeyCode::Arrow(NavDirection::Up)),
+            UiOp::First => key(&mut ui, KeyCode::Home),
+            UiOp::Last => key(&mut ui, KeyCode::End),
+            UiOp::Filter => {
+                ui.dispatch(InputEvent::TextCommit("Ce".into()));
+            }
+            UiOp::Accept => {
+                if check_commit
+                    && !official
+                    && let Some(popup) = popup
+                {
+                    ui.tree.set_exit_transition(popup, true);
+                }
+                key(&mut ui, KeyCode::Enter);
+                if check_commit {
+                    let output = ui.take_output();
+                    if palette {
+                        assert!(
+                            matches!(output.actions.as_slice(), [UiAction::Trigger { action, source, .. }] if *action == cedar_action && *source == launcher)
+                        );
+                    } else {
+                        assert!(output.actions.is_empty());
+                        assert_eq!(
+                            ui.base.state(control).unwrap().accepted_value().as_str(),
+                            Some(cedar_key.as_str())
+                        );
+                    }
+                    assert!(
+                        !ui.base
+                            .collection(control)
+                            .unwrap()
+                            .open_state(&ui.tree)
+                            .presented
+                    );
+                    assert_eq!(
+                        ui.tree.focused(),
+                        Some(launcher),
+                        "{kind:?} official={official}"
+                    );
+                    if let Some(popup) = popup {
+                        assert!(
+                            ui.tree.pseudo_state(popup).contains(PseudoState::EXITING),
+                            "{kind:?} official={official}"
+                        );
+                    }
+                }
+            }
+            UiOp::Escape => key(&mut ui, KeyCode::Escape),
+            UiOp::FocusLauncher => {
+                if ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, launcher) {
+                    match kind {
+                        Kind::Listbox => key(&mut ui, KeyCode::Home),
+                        Kind::Autocomplete => key(&mut ui, KeyCode::Arrow(NavDirection::Down)),
+                        Kind::Combobox if !official => {
+                            key(&mut ui, KeyCode::Arrow(NavDirection::Down));
+                        }
+                        _ => key(&mut ui, KeyCode::Enter),
+                    }
+                }
+            }
+            UiOp::FocusOutside => key(&mut ui, KeyCode::Tab),
+            UiOp::Frame => {
+                if check_commit
+                    && !official
+                    && let Some(popup) = popup
+                {
+                    ui.tree.finish_exit_transition(popup);
+                }
+            }
+        }
+        let elapsed = if check_commit && matches!(operation, UiOp::Frame) {
+            250
+        } else {
+            16
+        };
+        ui.pump(Duration::from_millis(elapsed)).unwrap();
+        for delta in update(&mut bridge, &ui, &mut text) {
+            consumer.update_and_process_changes(delta, &mut DiscardChanges);
+        }
+        let native_owner = consumer.state().node_by_tree_local_id(
+            accesskit::NodeId(ui.tree.semantics_id(owner)),
+            accesskit::TreeId::ROOT,
+        );
+        let active = ui
+            .tree
+            .semantic_node(owner)
+            .and_then(|node| node.active_descendant);
+        if native_owner
+            .and_then(|owner| owner.active_descendant())
+            .map(|node| node.locate().0)
+            != active.map(|node| accesskit::NodeId(ui.tree.semantics_id(node)))
+        {
+            return Err("the live consumer follows or clears the current active row");
+        }
+        if active_label(&consumer, &ui).as_deref() == Some("Birch") {
+            return Err("disabled rows never receive the active descendant");
+        }
+        if check_commit {
+            match operation {
+                UiOp::Next => {
+                    let active = active.unwrap_or_else(|| {
+                        panic!("{kind:?} official={official} has no active descendant")
+                    });
+                    assert_eq!(
+                        ui.tree.state_attr(active, "data-key"),
+                        Some(cedar_key.as_str()),
+                        "{kind:?} official={official}"
+                    );
+                    assert_eq!(active_label(&consumer, &ui).as_deref(), Some("Cedar"));
+                    let focus = if official && matches!(kind, Kind::Combobox) {
+                        active
+                    } else {
+                        owner
+                    };
+                    assert_eq!(ui.tree.focused(), Some(focus));
+                    assert_eq!(
+                        consumer.state().focus().map(|node| node.locate().0),
+                        Some(accesskit::NodeId(ui.tree.semantics_id(active)))
+                    );
+                }
+                UiOp::Frame => {
+                    assert_eq!(ui.tree.focused(), Some(launcher));
+                    assert_eq!(
+                        consumer.state().focus().map(|node| node.locate().0),
+                        Some(accesskit::NodeId(
+                            ui.tree.semantics_id(active.unwrap_or(launcher))
+                        ))
+                    );
+                    assert!(ui.take_output().actions.is_empty());
+                    if let Some(popup) = popup {
+                        assert!(!ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+                        assert!(!ui.tree.layers().contains(popup));
+                        assert_eq!(active, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn collections_replay_into_a_live_accesskit_consumer_on_two_skins() {
+    const OPS: [UiOp; 10] = [
+        UiOp::Next,
+        UiOp::Previous,
+        UiOp::Last,
+        UiOp::First,
+        UiOp::Filter,
+        UiOp::Accept,
+        UiOp::Escape,
+        UiOp::FocusLauncher,
+        UiOp::FocusOutside,
+        UiOp::Frame,
+    ];
+    for kind in [
+        Kind::Listbox,
+        Kind::Select,
+        Kind::Combobox,
+        Kind::Autocomplete,
+        Kind::Palette,
+        Kind::StudioPalette,
+    ] {
+        for official in [false, true] {
+            replay(
+                kind,
+                official,
+                &[UiOp::Next, UiOp::Accept, UiOp::Frame],
+                true,
+            )
+            .unwrap_or_else(|invariant| panic!("{kind:?} official={official}: {invariant}"));
+            let mut seed = 173_u32;
+            for _ in 0..4 {
+                let operations: Vec<_> = (0..24)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        OPS[(seed >> 24) as usize % OPS.len()]
+                    })
+                    .collect();
+                if let Err(invariant) = replay(kind, official, &operations, false) {
+                    let minimal = ddmin(&operations, |candidate| {
+                        replay(kind, official, candidate, false) == Err(invariant)
+                    })
+                    .unwrap();
+                    panic!(
+                        "{kind:?} official={official}: {invariant}; minimized operations: {minimal:?}"
+                    );
+                }
+            }
+        }
+    }
+}

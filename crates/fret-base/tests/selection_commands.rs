@@ -278,6 +278,7 @@ fn listbox_groups_skip_disabled_and_multiselect_with_typeahead() {
                 .contains(SemanticsFlags::DISABLED)
         );
         ui.focus(skin.control);
+        ui.key(KeyCode::Home);
         assert_eq!(ui.active(owner), Some(aster));
         ui.key(KeyCode::Space);
         ui.key(KeyCode::Arrow(NavDirection::Down));
@@ -396,7 +397,7 @@ fn select_keeps_focus_and_popup_until_write_acceptance() {
                 .pseudo_state(popup)
                 .contains(fret_core::PseudoState::EXITING)
         );
-        assert_eq!(ui.tree.state_attr(popup, "data-state"), Some("closed"));
+        assert_eq!(ui.tree.state_attr(opener, "data-state"), Some("closed"));
         assert!(!ui.tree.eligibility(popup).is_focus_eligible());
         ui.tree.finish_exit_transition(popup);
         let _ = ui.tree.tick_animations(0.0);
@@ -534,9 +535,10 @@ fn palette_uses_opening_context_shortcuts_stable_matches_and_ime() {
         assert!(row.flags.contains(SemanticsFlags::DISABLED));
         assert_eq!(ui.tree.state_attr(enabled, "data-shortcut"), Some("F4"));
         ui.key(KeyCode::Arrow(NavDirection::Up));
-        assert_eq!(ui.active(input), Some(disabled));
-        ui.key(KeyCode::Enter);
-        assert!(ui.tree.pending_actions().is_empty());
+        assert_eq!(ui.active(input), Some(enabled));
+        ui.key(KeyCode::Home);
+        assert_eq!(ui.active(input), Some(enabled));
+        assert_eq!(ui.tree.state_attr(enabled, "data-selected"), Some("true"));
         assert!(ui.collection(skin).open_state(&ui.tree).presented);
         ui.key(KeyCode::Arrow(NavDirection::Down));
         ui.dispatch(InputEvent::ImePreedit {
@@ -624,8 +626,8 @@ fn palette_close_freezes_rendered_query_and_results_until_reopen() {
                     .pseudo_state(popup)
                     .contains(fret_core::PseudoState::EXITING)
             );
-            assert_eq!(ui.collection(skin).filter_query(), "");
-            assert!(ui.collection(skin).command_results().is_empty());
+            assert_eq!(ui.collection(skin).filter_query(), "Launch");
+            assert_eq!(ui.collection(skin).command_results().len(), 1);
             assert_eq!(ui.tree.visual_bounds(row), Some(row_bounds));
             assert!(ui.tree.eligibility(row).is_painted());
             assert!(!ui.tree.can_interact_in(root, row, Interaction::Read));
@@ -728,6 +730,7 @@ fn virtual_listbox_reuses_mounts_and_retires_stale_actions_across_ten_thousand_r
         .map(|(key, values)| CollectionItem::new(key, values[0].as_str().unwrap()))
         .collect();
     assert!(ui.runtime.set_collection_items(&mut ui.tree, id, items));
+    ui.focus("spool");
     let window = |ui: &mut Harness, pool: &mut VirtualRowPool<SmolStr>, offset: usize| {
         assert!(
             ui.runtime

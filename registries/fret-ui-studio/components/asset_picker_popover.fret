@@ -100,7 +100,7 @@ export template AssetPickerPopover {
                 scroll_view id=asset-picker-viewport part=viewport width="100%" height=168 focusable=#false \
                     flex-direction=column overscroll-behavior=contain {
                     if "{empty}" id=asset-picker-is-empty {
-                        text "No matching assets" id=asset-picker-empty part=empty class=studio-asset-picker-empty
+                        text "No matching assets" id=asset-picker-empty part=empty class=studio-asset-picker-empty role=status aria-live=polite
                     }
                     host_slot id=asset-picker-content part=content width="100%" flex-direction=column
                 }

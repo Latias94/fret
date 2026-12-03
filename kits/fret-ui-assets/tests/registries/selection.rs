@@ -1,8 +1,10 @@
 use std::{iter, time::Duration};
 
+use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
     EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
     PseudoState, UiAction, UiTree,
+    input::EditPhase,
     layout::Direction,
     semantics::{SemanticsFlags, SemanticsRole},
 };
@@ -484,17 +486,60 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     );
     assert_eq!(ui.tree.focused(), Some(high));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
-    ui.pump(Duration::from_millis(120)).unwrap();
-    assert!(!ui.tree.layers().contains(popup));
-    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert!(ui.tree.layers().contains(popup));
+    assert!(!ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
     let actions = ui.take_output().actions;
     let host_edits: Vec<_> = actions
         .iter()
         .filter(|action| matches!(action, UiAction::SetPath { path, .. } if *path == chosen))
         .collect();
-    assert!(
-        matches!(host_edits.as_slice(), [UiAction::SetPath { mode: EditMode::Absolute(value), .. }] if value.as_str() == Some("high"))
-    );
+    let [
+        UiAction::SetPath {
+            phase: EditPhase::Begin,
+            ..
+        },
+        commit @ UiAction::SetPath {
+            mode: EditMode::Absolute(value),
+            phase: EditPhase::Commit,
+            ..
+        },
+    ] = host_edits.as_slice()
+    else {
+        panic!("expected a begin and commit on the host path");
+    };
+    assert_eq!(value.as_str(), Some("high"));
+    assert!(ui.acknowledge_base_write(
+        commit,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "rejected".into(),
+            message: "Try again".into(),
+        })
+    ));
+    assert!(ui.tree.layers().contains(popup));
+    assert_eq!(ui.tree.state_attr(search, "data-query"), Some(" HIGH "));
+    assert_eq!(ui.tree.focused(), Some(high));
+    key(&mut ui, KeyCode::Enter, Modifiers::default());
+    let actions = ui.take_output().actions;
+    let commit = actions
+        .iter()
+        .find(|action| {
+            matches!(action, UiAction::SetPath {
+        path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, ..
+    } if *path == chosen && value.as_str() == Some("high"))
+        })
+        .unwrap();
+    assert!(ui.store.set(chosen, "high".into()));
+    assert!(ui.acknowledge_base_write(
+        commit,
+        WriteOutcome::Accepted {
+            canonical: "high".into(),
+            revision: 7
+        }
+    ));
+    assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+    ui.pump(Duration::from_millis(120)).unwrap();
+    assert!(!ui.tree.layers().contains(popup));
+    assert_eq!(ui.tree.focused(), Some(trigger));
 
     let unavailable: Vec<_> = (0..20).map(|i| format!("Unavailable {i}")).collect();
     set_presets(

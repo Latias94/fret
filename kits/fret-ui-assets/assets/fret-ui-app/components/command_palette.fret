@@ -32,6 +32,7 @@ layer "components" {
     }
     export style ".app-command-result:hover:not(:disabled)" { bg $surface.hover; }
     export style ".app-command-result:focus-visible" { bg $surface.hover; ring-color $border.focus; ring-width 2; ring-offset 1; }
+    export style ".app-command-result[data-active='true']" { bg $surface.hover; }
     export style ".app-command-result:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
     export style ".app-command-result:disabled" { color $text.disabled; cursor auto; }
 
@@ -57,6 +58,13 @@ layer "components" {
     style ".app-command-result-shortcut:disabled" { color $text.disabled; }
 }
 
+template AppRegisteredCommand {
+    box part=option class=app-command-result {
+        text part=option-label class=app-command-result-label
+        text part=shortcut class=app-command-result-shortcut
+    }
+}
+
 // Omit `query` for instance-local search. Pass a writable string path to control it.
 // `items` takes { id, label, disabled?, shortcut? }. Selecting an item emits its id.
 // A custom `results` slot receives `search_query` and `matches`. Pass `items` to share the built-in filter and empty state.
@@ -77,7 +85,10 @@ export template CommandPalette {
     state local_query: string = ""
     tokens { command-palette.matches "{filter_contains(items, 'label', query ?? local_query)}"; }
 
-    box id=command-palette part=root class=app-command-palette ...rest {
+    command_palette id=command-palette part=root class=app-command-palette ...rest \
+        bind:open="{open}" query="{query}" presentation="{presentation}" placement-inset=$space.xl \
+        authored-results="{items != null || has_slot('results')}" \
+        scrim-color=$scrim.modal backdrop-blur="{presentation != 'embedded' && !$env.high-contrast && !$env.reduced-transparency ? $overlay.blur : 0}" {
         if "{presentation != 'embedded' || has_slot('trigger')}" id=command-palette-show-trigger {
             box id=command-palette-anchor part=anchor {
                 slot trigger id=slot-trigger {
@@ -89,14 +100,10 @@ export template CommandPalette {
                 }
             }
         }
-        if "{presentation != 'embedded' || open}" id=command-palette-present {
-            box id=command-palette-panel part=panel class="app-overlay-surface app-command-panel" class:app-overlay-motion="{presentation != 'embedded'}" \
+            box id=command-palette-panel part=content class="app-overlay-surface app-command-panel" class:app-overlay-motion="{presentation != 'embedded'}" \
                 presentation="{presentation}" width="{presentation == 'embedded' ? '100%' : min(416, $env.vw - 2 * $space.lg)}" \
                 role="{presentation == 'embedded' ? 'box' : 'dialog'}" \
-                layer="{presentation == 'embedded' ? null : 'modal'}" bind:open="{open}" \
-                anchor="{presentation == 'embedded' ? null : '#command-palette-anchor'}" placement=viewport-top placement-inset=$space.xl \
-                labelled-by="#command-palette-title" scrim-color=$scrim.modal on-dismiss="{on_dismiss}" \
-                backdrop-blur="{presentation != 'embedded' && !$env.high-contrast && !$env.reduced-transparency ? $overlay.blur : 0}" {
+                labelled-by="#command-palette-title" on-dismiss="{on_dismiss}" {
                 box id=command-palette-header part=header class=app-command-header {
                     text id=command-palette-title part=title class=app-overlay-title value="{title}"
                     if "{on_dismiss != null}" id=command-palette-can-close {
@@ -105,31 +112,38 @@ export template CommandPalette {
                 }
                 text id=command-palette-search-label part=search-label class=app-field-label value="{search_label}"
                 if "{query != null}" id=command-palette-controlled-search {
-                    text_input id=command-palette-search part=search class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
+                    text_input id=command-palette-search part=input class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
                         bind:value="{query}" commit=change autofocus=#true
                 }
                 else {
-                    text_input id=command-palette-search part=search class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
+                    text_input id=command-palette-search part=input class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
                         bind:value="{local_query}" commit=change autofocus=#true
                 }
                 scroll_view id=command-palette-results part=results class=app-command-results height="{results_height}" {
-                    if "{(!has_slot('results') || items != null) && (len($command-palette.matches) ?? 0) == 0}" id=command-palette-no-items {
-                        text id=command-palette-empty part=empty class=app-command-empty value="{empty_label}"
+                    if "{!has_slot('results') || items != null}" id=command-palette-no-items {
+                        text id=command-palette-empty part=empty class=app-command-empty role=status aria-live=polite value="{empty_label}"
                     }
                     slot results id=slot-results search_query="{query ?? local_query}" matches="{$command-palette.matches}" {
-                        for item=item in="{$command-palette.matches}" key=id id=command-palette-items {
-                            button id=command-palette-item class=app-command-result aria-label="{item.label}" \
+                        for item=item in="{items}" key=id id=command-palette-items {
+                            button id=command-palette-item part=option item-key="{item.id}" class=app-command-result aria-label="{item.label}" \
                                 disabled="{item.disabled == true}" on-click="{on_select}" arg="{item.id}" {
-                                text id=command-palette-item-label class=app-command-result-label value="{item.label}"
+                                text id=command-palette-item-label part=option-label class=app-command-result-label value="{item.label}"
                                 if "{item.shortcut != null && item.shortcut != ''}" id=command-palette-item-has-shortcut {
                                     text id=command-palette-item-shortcut class=app-command-result-shortcut value="{item.shortcut}"
                                 }
                             }
                         }
+                        if "{items == null}" id=command-palette-registered {
+                            use AppRegisteredCommand id=command-slot-1
+                            use AppRegisteredCommand id=command-slot-2
+                            use AppRegisteredCommand id=command-slot-3
+                            use AppRegisteredCommand id=command-slot-4
+                            use AppRegisteredCommand id=command-slot-5
+                            use AppRegisteredCommand id=command-slot-6
+                        }
                     }
                 }
                 slot footer id=slot-footer
             }
-        }
     }
 }

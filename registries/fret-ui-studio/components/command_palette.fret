@@ -30,7 +30,12 @@ layer studio-palette {
     style ".studio-palette-option:hover" { bg $surface.hover; }
     style ".studio-palette-option:active" { bg $surface.pressed; }
     style ".studio-palette-option:focus-visible" { ring-width 1; ring-color $border.focus; }
+    style ".studio-palette-option[data-active='true']" { bg $surface.hover; }
     style ".studio-palette-option:disabled" { color $text.disabled; }
+}
+
+template StudioRegisteredCommand {
+    text part=option class=studio-palette-option
 }
 
 export template CommandPalette {
@@ -42,24 +47,28 @@ export template CommandPalette {
     param on_select
     param on_submit
 
-    box id=command-palette ...rest {
+    command_palette id=command-palette ...rest bind:open="{open}" query="{query}" authored-results="{commands != null}" placement-inset=56 scrim-color=$scrim.modal {
         box id=palette-trigger {
-            slot trigger merge-props=#true on-click="{on_open}" aria-expanded="{open}" {
-                button id=palette-open class=studio-palette-option label="Commands" aria-label="Command palette"
+            slot trigger merge-props=#true part=trigger on-click="{on_open}" {
+                button id=palette-open part=trigger class=studio-palette-option label="Commands" aria-label="Command palette" on-click="{on_open}"
             }
         }
-        box id=palette-panel class=studio-palette-panel layer=modal anchor="#palette-trigger" placement=viewport-top placement-inset=56 \
-            role=dialog aria-label="Command palette" bind:open="{open}" on-dismiss="{on_close}" scrim-color=$scrim.modal {
-            text_input id=palette-query class=studio-palette-search bind:value="{query}" commit=change autofocus=#true \
+        box id=palette-panel part=content class=studio-palette-panel role=dialog aria-label="Command palette" on-dismiss="{on_close}" {
+            text_input id=palette-query part=input class=studio-palette-search bind:value="{query}" commit=change autofocus=#true \
                 placeholder="Type a command…" aria-label="Search commands" on-submit="{on_submit}"
-            scroll_view id=palette-results width="100%" max-height=176 flex-direction=column scroll-axis=vertical focusable=#false {
+            scroll_view id=palette-results part=results width="100%" max-height=176 flex-direction=column scroll-axis=vertical focusable=#false {
                 for id=palette-items item=command in="{commands}" key=id {
-                    button id=palette-result class=studio-palette-option label="{command.label}" disabled="{command.disabled}" \
+                    button id=palette-result part=option item-key="{command.id}" class=studio-palette-option label="{command.label}" disabled="{command.disabled}" \
                         on-click="{on_select}" arg="{command.id}"
                 }
-                if "{len(commands) == 0}" id=palette-empty {
-                    text "No matching commands" class=studio-palette-option color=$text.secondary
+                if "{commands == null}" id=palette-registered {
+                    use StudioRegisteredCommand id=command-slot-1
+                    use StudioRegisteredCommand id=command-slot-2
+                    use StudioRegisteredCommand id=command-slot-3
+                    use StudioRegisteredCommand id=command-slot-4
+                    use StudioRegisteredCommand id=command-slot-5
                 }
+                text "No matching commands" id=palette-empty part=empty class=studio-palette-option color=$text.secondary role=status aria-live=polite
             }
         }
     }

@@ -10,6 +10,7 @@ style ".app-select-trigger" {
     transition border-color "80ms" ease
 }
 style ".app-select-trigger:hover:not(:disabled)" { bg $surface.hover; }
+style ".app-select-trigger[data-open='true']" { border-color $border.focus; }
 style ".app-select-trigger:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-select-trigger:disabled" { bg $surface.input; border-color $border.default; cursor auto; }
 // The pinned scrollbar sits on the physical right edge in both directions.
@@ -64,7 +65,7 @@ style ".app-select-option" {
     cursor pointer
     transition bg "80ms" ease
 }
-style ".app-select-option:selected" { bg $accent.subtle; }
+style ".app-select-option[data-selected='true']" { bg $accent.subtle; }
 style ".app-select-option:hover" { bg $surface.elevated; }
 style ".app-select-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
@@ -90,6 +91,7 @@ export template Select {
     param description ""
     param error ""
     param max_popup_height 220
+    param empty_label "No options"
 
     tokens {
         select.strings "{options[0].id == null ? options : null}"
@@ -127,6 +129,7 @@ export template Select {
                                 use AppSelectOption id=record-option key_value="{item.id}" label="{item.label}"
                             }
                         }
+                        text id=select-empty part=empty class="app-select-label app-select-indent" role=status aria-live=polite value="{empty_label}"
                     }
                 }
             }

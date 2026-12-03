@@ -1,0 +1,767 @@
+use fret_base::{
+    BaseRuntime, Collection, CollectionItem, ControlId, WriteOutcome, WriteRejection, fuzzy_match,
+};
+use fret_core::{
+    ActionId, ChangeSource, CommandDescriptor, InputEvent, KeyCode, KeyStroke, NodeId, PseudoState,
+    SeatId, UiAction, UiTree,
+    behaviors::Interaction,
+    input::ActiveInputDevice,
+    layout::{LayoutPass, ViewportMetrics},
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, VirtualRowPool, parse_blueprint, patch::MountedBlueprint};
+
+struct Fixture {
+    tree: UiTree,
+    store: DataStore,
+    runtime: BaseRuntime,
+    mount: MountedBlueprint,
+}
+
+impl Fixture {
+    fn new(body: &str) -> Self {
+        let source = format!("template Main {{ box flex-direction=column {{ {body} }} }}");
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut runtime = BaseRuntime::default();
+        let mount = runtime
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(&source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        let mut fixture = Self {
+            tree,
+            store,
+            runtime,
+            mount,
+        };
+        fixture.layout();
+        fixture
+    }
+
+    fn layout(&mut self) {
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([400.0, 300.0]))
+                .with_text(&mut TextLayoutCache::new(), 1.0),
+        );
+    }
+
+    fn node(&self, name: &str) -> NodeId {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(name))
+            .unwrap()
+    }
+
+    fn id(&self) -> ControlId {
+        self.runtime.control(self.node("collection")).unwrap()
+    }
+
+    fn collection(&self) -> &Collection {
+        self.runtime.collection(self.id()).unwrap()
+    }
+
+    fn event(&mut self, event: InputEvent) {
+        self.runtime.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event,
+            Default::default(),
+        );
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        self.event(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, Default::default()),
+            repeat: false,
+        });
+    }
+
+    fn focus(&mut self, name: &str) {
+        let node = self.node(name);
+        assert!(self.tree.set_focus_in(self.mount.root(), node));
+    }
+
+    fn bind(&mut self, pool: &mut VirtualRowPool<smol_str::SmolStr>, index: usize) {
+        let id = self.id();
+        assert!(
+            self.runtime
+                .reconcile_collection_window(
+                    &mut self.tree,
+                    &mut self.store,
+                    id,
+                    pool,
+                    [(index, &[][..])],
+                )
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn authored_palette_keeps_its_opening_context_live_for_the_host_callback() {
+    let mut fixture = Fixture::new(
+        r#"
+        button "Editor" id=editor height=24;
+        command_palette id=collection authored-results=#true {
+            box id=popup part=content {
+                text_input id=search part=input height=24 width=160;
+                box part=results {
+                    button "Run" part=option item-key=run on-click=select arg=run height=24;
+                }
+            }
+        }
+    "#,
+    );
+    let content = fixture.node("popup");
+    let editor = fixture.node("editor");
+    let id = fixture.id();
+    let run = ActionId(73);
+    fixture.tree.commands_mut().register(
+        CommandDescriptor::new(run, "Run")
+            .with_enablement(|_, context, _| context.entity() == Some(&UiValue::I64(73))),
+    );
+    fixture.focus("editor");
+    fixture
+        .tree
+        .set_command_entity(editor, Some(UiValue::I64(73)));
+    fixture.tree.set_exit_transition(content, true);
+    assert!(fixture.runtime.open_collection(
+        &mut fixture.tree,
+        fixture.mount.root(),
+        id,
+        SeatId::PRIMARY
+    ));
+    fixture.layout();
+    fixture.key(KeyCode::Enter);
+    let actions = fixture.store.drain_actions(&mut fixture.tree);
+    let [UiAction::Trigger { payload, .. }] = actions.as_slice() else {
+        panic!("expected one selection callback");
+    };
+    assert_eq!(payload.as_ref().and_then(UiValue::as_str), Some("run"));
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+    assert!(
+        !fixture
+            .tree
+            .pseudo_state(content)
+            .contains(PseudoState::EXITING)
+    );
+    let context = fixture
+        .tree
+        .layer_command_context(content, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
+    assert!(fixture.tree.execute_overlay_command(
+        content,
+        run,
+        &context,
+        None,
+        ChangeSource::Keyboard
+    ));
+    assert!(
+        matches!(fixture.tree.drain_actions().next(), Some(UiAction::Trigger { action, source, .. }) if action == run && source == editor)
+    );
+}
+
+#[test]
+fn virtual_select_reopen_remaps_the_retained_slot_by_key_after_deferred_reorder() {
+    let mut fixture = Fixture::new(
+        r#"
+        select id=collection {
+            box id=trigger part=trigger width=100 height=24;
+            box id=popup part=content;
+        }
+    "#,
+    );
+    let id = fixture.id();
+    let content = fixture.node("popup");
+    let model = parse_blueprint("template Row { text \"A\" height=24; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
+    let a = CollectionItem::new("a", "A");
+    let b = CollectionItem::new("b", "B");
+    assert!(fixture.runtime.set_collection_items(
+        &mut fixture.tree,
+        id,
+        vec![a.clone(), b.clone()]
+    ));
+    fixture.bind(&mut pool, 0);
+    fixture.tree.set_exit_transition(content, true);
+    fixture.focus("trigger");
+    fixture.key(KeyCode::Enter);
+    fixture.key(KeyCode::Enter);
+    assert!(
+        fixture
+            .tree
+            .pseudo_state(content)
+            .contains(PseudoState::EXITING)
+    );
+    assert!(
+        fixture
+            .runtime
+            .set_collection_items(&mut fixture.tree, id, vec![b, a])
+    );
+    fixture.key(KeyCode::Enter);
+    let old_row = pool.row_mount(&"a".into()).unwrap().root();
+    assert_eq!(fixture.tree.state_attr(old_row, "data-label"), Some("A"));
+    assert_eq!(
+        fixture
+            .tree
+            .semantic_node(fixture.node("trigger"))
+            .unwrap()
+            .active_descendant,
+        Some(old_row)
+    );
+    fixture.key(KeyCode::Home);
+    assert_eq!(
+        fixture.collection().pending_reveal_key(&fixture.tree),
+        Some("b")
+    );
+    fixture.key(KeyCode::Enter);
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().accepted_value().as_str(),
+        Some("a")
+    );
+}
+
+#[test]
+fn virtual_select_extends_from_the_accepted_anchor_across_windows() {
+    let mut fixture = Fixture::new(
+        r#"
+        select id=collection multiple=#true {
+            box id=trigger part=trigger width=100 height=24;
+            box part=content;
+        }
+    "#,
+    );
+    let id = fixture.id();
+    let model = parse_blueprint("template Row { text \"Row\" height=24; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
+    let aster = CollectionItem::new("aster", "Aster");
+    let mut birch = CollectionItem::new("birch", "Birch");
+    birch.disabled = true;
+    let cedar = CollectionItem::new("cedar", "Cedar");
+    let dogwood = CollectionItem::new("dogwood", "Dogwood");
+    assert!(fixture.runtime.set_collection_items(
+        &mut fixture.tree,
+        id,
+        vec![aster.clone(), birch.clone(), cedar.clone(), dogwood.clone()]
+    ));
+    fixture.bind(&mut pool, 0);
+    fixture.focus("trigger");
+    fixture.key(KeyCode::Enter);
+    fixture.key(KeyCode::Enter);
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().accepted_value(),
+        &UiValue::List(["aster".into()].into())
+    );
+    fixture.event(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::End,
+            fret_core::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    });
+    assert_eq!(
+        fixture.collection().pending_reveal_key(&fixture.tree),
+        Some("dogwood")
+    );
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().accepted_value(),
+        &UiValue::List(["aster".into()].into())
+    );
+    assert!(fixture.runtime.set_collection_items(
+        &mut fixture.tree,
+        id,
+        vec![birch, aster, cedar, dogwood]
+    ));
+    fixture.bind(&mut pool, 3);
+    assert_eq!(fixture.collection().pending_reveal_key(&fixture.tree), None);
+    assert_eq!(fixture.collection().highlighted_key(), Some("dogwood"));
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().accepted_value(),
+        &UiValue::List(["aster".into(), "cedar".into(), "dogwood".into()].into())
+    );
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+}
+
+#[test]
+fn another_seat_cannot_clear_a_pending_virtual_reveal_or_unblock_confirm() {
+    let mut fixture = Fixture::new("listbox id=collection { box part=content; }");
+    let id = fixture.id();
+    let surface = fixture.mount.root();
+    let model = parse_blueprint("template Row { text \"Row\" height=24; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
+    assert!(fixture.runtime.set_collection_items(
+        &mut fixture.tree,
+        id,
+        vec![CollectionItem::new("a", "A"), CollectionItem::new("b", "B")]
+    ));
+    fixture.bind(&mut pool, 0);
+    fixture.focus("collection");
+    fixture.key(KeyCode::End);
+    let other = SeatId(7);
+    let owner = fixture.node("collection");
+    assert!(fixture.tree.set_focus_for_seat(surface, other, owner));
+    fixture.event(InputEvent::Navigate {
+        direction: fret_core::NavDirection::Up,
+        device: ActiveInputDevice::Gamepad,
+        seat: other,
+    });
+    assert_eq!(fixture.collection().highlighted_key(), Some("a"));
+    assert_eq!(
+        fixture
+            .collection()
+            .pending_reveal_key_for_seat(&fixture.tree, SeatId::PRIMARY),
+        Some("b")
+    );
+    assert_eq!(
+        fixture
+            .collection()
+            .pending_reveal_key_for_seat(&fixture.tree, other),
+        None
+    );
+    fixture.event(InputEvent::Confirm {
+        seat: SeatId::PRIMARY,
+        device: ActiveInputDevice::Gamepad,
+    });
+    assert_ne!(
+        fixture.runtime.state(id).unwrap().accepted_value().as_str(),
+        Some("a")
+    );
+    fixture.bind(&mut pool, 1);
+    fixture.event(InputEvent::Confirm {
+        seat: SeatId::PRIMARY,
+        device: ActiveInputDevice::Gamepad,
+    });
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().accepted_value().as_str(),
+        Some("b")
+    );
+}
+
+#[test]
+fn stable_highlight_has_constant_semantic_dirtiness() {
+    for count in [4, 512] {
+        let rows: String = (0..count)
+            .map(|index| format!("text \"Entry {index}\" id=row-{index} part=option height=20;\n"))
+            .collect();
+        let mut fixture = Fixture::new(&format!("listbox id=collection {{ {rows} }}"));
+        fixture.focus("collection");
+        fixture.key(KeyCode::Home);
+        let mut cursor = fixture.tree.subscribe_a11y();
+        fixture.key(KeyCode::Arrow(fret_core::NavDirection::Down));
+        let owner = fixture.node("collection");
+        let first = fixture.node("row-0");
+        let second = fixture.node("row-1");
+        let dirty: Vec<_> = cursor
+            .pull(&fixture.tree)
+            .unwrap()
+            .map(|(node, _)| node)
+            .collect();
+        assert!(
+            dirty
+                .iter()
+                .all(|node| [owner, first, second].contains(node)),
+            "{dirty:?}"
+        );
+        assert!(dirty.contains(&owner));
+        assert_eq!(fixture.tree.state_attr(first, "data-active"), None);
+        assert_eq!(fixture.tree.state_attr(second, "data-active"), Some("true"));
+    }
+}
+
+#[test]
+fn virtual_select_blocks_commit_until_the_logical_key_is_realized() {
+    let mut fixture = Fixture::new(
+        r#"
+        select id=collection default-value="last" {
+            box id=trigger part=trigger width=100 height=24;
+            box part=content flex-direction=column;
+        }
+    "#,
+    );
+    let id = fixture.id();
+    let model = parse_blueprint("template Row { text \"Row\" height=24; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
+    assert!(fixture.runtime.set_collection_items(
+        &mut fixture.tree,
+        id,
+        vec![
+            CollectionItem::new("first", "First"),
+            CollectionItem::new("last", "Last")
+        ]
+    ));
+    let bind = |fixture: &mut Fixture, pool: &mut VirtualRowPool<_>, index| {
+        assert!(
+            fixture
+                .runtime
+                .reconcile_collection_window(
+                    &mut fixture.tree,
+                    &mut fixture.store,
+                    id,
+                    pool,
+                    [(index, &[][..])]
+                )
+                .unwrap()
+        );
+    };
+    bind(&mut fixture, &mut pool, 0);
+    fixture.focus("trigger");
+    fixture.key(KeyCode::Enter);
+    assert_eq!(
+        fixture.collection().pending_reveal_key(&fixture.tree),
+        Some("last")
+    );
+    fixture.key(KeyCode::Enter);
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+    bind(&mut fixture, &mut pool, 1);
+    assert_eq!(fixture.collection().pending_reveal_key(&fixture.tree), None);
+    fixture.key(KeyCode::Enter);
+    assert!(!fixture.collection().open_state(&fixture.tree).presented);
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().accepted_value(),
+        &UiValue::from("last")
+    );
+}
+
+#[test]
+fn free_text_equal_to_an_option_key_is_preserved_by_both_confirm_devices() {
+    for confirm in [
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+            repeat: false,
+        },
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    ] {
+        let mut fixture = Fixture::new(
+            r#"
+            autocomplete id=collection {
+                text_input id=editor part=input height=24 width=160;
+                box part=content { text "Different label" id=option part=option item-key=typed height=24; }
+            }
+        "#,
+        );
+        fixture.focus("editor");
+        fixture.event(InputEvent::TextCommit("typed".into()));
+        fixture.event(confirm);
+        assert_eq!(
+            fixture
+                .runtime
+                .state(fixture.id())
+                .unwrap()
+                .accepted_value()
+                .as_str(),
+            Some("typed")
+        );
+        assert_eq!(fixture.collection().inline_input_value(), "typed");
+        assert_eq!(
+            fixture
+                .tree
+                .state_attr(fixture.node("option"), "data-selected"),
+            Some("false")
+        );
+    }
+}
+
+#[test]
+fn fuzzy_match_chooses_the_compact_late_graphemes() {
+    let text = "A… …🧑‍🚀 A🧑‍🚀";
+    let compact = fuzzy_match(text, "a🧑‍🚀").unwrap();
+    let sparse = fuzzy_match("A… …🧑‍🚀", "a🧑‍🚀").unwrap();
+    assert!(compact.score > sparse.score);
+    let [bytes] = compact.byte_ranges.as_slice() else {
+        panic!("expected a single span")
+    };
+    assert_eq!(&text[bytes.clone()], "A🧑‍🚀");
+    assert_eq!(compact.grapheme_ranges.first(), Some(&(6..8)));
+}
+
+#[test]
+fn long_fuzzy_match_returns_exact_grapheme_spans_with_bounded_work() {
+    let count = 32_768;
+    let query = "a".repeat(count) + "🧑‍🚀";
+    let text = "Ax".repeat(count) + "🧑‍🚀";
+    let matched = fuzzy_match(&text, &query).unwrap();
+    assert_eq!(matched.byte_ranges.len(), count + 1);
+    assert_eq!(matched.grapheme_ranges.len(), count + 1);
+    for index in 0..count {
+        assert_eq!(matched.grapheme_ranges[index], 2 * index..2 * index + 1);
+        assert_eq!(&text[matched.byte_ranges[index].clone()], "A");
+    }
+    assert_eq!(matched.grapheme_ranges[count], 2 * count..2 * count + 1);
+    assert_eq!(&text[matched.byte_ranges[count].clone()], "🧑‍🚀");
+    assert!(fuzzy_match(&text, &(query + "z")).is_none());
+}
+
+#[test]
+fn controlled_palette_readback_reranks_results_and_aliases_without_false_label_spans() {
+    let mut fixture = Fixture::new(
+        r#"
+        button "Editor" id=editor height=24;
+        command_palette id=collection query="{query}" {
+            box part=content {
+                text_input id=search part=input bind:value="{query}" height=24 width=160;
+                box part=results {
+                    text part=option height=24;
+                    text part=option height=24;
+                    text part=option height=24;
+                }
+            }
+        }
+    "#,
+    );
+    let id = fixture.id();
+    let query = fixture.store.path("query");
+    let alias = ActionId(70);
+    let sparse = ActionId(71);
+    let exact = ActionId(72);
+    for (action, label) in [
+        (alias, "A long series before B"),
+        (sparse, "A B"),
+        (exact, "AB"),
+    ] {
+        fixture
+            .tree
+            .commands_mut()
+            .register(CommandDescriptor::new(action, label));
+    }
+    assert!(fixture.store.set(query, UiValue::from("ab")));
+    fixture
+        .runtime
+        .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
+        .unwrap();
+    fixture.focus("editor");
+    assert!(fixture.runtime.open_collection(
+        &mut fixture.tree,
+        fixture.mount.root(),
+        id,
+        SeatId::PRIMARY
+    ));
+    assert!(fixture.runtime.set_command_palette_aliases(
+        &mut fixture.tree,
+        id,
+        alias,
+        vec!["ab".into()]
+    ));
+    assert_eq!(fixture.collection().filter_query(), "ab");
+    assert_eq!(fixture.collection().inline_input_value(), "ab");
+    let results = fixture.collection().command_results();
+    assert_eq!(
+        results.iter().map(|item| item.action).collect::<Vec<_>>(),
+        [exact, alias, sparse]
+    );
+    assert_eq!(results[0].matched.grapheme_ranges, vec![0..2]);
+    assert!(results[1].matched.grapheme_ranges.is_empty());
+    assert!(results[1].matched.byte_ranges.is_empty());
+    assert_eq!(results[2].matched.grapheme_ranges, vec![0..1, 2..3]);
+    assert!(fixture.store.set(query, UiValue::from("series")));
+    fixture
+        .runtime
+        .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
+        .unwrap();
+    assert_eq!(fixture.collection().filter_query(), "series");
+    assert_eq!(fixture.collection().inline_input_value(), "series");
+    assert_eq!(fixture.collection().command_results().len(), 1);
+    assert_eq!(fixture.collection().command_results()[0].action, alias);
+}
+
+#[test]
+fn autocomplete_keeps_the_first_character_typed_during_exit() {
+    let mut fixture = Fixture::new(
+        r#"
+        autocomplete id=collection {
+            text_input id=editor part=input height=24 width=160;
+            box id=popup part=content { text "Abacus" part=option item-key=abacus height=24; }
+        }
+    "#,
+    );
+    let popup = fixture.node("popup");
+    fixture.tree.set_exit_transition(popup, true);
+    fixture.focus("editor");
+    fixture.event(InputEvent::TextCommit("A".into()));
+    fixture.key(KeyCode::Enter);
+    assert!(
+        fixture
+            .tree
+            .pseudo_state(popup)
+            .contains(PseudoState::EXITING)
+    );
+    fixture.event(InputEvent::TextCommit("b".into()));
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+    assert!(
+        !fixture
+            .tree
+            .pseudo_state(popup)
+            .contains(PseudoState::EXITING)
+    );
+    assert_eq!(fixture.collection().inline_input_value(), "Ab");
+    assert_eq!(fixture.collection().filter_query(), "Ab");
+    assert_eq!(fixture.collection().highlighted_key(), Some("abacus"));
+}
+
+#[test]
+fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
+    let mut fixture = Fixture::new(
+        r#"
+        autocomplete id=collection {
+            text_input id=editor part=input height=24 width=160;
+            box id=popup part=content flex-direction=column {
+                for item=label in="{items}" key=self {
+                    text "{label}" id=option part=option item-key="{label}" height=24;
+                }
+            }
+        }
+        button "After" id=after height=24;
+    "#,
+    );
+    let items = fixture.store.path("items");
+    assert!(fixture.store.set(
+        items,
+        UiValue::List(["Cedar".into(), "Aster".into()].into())
+    ));
+    fixture
+        .runtime
+        .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
+        .unwrap();
+    fixture.focus("editor");
+    fixture.event(InputEvent::TextCommit("Ced".into()));
+    fixture.layout();
+    let popup = fixture.node("popup");
+    let option = fixture
+        .mount
+        .live_nodes()
+        .find(|&node| fixture.tree.state_attr(node, "data-label") == Some("Cedar"))
+        .unwrap();
+    assert_eq!(fixture.tree.state_attr(popup, "data-count"), Some("1"));
+    fixture.tree.set_exit_transition(popup, true);
+    fixture.focus("after");
+    fixture.runtime.settle_collection_focus(
+        &mut fixture.tree,
+        fixture.mount.root(),
+        SeatId::PRIMARY,
+    );
+    assert!(fixture.store.set(items, UiValue::List([].into())));
+    fixture
+        .runtime
+        .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
+        .unwrap();
+    assert_eq!(fixture.collection().filter_query(), "Ced");
+    assert_eq!(fixture.tree.state_attr(popup, "data-count"), Some("1"));
+    assert_eq!(fixture.tree.state_attr(option, "data-active"), Some("true"));
+    assert_eq!(
+        fixture.tree.kind(option),
+        Some(&fret_core::NodeKind::Text("Cedar".into()))
+    );
+    assert!(!fixture.tree.can_interact_for_seat(
+        fixture.mount.root(),
+        SeatId::PRIMARY,
+        option,
+        Interaction::Activate,
+    ));
+    assert!(
+        fixture
+            .tree
+            .pseudo_state(popup)
+            .contains(fret_core::PseudoState::EXITING)
+    );
+    assert_eq!(fixture.tree.focused(), Some(fixture.node("after")));
+    let id = fixture.id();
+    assert!(fixture.runtime.open_collection(
+        &mut fixture.tree,
+        fixture.mount.root(),
+        id,
+        SeatId::PRIMARY
+    ));
+    fixture
+        .runtime
+        .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
+        .unwrap();
+    assert_eq!(fixture.collection().filter_query(), "");
+    assert_eq!(fixture.tree.state_attr(popup, "data-empty"), Some("true"));
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+}
+
+#[test]
+fn rejected_multiselect_write_preserves_the_accepted_range_anchor() {
+    let mut fixture = Fixture::new(
+        r#"
+        listbox id=collection multiple=#true bind:value="{selection}" {
+            text "Aster" part=option item-key=aster;
+            text "Birch" part=option item-key=birch disabled=#true;
+            text "Cedar" part=option item-key=cedar;
+            text "Dogwood" part=option item-key=dogwood;
+        }
+    "#,
+    );
+    let selection = fixture.store.path("selection");
+    assert!(fixture.store.set(selection, UiValue::List([].into())));
+    fixture
+        .runtime
+        .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
+        .unwrap();
+    let id = fixture.id();
+    fixture.focus("collection");
+    fixture.key(KeyCode::Space);
+    let first = fixture.runtime.state(id).unwrap().edit_key().unwrap();
+    assert!(fixture.runtime.acknowledge_write(
+        &mut fixture.tree,
+        &mut fixture.store,
+        first,
+        WriteOutcome::Accepted {
+            canonical: UiValue::List(["aster".into()].into()),
+            revision: 7,
+        }
+    ));
+    fixture.key(KeyCode::Arrow(fret_core::NavDirection::Down));
+    fixture.key(KeyCode::Space);
+    let second = fixture.runtime.state(id).unwrap().edit_key().unwrap();
+    assert!(fixture.runtime.acknowledge_write(
+        &mut fixture.tree,
+        &mut fixture.store,
+        second,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "rejected".into(),
+            message: "Rejected selection".into()
+        })
+    ));
+    fixture.event(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Arrow(fret_core::NavDirection::Down),
+            fret_core::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    });
+    assert_eq!(
+        fixture.runtime.state(id).unwrap().draft_value(),
+        Some(&UiValue::List(
+            ["aster".into(), "cedar".into(), "dogwood".into()].into()
+        ))
+    );
+}
