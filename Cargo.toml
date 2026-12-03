@@ -60,6 +60,8 @@ fret-data = { version = "0.2.0", path = "crates/fret-data" }
 fret-dock = { version = "0.2.0", path = "crates/fret-dock" }
 fret-base = { version = "0.2.0", path = "crates/fret-base" }
 fret-canvas = { version = "0.2.0", path = "crates/fret-canvas" }
+fret-inspector = { version = "0.2.0", path = "crates/fret-inspector" }
+fret-devtools = { version = "0.2.0", path = "crates/fret-devtools" }
 fret-wgpu = { version = "0.2.0", path = "crates/fret-wgpu" }
 fret-widgets = { version = "0.2.0", path = "crates/fret-widgets" }
 fret-a11y = { version = "0.2.0", path = "crates/fret-a11y" }

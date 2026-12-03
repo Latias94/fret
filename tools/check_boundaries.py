@@ -31,9 +31,11 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-a11y": {"fret-core", "fret-render"},
     "fret-host": {
         "fret-a11y",
+        "fret-base",
         "fret-core",
         "fret-cpu",
         "fret-data",
+        "fret-devtools",
         "fret-dock",
         "fret-render",
         "fret-wgpu",
@@ -49,8 +51,8 @@ KIT_DEPS: dict[str, set[str]] = {
     },
     "fret-derive": set(),
     "fret-fluent": {"fret-core", "fret-data"},
-    "fret-grid": {"fret-core", "fret-data", "fret-render", "fret-widgets"},
-    "fret-table": {"fret-core", "fret-data", "fret-widgets"},
+    "fret-grid": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-widgets"},
+    "fret-table": {"fret-base", "fret-core", "fret-data", "fret-widgets"},
     "fret-test": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-wgpu", "fret-widgets"},
     "fret-ui-assets": {"fret-data"},
 }
