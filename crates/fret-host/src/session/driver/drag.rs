@@ -83,10 +83,13 @@ impl ActiveDrag {
     fn cancel(self, surfaces: &mut Surfaces) -> Option<InputResponse> {
         drop(self.state);
         let (ui, _) = surfaces.get_mut(&self.surface)?;
-        Some(
-            ui.widgets
-                .dispatch(&mut ui.tree, ui.root, MOUSE_CANCEL, Default::default()),
-        )
+        Some(ui.controls.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            MOUSE_CANCEL,
+            Default::default(),
+        ))
     }
 
     fn session<'a>(&'a self, surfaces: &'a Surfaces) -> Option<&'a DragSession> {
@@ -606,7 +609,13 @@ impl<A: HostApp> Driver<A> {
                 let commands = super::drain_actions(
                     &mut self.app,
                     &mut self.session.clipboard,
-                    origin,
+                    (
+                        self.session
+                            .dock
+                            .window(origin)
+                            .unwrap_or(HostWindowId::PRIMARY),
+                        origin,
+                    ),
                     ui,
                     None,
                     &mut InputResponse::default(),

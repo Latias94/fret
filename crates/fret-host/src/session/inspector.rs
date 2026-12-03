@@ -1,55 +1,41 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use fret_core::observe::{CoreFrameStats, InvalidationCause, UiObserver};
-use fret_core::text::TextLayoutCache;
-use fret_core::{DirtyFlags, InputEvent, KeyCode, Modifiers, NodeId};
-use fret_data::{frame::SurfaceFrameInput, patch::MountedBlueprint};
-use fret_widgets::devtools::{
-    VisualAction, VisualBatchTrace, VisualInspector, VisualInspectorError,
+use fret_core::{
+    DirtyFlags, InputEvent, InputResponse, KeyCode, Modifiers, NodeId, TreeId, UiCue, UiTree,
+    behaviors::{Layer, LayerKind},
+    observe::UiObserver,
+};
+use fret_data::{DataStore, store::StoreId};
+use fret_devtools::{
+    BatchTrace, DevTools, DevToolsAction, DevToolsError, FrameTiming, OverlayDescriptor,
+    StageTiming, TimingStage,
 };
 
-use super::{HostApp, HostedSurface, app_measure};
+use super::{HostApp, HostedSurface, devtools_skin};
 use crate::dock::SurfaceId;
 
+#[derive(Debug, Default)]
 pub(super) struct HostInspector {
-    panel: VisualInspector,
-    observation: Arc<InspectorObserver>,
+    tools: DevTools,
+    owner: Option<InspectorOwner>,
+    pub marks: Vec<OverlayDescriptor>,
+    batches: Vec<BatchTrace>,
 }
 
-impl std::fmt::Debug for HostInspector {
+struct InspectorOwner {
+    tree: TreeId,
+    store: StoreId,
+    previous: Option<Arc<dyn UiObserver>>,
+    installed: Option<Arc<dyn UiObserver>>,
+}
+
+impl std::fmt::Debug for InspectorOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostInspector")
-            .field("panel", &self.panel)
+        f.debug_struct("InspectorOwner")
+            .field("tree", &self.tree)
+            .field("store", &self.store)
             .finish_non_exhaustive()
-    }
-}
-
-struct InspectorObserver {
-    app: Option<Arc<dyn UiObserver>>,
-    panel: Arc<dyn UiObserver>,
-}
-
-impl UiObserver for InspectorObserver {
-    fn on_frame(&self, stats: CoreFrameStats) {
-        self.panel.on_frame(stats);
-        if let Some(app) = &self.app {
-            app.on_frame(stats);
-        }
-    }
-
-    fn on_invalidation(&self, node: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
-        self.panel.on_invalidation(node, flags, cause);
-        if let Some(app) = &self.app {
-            app.on_invalidation(node, flags, cause);
-        }
-    }
-
-    fn wants_semantics_fingerprint(&self) -> bool {
-        self.panel.wants_semantics_fingerprint()
-            || self
-                .app
-                .as_ref()
-                .is_some_and(|app| app.wants_semantics_fingerprint())
     }
 }
 
@@ -60,137 +46,231 @@ impl HostedSurface {
         app: &mut impl HostApp,
         enabled: bool,
         event: &InputEvent,
-        text: &mut TextLayoutCache,
-    ) -> Result<bool, VisualInspectorError> {
+    ) -> Result<bool, DevToolsError> {
+        let detached = self
+            .inspector
+            .detach_if_foreign(&mut self.tree, &self.store);
         if enabled
             && matches!(event,
                 InputEvent::KeyDown { stroke, .. } | InputEvent::KeyUp { stroke }
                     if stroke.key == KeyCode::Function(12) && stroke.modifiers.without_locks() == Modifiers::default())
         {
-            if matches!(event, InputEvent::KeyDown { repeat: false, .. }) {
-                if self.inspector.is_some() {
-                    self.close_inspector(&mut app.frame_mounts(surface).collect::<Vec<_>>(), text)?;
+            if !detached && matches!(event, InputEvent::KeyDown { repeat: false, .. }) {
+                if self.inspector.tools.is_open() {
+                    let mut mounts: Vec<_> = app.frame_mounts(surface).collect();
+                    self.inspector
+                        .tools
+                        .close(&mut self.tree, &mut self.store, &mut mounts)?;
+                    self.inspector.clear();
                 } else {
-                    let panel = VisualInspector::mount(&mut self.tree, self.root, &mut self.store)?;
-                    let observation = Arc::new(InspectorObserver {
-                        app: self.tree.observer().cloned(),
-                        panel: panel.observer(),
-                    });
-                    self.tree.set_observer(Some(observation.clone()));
-                    self.inspector = Some(HostInspector { panel, observation });
+                    self.inspector
+                        .open(&mut self.tree, &mut self.store, self.root)?;
                 }
             }
             return Ok(true);
         }
-        let Some(inspector) = &mut self.inspector else {
-            return Ok(false);
-        };
-        inspector.panel.pick_input(
+        // DevTools owns the matched release even if F12 closed the panel between press and release.
+        let mut mounts = Vec::new();
+        if self.inspector.tools.is_open() {
+            mounts.extend(app.frame_mounts(surface));
+        }
+        let consumed = self.inspector.tools.pick_input(
             &mut self.tree,
             &mut self.store,
-            &mut app.frame_mounts(surface).collect::<Vec<_>>(),
+            &mut mounts,
             self.root,
             event,
-        )
+        )?;
+        self.inspector.present(&mut self.tree, self.root)?;
+        Ok(consumed)
     }
 
     pub(super) fn inspector_actions(
         &mut self,
         surface: SurfaceId,
         app: &mut impl HostApp,
-        text: &mut TextLayoutCache,
-    ) -> Result<(), VisualInspectorError> {
-        if self.inspector.is_none() || self.tree.pending_actions().is_empty() {
+        event: Option<&InputEvent>,
+        response: &InputResponse,
+    ) -> Result<(), DevToolsError> {
+        self.inspector
+            .detach_if_foreign(&mut self.tree, &self.store);
+        let origin = self.surface_origin();
+        let Some(tap) = self.inspector.tools.event_tap() else {
+            return Ok(());
+        };
+        if let Some(event) = event {
+            tap.record_input(origin, event, response);
+        }
+        if self.tree.pending_actions().is_empty() {
             return Ok(());
         }
         let mut mounts: Vec<_> = app.frame_mounts(surface).collect();
         let actions: Vec<_> = self.tree.drain_actions().collect();
         let mut result = Ok(());
         for action in actions {
-            let response = self
-                .inspector
-                .as_mut()
-                .map_or(Ok(VisualAction::Forward), |inspector| {
-                    inspector.panel.handle_action(
-                        &mut self.tree,
-                        &mut self.store,
-                        &mut mounts,
-                        &action,
-                    )
-                });
-            match response {
-                Ok(VisualAction::Handled) => {}
-                Ok(VisualAction::Close) => {
-                    let close = self.close_inspector(&mut mounts, text);
-                    result = result.and(close);
+            if let Some(tap) = self.inspector.tools.event_tap() {
+                tap.record_action(&self.store, &action);
+            }
+            match self.inspector.tools.handle_action(
+                &mut self.tree,
+                &mut self.store,
+                &mut mounts,
+                &action,
+            ) {
+                Ok(DevToolsAction::Forward) => self.tree.emit_action(action),
+                Ok(DevToolsAction::Closed) => self.inspector.clear(),
+                Ok(_) => {}
+                Err(error) => {
+                    result = result.and(Err(error));
                 }
-                Ok(_) => self.tree.emit_action(action),
-                Err(error) => result = result.and(Err(error)),
             }
         }
+        self.tree.request_anim_frame(self.root);
         result
     }
 
-    fn close_inspector(
-        &mut self,
-        mounts: &mut [&mut MountedBlueprint],
-        text: &mut TextLayoutCache,
-    ) -> Result<(), VisualInspectorError> {
-        if let Some(HostInspector { panel, observation }) = self.inspector.take() {
-            let current: Arc<dyn UiObserver> = observation.clone();
-            if self
-                .tree
-                .observer()
-                .is_some_and(|registered| Arc::ptr_eq(registered, &current))
-            {
-                self.tree.set_observer(observation.app.clone());
-            }
-            panel.close(&mut self.tree, &mut self.store, mounts, text)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn sync_inspector(
-        &mut self,
-        surface: SurfaceId,
-        input: SurfaceFrameInput,
-        text: &mut TextLayoutCache,
-        app: &mut impl HostApp,
-    ) -> Result<(), VisualInspectorError> {
-        if let Some(inspector) = &mut self.inspector {
-            input.layout_with_measure(&mut self.tree, text, app_measure(app, surface));
-            let panel = &mut inspector.panel;
-            panel.set_stats(
-                &mut self.store,
-                panel.frame_stats(),
-                self.frame_stats.batch_breaks,
-            );
-            if panel.sync(&mut self.tree, &mut self.store)? {
-                self.tree.request_anim_frame(self.root);
+    pub(super) fn inspector_cues(&mut self, cues: &[UiCue]) {
+        let origin = self.surface_origin();
+        if let Some(tap) = self.inspector.tools.event_tap() {
+            for cue in cues {
+                tap.record_cue(origin, cue);
             }
         }
-        Ok(())
     }
 
     pub(super) fn inspector_wants_batch_trace(&self) -> bool {
-        self.inspector
-            .as_ref()
-            .is_some_and(|inspector| inspector.panel.wants_batch_trace())
+        self.inspector.tools.wants_batch_trace()
     }
 
     pub(super) fn inspector_batch_trace(
         &mut self,
         trace: impl Iterator<Item = fret_wgpu::BatchBreak>,
     ) {
-        if let Some(inspector) = &mut self.inspector {
-            inspector
-                .panel
-                .set_batch_trace(trace.map(|batch| VisualBatchTrace {
-                    rect: batch.bounds,
-                    instance_start: batch.instance_start,
-                    reason: batch.reason,
-                }));
+        let batches: Vec<_> = trace
+            .take(512)
+            .map(|batch| BatchTrace {
+                rect: batch.bounds,
+                instance_start: batch.instance_start,
+                reason: batch.reason,
+            })
+            .collect();
+        if self.inspector.batches != batches {
+            self.inspector.tools.record_batches(batches.iter().copied());
+            self.inspector.batches = batches;
             self.tree.request_anim_frame(self.root);
         }
+    }
+}
+
+impl HostInspector {
+    fn open(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        root: NodeId,
+    ) -> Result<(), DevToolsError> {
+        let previous = tree.observer().cloned();
+        self.tools
+            .open(tree, store, root, root, &devtools_skin::skin()?)?;
+        self.owner = Some(InspectorOwner {
+            tree: tree.id(),
+            store: store.id(),
+            previous,
+            installed: tree.observer().cloned(),
+        });
+        if let Err(error) = self.present(tree, root) {
+            self.tools.close(tree, store, &mut [])?;
+            self.clear();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn present(&self, tree: &mut UiTree, root: NodeId) -> Result<(), DevToolsError> {
+        if let Some(panel) = self.tools.root()
+            && !self.tools.is_picking()
+            && tree.layer_surface(panel).is_none()
+        {
+            tree.open_layer(root, Layer::new(panel, LayerKind::Persistent))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn detach_if_foreign(&mut self, tree: &mut UiTree, store: &DataStore) -> bool {
+        let Some(owner) = self.owner.as_ref() else {
+            return false;
+        };
+        let same_tree = owner.tree == tree.id();
+        if same_tree && owner.store == store.id() {
+            return false;
+        }
+        if same_tree {
+            if owner
+                .installed
+                .as_ref()
+                .zip(tree.observer())
+                .is_some_and(|(installed, current)| Arc::ptr_eq(installed, current))
+            {
+                tree.set_observer(owner.previous.clone());
+            }
+            if let Some(panel) = self.tools.root() {
+                let _ = tree.remove_subtree(panel);
+            }
+        }
+        *self = Self::default();
+        true
+    }
+
+    fn clear(&mut self) {
+        self.owner = None;
+        self.marks.clear();
+        self.batches.clear();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.tools.is_open()
+    }
+
+    pub fn sync(
+        &mut self,
+        frame: &mut fret_data::frame::SurfaceFrame<'_>,
+        root: fret_core::NodeId,
+        mounts: &mut [&mut fret_data::patch::MountedBlueprint],
+        bindings: Duration,
+        layout_start: Instant,
+    ) -> Result<(), DevToolsError> {
+        if let Some(tap) = self.tools.perf_tap() {
+            let ordinal = tap.frames().next_back().map_or(0, |frame| frame.frame + 1);
+            tap.record(FrameTiming {
+                frame: ordinal,
+                stages: [
+                    (
+                        TimingStage::Bindings,
+                        StageTiming {
+                            cpu: Some(bindings),
+                            gpu: None,
+                        },
+                    ),
+                    (
+                        TimingStage::Layout,
+                        StageTiming {
+                            cpu: Some(layout_start.elapsed()),
+                            gpu: None,
+                        },
+                    ),
+                ]
+                .into(),
+            });
+        }
+        self.tools.sync(frame.tree, frame.store, mounts)?;
+        if !self.tools.wants_batch_trace() {
+            self.batches.clear();
+        }
+        let marks = self.tools.overlay_descriptors(frame.tree, frame.store);
+        if marks != self.marks {
+            frame.tree.mark_dirty(root, DirtyFlags::PAINT);
+            self.marks = marks;
+        }
+        Ok(())
     }
 }

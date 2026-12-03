@@ -427,7 +427,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
             &mut App,
             &mut Default::default(),
             &mut surfaces,
-            id,
+            (crate::dock::HostWindowId::PRIMARY, id),
             &mut text,
         );
 
@@ -450,7 +450,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
             &mut App,
             &mut Default::default(),
             &mut surfaces,
-            id,
+            (crate::dock::HostWindowId::PRIMARY, id),
             &mut text,
         );
         assert_eq!(surfaces[&id].0.focused, Some(root));

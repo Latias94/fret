@@ -329,7 +329,7 @@ mod tests {
             )
             .unwrap();
             let root = subject.root();
-            let ui = HostedSurface::new(tree, store, fret_widgets::Widgets::default(), root);
+            let ui = HostedSurface::new(tree, store, fret_base::BaseRuntime::default(), root);
             let diagnostics =
                 Diagnostics::new(subject.host_slot("devtools-slot").unwrap()).unwrap();
             let mut scene = Self {

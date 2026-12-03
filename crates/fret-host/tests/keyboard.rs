@@ -1,5 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use fret_base::BaseRuntime;
 use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
 use fret_core::{
     ActionId, ChangeSource, EventKind, InputEvent, InputResponse, NodeKind, NodeStyle, UiAction,
@@ -7,7 +8,6 @@ use fret_core::{
 };
 use fret_host::session::NativeKey;
 use fret_render::Rect;
-use fret_widgets::primitives::Widgets;
 use winit::{
     event::ElementState,
     keyboard::{Key, NamedKey},
@@ -22,7 +22,8 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
             style.focus_mode = fret_core::FocusMode::All;
         }),
     );
-    let mut widgets = Widgets::default();
+    let mut controls = BaseRuntime::default();
+    let mut store = fret_data::DataStore::new();
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let shortcut = ActionId(1);
@@ -54,7 +55,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
             modifiers,
             is_synthetic,
         }
-        .dispatch(|event| widgets.dispatch(tree, root, event, Default::default()));
+        .dispatch(|event| controls.dispatch(tree, &mut store, root, event, Default::default()));
     };
     let mut press = |tree: &mut UiTree, key, text, modifiers| {
         route(tree, key, text, modifiers, false, ElementState::Pressed);

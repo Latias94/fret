@@ -6,7 +6,22 @@
 2. Implement `HostApp` to consume UI actions and update application state. Run the session with `HostSession::run`.
 3. Let the session create its GPU context, or supply one with `HostSession::with_gpu` and implement the shared-GPU recovery hooks. The `dock` module provides multi-window docking and serializable workspace layouts.
 
-If you already own the event loop and render passes, use `fret-core`, `fret-widgets`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for that route.
+If you already own the event loop and render passes, use `fret-core`, `fret-base`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for that route.
+
+## Controls and DevTools
+
+`HostedSurface::controls` is the surface's `fret_base::BaseRuntime`. Create authored controls with
+`BaseRuntime::mount`, or compile a module with `fret_base::CONTROL_TAGS`, mount it with
+`MountOptions::track_changes`, and call `controls.attach` once before handing the mount to the
+host. Return the live mounts from `HostApp::frame_mounts` so that the host can reconcile changes
+before layout and input. `fret_host::session::UiSurfaceRuntime` is the Base frame helper used by
+`HostApp::flush_surface_mounts`.
+
+Enable `HostConfig::visual_inspector` to open DevTools with F12 when the `devtools` feature is
+available. Pick a mounted element to inspect its hierarchy and cascade or preview pseudo states.
+The Store view can edit writable public paths. Events and Perf show recent activity, and the
+Batches control enables batch tracing on the GPU backend. Closing the panel restores the surface's
+previous observer.
 
 ## Software rendering
 

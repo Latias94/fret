@@ -625,14 +625,10 @@ mod tests {
         text::TextLayoutCache,
     };
     use fret_data::{
-        asset::{
-            AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-            load_blueprint,
-        },
+        asset::{AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, load_blueprint},
         i18n::PseudoLocalizer,
     };
     use fret_test::FretTester;
-    use fret_ui_assets::BuiltinAssetProvider;
 
     use super::super::{editor_fonts, find, mount_surface, screen};
     use super::*;
@@ -661,9 +657,9 @@ mod tests {
 
     impl Fixture {
         fn new(count: usize) -> Result<Self> {
-            let mut sources = MemoryAssetProvider::default();
+            let (mut sources, builtin) = super::super::registry::sources();
             sources.insert("console.fret", AssetBytes::Static(SOURCE))?;
-            let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
+            let mut assets = CompositeAssetProvider::new(sources, builtin)?;
             let LoadOutcome::Ready(blueprint) =
                 load_blueprint(&mut assets, &AssetUri::new("console.fret")?)?
             else {

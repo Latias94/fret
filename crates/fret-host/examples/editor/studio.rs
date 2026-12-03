@@ -243,7 +243,6 @@ impl Studio {
             ui.tree.commands_mut().register(descriptor);
         }
         let menu_scope = find(ui, "menu-bar").or_else(|_| find(ui, "editor-menu"))?;
-        ui.widgets.defer_menu_selection_in(Some(menu_scope));
         let studio = Self {
             catalog: AssetCatalog::new(project_assets())?,
             context_panel: find(ui, "context-panel")?,
@@ -322,7 +321,6 @@ impl Studio {
         document: &Document,
     ) -> Result<bool> {
         let UiAction::Trigger {
-            source,
             action,
             payload,
             source_kind,
@@ -394,15 +392,16 @@ impl Studio {
                 }
             }
             Some("editor.menu_command") => {
-                let panel = successors(Some(*source), |&node| ui.tree.parent(node))
-                    .find(|&node| ui.tree.layer_surface(node) == Some(ui.root));
-                if let Some(id) = arg.and_then(|name| action_id(ui, name))
-                    && let Some(panel) = panel
-                    && let Some(context) = command_context.as_deref()
+                // Base closes the menu before delivery, expiring the layer's opening context.
+                if let Some((id, context)) = arg
+                    .and_then(|name| action_id(ui, name))
+                    .zip(command_context.as_deref())
+                    && context.surface_origin() == ui.surface_origin()
+                    && let Some(context) =
+                        ui.tree
+                            .capture_command_context(ui.root, *seat, Some(context.target()))
                 {
-                    let _ = ui
-                        .tree
-                        .execute_overlay_command(panel, id, context, None, *source_kind);
+                    let _ = ui.tree.execute_command(id, &context, None, *source_kind);
                 }
             }
             Some("editor.toolbar_command") => {

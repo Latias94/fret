@@ -4,6 +4,8 @@ mod clipboard;
 mod commands;
 #[cfg(feature = "backend-cpu")]
 mod cpu;
+#[cfg(feature = "devtools")]
+mod devtools_skin;
 mod driver;
 mod environment;
 mod files;
@@ -26,8 +28,8 @@ pub use clipboard::{ClipboardError, ClipboardImage, ClipboardService};
 #[cfg(feature = "backend-cpu")]
 pub use cpu::SharedCpuContext;
 pub use environment::HostEnvironment;
+pub use fret_base::UiSurfaceRuntime;
 pub use fret_core::input::LockOwner;
-pub use fret_widgets::UiSurfaceRuntime;
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
@@ -42,22 +44,22 @@ use std::time::Instant;
 
 use accesskit::TreeId;
 use accesskit_winit::Event as AccessEvent;
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, ControlKind, DraftPhase};
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{DragKindId, DragPayload};
 use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
 use fret_core::paint::{PaintCache, PaintOverlay};
-use fret_core::semantics::SemanticActionRequest;
+use fret_core::semantics::{SemanticActionRequest, SemanticsActions};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{
-    CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, PointerId,
-    ShortcutPlatform, SurfaceOrigin, UiAction, UiCue, UiTree,
+    ChangeSource, CursorIcon, CursorResolver, EventKind, InputEvent, InputResponse, NodeId,
+    NodeKind, PointerId, SeatId, ShortcutPlatform, SurfaceOrigin, UiAction, UiCue, UiTree,
 };
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
 use fret_data::patch::{MountDelta, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore};
 use fret_render::{Color, DrawList, UiSurface};
 use fret_wgpu::FrameStats;
-use fret_widgets::Widgets;
 use thiserror::Error;
 use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::window::WindowId;
@@ -159,7 +161,7 @@ records! {
         Blueprint(#[from] fret_data::BlueprintError),
         #[cfg(feature = "devtools")]
         #[error(transparent)]
-        Inspector(#[from] fret_widgets::devtools::VisualInspectorError),
+        Inspector(#[from] fret_devtools::DevToolsError),
         #[cfg(feature = "vello")]
         #[error(transparent)]
         Vello(#[from] fret_wgpu::VelloLayerError),
@@ -183,11 +185,12 @@ records! {
     /// Logical surface state survives a window move. GPU pass state belongs to the native window.
     #[derive(Debug)]
     pub struct HostedSurface {
-        pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
+        pub tree: UiTree, pub store: DataStore, pub controls: BaseRuntime, pub root: NodeId,
         pub frame_stats: FrameStats, paint_cache: PaintCache, list: DrawList,
         focused: Option<NodeId>, tree_id: TreeId,
         #[cfg(feature = "devtools")]
-        inspector: Option<HostInspector>,
+        inspector: HostInspector,
+        active_touches: Vec<PointerId>,
         shortcut_epoch: Instant, native_dock_preview: Option<NativeDockPreview>,
     }
 }
@@ -196,16 +199,17 @@ type SurfacePaintIdentity = (SurfaceId, fret_core::TreeId, NodeId);
 
 impl HostedSurface {
     accessors! {
-        pub fn new(mut tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = {
+        pub fn new(mut tree: UiTree, store: DataStore, controls: BaseRuntime, root: NodeId) -> Self = {
             tree.set_default_shortcut_platform(ShortcutPlatform::from_os(std::env::consts::OS));
             Self {
-                tree, store, widgets, root,
+                tree, store, controls, root,
                 frame_stats: FrameStats::default(),
                 paint_cache: PaintCache::new(),
                 list: DrawList::with_capacity(256, 1024),
                 focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
                 #[cfg(feature = "devtools")]
-                inspector: None,
+                inspector: HostInspector::default(),
+                active_touches: Vec::new(),
                 shortcut_epoch: Instant::now(), native_dock_preview: None,
             }
         };
@@ -216,9 +220,72 @@ impl HostedSurface {
             ActionResult::Ignored => false,
             ActionResult::Handled => true,
             ActionResult::Widget(request) => app.handle_semantic_action(surface, self, request)
-                || self.widgets.run_semantic_action(&mut self.tree, self.root, request),
+                || self.run_semantic_action(request),
             _ => false,
         };
+    }
+
+    fn run_semantic_action(&mut self, mut request: SemanticActionRequest) -> bool {
+        let target = request.target;
+        let action = request.action;
+        if request.semantics_id != self.tree.semantics_id(target)
+            || !self.tree.semantic_action_allowed(self.root, target, action)
+        {
+            return false;
+        }
+        let control = self
+            .controls
+            .part_owner(target)
+            .map(|owner| owner.control)
+            .or_else(|| self.controls.control(target));
+        let kind = control
+            .and_then(|id| self.controls.state(id))
+            .map(|state| state.spec().kind);
+        if matches!(kind, Some(ControlKind::ScrollBar | ControlKind::ScrollArea))
+            && matches!(
+                action,
+                SemanticsActions::INCREMENT | SemanticsActions::DECREMENT
+            )
+        {
+            // The application may have changed the scroll position since the request was published.
+            request.numeric = None;
+        }
+        let dispatch = |ui: &mut Self| {
+            ui.controls
+                .dispatch_semantic(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.root,
+                    SeatId::PRIMARY,
+                    request,
+                )
+                .is_some()
+        };
+        match action {
+            SemanticsActions::ACTIVATE => {
+                let triggered = self.tree.activate_semantic(self.root, target);
+                dispatch(self) || triggered
+            }
+            SemanticsActions::EXPAND | SemanticsActions::COLLAPSE => {
+                let event = if action == SemanticsActions::EXPAND {
+                    EventKind::Expand
+                } else {
+                    EventKind::Collapse
+                };
+                self.tree
+                    .trigger(target, &event, ChangeSource::Programmatic)
+                    || dispatch(self)
+            }
+            _ if control.is_none() => request.numeric.is_some_and(|value| {
+                self.tree.edit_semantic_value(
+                    self.root,
+                    target,
+                    action,
+                    fret_core::UiValue::F64(value),
+                )
+            }),
+            _ => dispatch(self),
+        }
     }
 
     /// Returns the origin stored in actions issued by this logical surface.
@@ -245,7 +312,8 @@ impl HostedSurface {
     pub fn layout(&mut self, surface: UiSurface, text: &mut TextLayoutCache) {
         let input = frame_input(self.root, surface, 0.0);
         input.layout(&mut self.tree, text);
-        if self.widgets.sync_layout(&mut self.tree) {
+        self.controls.sync_layout(&mut self.tree);
+        if self.input_layout_pending(input, text) {
             input.layout(&mut self.tree, text);
         }
     }
@@ -259,7 +327,8 @@ impl HostedSurface {
         app: &mut impl HostApp,
     ) {
         self.solve_layout_with_app(surface, input, text, app);
-        if self.widgets.sync_layout(&mut self.tree) {
+        self.controls.sync_layout(&mut self.tree);
+        if self.input_layout_pending(input, text) {
             self.solve_layout_with_app(surface, input, text, app);
         }
     }
@@ -295,7 +364,7 @@ impl HostedSurface {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), HostError> {
-        self.widget_frame(text)
+        self.control_frame(text)
             .flush_with_mount_deltas(mounts, receive)?;
         Ok(())
     }
@@ -308,10 +377,10 @@ impl HostedSurface {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
-        Ok(self.widget_frame(text).step(input, mounts)?)
+        Ok(self.control_frame(text).step(input, mounts)?)
     }
 
-    /// Runs the embedded frame with built-in widget and application overlays in paint order.
+    /// Runs the embedded frame with Base controls and application overlays in paint order.
     pub fn step_with_overlay<'mount>(
         &mut self,
         mut input: SurfaceFrameInput,
@@ -321,7 +390,7 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self
-            .widget_frame(text)
+            .control_frame(text)
             .step_with_overlay(input, mounts, overlay)?)
     }
 
@@ -335,7 +404,7 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self
-            .widget_frame(text)
+            .control_frame(text)
             .step_with_mount_deltas(input, mounts, receive)?)
     }
 
@@ -350,7 +419,7 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self
-            .widget_frame(text)
+            .control_frame(text)
             .step_with_overlay_and_mount_deltas(input, mounts, overlay, receive)?)
     }
 
@@ -364,13 +433,60 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         input.publish_metrics(&self.tree, &mut self.store);
-        self.flush_mounts_with_app(surface, text, app)?;
         #[cfg(feature = "devtools")]
-        self.sync_inspector(surface, input, text, app)?;
-        Ok(self.widget_frame(text).finish(input, |input, tree, text| {
-            input.layout_with_measure(tree, text, app_measure(app, surface));
-            app.paint_overlay(surface)
-        }))
+        let inspector = &mut self.inspector;
+        #[cfg(feature = "devtools")]
+        let started = inspector.is_open().then(Instant::now);
+        let mut runtime = UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text,
+                paint_cache: &mut self.paint_cache,
+                draw_list: &mut self.list,
+            },
+            &mut self.controls,
+        );
+        runtime.advance(
+            std::time::Duration::try_from_secs_f32(input.delta_seconds).unwrap_or_default(),
+        );
+        app.flush_surface_mounts(surface, &mut runtime)?;
+        let layout = |app: &mut &mut _,
+                      input: SurfaceFrameInput,
+                      tree: &mut UiTree,
+                      text: &mut TextLayoutCache| {
+            input.layout_with_measure(tree, text, app_measure(*app, surface));
+        };
+        #[cfg(feature = "devtools")]
+        if let Some(started) = started
+            && !inspector.detach_if_foreign(runtime.frame.tree, runtime.frame.store)
+        {
+            inspector.present(runtime.frame.tree, self.root)?;
+            let layout_start = Instant::now();
+            layout(
+                &mut &mut *app,
+                input,
+                runtime.frame.tree,
+                runtime.frame.text,
+            );
+            inspector.sync(
+                &mut runtime.frame,
+                self.root,
+                &mut app.frame_mounts(surface).collect::<Vec<_>>(),
+                layout_start.duration_since(started),
+                layout_start,
+            )?;
+            let mut overlay = devtools_skin::DiagnosticOverlay {
+                root: self.root,
+                marks: &inspector.marks,
+                app: None,
+            };
+            return Ok(runtime.finish_with_context(input, app, layout, |app| {
+                overlay.app = app.paint_overlay(surface);
+                Some(&mut overlay)
+            }));
+        }
+        Ok(runtime.finish_with_context(input, app, layout, |app| app.paint_overlay(surface)))
     }
 
     fn cursor_with_app(&self, surface: SurfaceId, app: &impl HostApp) -> CursorIcon {
@@ -384,32 +500,75 @@ impl HostedSurface {
         text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
-        Ok(app.flush_surface_mounts(surface, &mut self.widget_frame(text))?)
+        Ok(app.flush_surface_mounts(surface, &mut self.control_frame(text))?)
     }
 
-    fn widget_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {
-        UiSurfaceRuntime {
-            frame: SurfaceFrame {
+    fn control_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
                 tree: &mut self.tree,
                 store: &mut self.store,
                 text,
                 paint_cache: &mut self.paint_cache,
                 draw_list: &mut self.list,
             },
-            widgets: &mut self.widgets,
-        }
+            &mut self.controls,
+        )
     }
 
     fn suspend(&mut self) {
         self.focused = self.tree.focused().or(self.focused);
-        self.widgets.suspend(&mut self.tree, self.root);
+        let focused: Vec<_> = self.tree.focused_seats().collect();
+        for (seat, target) in focused {
+            if self
+                .controls
+                .part_owner(target)
+                .and_then(|owner| self.controls.state(owner.control))
+                .is_some_and(|state| state.draft_phase() == Some(DraftPhase::Editing))
+            {
+                let _ = self.controls.handle(
+                    &mut self.tree,
+                    &mut self.store,
+                    self.root,
+                    ControlInput {
+                        target,
+                        seat,
+                        source: ChangeSource::Programmatic,
+                        event: ControlEvent::Cancel,
+                    },
+                );
+            }
+        }
+        self.tree.suspend_input(self.root);
+        self.active_touches.clear();
+        self.retire_control_gesture(InputEvent::WindowFocus(false));
         self.tree.set_focus(None);
     }
 
     fn suspend_for_transfer(&mut self) {
-        self.widgets
-            .suspend_for_window_transfer(&mut self.tree, self.root);
+        self.tree.suspend_input_for_window_transfer(self.root);
+        // Core has released capture. Retire pointer transactions while preserving the focused editor.
+        self.retire_control_gesture(InputEvent::PointerCancel {
+            id: PointerId::Mouse,
+        });
+        let mut touches = std::mem::take(&mut self.active_touches);
+        for id in touches.drain(..) {
+            self.retire_control_gesture(InputEvent::PointerCancel { id });
+        }
+        self.active_touches = touches;
         self.tree_id = TreeId(uuid::Uuid::new_v4());
+    }
+
+    fn retire_control_gesture(&mut self, event: InputEvent) {
+        let before = self.controls.capture_input(&self.tree, &event);
+        self.controls.route_input(
+            &mut self.tree,
+            &mut self.store,
+            self.root,
+            &event,
+            before,
+            &mut InputResponse::default(),
+        );
     }
 
     accessors! {
@@ -539,7 +698,7 @@ impl From<AccessEvent> for HostEvent {
 }
 
 pub trait HostApp {
-    /// Mounts for the default surface flush and visual inspector.
+    /// Mounts for the default surface flush and DevTools.
     fn frame_mounts(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         std::iter::empty()
     }
@@ -548,7 +707,7 @@ pub trait HostApp {
     ///
     /// Override this to call [`UiSurfaceRuntime::flush_with_mount_deltas`] for external kit
     /// controllers. See [`HostedSurface::flush_with_mount_deltas`] for tracking and unmount
-    /// behavior. Expose the same mounts through [`Self::frame_mounts`] for the visual inspector.
+    /// behavior. Expose the same mounts through [`Self::frame_mounts`] for DevTools.
     fn flush_surface_mounts(
         &mut self,
         id: SurfaceId,

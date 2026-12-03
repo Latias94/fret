@@ -1,10 +1,10 @@
 use std::sync::mpsc;
 
+use fret_base::BaseRuntime;
 use fret_core::{NodeKind, NodeStyle, UiTree};
 use fret_data::DataStore;
 use fret_render::{Color, DrawList, Rect, TextureId, UiSurface, UvRect};
 use fret_wgpu::{PassTargetKey, TextureSamplerDesc, upload_srgb_sprite};
-use fret_widgets::Widgets;
 
 use super::*;
 use crate::session::{HostConfig, HostedSurface, driver::Driver};
@@ -42,7 +42,7 @@ fn shared_device_with_limits(required_limits: wgpu::Limits) -> Option<SharedGpuC
 fn primary_surface() -> HostedSurface {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    HostedSurface::new(tree, DataStore::new(), Widgets::default(), root)
+    HostedSurface::new(tree, DataStore::new(), BaseRuntime::default(), root)
 }
 
 fn hosted(config: SharedGpuConfig) -> Result<HostSession, HostError> {

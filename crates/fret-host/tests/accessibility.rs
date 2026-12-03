@@ -4,6 +4,7 @@ use fret_core::EventKind;
 use std::sync::Arc;
 
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId as AccessId, TreeId, TreeUpdate};
+use fret_base::BaseRuntime;
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
     UiAction, UiTree, UiValue, WriteBinding,
@@ -17,7 +18,6 @@ use fret_host::{
     session::{HostApp, HostedSurface},
 };
 use fret_render::{Rect, UiSurface};
-use fret_widgets::primitives::Widgets;
 
 fn access_id(id: NodeId) -> AccessId {
     AccessId(id.semantics_id())
@@ -101,7 +101,7 @@ fn dock_center_drop_preserves_focus_actions_and_accessibility_with_replacement_c
         let mut store = DataStore::new();
         let mount = parse_blueprint(source)
             .unwrap()
-            .compile(fret_widgets::WIDGET_TAGS)
+            .compile(fret_base::CONTROL_TAGS)
             .unwrap()
             .mount(&mut tree, &mut store, template, Default::default())
             .unwrap();
@@ -194,7 +194,7 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
     let mut store = DataStore::new();
     let mount = parse_blueprint(source)
         .unwrap()
-        .compile(fret_widgets::WIDGET_TAGS)
+        .compile(fret_base::CONTROL_TAGS)
         .unwrap()
         .mount(&mut tree, &mut store, "Inspector", Default::default())
         .unwrap();
@@ -277,7 +277,7 @@ fn native_context_menu_routes_from_the_requested_row_to_its_outliner_handler() {
         .unwrap();
     assert!(tree.set_focus_in(root, focus));
 
-    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut ui = HostedSurface::new(tree, Default::default(), BaseRuntime::default(), root);
     let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
@@ -320,7 +320,12 @@ fn native_context_menu_routes_from_the_requested_row_to_its_outliner_handler() {
 fn the_host_remeasures_intrinsic_text_after_a_font_change() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Text("Hello world".into()), NodeStyle::default());
-    let mut ui = HostedSurface::new(tree, fret_data::DataStore::new(), Widgets::default(), root);
+    let mut ui = HostedSurface::new(
+        tree,
+        fret_data::DataStore::new(),
+        BaseRuntime::default(),
+        root,
+    );
     let mut text = TextLayoutCache::new();
     let surface = UiSurface::ScreenOverlay {
         width: 400.0,
@@ -392,7 +397,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
             },
         )],
     );
-    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut ui = HostedSurface::new(tree, Default::default(), BaseRuntime::default(), root);
     let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
@@ -471,38 +476,49 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
 }
 
 #[test]
-fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
-    use fret_widgets::primitives::{Dropdown, Primitive};
+fn accessibility_can_close_an_open_select_via_only_its_trigger() {
     let mut tree = UiTree::new();
-    let root = spawn_box(&mut tree);
-    let mut widgets = Widgets::default();
-    let menu = widgets
-        .spawn(
+    let mut store = fret_data::DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mount = controls
+        .mount(
             &mut tree,
-            Some(root),
-            Primitive::Dropdown(Dropdown {
-                items: vec![
-                    fret_widgets::MenuItem::option("One"),
-                    fret_widgets::MenuItem::option("Two"),
-                ],
-                selected: Some("One".into()),
-                path: None,
-            }),
+            &mut store,
+            fret_data::parse_blueprint(
+                r#"
+    template Surface {
+        box width=200 height=140 flex-direction=column {
+            select default-value=One {
+                button "Options" id=trigger part=trigger width=80 height=24
+                box part=content flex-direction=column {
+                    button "One" part=option item-key=One
+                    button "Two" part=option item-key=Two
+                }
+            }
+            button "Peer" id=peer on-click=peer width=80 height=24
+        }
+    }
+    "#,
+            )
+            .unwrap(),
+            "Surface",
             Default::default(),
         )
         .unwrap();
-    let peer = spawn_box(&mut tree);
-    tree.append_child(root, peer).unwrap();
-    tree.set_click_action(peer, Some(ActionId(8)));
-    tree.node_mut(root)
-        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 120.0, 100.0)))
-        .unwrap();
-    tree.node_mut(menu)
-        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0)))
-        .unwrap();
-    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let root = mount.root();
+    let menu = tree.find_by_key(root, "trigger").unwrap();
+    let peer = tree.find_by_key(root, "peer").unwrap();
+    let mut ui = HostedSurface::new(tree, store, controls, root);
     let mut text = TextLayoutCache::new();
     assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    ui.layout(
+        UiSurface::ScreenOverlay {
+            width: 200.0,
+            height: 140.0,
+            scale_factor: 1.0,
+        },
+        &mut text,
+    );
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     update(&mut bridge, &ui.tree, root, &mut text);
@@ -511,63 +527,45 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
     assert_eq!(
         ui.tree.layers().top_overlay(ui.root).unwrap().kind,
-        LayerKind::Menu
+        LayerKind::Popover
     );
     update(&mut bridge, &ui.tree, root, &mut text);
-    assert!(!ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
+    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
+    assert!(ui.tree.layers().top_overlay(ui.root).is_some());
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
     assert!(ui.tree.layers().top_overlay(ui.root).is_none());
-    assert!(ui.tree.pending_actions().is_empty());
+    assert!(
+        matches!(ui.tree.pending_actions(), [UiAction::Trigger { source, .. }] if *source == peer)
+    );
     assert_eq!(
         app.requests.iter().map(|r| r.target).collect::<Vec<_>>(),
-        [menu, menu]
+        [menu, peer, menu]
     );
 }
 
 #[test]
 fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
-    use fret_core::{
-        layout::{FlexDirection, Length, Overflow},
-        semantics::Orientation,
-    };
-    use fret_widgets::primitives::{Primitive, ScrollBar};
-
     let mut tree = UiTree::new();
-    let root = spawn_box(&mut tree);
-    let viewport = tree
-        .spawn_child(
-            root,
-            NodeKind::Box,
-            NodeStyle::default().with(|style| {
-                style.width = Length::Px(120.0);
-                style.height = Length::Px(100.0);
-                style.overflow_y = Overflow::Scroll;
-                style.flex_direction = FlexDirection::ColumnReverse;
-            }),
-        )
-        .unwrap();
-    tree.spawn_child(
-        viewport,
-        NodeKind::Box,
-        NodeStyle::default().with(|style| {
-            style.height = Length::Px(200.0);
-            style.flex_shrink = 0.0;
-        }),
-    )
-    .unwrap();
-    let mut widgets = Widgets::default();
-    let bar = widgets
-        .spawn(
-            &mut tree,
-            Some(root),
-            Primitive::ScrollBar(Box::new(ScrollBar::new(viewport, Orientation::Vertical))),
-            NodeStyle::default().with(|style| {
-                style.width = Length::Px(14.0);
-                style.height = Length::Px(100.0);
-            }),
-        )
-        .unwrap();
-    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut store = fret_data::DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mount = controls.mount(&mut tree, &mut store, fret_data::parse_blueprint(r#"
+    template Surface {
+        box {
+            scroll_bar id=bar orientation=vertical width=140 height=100 step=40 {
+                scroll_view id=viewport part=viewport width=120 height=100 scroll-axis=vertical flex-direction=column-reverse {
+                    box height=200 flex-shrink=0
+                }
+                box part=track width=14 height=100 {
+                    box id=thumb part=thumb width=14 height=12 aria-label="Scroll"
+                }
+            }
+        }
+    }
+    "#).unwrap(), "Surface", Default::default()).unwrap();
+    let root = mount.root();
+    let viewport = tree.find_by_key(root, "viewport").unwrap();
+    let bar = tree.find_by_key(root, "thumb").unwrap();
+    let mut ui = HostedSurface::new(tree, store, controls, root);
     let mut text = TextLayoutCache::new();
     ui.layout(
         UiSurface::ScreenOverlay {
@@ -637,7 +635,7 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let trap = spawn_box(&mut tree);
     let inside = spawn_input(&mut tree, trap, "inside");
     tree.append_child(root, trap).unwrap();
-    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut ui = HostedSurface::new(tree, Default::default(), BaseRuntime::default(), root);
     let mut text = TextLayoutCache::new();
     assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let mut bridge = Accessibility::default();

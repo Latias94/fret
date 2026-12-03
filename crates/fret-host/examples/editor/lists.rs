@@ -5,7 +5,7 @@ use fret_core::{
     InputEvent, InputResponse, KeyCode, Modifiers, NodeId, NodeKind, PointerButton, PseudoState,
     SeatId, UiAction, UiTree,
     behaviors::{RowKey, SelectionMode, SelectionModel, SelectionOp},
-    input::DragKindId,
+    input::{DragKindId, DropZone},
     layout::{LayoutDirection, Length},
     paint::{PaintOverlay, PaintOverlayContext},
     semantics::{ControlSemantics, SemanticActionRequest, SemanticsActions, SemanticsRole},
@@ -17,7 +17,6 @@ use fret_data::{
 };
 use fret_host::session::HostedSurface;
 use fret_render::{Color, DrawList, Rect};
-use fret_widgets::primitives::{TreeDrop, TreeModel, TreeReparent, TreeRow as DocumentRow};
 
 use super::model::{GROUP_SIZE, SceneObject};
 use super::{Result, token_color};
@@ -103,12 +102,11 @@ impl Hierarchy {
         )?;
         let model = TreeModel::new(objects.iter().map(|object| {
             let slot = object.id % GROUP_SIZE;
-            let mut row = DocumentRow::new(object.id.to_string(), object.name.as_str());
+            let mut row = TreeRow::new(object.id.to_string(), object.name.as_str());
             row.parent = PARENTS[slot].map(|parent| (object.id - slot + parent).to_string().into());
             row.expanded = PARENTS.contains(&Some(slot));
-            row.accepts_children = true;
             row
-        }))?;
+        }));
         let mut selection = SelectionModel::new(SelectionMode::Multiple);
         selection.select("0".into(), &[], SelectionOp::Replace);
         let mut hierarchy = Self {
@@ -422,19 +420,14 @@ impl Hierarchy {
         {
             return Ok(None);
         }
-        let (Some(from), Some(to)) = (self.view().row_key(*source), self.view().row_key(*target))
-        else {
+        let view = self.base.tree_view(self.control).expect("mounted Outliner");
+        let (Some(from), Some(to)) = (view.row_key(*source), view.row_key(*target)) else {
             return Ok(None);
         };
         if self.locks.contains(from) || self.locks.contains(to) {
             return Ok(None);
         }
-        let drop = TreeDrop {
-            sources: vec![from.clone()],
-            target: to.clone(),
-            zone: *zone,
-        };
-        let Ok(edit) = self.model.reparent_with_undo(&drop) else {
+        let Some(edit) = self.model.reparent(from, to, *zone) else {
             return Ok(None);
         };
         self.replace_rows(&mut ui.tree, &mut ui.store)?;
@@ -447,11 +440,7 @@ impl Hierarchy {
         edit: &TreeReparent,
         redo: bool,
     ) -> Result<()> {
-        if redo {
-            self.model.redo_reparent(edit)?;
-        } else {
-            self.model.undo_reparent(edit)?;
-        }
+        self.model.replay(edit, redo)?;
         self.replace_rows(&mut ui.tree, &mut ui.store)
     }
 
@@ -653,5 +642,160 @@ impl PaintOverlay for GuidePaint {
                 Default::default(),
             );
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Placement {
+    parent: Option<RowKey>,
+    index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TreeReparent {
+    key: RowKey,
+    from: Placement,
+    to: Placement,
+}
+
+struct TreeModel {
+    rows: HashMap<RowKey, TreeRow>,
+    children: HashMap<Option<RowKey>, Vec<RowKey>>,
+}
+
+impl TreeModel {
+    fn new(rows: impl IntoIterator<Item = TreeRow>) -> Self {
+        let mut model = Self {
+            rows: HashMap::new(),
+            children: HashMap::new(),
+        };
+        for row in rows {
+            model
+                .children
+                .entry(row.parent.clone())
+                .or_default()
+                .push(row.key.clone());
+            model.rows.insert(row.key.clone(), row);
+        }
+        model
+    }
+
+    fn row(&self, key: &str) -> Option<&TreeRow> {
+        self.rows.get(key)
+    }
+
+    fn children(&self, parent: Option<&str>) -> Option<&[RowKey]> {
+        self.children
+            .get(&parent.map(RowKey::from))
+            .map(Vec::as_slice)
+    }
+
+    fn set_label(&mut self, key: &str, label: &str) -> bool {
+        let Some(row) = self.rows.get_mut(key) else {
+            return false;
+        };
+        if row.label == label {
+            return false;
+        }
+        row.label = label.into();
+        true
+    }
+
+    fn remove_many<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) -> Vec<RowKey> {
+        let mut removed = Vec::new();
+        for key in keys {
+            let Some(row) = self.rows.get(key) else {
+                continue;
+            };
+            self.children
+                .get_mut(&row.parent)
+                .unwrap()
+                .retain(|child| child != key);
+            let mut pending = vec![RowKey::from(key)];
+            while let Some(key) = pending.pop() {
+                self.rows.remove(&key);
+                if let Some(children) = self.children.remove(&Some(key.clone())) {
+                    pending.extend(children.into_iter().rev());
+                }
+                removed.push(key);
+            }
+        }
+        removed
+    }
+
+    fn placement(&self, key: &str) -> Option<Placement> {
+        let parent = self.rows.get(key)?.parent.clone();
+        let index = self
+            .children
+            .get(&parent)?
+            .iter()
+            .position(|sibling| sibling == key)?;
+        Some(Placement { parent, index })
+    }
+
+    fn reparent(&mut self, key: &RowKey, target: &RowKey, zone: DropZone) -> Option<TreeReparent> {
+        if key == target {
+            return None;
+        }
+        let from = self.placement(key)?;
+        let mut to = match zone {
+            DropZone::Inside => Placement {
+                parent: Some(target.clone()),
+                index: self.children(Some(target)).map_or(0, <[RowKey]>::len),
+            },
+            DropZone::Before => self.placement(target)?,
+            DropZone::After => {
+                let mut placement = self.placement(target)?;
+                placement.index += 1;
+                placement
+            }
+        };
+        if from.parent == to.parent && from.index < to.index {
+            to.index -= 1;
+        }
+        if from == to {
+            return None;
+        }
+        let edit = TreeReparent {
+            key: key.clone(),
+            from,
+            to,
+        };
+        self.replay(&edit, true).ok()?;
+        Some(edit)
+    }
+
+    fn replay(&mut self, edit: &TreeReparent, redo: bool) -> Result<()> {
+        let (from, to) = if redo {
+            (&edit.from, &edit.to)
+        } else {
+            (&edit.to, &edit.from)
+        };
+        let ancestor = |key: &RowKey| self.row(key).and_then(|row| row.parent.clone());
+        let len = self.children.get(&to.parent).map_or(0, Vec::len);
+        if self.placement(&edit.key).as_ref() != Some(from)
+            || to
+                .parent
+                .as_ref()
+                .is_some_and(|parent| !self.rows.contains_key(parent))
+            || successors(to.parent.clone(), ancestor).any(|parent| parent == edit.key)
+            || to.index > len - usize::from(from.parent == to.parent)
+        {
+            return Err("Scene hierarchy changed since the move".into());
+        }
+        self.children
+            .get_mut(&from.parent)
+            .unwrap()
+            .remove(from.index);
+        self.children
+            .entry(to.parent.clone())
+            .or_default()
+            .insert(to.index, edit.key.clone());
+        self.rows
+            .get_mut(&edit.key)
+            .unwrap()
+            .parent
+            .clone_from(&to.parent);
+        Ok(())
     }
 }

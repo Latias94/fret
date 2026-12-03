@@ -111,10 +111,15 @@ fn validate_submission(
     error.map_or(Ok(true), Err)
 }
 
-fn redraw_after_frame(ui: &mut HostedSurface, policy: RedrawPolicy) -> bool {
+fn redraw_after_frame(
+    ui: &mut HostedSurface,
+    policy: RedrawPolicy,
+    frame: SurfaceFrameResult,
+) -> bool {
     let requested = ui.tree.take_anim_frame_request();
     requested
         || policy == RedrawPolicy::Continuous
+        || frame.motion_busy
         || ui.tree.has_active_animations()
         || ui.store.has_pending_layout_feedback(&ui.tree, ui.root)
 }
@@ -270,7 +275,7 @@ impl<A: HostApp> Driver<A> {
                 commands.extend(super::drain_actions(
                     &mut self.app,
                     &mut self.session.clipboard,
-                    moved,
+                    (id, moved),
                     ui,
                     None,
                     &mut InputResponse::default(),
@@ -528,7 +533,7 @@ impl<A: HostApp> Driver<A> {
         let renderer = &mut *registry;
         #[cfg(not(feature = "vello"))]
         let renderer = &mut gpu.renderer;
-        step_window_frame(
+        let result = step_window_frame(
             window,
             surface,
             ui,
@@ -635,7 +640,7 @@ impl<A: HostApp> Driver<A> {
         if suboptimal {
             window.refresh_surface(gpu);
         }
-        if redraw_after_frame(ui, redraw) {
+        if redraw_after_frame(ui, redraw, result) {
             window.window.request_redraw();
         }
         self.finish_window_frame(
@@ -717,7 +722,7 @@ impl<A: HostApp> Driver<A> {
         if stats.is_some() {
             window.reveal_on_present();
         }
-        if redraw_after_frame(ui, redraw) {
+        if redraw_after_frame(ui, redraw, result) {
             window.window.request_redraw();
         }
         self.finish_window_frame(

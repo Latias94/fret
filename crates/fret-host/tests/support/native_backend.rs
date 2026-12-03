@@ -5,7 +5,7 @@ use super::*;
 fn primary() -> HostedSurface {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    HostedSurface::new(tree, Default::default(), Widgets::default(), root)
+    HostedSurface::new(tree, Default::default(), Default::default(), root)
 }
 
 #[test]

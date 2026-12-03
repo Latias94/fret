@@ -85,38 +85,38 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
 
 #[test]
 fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
+    use fret_base::{BaseRuntime, PartId, WriteIssue};
     use fret_core::{
-        ChangeSource, EditMode, EditPhase, PathId, PseudoState, UiAction, UiValue,
+        ChangeSource, EditMode, EditPhase, PseudoState, UiAction, UiValue,
         layout::{LayoutPass, ViewportMetrics},
-        semantics::SemanticsFlags,
     };
-    use fret_widgets::{DragNumber, Primitive, Widgets, primitives::NumberRange};
+    use fret_data::{DataStore, parse_blueprint};
 
     let mut tree = UiTree::new();
-    let mut widgets = Widgets::default();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let path = PathId(7);
-    let id = widgets
-        .spawn(
-            &mut tree,
-            Some(root),
-            Primitive::DragNumber(DragNumber {
-                value: UiValue::I64(10),
-                range: NumberRange::Integer { min: 0, max: 100 },
-                speed: 1.0,
-                path: Some(path),
-                format: Default::default(),
-            }),
-            NodeStyle::default(),
-        )
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let path = store.path("amount");
+    assert!(store.set(path, 10_i64.into()));
+    let mount = controls.mount(&mut tree, &mut store, parse_blueprint(r#"
+    template Surface {
+        drag_number id=number bind:value="{amount}" min=0 max=100 integer=#true width=120 height=30 {
+            text_input id=editor part=input width=100 height=30
+            box part=handle width=20 height=30
+        }
+    }
+    "#).unwrap(), "Surface", Default::default()).unwrap();
+    let root = mount.root();
+    let control = controls
+        .control(tree.find_by_key(root, "number").unwrap())
         .unwrap();
-    let feedback = tree
-        .spawn_child(root, NodeKind::Text("".into()), NodeStyle::default())
+    let id = controls
+        .state(control)
+        .unwrap()
+        .part(PartId("input"))
         .unwrap();
-    assert!(widgets.set_number_feedback_label(&mut tree, id, feedback));
     tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 60.0])));
     assert!(tree.set_focus_in(root, id));
-    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut ui = HostedSurface::new(tree, store, controls, root);
     let key = |code, modifiers| InputEvent::KeyDown {
         stroke: KeyStroke::logical(code, modifiers),
         repeat: false,
@@ -151,7 +151,12 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
             };
             assert_eq!(
                 (source, target, phase, actual),
-                (id, path, expected_phase, value)
+                (
+                    ui.controls.state(control).unwrap().node(),
+                    path,
+                    expected_phase,
+                    value
+                )
             );
             assert_eq!(tx, *transaction.get_or_insert(tx));
         }
@@ -160,33 +165,33 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
         assert_eq!(ui.tree.focused(), Some(id));
         assert!(ui.tree.is_text_editing(id));
         assert_eq!(ui.tree.text_edit(id).unwrap().draft(), text);
-        let semantics = ui.tree.semantic_node(id).unwrap();
-        assert_eq!(semantics.numeric.unwrap().value, value);
+        let state = ui.controls.state(control).unwrap();
         assert_eq!(
-            semantics.flags.contains(SemanticsFlags::INVALID),
-            error.is_some()
+            state.displayed_value().as_i64().map(|n| n as f64),
+            Some(value)
         );
-        assert_eq!(semantics.description.as_deref(), error);
+        let issue = state.issue().and_then(|issue| match issue {
+            WriteIssue::Rejected(rejection) => Some(rejection.code.as_str()),
+            _ => None,
+        });
+        assert_eq!(issue, error);
         assert_eq!(
             ui.tree.pseudo_state(id).contains(PseudoState::INVALID),
             error.is_some()
         );
-        assert_eq!(
-            ui.tree.kind(feedback),
-            Some(&NodeKind::Text(error.unwrap_or_default().into()))
-        );
     };
 
-    assert!(surface_input(&mut ui, &enter, |_| None).consumed);
+    ui.tree.set_text_editing(id, true);
     assert_draft(&ui, "10", 10.0, None);
+    assert!(ui.tree.set_text_selection_utf16(id, [0, 2]));
     assert!(paste(&mut ui, "42"));
-    edits(&mut ui, &[(EditPhase::Begin, 10), (EditPhase::Live, 42)]);
+    edits(&mut ui, &[(EditPhase::Begin, 10)]);
     assert_draft(&ui, "42", 42.0, None);
 
     assert!(ui.tree.set_text_selection_utf16(id, [0, 2]));
     assert!(paste(&mut ui, "43x"));
     assert!(ui.tree.drain_actions().next().is_none());
-    assert_draft(&ui, "43x", 42.0, Some("Enter a valid integer."));
+    assert_draft(&ui, "43x", 42.0, Some("invalid-number"));
 
     assert!(ui.tree.set_text_selection_utf16(id, [2, 3]));
     assert!(
@@ -196,7 +201,7 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
         })
         .consumed
     );
-    edits(&mut ui, &[(EditPhase::Live, 43)]);
+    edits(&mut ui, &[]);
     assert_draft(&ui, "43", 43.0, None);
 
     assert!(surface_input(&mut ui, &enter, |_| None).consumed);
@@ -310,7 +315,7 @@ fn action_drain_releases_pointer_lock_without_a_native_input_event() {
     drain_actions(
         &mut App,
         &mut Default::default(),
-        SurfaceId(1),
+        (crate::dock::HostWindowId::PRIMARY, SurfaceId(1)),
         &mut ui,
         None,
         &mut response,

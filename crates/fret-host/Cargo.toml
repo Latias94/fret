@@ -20,8 +20,8 @@ workspace = true
 default = ["system-fonts", "hot-reload", "devtools"]
 backend-cpu = ["dep:fret-cpu", "dep:softbuffer", "dep:wasm-bindgen", "dep:web-sys", "dep:wgpu"]
 bundled-fonts = ["fret-core/bundled-fonts"]
-complex-scripts = ["fret-widgets/complex-scripts"]
-devtools = ["fret-widgets/devtools"]
+complex-scripts = ["fret-core/complex-scripts"]
+devtools = ["dep:fret-devtools"]
 hot-reload = ["dep:notify"]
 system-fonts = ["fret-core/system-fonts"]
 vello = ["fret-wgpu/vello"]
@@ -47,9 +47,10 @@ thiserror = { workspace = true }
 accesskit = { workspace = true }
 accesskit_winit = "0.34.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
+fret-base = { workspace = true }
 fret-core = { workspace = true }
+fret-devtools = { workspace = true, optional = true }
 fret-wgpu = { workspace = true }
-fret-widgets = { version = "0.2.0", path = "../fret-widgets", default-features = false }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 pollster = { workspace = true }
 softbuffer = { version = "0.4", default-features = false, optional = true, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
@@ -88,13 +89,12 @@ wasm-bindgen-futures = "0.4"
 accesskit_consumer = "0.39.2"
 allocation-counter = "0.8"
 bytemuck = { workspace = true }
-fret-base = { workspace = true }
 fret-canvas = { workspace = true }
-fret-devtools = { path = "../fret-devtools" }
+fret-devtools = { workspace = true }
 fret-grid = { path = "../../kits/fret-grid" }
-fret-inspector = { path = "../fret-inspector" }
+fret-inspector = { workspace = true }
 fret-table = { path = "../../kits/fret-table" }
-fret-test = { path = "../../kits/fret-test", features = ["widgets"] }
+fret-test = { path = "../../kits/fret-test", default-features = false }
 fret-ui-assets = { path = "../../kits/fret-ui-assets" }
 png = { workspace = true }
 tempfile = "3"

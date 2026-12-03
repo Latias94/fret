@@ -578,7 +578,12 @@ pub(super) fn verify_staples(
     );
 
     select_page(gallery, ui, screen, "Craft & Overlays")?;
-    let transfer = by_test_id(ui, "transfer-activity")?;
+    let transfer = ui
+        .controls
+        .control(by_test_id(ui, "transfer-activity")?)
+        .and_then(|id| ui.controls.state(id))
+        .and_then(|state| state.part(fret_base::PartId("trigger")))
+        .ok_or("missing transfer activity switch trigger")?;
     click(gallery, ui, transfer)?;
     let spinner = required(ui, "spinner")?;
     assert!(ui.tree.kind(spinner).is_some());

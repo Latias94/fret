@@ -1,0 +1,153 @@
+tokens {
+    panel "#171c26"
+    control "#283242"
+    hover "#354660"
+    line "#46536a"
+    ink "#eff3fa"
+    accent "#a7c9ff"
+    margin "#ffa761"
+    border "#f5dc89"
+    padding "#88df99"
+    content "#85beff"
+    clip "#d8a6ff"
+    dirty "#ff8799"
+}
+style ".host-tools" {
+    position absolute
+    inset-right 0
+    inset-top 0
+    width 424
+    max-width "100vw"
+    height 494
+    max-height "100vh"
+    flex-direction column
+    padding 10
+    gap 6
+    bg $panel
+    border-width 1
+    border-color $line
+    color $ink
+    font-size 12
+}
+style ".tools-bar" { flex-direction row; flex-wrap wrap; gap 4; flex-shrink 0; }
+style ".tools-pane" { flex-direction column; gap 5; flex-grow 1; min-height 0; }
+style ".tools-scroll" { flex-direction column; gap 3; flex-grow 1; min-height 0; scroll-axis vertical; }
+style ".tools-button" { height 24; padding-start 6; padding-end 6; bg $control; color $ink; cursor pointer; flex-shrink 0; }
+style ".tools-button:hover" { bg $hover; }
+style ".tools-button:focus-visible" { ring-color $accent; ring-width 1; ring-offset -1; }
+style ".tools-button:disabled" { opacity 0.45; cursor auto; }
+style ".tools-input" { height 25; flex-shrink 0; padding-start 6; padding-end 6; bg $control; color $ink; }
+style ".tools-line" { color $ink; wrap #false; text-overflow ellipsis; flex-shrink 0; }
+
+template HostDevTools {
+    state view "elements"
+    state elements #null type=any
+    state element_query ""
+    state cascade #null type=any
+    state store_model #null type=any
+    state store_query ""
+    state store_draft ""
+    state events #null type=any
+    state perf #null type=any
+
+    devtools_panel class=host-tools margin-color=$margin box-border-color=$border padding-color=$padding \
+        content-color=$content clip-color=$clip dirty-color=$dirty batch-color=$accent cpu-color=$content gpu-color=$padding {
+        box class=tools-bar {
+            text "DevTools" color=$accent flex-grow=1
+            button "Pick" id=pick class=tools-button on-click=fret.devtools.pick
+            button "Close (F12)" id=close class=tools-button on-click=fret.devtools.close
+        }
+        box class=tools-bar {
+            button "Elements" id=show-elements class=tools-button on-click=fret.devtools.view arg=elements
+            button "Cascade" id=show-cascade class=tools-button on-click=fret.devtools.view arg=cascade
+            button "Store" id=show-store class=tools-button on-click=fret.devtools.view arg=store
+            button "Events" id=show-events class=tools-button on-click=fret.devtools.view arg=events
+            button "Perf" id=show-perf class=tools-button on-click=fret.devtools.view arg=perf
+        }
+        box part=elements class=tools-pane {
+            text_input id=element-query class=tools-input bind:value="{element_query}" commit=change aria-label="Find elements" placeholder="Find elements"
+            text "{elements.selected_label ?? 'Select an element'}" class=tools-line
+            box class=tools-bar {
+                button "Hover" id=preview-hover class=tools-button on-click=fret.devtools.toggle-pseudo arg=hover disabled="{elements.selected == null}"
+                button "Focus" id=preview-focus class=tools-button on-click=fret.devtools.toggle-pseudo arg=focus-visible disabled="{elements.selected == null}"
+                button "Active" id=preview-active class=tools-button on-click=fret.devtools.toggle-pseudo arg=active disabled="{elements.selected == null}"
+                button "Disabled" id=preview-disabled class=tools-button on-click=fret.devtools.toggle-pseudo arg=disabled disabled="{elements.selected == null}"
+            }
+            box class=tools-bar {
+                button "Box model" id=box-model class=tools-button on-click=fret.devtools.toggle-overlay arg=box-model
+                button "Clips" class=tools-button on-click=fret.devtools.toggle-overlay arg=clips
+                button "Dirty" class=tools-button on-click=fret.devtools.toggle-overlay arg=dirty
+                button "Batches" id=batches class=tools-button on-click=fret.devtools.toggle-overlay arg=batches
+            }
+            host_slot id=element-rows part=element-rows class=tools-scroll scroll-axis=vertical
+        }
+        box part=cascade class=tools-pane {
+            text "{cascade.available ? 'Matched declarations' : 'Pick an authored element'}" class=tools-line
+            scroll_view class=tools-scroll {
+                for item=property in="{cascade.properties}" key=property {
+                    box flex-direction=column {
+                        text "{property.property}" color=$accent
+                        for item=rule in="{property.declarations}" key=id {
+                            text "{(rule.winner ? 'Winner: ' : '') + (rule.selector ?? 'Inline') + ' · ' + (rule.layer ?? 'default')}" class=tools-line
+                        }
+                    }
+                }
+            }
+        }
+        box part=store class=tools-pane {
+            text_input id=store-query class=tools-input bind:value="{store_query}" commit=change aria-label="Find store paths" placeholder="Find store paths"
+            scroll_view class=tools-scroll {
+                for item=path in="{store_model.rows}" key=id {
+                    button "{path.name}" class=tools-button on-click=fret.devtools.select-path arg="{path.id}"
+                }
+            }
+            box class=tools-bar {
+                button "Previous" class=tools-button on-click=fret.devtools.store-page arg=previous disabled="{!store_model.has_previous}"
+                text "Page {store_model.page}"
+                button "Next" class=tools-button on-click=fret.devtools.store-page arg=next disabled="{!store_model.has_next}"
+            }
+            text "{store_model.selected.name ?? 'Select a path'}" class=tools-line
+            text_input id=store-draft class=tools-input bind:value="{store_draft}" commit=change aria-label="Draft value" disabled="{!store_model.selected.text_editable}"
+            button "Apply" id=store-apply class=tools-button on-click=fret.devtools.apply-draft disabled="{!store_model.selected.text_editable}"
+            text "{store_model.issue.message ?? ''}" class=tools-line
+        }
+        box part=events class=tools-pane {
+            box class=tools-bar {
+                button "{events.paused ? 'Resume' : 'Pause'}" class=tools-button on-click=fret.devtools.pause-events
+                button "All" class=tools-button on-click=fret.devtools.filter-events arg=all
+                button "Input" class=tools-button on-click=fret.devtools.filter-events arg=input
+                button "Actions" class=tools-button on-click=fret.devtools.filter-events arg=action
+                button "Edits" class=tools-button on-click=fret.devtools.filter-events arg=edit
+            }
+            scroll_view class=tools-scroll {
+                for item=event in="{events.rows}" key=id {
+                    text "{event.category + ' · ' + event.kind}" class=tools-line
+                }
+            }
+        }
+        box part=perf class=tools-pane {
+            box part=perf-plot flex-direction=column {
+                text "{perf.counters.live_nodes} nodes · {perf.counters.layout_passes} layouts" class=tools-line
+                text "{perf.counters.draw_commands} draw commands · {perf.counters.glyphs} glyphs" class=tools-line
+                for item=sample in="{perf.series}" key=id {
+                    text "{sample.stage} ({sample.device}) · {sample.latest_ms} ms" class=tools-line
+                }
+            }
+        }
+    }
+}
+
+template HostDevToolsRow {
+    state label ""
+    state depth 0
+    state branch #false
+    state expanded #false
+    state selected #false
+
+    devtools_element height=24 {
+        box part=item flex-direction=row height=24 gap=3 padding-start="{min(depth, 12) * 8}" {
+            button "{expanded ? '−' : '+'}" class=tools-button width=24 disabled="{!branch}" on-click=fret.devtools.toggle-branch
+            button "{label}" class=tools-button flex-grow=1 on-click=fret.devtools.select-element
+        }
+    }
+}

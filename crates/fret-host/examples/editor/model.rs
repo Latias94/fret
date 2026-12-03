@@ -7,9 +7,10 @@ use fret_inspector::{
     DocumentEdit as PropertyEdit, DocumentId, EditReceipt, EditValue, InspectorTargets,
     ReflectedSink, SectionFolds, TargetEdit, TargetId, TargetRef, TransactionSink, WriteRejection,
 };
+use fret_inspector::{EditHistory, MergeMode};
 use fret_render::Color;
-use fret_widgets::primitives::TreeReparent;
-use fret_widgets::{EditHistory, MergeMode};
+
+use super::lists::TreeReparent;
 use std::{
     borrow::Cow,
     collections::BTreeMap,

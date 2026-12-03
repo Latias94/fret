@@ -7,6 +7,8 @@ mod inspector;
 mod lists;
 mod model;
 mod palette;
+#[path = "../support/registry.rs"]
+mod registry;
 mod scene;
 mod studio;
 mod vector;
@@ -20,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fret_base::{CONTROL_TAGS, UiSurfaceRuntime};
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::layout::Length;
 use fret_core::layout::ViewportMetrics;
@@ -30,9 +33,7 @@ use fret_core::{
     EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, UiAction, UiCue,
     UiTree, UiValue,
 };
-use fret_data::asset::{
-    AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint,
-};
+use fret_data::asset::{AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, load_blueprint};
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CompiledModule, MountOptions, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore, UiBlueprint};
@@ -41,11 +42,10 @@ use fret_host::session::{
     ClipboardService, HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface,
     NativePopup, SharedGpuContext,
 };
+use fret_inspector::MergeMode;
 use fret_inspector::TargetId;
 use fret_render::{Color, DrawList, Rect, UiSurface};
-use fret_ui_assets::BuiltinAssetProvider;
 use fret_wgpu::{BatchBreak, FrameStats, WgpuUiRenderer};
-use fret_widgets::{MergeMode, UiSurfaceRuntime, WIDGET_TAGS};
 use winit::event_loop::EventLoopProxy;
 
 use assets::AssetBrowser;
@@ -595,7 +595,7 @@ impl Editor {
             &console_ui,
             &console_mount,
             find(&console_ui, "console_list")?,
-            blueprint.clone().compile(WIDGET_TAGS)?,
+            blueprint.clone().compile(CONTROL_TAGS)?,
             "studio::LogRow",
         )?;
         console_ui.layout(screen(SIZE), text);
@@ -1292,13 +1292,20 @@ fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprin
         PathBuf::from,
     );
     let path = dir.join("editor.fret");
-    let source = std::fs::read(&path)
+    let source = std::fs::read_to_string(&path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    let mut sources = MemoryAssetProvider::default();
-    sources.insert("editor.fret", AssetBytes::Shared(source.into()))?;
+    let source = source.replace(
+        "slot viewport { scroll_view id=console_list }",
+        "slot viewport { host_slot id=console_list }",
+    );
+    let (mut sources, builtin) = registry::sources();
+    sources.insert(
+        "editor.fret",
+        AssetBytes::Shared(source.into_bytes().into()),
+    )?;
     sources.insert("outliner.fret", AssetBytes::Static(OUTLINER))?;
     sources.insert("inspector.fret", AssetBytes::Static(INSPECTOR))?;
-    let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
+    let mut assets = CompositeAssetProvider::new(sources, builtin)?;
     let mut load = |path| -> Result<UiBlueprint> {
         match load_blueprint(&mut assets, &AssetUri::new(path)?)? {
             LoadOutcome::Ready(blueprint) => Ok(blueprint),
@@ -1335,7 +1342,7 @@ fn mount_surface(
     text: &mut TextLayoutCache,
 ) -> Result<(HostedSurface, MountedBlueprint)> {
     let mut tree = UiTree::new();
-    let tags = [WIDGET_TAGS, &[fret_grid::DATA_GRID_TAG]].concat();
+    let tags = [CONTROL_TAGS, &[fret_grid::DATA_GRID_TAG]].concat();
     let mut mount = blueprint.compile(&tags)?.mount(
         &mut tree,
         &mut store,
@@ -1346,6 +1353,8 @@ fn mount_surface(
         },
     )?;
     let mut ui = HostedSurface::new(tree, store, Default::default(), mount.root());
+    ui.controls
+        .attach(&mut ui.tree, &mut ui.store, &mut mount)?;
     ui.flush_with_mount_deltas(text, [&mut mount], |_, _, _, _| {})?;
     Ok((ui, mount))
 }

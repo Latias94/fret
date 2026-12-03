@@ -83,7 +83,7 @@ impl HostSession {
 pub(super) fn drain_actions(
     app: &mut impl HostApp,
     clipboard: &mut ClipboardService,
-    surface: SurfaceId,
+    (_window, surface): (HostWindowId, SurfaceId),
     ui: &mut HostedSurface,
     event: Option<&InputEvent>,
     response: &mut InputResponse,
@@ -98,12 +98,18 @@ pub(super) fn drain_actions(
         .resolve_authored_events(&mut ui.tree, |event, action, prompt| {
             app.confirm_authored_action(surface, event, action, prompt)
         });
+    #[cfg(feature = "devtools")]
+    if let Err(error) = ui.inspector_actions(surface, app, event, response) {
+        app.on_error(_window, &error.to_string());
+    }
     let commands = app.on_actions(surface, ui, event, response, clipboard, text);
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);
     }
     let cues = ui.tree.drain_cues().collect::<Vec<_>>();
     if !cues.is_empty() {
+        #[cfg(feature = "devtools")]
+        ui.inspector_cues(&cues);
         app.on_cues(surface, &cues);
     }
     response.pointer_lock = ui
@@ -117,7 +123,7 @@ pub(super) fn suspend_surface(
     app: &mut impl HostApp,
     clipboard: &mut ClipboardService,
     surfaces: &mut Surfaces,
-    surface: SurfaceId,
+    (_window, surface): (HostWindowId, SurfaceId),
     text: &mut fret_core::text::TextLayoutCache,
 ) -> Vec<HostCommand> {
     let Some((ui, lifecycle)) = surfaces.get_mut(&surface) else {
@@ -128,7 +134,7 @@ pub(super) fn suspend_surface(
         commands.extend(drain_actions(
             app,
             clipboard,
-            surface,
+            (_window, surface),
             ui,
             None,
             &mut InputResponse::default(),
@@ -139,7 +145,7 @@ pub(super) fn suspend_surface(
     commands.extend(drain_actions(
         app,
         clipboard,
-        surface,
+        (_window, surface),
         ui,
         None,
         &mut InputResponse::default(),
@@ -515,7 +521,13 @@ impl<A: HostApp> Driver<A> {
             &mut self.app,
             &mut self.session.clipboard,
             &mut self.session.surfaces,
-            surface,
+            (
+                self.session
+                    .dock
+                    .window(surface)
+                    .unwrap_or(HostWindowId::PRIMARY),
+                surface,
+            ),
             &mut self.session.text,
         )
     }

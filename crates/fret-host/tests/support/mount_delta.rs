@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use fret_base::{CONTROL_TAGS, ControlKind};
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::layout::{Length, ViewportMetrics};
 use fret_core::paint::{PaintOverlay, PaintOverlayContext};
@@ -10,7 +11,6 @@ use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CustomPropSpec, MountDelta, MountOptions, MountedBlueprint, TagSpec};
 use fret_data::{BlueprintError, DataStore, UiBlueprint, UiValue, ValueKind, parse_blueprint};
 use fret_render::{DrawList, Rect};
-use fret_widgets::{WIDGET_TAGS, WidgetKind};
 
 use super::{HostedSurface, driver::suspend_surface};
 use crate::hot_reload::{LiveBlueprint, ReloadOutcome};
@@ -254,17 +254,35 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
     let mut clipboard = Default::default();
     for lifecycle in [KeepLifecycle::Keep, KeepLifecycle::Release] {
         surfaces.get_mut(&SURFACE).unwrap().1 = lifecycle;
-        suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE, &mut text);
+        suspend_surface(
+            &mut app,
+            &mut clipboard,
+            &mut surfaces,
+            (crate::dock::HostWindowId::PRIMARY, SURFACE),
+            &mut text,
+        );
         assert!(app.final_delta.is_none());
         assert_eq!(app.panels.heights.get(&panel), Some(&12));
     }
 
     surfaces.get_mut(&SURFACE).unwrap().1 = KeepLifecycle::Destroy;
-    suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE, &mut text);
+    suspend_surface(
+        &mut app,
+        &mut clipboard,
+        &mut surfaces,
+        (crate::dock::HostWindowId::PRIMARY, SURFACE),
+        &mut text,
+    );
     assert!(!surfaces.contains_key(&SURFACE));
     assert!(app.panels.heights.is_empty());
     assert_eq!(app.final_delta.as_ref().unwrap().removed, [panel]);
-    suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE, &mut text);
+    suspend_surface(
+        &mut app,
+        &mut clipboard,
+        &mut surfaces,
+        (crate::dock::HostWindowId::PRIMARY, SURFACE),
+        &mut text,
+    );
 }
 
 #[test]
@@ -278,11 +296,11 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
     .unwrap()
     .compile(&[])
     .unwrap();
-    let toggle = *WIDGET_TAGS.iter().find(|tag| tag.tag == "toggle").unwrap();
+    let toggle = *CONTROL_TAGS.iter().find(|tag| tag.tag == "toggle").unwrap();
     let panel_module = parse_blueprint(
         r#"template Main {
             kit_panel width=80 panel-height="{height}"
-            toggle width=80 height=8
+            toggle width=80 height=8 { button part=trigger; }
         }"#,
     )
     .unwrap()
@@ -320,6 +338,11 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         let mut text = TextLayoutCache::new();
         let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([96.0, 80.0]), 1.0, 0.0);
         let mut panels = Panels::default();
+        for mount in [&mut child, &mut sibling] {
+            ui.controls
+                .attach(&mut ui.tree, &mut ui.store, mount)
+                .unwrap();
+        }
         ui.flush_with_mount_deltas(
             &mut text,
             [&mut parent, &mut child, &mut sibling],
@@ -328,7 +351,13 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         .unwrap();
         assert_eq!(panels.heights.get(&child_panel), Some(&12));
         assert_eq!(panels.heights.get(&sibling_panel), Some(&12));
-        assert_eq!(ui.widgets.kind(child_toggle), Some(WidgetKind::Toggle));
+        assert_eq!(
+            ui.controls
+                .control(child_toggle)
+                .and_then(|id| ui.controls.state(id))
+                .map(|state| state.spec().kind),
+            Some(ControlKind::Toggle)
+        );
 
         assert!(ui.store.set_typed(show_child, false));
         assert!(ui.store.set_typed(height, 24));
@@ -342,8 +371,20 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         assert_eq!(child.root(), NodeId::default());
         assert!(ui.tree.kind(child_panel).is_none());
         assert!(!panels.heights.contains_key(&child_panel));
-        assert_eq!(ui.widgets.kind(child_toggle), None);
-        assert_eq!(ui.widgets.kind(sibling_toggle), Some(WidgetKind::Toggle));
+        assert_eq!(
+            ui.controls
+                .control(child_toggle)
+                .and_then(|id| ui.controls.state(id))
+                .map(|state| state.spec().kind),
+            None
+        );
+        assert_eq!(
+            ui.controls
+                .control(sibling_toggle)
+                .and_then(|id| ui.controls.state(id))
+                .map(|state| state.spec().kind),
+            Some(ControlKind::Toggle)
+        );
         assert_eq!(panels.heights.get(&sibling_panel), Some(&24));
         assert_eq!(ui.tree.bounds(sibling_panel).unwrap().height, 24.0);
 

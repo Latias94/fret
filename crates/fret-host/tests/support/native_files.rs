@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use fret_base::BaseRuntime;
 use fret_core::input::{DragKindId, DropTarget};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
@@ -7,7 +8,6 @@ use fret_core::{
     layout::Length,
 };
 use fret_data::DataStore;
-use fret_widgets::Widgets;
 
 use super::FileDrag;
 use crate::dock::SurfaceId;
@@ -42,7 +42,7 @@ fn file_drop_surface() -> (HostedSurface, NodeId) {
         }),
     );
     (
-        HostedSurface::new(tree, DataStore::new(), Widgets::default(), root),
+        HostedSurface::new(tree, DataStore::new(), BaseRuntime::default(), root),
         zone,
     )
 }

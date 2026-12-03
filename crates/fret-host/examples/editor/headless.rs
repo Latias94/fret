@@ -73,9 +73,13 @@ impl HeadlessEditor {
                 Vec::new(),
             )
         } else {
-            let mut response =
-                ui.widgets
-                    .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+            let mut response = ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event.clone(),
+                Default::default(),
+            );
             for attempt in ui.tree.drain_dismiss_attempts().collect::<Vec<_>>() {
                 let accept = self.app.accept_dismiss_attempt(id, ui, attempt);
                 let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
@@ -567,6 +571,50 @@ mod tests {
             nodes.extend_from_slice(ui.tree.children(node));
         }
         Err(format!("Missing field {name}").into())
+    }
+
+    #[test]
+    fn editor_menu_selection_undoes_redoes_and_sets_a_save_point() -> Result<()> {
+        with_workbench_stack(|| {
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            let checkbox = field(&scene, "Visible", "boolean-field")?;
+            let visible = *scene
+                .tree
+                .children(checkbox)
+                .first()
+                .ok_or("Visible checkbox trigger")?;
+            let initially_visible = editor.app.workspace.document.targets.objects[0].visible;
+            click(&mut editor, SCENE, &mut scene, visible)?;
+            assert!(editor.app.workspace.document.history.is_dirty());
+
+            for (menu, item, expected_visibility) in [
+                ("Edit", "Undo", initially_visible),
+                ("Edit", "Redo", !initially_visible),
+                ("File", "Set save point", !initially_visible),
+            ] {
+                let header = labelled(&scene, menu)?;
+                click(&mut editor, SCENE, &mut scene, header)?;
+                let entry = labelled(&scene, item)?;
+                let layer = scene
+                    .tree
+                    .surface_layers(scene.root)
+                    .find(|layer| layer.kind == fret_core::behaviors::LayerKind::Menu)
+                    .ok_or("missing open menu")?;
+                assert!(
+                    std::iter::successors(Some(entry), |&node| scene.tree.parent(node))
+                        .any(|node| node == layer.root)
+                );
+                click(&mut editor, SCENE, &mut scene, entry)?;
+                assert!(scene.tree.layer_surface(layer.root).is_none());
+                assert_eq!(
+                    editor.app.workspace.document.targets.objects[0].visible, expected_visibility,
+                    "{item}"
+                );
+            }
+            assert!(!editor.app.workspace.document.history.is_dirty());
+            assert_eq!(editor.app.workspace.document.history.undo_len(), 1);
+            Ok(())
+        })
     }
 
     #[test]

@@ -14,11 +14,13 @@ use std::{
     time::Duration,
 };
 
-use fret_base::{BaseRuntime, ControlInputSnapshot, Toast, ToastTimer, control_tags_with};
+use fret_base::{
+    BaseRuntime, CONTROL_TAGS, Toast, ToastTimer, TreeRow, TreeViewSkin, UiSurfaceRuntime,
+};
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, CommandContext, CommandDescriptor, EditPhase,
-    InputEvent, InputResponse, NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree, UiValue,
-    behaviors::{DismissAttempt, KeepLifecycle},
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree, UiValue,
+    behaviors::KeepLifecycle,
     input::PointerPhase,
     text::{Blob, GenericFamily, TextLayoutCache},
 };
@@ -26,7 +28,7 @@ use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
     asset::{
         AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
+        load_blueprint,
     },
     frame::SurfaceFrameInput,
     patch::{CustomTagSpec, MountOptions, MountedBlueprint},
@@ -42,11 +44,12 @@ use fret_host::{
 use fret_render::{Color, UiSurface};
 use fret_table::DATA_TABLE_TAG;
 use fret_ui_assets::BuiltinAssetProvider;
-use fret_widgets::{UiSurfaceRuntime, WIDGET_TAGS, primitives::Widgets};
 use winit::window::Theme;
 
 #[path = "gallery/collections.rs"]
 mod collections;
+#[path = "support/registry.rs"]
+mod registry;
 #[path = "gallery/settings.rs"]
 mod settings;
 #[path = "gallery/verification.rs"]
@@ -464,33 +467,13 @@ fn seed_gallery_store() -> DataStore {
             .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
     );
     set_str(&mut store, "gallery.active_tool", "move");
-    set_list(
-        &mut store,
-        "gallery.outliner",
-        [
-            ("scene", "Scene root", None),
-            ("camera", "Camera Rig", Some("scene")),
-            ("key", "Key light", Some("scene")),
-            ("stage", "Stage", Some("scene")),
-        ]
-        .map(|(id, label, parent)| {
-            record([
-                ("id", text(id)),
-                ("label", text(label)),
-                ("parent", parent.map_or(UiValue::Null, text)),
-            ])
-        }),
-    );
     set_list(&mut store, "gallery.outliner_selection", [text("camera")]);
-    set_list(&mut store, "gallery.outliner_expanded", [text("scene")]);
     set_list(&mut store, "gallery.log", initial_log_rows());
     store
 }
 
 fn custom_tags() -> Vec<CustomTagSpec> {
-    control_tags_with(WIDGET_TAGS)
-        .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
-        .collect()
+    [CONTROL_TAGS, &[DATA_TABLE_TAG, DATA_GRID_TAG]].concat()
 }
 
 fn palette_panel(ui: &HostedSurface) -> Option<fret_core::NodeId> {
@@ -538,7 +521,7 @@ fn mount_showcase(
             ..Default::default()
         },
     )?;
-    let ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
+    let ui = HostedSurface::new(tree, store, BaseRuntime::default(), mount.root());
     Ok((ui, mount))
 }
 
@@ -671,10 +654,6 @@ impl MotionPreview {
 
 struct GalleryApp {
     mounts: BTreeMap<SurfaceId, MountedBlueprint>,
-    base: BTreeMap<SurfaceId, BaseRuntime>,
-    input_snapshot: Option<(SurfaceId, ControlInputSnapshot)>,
-    dismissals: Vec<(SurfaceId, DismissAttempt)>,
-    frame: u64,
     palette_contexts: BTreeMap<SurfaceId, Arc<CommandContext>>,
     theme: GalleryTheme,
     rtl: bool,
@@ -795,11 +774,9 @@ impl GalleryApp {
 
     fn push_toast(&mut self, ui: &mut HostedSurface, message: &str, timeout: Option<Duration>) {
         if let Some(viewport) = self.toast_viewport {
-            let _ = self.base.get_mut(&APP_SURFACE).unwrap().push_toast(
-                &mut ui.tree,
-                viewport,
-                Toast::new(message, timeout),
-            );
+            let _ = ui
+                .controls
+                .push_toast(&mut ui.tree, viewport, Toast::new(message, timeout));
         }
     }
 
@@ -809,10 +786,7 @@ impl GalleryApp {
         ui: &mut HostedSurface,
         input: SurfaceFrameInput,
     ) -> bool {
-        self.frame += 1;
         let elapsed = Duration::from_secs_f32(input.delta_seconds.max(0.0));
-        let base = self.base.get_mut(&id).unwrap();
-        base.advance(&mut ui.tree, &mut ui.store, self.frame, elapsed);
         if id != APP_SURFACE {
             return false;
         }
@@ -824,7 +798,8 @@ impl GalleryApp {
         }
         self.motion.playing
             || self.toast_viewport.is_some_and(|viewport| {
-                base.toast_presentations(viewport)
+                ui.controls
+                    .toast_presentations(viewport)
                     .any(|entry| matches!(entry.timer, ToastTimer::Running(_)))
             })
     }
@@ -846,26 +821,18 @@ impl HostApp for GalleryApp {
         if id == DUAL_SURFACE {
             self.settings.refresh(runtime.frame.store, mount);
         }
-        let base = self.base.get_mut(&id).unwrap();
         let mut collection_error = None;
-        base.flush_with_mount_deltas(
-            runtime.frame.tree,
-            runtime.frame.store,
-            mount,
-            |tree, store, mount, delta| {
-                runtime.widgets.sync_mount(tree, store, mount, delta);
-                if id == APP_SURFACE
-                    && let Err(error) = self.collections.apply_delta(tree, store, mount, delta)
-                {
-                    collection_error.get_or_insert(error);
-                }
-            },
-        )?;
-        let _ = base.take_delta();
+        runtime.flush_with_mount_deltas([&mut *mount], |tree, store, mount, delta| {
+            if id == APP_SURFACE
+                && let Err(error) = self.collections.apply_delta(tree, store, mount, delta)
+            {
+                collection_error.get_or_insert(error);
+            }
+        })?;
+        let _ = runtime.controls.take_delta();
         if let Some(error) = collection_error {
             return Err(error);
         }
-        runtime.flush([&mut *mount])?;
         if id == APP_SURFACE {
             let page = runtime
                 .frame
@@ -880,7 +847,7 @@ impl HostApp for GalleryApp {
                 .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))?;
             if let Some(input) = self.collections.frame_input() {
                 input.layout(runtime.frame.tree, runtime.frame.text);
-                base.sync_layout(runtime.frame.tree);
+                runtime.controls.sync_layout(runtime.frame.tree);
             }
         }
         Ok(())
@@ -915,35 +882,26 @@ impl HostApp for GalleryApp {
         ui: &mut HostedSurface,
         event: &InputEvent,
     ) -> bool {
-        self.input_snapshot = None;
         if id == APP_SURFACE && self.collections.input_before(&mut ui.tree, event) {
             ui.tree.request_anim_frame(ui.root);
             return true;
         }
         if matches!(event, InputEvent::KeyDown { .. })
-            && let Some(row) = ui.tree.focused_for_seat(event.seat())
-            && ui.widgets.tree_row_parts(row).is_some()
+            && let Some(focused) = ui.tree.focused_for_seat(event.seat())
+            && let Some(view) = ui
+                .controls
+                .control(focused)
+                .and_then(|id| ui.controls.tree_view(id))
         {
-            let entity = ui.tree.key(row).map(text);
-            ui.tree.set_command_entity(row, entity);
+            let entity = ui
+                .tree
+                .semantic_node(focused)
+                .and_then(|node| node.active_descendant)
+                .and_then(|row| view.row_key(row))
+                .map(|key| text(key));
+            ui.tree.set_command_entity(focused, entity);
         }
-        let before = self.base[&id].capture_input(&ui.tree, event);
-        self.input_snapshot = Some((id, before));
         false
-    }
-
-    fn accept_dismiss_attempt(
-        &mut self,
-        id: SurfaceId,
-        _ui: &HostedSurface,
-        attempt: DismissAttempt,
-    ) -> bool {
-        if self.base[&id].manages_dismissal(attempt.root) {
-            // The driver's immediate decision leaves the layer open. Base settles its value port.
-            self.dismissals.push((id, attempt));
-            return false;
-        }
-        true
     }
 
     fn handle_semantic_action(
@@ -956,17 +914,7 @@ impl HostApp for GalleryApp {
             ui.tree.request_anim_frame(ui.root);
             return true;
         }
-        self.base
-            .get_mut(&id)
-            .unwrap()
-            .dispatch_semantic(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                SeatId::PRIMARY,
-                request,
-            )
-            .is_some()
+        false
     }
 
     fn on_actions(
@@ -979,26 +927,6 @@ impl HostApp for GalleryApp {
         _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
-        let base = self.base.get_mut(&id).unwrap();
-        for (_, attempt) in self
-            .dismissals
-            .extract_if(.., |(surface, _)| *surface == id)
-        {
-            response.consumed |= base.dismiss_attempt(&mut ui.tree, &mut ui.store, attempt);
-        }
-        if let Some(event) = event
-            && let Some((surface, before)) = self.input_snapshot.take()
-            && surface == id
-        {
-            base.route_input(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                event,
-                before,
-                response,
-            );
-        }
         if id == APP_SURFACE
             && let Some(event) = event
         {
@@ -1019,11 +947,7 @@ impl HostApp for GalleryApp {
             } = &action
                 && matches!(
                     ui.store.resolve_path(*path),
-                    Some(
-                        "gallery.outliner_selection"
-                            | "gallery.outliner_expanded"
-                            | "gallery.render_quality"
-                    )
+                    Some("gallery.outliner_selection" | "gallery.render_quality")
                 )
             {
                 if let Some(value) = ui
@@ -1032,11 +956,10 @@ impl HostApp for GalleryApp {
                     .and_then(|baseline| mode.apply_to(baseline))
                 {
                     let _ = ui.store.set(*path, value.clone());
-                    let base = self.base.get_mut(&id).unwrap();
-                    if let Some(key) = base.edit_key_for_action(&action)
+                    if let Some(key) = ui.controls.edit_key_for_action(&action)
                         && let Some(revision) = ui.store.revision(*path)
                     {
-                        base.acknowledge_write(
+                        ui.controls.acknowledge_write(
                             &mut ui.tree,
                             &mut ui.store,
                             key,
@@ -1310,7 +1233,7 @@ impl HostApp for GalleryApp {
 }
 
 fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
-    let mut shells = MemoryAssetProvider::default();
+    let (mut shells, builtin) = registry::sources();
     for (uri, source) in [
         ("gallery_chrome.fret", include_str!("gallery/chrome.fret")),
         ("app_showcase.fret", APP_SHELL_FRET),
@@ -1319,7 +1242,7 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
     ] {
         shells.insert(uri, AssetBytes::Static(source.as_bytes()))?;
     }
-    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
+    let mut assets = CompositeAssetProvider::new(shells, builtin)?;
     let tags = custom_tags();
     let (mut app_ui, mut app_mount) = mount_showcase(
         APP_SURFACE,
@@ -1337,20 +1260,48 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
         &tags,
     )?;
 
-    let mut base = BTreeMap::new();
-    for (id, ui, mount) in [
-        (APP_SURFACE, &mut app_ui, &mut app_mount),
-        (STUDIO_SURFACE, &mut studio_ui, &mut studio_mount),
-        (DUAL_SURFACE, &mut dual_ui, &mut dual_mount),
+    for (ui, mount) in [
+        (&mut app_ui, &mut app_mount),
+        (&mut studio_ui, &mut studio_mount),
+        (&mut dual_ui, &mut dual_mount),
     ] {
-        let mut runtime = BaseRuntime::default();
-        runtime.attach(&mut ui.tree, &mut ui.store, mount)?;
-        base.insert(id, runtime);
+        ui.controls.attach(&mut ui.tree, &mut ui.store, mount)?;
+    }
+    for (ui, mount, template) in [
+        (&mut studio_ui, &studio_mount, "TreeOutlinerRow"),
+        (&mut dual_ui, &dual_mount, "studio::TreeOutlinerRow"),
+    ] {
+        let outline = verification::required(ui, "outline")?;
+        let control = ui
+            .controls
+            .control(outline)
+            .ok_or("Scene Objects outliner control missing")?;
+        ui.controls.set_tree_view_skin(
+            &mut ui.tree,
+            &mut ui.store,
+            mount,
+            control,
+            TreeViewSkin::new(mount.module().clone(), template, 16),
+        )?;
+        let rows = [
+            ("scene", "Scene root", None),
+            ("camera", "Camera Rig", Some("scene")),
+            ("key", "Key light", Some("scene")),
+            ("stage", "Stage", Some("scene")),
+        ]
+        .map(|(key, label, parent)| {
+            let mut row = TreeRow::new(key, label);
+            row.expanded = key == "scene";
+            row.parent = parent.map(Into::into);
+            row
+        });
+        ui.controls
+            .set_tree_view_rows(&mut ui.tree, &mut ui.store, control, rows)?;
     }
     let toast_viewport = app_mount
         .live_nodes()
         .find(|&node| app_mount.tag(node) == Some("toast_viewport"))
-        .and_then(|node| base[&APP_SURFACE].control(node))
+        .and_then(|node| app_ui.controls.control(node))
         .ok_or("App gallery is missing its toast viewport")?;
     let mut mounts = BTreeMap::new();
     mounts.insert(APP_SURFACE, app_mount);
@@ -1358,10 +1309,6 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
     mounts.insert(DUAL_SURFACE, dual_mount);
     let app = GalleryApp {
         mounts,
-        base,
-        input_snapshot: None,
-        dismissals: Vec::new(),
-        frame: 0,
         palette_contexts: BTreeMap::new(),
         theme: GalleryTheme::Dark,
         rtl: false,
@@ -1621,9 +1568,13 @@ fn dispatch_gallery_event(
             Vec::new(),
         );
     }
-    let mut response =
-        ui.widgets
-            .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+    let mut response = ui.controls.dispatch(
+        &mut ui.tree,
+        &mut ui.store,
+        ui.root,
+        event.clone(),
+        Default::default(),
+    );
     let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
     for attempt in attempts {
         let accept = gallery.app.accept_dismiss_attempt(id, ui, attempt);
@@ -2105,9 +2056,8 @@ mod tests {
             )?,
             &[],
         )?;
-        let mut base = BaseRuntime::default();
-        base.attach(&mut ui.tree, &mut ui.store, &mut mount)?;
-        gallery.app.base.insert(id, base);
+        ui.controls
+            .attach(&mut ui.tree, &mut ui.store, &mut mount)?;
         gallery.app.mounts.insert(id, mount);
         let x = ui.store.path("test.button_x");
         assert!(ui.store.set(x, 10_i64.into()));
@@ -2230,7 +2180,7 @@ mod tests {
             gallery.app.push_toast(&mut ui, message, None);
         }
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        let base = &gallery.app.base[&id];
+        let base = &ui.controls;
         assert_eq!(
             base.toast_presentations(viewport)
                 .filter(|entry| entry.node.is_some())
@@ -2247,7 +2197,7 @@ mod tests {
             .ok_or("missing front card dismiss button")?;
         click_node(&mut gallery, id, &mut ui, dismiss, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        let base = &gallery.app.base[&id];
+        let base = &ui.controls;
         assert_eq!(base.toast_presentations(viewport).count(), 2);
         assert_eq!(
             base.toast_presentations(viewport)
@@ -2262,18 +2212,27 @@ mod tests {
     }
 
     #[test]
-    fn studio_outliner_commits_host_selection() -> Result<()> {
-        let (mut gallery, [_, (id, mut ui), _]) = HeadlessGallery::new()?;
-        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        let row = verification::required(&ui, "key")?;
-        click_node(&mut gallery, id, &mut ui, row, SCREEN)?;
-        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        let path = ui.store.find_path("gallery.outliner_selection").unwrap();
-        assert_eq!(
-            ui.store.get(path).and_then(UiValue::as_list),
-            Some([text("key")].as_slice())
-        );
-        assert!(ui.tree.pseudo_state(row).contains(PseudoState::SELECTED));
+    fn studio_and_dual_outliners_mount_rows_and_commit_host_selection() -> Result<()> {
+        let (mut gallery, [_, studio, dual]) = HeadlessGallery::new()?;
+        for (id, mut ui) in [studio, dual] {
+            step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+            let outline = verification::required(&ui, "outline")?;
+            let view = ui
+                .controls
+                .tree_view(ui.controls.control(outline).unwrap())
+                .unwrap();
+            let row = view
+                .row_node("key")
+                .unwrap_or_else(|| panic!("missing Key light row on {id:?}"));
+            click_node(&mut gallery, id, &mut ui, row, SCREEN)?;
+            step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+            let path = ui.store.find_path("gallery.outliner_selection").unwrap();
+            assert_eq!(
+                ui.store.get(path).and_then(UiValue::as_list),
+                Some([text("key")].as_slice())
+            );
+            assert!(ui.tree.pseudo_state(row).contains(PseudoState::SELECTED));
+        }
         Ok(())
     }
 
@@ -2364,7 +2323,7 @@ mod tests {
         use fret_a11y::{Accessibility, GraftTarget};
 
         const SENTINEL: &str = "ExampleDraftOnly9";
-        let mut shell = MemoryAssetProvider::default();
+        let (mut shell, builtin) = registry::sources();
         shell.insert(
             "password.fret",
             AssetBytes::Static(
@@ -2377,7 +2336,7 @@ mod tests {
         "#,
             ),
         )?;
-        let mut provider = CompositeAssetProvider::new(shell, BuiltinAssetProvider::new())?;
+        let mut provider = CompositeAssetProvider::new(shell, builtin)?;
         let (mut ui, mut mount) = mount_showcase(
             APP_SURFACE,
             blueprint(&mut provider, "password.fret")?,
@@ -2394,8 +2353,9 @@ mod tests {
         let input = verification::required(&ui, "password-input")?;
         let submit = verification::required(&ui, "password-submit")?;
         assert!(ui.tree.set_focus_in(ui.root, input));
-        let response = ui.widgets.dispatch(
+        let response = ui.controls.dispatch(
             &mut ui.tree,
+            &mut ui.store,
             ui.root,
             InputEvent::TextCommit(SENTINEL.into()),
             Default::default(),
@@ -2466,8 +2426,9 @@ mod tests {
             );
             Ok(())
         };
-        let response = ui.widgets.dispatch(
+        let response = ui.controls.dispatch(
             &mut ui.tree,
+            &mut ui.store,
             ui.root,
             gallery_key(KeyCode::Enter),
             Default::default(),
@@ -2500,9 +2461,13 @@ mod tests {
             |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, focus| -> Result<()> {
                 assert!(ui.tree.set_focus_in(root, focus));
                 assert!(!gallery.app.intercept_input(id, ui, &event));
-                let mut response =
-                    ui.widgets
-                        .dispatch(&mut ui.tree, root, event.clone(), Default::default());
+                let mut response = ui.controls.dispatch(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    root,
+                    event.clone(),
+                    Default::default(),
+                );
                 assert!(response.consumed);
                 let _ = gallery.actions(id, ui, Some(&event), &mut response);
                 step_headless(gallery, id, ui, screen)
@@ -2523,12 +2488,18 @@ mod tests {
         click_node(&mut gallery, id, &mut ui, close, screen)?;
         step_headless(&mut gallery, id, &mut ui, screen)?;
 
-        let row = find_node_by_key(&ui.tree, root, "camera").ok_or("missing Camera Rig row")?;
-        open_palette(&mut gallery, &mut ui, row)?;
+        let outline = verification::required(&ui, "outline")?;
+        let view = ui
+            .controls
+            .tree_view(ui.controls.control(outline).unwrap())
+            .unwrap();
+        let row = view.row_node("camera").ok_or("missing Camera Rig row")?;
+        click_node(&mut gallery, id, &mut ui, row, screen)?;
+        open_palette(&mut gallery, &mut ui, outline)?;
         let context = &gallery.app.palette_contexts[&id];
         assert_eq!(context.surface(), root);
-        assert_eq!(context.seat(), SeatId::PRIMARY);
-        assert_eq!(context.focus(), Some(row));
+        assert_eq!(context.seat(), fret_core::SeatId::PRIMARY);
+        assert_eq!(context.focus(), Some(outline));
         assert_eq!(context.entity(), Some(&text("camera")));
         let search = find_node_by_key(&ui.tree, root, "command-palette-search")
             .ok_or("missing palette search")?;
@@ -2579,7 +2550,7 @@ mod tests {
             gallery.app.status,
             "Rename requested for scene object camera"
         );
-        assert_eq!(ui.tree.focused(), Some(row));
+        assert_eq!(ui.tree.focused(), Some(outline));
         step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(ui.tree.surface_layers(root).count(), 0);
         Ok(())

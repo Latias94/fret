@@ -2,9 +2,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fret_base::BaseRuntime;
 use fret_core::input::KeyCode;
 use fret_core::layout::{LayoutPass, ViewportMetrics};
-use fret_core::paint::{PaintCache, extract_draw_list};
+use fret_core::paint::{PaintCache, extract_draw_list, extract_draw_list_with_overlay};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
     ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, UiAction, UiTree,
@@ -15,10 +16,12 @@ use fret_data::asset::{
 use fret_data::atlas::{AtlasPage, ResourceMap};
 use fret_data::patch::{MountedBlueprint, mount_blueprint, patch_blueprint};
 use fret_data::{DataStore, UiBlueprint, UiValue};
-use fret_host::hot_reload::FsAssetProvider;
+use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTiming, TimingStage};
 use fret_host::session::NativeKey;
 use fret_render::{DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UiSurface, UvRect};
-use fret_widgets::devtools::{VisualAction, VisualBatchTrace, VisualInspector};
+
+#[path = "../../src/session/devtools_skin.rs"]
+mod devtools_skin;
 
 use super::Result;
 
@@ -44,11 +47,6 @@ pub(super) enum Pad {
     Confirm,
 }
 
-struct Inspector {
-    panel: VisualInspector,
-    stats_pending: bool,
-}
-
 pub(super) struct Hud {
     pub tree: UiTree,
     pub store: DataStore,
@@ -61,7 +59,10 @@ pub(super) struct Hud {
     fired_at: Option<Instant>,
     motion_time: Option<Instant>,
     amber_theme: bool,
-    visual: Option<Inspector>,
+    controls: BaseRuntime,
+    tools: DevTools,
+    batches: Vec<BatchTrace>,
+    batches_changed: bool,
 }
 
 impl Hud {
@@ -90,7 +91,10 @@ impl Hud {
             fired_at: None,
             motion_time: None,
             amber_theme: false,
-            visual: None,
+            controls: BaseRuntime::default(),
+            tools: DevTools::default(),
+            batches: Vec::new(),
+            batches_changed: false,
         };
         hud.cooldown = hud.node("cooldown");
         Ok(hud)
@@ -192,18 +196,26 @@ impl Hud {
             }
         }
         let root = self.mounted.root();
-        if let Some(visual) = &mut self.visual
-            && visual.panel.pick_input(
-                &mut self.tree,
-                &mut self.store,
-                &mut [&mut self.mounted],
-                root,
-                &event,
-            )?
-        {
+        if self.tools.pick_input(
+            &mut self.tree,
+            &mut self.store,
+            &mut [&mut self.mounted],
+            root,
+            &event,
+        )? {
             return Ok((consumed, None));
         }
-        let response = self.tree.dispatch(root, event, Default::default());
+        let origin = self.tree.surface_origin(root);
+        let response = self.controls.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            root,
+            event.clone(),
+            Default::default(),
+        );
+        if let Some(tap) = self.tools.event_tap() {
+            tap.record_input(origin, &event, &response);
+        }
         let forwarded = self.drain_actions(now)?;
         self.mounted.flush(&mut self.tree, &mut self.store)?;
         Ok((response, forwarded))
@@ -218,26 +230,19 @@ impl Hud {
                 break;
             }
             for action in self.tree.drain_actions().collect::<Vec<_>>() {
-                if let Some(visual) = &mut self.visual {
-                    match visual.panel.handle_action(
+                if let Some(tap) = self.tools.event_tap() {
+                    tap.record_action(&self.store, &action);
+                    match self.tools.handle_action(
                         &mut self.tree,
                         &mut self.store,
                         &mut [&mut self.mounted],
                         &action,
                     )? {
-                        VisualAction::Handled => {
-                            if let UiAction::Trigger { action, .. } = &action
-                                && self.store.action_interner().resolve(*action)
-                                    == Some("fret.visual.export")
-                            {
-                                print!("{}", visual.panel.export_diff());
-                            }
+                        DevToolsAction::Closed => {
+                            self.batches.clear();
                             continue;
                         }
-                        VisualAction::Close => {
-                            self.close_inspector()?;
-                            continue;
-                        }
+                        DevToolsAction::Handled => continue,
                         _ => {}
                     }
                 }
@@ -270,68 +275,45 @@ impl Hud {
     }
 
     fn toggle_inspector(&mut self) -> Result<()> {
-        if self.visual.is_some() {
-            self.close_inspector()?;
+        if self.tools.is_open() {
+            self.tools
+                .close(&mut self.tree, &mut self.store, &mut [&mut self.mounted])?;
+            self.batches.clear();
         } else {
-            let panel =
-                VisualInspector::mount(&mut self.tree, self.mounted.root(), &mut self.store)?;
-            self.tree.set_observer(Some(panel.observer()));
-            self.visual = Some(Inspector {
-                panel,
-                stats_pending: false,
-            });
-        }
-        Ok(())
-    }
-
-    fn close_inspector(&mut self) -> Result<()> {
-        if let Some(visual) = self.visual.take() {
-            self.tree.set_observer(None);
-            visual.panel.close(
+            let root = self.mounted.root();
+            self.tools.open(
                 &mut self.tree,
                 &mut self.store,
-                &mut [&mut self.mounted],
-                &mut self.text,
+                root,
+                root,
+                &devtools_skin::skin()?,
             )?;
         }
         Ok(())
     }
 
-    pub fn inspector(&self) -> Option<&VisualInspector> {
-        self.visual.as_ref().map(|visual| &visual.panel)
+    pub fn inspector(&self) -> Option<&DevTools> {
+        self.tools.is_open().then_some(&self.tools)
     }
 
     pub fn set_batch_trace(&mut self, trace: impl Iterator<Item = fret_wgpu::BatchBreak>) {
-        if let Some(visual) = &mut self.visual {
-            visual
-                .panel
-                .set_batch_trace(trace.map(|batch| VisualBatchTrace {
-                    rect: batch.bounds,
-                    instance_start: batch.instance_start,
-                    reason: batch.reason,
-                }));
-        }
-    }
-
-    pub fn report_frame(&mut self, batch_breaks: fret_render::BatchBreakCounts) {
-        // Publish one sample, then redraw its text without feeding that frame back.
-        if let Some(visual) = &mut self.visual
-            && !std::mem::take(&mut visual.stats_pending)
-        {
-            visual
-                .panel
-                .set_stats(&mut self.store, visual.panel.frame_stats(), batch_breaks);
-            visual.stats_pending = true;
+        let batches: Vec<_> = trace
+            .take(512)
+            .map(|batch| BatchTrace {
+                rect: batch.bounds,
+                instance_start: batch.instance_start,
+                reason: batch.reason,
+            })
+            .collect();
+        self.batches_changed = batches != self.batches;
+        if self.batches_changed {
+            self.tools.record_batches(batches.iter().copied());
+            self.batches = batches;
         }
     }
 
     pub fn needs_redraw(&self) -> bool {
-        self.fired_at.is_some()
-            || self.tree.has_active_animations()
-            || self
-                .visual
-                .as_ref()
-                .is_some_and(|visual| visual.stats_pending)
+        self.fired_at.is_some() || self.tree.has_active_animations() || self.batches_changed
     }
 
     fn advance_motion_clock(&mut self, now: Instant) {
@@ -370,23 +352,58 @@ impl Hud {
                 })?;
             }
         }
-        if let Some(visual) = &mut self.visual {
-            visual.panel.flush(&mut self.tree, &mut self.store)?;
-        }
+        let layout_start = self.tools.is_open().then(Instant::now);
         self.layout(surface);
-        if let Some(visual) = &mut self.visual
-            && visual.panel.sync_outline(&mut self.tree)?
-        {
+        self.batches_changed = false;
+        let root = self.mounted.root();
+        if let Some(layout_start) = layout_start {
+            if let Some(tap) = self.tools.perf_tap() {
+                let frame = tap
+                    .frames()
+                    .next_back()
+                    .map_or(0, |sample| sample.frame + 1);
+                tap.record(FrameTiming {
+                    frame,
+                    stages: [(
+                        TimingStage::Layout,
+                        StageTiming {
+                            cpu: Some(layout_start.elapsed()),
+                            gpu: None,
+                        },
+                    )]
+                    .into(),
+                });
+            }
+            self.tools
+                .sync(&mut self.tree, &mut self.store, &mut [&mut self.mounted])?;
+            if !self.tools.wants_batch_trace() {
+                self.batches.clear();
+            }
             self.layout(surface);
+            let marks = self.tools.overlay_descriptors(&self.tree, &self.store);
+            extract_draw_list_with_overlay(
+                &self.tree,
+                root,
+                &mut self.text,
+                &mut self.paint_cache,
+                surface.scale_factor(),
+                &mut self.list,
+                &mut devtools_skin::DiagnosticOverlay {
+                    root,
+                    marks: &marks,
+                    app: None,
+                },
+            );
+        } else {
+            extract_draw_list(
+                &self.tree,
+                root,
+                &mut self.text,
+                &mut self.paint_cache,
+                surface.scale_factor(),
+                &mut self.list,
+            );
         }
-        extract_draw_list(
-            &self.tree,
-            self.mounted.root(),
-            &mut self.text,
-            &mut self.paint_cache,
-            surface.scale_factor(),
-            &mut self.list,
-        );
         self.tree.clear_dirty();
         if !self.tree.has_active_animations() {
             self.motion_time = None;
@@ -529,7 +546,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn blueprint(assets: &mut FsAssetProvider) -> Result<UiBlueprint> {
+pub(super) fn blueprint(assets: &mut impl AssetProvider) -> Result<UiBlueprint> {
     let uri = AssetUri::new(BLUEPRINT)?;
     let blueprint = match load_blueprint(assets, &uri)? {
         LoadOutcome::Ready(blueprint) => blueprint,
@@ -554,7 +571,7 @@ pub(super) fn validate_blueprint(blueprint: &UiBlueprint) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn atlas(assets: &mut FsAssetProvider) -> Result<(PanelSprite, AtlasPage)> {
+pub(super) fn atlas(assets: &mut impl AssetProvider) -> Result<(PanelSprite, AtlasPage)> {
     const PANEL: &str = "panel_frame";
     let bytes = read_asset(assets, ATLAS)?;
     let map = ResourceMap::from_tex_packer(&AssetUri::new(ATLAS)?, bytes.as_ref())?;
@@ -577,7 +594,7 @@ pub(super) fn atlas(assets: &mut FsAssetProvider) -> Result<(PanelSprite, AtlasP
     Ok((panel, page.clone()))
 }
 
-pub(super) fn fonts(assets: &mut FsAssetProvider) -> Result<TextLayoutCache> {
+pub(super) fn fonts(assets: &mut impl AssetProvider) -> Result<TextLayoutCache> {
     let mut text = TextLayoutCache::new();
     let fonts = text.font_collection_mut();
     let mut families = Vec::new();
@@ -598,7 +615,7 @@ pub(super) fn fonts(assets: &mut FsAssetProvider) -> Result<TextLayoutCache> {
     Ok(text)
 }
 
-pub(super) fn read_asset(assets: &mut FsAssetProvider, uri: &str) -> Result<AssetBytes> {
+pub(super) fn read_asset(assets: &mut impl AssetProvider, uri: &str) -> Result<AssetBytes> {
     ready(uri, assets.fetch(uri))
 }
 

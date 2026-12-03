@@ -1,3 +1,4 @@
+use fret_base::UiSurfaceRuntime;
 use fret_core::{
     InputEvent, InputResponse, NodeId, PseudoState, UiTree, UiValue, layout::Length,
     semantics::SemanticActionRequest, text::TextVerticalAlign,
@@ -12,7 +13,6 @@ use fret_render::Color;
 use fret_table::{
     ColumnDef, DATA_TABLE_TAG, Row, TableNodeChange, TableWindow, Tables, WindowRequest,
 };
-use fret_widgets::UiSurfaceRuntime;
 
 use super::{Result, text};
 

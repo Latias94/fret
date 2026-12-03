@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 
 use fret_core::input::{Modifiers, PointerPhase};
 use fret_core::observe::SnapshotMode;
-use fret_core::semantics::SemanticsFlags;
 use fret_core::{
     ActiveInputDevice, ChangeSource, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
     PseudoState, UiAction,
 };
-use fret_data::UiValue;
-use fret_data::blueprint::{PropExpr, parse_blueprint};
+use fret_data::{
+    UiValue,
+    asset::{AssetBytes, MemoryAssetProvider},
+};
+use fret_devtools::{DevTools, DevToolsView};
 use fret_host::hot_reload::FsAssetProvider;
 use fret_host::session::NativeKey;
 use fret_render::{Color, DrawCmd, MaterialId, UiSurface};
@@ -38,7 +40,17 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const RELOAD_BUDGET: Duration = Duration::from_millis(16);
 
 pub(super) fn input_only(root: &Path) -> Result<()> {
-    let mut assets = FsAssetProvider::new(root)?;
+    let mut assets = MemoryAssetProvider::default();
+    for uri in [BLUEPRINT, THEME, ATLAS] {
+        assets.insert(uri, AssetBytes::Shared(fs::read(root.join(uri))?.into()))?;
+    }
+    for uri in FONT_FILES {
+        match fs::read(root.join(uri)) {
+            Ok(bytes) => assets.insert(uri, AssetBytes::Shared(bytes.into()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+    }
     let mut hud = Hud::new(
         hud::blueprint(&mut assets)?,
         hud::fonts(&mut assets)?,
@@ -47,14 +59,8 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
     )?;
     let now = Instant::now();
     navigate(&mut hud, now)?;
-    verify_inspector(&mut hud, now, |hud| {
-        hud.extract(SURFACE, now)?;
-        hud.report_frame(Default::default());
-        Ok(Default::default())
-    })?;
-    println!(
-        "HUD gamepad navigation and Visual Inspector acceptance passed without a window or GPU."
-    );
+    verify_inspector(&mut hud, now, |hud| hud.extract(SURFACE, now))?;
+    println!("HUD gamepad navigation and DevTools acceptance passed without a window or GPU.");
     Ok(())
 }
 
@@ -397,12 +403,10 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         .into());
     }
     verify_inspector(&mut live.hud, now, |hud| {
-        live.gpu
-            .draw(hud, &output.view, SURFACE, now)
-            .map(|stats| stats.batch_breaks)
+        live.gpu.draw(hud, &output.view, SURFACE, now).map(|_| ())
     })?;
     println!(
-        "Visual Inspector offscreen input, box layers, frame statistics, live patch, and KDL export passed."
+        "DevTools offscreen picking, box overlays, frame counters, live preview, and Store editing passed."
     );
     let (_, rejected) = edit(&mut live, &wake, &shader_file, b"fn invalid_shader(")?;
     reject(rejected, "invalid WGSL before GPU recovery")?;
@@ -425,31 +429,18 @@ pub(super) fn run(repository: &Path) -> Result<()> {
 fn verify_inspector(
     hud: &mut Hud,
     now: Instant,
-    mut frame: impl FnMut(&mut Hud) -> Result<fret_render::BatchBreakCounts>,
+    mut frame: impl FnMut(&mut Hud) -> Result<()>,
 ) -> Result<()> {
     press_named(hud, NamedKey::F12, now)?;
     let inspector = hud.inspector().ok_or("F12 did not open the inspector")?;
-    let panel = inspector.root();
-    let namespace = inspector.namespace().clone();
-    use fret_render::BatchBreakReason::*;
-    let counts = frame(hud)?;
-    let [pipeline, texture, order, transform, barrier, scissor] = [
-        PipelineKind,
-        TextureOrAtlasPage,
-        OverlapOrder,
-        TransformChange,
-        Barrier,
-        HardwareScissor,
-    ]
-    .map(|reason| counts.count(reason));
+    let panel = inspector.root().ok_or("DevTools panel is missing")?;
     frame(hud)?;
-    let stats = value(hud, &namespace.qualify("stats"))
-        .and_then(UiValue::as_str)
-        .unwrap_or_default();
-    if !stats.starts_with(&format!("{} nodes", hud.tree.len()))
-        || !stats.contains(&format!("pipeline {pipeline} · texture {texture} · order {order} · transform {transform} · barrier {barrier} · scissor {scissor}"))
+    if hud
+        .inspector()
+        .and_then(fret_devtools::DevTools::frame_counters)
+        .is_none()
     {
-        return Err(format!("inspector did not report measured frame statistics: {stats:?}").into());
+        return Err("DevTools did not record frame counters".into());
     }
     if hud
         .tree
@@ -461,99 +452,85 @@ fn verify_inspector(
         return Err("inspector leaked into the public snapshot".into());
     }
 
-    click_inspector(hud, "Pick", now)?;
-    let target = hud.node("pulse").ok_or("no pulse skill to inspect")?;
-    let point = center(hud, target)?;
-    click_at(hud, point, None, now)?;
-    if hud.inspector().and_then(|panel| panel.selected()) != Some(target) {
-        return Err("inspector did not pick Pulse".into());
+    click_inspector(hud, "pick", now)?;
+    let target = hud.node("pulse").ok_or("no Pulse skill to inspect")?;
+    click_at(hud, center(hud, target)?, None, now)?;
+    if hud.inspector().and_then(fret_devtools::DevTools::selected) != Some(target) {
+        return Err("DevTools did not pick Pulse".into());
     }
     frame(hud)?;
-    let boxes = hud
-        .tree
-        .box_model(target)
-        .ok_or("Pulse has no box model")?
-        .rects();
-    let layers = hud
-        .tree
-        .surface_layers(hud.tree.interaction_root(target))
-        .filter(|layer| layer.root != panel)
-        .flat_map(|layer| hud.tree.children(layer.root));
-    if !layers
-        .map(|&node| hud.tree.visual_bounds(node))
-        .eq(boxes.map(Some))
-        || hud
-            .list
-            .commands()
-            .iter()
-            .filter(
-                |cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if (fill.a - 0.08).abs() < 0.001),
-            )
-            .count()
-            != 4
+    let marks = hud
+        .inspector()
+        .unwrap()
+        .overlay_descriptors(&hud.tree, &hud.store);
+    if marks
+        .iter()
+        .filter(|mark| mark.node == Some(target))
+        .count()
+        != 4
     {
-        return Err("inspector did not draw all four box-model layers".into());
+        return Err("DevTools did not describe all four box-model layers".into());
     }
-
-    for (control, color) in [
-        ("Hover", Color::from_srgb8(36, 65, 84, 255)),
-        ("Active", Color::from_srgb8(14, 89, 79, 255)),
+    for (control, expected) in [
+        ("preview-hover", Color::from_srgb8(36, 65, 84, 255)),
+        ("preview-active", Color::from_srgb8(14, 89, 79, 255)),
     ] {
         click_inspector(hud, control, now)?;
-        if hud.tree.style(target).map(|style| style.background) != Some(color) {
-            return Err(format!("inspector {control} preview did not restyle Pulse").into());
+        if hud.tree.style(target).map(|style| style.background) != Some(expected) {
+            return Err(format!("DevTools {control} did not restyle Pulse").into());
         }
-        click_inspector(hud, "Reset", now)?;
+        click_inspector(hud, control, now)?;
     }
-    click_inspector(hud, "Focus", now)?;
-    let style = hud.tree.style(target).ok_or("Pulse has no style")?;
-    if style.border_color == Color::from_srgb8(53, 79, 102, 255)
-        || style.background == Color::from_srgb8(23, 44, 60, 255)
-        || hud
-            .tree
-            .pseudo_state(target)
-            .intersects(PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE)
-    {
-        return Err("inspector did not preview both focus selectors independently of input".into());
+    click_inspector(hud, "batches", now)?;
+    if !hud.inspector().is_some_and(DevTools::wants_batch_trace) {
+        return Err("DevTools did not enable batch tracing".into());
     }
-    click_inspector(hud, "Reset", now)?;
-
-    let property = inspector_control(hud, "property")?;
-    let literal = inspector_control(hud, "literal")?;
-    replace_text(hud, property, "bg", now)?;
-    replace_text(hud, literal, "\"#f49660\"", now)?;
-    click_inspector(hud, "Apply", now)?;
     frame(hud)?;
-    let color = Color::from_srgb8(244, 150, 96, 255);
-    if hud.node("pulse") != Some(target)
-        || hud.tree.style(target).map(|style| style.background) != Some(color)
-        || !hud
-            .list
-            .commands()
-            .iter()
-            .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == color))
-    {
-        return Err("inspector did not patch the retained Pulse skill".into());
+    click_inspector(hud, "batches", now)?;
+    if hud.inspector().is_some_and(DevTools::wants_batch_trace) {
+        return Err("DevTools did not disable batch tracing".into());
     }
-    click_inspector(hud, "Export diff", now)?;
-    let export = value(hud, &namespace.qualify("export"))
-        .and_then(UiValue::as_str)
-        .ok_or("inspector export is missing")?;
-    let diff = parse_blueprint(&format!("template \"Export\" {{\n{export}}}"))?;
-    let [node] = diff.declarations[0].children.as_slice() else {
-        return Err("inspector exported an unexpected number of nodes".into());
-    };
-    if node.tag != "button"
-        || node.prop("id").and_then(|entry| entry.as_str()) != Some("pulse")
-        || node.prop("background").map(|entry| &entry.value)
-            != Some(&PropExpr::Literal(UiValue::Color(color)))
-    {
-        return Err("KDL export did not describe the retained Pulse edit".into());
+    for (control, view) in [
+        ("show-cascade", DevToolsView::Cascade),
+        ("show-events", DevToolsView::Events),
+        ("show-perf", DevToolsView::Perf),
+        ("show-store", DevToolsView::Store),
+    ] {
+        click_inspector(hud, control, now)?;
+        if hud.inspector().and_then(DevTools::view) != Some(view) {
+            return Err(format!("DevTools could not open {view:?}").into());
+        }
+        frame(hud)?;
+    }
+    let path = hud
+        .store
+        .find_path("hud.status")
+        .ok_or("HUD status path missing")?;
+    let query = inspector_control(hud, "store-query")?;
+    replace_text(hud, query, "hud.status", now)?;
+    frame(hud)?;
+    let panel = hud.inspector().unwrap().root().unwrap();
+    let row = hud
+        .tree
+        .snapshot(SnapshotMode::Inspector)
+        .nodes
+        .into_iter()
+        .find(|node| {
+            node.semantics.label.as_deref() == Some("hud.status")
+                && std::iter::successors(Some(node.id), |&node| hud.tree.parent(node))
+                    .any(|node| node == panel)
+        })
+        .ok_or("HUD status path missing from Store view")?;
+    click(hud, row.id, now)?;
+    frame(hud)?;
+    let draft = inspector_control(hud, "store-draft")?;
+    replace_text(hud, draft, "DevTools edit", now)?;
+    click_inspector(hud, "store-apply", now)?;
+    if hud.store.get(path).and_then(UiValue::as_str) != Some("DevTools edit") {
+        return Err("DevTools did not apply the Store edit".into());
     }
     press_named(hud, NamedKey::F12, now)?;
-    if hud.inspector().is_some()
-        || hud.tree.kind(panel).is_some()
-        || hud.tree.layers().paint_order().next().is_some()
+    if hud.inspector().is_some() || hud.tree.kind(panel).is_some() || hud.tree.observer().is_some()
     {
         return Err("F12 did not close the inspector and remove its layers".into());
     }
@@ -642,17 +619,10 @@ fn verify_glow(hud: &Hud, pixels: &[u8], [r, g, b]: [f32; 3]) -> Result<()> {
 }
 
 fn inspector_control(hud: &Hud, name: &str) -> Result<NodeId> {
-    hud.tree
-        .snapshot(SnapshotMode::Inspector)
-        .nodes
-        .into_iter()
-        .find(|node| {
-            node.semantics.flags.contains(SemanticsFlags::DEBUG_OVERLAY)
-                && (node.key.as_deref() == Some(name)
-                    || node.semantics.label.as_deref() == Some(name))
-        })
-        .map(|node| node.id)
-        .ok_or_else(|| format!("inspector control {name} is missing").into())
+    hud.inspector()
+        .and_then(fret_devtools::DevTools::root)
+        .and_then(|root| hud.tree.find_by_key(root, name))
+        .ok_or_else(|| format!("DevTools control {name} is missing").into())
 }
 
 fn center(hud: &Hud, node: NodeId) -> Result<[f32; 2]> {
@@ -666,6 +636,7 @@ fn center(hud: &Hud, node: NodeId) -> Result<[f32; 2]> {
 fn click(hud: &mut Hud, node: NodeId, now: Instant) -> Result<()> {
     let point = center(hud, node)?;
     click_at(hud, point, Some(node), now)
+        .map_err(|error| format!("DevTools click on {:?}: {error}", hud.tree.key(node)).into())
 }
 
 fn click_inspector(hud: &mut Hud, name: &str, now: Instant) -> Result<()> {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::iter::successors;
 use std::time::{Duration, Instant};
 
 use fret_core::input::{PointerPhase as Mouse, ScrollPhase};
@@ -299,17 +300,41 @@ impl HostedSurface {
                 .is_some_and(|id| self.tree.text_edit(id).is_some());
             if focused_editor || self.input_layout_pending(input, text) {
                 self.solve_layout_with_app(surface, input, text, app);
-            } else {
-                self.tree.reconcile_active_pointer_hover();
             }
-            if self.widgets.sync_layout(&mut self.tree) || self.input_layout_pending(input, text) {
+            self.sync_scrolled_tree_views();
+            self.controls.sync_layout(&mut self.tree);
+            if self.input_layout_pending(input, text) {
                 self.solve_layout_with_app(surface, input, text, app);
             }
+            self.tree.reconcile_active_pointer_hover();
         }
         Ok(())
     }
 
-    fn input_layout_pending(
+    fn sync_scrolled_tree_views(&mut self) {
+        // Scroll invalidates the viewport's hit geometry without requiring a layout pass.
+        let mut controls: Vec<_> = self
+            .tree
+            .dirty_nodes()
+            .iter()
+            .copied()
+            .filter(|&node| self.tree.scroll_axes(node)[1])
+            .filter_map(|viewport| {
+                successors(Some(viewport), |&node| self.tree.parent(node))
+                    .filter_map(|node| self.controls.control(node))
+                    .find(|&control| self.controls.tree_view(control).is_some())
+            })
+            .collect();
+        controls.sort_unstable();
+        controls.dedup();
+        for control in controls {
+            let _ = self
+                .controls
+                .refresh_tree_view(&mut self.tree, &mut self.store, control);
+        }
+    }
+
+    pub(super) fn input_layout_pending(
         &self,
         input: SurfaceFrameInput,
         text: &mut fret_core::text::TextLayoutCache,
@@ -330,30 +355,62 @@ pub(super) fn surface_input(
     event: &InputEvent,
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> InputResponse {
-    let mut response =
-        ui.widgets
-            .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
-    let Some(request) = response.clipboard.take() else {
-        return response;
-    };
-    let id = request.target();
-    let changed = match request.intent() {
-        ClipboardIntent::Paste => clipboard(None).is_some_and(|text| {
-            let before = ui.tree.kind(id).cloned();
-            ui.tree.apply_clipboard_paste(request, &text) && ui.tree.kind(id) != before.as_ref()
-        }),
-        intent => {
-            ui.tree
-                .clipboard_text(request)
-                .is_some_and(|text| clipboard(Some(text)).is_some())
-                && intent == ClipboardIntent::Cut
-                && ui.tree.confirm_clipboard_cut(request)
+    match *event {
+        InputEvent::PointerDown {
+            id: id @ PointerId::Touch(_),
+            ..
+        } if !ui.active_touches.contains(&id) => ui.active_touches.push(id),
+        InputEvent::PointerUp {
+            id: id @ PointerId::Touch(_),
+            ..
         }
-    };
-    if changed {
-        ui.widgets
-            .sync_number_draft(&mut ui.tree, id, fret_core::ChangeSource::Keyboard);
+        | InputEvent::PointerCancel {
+            id: id @ PointerId::Touch(_),
+        } => {
+            ui.active_touches.retain(|&touch| touch != id);
+        }
+        InputEvent::WindowFocus(false) => ui.active_touches.clear(),
+        _ => {}
     }
+    let before = ui.controls.capture_input(&ui.tree, event);
+    if let Some(response) = ui.controls.pre_dispatch(
+        &mut ui.tree,
+        &mut ui.store,
+        ui.root,
+        event,
+        Default::default(),
+        before,
+    ) {
+        return response;
+    }
+    let mut response = ui.tree.dispatch(ui.root, event.clone(), Default::default());
+    if let Some(request) = response.clipboard.take() {
+        match request.intent() {
+            ClipboardIntent::Paste => {
+                if let Some(text) = clipboard(None) {
+                    let _ = ui.tree.apply_clipboard_paste(request, &text);
+                }
+            }
+            intent => {
+                if ui
+                    .tree
+                    .clipboard_text(request)
+                    .is_some_and(|text| clipboard(Some(text)).is_some())
+                    && intent == ClipboardIntent::Cut
+                {
+                    let _ = ui.tree.confirm_clipboard_cut(request);
+                }
+            }
+        }
+    }
+    ui.controls.route_input(
+        &mut ui.tree,
+        &mut ui.store,
+        ui.root,
+        event,
+        before,
+        &mut response,
+    );
     response
 }
 
@@ -375,9 +432,9 @@ use super::NativeKey;
 #[cfg(test)]
 #[test]
 fn input_layout_tracks_pending_geometry_independent_of_paint_invalidation() {
+    use fret_base::UiSurfaceRuntime;
     use fret_core::layout::Length;
     use fret_core::{DirtyFlags, NodeKind, NodeStyle, UiTree};
-    use fret_widgets::UiSurfaceRuntime;
 
     #[derive(Default)]
     struct App {
@@ -460,55 +517,124 @@ fn input_layout_tracks_pending_geometry_independent_of_paint_invalidation() {
 
 #[cfg(test)]
 #[test]
-fn input_layout_synchronizes_virtual_rows_after_scroll_without_a_dirty_solve() {
-    use fret_core::behaviors::SelectionMode;
-    use fret_core::layout::Length;
+fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
+    use fret_base::{BaseRuntime, TreeRow, TreeViewSkin};
     use fret_core::{NodeKind, NodeStyle, UiTree};
-    use fret_widgets::primitives::{Primitive, TreeModel, TreeRow, TreeView, Widgets};
+    use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
 
-    struct App;
-    impl HostApp for App {}
+    struct App(MountedBlueprint);
+    impl HostApp for App {
+        fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+            std::iter::once(&mut self.0)
+        }
+    }
 
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let mut widgets = Widgets::default();
-    let rows = (0..100).map(|index| {
-        let key = format!("row-{index}");
-        TreeRow::new(key.as_str(), key.as_str())
-    });
-    let outline = widgets
-        .spawn(
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mount = controls
+        .mount(
             &mut tree,
-            Some(root),
-            Primitive::TreeView(TreeView::virtualized(
-                TreeModel::new(rows).unwrap(),
-                SelectionMode::Multiple,
-            )),
-            NodeStyle::default().with(|style| {
-                style.height = Length::Px(100.0);
+            &mut store,
+            parse_blueprint(
+                r#"
+        template Outline {
+            tree_view id=outline row-height=20 width=120 height=100 {
+                scroll_view id=viewport scroll-axis=vertical width=120 height=100 flex-direction=column {
+                    host_slot id=rows part=content width=120 flex-shrink=0
+                }
+            }
+        }
+    "#,
+            )
+            .unwrap(),
+            "Outline",
+            Default::default(),
+        )
+        .unwrap();
+    let row_skin = parse_blueprint(
+        r#"
+        template Row {
+            state row_key ""
+            state label ""
+            box part=item width=120 height=20 {
+                text "{label}"
+            }
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let outline = tree.find_by_key(mount.root(), "outline").unwrap();
+    tree.append_child(root, mount.root()).unwrap();
+    let id = controls.control(outline).unwrap();
+    controls
+        .set_tree_view_skin(
+            &mut tree,
+            &mut store,
+            &mount,
+            id,
+            TreeViewSkin::new(row_skin, "Row", 16),
+        )
+        .unwrap();
+    controls
+        .set_tree_view_rows(
+            &mut tree,
+            &mut store,
+            id,
+            (0..100).map(|index| {
+                let key = format!("row-{index}");
+                TreeRow::new(key.as_str(), key.as_str())
             }),
         )
         .unwrap();
-    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut ui = HostedSurface::new(tree, store, controls, root);
+    let mut app = App(mount);
     let mut text = fret_core::text::TextLayoutCache::new();
     let input = super::frame_input(
         root,
         SurfaceCoordinates::new([320, 180], 1.0, 1.0).surface(),
         0.0,
     );
-    let motion = Mouse::Move([0.0, 1.0]).at(PointerId::Mouse, [10.0, 10.0]);
-    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut text, &mut App)
-        .unwrap();
-    assert!(ui.widgets.tree_row(outline, "row-0").is_some());
-    assert_eq!(ui.widgets.tree_row(outline, "row-80"), None);
+    for _ in 0..2 {
+        ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
+            .unwrap();
+    }
+    assert!(
+        ui.controls
+            .tree_view(id)
+            .unwrap()
+            .row_node("row-0")
+            .is_some()
+    );
+    assert_eq!(ui.controls.tree_view(id).unwrap().row_node("row-99"), None);
 
-    let offset = ui.tree.scroll_limit(outline);
-    assert!(ui.tree.set_scroll_offset(outline, offset));
-    assert!(!ui.input_layout_pending(input, &mut text));
-    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut text, &mut App)
+    let wheel = InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point: [10.0, 10.0],
+        delta: [0.0, 2500.0],
+        modifiers: Default::default(),
+    };
+    let viewport = ui.tree.find_by_key(outline, "viewport").unwrap();
+    let response = surface_input(&mut ui, &wheel, |_| None);
+    assert!(
+        response.consumed,
+        "{response:?}, viewport {:?}, limit {:?}",
+        ui.tree.bounds(viewport),
+        ui.tree.scroll_limit(viewport)
+    );
+    assert_eq!(
+        ui.tree.scroll_offset(viewport),
+        ui.tree.scroll_limit(viewport)
+    );
+    let motion = Mouse::Move([0.0, 1.0]).at(PointerId::Mouse, [10.0, 10.0]);
+    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut text, &mut app)
         .unwrap();
-    assert_eq!(ui.widgets.tree_row(outline, "row-0"), None);
-    let last = ui.widgets.tree_row(outline, "row-99").unwrap();
+    let view = ui.controls.tree_view(id).unwrap();
+    assert_eq!(view.row_node("row-0"), None);
+    let last = view.row_node("row-99").unwrap();
     assert!(ui.tree.bounds(last).unwrap().height > 0.0);
 }
 

@@ -5,7 +5,7 @@ use fret_core::{
     CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerId,
     UiTree,
 };
-use fret_data::frame::SurfaceFrameInput;
+use fret_data::{frame::SurfaceFrameInput, patch::MountedBlueprint};
 use fret_render::{DrawCmd, DrawList, MaterialId, Rect};
 
 use super::redraw_after_frame;
@@ -18,6 +18,208 @@ use crate::session::{
 const SURFACE: SurfaceId = SurfaceId::ROOT;
 const CONTENT: MaterialId = MaterialId(1);
 const OVERLAY: MaterialId = MaterialId(2);
+
+struct MountedApp(MountedBlueprint);
+
+impl HostApp for MountedApp {
+    fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+        std::iter::once(&mut self.0)
+    }
+}
+
+fn mount_controls(source: &str) -> (HostedSurface, MountedApp, SurfaceFrameInput) {
+    let mut tree = UiTree::new();
+    let mut store = fret_data::DataStore::new();
+    let mut controls = fret_base::BaseRuntime::default();
+    let mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            fret_data::parse_blueprint(source).unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, 80.0]), 1.0, 0.0);
+    (
+        HostedSurface::new(tree, store, controls, root),
+        MountedApp(mount),
+        input,
+    )
+}
+
+fn tree_view_fixture() -> (
+    HostedSurface,
+    MountedApp,
+    SurfaceFrameInput,
+    fret_base::ControlId,
+) {
+    let (mut ui, app, input) = mount_controls(
+        r#"
+        template Main {
+            tree_view id=outline row-height=20 on-rename=rename {
+                scroll_view id=rows scroll-axis=vertical width=120 height=60 {
+                    host_slot id=content part=content width=120 flex-direction=column
+                }
+            }
+        }
+        template Row {
+            state row_key ""
+            state label ""
+            box part=item width=120 height=20 {
+                text_input id=rename part=input width=100 height=20
+            }
+        }
+        "#,
+    );
+    let outline = ui.tree.find_by_key(ui.root, "outline").unwrap();
+    let control = ui.controls.control(outline).unwrap();
+    ui.controls
+        .set_tree_view_skin(
+            &mut ui.tree,
+            &mut ui.store,
+            &app.0,
+            control,
+            fret_base::TreeViewSkin::new(app.0.module().clone(), "Row", 8),
+        )
+        .unwrap();
+    ui.controls
+        .set_tree_view_rows(
+            &mut ui.tree,
+            &mut ui.store,
+            control,
+            (0..100).map(|i| fret_base::TreeRow::new(format!("row-{i}"), format!("Row {i}"))),
+        )
+        .unwrap();
+    (ui, app, input, control)
+}
+
+#[test]
+fn pointer_input_reconciles_virtual_rows_after_programmatic_scroll() {
+    use crate::session::input::surface_input;
+    use fret_core::PointerButton;
+
+    let (mut ui, mut app, input, control) = tree_view_fixture();
+    let mut text = TextLayoutCache::new();
+    ui.step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    let viewport = ui.tree.find_by_key(ui.root, "rows").unwrap();
+    assert!(
+        ui.controls
+            .tree_view(control)
+            .unwrap()
+            .row_node("row-40")
+            .is_none()
+    );
+    assert!(ui.tree.set_scroll_offset(viewport, [0.0, 800.0]));
+    let bounds = ui.tree.bounds(viewport).unwrap();
+    let press = InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: [bounds.x + 50.0, bounds.y + 10.0],
+    };
+    ui.prepare_input_layout(SURFACE, &press, input, &mut text, &mut app)
+        .unwrap();
+    let row = ui
+        .controls
+        .tree_view(control)
+        .unwrap()
+        .row_node("row-40")
+        .unwrap();
+    assert_eq!(surface_input(&mut ui, &press, |_| None).target, Some(row));
+}
+
+#[test]
+fn transferring_a_surface_preserves_the_tree_view_rename_draft() {
+    use crate::session::input::surface_input;
+    use fret_core::{KeyCode, KeyStroke, PointerButton, SeatId, UiAction, input::PointerCapture};
+
+    let (mut ui, mut app, input, control) = tree_view_fixture();
+    let mut text = TextLayoutCache::new();
+    ui.step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(ui.controls.rename_tree_row(
+        &mut ui.tree,
+        &mut ui.store,
+        ui.root,
+        control,
+        "row-0",
+        SeatId::PRIMARY
+    ));
+    let editor = ui.tree.focused().unwrap();
+    surface_input(&mut ui, &InputEvent::TextCommit("Renamed".into()), |_| None);
+    assert_eq!(
+        ui.tree.text_edit(editor).map(|edit| edit.draft()),
+        Some("Renamed")
+    );
+    assert!(ui.tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: editor,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    }));
+
+    ui.suspend_for_transfer();
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(
+        ui.tree.text_edit(editor).map(|edit| edit.draft()),
+        Some("Renamed")
+    );
+    surface_input(&mut ui, &InputEvent::WindowFocus(true), |_| None);
+    let confirm = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+        repeat: false,
+    };
+    assert!(surface_input(&mut ui, &confirm, |_| None).consumed);
+    assert!(ui.tree.drain_actions().any(|action| matches!(action,
+        UiAction::Trigger { action, payload: Some(payload), .. }
+            if ui.store.action_interner().resolve(action) == Some("rename")
+                && payload.as_object().and_then(|fields| fields.get("label")).and_then(|value| value.as_str()) == Some("Renamed")
+    )));
+}
+
+#[test]
+fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
+    let (mut ui, mut app, mut input) = mount_controls(
+        r#"
+        template Main {
+            toast_viewport id=toasts {
+                box part=item width=100 height=20 { text "" part=message; }
+            }
+        }
+        "#,
+    );
+    let mut text = TextLayoutCache::new();
+    let viewport = ui.tree.find_by_key(ui.root, "toasts").unwrap();
+    let viewport = ui.controls.control(viewport).unwrap();
+    let toast = fret_base::Toast::new("Saved", Some(std::time::Duration::from_millis(120)));
+    assert!(
+        ui.controls
+            .push_toast(&mut ui.tree, viewport, toast)
+            .is_some()
+    );
+    input.delta_seconds = 0.05;
+    for _ in 0..2 {
+        let _ = ui.tree.take_anim_frame_request();
+        let result = ui
+            .step_with_app(SURFACE, input, &mut text, &mut app)
+            .unwrap();
+        assert!(result.motion_busy);
+        assert!(!ui.tree.has_active_animations());
+        assert!(!ui.tree.take_anim_frame_request());
+        assert!(!ui.store.has_pending_layout_feedback(&ui.tree, ui.root));
+        assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
+    }
+    let result = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(!result.motion_busy);
+    assert_eq!(ui.controls.toast_presentations(viewport).count(), 0);
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
+}
 
 #[cfg(feature = "backend-cpu")]
 #[test]
@@ -348,7 +550,7 @@ fn native_host_decides_before_publishing_modal_dismissal() {
             drain_actions(
                 &mut app,
                 &mut clipboard,
-                SURFACE,
+                (crate::dock::HostWindowId::PRIMARY, SURFACE),
                 &mut ui,
                 Some(&down),
                 &mut response,
@@ -385,28 +587,28 @@ fn native_host_decides_before_publishing_modal_dismissal() {
 
 #[test]
 fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
+    use fret_base::CONTROL_TAGS;
     use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
     use fret_render::Color;
-    use fret_widgets::WIDGET_TAGS;
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = parse_blueprint(
         r##"
         template Main {
-            scroll_bar id=area width=120 height=100 visibility=always {
-                scroll_view part=viewport width=120 height=100 focusable=#false {
+            scroll_bar id=area width=120 height=100 visibility=always min-thumb-length=48 {
+                scroll_view part=viewport width=120 height=100 focusable=#false scroll-axis=vertical {
                     box width=120 height=400 flex-shrink=0
                 }
-                box part=track {
-                    box part=thumb bg="#ffffff"
+                box part=track width=7 height=100 {
+                    box part=thumb width=7 bg="#ffffff"
                 }
             }
         }
         "##,
     )
     .unwrap()
-    .compile(WIDGET_TAGS)
+    .compile(CONTROL_TAGS)
     .unwrap()
     .mount(
         &mut tree,
@@ -421,6 +623,9 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
     let root = mount.root();
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     let mut text = TextLayoutCache::new();
+    ui.controls
+        .attach(&mut ui.tree, &mut ui.store, &mut mount)
+        .unwrap();
     let mut app = ExternalWidget {
         id: root,
         payload: 42,
@@ -473,13 +678,12 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
 fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() {
     let (mut ui, mut app, input) = fixture();
     let mut text = TextLayoutCache::new();
-    assert!(
-        ui.step_with_app(SURFACE, input, &mut text, &mut app)
-            .unwrap()
-            .repainted
-    );
+    let result = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(result.repainted);
     assert_eq!(overlay_payload(&ui), &[0]);
-    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
 
     let event = InputEvent::PointerMove {
         id: PointerId::Mouse,
@@ -490,7 +694,7 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
         drain_actions(
             &mut app,
             &mut ClipboardService::default(),
-            SURFACE,
+            (crate::dock::HostWindowId::PRIMARY, SURFACE),
             &mut ui,
             Some(&event),
             &mut InputResponse::default(),
@@ -502,30 +706,27 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
     assert!(redraw_after_input(&ui.tree, false));
 
     assert!(ui.tree.take_anim_frame_request());
-    assert!(
-        ui.step_with_app(SURFACE, input, &mut text, &mut app)
-            .unwrap()
-            .repainted
-    );
+    let result = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(result.repainted);
     assert_eq!(overlay_payload(&ui), &[1]);
-    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
 
     app.payload = 2;
     ui.tree.request_anim_frame(ui.root);
-    assert!(
-        !ui.step_with_app(SURFACE, input, &mut text, &mut app)
-            .unwrap()
-            .repainted
-    );
+    let result = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(!result.repainted);
     assert_eq!(overlay_payload(&ui), &[1]);
-    assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
-    assert!(
-        ui.step_with_app(SURFACE, input, &mut text, &mut app)
-            .unwrap()
-            .repainted
-    );
+    assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
+    let result = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(result.repainted);
     assert_eq!(overlay_payload(&ui), &[2]);
-    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
     assert!(!redraw_after_input(&ui.tree, false));
 }
 
@@ -564,16 +765,18 @@ fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
 
     for width in [100.0, 200.0] {
         let input = SurfaceFrameInput::new(root, ViewportMetrics::new([width, 30.0]), 1.0, 0.0);
-        ui.step_with_app(SURFACE, input, &mut text, &mut app)
+        let result = ui
+            .step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap();
         assert!(!ui.tree.has_active_animations());
-        assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
-        ui.step_with_app(SURFACE, input, &mut text, &mut app)
+        assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
+        let result = ui
+            .step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap();
         assert!(
             matches!(ui.tree.kind(label), Some(NodeKind::Text(value)) if value.as_str() == width.to_string())
         );
-        assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
+        assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
     }
 }
 
@@ -609,25 +812,34 @@ fn hosted_cursor_uses_application_coordinates_after_synthetic_hover() {
 }
 
 #[test]
-fn reflected_inspector_aligns_a_mixed_font_label_and_numeric_editor() {
+fn property_row_aligns_a_mixed_font_label_and_numeric_editor() {
+    use fret_base::BaseRuntime;
     use fret_core::{layout::LayoutPass, paint::PaintCache};
-    use fret_data::{DataStore, FieldKind, UiValue, fret_schema};
-    use fret_widgets::{Widgets, build_inspector};
+    use fret_data::{DataStore, UiValue, parse_blueprint};
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let path = store.path("samples");
-    assert!(store.set(path, UiValue::I64(16)));
-    let schema = fret_schema!("Settings";
-        "samples" => "Samples", FieldKind::Int { min: Some(0), max: None };
-    );
-    let inspector =
-        build_inspector(&mut tree, &mut store, &mut Widgets::default(), &schema).unwrap();
-    let row = inspector.field_nodes[0].1;
-    let label = tree.children(row)[0];
-    let [field] = inspector.editor_nodes(path) else {
-        panic!("expected a single numeric editor");
-    };
+    let mount = BaseRuntime::default()
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"
+    template PropertyRow {
+        box flex-direction=row {
+            text "Samples" id=label
+            text_input id=field value="16"
+        }
+    }
+    "#,
+            )
+            .unwrap(),
+            "PropertyRow",
+            Default::default(),
+        )
+        .unwrap();
+    let label = tree.find_by_key(mount.root(), "label").unwrap();
+    let field = tree.find_by_key(mount.root(), "field").unwrap();
     let mut text = TextLayoutCache::new();
     assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     assert!(
@@ -635,7 +847,7 @@ fn reflected_inspector_aligns_a_mixed_font_label_and_numeric_editor() {
             "../../../../kits/fret-test/tests/fixtures/FiraMono-subset.ttf"
         )) > 0
     );
-    for (id, family, size) in [(label, "Noto Sans", 15), (*field, "Fira Mono", 20)] {
+    for (id, family, size) in [(label, "Noto Sans", 15), (field, "Fira Mono", 20)] {
         let mut node = tree.node_mut(id).unwrap();
         assert!(node.apply_property("align-self", &UiValue::Str("baseline".into())));
         assert!(node.apply_property("font-family", &UiValue::Str(family.into())));
@@ -647,7 +859,7 @@ fn reflected_inspector_aligns_a_mixed_font_label_and_numeric_editor() {
         tree.layout(
             LayoutPass::new(ViewportMetrics::new([320.0, 240.0])).with_text(&mut text, scale),
         );
-        let [label, number] = [label, *field].map(|id| {
+        let [label, number] = [label, field].map(|id| {
             fret_core::paint::extract_draw_list(&tree, id, &mut text, &mut paint, scale, &mut draw);
             draw.glyphs()[0]
         });
@@ -739,7 +951,7 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     drain_actions(
         &mut delivered,
         &mut ClipboardService::default(),
-        SURFACE,
+        (crate::dock::HostWindowId::PRIMARY, SURFACE),
         &mut ui,
         None,
         &mut response,
@@ -1016,28 +1228,149 @@ fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
         repeat,
     };
     assert!(
-        !ui.inspector_input(SURFACE, &mut app, false, &key(false), &mut text)
+        !ui.inspector_input(SURFACE, &mut app, false, &key(false))
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(false), &mut text)
+        ui.inspector_input(SURFACE, &mut app, true, &key(false))
             .unwrap()
     );
-    assert_eq!(ui.tree.surface_layers(ui.root).count(), 2);
+    assert!(ui.inspector.is_open());
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(true), &mut text)
+        ui.inspector_input(SURFACE, &mut app, true, &key(true))
             .unwrap()
     );
-    assert_eq!(ui.tree.surface_layers(ui.root).count(), 2);
+    assert!(ui.inspector.is_open());
     let _ = ui
         .step_with_app(SURFACE, input, &mut text, &mut app)
         .unwrap();
     assert_eq!(frames.load(Ordering::Relaxed), 1);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(false), &mut text)
+        ui.inspector_input(SURFACE, &mut app, true, &key(false))
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
+    assert!(!ui.inspector.is_open());
     assert!(Arc::ptr_eq(ui.tree.observer().unwrap(), &observer));
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn devtools_detaches_when_the_surface_tree_or_store_is_replaced() {
+    use fret_core::{
+        KeyCode, KeyStroke,
+        observe::{CoreFrameStats, UiObserver},
+    };
+    use std::sync::Arc;
+
+    struct Observer;
+    impl UiObserver for Observer {
+        fn on_frame(&self, _: CoreFrameStats) {}
+    }
+
+    let f12 = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Function(12), Default::default()),
+        repeat: false,
+    };
+    for replace_tree in [false, true] {
+        for redraw_first in [false, true] {
+            let (mut ui, mut app, input) = fixture();
+            let mut text = TextLayoutCache::new();
+            let observer: Arc<dyn UiObserver> = Arc::new(Observer);
+            ui.tree.set_observer(Some(observer.clone()));
+            assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+            let pick = ui.tree.find_by_key(ui.root, "pick").unwrap();
+            let node_count = ui.tree.len();
+            if replace_tree {
+                ui.tree = UiTree::new();
+                ui.root = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+                ui.tree.set_observer(Some(observer.clone()));
+            } else {
+                ui.store = fret_data::DataStore::new();
+            }
+            if redraw_first {
+                ui.step_with_app(SURFACE, input, &mut text, &mut app)
+                    .unwrap();
+            } else {
+                assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+            }
+            assert!(!ui.inspector.is_open());
+            assert!(Arc::ptr_eq(ui.tree.observer().unwrap(), &observer));
+            assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
+            if !replace_tree {
+                assert!(ui.tree.kind(pick).is_none());
+                assert!(ui.tree.len() < node_count);
+            }
+            assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+            assert!(ui.inspector.is_open());
+            ui.step_with_app(SURFACE, input, &mut text, &mut app)
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn devtools_pick_is_clickable_above_a_modal() {
+    use crate::session::input::surface_input;
+    use fret_core::{
+        KeyCode, KeyStroke, PointerButton,
+        behaviors::{Layer, LayerKind},
+        input::PointerPhase,
+    };
+
+    let (mut ui, mut app, input) = fixture();
+    let mut text = crate::session::native_fonts();
+    let modal = ui
+        .tree
+        .spawn_child(ui.root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    ui.tree
+        .open_layer(ui.root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    let f12 = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Function(12), Default::default()),
+        repeat: false,
+    };
+    assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+    let input = SurfaceFrameInput::new(
+        ui.root,
+        ViewportMetrics::new([640.0, 480.0]),
+        1.0,
+        input.delta_seconds,
+    );
+    ui.step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    let top = ui.tree.surface_layers(ui.root).next_back().unwrap();
+    assert_eq!(top.kind, LayerKind::Persistent);
+    let pick = ui.tree.find_by_key(ui.root, "pick").unwrap();
+    let bounds = ui.tree.bounds(pick).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        let event = phase.at(PointerId::Mouse, point);
+        let response = surface_input(&mut ui, &event, |_| None);
+        ui.inspector_actions(SURFACE, &mut app, Some(&event), &response)
+            .unwrap();
+    }
+    let select = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]);
+    assert!(
+        ui.inspector_input(SURFACE, &mut app, true, &select)
+            .unwrap()
+    );
+    assert_eq!(ui.tree.layer_surface(top.root), Some(ui.root));
+    assert!(ui.inspector_input(SURFACE, &mut app, true, &f12).unwrap());
+    assert_eq!(
+        ui.tree
+            .surface_layers(ui.root)
+            .map(|layer| layer.root)
+            .collect::<Vec<_>>(),
+        [modal]
+    );
 }

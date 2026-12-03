@@ -319,7 +319,7 @@ impl Gpu {
         hud.extract(surface, now)?;
         let stats = if hud
             .inspector()
-            .is_some_and(fret_widgets::VisualInspector::wants_batch_trace)
+            .is_some_and(fret_devtools::DevTools::wants_batch_trace)
         {
             let (stats, trace) = self.renderer.prepare_with_trace(
                 &mut self.pass,
@@ -368,7 +368,6 @@ impl Gpu {
             )?;
         }
         self.queue.submit([encoder.finish()]);
-        hud.report_frame(stats.batch_breaks);
         Ok(stats)
     }
 }

@@ -409,7 +409,7 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
         drain_actions(
             &mut App,
             &mut ClipboardService::default(),
-            SurfaceId::ROOT,
+            (HostWindowId::PRIMARY, SurfaceId::ROOT),
             &mut ui,
             None,
             &mut response,
@@ -423,11 +423,11 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
 #[cfg(test)]
 #[test]
 fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
+    use fret_base::CONTROL_TAGS;
     use fret_core::layout::{LayoutPass, ViewportMetrics};
     use fret_core::{PathId, UiValue};
     use fret_data::patch::{MountOptions, MountedBlueprint};
     use fret_data::{DataStore, parse_blueprint};
-    use fret_widgets::WIDGET_TAGS;
     use winit::window::CursorGrabMode;
 
     use super::super::window::apply_cursor_lock;
@@ -463,18 +463,21 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     assert!(store.set(disabled, UiValue::Bool(false)));
     let amount = store.path("amount");
     assert!(store.set(amount, UiValue::from(20.0)));
-    let mount = parse_blueprint(
+    let mut mount = parse_blueprint(
         r#"
         template Scrubber {
             box width=120 height=32 {
                 drag_number bind:value="{amount}" min=0 max=100 width=120 height=32 \
-                    disabled="{disabled}" hide-scrub-cursor=#true
+                    disabled="{disabled}" hide-scrub-cursor=#true {
+                    box part=handle width=60 height=32
+                    text_input part=input width=60 height=32
+                }
             }
         }
         "#,
     )
     .unwrap()
-    .compile(WIDGET_TAGS)
+    .compile(CONTROL_TAGS)
     .unwrap()
     .mount(
         &mut tree,
@@ -488,20 +491,25 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     .unwrap();
     let root = mount.root();
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    ui.controls
+        .attach(&mut ui.tree, &mut ui.store, &mut mount)
+        .unwrap();
     let mut app = DisableOnAction { disabled, mount };
     let mut text = TextLayoutCache::new();
     ui.flush_mounts_with_app(SurfaceId::ROOT, &mut text, &mut app)
         .unwrap();
     ui.tree
         .layout(LayoutPass::new(ViewportMetrics::new([120.0, 32.0])));
-    let _ = ui.widgets.dispatch(
+    let _ = ui.controls.dispatch(
         &mut ui.tree,
+        &mut ui.store,
         root,
         Mouse::Down(PointerButton::Primary).at(PointerId::Mouse, [10.0, 10.0]),
         Default::default(),
     );
-    let mut response = ui.widgets.dispatch(
+    let mut response = ui.controls.dispatch(
         &mut ui.tree,
+        &mut ui.store,
         root,
         Mouse::Move([8.0, 0.0]).at(PointerId::Mouse, [18.0, 10.0]),
         Default::default(),
@@ -512,7 +520,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     drain_actions(
         &mut app,
         &mut ClipboardService::default(),
-        SurfaceId::ROOT,
+        (HostWindowId::PRIMARY, SurfaceId::ROOT),
         &mut ui,
         None,
         &mut response,
@@ -767,14 +775,10 @@ impl<A: HostApp> Driver<A> {
             return InputResponse::default();
         };
         let revision = ui.store.value_revision();
-        #[cfg(feature = "devtools")]
-        if let Err(error) = ui.inspector_actions(surface, &mut self.app, &mut host.text) {
-            self.app.on_error(id, &error.to_string());
-        }
         let mut commands = drain_actions(
             &mut self.app,
             &mut host.clipboard,
-            surface,
+            (id, surface),
             ui,
             event,
             &mut response,
@@ -796,13 +800,17 @@ impl<A: HostApp> Driver<A> {
             window.trackpad.reset();
             window.mouse_press = None;
             let revision = ui.store.value_revision();
-            response = ui
-                .widgets
-                .dispatch(&mut ui.tree, ui.root, MOUSE_CANCEL, Default::default());
+            response = ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                MOUSE_CANCEL,
+                Default::default(),
+            );
             commands.extend(drain_actions(
                 &mut self.app,
                 &mut host.clipboard,
-                surface,
+                (id, surface),
                 ui,
                 Some(&MOUSE_CANCEL),
                 &mut response,
@@ -887,7 +895,6 @@ impl<A: HostApp> Driver<A> {
                     &mut self.app,
                     window.options.visual_inspector,
                     &event,
-                    &mut host.text,
                 )
                 .unwrap_or_else(|error| {
                     self.app.on_error(id, &error.to_string());

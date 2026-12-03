@@ -38,8 +38,9 @@ fn start(ui: &mut HostedSurface) {
         (Mouse::Down(PointerButton::Primary), [5.0, 5.0]),
         (Mouse::Move([20.0, 0.0]), [25.0, 5.0]),
     ] {
-        let _ = ui.widgets.dispatch(
+        let _ = ui.controls.dispatch(
             &mut ui.tree,
+            &mut ui.store,
             ui.root,
             event.at(PointerId::Mouse, point),
             Default::default(),
@@ -122,8 +123,9 @@ fn cross_window_drag_forwards_native_modifier_changes_to_live_session() {
     );
     let receiver = &mut surfaces.get_mut(&RECEIVER).unwrap().0;
     assert!(mouse.attach_transfer(CHILD, RECEIVER, receiver, [5.0, 5.0]));
-    let response = receiver.widgets.dispatch(
+    let response = receiver.controls.dispatch(
         &mut receiver.tree,
+        &mut receiver.store,
         receiver.root,
         Mouse::Up(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]),
         Default::default(),
@@ -196,8 +198,9 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
             .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
         if attached {
             assert!(mouse.attach_transfer(CHILD, RECEIVER, &mut receiver, [5.0, 5.0]));
-            let response = receiver.widgets.dispatch(
+            let response = receiver.controls.dispatch(
                 &mut receiver.tree,
+                &mut receiver.store,
                 receiver.root,
                 Mouse::Move([2.0, 0.0]).at(PointerId::Mouse, [7.0, 5.0]),
                 Default::default(),
@@ -233,7 +236,7 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
             &mut app,
             &mut Default::default(),
             &mut surfaces,
-            ORIGIN,
+            (crate::dock::HostWindowId::PRIMARY, ORIGIN),
             &mut text,
         );
         assert_eq!(app.0, ["cancel", "authored cancellation", "destroy"]);
@@ -673,7 +676,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
                 drain_actions(
                     &mut window.app,
                     &mut window.clipboard,
-                    active,
+                    (crate::dock::HostWindowId::PRIMARY, active),
                     &mut window.tabs[active.0 as usize],
                     None,
                     &mut response,

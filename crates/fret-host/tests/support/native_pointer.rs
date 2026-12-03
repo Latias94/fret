@@ -1,13 +1,12 @@
 use super::{HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, surface_input};
 use crate::dock::SurfaceId;
 use crate::session::{HostApp, LockOwner, frame_input, native_fonts, window::apply_cursor_lock};
+use fret_base::BaseRuntime;
 use fret_core::input::PointerPhase;
 use fret_core::layout::{AvailableSpace, Length, Size};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
-use fret_core::{
-    CursorIcon, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiTree, UiValue,
-};
-use fret_widgets::primitives::{DragNumber, NumberRange, Primitive, Widgets};
+use fret_core::{CursorIcon, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiTree};
+use fret_data::{DataStore, parse_blueprint};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, Touch, TouchPhase};
 use winit::window::CursorGrabMode;
@@ -27,29 +26,32 @@ fn native_coordinates_normalize_invalid_scales_before_hit_testing() {
 
 fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
     let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let mut widgets = Widgets::default();
-    let number = widgets
-        .spawn(
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mount = controls
+        .mount(
             &mut tree,
-            Some(root),
-            Primitive::DragNumber(DragNumber {
-                value: UiValue::F64(4.0),
-                range: NumberRange::Float {
-                    min: 0.0,
-                    max: 100.0,
-                },
-                speed: 1.0,
-                path: None,
-                format: Default::default(),
-            }),
-            NodeStyle::default().with(|style| {
-                style.width = Length::Px(60.0);
-                style.height = Length::Px(30.0);
-            }),
+            &mut store,
+            parse_blueprint(
+                r#"
+    template Surface {
+        box flex-direction=column {
+            drag_number default-value=4.0 min=0 max=100 drag-speed=1 width=60 height=30 {
+                box id=handle part=handle width=30 height=30
+                text_input part=input width=30 height=30
+            }
+        }
+    }
+    "#,
+            )
+            .unwrap(),
+            "Surface",
+            Default::default(),
         )
         .unwrap();
-    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let root = mount.root();
+    let number = tree.find_by_key(root, "handle").unwrap();
+    let mut ui = HostedSurface::new(tree, store, controls, root);
     let mut text = native_fonts();
     let coordinates = SurfaceCoordinates::new([200, 200], 2.0, 1.0);
     ui.layout(coordinates.surface(), &mut text);
@@ -69,9 +71,9 @@ fn mouse_scrub_grabs_the_pointer_and_keeps_the_native_resize_cursor_visible() {
     );
     assert_eq!(
         cursor_icon(ui.tree.cursor_icon(pointer)),
-        Some(winit::window::CursorIcon::EwResize)
+        Some(winit::window::CursorIcon::Grabbing)
     );
-    assert_eq!(ui.tree.cursor_icon(pointer), CursorIcon::EwResize);
+    assert_eq!(ui.tree.cursor_icon(pointer), CursorIcon::Grabbing);
 
     let mut grabs = Vec::new();
     let mut visibility = Vec::new();
@@ -147,15 +149,15 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     assert!(response.consumed);
     assert_eq!(response.pointer_lock, None);
     let value = |ui: &HostedSurface| {
-        ui.tree
-            .semantic_node(number)
+        let id = ui.controls.part_owner(number).unwrap().control;
+        ui.controls
+            .state(id)
             .unwrap()
-            .numeric
+            .displayed_value()
+            .as_f64()
             .unwrap()
-            .value
     };
-    let remainder = 9.0 * (1.0 - 8.0 / 9.0_f64.hypot(1.0));
-    assert!((value(&ui) - (4.0 + remainder)).abs() < 1e-6);
+    assert_eq!(value(&ui), 13.0);
 
     let moved = positions
         .route(coordinates, touch(1, TouchPhase::Moved, 56.0, 24.0))
@@ -167,7 +169,7 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     let response = surface_input(&mut ui, &moved, |_| None);
     assert!(response.consumed);
     assert_eq!(response.pointer_lock, None);
-    assert!((value(&ui) - (13.0 + remainder)).abs() < 1e-6);
+    assert_eq!(value(&ui), 22.0);
 
     let other = positions
         .route(coordinates, touch(2, TouchPhase::Moved, 96.0, 104.0))
