@@ -44,7 +44,7 @@ records! {
         CheckBox, ListBox, Option, Tree, TreeItem, Tabs, Tab, TabPanel, SpinButton, Dialog,
         ComboBox, MultilineTextInput, Switch, Slider, RadioButton, Table, Row, Cell, Alert, Status,
         Menu, MenuItem, MenuItemCheckBox, Separator, Splitter, ScrollBar, RadioGroup, AlertDialog,
-        ProgressIndicator, ColumnHeader,
+        ProgressIndicator, ColumnHeader, Group, Form, MenuBar, MenuItemRadio, Toolbar, Tooltip, Meter,
     }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     pub enum LiveRegion { Polite, Assertive }
@@ -84,7 +84,7 @@ records! {
         pub orientation: Option<Orientation>,
         pub has_popup: Option<HasPopup>,
         pub controls: Vec<NodeId>,
-        pub owns: Vec<NodeId>,
+        pub owns: Vec<NodeId>, pub multiselectable: bool,
     }
     #[derive(Clone, Default, PartialEq)]
     /// Controller-owned fields layered over authored labels, descriptions and links.
@@ -93,6 +93,17 @@ records! {
         pub owned: PseudoState, pub state: PseudoState,
         pub numeric: Option<SemanticsNumeric>, pub orientation: Option<Orientation>,
         pub controls: Vec<NodeId>,
+        pub active_descendant: Option<NodeId>, pub has_popup: Option<HasPopup>,
+        pub level: Option<usize>, pub position_in_set: Option<usize>, pub size_of_set: Option<usize>,
+        pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>,
+        pub label: Option<SmolStr>, pub description: Option<SmolStr>,
+        pub live: Option<LiveRegion>,
+        pub multiselectable: bool,
+        /// Reports disabled semantics without removing a discoverable item from roving focus.
+        pub aria_disabled: bool,
+        pub focus_when_disabled: bool,
+        /// Keeps the subtree painted for an exit transition while retiring interaction.
+        pub inert: bool,
     }
 }
 
@@ -225,8 +236,15 @@ impl SemanticsRole {
             "listbox" | "list-box" => Self::ListBox,
             "option" => Self::Option,
             "menu" => Self::Menu,
+            "menubar" | "menu-bar" => Self::MenuBar,
             "menuitem" | "menu-item" => Self::MenuItem,
             "menuitemcheckbox" | "menu-item-checkbox" => Self::MenuItemCheckBox,
+            "menuitemradio" | "menu-item-radio" => Self::MenuItemRadio,
+            "toolbar" => Self::Toolbar,
+            "tooltip" => Self::Tooltip,
+            "meter" => Self::Meter,
+            "form" => Self::Form,
+            "group" => Self::Group,
             "tree" => Self::Tree,
             "treeitem" | "tree-item" => Self::TreeItem,
             "tablist" | "tabs" => Self::Tabs,
@@ -268,7 +286,7 @@ impl SemanticsNode {
             self.numeric.map(|n| [n.value, n.min, n.max, n.step].map(f64::to_bits)),
             (
                 self.live, self.active_descendant, self.level, self.position_in_set, self.size_of_set,
-                self.orientation, self.has_popup,
+                self.orientation, self.has_popup, self.multiselectable,
             ),
             (&self.controls, &self.owns),
         ).hash(hash);
@@ -289,6 +307,20 @@ impl UiTree {
         if self.kind(id).is_none() || self.control_semantics.get(id) == next.as_ref() {
             return;
         }
+        let previous = self
+            .control_semantics
+            .get(id)
+            .and_then(|node| node.active_descendant);
+        let authored = self
+            .authored_semantics(id)
+            .and_then(|node| node.active_descendant);
+        let was_inert = self.control_inert(id);
+        self.update_active_descendant(
+            id,
+            previous,
+            next.as_ref().and_then(|node| node.active_descendant),
+            authored,
+        );
         if let Some(next) = next {
             self.control_semantics.insert(id, next);
         } else {
@@ -296,9 +328,25 @@ impl UiTree {
         }
         let changed = self.refresh_pseudo_sources(id);
         self.mark_semantics(id);
-        if self.retire_pseudo_input(id, changed) {
+        let inert = self.control_inert(id);
+        if inert && !was_inert {
+            self.on_lifecycle_transition(crate::lifecycle::Transition::NodeHidden(id));
+        }
+        if self.retire_pseudo_input(id, changed) || inert != was_inert {
             self.invalidate_pointer_geometry();
         }
+    }
+
+    pub(crate) fn control_inert(&self, id: NodeId) -> bool {
+        self.control_semantics
+            .get(id)
+            .is_some_and(|node| node.inert)
+    }
+
+    pub(crate) fn control_focus_when_disabled(&self, id: NodeId) -> bool {
+        self.control_semantics
+            .get(id)
+            .is_some_and(|node| node.focus_when_disabled)
     }
 
     fn forget_active_descendant(&mut self, owner: NodeId, target: NodeId) {
@@ -311,21 +359,56 @@ impl UiTree {
         }
     }
 
+    fn update_active_descendant(
+        &mut self,
+        owner: NodeId,
+        previous: Option<NodeId>,
+        next: Option<NodeId>,
+        other: Option<NodeId>,
+    ) {
+        if previous == next {
+            return;
+        }
+        if let Some(target) = previous.filter(|_| previous != other) {
+            self.forget_active_descendant(owner, target);
+        }
+        if let Some(target) = next.filter(|_| next != other) {
+            self.a11y_changes
+                .active_descendants
+                .entry(target)
+                .or_default()
+                .push(owner);
+        }
+    }
+
     pub(crate) fn retire_active_descendant(&mut self, id: NodeId) {
-        if let Some(target) = self
+        let authored = self
             .semantics
             .get_mut(id)
-            .and_then(|node| node.active_descendant.take())
-        {
+            .and_then(|node| node.active_descendant.take());
+        let managed = self
+            .control_semantics
+            .get_mut(id)
+            .and_then(|node| node.active_descendant.take());
+        for target in authored.into_iter().chain(managed) {
             self.forget_active_descendant(id, target);
+        }
+        if authored.is_some() || managed.is_some() {
             self.mark_semantics(id);
         }
         if let Some(owners) = self.a11y_changes.active_descendants.remove(&id) {
             for owner in owners {
-                if let Some(node) = self.semantics.get_mut(owner) {
+                if let Some(node) = self.semantics.get_mut(owner)
+                    && node.active_descendant == Some(id)
+                {
                     node.active_descendant = None;
-                    self.mark_semantics(owner);
                 }
+                if let Some(node) = self.control_semantics.get_mut(owner)
+                    && node.active_descendant == Some(id)
+                {
+                    node.active_descendant = None;
+                }
+                self.mark_semantics(owner);
             }
         }
     }
@@ -353,10 +436,8 @@ impl UiTree {
             let mut dirty = DirtyFlags::A11Y | self.text_semantics_dirty(id, current, semantics.as_ref());
             let previous_descendant = current.and_then(|node| node.active_descendant);
             let next_descendant = semantics.as_ref().and_then(|node| node.active_descendant);
-            if previous_descendant != next_descendant {
-                if let Some(previous) = previous_descendant { self.forget_active_descendant(id, previous); }
-                if let Some(next) = next_descendant { self.a11y_changes.active_descendants.entry(next).or_default().push(id); }
-            }
+            let managed = self.control_semantics.get(id).and_then(|node| node.active_descendant);
+            self.update_active_descendant(id, previous_descendant, next_descendant, managed);
             match semantics {
                 Some(node) => self.semantics.insert(id, node),
                 None => self.semantics.remove(id),
@@ -400,6 +481,7 @@ impl UiTree {
             }
             if owned.contains(PseudoState::OPEN) { flags.set(F::COLLAPSED, !state.contains(PseudoState::OPEN)); }
             if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
+            if self.control_semantics.get(id).is_some_and(|control| control.aria_disabled) { flags.insert(F::DISABLED); }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             flags.set(F::FOCUSABLE, self.accepts_accessibility_focus(id));
@@ -603,6 +685,17 @@ impl UiTree {
             node.numeric = control.numeric;
             node.orientation = control.orientation;
             node.controls.clone_from(&control.controls);
+            node.active_descendant = control.active_descendant.or(node.active_descendant);
+            node.has_popup = control.has_popup.or(node.has_popup);
+            node.level = control.level.or(node.level);
+            node.position_in_set = control.position_in_set.or(node.position_in_set);
+            node.size_of_set = control.size_of_set.or(node.size_of_set);
+            node.labelled_by = control.labelled_by.or(node.labelled_by);
+            node.described_by = control.described_by.or(node.described_by);
+            node.label = control.label.clone().or(node.label);
+            node.description = control.description.clone().or(node.description);
+            node.live = control.live.or(node.live);
+            node.multiselectable |= control.multiselectable;
         }
         let click = self.has_node_event(id, &EventKind::Click);
         let config = self.text_edit(id).and_then(TextEditState::config);
@@ -644,6 +737,9 @@ impl UiTree {
         node.actions.remove(NAVIGATION_ACTIONS);
         if node.flags.intersects(F::DISABLED | F::HIDDEN) {
             node.actions = A::empty();
+            if !node.flags.contains(F::HIDDEN) && self.control_focus_when_disabled(id) {
+                node.actions = A::FOCUS;
+            }
         } else {
             node.actions
                 .insert(self.semantic_scroll_actions(id) | navigation());

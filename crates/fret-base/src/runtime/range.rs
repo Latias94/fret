@@ -1,0 +1,2041 @@
+use fret_core::{
+    ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, PointerButton, PointerId,
+    PseudoState as P, SeatId, TransactionId, UiTree,
+    behaviors::Interaction,
+    input::{ControlKeys, PointerCapture},
+    layout::{FlexDirection, Length, Position},
+    semantics::{
+        Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsNumeric,
+        SemanticsRole as Role,
+    },
+};
+use fret_data::{
+    DataStore, SandboxTags, UiValue,
+    schema::{PropSpec, PropType},
+};
+use fret_render::Rect;
+use smallvec::SmallVec;
+
+use super::{
+    BaseRuntime, ControlEvent, ControlInput, ControlState, RoutedInput, authored_order, rtl,
+};
+use crate::{
+    ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
+    EditKey, PartCardinality as Count, PartId, PartPlacement, PortKind,
+    controls::{Behavior, drag_number::scalar},
+    projector::Projection,
+    registry::{HANDLE, project, schema_parts, value_ports},
+};
+
+const TRACK: PartId = PartId("track");
+const THUMB: PartId = PartId("thumb");
+const FILL: PartId = PartId("fill");
+const FIRST: PartId = PartId("first");
+const SECOND: PartId = PartId("second");
+const VIEWPORT: PartId = PartId("viewport");
+const AREA_TRACKS: [PartId; 2] = [PartId("horizontal-track"), PartId("vertical-track")];
+const AREA_THUMBS: [PartId; 2] = [PartId("horizontal-thumb"), PartId("vertical-thumb")];
+const AXES: [Orientation; 2] = [Orientation::Horizontal, Orientation::Vertical];
+
+const ORIENTATION: PropSpec =
+    PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"]));
+const STEP: PropSpec = PropSpec::new("step", PropType::Scalar);
+const MIN_THUMB: PropSpec = PropSpec::new("min-thumb-length", PropType::Scalar);
+const ATTRS: &[&str] = &[
+    "data-orientation",
+    "data-invalid",
+    "data-disabled",
+    "data-active",
+];
+const SCROLL_ATTRS: &[&str] = &[
+    "data-orientation",
+    "data-invalid",
+    "data-disabled",
+    "data-active",
+    "data-overflow-start",
+    "data-overflow-end",
+];
+const NUMERIC_ACTIONS: A = A::SET_VALUE.union(A::INCREMENT).union(A::DECREMENT);
+
+const fn direct(part: PartId, count: Count) -> ControlPartSpec {
+    ControlPartSpec {
+        placement: PartPlacement::DirectChild,
+        ..ControlPartSpec::new(part.0, count)
+    }
+}
+
+const fn overlay_thumb(part: PartId, track: PartId) -> ControlPartSpec {
+    ControlPartSpec {
+        placement: PartPlacement::DirectChildOrChildOf(track.0),
+        ..ControlPartSpec::new(part.0, Count::ZeroOrOne)
+    }
+}
+
+const SLIDER_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
+const SLIDER_PARTS: [ControlPartSpec; 3] = [
+    ControlPartSpec::new(TRACK.0, Count::One),
+    ControlPartSpec::new(THUMB.0, Count::OneOrMore),
+    ControlPartSpec::new(FILL.0, Count::ZeroOrOne),
+];
+pub(crate) const SLIDER: ControlSpec = ControlSpec {
+    tag: "slider",
+    kind: ControlKind::Slider,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &SLIDER_PARTS,
+    ports: &value_ports(SLIDER_VALUE),
+    schema_parts: &schema_parts(SLIDER_PARTS),
+    properties: &[
+        SLIDER_VALUE.value_properties()[0],
+        SLIDER_VALUE.value_properties()[1],
+        PropSpec::new("min", PropType::Scalar),
+        PropSpec::new("max", PropType::Scalar),
+        STEP,
+        ORIENTATION,
+        PropSpec::new("collision", PropType::Enum(&["none", "push", "swap"])),
+        PropSpec::new("min-steps-between-values", PropType::Scalar),
+    ],
+    projections: &[
+        project(None, Role::Box, P::INVALID, ATTRS),
+        project(Some(TRACK), Role::Box, P::INVALID, ATTRS),
+        project(Some(THUMB), Role::Slider, P::INVALID, ATTRS),
+        project(Some(FILL), Role::Box, P::INVALID, ATTRS),
+    ],
+};
+
+const NUMBER_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
+const SPLIT_PARTS: [ControlPartSpec; 3] = [
+    direct(FIRST, Count::One),
+    direct(HANDLE, Count::One),
+    direct(SECOND, Count::One),
+];
+pub(crate) const SPLIT_PANE: ControlSpec = ControlSpec {
+    tag: "split_pane",
+    kind: ControlKind::SplitPane,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &SPLIT_PARTS,
+    ports: &value_ports(NUMBER_VALUE),
+    schema_parts: &schema_parts(SPLIT_PARTS),
+    properties: &[
+        NUMBER_VALUE.value_properties()[0],
+        NUMBER_VALUE.value_properties()[1],
+        ORIENTATION,
+        STEP,
+        PropSpec::new("min-first", PropType::Scalar),
+        PropSpec::new("min-second", PropType::Scalar),
+        PropSpec::new("max-first", PropType::Scalar),
+        PropSpec::new("max-second", PropType::Scalar),
+        PropSpec::new("reset-ratio", PropType::Scalar),
+    ],
+    projections: &[
+        project(None, Role::Box, P::INVALID, ATTRS),
+        project(Some(HANDLE), Role::Splitter, P::INVALID, ATTRS),
+    ],
+};
+
+const SCROLL_PARTS: [ControlPartSpec; 2] = [
+    ControlPartSpec::new(TRACK.0, Count::One),
+    ControlPartSpec::new(THUMB.0, Count::One),
+];
+pub(crate) const SCROLL_BAR: ControlSpec = ControlSpec {
+    tag: "scroll_bar",
+    kind: ControlKind::ScrollBar,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &SCROLL_PARTS,
+    ports: &value_ports(NUMBER_VALUE),
+    schema_parts: &schema_parts(SCROLL_PARTS),
+    properties: &[
+        NUMBER_VALUE.value_properties()[0],
+        NUMBER_VALUE.value_properties()[1],
+        ORIENTATION,
+        STEP,
+        MIN_THUMB,
+        PropSpec::new("content-size", PropType::Scalar),
+        PropSpec::new("viewport-size", PropType::Scalar),
+    ],
+    projections: &[
+        project(None, Role::Box, P::INVALID, SCROLL_ATTRS),
+        project(Some(TRACK), Role::Box, P::INVALID, SCROLL_ATTRS),
+        project(Some(THUMB), Role::ScrollBar, P::INVALID, SCROLL_ATTRS),
+    ],
+};
+
+const AREA_PARTS: [ControlPartSpec; 5] = [
+    direct(VIEWPORT, Count::One),
+    direct(AREA_TRACKS[0], Count::ZeroOrOne),
+    overlay_thumb(AREA_THUMBS[0], AREA_TRACKS[0]),
+    direct(AREA_TRACKS[1], Count::ZeroOrOne),
+    overlay_thumb(AREA_THUMBS[1], AREA_TRACKS[1]),
+];
+pub(crate) const SCROLL_AREA: ControlSpec = ControlSpec {
+    tag: "scroll_area",
+    kind: ControlKind::ScrollArea,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &AREA_PARTS,
+    ports: &[],
+    schema_parts: &schema_parts(AREA_PARTS),
+    properties: &[STEP, MIN_THUMB],
+    projections: &[
+        project(None, Role::Box, P::INVALID, SCROLL_ATTRS),
+        project(Some(VIEWPORT), Role::ScrollView, P::INVALID, SCROLL_ATTRS),
+        project(Some(AREA_TRACKS[0]), Role::Box, P::INVALID, SCROLL_ATTRS),
+        project(
+            Some(AREA_THUMBS[0]),
+            Role::ScrollBar,
+            P::INVALID,
+            SCROLL_ATTRS,
+        ),
+        project(Some(AREA_TRACKS[1]), Role::Box, P::INVALID, SCROLL_ATTRS),
+        project(
+            Some(AREA_THUMBS[1]),
+            Role::ScrollBar,
+            P::INVALID,
+            SCROLL_ATTRS,
+        ),
+    ],
+};
+
+#[derive(Clone, Copy, Debug)]
+struct Domain {
+    min: f64,
+    max: f64,
+    step: f64,
+}
+
+impl Domain {
+    fn numeric(self, value: f64) -> SemanticsNumeric {
+        SemanticsNumeric {
+            value: value.clamp(self.min, self.max),
+            min: self.min,
+            max: self.max,
+            step: self.step,
+        }
+    }
+
+    fn at(self, fraction: f64) -> f64 {
+        self.min + (self.max - self.min) * fraction.clamp(0.0, 1.0)
+    }
+
+    fn fraction(self, value: f64) -> f64 {
+        if self.min < self.max {
+            ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn snap(self, value: f64) -> f64 {
+        if value <= self.min || value >= self.max {
+            return value.clamp(self.min, self.max);
+        }
+        let snapped = self.min + ((value - self.min) / self.step).round() * self.step;
+        if snapped.is_finite() {
+            snapped.clamp(self.min, self.max)
+        } else {
+            value
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum Collision {
+    #[default]
+    None,
+    Push,
+    Swap,
+}
+
+type Values = SmallVec<[f64; 4]>;
+
+#[derive(Debug)]
+struct Slider {
+    domain: Domain,
+    collision: Collision,
+    gap_steps: f64,
+    thumbs: SmallVec<[NodeId; 4]>,
+}
+
+impl Slider {
+    fn gap(&self) -> f64 {
+        let slots = self.thumbs.len().saturating_sub(1);
+        if slots == 0 {
+            return 0.0;
+        }
+        (self.domain.step * self.gap_steps).min((self.domain.max - self.domain.min) / slots as f64)
+    }
+
+    fn values(&self, value: &UiValue) -> Values {
+        let count = self.thumbs.len().max(1);
+        let mut values = Values::new();
+        if let Some(list) = value.as_list() {
+            values.extend(list.iter().take(count).filter_map(scalar));
+        } else if let Some(value) = scalar(value) {
+            values.push(value);
+        }
+        if values.len() != count {
+            values.clear();
+            let span = count.saturating_sub(1).max(1) as f64;
+            values.extend((0..count).map(|index| self.domain.at(index as f64 / span)));
+        }
+        values.sort_unstable_by(f64::total_cmp);
+        let gap = self.gap();
+        let mut lower = self.domain.min;
+        for (index, value) in values.iter_mut().enumerate() {
+            let upper = (self.domain.max - (count - 1 - index) as f64 * gap).max(lower);
+            *value = value.clamp(lower, upper).min(self.domain.max);
+            lower = (*value + gap).min(self.domain.max);
+        }
+        values
+    }
+
+    fn numeric(&self, values: &[f64], index: usize) -> SemanticsNumeric {
+        let mut domain = self.domain;
+        let gap = self.gap();
+        match self.collision {
+            Collision::None => {
+                if let Some(previous) = index.checked_sub(1) {
+                    domain.min = (values[previous] + gap).min(values[index]);
+                }
+                if let Some(next) = values.get(index + 1) {
+                    domain.max = (*next - gap).max(values[index]);
+                }
+            }
+            Collision::Push => {
+                domain.min = (domain.min + index as f64 * gap).min(values[index]);
+                domain.max =
+                    (domain.max - (values.len() - 1 - index) as f64 * gap).max(values[index]);
+            }
+            Collision::Swap => {}
+        }
+        domain.numeric(values[index])
+    }
+
+    fn encode(&self, values: Values, previous: &UiValue) -> UiValue {
+        if values.len() == 1 && previous.as_list().is_none() {
+            UiValue::F64(values[0])
+        } else {
+            UiValue::List(values.into_iter().map(UiValue::F64).collect())
+        }
+    }
+
+    fn adjust(&self, previous: &UiValue, index: usize, value: f64) -> Option<(UiValue, usize)> {
+        if !value.is_finite() {
+            return None;
+        }
+        let mut values = self.values(previous);
+        let old_value = *values.get(index)?;
+        let value = self.domain.snap(value);
+        let gap = self.gap();
+        let mut active = index;
+        if matches!(self.collision, Collision::Push) {
+            let lower = self.domain.min + index as f64 * gap;
+            let upper = self.domain.max - (values.len() - 1 - index) as f64 * gap;
+            values[index] = value.clamp(lower.min(upper), upper);
+            for peer in (0..index).rev() {
+                values[peer] = values[peer]
+                    .min(values[peer + 1] - gap)
+                    .max(self.domain.min);
+            }
+            for peer in index + 1..values.len() {
+                values[peer] = values[peer]
+                    .max(values[peer - 1] + gap)
+                    .min(self.domain.max);
+            }
+        } else {
+            if matches!(self.collision, Collision::Swap) {
+                values.remove(index);
+                active = if value > old_value {
+                    values.partition_point(|peer| *peer < value)
+                } else if value < old_value {
+                    values.partition_point(|peer| *peer <= value)
+                } else {
+                    index
+                };
+                values.insert(active, old_value);
+            }
+            let lower = active
+                .checked_sub(1)
+                .map_or(self.domain.min, |peer| values[peer] + gap);
+            let upper = values
+                .get(active + 1)
+                .map_or(self.domain.max, |peer| *peer - gap);
+            if lower > upper && matches!(self.collision, Collision::Swap) {
+                return Some((self.encode(self.values(previous), previous), index));
+            }
+            values[active] = value.clamp(lower.min(upper), upper);
+        }
+        Some((self.encode(values, previous), active))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Split {
+    minimum: [f64; 2],
+    maximum: [Option<f64>; 2],
+    reset: f64,
+    extent: f64,
+    backwards: bool,
+}
+
+impl Split {
+    fn domain(&self, step: f64) -> Domain {
+        let mut domain = Domain {
+            min: 0.0,
+            max: 1.0,
+            step,
+        };
+        if self.extent > 0.0 {
+            let [first_max, second_max] = self.maximum.map(|max| max.unwrap_or(self.extent));
+            domain.min =
+                (self.minimum[0].max(self.extent - second_max) / self.extent).clamp(0.0, 1.0);
+            domain.max =
+                (first_max.min(self.extent - self.minimum[1]) / self.extent).clamp(domain.min, 1.0);
+        }
+        domain
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Scroll {
+    offset: f64,
+    limit: f64,
+    page: f64,
+}
+
+impl Scroll {
+    fn from_viewport(tree: &UiTree, viewport: NodeId, axis: Orientation, rect: Rect) -> Self {
+        let index = axis_index(axis);
+        Self {
+            offset: f64::from(tree.scroll_offset(viewport)[index]),
+            limit: f64::from(tree.scroll_limit(viewport)[index]),
+            page: f64::from(segment(rect, axis)[1]),
+        }
+    }
+
+    fn domain(self, step: f64) -> Domain {
+        Domain {
+            min: self.limit.min(0.0),
+            max: self.limit.max(0.0),
+            step,
+        }
+    }
+
+    fn visible(self) -> f64 {
+        let content = self.page + self.limit.abs();
+        if content > 0.0 {
+            self.page / content
+        } else {
+            1.0
+        }
+    }
+
+    fn overflow(self) -> [bool; 2] {
+        let offset = self.offset.clamp(self.limit.min(0.0), self.limit.max(0.0));
+        [offset != 0.0, offset != self.limit]
+    }
+}
+
+#[derive(Debug)]
+enum Model {
+    Slider(Slider),
+    Split(Split),
+    Bar(Scroll),
+    Area([Scroll; 2]),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    pointer: PointerId,
+    target: NodeId,
+    axis: Orientation,
+    base: f64,
+    grab: f64,
+    point: [f32; 2],
+    pending_capture: Option<NodeId>,
+}
+
+impl Drag {
+    fn capture_target(self) -> NodeId {
+        self.pending_capture.unwrap_or(self.target)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    node: NodeId,
+    axis: Orientation,
+}
+
+#[derive(Clone, Copy)]
+struct TrackGeometry {
+    node: NodeId,
+    start: f64,
+    travel: f64,
+}
+
+impl TrackGeometry {
+    fn coordinate(self, tree: &UiTree, axis: Orientation, point: [f32; 2]) -> Option<f64> {
+        let value = f64::from(tree.layout_point(self.node, point)?[axis_index(axis)]);
+        value.is_finite().then_some(value)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Range {
+    model: Model,
+    axis: Orientation,
+    step: f64,
+    min_thumb: f64,
+    drag: Option<Drag>,
+}
+
+impl Range {
+    pub fn new(kind: ControlKind) -> Self {
+        let (model, axis, step) = match kind {
+            ControlKind::Slider => (
+                Model::Slider(Slider {
+                    domain: Domain {
+                        min: 0.0,
+                        max: 100.0,
+                        step: 1.0,
+                    },
+                    collision: Collision::None,
+                    gap_steps: 0.0,
+                    thumbs: SmallVec::new(),
+                }),
+                Orientation::Horizontal,
+                1.0,
+            ),
+            ControlKind::SplitPane => (
+                Model::Split(Split {
+                    reset: 0.5,
+                    ..Default::default()
+                }),
+                Orientation::Horizontal,
+                0.05,
+            ),
+            ControlKind::ScrollBar => (Model::Bar(Scroll::default()), Orientation::Vertical, 40.0),
+            ControlKind::ScrollArea => (
+                Model::Area([Scroll::default(); 2]),
+                Orientation::Vertical,
+                40.0,
+            ),
+            _ => unreachable!("non-range control kind"),
+        };
+        Self {
+            model,
+            axis,
+            step,
+            min_thumb: 0.0,
+            drag: None,
+        }
+    }
+
+    pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+        let number = |name| scalar(&prop(name));
+        let step = number("step").filter(|value| *value > 0.0);
+        self.min_thumb = number("min-thumb-length").unwrap_or_default().max(0.0);
+        self.axis = match prop("orientation").as_str() {
+            Some("vertical") => Orientation::Vertical,
+            Some("horizontal") => Orientation::Horizontal,
+            _ if matches!(self.model, Model::Bar(_) | Model::Area(_)) => Orientation::Vertical,
+            _ => Orientation::Horizontal,
+        };
+        self.step = match &mut self.model {
+            Model::Slider(slider) => {
+                let min = number("min").unwrap_or(0.0);
+                let max = number("max").unwrap_or(100.0).max(min);
+                let max = if (max - min).is_finite() { max } else { min };
+                let step = step.unwrap_or_else(|| {
+                    if max > min {
+                        ((max - min) * 0.01).max(f64::MIN_POSITIVE)
+                    } else {
+                        1.0
+                    }
+                });
+                slider.domain = Domain { min, max, step };
+                slider.gap_steps = number("min-steps-between-values")
+                    .unwrap_or_default()
+                    .max(0.0)
+                    .floor();
+                slider.collision = match prop("collision").as_str() {
+                    Some("push") => Collision::Push,
+                    Some("swap") => Collision::Swap,
+                    _ => Collision::None,
+                };
+                step
+            }
+            Model::Split(split) => {
+                split.minimum = [number("min-first"), number("min-second")]
+                    .map(|value| value.unwrap_or_default().max(0.0));
+                split.maximum = [number("max-first"), number("max-second")];
+                for (maximum, minimum) in split.maximum.iter_mut().zip(split.minimum) {
+                    *maximum = maximum.map(|value| value.max(minimum));
+                }
+                split.reset = number("reset-ratio").unwrap_or(0.5).clamp(0.0, 1.0);
+                step.unwrap_or(0.05)
+            }
+            Model::Bar(scroll) => {
+                scroll.page = number("viewport-size").unwrap_or_default().max(0.0);
+                scroll.limit = (number("content-size").unwrap_or_default() - scroll.page).max(0.0);
+                step.unwrap_or(40.0)
+            }
+            Model::Area(_) => step.unwrap_or(40.0),
+        };
+    }
+
+    pub fn default_value(&self) -> UiValue {
+        match &self.model {
+            Model::Slider(slider) => slider.encode(slider.values(&UiValue::Null), &UiValue::Null),
+            Model::Split(_) => UiValue::F64(0.5),
+            Model::Bar(_) => UiValue::F64(0.0),
+            Model::Area(_) => UiValue::Null,
+        }
+    }
+
+    pub fn accepts(&self, value: &UiValue) -> bool {
+        match &self.model {
+            Model::Slider(slider) => {
+                let count = slider.thumbs.len().max(1);
+                value.as_list().map_or_else(
+                    || count == 1 && scalar(value).is_some(),
+                    |values| {
+                        values.len() == count && values.iter().all(|value| scalar(value).is_some())
+                    },
+                )
+            }
+            Model::Split(_) | Model::Bar(_) => scalar(value).is_some(),
+            Model::Area(_) => *value == UiValue::Null,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        parts: &[crate::PartBinding],
+        value: &UiValue,
+    ) {
+        let part = |name| {
+            parts
+                .iter()
+                .find(|binding| binding.owner.part == name)
+                .map(|binding| binding.node)
+        };
+        match &mut self.model {
+            Model::Slider(slider) => {
+                for thumb in slider.thumbs.iter().copied().chain(part(FILL)) {
+                    absolute(tree, thumb);
+                }
+            }
+            Model::Split(split) => {
+                let direction = match self.axis {
+                    Orientation::Horizontal => FlexDirection::Row,
+                    Orientation::Vertical => FlexDirection::Column,
+                };
+                if tree
+                    .style(root)
+                    .is_some_and(|style| style.flex_direction != direction)
+                {
+                    let _ = tree.node_mut(root).and_then(|mut node| {
+                        node.edit_style(|style| style.flex_direction = direction)
+                    });
+                }
+                if let Some(handle) = part(HANDLE) {
+                    if tree
+                        .style(handle)
+                        .is_some_and(|style| style.flex_shrink != 0.0)
+                    {
+                        let _ = tree
+                            .node_mut(handle)
+                            .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0));
+                    }
+                    if let (Some(container), Some(handle)) =
+                        (tree.content_bounds(root), tree.bounds(handle))
+                    {
+                        let extent = segment(container, self.axis)[1];
+                        let gap = tree
+                            .style(root)
+                            .map_or(0.0, |style| resolve_length(style.gap, extent));
+                        split.extent = f64::from(
+                            (extent - segment(handle, self.axis)[1] - 2.0 * gap).max(0.0),
+                        );
+                    }
+                }
+                split.backwards = self.axis == Orientation::Horizontal && rtl(tree, root);
+                let ratio = split
+                    .domain(self.step)
+                    .numeric(scalar(value).unwrap_or(0.5))
+                    .value;
+                for (index, (pane, grow)) in [part(FIRST), part(SECOND)]
+                    .into_iter()
+                    .zip([ratio, 1.0 - ratio])
+                    .enumerate()
+                {
+                    if let Some(pane) = pane {
+                        sync_pane(
+                            tree,
+                            pane,
+                            self.axis,
+                            grow as f32,
+                            split.minimum[index],
+                            split.maximum[index],
+                        );
+                    }
+                }
+            }
+            Model::Bar(scroll) => {
+                scroll.offset = scroll
+                    .domain(self.step)
+                    .numeric(scalar(value).unwrap_or_default())
+                    .value;
+                if let Some(thumb) = part(THUMB) {
+                    absolute(tree, thumb);
+                }
+            }
+            Model::Area(scrolls) => {
+                let viewport = part(VIEWPORT);
+                let measured = viewport.and_then(|viewport| {
+                    tree.scroll_viewport_rect(viewport)
+                        .map(|rect| (viewport, rect))
+                });
+                for (index, &axis) in AXES.iter().enumerate() {
+                    scrolls[index] = measured.map_or_else(Scroll::default, |(viewport, rect)| {
+                        Scroll::from_viewport(tree, viewport, axis, rect)
+                    });
+                    if let Some(track) = part(AREA_TRACKS[index]) {
+                        absolute(tree, track);
+                        tree.set_wheel_scroll_target(track, viewport);
+                    }
+                    if let Some(thumb) = part(AREA_THUMBS[index]) {
+                        absolute(tree, thumb);
+                        tree.set_wheel_scroll_target(thumb, viewport);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
+        let root = control.root;
+        let mut projection = self.projection(control, None, self.axis);
+        match &self.model {
+            Model::Bar(scroll) => overflow_attrs(&mut projection, scroll.overflow()),
+            Model::Area(scrolls) => {
+                projection.semantics.orientation = None;
+                overflow_attrs(&mut projection, combined_edges(scrolls));
+            }
+            _ => {}
+        }
+        projector.project(tree, control.spec, root, None, projection);
+
+        match &self.model {
+            Model::Slider(slider) => {
+                let Some(track) = control.part(TRACK) else {
+                    return;
+                };
+                let values = slider.values(control.displayed_value());
+                let reversed = self.reversed(tree, track);
+                let bounds = tree.bounds(track);
+                let visual_fraction = |value| {
+                    let fraction = slider.domain.fraction(value);
+                    if reversed { 1.0 - fraction } else { fraction }
+                };
+                self.project_part(
+                    projector, tree, control, TRACK, track, self.axis, None, None,
+                );
+                if let Some(fill) = control.part(FILL) {
+                    self.project_part(projector, tree, control, FILL, fill, self.axis, None, None);
+                    if let Some(rect) = bounds {
+                        let first = if values.len() == 1 {
+                            slider.domain.min
+                        } else {
+                            values[0]
+                        };
+                        let last = values.last().copied().unwrap_or(first);
+                        place_fill(
+                            tree,
+                            fill,
+                            self.axis,
+                            rect,
+                            [visual_fraction(first), visual_fraction(last)],
+                        );
+                    }
+                }
+                let numeric_values = slider.values(&control.accepted);
+                for (index, thumb) in slider.thumbs.iter().copied().enumerate() {
+                    let numeric = slider.numeric(&numeric_values, index);
+                    self.project_part(
+                        projector,
+                        tree,
+                        control,
+                        THUMB,
+                        thumb,
+                        self.axis,
+                        Some(numeric),
+                        None,
+                    );
+                    if let Some(rect) = bounds {
+                        place_thumb(
+                            tree,
+                            thumb,
+                            self.axis,
+                            rect,
+                            visual_fraction(values[index]),
+                            None,
+                        );
+                    }
+                }
+            }
+            Model::Split(split) => {
+                if let Some(handle) = control.part(HANDLE) {
+                    let value = scalar(&control.accepted).unwrap_or(0.5);
+                    self.project_part(
+                        projector,
+                        tree,
+                        control,
+                        HANDLE,
+                        handle,
+                        self.axis,
+                        Some(split.domain(self.step).numeric(value)),
+                        None,
+                    );
+                }
+            }
+            Model::Bar(scroll) => {
+                self.project_bar(
+                    projector,
+                    tree,
+                    control,
+                    BarParts {
+                        axis: self.axis,
+                        track: TRACK,
+                        thumb: THUMB,
+                    },
+                    *scroll,
+                    scalar(&control.accepted),
+                );
+            }
+            Model::Area(scrolls) => {
+                if let Some(viewport) = control.part(VIEWPORT) {
+                    let mut projection = self.projection(control, Some(viewport), self.axis);
+                    projection.semantics.orientation = None;
+                    overflow_attrs(&mut projection, combined_edges(scrolls));
+                    projector.project(tree, control.spec, viewport, Some(VIEWPORT), projection);
+                }
+                for (index, &axis) in AXES.iter().enumerate() {
+                    self.project_bar(
+                        projector,
+                        tree,
+                        control,
+                        BarParts {
+                            axis,
+                            track: AREA_TRACKS[index],
+                            thumb: AREA_THUMBS[index],
+                        },
+                        scrolls[index],
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    fn reversed(&self, tree: &UiTree, track: NodeId) -> bool {
+        self.axis == Orientation::Vertical || rtl(tree, track)
+    }
+
+    fn projection(
+        &self,
+        control: &ControlState,
+        part: Option<NodeId>,
+        axis: Orientation,
+    ) -> Projection {
+        let mut projection = Projection {
+            pseudo: control.projected_state(),
+            active: self.drag.is_some_and(|drag| {
+                drag.pending_capture.is_none() && part.is_none_or(|part| part == drag.target)
+            }),
+            ..Default::default()
+        };
+        projection.semantics.orientation = Some(axis);
+        projection
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_part(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+        role: PartId,
+        part: NodeId,
+        axis: Orientation,
+        numeric: Option<SemanticsNumeric>,
+        scroll: Option<Scroll>,
+    ) {
+        let mut projection = self.projection(control, Some(part), axis);
+        let is_handle = matches!(role, THUMB | HANDLE) || AREA_THUMBS.contains(&role);
+        let adjustable =
+            control.writable() && numeric.is_some_and(|numeric| numeric.min < numeric.max);
+        projection.semantics.numeric = numeric;
+        if adjustable {
+            projection.semantics.actions = NUMERIC_ACTIONS;
+        }
+        let keys = match &self.model {
+            Model::Slider(_) => {
+                ControlKeys::HORIZONTAL
+                    | ControlKeys::VERTICAL
+                    | ControlKeys::EDGES
+                    | ControlKeys::PAGE
+            }
+            Model::Split(_) => {
+                projection.semantics.orientation = Some(AXES[1 - axis_index(axis)]);
+                projection.semantics.controls.extend(control.part(FIRST));
+                keys_for_axis(axis) | ControlKeys::EDGES
+            }
+            Model::Bar(_) | Model::Area(_) => {
+                projection.semantics.controls.extend(control.part(VIEWPORT));
+                keys_for_axis(axis) | ControlKeys::EDGES | ControlKeys::PAGE | ControlKeys::SPACE
+            }
+        };
+        if let Some(scroll) = scroll {
+            overflow_attrs(&mut projection, scroll.overflow());
+        }
+        if is_handle {
+            let focusable = match &self.model {
+                Model::Slider(slider) => slider.domain.min < slider.domain.max,
+                _ => numeric.is_some_and(|numeric| numeric.min < numeric.max),
+            };
+            let focus = if focusable {
+                FocusMode::All
+            } else {
+                FocusMode::None
+            };
+            set_focus_mode(tree, part, focus);
+            tree.set_control_activation(part, focus != FocusMode::None);
+            tree.set_control_keys(
+                part,
+                if adjustable {
+                    keys
+                } else {
+                    ControlKeys::empty()
+                },
+            );
+        }
+        tree.set_touch_drag(
+            part,
+            control.writable() && (adjustable || role == TRACK || AREA_TRACKS.contains(&role)),
+        );
+        projector.project(tree, control.spec, part, Some(role), projection);
+    }
+
+    fn project_bar(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+        parts: BarParts,
+        scroll: Scroll,
+        accepted: Option<f64>,
+    ) {
+        let axis = parts.axis;
+        let track = control.part(parts.track);
+        let thumb = control.part(parts.thumb);
+        let area = matches!(self.model, Model::Area(_));
+        let visible = scroll.limit != 0.0 && (track.is_some() || thumb.is_some());
+        if let Some(track) = track {
+            if area {
+                tree.set_control_hidden(track, !visible);
+            }
+            self.project_part(
+                projector,
+                tree,
+                control,
+                parts.track,
+                track,
+                axis,
+                None,
+                Some(scroll),
+            );
+        }
+        if let Some(thumb) = thumb {
+            if area {
+                tree.set_control_hidden(thumb, !visible);
+            }
+            let numeric = scroll
+                .domain(self.step)
+                .numeric(accepted.unwrap_or(scroll.offset));
+            self.project_part(
+                projector,
+                tree,
+                control,
+                parts.thumb,
+                thumb,
+                axis,
+                Some(numeric),
+                Some(scroll),
+            );
+        }
+
+        let bounds = if area {
+            let bar = track.or(thumb);
+            bar.and_then(|bar| area_track_bounds(tree, control.part(VIEWPORT)?, bar, axis))
+        } else {
+            track.and_then(|track| tree.bounds(track))
+        };
+        if let Some(rect) = bounds {
+            if let Some(track) = track.filter(|_| area && visible) {
+                set_bounds(tree, track, rect);
+            }
+            if let Some(thumb) = thumb.filter(|_| !area || visible) {
+                let fraction = scroll.domain(self.step).fraction(scroll.offset);
+                place_thumb(
+                    tree,
+                    thumb,
+                    axis,
+                    rect,
+                    fraction,
+                    Some((scroll.visible(), self.min_thumb)),
+                );
+            }
+        }
+    }
+
+    fn target(&self, control: &ControlState, node: NodeId) -> Option<Target> {
+        let axis = match &self.model {
+            Model::Slider(slider) if slider.thumbs.contains(&node) => self.axis,
+            Model::Split(_) if control.part(HANDLE) == Some(node) => self.axis,
+            Model::Bar(_) if control.part(THUMB) == Some(node) => self.axis,
+            Model::Area(_) => {
+                AXES[AREA_THUMBS
+                    .iter()
+                    .position(|&part| control.part(part) == Some(node))?]
+            }
+            _ => return None,
+        };
+        Some(Target { node, axis })
+    }
+
+    fn track(&self, control: &ControlState, target: Target) -> Option<NodeId> {
+        match &self.model {
+            Model::Slider(_) | Model::Bar(_) => control.part(TRACK),
+            Model::Split(_) => Some(control.root),
+            Model::Area(_) => control
+                .part(AREA_TRACKS[axis_index(target.axis)])
+                .or(Some(target.node)),
+        }
+    }
+
+    fn pick(
+        &self,
+        tree: &UiTree,
+        control: &ControlState,
+        hit: NodeId,
+        point: [f32; 2],
+    ) -> Option<Target> {
+        if let Some(target) = self.target(control, hit) {
+            return Some(target);
+        }
+        match &self.model {
+            Model::Slider(slider) if control.part(TRACK) == Some(hit) => {
+                let axis = self.axis;
+                let coordinate = tree.layout_point(hit, point)?[axis_index(axis)];
+                let node = slider
+                    .thumbs
+                    .iter()
+                    .copied()
+                    .filter_map(|thumb| {
+                        let [start, length] = segment(tree.bounds(thumb)?, axis);
+                        Some((thumb, (start + length * 0.5 - coordinate).abs()))
+                    })
+                    .min_by(|left, right| left.1.total_cmp(&right.1))?
+                    .0;
+                Some(Target { node, axis })
+            }
+            Model::Bar(_) if control.part(TRACK) == Some(hit) => Some(Target {
+                node: control.part(THUMB)?,
+                axis: self.axis,
+            }),
+            Model::Area(_) => {
+                let index = AREA_TRACKS
+                    .iter()
+                    .position(|&part| control.part(part) == Some(hit))?;
+                Some(Target {
+                    node: control.part(AREA_THUMBS[index])?,
+                    axis: AXES[index],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn geometry(
+        &self,
+        tree: &UiTree,
+        control: &ControlState,
+        target: Target,
+    ) -> Option<TrackGeometry> {
+        let node = self.track(control, target)?;
+        let (start, travel) = match &self.model {
+            Model::Split(split) => (0.0, split.extent),
+            Model::Area(_) if node == target.node => {
+                let track = area_track_bounds(tree, control.part(VIEWPORT)?, node, target.axis)?;
+                thumb_travel(tree, target, track)?
+            }
+            _ => thumb_travel(tree, target, tree.bounds(node)?)?,
+        };
+        (travel > 0.0).then_some(TrackGeometry {
+            node,
+            start,
+            travel,
+        })
+    }
+
+    fn numeric(&self, target: Target, value: &UiValue) -> Option<SemanticsNumeric> {
+        Some(match &self.model {
+            Model::Slider(slider) => {
+                let index = slider
+                    .thumbs
+                    .iter()
+                    .position(|&thumb| thumb == target.node)?;
+                slider.numeric(&slider.values(value), index)
+            }
+            Model::Split(split) => split
+                .domain(self.step)
+                .numeric(scalar(value).unwrap_or(0.5)),
+            Model::Bar(scroll) => scroll
+                .domain(self.step)
+                .numeric(scalar(value).unwrap_or_default()),
+            Model::Area(scrolls) => {
+                let scroll = scrolls[axis_index(target.axis)];
+                scroll.domain(self.step).numeric(scroll.offset)
+            }
+        })
+    }
+
+    fn adjust(
+        &self,
+        control: &ControlState,
+        target: Target,
+        value: f64,
+    ) -> Option<(NodeId, UiValue)> {
+        let previous = control.displayed_value();
+        if let Model::Slider(slider) = &self.model {
+            let index = slider
+                .thumbs
+                .iter()
+                .position(|&thumb| thumb == target.node)?;
+            let (next, active) = slider.adjust(previous, index, value)?;
+            return Some((slider.thumbs[active], next));
+        }
+        let numeric = self.numeric(target, previous)?;
+        (!value.is_nan()).then(|| {
+            (
+                target.node,
+                UiValue::F64(value.clamp(numeric.min, numeric.max)),
+            )
+        })
+    }
+
+    fn pointer_value(
+        &self,
+        tree: &UiTree,
+        control: &ControlState,
+        drag: Drag,
+        point: [f32; 2],
+    ) -> Option<(NodeId, UiValue)> {
+        let target = Target {
+            node: drag.target,
+            axis: drag.axis,
+        };
+        let geometry = self.geometry(tree, control, target)?;
+        let coordinate = geometry.coordinate(tree, target.axis, point)?;
+        let fraction = (coordinate - drag.grab - geometry.start) / geometry.travel;
+        let value = match &self.model {
+            Model::Slider(slider) => slider.domain.at(if self.reversed(tree, geometry.node) {
+                1.0 - fraction
+            } else {
+                fraction
+            }),
+            Model::Split(split) => drag.base + if split.backwards { -fraction } else { fraction },
+            Model::Bar(scroll) => scroll.domain(self.step).at(fraction),
+            Model::Area(scrolls) => scrolls[axis_index(target.axis)]
+                .domain(self.step)
+                .at(fraction),
+        };
+        self.adjust(control, target, value)
+    }
+
+    fn key_value(
+        &self,
+        tree: &UiTree,
+        control: &ControlState,
+        target: Target,
+        key: &KeyCode,
+        shift: bool,
+    ) -> Option<(NodeId, UiValue)> {
+        use KeyCode::{Arrow, End, Home, PageDown, PageUp};
+        use NavDirection::{Down, Left, Right, Up};
+        let numeric = self.numeric(target, control.displayed_value())?;
+        let scroll = match &self.model {
+            Model::Bar(scroll) => Some(*scroll),
+            Model::Area(scrolls) => Some(scrolls[axis_index(target.axis)]),
+            _ => None,
+        };
+        if let Some(scroll) = scroll
+            && let Some(value) =
+                key.scroll_page_offset(numeric.value, scroll.limit, scroll.page, shift)
+        {
+            return self.adjust(control, target, value);
+        }
+        let sign = match (&self.model, key) {
+            (_, Home) => return self.adjust(control, target, numeric.min),
+            (_, End) => return self.adjust(control, target, numeric.max),
+            (Model::Slider(_), Arrow(Up)) => 1.0,
+            (Model::Slider(_), Arrow(Down)) => -1.0,
+            (Model::Slider(_), Arrow(Right | Left)) => {
+                let reversed =
+                    target.axis == Orientation::Horizontal && rtl(tree, control.part(TRACK)?);
+                if matches!(key, Arrow(Right)) != reversed {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            (Model::Slider(_), PageUp) => 10.0,
+            (Model::Slider(_), PageDown) => -10.0,
+            (Model::Split(split), Arrow(direction)) => {
+                let sign = axis_arrow(target.axis, *direction)?;
+                if split.backwards { -sign } else { sign }
+            }
+            (Model::Bar(_) | Model::Area(_), Arrow(direction)) => {
+                axis_arrow(target.axis, *direction)?
+            }
+            _ => return None,
+        };
+        self.adjust(control, target, numeric.value + numeric.step * sign)
+    }
+
+    pub fn semantic(
+        &self,
+        control: &ControlState,
+        target: NodeId,
+        request: SemanticActionRequest,
+    ) -> Option<UiValue> {
+        let target = self.target(control, target)?;
+        let numeric = self.numeric(target, &control.accepted)?;
+        let value = match (request.action, request.numeric) {
+            (A::INCREMENT | A::DECREMENT, Some(value)) if value.is_finite() => value,
+            _ => numeric.action_value(request.action, request.numeric)?,
+        };
+        self.adjust(control, target, value).map(|(_, value)| value)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BarParts {
+    axis: Orientation,
+    track: PartId,
+    thumb: PartId,
+}
+
+fn keys_for_axis(axis: Orientation) -> ControlKeys {
+    match axis {
+        Orientation::Horizontal => ControlKeys::HORIZONTAL,
+        Orientation::Vertical => ControlKeys::VERTICAL,
+    }
+}
+
+fn axis_arrow(axis: Orientation, direction: NavDirection) -> Option<f64> {
+    match (axis, direction) {
+        (Orientation::Horizontal, NavDirection::Right)
+        | (Orientation::Vertical, NavDirection::Down) => Some(1.0),
+        (Orientation::Horizontal, NavDirection::Left)
+        | (Orientation::Vertical, NavDirection::Up) => Some(-1.0),
+        _ => None,
+    }
+}
+
+fn thumb_travel(tree: &UiTree, target: Target, track: Rect) -> Option<(f64, f64)> {
+    let [start, extent] = segment(track, target.axis);
+    let [_, length] = segment(tree.bounds(target.node)?, target.axis);
+    Some((
+        f64::from(start) + f64::from(length) * 0.5,
+        f64::from(extent - length),
+    ))
+}
+
+fn overflow_attrs(projection: &mut Projection, [start, end]: [bool; 2]) {
+    if start {
+        projection.attr("data-overflow-start", "true");
+    }
+    if end {
+        projection.attr("data-overflow-end", "true");
+    }
+}
+
+fn combined_edges(scrolls: &[Scroll; 2]) -> [bool; 2] {
+    let [horizontal, vertical] = scrolls.map(Scroll::overflow);
+    [horizontal[0] || vertical[0], horizontal[1] || vertical[1]]
+}
+
+fn absolute(tree: &mut UiTree, node: NodeId) {
+    if tree
+        .style(node)
+        .is_some_and(|style| style.position != Position::Absolute)
+    {
+        let _ = tree
+            .node_mut(node)
+            .and_then(|mut node| node.edit_style(|style| style.position = Position::Absolute));
+    }
+}
+
+fn set_focus_mode(tree: &mut UiTree, node: NodeId, focus: FocusMode) {
+    if tree.focus_mode(node) != focus {
+        let _ = tree
+            .node_mut(node)
+            .and_then(|mut node| node.edit_style(|style| style.focus_mode = focus));
+    }
+}
+
+fn resolve_length(length: Length, extent: f32) -> f32 {
+    match length {
+        Length::Px(value) => value,
+        Length::Percent(value) => extent * (value / 100.0),
+        _ => 0.0,
+    }
+}
+
+fn sync_pane(
+    tree: &mut UiTree,
+    node: NodeId,
+    axis: Orientation,
+    grow: f32,
+    minimum: f64,
+    maximum: Option<f64>,
+) {
+    let axis_fields = |style: &fret_core::NodeStyle| match axis {
+        Orientation::Horizontal => [style.min_width, style.max_width],
+        Orientation::Vertical => [style.min_height, style.max_height],
+    };
+    let minimum = Length::Px(minimum.min(f64::from(f32::MAX)) as f32);
+    let maximum = maximum.map_or(Length::Auto, |value| {
+        Length::Px(value.min(f64::from(f32::MAX)) as f32)
+    });
+    let zero = Length::Px(0.0);
+    let grow = grow * 2.0;
+    if tree.style(node).is_some_and(|style| {
+        style.flex_basis != zero
+            || style.flex_grow != grow
+            || axis_fields(&style) != [minimum, maximum]
+    }) {
+        let _ = tree.node_mut(node).and_then(|mut node| {
+            node.edit_style(|style| {
+                style.flex_basis = zero;
+                style.flex_grow = grow;
+                match axis {
+                    Orientation::Horizontal => {
+                        style.min_width = minimum;
+                        style.max_width = maximum;
+                    }
+                    Orientation::Vertical => {
+                        style.min_height = minimum;
+                        style.max_height = maximum;
+                    }
+                }
+            })
+        });
+    }
+}
+
+fn area_track_bounds(
+    tree: &UiTree,
+    viewport: NodeId,
+    bar: NodeId,
+    axis: Orientation,
+) -> Option<Rect> {
+    let parent = tree.parent(viewport)?;
+    let origin = tree.bounds(parent)?;
+    let affine = tree.parent_affine(viewport, Some(parent))?;
+    let viewport = affine
+        .bounds(tree.scroll_viewport_rect(viewport)?)
+        .translated([origin.x, origin.y]);
+    let cross = AXES[1 - axis_index(axis)];
+    let [start, extent] = segment(viewport, cross);
+    let style = tree.style(bar)?;
+    let length = if cross == Orientation::Horizontal {
+        style.width
+    } else {
+        style.height
+    };
+    let measured = tree.bounds(bar).map_or(0.0, |rect| segment(rect, cross)[1]);
+    let thickness = match length {
+        Length::Px(_) | Length::Percent(_) => resolve_length(length, extent),
+        _ => measured,
+    }
+    .clamp(0.0, extent.max(0.0));
+    Some(with_segment(
+        viewport,
+        cross,
+        start + extent - thickness,
+        thickness,
+    ))
+}
+
+fn place_thumb(
+    tree: &mut UiTree,
+    thumb: NodeId,
+    axis: Orientation,
+    track: Rect,
+    fraction: f64,
+    visible: Option<(f64, f64)>,
+) {
+    let [start, extent] = segment(track, axis);
+    let Some(mut rect) = tree.bounds(thumb) else {
+        return;
+    };
+    let length = visible.map_or_else(
+        || segment(rect, axis)[1],
+        |(visible, minimum)| {
+            (f64::from(extent) * visible)
+                .max(minimum)
+                .min(f64::from(extent)) as f32
+        },
+    );
+    let cross = AXES[1 - axis_index(axis)];
+    let [cross_start, cross_extent] = segment(track, cross);
+    let mut width = segment(rect, cross)[1];
+    if width <= 0.0
+        && let Some(style) = tree.style(thumb)
+    {
+        let authored = if cross == Orientation::Horizontal {
+            style.width
+        } else {
+            style.height
+        };
+        width = match authored {
+            Length::Px(_) | Length::Percent(_) => resolve_length(authored, cross_extent),
+            _ => cross_extent,
+        };
+    }
+    rect = with_segment(
+        rect,
+        cross,
+        cross_start + (cross_extent - width) * 0.5,
+        width,
+    );
+    let start = start + (extent - length).max(0.0) * fraction as f32;
+    set_bounds(tree, thumb, with_segment(rect, axis, start, length));
+}
+
+fn place_fill(
+    tree: &mut UiTree,
+    fill: NodeId,
+    axis: Orientation,
+    track: Rect,
+    [first, last]: [f64; 2],
+) {
+    let [start, extent] = segment(track, axis);
+    let origin = start + extent * first.min(last) as f32;
+    let width = extent * (last - first).abs() as f32;
+    set_bounds(tree, fill, with_segment(track, axis, origin, width));
+}
+
+fn set_bounds(tree: &mut UiTree, node: NodeId, rect: Rect) {
+    let _ = tree
+        .node_mut(node)
+        .and_then(|mut node| node.set_bounds(rect));
+}
+
+impl BaseRuntime {
+    pub(super) fn sync_range_parts(&mut self, tree: &UiTree, id: ControlId) {
+        let control = &mut self.controls[id];
+        let Behavior::Range(range) = &mut control.behavior else {
+            return;
+        };
+        if let Model::Slider(slider) = &mut range.model {
+            slider.thumbs.clear();
+            slider.thumbs.extend(
+                control
+                    .parts
+                    .iter()
+                    .filter(|binding| binding.owner.part == THUMB)
+                    .map(|binding| binding.node),
+            );
+            slider
+                .thumbs
+                .sort_by_cached_key(|&node| authored_order(tree, control.root, node));
+        }
+    }
+
+    pub(super) fn sync_range(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &mut self.controls[id];
+        let Behavior::Range(range) = &mut control.behavior else {
+            return;
+        };
+        let value = control
+            .draft
+            .as_ref()
+            .filter(|draft| draft.phase != crate::DraftPhase::AwaitingReceipt)
+            .map_or(&control.accepted, |draft| &draft.value);
+        range.sync(tree, control.root, &control.parts, value);
+    }
+
+    /// Synchronizes the range parts after the presenter lays out or scrolls the surface.
+    pub fn sync_range_layout(&mut self, tree: &mut UiTree) {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return;
+        }
+        let mut ranges: SmallVec<[_; 8]> = self.ranges.iter().copied().collect();
+        ranges.sort_unstable();
+        tree.with_layout_feedback(|tree| {
+            for id in ranges {
+                self.project(tree, id);
+            }
+        });
+    }
+
+    pub(super) fn route_range(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let consumed = match *input.event {
+            InputEvent::PointerDown {
+                id,
+                point,
+                button: PointerButton::Primary,
+            } => self.begin_range_drag(input, id, point),
+            InputEvent::PointerMove { id, point, .. } if self.range_drags.contains_key(&id) => {
+                if self.captured_range_target(input.tree, id).is_some() {
+                    self.move_range_drag(input, id, point, true);
+                } else {
+                    self.finish_range_drag(input, id, false);
+                }
+                true
+            }
+            InputEvent::PointerUp {
+                id,
+                point,
+                button: PointerButton::Primary,
+            } if self.range_drags.contains_key(&id) => {
+                let release = self.range_drag(id).is_some_and(|drag| {
+                    input.target == Some(drag.capture_target())
+                        && input.capture_before.is_some_and(|capture| {
+                            capture.target == drag.capture_target()
+                                && capture.button == PointerButton::Primary
+                        })
+                });
+                if release {
+                    self.move_range_drag(input, id, point, false);
+                }
+                self.finish_range_drag(input, id, release);
+                true
+            }
+            InputEvent::PointerCancel { id } if self.range_drags.contains_key(&id) => {
+                self.finish_range_drag(input, id, false);
+                true
+            }
+            InputEvent::DoubleTap { .. } => self.reset_split(input),
+            InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. } => {
+                self.sync_scrolled_areas(input);
+                false
+            }
+            _ if !input.composing => self.route_range_key(input),
+            _ => false,
+        };
+        let interrupted: SmallVec<[_; 2]> = self
+            .range_drags
+            .keys()
+            .copied()
+            .filter(|&pointer| self.captured_range_target(input.tree, pointer).is_none())
+            .collect();
+        for pointer in interrupted {
+            self.finish_range_drag(input, pointer, false);
+        }
+        consumed
+    }
+
+    fn sync_scrolled_areas(&mut self, input: &mut RoutedInput<'_>) {
+        let mut ancestor = input.target;
+        while let Some(node) = ancestor {
+            if let Some(id) = self.control(node)
+                && matches!(&self.controls[id].behavior, Behavior::Range(range) if matches!(range.model, Model::Area(_)))
+            {
+                self.project(input.tree, id);
+            }
+            ancestor = input.tree.parent(node);
+        }
+    }
+
+    fn begin_range_drag(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        pointer: PointerId,
+        point: [f32; 2],
+    ) -> bool {
+        if self.range_drags.contains_key(&pointer) {
+            return false;
+        }
+        let Some((id, hit)) = input.target.and_then(|node| self.target(input.tree, node)) else {
+            return false;
+        };
+        let control = &self.controls[id];
+        let Behavior::Range(range) = &control.behavior else {
+            return false;
+        };
+        let Some(target) = range.pick(input.tree, control, hit, point) else {
+            return false;
+        };
+        let Some(numeric) = range.numeric(target, control.displayed_value()) else {
+            return false;
+        };
+        let area = matches!(range.model, Model::Area(_));
+        let split = matches!(range.model, Model::Split(_));
+        if range.drag.is_some()
+            || control.draft.is_some()
+            || numeric.min >= numeric.max
+            || !control.writable()
+            || control.port.is_secret(input.store)
+            || !input.tree.can_interact_for_seat(
+                input.surface,
+                SeatId::PRIMARY,
+                target.node,
+                Interaction::Edit,
+            )
+        {
+            return false;
+        }
+        let Some(geometry) = range.geometry(input.tree, control, target) else {
+            return false;
+        };
+        let Some(coordinate) = geometry.coordinate(input.tree, target.axis, point) else {
+            return false;
+        };
+        let grab = if split {
+            coordinate
+        } else if hit == target.node {
+            let fraction = if let Model::Slider(slider) = &range.model {
+                let fraction = slider.domain.fraction(numeric.value);
+                if range.reversed(input.tree, geometry.node) {
+                    1.0 - fraction
+                } else {
+                    fraction
+                }
+            } else {
+                (numeric.value - numeric.min) / (numeric.max - numeric.min)
+            };
+            coordinate - geometry.start - geometry.travel * fraction
+        } else {
+            0.0
+        };
+        let reset = match &range.model {
+            Model::Split(split) if input.tree.pointer_press_count(pointer) == Some(2) => {
+                Some(split.reset)
+            }
+            _ => None,
+        };
+        if let Some(value) =
+            reset.and_then(|value| range.adjust(control, target, value).map(|(_, value)| value))
+        {
+            return self
+                .edit_range(input, id, target, value, pointer.source())
+                .is_some();
+        }
+        let pending_capture = if split {
+            let Some(capture) = input.tree.pointer_capture(pointer) else {
+                return false;
+            };
+            Some(capture.target)
+        } else {
+            if !self.claim_range_edit(input, pointer, target.node, area) {
+                return false;
+            }
+            None
+        };
+        let Behavior::Range(range) = &mut self.controls[id].behavior else {
+            return false;
+        };
+        range.drag = Some(Drag {
+            pointer,
+            target: target.node,
+            axis: target.axis,
+            base: numeric.value,
+            grab,
+            point,
+            pending_capture,
+        });
+        self.range_drags.insert(pointer, id);
+        let _ = input
+            .tree
+            .set_focus_for_seat(input.surface, SeatId::PRIMARY, target.node);
+        if hit != target.node {
+            self.preview_range_drag(input, id, point, true);
+        } else {
+            self.project(input.tree, id);
+        }
+        true
+    }
+
+    fn claim_range_edit(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        pointer: PointerId,
+        target: NodeId,
+        area: bool,
+    ) -> bool {
+        if !input.tree.capture_controller_edit_pointer(PointerCapture {
+            id: pointer,
+            button: PointerButton::Primary,
+            target,
+            pointer_lock: false,
+            cancel_on_escape: true,
+        }) {
+            return false;
+        }
+        if area
+            || self
+                .handle(
+                    input.tree,
+                    input.store,
+                    input.surface,
+                    ControlInput {
+                        target,
+                        source: pointer.source(),
+                        seat: SeatId::PRIMARY,
+                        event: ControlEvent::Begin,
+                    },
+                )
+                .is_some()
+        {
+            return true;
+        }
+        let _ = input.tree.release_pointer_capture(pointer, target);
+        false
+    }
+
+    fn range_drag(&self, pointer: PointerId) -> Option<Drag> {
+        let id = *self.range_drags.get(&pointer)?;
+        let Behavior::Range(range) = &self.controls.get(id)?.behavior else {
+            return None;
+        };
+        range.drag.filter(|drag| drag.pointer == pointer)
+    }
+
+    pub(super) fn captured_range_target(
+        &self,
+        tree: &UiTree,
+        pointer: PointerId,
+    ) -> Option<NodeId> {
+        let drag = self.range_drag(pointer)?;
+        let capture = tree.pointer_capture(pointer)?;
+        (capture.target == drag.capture_target() && capture.button == PointerButton::Primary)
+            .then_some(drag.target)
+    }
+
+    fn move_range_drag(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        pointer: PointerId,
+        point: [f32; 2],
+        captured: bool,
+    ) {
+        let Some(mut drag) = self.range_drag(pointer).filter(|drag| drag.point != point) else {
+            return;
+        };
+        let id = self.range_drags[&pointer];
+        if drag.pending_capture.is_some() {
+            let distance = (point[0] - drag.point[0]).hypot(point[1] - drag.point[1]);
+            if !captured
+                || distance <= input.tree.gesture_slop(pointer)
+                || !self.claim_range_edit(input, pointer, drag.target, false)
+            {
+                return;
+            }
+            if let Behavior::Range(range) = &mut self.controls[id].behavior {
+                drag.pending_capture = None;
+                range.drag = Some(drag);
+            }
+        }
+        self.preview_range_drag(input, id, point, captured);
+    }
+
+    fn preview_range_drag(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        point: [f32; 2],
+        captured: bool,
+    ) {
+        let control = &self.controls[id];
+        let Behavior::Range(range) = &control.behavior else {
+            return;
+        };
+        let Some(mut drag) = range.drag else { return };
+        let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
+            return;
+        };
+        let area = matches!(range.model, Model::Area(_));
+        if next != drag.target {
+            let eligible = input.tree.can_interact_for_seat(
+                input.surface,
+                SeatId::PRIMARY,
+                next,
+                Interaction::Edit,
+            );
+            if !eligible || captured && !input.tree.transfer_pointer_capture(drag.pointer, next) {
+                return;
+            }
+            let _ = input
+                .tree
+                .set_focus_for_seat(input.surface, SeatId::PRIMARY, next);
+            if let Some(draft) = self.controls[id].draft.as_mut() {
+                draft.target = next;
+            }
+            drag.target = next;
+        }
+        if let Behavior::Range(range) = &mut self.controls[id].behavior {
+            drag.point = point;
+            range.drag = Some(drag);
+        }
+        if area {
+            let target = Target {
+                node: drag.target,
+                axis: drag.axis,
+            };
+            self.write_area_scroll(input.tree, id, target, &value);
+            self.project(input.tree, id);
+        } else {
+            self.handle(
+                input.tree,
+                input.store,
+                input.surface,
+                ControlInput {
+                    target: drag.target,
+                    source: drag.pointer.source(),
+                    seat: SeatId::PRIMARY,
+                    event: ControlEvent::Preview(value),
+                },
+            );
+        }
+    }
+
+    fn finish_range_drag(&mut self, input: &mut RoutedInput<'_>, pointer: PointerId, submit: bool) {
+        let Some(&id) = self.range_drags.get(&pointer) else {
+            return;
+        };
+        if !submit || self.controls[id].port.is_secret(input.store) {
+            self.cancel_range_drag(input.tree, id);
+            self.cancel(input.tree, input.store, id, false);
+        } else {
+            self.take_range_drag(input.tree, id);
+            if self.controls[id].draft.is_some()
+                && self.submit(input.tree, input.store, id).is_none()
+            {
+                self.cancel(input.tree, input.store, id, false);
+            }
+        }
+        self.project(input.tree, id);
+    }
+
+    fn take_range_drag(&mut self, tree: &mut UiTree, id: ControlId) -> Option<Drag> {
+        let Behavior::Range(range) = &mut self.controls.get_mut(id)?.behavior else {
+            return None;
+        };
+        let drag = range.drag.take()?;
+        self.range_drags.remove(&drag.pointer);
+        let _ = tree.release_pointer_capture(drag.pointer, drag.capture_target());
+        Some(drag)
+    }
+
+    pub(super) fn cancel_range_drag(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(drag) = self.take_range_drag(tree, id) {
+            let target = Target {
+                node: drag.target,
+                axis: drag.axis,
+            };
+            self.write_area_scroll(tree, id, target, &UiValue::F64(drag.base));
+        }
+    }
+
+    fn write_area_scroll(
+        &self,
+        tree: &mut UiTree,
+        id: ControlId,
+        target: Target,
+        value: &UiValue,
+    ) -> bool {
+        let control = &self.controls[id];
+        if !matches!(&control.behavior, Behavior::Range(range) if matches!(range.model, Model::Area(_)))
+        {
+            return false;
+        }
+        let (Some(viewport), Some(value)) = (control.part(VIEWPORT), scalar(value)) else {
+            return false;
+        };
+        let mut offset = tree.scroll_offset(viewport);
+        offset[axis_index(target.axis)] = value as f32;
+        let _ = tree.set_scroll_offset(viewport, offset);
+        true
+    }
+
+    fn edit_range(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        target: Target,
+        value: UiValue,
+        source: ChangeSource,
+    ) -> Option<EditKey> {
+        self.commit_range(
+            input.tree,
+            input.store,
+            input.surface,
+            id,
+            target,
+            input.event.seat(),
+            source,
+            value,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_range(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        id: ControlId,
+        target: Target,
+        seat: SeatId,
+        source: ChangeSource,
+        value: UiValue,
+    ) -> Option<EditKey> {
+        let control = self.controls.get(id)?;
+        let Behavior::Range(range) = &control.behavior else {
+            return None;
+        };
+        if range.drag.is_some()
+            || !tree.can_interact_for_seat(surface, seat, target.node, Interaction::Edit)
+        {
+            return None;
+        }
+        if self.write_area_scroll(tree, id, target, &value) {
+            let key = EditKey {
+                control: id,
+                generation: control.generation,
+                seat,
+                tx: TransactionId::allocate().0,
+            };
+            self.project(tree, id);
+            return Some(key);
+        }
+        self.handle(
+            tree,
+            store,
+            surface,
+            ControlInput {
+                target: target.node,
+                source,
+                seat,
+                event: ControlEvent::Commit(value),
+            },
+        )
+    }
+
+    fn route_range_key(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let (Some(node), Some(key)) = (input.tree.input_control_key(), input.key()) else {
+            return false;
+        };
+        let Some((id, _)) = self.target(input.tree, node) else {
+            return false;
+        };
+        let control = &self.controls[id];
+        let Behavior::Range(range) = &control.behavior else {
+            return false;
+        };
+        let Some(target) = range.target(control, node) else {
+            return false;
+        };
+        let shift =
+            matches!(input.event, InputEvent::KeyDown { stroke, .. } if stroke.modifiers.shift);
+        let Some((next, value)) = range.key_value(input.tree, control, target, &key, shift) else {
+            return false;
+        };
+        let committed = self
+            .edit_range(input, id, target, value, input.source())
+            .is_some();
+        if committed && next != node {
+            let _ = input
+                .tree
+                .set_focus_for_seat(input.surface, input.event.seat(), next);
+        }
+        committed
+    }
+
+    fn reset_split(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let Some((id, node)) = input.target.and_then(|node| self.target(input.tree, node)) else {
+            return false;
+        };
+        let control = &self.controls[id];
+        let Behavior::Range(range) = &control.behavior else {
+            return false;
+        };
+        let Model::Split(split) = &range.model else {
+            return false;
+        };
+        let Some(target) = range.target(control, node) else {
+            return false;
+        };
+        let Some((_, value)) = range.adjust(control, target, split.reset) else {
+            return false;
+        };
+        self.edit_range(input, id, target, value, input.source())
+            .is_some()
+    }
+
+    pub(super) fn semantic_range(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        seat: SeatId,
+        request: SemanticActionRequest,
+    ) -> Option<EditKey> {
+        if !self.owns(tree, store) {
+            return None;
+        }
+        let (id, _) = self.target(tree, request.target)?;
+        self.sync_range(tree, id);
+        let control = &self.controls[id];
+        let Behavior::Range(range) = &control.behavior else {
+            return None;
+        };
+        let target = range.target(control, request.target)?;
+        let value = range.semantic(control, target.node, request)?;
+        self.commit_range(
+            tree,
+            store,
+            surface,
+            id,
+            target,
+            seat,
+            ChangeSource::Programmatic,
+            value,
+        )
+    }
+}
+
+fn axis_index(axis: Orientation) -> usize {
+    usize::from(axis == Orientation::Vertical)
+}
+
+fn segment(rect: Rect, axis: Orientation) -> [f32; 2] {
+    match axis {
+        Orientation::Horizontal => [rect.x, rect.width],
+        Orientation::Vertical => [rect.y, rect.height],
+    }
+}
+
+fn with_segment(rect: Rect, axis: Orientation, origin: f32, length: f32) -> Rect {
+    match axis {
+        Orientation::Horizontal => Rect::new(origin, rect.y, length, rect.height),
+        Orientation::Vertical => Rect::new(rect.x, origin, rect.width, length),
+    }
+}

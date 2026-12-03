@@ -1,0 +1,737 @@
+use fret_core::{
+    ChangeSource, FocusMode, InputEvent, KeyCode, NodeId, NodeKind, PseudoState as P, SeatId,
+    UiTree,
+    behaviors::Interaction,
+    input::ControlKeys,
+    semantics::{SemanticsFlags, SemanticsRole as Role},
+};
+use fret_data::{
+    DataStore, SandboxTags, UiValue,
+    schema::{PropSpec, PropType},
+};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use super::{BaseRuntime, authored_order, input::RoutedInput};
+use crate::{
+    ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec, ControlState, EditKey,
+    PartCardinality as Count, PartId, WriteIssue, WriteRejection,
+    controls::Behavior,
+    projector::{Projection, activatable, activation},
+    registry::{INPUT, TRIGGER, action_port, project, schema_parts},
+};
+
+const SUBMIT: &str = "submit";
+const LABEL: PartId = PartId("label");
+const ERROR: PartId = PartId("error");
+const STATUS: &[&str] = &[
+    "data-dirty",
+    "data-touched",
+    "data-filled",
+    "data-valid",
+    "data-invalid",
+    "data-focused",
+    "data-disabled",
+    "data-error",
+    "data-error-code",
+];
+const FIELD_PARTS: [ControlPartSpec; 3] = [
+    ControlPartSpec::new(INPUT.0, Count::One),
+    ControlPartSpec::new(LABEL.0, Count::ZeroOrOne),
+    ControlPartSpec::new(ERROR.0, Count::ZeroOrOne),
+];
+const FIELDSET_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(LABEL.0, Count::ZeroOrOne)];
+const FORM_PARTS: [ControlPartSpec; 2] = [
+    ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne),
+    ControlPartSpec::new(LABEL.0, Count::ZeroOrOne),
+];
+
+pub(crate) const FIELD: ControlSpec = ControlSpec {
+    tag: "field",
+    kind: ControlKind::Field,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &FIELD_PARTS,
+    ports: &[],
+    schema_parts: &schema_parts(FIELD_PARTS),
+    properties: &[
+        PropSpec::new("required", PropType::Bool),
+        PropSpec::new("required-message", PropType::Text),
+        PropSpec::new("valid", PropType::Bool),
+        PropSpec::new("error", PropType::Text),
+        PropSpec::new("error-code", PropType::Text),
+    ],
+    projections: &[
+        project(None, Role::Group, P::INVALID, STATUS),
+        project(Some(INPUT), Role::Auto, P::INVALID, STATUS),
+        project(Some(ERROR), Role::Auto, P::empty(), STATUS),
+    ],
+};
+
+pub(crate) const FIELDSET: ControlSpec = ControlSpec {
+    tag: "fieldset",
+    kind: ControlKind::Fieldset,
+    parts: &FIELDSET_PARTS,
+    schema_parts: &schema_parts(FIELDSET_PARTS),
+    properties: &[],
+    projections: &[project(None, Role::Group, P::INVALID, STATUS)],
+    ..FIELD
+};
+
+pub(crate) const FORM: ControlSpec = ControlSpec {
+    tag: "form",
+    kind: ControlKind::Form,
+    parts: &FORM_PARTS,
+    ports: &[action_port(SUBMIT)],
+    schema_parts: &schema_parts(FORM_PARTS),
+    projections: &[
+        project(None, Role::Form, P::INVALID, STATUS),
+        project(Some(TRIGGER), Role::Button, P::empty(), &["data-disabled"]),
+    ],
+    ..FIELDSET
+};
+
+#[derive(Debug)]
+pub(crate) enum FormBehavior {
+    Field(Field),
+    Group(FieldGroup),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Field {
+    required: bool,
+    required_message: Option<SmolStr>,
+    external_valid: Option<bool>,
+    external_error: Option<WriteRejection>,
+    issue: Option<WriteRejection>,
+    status: FieldStatus,
+    submitted: bool,
+    input: Option<NodeId>,
+    previous: Option<FieldValue>,
+    containers: SmallVec<[ControlId; 2]>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FieldGroup {
+    fields: FxHashMap<ControlId, FieldStatus>,
+    counts: [usize; 6],
+    disabled: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FieldStatus {
+    dirty: bool,
+    touched: bool,
+    filled: bool,
+    focused: bool,
+    disabled: bool,
+    valid: Option<bool>,
+}
+
+#[derive(Debug, PartialEq)]
+enum FieldValue {
+    Text(SmolStr),
+    SecretLength(usize),
+    Value(UiValue),
+}
+
+impl FieldValue {
+    fn filled(&self) -> bool {
+        match self {
+            Self::Text(text) => !text.is_empty(),
+            Self::SecretLength(length) => *length != 0,
+            Self::Value(value) => match value {
+                UiValue::Null | UiValue::Bool(false) => false,
+                UiValue::Str(value) => !value.is_empty(),
+                UiValue::List(values) => !values.is_empty(),
+                _ => true,
+            },
+        }
+    }
+}
+
+impl FormBehavior {
+    pub(crate) fn new(kind: ControlKind) -> Self {
+        if kind == ControlKind::Field {
+            Self::Field(Field::default())
+        } else {
+            Self::Group(FieldGroup::default())
+        }
+    }
+
+    pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+        if let Self::Field(field) = self {
+            field.required = prop("required").as_bool().unwrap_or_default();
+            field.required_message = message(prop("required-message"));
+            field.external_valid = prop("valid").as_bool();
+            field.external_error = message(prop("error")).map(|message| WriteRejection {
+                code: code(prop("error-code"), "external"),
+                message,
+            });
+        }
+    }
+
+    pub(crate) fn default_value(&self) -> UiValue {
+        UiValue::Null
+    }
+
+    pub(crate) fn accepts(&self, _value: &UiValue) -> bool {
+        false
+    }
+
+    pub(crate) fn project(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+    ) {
+        let (status, issue) = match self {
+            Self::Field(field) => (field.status, field.issue.as_ref()),
+            Self::Group(group) => (group.status(), None),
+        };
+        let label = control.part(LABEL);
+        let error = control.part(ERROR);
+        let inputs = control.part(INPUT);
+        for (node, part) in std::iter::once((control.root, None))
+            .chain(inputs.map(|node| (node, Some(INPUT))))
+            .chain(error.map(|node| (node, Some(ERROR))))
+        {
+            let mut projection = status.projection();
+            if part != Some(ERROR) {
+                projection.semantics.labelled_by = label;
+                projection.semantics.described_by = error.filter(|_| issue.is_some());
+            }
+            if part.is_none() {
+                projection.semantics.controls.extend(inputs);
+            }
+            if let Some(issue) = issue {
+                projection.attr("data-error", issue.message.clone());
+                projection.attr("data-error-code", issue.code.clone());
+                if error.is_none() {
+                    projection.semantics.description = Some(issue.message.clone());
+                }
+            }
+            projector.project(tree, control.spec, node, part, projection);
+        }
+        if let Some(error) = error {
+            tree.set_control_hidden(error, issue.is_none());
+            if let Some(issue) = issue
+                && matches!(tree.kind(error), Some(NodeKind::Text(text)) if *text != issue.message)
+            {
+                let _ = tree
+                    .node_mut(error)
+                    .and_then(|mut node| node.set_text(issue.message.clone()));
+            }
+        }
+        if control.spec.kind == ControlKind::Form {
+            let submit = control.part(TRIGGER);
+            let writable = |node| {
+                control.actions.contains_key(&(SUBMIT, node))
+                    || control.actions.contains_key(&(SUBMIT, control.root))
+            };
+            if let Some(node) = submit {
+                activation(tree, node, FocusMode::All, ControlKeys::empty());
+                let mut projection = Projection::default();
+                projection.semantics.actions = activatable(writable(node));
+                projector.project(tree, control.spec, node, Some(TRIGGER), projection);
+            }
+        }
+    }
+}
+
+impl FieldStatus {
+    fn flags(self) -> [bool; 6] {
+        [
+            self.dirty,
+            self.touched,
+            self.filled,
+            self.focused,
+            !self.disabled && self.valid == Some(true),
+            !self.disabled && self.valid == Some(false),
+        ]
+    }
+
+    fn projection(self) -> Projection {
+        let mut projection = Projection::default();
+        projection.semantics.aria_disabled = self.disabled;
+        for (key, enabled) in [
+            ("data-dirty", self.dirty),
+            ("data-touched", self.touched),
+            ("data-filled", self.filled),
+            ("data-focused", self.focused),
+            ("data-disabled", self.disabled),
+        ] {
+            if enabled {
+                projection.attr(key, "true");
+            }
+        }
+        if let Some(valid) = self.valid {
+            projection.attr("data-valid", if valid { "true" } else { "false" });
+            projection.pseudo.set(P::INVALID, !valid);
+        }
+        projection
+    }
+}
+
+impl FieldGroup {
+    fn update(&mut self, field: ControlId, next: Option<FieldStatus>) -> bool {
+        if self.fields.get(&field).copied() == next {
+            return false;
+        }
+        let previous = if let Some(next) = next {
+            self.fields.insert(field, next)
+        } else {
+            self.fields.remove(&field)
+        };
+        let before = previous.unwrap_or_default().flags();
+        let after = next.unwrap_or_default().flags();
+        for (count, (before, after)) in self.counts.iter_mut().zip(before.into_iter().zip(after)) {
+            *count = *count + usize::from(after) - usize::from(before);
+        }
+        true
+    }
+
+    fn status(&self) -> FieldStatus {
+        let [dirty, touched, filled, focused, valid, invalid] = self.counts;
+        FieldStatus {
+            dirty: dirty != 0,
+            touched: touched != 0,
+            filled: filled != 0,
+            focused: focused != 0,
+            disabled: self.disabled,
+            valid: if invalid != 0 {
+                Some(false)
+            } else if valid != 0 {
+                Some(true)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+fn message(value: UiValue) -> Option<SmolStr> {
+    value
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .map(SmolStr::new)
+}
+
+fn code(value: UiValue, fallback: &'static str) -> SmolStr {
+    message(value).unwrap_or_else(|| fallback.into())
+}
+
+fn field_issue(field: &Field, issue: Option<WriteRejection>) -> Option<WriteRejection> {
+    let missing = field.required && !field.status.filled && !field.status.disabled;
+    issue.or_else(|| field.external_error.clone()).or_else(|| {
+        (missing && (field.status.dirty || field.submitted)).then(|| WriteRejection {
+            code: "valueMissing".into(),
+            message: field
+                .required_message
+                .clone()
+                .unwrap_or_else(|| "This field is required.".into()),
+        })
+    })
+}
+
+impl BaseRuntime {
+    pub(super) fn sync_form(&mut self, tree: &mut UiTree, id: ControlId) {
+        let Some(control) = self.controls.get(id) else {
+            return;
+        };
+        if let Behavior::Form(behavior) = &control.behavior {
+            match behavior.as_ref() {
+                FormBehavior::Field(_) => self.refresh_field(tree, id, false, false),
+                FormBehavior::Group(group) => {
+                    let disabled = tree.pseudo_state(control.root).contains(P::DISABLED);
+                    if group.disabled != disabled {
+                        let fields: SmallVec<[_; 8]> = group.fields.keys().copied().collect();
+                        if let Behavior::Form(behavior) = &mut self.controls[id].behavior
+                            && let FormBehavior::Group(group) = behavior.as_mut()
+                        {
+                            group.disabled = disabled;
+                        }
+                        for field in fields {
+                            self.refresh_field(tree, field, false, false);
+                        }
+                    }
+                }
+            }
+        } else if let Some(owner) = tree
+            .parent(control.root)
+            .and_then(|parent| self.part_owner(parent))
+            && owner.part == INPUT
+            && self.controls[owner.control].spec.kind == ControlKind::Field
+        {
+            self.refresh_field(tree, owner.control, false, false);
+        }
+    }
+
+    pub(super) fn retire_form(&mut self, tree: &mut UiTree, id: ControlId) {
+        let Some(control) = self.controls.get_mut(id) else {
+            return;
+        };
+        if let Behavior::Form(behavior) = &mut control.behavior
+            && let FormBehavior::Field(field) = behavior.as_mut()
+        {
+            for group in std::mem::take(&mut field.containers) {
+                self.update_group(tree, group, id, None);
+            }
+        }
+    }
+
+    fn update_group(
+        &mut self,
+        tree: &mut UiTree,
+        group: ControlId,
+        field: ControlId,
+        status: Option<FieldStatus>,
+    ) {
+        let Some(control) = self.controls.get_mut(group) else {
+            return;
+        };
+        if let Behavior::Form(behavior) = &mut control.behavior
+            && let FormBehavior::Group(group) = behavior.as_mut()
+            && group.update(field, status)
+            && let Some(projector) = &self.projector
+        {
+            control.behavior.project(projector, tree, control);
+        }
+    }
+
+    fn form_containers(&self, tree: &UiTree, root: NodeId) -> SmallVec<[ControlId; 2]> {
+        let mut containers = SmallVec::new();
+        for id in std::iter::successors(tree.parent(root), |&node| tree.parent(node))
+            .filter_map(|node| self.control(node))
+        {
+            match self.controls[id].spec.kind {
+                ControlKind::Fieldset => containers.push(id),
+                ControlKind::Form => {
+                    containers.push(id);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        containers
+    }
+
+    fn field_binding(&self, tree: &UiTree, input: NodeId) -> (NodeId, Option<&ControlState>) {
+        let nested = tree
+            .children(input)
+            .iter()
+            .filter_map(|&node| self.controls.get(self.control(node)?))
+            .find(|control| control.spec.value_port().is_some());
+        let target = nested
+            .and_then(|control| control.part(INPUT).or_else(|| control.part(TRIGGER)))
+            .unwrap_or(input);
+        (target, nested)
+    }
+
+    fn observe_field(
+        tree: &UiTree,
+        target: NodeId,
+        nested: Option<&ControlState>,
+    ) -> (Option<FieldValue>, Option<WriteRejection>, bool) {
+        let secret = tree.semantic_flags(target).contains(SemanticsFlags::SECRET);
+        let value = tree.marked_range_utf16(target).is_none().then(|| {
+            if let Some(text) = tree
+                .text_edit(target)
+                .filter(|edit| edit.config().is_some())
+            {
+                if secret {
+                    FieldValue::SecretLength(text.draft().len())
+                } else {
+                    FieldValue::Text(text.draft().into())
+                }
+            } else if let Some(control) = nested.filter(|control| !control.secret && !secret) {
+                FieldValue::Value(
+                    control
+                        .draft_value()
+                        .unwrap_or_else(|| control.accepted_value())
+                        .clone(),
+                )
+            } else {
+                FieldValue::Value(UiValue::Null)
+            }
+        });
+        let issue = nested
+            .and_then(|control| control.issue())
+            .map(|issue| match issue {
+                WriteIssue::Rejected(rejection) => rejection.clone(),
+                WriteIssue::Conflict { .. } => WriteRejection {
+                    code: "conflict".into(),
+                    message: "The value changed while editing.".into(),
+                },
+            });
+        let edited = nested.is_some_and(|control| {
+            control.draft.as_ref().map_or(
+                control.change_source() != ChangeSource::Programmatic,
+                |draft| {
+                    draft.source != ChangeSource::Programmatic
+                        && (draft.text.is_some() || draft.value != *control.accepted_value())
+                },
+            )
+        });
+        (value, issue, edited)
+    }
+
+    fn refresh_field(&mut self, tree: &mut UiTree, id: ControlId, edited: bool, blurred: bool) {
+        let Some(control) = self.controls.get(id) else {
+            return;
+        };
+        let root = control.root;
+        let input = control.part(INPUT);
+        let focused = tree.pseudo_state(root).contains(P::FOCUS_WITHIN);
+        let containers = self.form_containers(tree, root);
+        let (editor, nested) = input.map_or((root, None), |input| self.field_binding(tree, input));
+        let disabled = tree.pseudo_state(editor).contains(P::DISABLED);
+        let (value, issue, nested_edit) = Self::observe_field(tree, editor, nested);
+        let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
+            return;
+        };
+        let FormBehavior::Field(field) = behavior.as_mut() else {
+            return;
+        };
+        let previous = field.status;
+        if field.input != input {
+            field.status = FieldStatus::default();
+            field.previous = None;
+            field.input = input;
+        }
+        if let Some(value) = value {
+            field.status.dirty |= (edited || nested_edit)
+                && field
+                    .previous
+                    .as_ref()
+                    .is_some_and(|before| *before != value);
+            field.status.filled = value.filled();
+            field.previous = Some(value);
+        }
+        field.status.touched |= blurred || previous.focused && !focused;
+        field.status.focused = focused;
+        field.status.disabled = disabled;
+        let next_issue = field_issue(field, issue);
+        let issue_changed = field.issue != next_issue;
+        field.issue = next_issue;
+        field.status.valid = if field.issue.is_some() || field.external_valid == Some(false) {
+            Some(false)
+        } else if field.required && !disabled {
+            field.status.filled.then_some(true)
+        } else {
+            field.external_valid
+        };
+        let status = field.status;
+        let old_containers = (field.containers != containers)
+            .then(|| std::mem::replace(&mut field.containers, containers.clone()));
+        if (previous != status || issue_changed)
+            && let Some(projector) = &self.projector
+        {
+            let control = &self.controls[id];
+            control.behavior.project(projector, tree, control);
+        }
+        if let Some(old_containers) = &old_containers {
+            for &group in old_containers
+                .iter()
+                .filter(|group| !containers.contains(group))
+            {
+                self.update_group(tree, group, id, None);
+            }
+        }
+        for group in containers {
+            self.update_group(tree, group, id, Some(status));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn activate_form(
+        &mut self,
+        tree: &mut UiTree,
+        _store: &mut DataStore,
+        surface: NodeId,
+        id: ControlId,
+        target: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+    ) -> Option<EditKey> {
+        let control = self.controls.get(id)?;
+        if control.part(TRIGGER) != Some(target)
+            && !(target == control.root
+                && matches!(source, ChangeSource::Programmatic | ChangeSource::Agent))
+        {
+            return None;
+        }
+        self.submit_form(tree, surface, id, target, seat, source)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_form(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        target: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+    ) -> Option<EditKey> {
+        let control = self.controls.get(id)?;
+        if control.spec.kind != ControlKind::Form
+            || !tree.can_interact_for_seat(surface, seat, target, Interaction::Activate)
+        {
+            return None;
+        }
+        let Behavior::Form(behavior) = &control.behavior else {
+            return None;
+        };
+        let FormBehavior::Group(group) = behavior.as_ref() else {
+            return None;
+        };
+        let root = control.root;
+        let fields: SmallVec<[_; 8]> = group.fields.keys().copied().collect();
+        if !fields.is_empty()
+            && self.active_edits.iter().any(|&id| {
+                self.field_at(tree, self.controls[id].root)
+                    .is_some_and(|field| group.fields.contains_key(&field))
+            })
+        {
+            return None;
+        }
+        if fields.iter().any(|id| {
+            self.controls
+                .get(*id)
+                .and_then(|field| field.part(INPUT))
+                .is_some_and(|node| {
+                    tree.marked_range_utf16(self.field_binding(tree, node).0)
+                        .is_some()
+                })
+        }) {
+            return None;
+        }
+        let mut invalid = false;
+        let mut first: Option<(SmallVec<[usize; 4]>, NodeId, ControlId)> = None;
+        for field in fields {
+            if let Some(control) = self.controls.get_mut(field)
+                && let Behavior::Form(behavior) = &mut control.behavior
+                && let FormBehavior::Field(state) = behavior.as_mut()
+            {
+                state.submitted = true;
+            }
+            self.refresh_field(tree, field, false, false);
+            let Some(control) = self.controls.get(field) else {
+                continue;
+            };
+            let Behavior::Form(behavior) = &control.behavior else {
+                continue;
+            };
+            let FormBehavior::Field(state) = behavior.as_ref() else {
+                continue;
+            };
+            if state.status.disabled || state.status.valid != Some(false) {
+                continue;
+            }
+            invalid = true;
+            if let Some(input) = control.part(INPUT) {
+                let (editor, _) = self.field_binding(tree, input);
+                if tree.focus_mode(editor) != FocusMode::None
+                    && tree.can_interact_for_seat(surface, seat, editor, Interaction::Focus)
+                {
+                    let order = authored_order(tree, root, editor);
+                    if first
+                        .as_ref()
+                        .is_none_or(|(previous, ..)| order < *previous)
+                    {
+                        first = Some((order, editor, field));
+                    }
+                }
+            }
+        }
+        if invalid {
+            if let Some((_, editor, field)) = first {
+                let previous = tree
+                    .focused_for_seat(seat)
+                    .and_then(|node| self.field_at(tree, node));
+                if tree.set_focus_for_seat(surface, seat, editor) {
+                    if let Some(previous) = previous.filter(|&previous| previous != field) {
+                        self.refresh_field(tree, previous, false, true);
+                    }
+                    self.refresh_field(tree, field, false, false);
+                }
+            }
+            return None;
+        }
+        self.emit_control_action(tree, id, target, surface, seat, source, SUBMIT, None)
+    }
+
+    fn field_at(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
+        std::iter::successors(Some(node), |&node| tree.parent(node))
+            .filter_map(|node| self.part_owner(node))
+            .find(|owner| {
+                owner.part == INPUT && self.controls[owner.control].spec.kind == ControlKind::Field
+            })
+            .map(|owner| owner.control)
+    }
+
+    pub(super) fn route_form(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let seat = input.event.seat();
+        let source = input.source();
+        let tree = &mut *input.tree;
+        let focused = tree.focused_for_seat(seat);
+        if input.before == focused && matches!(input.event, InputEvent::PointerMove { .. }) {
+            return false;
+        }
+        let before = input.before.and_then(|node| self.field_at(tree, node));
+        let after = if focused == input.before {
+            before
+        } else {
+            focused.and_then(|node| self.field_at(tree, node))
+        };
+        let edited = matches!(input.event, InputEvent::TextCommit(_))
+            || !input.composing && matches!(input.event, InputEvent::KeyDown { .. });
+        if let Some(field) = before.filter(|field| Some(*field) != after) {
+            let blurred = !tree
+                .pseudo_state(self.controls[field].root)
+                .contains(P::FOCUS_WITHIN);
+            self.refresh_field(tree, field, edited, blurred);
+        }
+        if let Some(field) = after {
+            self.refresh_field(tree, field, edited && before == after, false);
+        }
+        let enter = matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+            if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
+        if input.composing || input.confirmed_field_edit || !enter {
+            return false;
+        }
+        let Some((field, editor)) = before.zip(input.before) else {
+            return false;
+        };
+        if !tree
+            .text_edit(editor)
+            .and_then(|edit| edit.config())
+            .is_some_and(|config| !config.multiline)
+        {
+            return false;
+        }
+        let Behavior::Form(behavior) = &self.controls[field].behavior else {
+            return false;
+        };
+        let FormBehavior::Field(field) = behavior.as_ref() else {
+            return false;
+        };
+        let Some(id) = field.containers.last().copied().filter(|&id| {
+            self.controls
+                .get(id)
+                .is_some_and(|control| control.spec.kind == ControlKind::Form)
+        }) else {
+            return false;
+        };
+        let control = &self.controls[id];
+        let target = control.part(TRIGGER).unwrap_or(control.root);
+        if !control.actions.contains_key(&(SUBMIT, target))
+            && !control.actions.contains_key(&(SUBMIT, control.root))
+        {
+            return false;
+        }
+        self.submit_form(tree, input.surface, id, target, seat, source);
+        true
+    }
+}

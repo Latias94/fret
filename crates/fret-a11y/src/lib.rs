@@ -1127,8 +1127,15 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::Alert => Role::Alert,
         R::Status => Role::Status,
         R::Menu => Role::Menu,
+        R::MenuBar => Role::MenuBar,
         R::MenuItem => Role::MenuItem,
         R::MenuItemCheckBox => Role::MenuItemCheckBox,
+        R::MenuItemRadio => Role::MenuItemRadio,
+        R::Toolbar => Role::Toolbar,
+        R::Tooltip => Role::Tooltip,
+        R::Meter => Role::Meter,
+        R::Group => Role::Group,
+        R::Form => Role::Form,
         R::Separator => Role::Splitter,
         R::Splitter => Role::Splitter,
         R::ScrollBar => Role::ScrollBar,
@@ -1208,6 +1215,9 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
     if flags.contains(F::INVALID) {
         node.set_invalid(accesskit::Invalid::True);
     }
+    if semantic.multiselectable {
+        node.set_multiselectable();
+    }
     if clips {
         node.set_clips_children();
     }
@@ -1221,7 +1231,11 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
     } else if flags.contains(F::CHECKED)
         || matches!(
             role,
-            Role::CheckBox | Role::RadioButton | Role::Switch | Role::MenuItemCheckBox
+            Role::CheckBox
+                | Role::RadioButton
+                | Role::Switch
+                | Role::MenuItemCheckBox
+                | Role::MenuItemRadio
         )
     {
         let toggled = if flags.contains(F::CHECKED) {

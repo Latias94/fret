@@ -3,6 +3,8 @@ use fret_core::{
     input::ControlKeys,
     semantics::{ControlSemantics, Orientation, SemanticsActions},
 };
+use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use crate::{ControlSpec, PartId};
 
@@ -18,6 +20,13 @@ pub(crate) struct Projection {
     pub active: bool,
     pub scrubbing: bool,
     pub semantics: ControlSemantics,
+    pub(crate) attrs: SmallVec<[(&'static str, SmolStr); 4]>,
+}
+
+impl Projection {
+    pub fn attr(&mut self, key: &'static str, value: impl Into<SmolStr>) {
+        self.attrs.push((key, value.into()));
+    }
 }
 
 impl ControlProjector {
@@ -49,18 +58,23 @@ impl ControlProjector {
         tree.set_control_semantics(node, Some(projection.semantics));
         let state = tree.pseudo_state(node);
         for &key in rule.state_attrs {
-            let value = match key {
-                "data-state" => projection.state,
-                "data-active" => projection.active.then_some("true"),
-                "data-scrubbing" => projection.scrubbing.then_some("true"),
-                "data-disabled" => state.contains(PseudoState::DISABLED).then_some("true"),
-                "data-invalid" => state.contains(PseudoState::INVALID).then_some("true"),
-                "data-orientation" => orientation.map(|orientation| match orientation {
-                    Orientation::Horizontal => "horizontal",
-                    Orientation::Vertical => "vertical",
-                }),
-                _ => None,
-            };
+            let value = projection
+                .attrs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.as_str())
+                .or_else(|| match key {
+                    "data-state" => projection.state,
+                    "data-active" => projection.active.then_some("true"),
+                    "data-scrubbing" => projection.scrubbing.then_some("true"),
+                    "data-disabled" => state.contains(PseudoState::DISABLED).then_some("true"),
+                    "data-invalid" => state.contains(PseudoState::INVALID).then_some("true"),
+                    "data-orientation" => orientation.map(|orientation| match orientation {
+                        Orientation::Horizontal => "horizontal",
+                        Orientation::Vertical => "vertical",
+                    }),
+                    _ => None,
+                });
             tree.set_state_attr(node, self.channel, key, value);
         }
     }

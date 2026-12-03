@@ -35,6 +35,34 @@ pub enum ControlEvent {
     Cancel,
 }
 
+pub(super) struct RoutedInput<'a> {
+    pub tree: &'a mut UiTree,
+    pub store: &'a mut DataStore,
+    pub surface: NodeId,
+    pub event: &'a InputEvent,
+    pub before: Option<NodeId>,
+    pub target: Option<NodeId>,
+    pub composing: bool,
+    pub confirmed_field_edit: bool,
+    pub capture_before: Option<PointerCapture>,
+}
+
+impl RoutedInput<'_> {
+    pub fn key(&self) -> Option<KeyCode> {
+        match self.event {
+            InputEvent::KeyDown { stroke, .. } => Some(stroke.key.clone()),
+            InputEvent::Navigate { direction, .. } => Some(KeyCode::Arrow(*direction)),
+            _ => None,
+        }
+    }
+
+    pub fn source(&self) -> ChangeSource {
+        self.tree
+            .active_input_device_for_seat(self.event.seat())
+            .source()
+    }
+}
+
 impl BaseRuntime {
     pub fn handle(
         &mut self,
@@ -54,6 +82,45 @@ impl BaseRuntime {
             self.project(tree, id);
             return Some(key);
         }
+        if matches!(input.event, ControlEvent::Activate)
+            && tree.can_interact_for_seat(surface, input.seat, target, Interaction::Activate)
+            && !control
+                .part(INPUT)
+                .is_some_and(|node| tree.marked_range_utf16(node).is_some())
+        {
+            let seat = input.seat;
+            let source = input.source;
+            match control.behavior {
+                Behavior::Choices(_) => {
+                    return self.activate_choices(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::Form(_) => {
+                    return self.activate_form(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::Collection(_) => {
+                    return self
+                        .activate_collection(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::Disclosure(_) => {
+                    return self
+                        .activate_disclosure(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::Menus(_) => {
+                    return self.activate_menus(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::Layers(_) => {
+                    return self.activate_layers(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::Feedback(_) => {
+                    return self.activate_feedback(tree, store, surface, id, target, seat, source);
+                }
+                Behavior::TreeView(_) => {
+                    return self.activate_tree_view(tree, store, surface, id, target, seat, source);
+                }
+                _ => {}
+            }
+        }
+        control.spec.value_port()?;
         if !control.writable()
             || control.port.is_secret(store)
             || !tree.can_interact_for_seat(surface, input.seat, target, Interaction::Edit)
@@ -115,7 +182,10 @@ impl BaseRuntime {
         let seat = event.seat();
         let before = tree.focused_for_seat(seat);
         let editor = before.and_then(|node| self.number_input(node));
-        let composing = editor.is_some_and(|(_, node)| tree.marked_range_utf16(node).is_some());
+        let composing = before.is_some_and(|node| tree.marked_range_utf16(node).is_some());
+        if let Some(response) = self.number_wheel(tree, store, surface, &event, options) {
+            return response;
+        }
         if composing
             && let InputEvent::PointerDown { point, .. } = event
             && let Some((id, _)) = tree
@@ -137,11 +207,20 @@ impl BaseRuntime {
             } => self.captured_scrub(tree, id),
             _ => None,
         };
+        let capture_before = match event {
+            InputEvent::PointerDown { id, .. }
+            | InputEvent::PointerUp { id, .. }
+            | InputEvent::PointerMove { id, .. }
+            | InputEvent::PointerCancel { id }
+            | InputEvent::PointerLeave { id } => tree.pointer_capture(id),
+            _ => None,
+        };
         let mut response = tree.dispatch(surface, event.clone(), options);
         let source = tree.active_input_device_for_seat(seat).source();
         let confirm = matches!(&event, InputEvent::KeyDown { stroke, repeat: false } if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
         let escape = matches!(&event, InputEvent::Cancel { .. })
             || matches!(&event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
+        let mut confirmed_field_edit = false;
         if let Some((id, node)) = editor {
             if !composing
                 && escape
@@ -153,7 +232,8 @@ impl BaseRuntime {
                 self.project(tree, id);
                 response.consumed = true;
             } else if !composing && confirm && seat == SeatId::PRIMARY {
-                response.consumed |= self.update_number_text(tree, store, surface, node, true);
+                confirmed_field_edit = self.update_number_text(tree, store, surface, node, true);
+                response.consumed |= confirmed_field_edit;
             } else if seat == SeatId::PRIMARY
                 && tree.marked_range_utf16(node).is_none()
                 && response.target == Some(node)
@@ -180,6 +260,27 @@ impl BaseRuntime {
         } else {
             response.consumed |= self.route_pointer(tree, store, surface, &event, response.target);
         }
+        let mut input = RoutedInput {
+            tree,
+            store,
+            surface,
+            event: &event,
+            before,
+            target: response.target,
+            composing,
+            confirmed_field_edit,
+            capture_before,
+        };
+        let routed = self.route_choices(&mut input)
+            | self.route_form(&mut input)
+            | self.route_range(&mut input)
+            | self.route_collection(&mut input)
+            | self.route_disclosure(&mut input)
+            | self.route_menus(&mut input)
+            | self.route_layers(&mut input)
+            | self.route_feedback(&mut input)
+            | self.route_tree_view(&mut input);
+        response.consumed |= routed;
         if let Some(target) = tree.input_control_key() {
             let key = match &event {
                 InputEvent::KeyDown { stroke, .. } => Some(stroke.key.clone()),
@@ -192,23 +293,33 @@ impl BaseRuntime {
                 && let Some(next) = tabs.navigate(tree, surface, seat, header, &key)
             {
                 let automatic = tabs.automatic;
-                if tree.set_focus_for_seat(surface, seat, next) && automatic {
-                    self.handle(
-                        tree,
-                        store,
-                        surface,
-                        ControlInput {
-                            target: next,
-                            source,
-                            seat,
-                            event: ControlEvent::Activate,
-                        },
-                    );
+                if tree.set_focus_for_seat(surface, seat, next) {
+                    if let Behavior::Tabs(tabs) = &mut self.controls[id].behavior {
+                        tabs.roving = Some(next);
+                    }
+                    self.project(tree, id);
+                    if automatic {
+                        self.handle(
+                            tree,
+                            store,
+                            surface,
+                            ControlInput {
+                                target: next,
+                                source,
+                                seat,
+                                event: ControlEvent::Activate,
+                            },
+                        );
+                    }
                 }
                 response.consumed = true;
             }
         }
-        if !composing && let Some(target) = tree.input_activation() {
+        if !composing
+            && !confirmed_field_edit
+            && !routed
+            && let Some(target) = tree.input_activation()
+        {
             response.consumed |= self
                 .handle(
                     tree,
@@ -222,6 +333,21 @@ impl BaseRuntime {
                     },
                 )
                 .is_some();
+        }
+        let attempts: smallvec::SmallVec<[_; 4]> = tree.take_matching_dismiss_attempts(|attempt| {
+            self.part_owner(attempt.root).is_some_and(|owner| {
+                matches!(
+                    self.controls[owner.control].behavior,
+                    Behavior::Menus(_) | Behavior::Layers(_)
+                )
+            })
+        });
+        for attempt in attempts {
+            let Some(owner) = self.part_owner(attempt.root) else {
+                continue;
+            };
+            response.consumed |= self.dismiss_menus(tree, store, owner.control, attempt)
+                || self.dismiss_layers(tree, store, owner.control, attempt);
         }
         response
     }
@@ -240,19 +366,35 @@ impl BaseRuntime {
         {
             return None;
         }
+        if matches!(
+            request.action,
+            SemanticsActions::EXPAND | SemanticsActions::COLLAPSE
+        ) && let Some((id, _)) = self.target(tree, target)
+            && matches!(self.controls[id].behavior, Behavior::TreeView(_))
+        {
+            return self.semantic_tree_view(tree, store, surface, seat, request);
+        }
         let event = match request.action {
-            SemanticsActions::ACTIVATE => ControlEvent::Activate,
+            SemanticsActions::ACTIVATE | SemanticsActions::EXPAND | SemanticsActions::COLLAPSE => {
+                ControlEvent::Activate
+            }
             SemanticsActions::SET_VALUE
             | SemanticsActions::INCREMENT
             | SemanticsActions::DECREMENT => {
-                let (id, _) = self.number_input(target)?;
-                let Behavior::DragNumber(number) = self.controls[id].behavior else {
-                    return None;
-                };
-                let current = number.numeric(&self.controls[id].accepted);
-                ControlEvent::Commit(
-                    number.value(current.action_value(request.action, request.numeric)?),
-                )
+                let (id, _) = self.target(tree, target)?;
+                let control = &self.controls[id];
+                match &control.behavior {
+                    Behavior::DragNumber(number) if self.number_input(target).is_some() => {
+                        let current = number.numeric(&control.accepted);
+                        ControlEvent::Commit(
+                            number.value(current.action_value(request.action, request.numeric)?),
+                        )
+                    }
+                    Behavior::Range(_) => {
+                        return self.semantic_range(tree, store, surface, seat, request);
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         };
@@ -269,11 +411,10 @@ impl BaseRuntime {
         )
     }
 
-    fn target(&self, tree: &UiTree, node: NodeId) -> Option<(ControlId, NodeId)> {
+    pub(super) fn target(&self, tree: &UiTree, node: NodeId) -> Option<(ControlId, NodeId)> {
         std::iter::successors(Some(node), |&node| tree.parent(node)).find_map(|node| {
-            self.part_owner(node)
-                .map(|owner| owner.control)
-                .or_else(|| self.control(node))
+            self.control(node)
+                .or_else(|| self.part_owner(node).map(|owner| owner.control))
                 .map(|id| (id, node))
         })
     }
@@ -304,6 +445,7 @@ impl BaseRuntime {
             return false;
         };
         if !control.writable()
+            || !number.valid()
             || control.port.is_secret(store)
             || tree.marked_range_utf16(node).is_some()
             || !tree.can_interact_for_seat(surface, SeatId::PRIMARY, node, Interaction::Edit)
@@ -314,7 +456,7 @@ impl BaseRuntime {
         let Some(text) = committed_text(tree, node, control.draft.as_ref()) else {
             return false;
         };
-        if !submit && control.draft.is_none() && text == drag_number::label(&control.accepted) {
+        if control.draft.is_none() && text == drag_number::label(&control.accepted) {
             return false;
         }
         if self
@@ -395,7 +537,9 @@ impl BaseRuntime {
                 let Behavior::DragNumber(number) = control.behavior else {
                     return false;
                 };
-                let baseline = number.numeric(&control.accepted).value;
+                let Some(baseline) = number.scrub_baseline(&control.accepted) else {
+                    return false;
+                };
                 if !tree.capture_controller_edit_pointer(PointerCapture {
                     id: pointer,
                     button: PointerButton::Primary,
@@ -414,10 +558,12 @@ impl BaseRuntime {
                         baseline,
                         travel: 0.0,
                     });
-                    draft.mode = EditMode::RelativeDelta(0.0);
+                    if number.relative() {
+                        draft.mode = EditMode::RelativeDelta(0.0);
+                    }
                 }
                 self.scrubs.insert(pointer, id);
-                self.start_host_edit(tree, store, id, true);
+                self.start_host_edit(tree, store, id, number.relative());
                 self.project(tree, id);
                 true
             }
@@ -440,13 +586,19 @@ impl BaseRuntime {
                 let Some(scrub) = &mut draft.scrub else {
                     return false;
                 };
-                let travel = scrub.travel + f64::from(delta[0]) * number.speed;
-                if travel.is_finite() {
+                let modifiers = tree.input_modifiers();
+                let travel =
+                    scrub.travel + number.scrub_delta(f64::from(delta[0]), modifiers.shift);
+                if let Some(value) = number.scrub_value(scrub.baseline, travel, modifiers.ctrl) {
                     scrub.travel = travel;
-                    draft.value = number.value(scrub.baseline + travel);
-                    draft.mode = EditMode::RelativeDelta(
-                        scalar(&draft.value).unwrap_or(scrub.baseline) - scrub.baseline,
-                    );
+                    draft.mode = if number.relative() {
+                        EditMode::RelativeDelta(
+                            scalar(&value).unwrap_or(scrub.baseline) - scrub.baseline,
+                        )
+                    } else {
+                        EditMode::Absolute(value.clone())
+                    };
+                    draft.value = value;
                     self.project(tree, id);
                 }
                 true
@@ -486,6 +638,70 @@ impl BaseRuntime {
             && capture.button == PointerButton::Primary
             && tree.kind(target).is_some())
         .then_some(target)
+    }
+
+    fn number_wheel(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        options: DispatchOptions<'_>,
+    ) -> Option<InputResponse> {
+        let (point, modifiers, pointer) = match *event {
+            InputEvent::Wheel {
+                point,
+                modifiers,
+                id,
+                ..
+            }
+            | InputEvent::TrackpadScroll {
+                point,
+                modifiers,
+                id,
+                ..
+            } => (point, modifiers, id),
+            _ => return None,
+        };
+        let [_, vertical] = event.scroll_delta()?;
+        if vertical == 0.0 {
+            return None;
+        }
+        let raw_target = tree.hit_test_with(surface, point, options.hit_filter)?;
+        let (id, target) = self.target(tree, raw_target)?;
+        let control = &self.controls[id];
+        let Behavior::DragNumber(number) = control.behavior else {
+            return None;
+        };
+        let input = control.part(INPUT)?;
+        if (tree.focused() != Some(input) && !(modifiers.shortcut() || modifiers.shift))
+            || control.draft_phase().is_some()
+            || !tree.can_interact_in(surface, target, Interaction::Pointer)
+        {
+            return None;
+        }
+        let value = number.wheel_value(
+            &control.accepted,
+            -f64::from(vertical.signum()),
+            modifiers.shift,
+            modifiers.ctrl,
+        )?;
+        self.handle(
+            tree,
+            store,
+            surface,
+            ControlInput {
+                target,
+                source: pointer.source(),
+                seat: SeatId::PRIMARY,
+                event: ControlEvent::Commit(value),
+            },
+        )?;
+        Some(InputResponse {
+            target: Some(raw_target),
+            consumed: true,
+            ..Default::default()
+        })
     }
 
     fn finish_scrub(

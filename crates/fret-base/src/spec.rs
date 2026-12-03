@@ -9,9 +9,48 @@ pub use fret_data::schema::{ControlPortSpec, PartId, PartPlacement, PortKind, Pr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ControlKind {
+    Button,
+    HoldButton,
     Toggle,
+    ToggleGroup,
+    Checkbox,
+    CheckboxGroup,
+    Switch,
+    RadioGroup,
+    Field,
+    Fieldset,
+    Form,
     Tabs,
     DragNumber,
+    Slider,
+    SplitPane,
+    ScrollBar,
+    ScrollArea,
+    Listbox,
+    Select,
+    Combobox,
+    Autocomplete,
+    CommandPalette,
+    Collapsible,
+    Accordion,
+    Menu,
+    MenuBar,
+    ContextMenu,
+    MenuItem,
+    MenuItemCheckbox,
+    MenuItemRadio,
+    Toolbar,
+    RadialMenu,
+    Dialog,
+    AlertDialog,
+    Sheet,
+    Drawer,
+    Popover,
+    Tooltip,
+    HoverCard,
+    ToastViewport,
+    Meter,
+    TreeView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +124,10 @@ impl ControlSpec {
             .with_control_metadata(self.ports, self.projections)
     }
 
-    pub(crate) const fn value_port(&self) -> ControlPortSpec {
-        self.ports[0]
+    pub(crate) fn value_port(&self) -> Option<ControlPortSpec> {
+        self.ports
+            .iter()
+            .find(|port| port.kind != PortKind::Action)
+            .copied()
     }
 }

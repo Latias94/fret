@@ -236,7 +236,7 @@ impl Harness {
 
     fn acknowledge(&mut self, key: EditKey, outcome: WriteOutcome) -> bool {
         self.runtime
-            .acknowledge_write(&mut self.tree, &self.store, key, outcome)
+            .acknowledge_write(&mut self.tree, &mut self.store, key, outcome)
     }
 
     fn text(&self) -> &str {
@@ -1060,7 +1060,7 @@ fn attach_consumes_the_baseline_before_immediate_unmount() {
     assert_eq!(runtime.take_delta().cancelled, [edit]);
     assert!(!runtime.acknowledge_write(
         &mut tree,
-        &store,
+        &mut store,
         edit,
         WriteOutcome::Accepted {
             canonical: UiValue::from("wax"),

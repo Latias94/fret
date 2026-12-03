@@ -1,5 +1,5 @@
 use fret_core::{
-    FocusMode, NodeId, NodeKind, UiTree,
+    FocusMode, NodeId, NodeKind, PseudoState, UiTree,
     input::ControlKeys,
     semantics::{SemanticsActions, SemanticsNumeric},
 };
@@ -16,9 +16,14 @@ use crate::{
 pub(crate) struct DragNumber {
     min: f64,
     max: f64,
+    soft_min: f64,
+    soft_max: f64,
     step: f64,
-    pub speed: f64,
+    snap_step: f64,
+    speed: f64,
     integer: bool,
+    logarithmic: bool,
+    relative: bool,
 }
 
 impl Default for DragNumber {
@@ -26,9 +31,14 @@ impl Default for DragNumber {
         Self {
             min: -f64::MAX,
             max: f64::MAX,
+            soft_min: -f64::MAX,
+            soft_max: f64::MAX,
             step: 1.0,
+            snap_step: 1.0,
             speed: 1.0,
             integer: false,
+            logarithmic: false,
+            relative: true,
         }
     }
 }
@@ -44,38 +54,160 @@ impl DragNumber {
     pub fn from_props(prop: impl Fn(&str) -> UiValue) -> Self {
         let min = scalar(&prop("min")).unwrap_or(-f64::MAX);
         let max = scalar(&prop("max")).unwrap_or(f64::MAX).max(min);
+        let soft_min = scalar(&prop("soft-min")).unwrap_or(min).clamp(min, max);
+        let soft_max = scalar(&prop("soft-max"))
+            .unwrap_or(max)
+            .clamp(soft_min, max);
         let step = scalar(&prop("step"))
             .filter(|&value| value > 0.0)
             .unwrap_or(1.0);
         let speed = scalar(&prop("drag-speed"))
             .filter(|&value| value > 0.0)
             .unwrap_or(step);
+        let snap_step = scalar(&prop("snap-step"))
+            .filter(|&value| value > 0.0)
+            .unwrap_or(step);
         Self {
             min,
             max,
+            soft_min,
+            soft_max,
             step,
+            snap_step,
             speed,
             integer: prop("integer") == UiValue::Bool(true),
+            logarithmic: prop("log-scale") == UiValue::Bool(true),
+            relative: prop("relative") != UiValue::Bool(false),
         }
     }
 
     pub fn value(self, value: f64) -> UiValue {
         let value = value.clamp(self.min, self.max);
         if self.integer {
-            UiValue::I64(value.round() as i64)
+            let [min, max] = self.integer_bounds();
+            UiValue::I64(value.round().clamp(min, max.max(min)) as i64)
         } else {
             UiValue::F64(value)
         }
     }
 
+    fn integer_bounds(self) -> [f64; 2] {
+        [
+            self.min.ceil().max(i64::MIN as f64),
+            self.max.floor().min(i64::MAX as f64),
+        ]
+    }
+
+    pub fn valid(self) -> bool {
+        let [min, max] = self.integer_bounds();
+        (!self.logarithmic || 0.0 < self.min && self.min < self.max)
+            && (!self.integer || min <= max)
+    }
+
+    pub fn accepts(self, value: &UiValue) -> bool {
+        self.valid()
+            && (*value == UiValue::Null
+                || scalar(value).is_some_and(|value| !self.logarithmic || value > 0.0))
+    }
+
     pub fn parse(self, text: &str) -> Option<UiValue> {
-        let value: f64 = text.trim().parse().ok()?;
-        value.is_finite().then(|| self.value(value))
+        if !self.valid() {
+            return None;
+        }
+        let mut arithmetic = Arithmetic(text);
+        let value = arithmetic.sum(0)?;
+        (arithmetic.0.trim().is_empty() && (!self.logarithmic || value > 0.0))
+            .then(|| self.value(value))
+    }
+
+    pub fn scrub_baseline(self, value: &UiValue) -> Option<f64> {
+        let numeric = self.numeric(value);
+        numeric
+            .is_valid()
+            .then(|| self.value(numeric.value))
+            .and_then(|value| scalar(&value))
+    }
+
+    pub fn relative(self) -> bool {
+        self.relative
+    }
+
+    pub fn scrub_delta(self, delta_px: f64, fine: bool) -> f64 {
+        delta_px * (self.speed * fine_factor(fine))
+    }
+
+    pub fn scrub_value(self, baseline: f64, travel: f64, snap: bool) -> Option<UiValue> {
+        if !self.valid() || !baseline.is_finite() || !travel.is_finite() {
+            return None;
+        }
+        let value = if self.logarithmic {
+            if baseline <= 0.0 {
+                return None;
+            }
+            let (min, max) = if self.soft_min < self.soft_max {
+                (self.soft_min, self.soft_max)
+            } else {
+                (self.min, self.max)
+            };
+            if travel == 0.0 {
+                baseline
+            } else {
+                (baseline.ln() + (travel / (max - min)) * (max.ln() - min.ln())).exp()
+            }
+        } else {
+            baseline + travel
+        };
+        self.gesture_value(baseline, value, snap)
+    }
+
+    pub fn wheel_value(
+        self,
+        current: &UiValue,
+        steps: f64,
+        fine: bool,
+        snap: bool,
+    ) -> Option<UiValue> {
+        let baseline = self.scrub_baseline(current)?;
+        if !steps.is_finite() || steps == 0.0 {
+            return None;
+        }
+        self.scrub_value(baseline, steps * (self.step * fine_factor(fine)), snap)
+    }
+
+    fn gesture_value(self, baseline: f64, value: f64, snap: bool) -> Option<UiValue> {
+        if value.is_nan() {
+            return None;
+        }
+        let min = self.soft_min.min(baseline).max(self.min);
+        let max = self.soft_max.max(baseline).min(self.max);
+        let value = value.clamp(min, max);
+        let snapped = (value / self.snap_step).round() * self.snap_step;
+        let value = if snap && snapped.is_finite() {
+            snapped.clamp(min, max)
+        } else {
+            value
+        };
+        if self.integer {
+            let [hard_min, hard_max] = self.integer_bounds();
+            let min = min.ceil().max(hard_min);
+            let max = max.floor().min(hard_max);
+            Some(UiValue::I64(value.round().clamp(min, max.max(min)) as i64))
+        } else {
+            Some(UiValue::F64(value))
+        }
     }
 
     pub fn numeric(self, value: &UiValue) -> SemanticsNumeric {
+        // Numeric action resolution rejects invalid ranges and values.
+        let value = if self.accepts(value) {
+            scalar(value)
+                .unwrap_or(if self.logarithmic { self.soft_min } else { 0.0 })
+                .clamp(self.min, self.max)
+        } else {
+            f64::NAN
+        };
         SemanticsNumeric {
-            value: scalar(value).unwrap_or(0.0).clamp(self.min, self.max),
+            value,
             min: self.min,
             max: self.max,
             step: self.step,
@@ -94,8 +226,14 @@ impl DragNumber {
         } else {
             "idle"
         };
+        let mut pseudo = control.projected_state();
+        let numeric = self.numeric(&control.accepted);
+        let valid = numeric.is_valid();
+        if !valid {
+            pseudo.insert(PseudoState::INVALID);
+        }
         let projection = || Projection {
-            pseudo: control.projected_state(),
+            pseudo,
             state: Some(state),
             scrubbing,
             ..Default::default()
@@ -108,11 +246,13 @@ impl DragNumber {
             self.ensure_editor(tree, input);
             activation(tree, input, FocusMode::All, ControlKeys::VERTICAL);
             let mut projection = projection();
-            projection.semantics.numeric = Some(self.numeric(&control.accepted));
-            if control.writable() {
-                projection.semantics.actions = SemanticsActions::SET_VALUE
-                    | SemanticsActions::INCREMENT
-                    | SemanticsActions::DECREMENT;
+            if valid {
+                projection.semantics.numeric = Some(numeric);
+                if control.writable() {
+                    projection.semantics.actions = SemanticsActions::SET_VALUE
+                        | SemanticsActions::INCREMENT
+                        | SemanticsActions::DECREMENT;
+                }
             }
             projector.project(tree, control.spec, input, Some(INPUT), projection);
             if tree.marked_range_utf16(input).is_none() {
@@ -142,6 +282,102 @@ impl DragNumber {
         {
             tree.set_text_input(input, Some(Default::default()));
         }
+    }
+}
+
+fn fine_factor(fine: bool) -> f64 {
+    if fine { 0.1 } else { 1.0 }
+}
+
+struct Arithmetic<'a>(&'a str);
+
+impl Arithmetic<'_> {
+    fn sum(&mut self, depth: u8) -> Option<f64> {
+        let mut value = self.product(depth)?;
+        loop {
+            value = if self.consume('+') {
+                value + self.product(depth)?
+            } else if self.consume('-') {
+                value - self.product(depth)?
+            } else {
+                return Some(value);
+            };
+            if !value.is_finite() {
+                return None;
+            }
+        }
+    }
+
+    fn product(&mut self, depth: u8) -> Option<f64> {
+        let mut value = self.atom(depth)?;
+        loop {
+            value = if self.consume('*') {
+                value * self.atom(depth)?
+            } else if self.consume('/') {
+                value / self.atom(depth)?
+            } else {
+                return Some(value);
+            };
+            if !value.is_finite() {
+                return None;
+            }
+        }
+    }
+
+    fn atom(&mut self, depth: u8) -> Option<f64> {
+        let mut sign = 1.0;
+        loop {
+            if self.consume('-') {
+                sign = -sign;
+            } else if !self.consume('+') {
+                break;
+            }
+        }
+        let value = if self.consume('(') {
+            if depth >= 32 {
+                return None;
+            }
+            let value = self.sum(depth + 1)?;
+            self.consume(')').then_some(value)?
+        } else {
+            self.number()?
+        };
+        Some(value * sign)
+    }
+
+    fn consume(&mut self, token: char) -> bool {
+        self.0 = self.0.trim_start();
+        if let Some(rest) = self.0.strip_prefix(token) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn number(&mut self) -> Option<f64> {
+        let mantissa = self
+            .0
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+            .count();
+        let mut end = mantissa;
+        let bytes = self.0.as_bytes();
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            end += 1;
+            end += usize::from(matches!(bytes.get(end), Some(b'+' | b'-')));
+            end += bytes[end..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+        }
+        let (number, rest) = self.0.split_at(end);
+        let value = number
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())?;
+        self.0 = rest;
+        Some(value)
     }
 }
 

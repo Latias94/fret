@@ -625,6 +625,7 @@ records! {
         gestures: gestures::GestureClock,
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
+        control_pointer_focus: SparseSecondaryMap<NodeId, NodeId>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
         pending_drop_targets: FxHashMap<NodeId, Arc<()>>,
@@ -1063,6 +1064,7 @@ impl UiTree {
             self.retire_keymap_node(id);
             self.remove_wheel_scroll_target(id);
             self.input.nodes.remove(id);
+            self.input.control_pointer_focus.remove(id);
             self.retire_authored_input(id);
             self.input.drag_sources.remove(&id);
             self.input.drop_targets.remove(&id);

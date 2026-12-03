@@ -114,6 +114,8 @@ impl PropSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PartPlacement {
     Descendant,
+    /// Any descendant of the named part within the same controller.
+    DescendantOf(&'static str),
     DirectChild,
     /// The controller itself or a direct child carrying the supplied part name.
     DirectChildOrChildOf(&'static str),
@@ -214,6 +216,12 @@ impl std::fmt::Display for ControlAttachError {
                 output,
                 "`{tag}` allows at most {maximum} `{part}` parts, found {actual}"
             ),
+            ControlAttachErrorKind::Misplaced(PartPlacement::DescendantOf(parent)) => {
+                write!(
+                    output,
+                    "part `{part}` must be inside the `{parent}` part of `{tag}`"
+                )
+            }
             ControlAttachErrorKind::Misplaced(placement) => {
                 write!(output, "part `{part}` must be a direct child of `{tag}`")?;
                 if let PartPlacement::DirectChildOrChildOf(parent) = placement {

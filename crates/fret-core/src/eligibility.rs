@@ -14,6 +14,7 @@ pub struct NodeEligibility {
     pointer_filter: PointerFilter,
     exiting: bool,
     tooltip: bool,
+    focus_when_disabled: bool,
 }
 
 impl NodeEligibility {
@@ -23,7 +24,10 @@ impl NodeEligibility {
     }
 
     pub fn is_focus_eligible(self) -> bool {
-        self.is_painted() && !self.exiting && !self.tooltip && !self.is_disabled()
+        self.is_painted()
+            && !self.exiting
+            && !self.tooltip
+            && (!self.is_disabled() || self.focus_when_disabled)
     }
 
     /// Whether the node's own shape participates in geometric picking.
@@ -73,8 +77,9 @@ impl NodeEligibility {
     pub(crate) fn allows(self, intent: Interaction) -> bool {
         self.is_focus_eligible()
             && match intent {
-                Interaction::Pointer => self.is_pointer_branch(),
-                Interaction::Edit => !self.is_read_only(),
+                Interaction::Pointer => self.is_pointer_branch() && !self.is_disabled(),
+                Interaction::Edit => !self.is_read_only() && !self.is_disabled(),
+                Interaction::Activate => !self.is_disabled(),
                 _ => true,
             }
     }
@@ -113,7 +118,8 @@ impl UiTree {
         NodeEligibility {
             presentation,
             pointer_filter: style.map_or(PointerFilter::IgnoreTree, |style| style.pointer_filter),
-            exiting: state.contains(PseudoState::EXITING),
+            exiting: state.contains(PseudoState::EXITING) || self.control_inert(id),
+            focus_when_disabled: self.control_focus_when_disabled(id),
             tooltip: self.layers.is_layer_root(id)
                 && self
                     .layers

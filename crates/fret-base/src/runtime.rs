@@ -1,10 +1,29 @@
+pub(crate) mod choices;
+pub(crate) mod collection;
+pub(crate) mod disclosure;
+pub(crate) mod form;
 mod input;
+pub(crate) mod layers;
+pub(crate) mod menus;
+pub(crate) mod range;
+mod tabs;
+pub(crate) mod toasts;
 mod transaction;
+pub(crate) mod tree_view;
 
-use fret_core::{ChangeSource, NodeId, PointerId, PseudoState, TreeId, UiTree};
+use std::time::Duration;
+
+use fret_core::{
+    ActionId, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId, TransactionId,
+    TreeId, UiAction, UiTree,
+    behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus},
+    input::{ControlKeys, KeyCode, NavDirection},
+    layout::{Direction, LayoutDirection},
+    semantics::Orientation,
+};
 use fret_data::{
     BlueprintError, DataStore, UiBlueprint, UiValue,
-    patch::{MountDelta, MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{MountDelta, MountOptions, MountedBlueprint, SubtreeBindings, patch_blueprint},
     store::StoreId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,10 +35,11 @@ use crate::{
     CONTROL_TAGS, ControlId, ControlProjector, ControlSpec, DraftPhase, EditKey, PartBinding,
     PartDelta, PartId, PartOwner, PortDelta, ValuePort, WriteIssue,
     controls::Behavior,
-    registry::{self, INPUT, PANEL, TAB},
+    registry::{self, INPUT},
     write::{Draft, InFlightWrite},
 };
 
+use input::RoutedInput;
 pub use input::{ControlEvent, ControlInput};
 
 #[derive(Debug, Default)]
@@ -42,6 +62,7 @@ pub struct ControlState {
     pub(crate) parts: SmallVec<[PartBinding; 6]>,
     behavior: Behavior,
     keys: FxHashMap<NodeId, SmolStr>,
+    actions: FxHashMap<(&'static str, NodeId), ActionId>,
     observed: UiValue,
     observed_revision: Option<u64>,
     revision: u64,
@@ -88,6 +109,9 @@ impl ControlState {
     pub fn parts(&self) -> &[PartBinding] {
         &self.parts
     }
+    pub fn part_key(&self, node: NodeId) -> Option<&str> {
+        self.keys.get(&node).map(SmolStr::as_str)
+    }
     pub fn part(&self, part: PartId) -> Option<NodeId> {
         self.parts
             .iter()
@@ -124,7 +148,15 @@ pub struct BaseRuntime {
     owners: FxHashMap<NodeId, PartOwner>,
     frame: u64,
     in_flight_writes: SmallVec<[InFlightWrite; 4]>,
+    active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerId, ControlId>,
+    timed: FxHashSet<ControlId>,
+    indicators: FxHashSet<ControlId>,
+    tabs_lifecycle: FxHashSet<ControlId>,
+    radials: FxHashMap<PointerId, ControlId>,
+    range_drags: FxHashMap<PointerId, ControlId>,
+    ranges: FxHashSet<ControlId>,
+    menu_radio_groups: FxHashMap<menus::RadioGroupId, menus::RadioGroup>,
     delta: BaseDelta,
 }
 
@@ -145,6 +177,10 @@ impl BaseRuntime {
             .mount(tree, store, template, options)?;
         if let Err(error) = self.attach(tree, store, &mut mounted) {
             mounted.unmount(tree, store);
+            return Err(error);
+        }
+        if let Err(error) = self.flush_tabs_mount(tree, store, &mut mounted) {
+            self.unmount(tree, store, &mut mounted);
             return Err(error);
         }
         Ok(mounted)
@@ -197,7 +233,7 @@ impl BaseRuntime {
         patch_blueprint(tree, store, mount, blueprint)?;
         let delta = mount.take_delta(store);
         self.reconcile(tree, store, mount, &delta);
-        Ok(())
+        self.flush_tabs_mount(tree, store, mount)
     }
 
     /// Settles authored bindings and applies the resulting mount delta.
@@ -208,9 +244,24 @@ impl BaseRuntime {
         mount: &mut MountedBlueprint,
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
+        self.sync_tabs_mount(mount, store);
         mount.flush(tree, store)?;
         let delta = mount.take_delta(store);
         self.reconcile(tree, store, mount, &delta);
+        self.flush_tabs_mount(tree, store, mount)
+    }
+
+    fn flush_tabs_mount(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &mut MountedBlueprint,
+    ) -> Result<(), BlueprintError> {
+        while self.sync_tabs_mount(mount, store) {
+            mount.flush(tree, store)?;
+            let delta = mount.take_delta(store);
+            self.reconcile(tree, store, mount, &delta);
+        }
         Ok(())
     }
 
@@ -241,7 +292,7 @@ impl BaseRuntime {
     pub fn reconcile(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         mount: &MountedBlueprint,
         delta: &MountDelta,
     ) {
@@ -320,6 +371,11 @@ impl BaseRuntime {
                 added.push(binding);
             }
         }
+        for binding in &removed {
+            if binding.owner.part == registry::PANEL {
+                mount.set_subtree_bindings(store, binding.node, SubtreeBindings::FollowVisibility);
+            }
+        }
         self.publish_parts(removed, added);
         for &node in &delta.reordered {
             if let Some(id) = self
@@ -365,6 +421,27 @@ impl BaseRuntime {
                 continue;
             };
             let root = control.root;
+            if parts_dirty.contains(&id) {
+                control
+                    .parts
+                    .sort_by_cached_key(|binding| authored_order(tree, root, binding.node));
+            }
+            control.actions.clear();
+            for port in control
+                .spec
+                .ports
+                .iter()
+                .filter(|port| port.kind == crate::PortKind::Action)
+            {
+                let event = EventKind::named(port.name);
+                control.actions.extend(
+                    std::iter::once(root)
+                        .chain(control.parts.iter().map(|part| part.node))
+                        .filter_map(|node| {
+                            Some(((port.name, node), mount.event_action(node, &event)?))
+                        }),
+                );
+            }
             control
                 .behavior
                 .configure(|prop| mount.active_prop(store, root, prop).unwrap_or_default());
@@ -372,6 +449,16 @@ impl BaseRuntime {
                 && let Behavior::Tabs(tabs) = &mut control.behavior
             {
                 tabs.sync_parts(tree, root, &control.parts, &control.keys);
+            }
+            match control.behavior {
+                Behavior::Range(_) => {
+                    self.ranges.insert(id);
+                    self.sync_range_parts(tree, id);
+                }
+                Behavior::Collection(_) => self.configure_collection_parts(tree, store, mount, id),
+                Behavior::Layers(_) => self.configure_layer_parts(tree, store, mount, id),
+                Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, id),
+                _ => {}
             }
             self.sync_port(tree, store, mount, id);
             self.project(tree, id);
@@ -404,6 +491,7 @@ impl BaseRuntime {
                 parts: SmallVec::new(),
                 behavior: Behavior::new(spec.kind),
                 keys: FxHashMap::default(),
+                actions: FxHashMap::default(),
                 observed: UiValue::Null,
                 observed_revision: None,
                 revision: 0,
@@ -444,11 +532,24 @@ impl BaseRuntime {
     fn retire(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         id: ControlId,
         removed: &mut SmallVec<[PartBinding; 8]>,
     ) {
         self.cancel(tree, store, id, true);
+        match self.controls[id].behavior {
+            Behavior::Form(_) => self.retire_form(tree, id),
+            Behavior::Menus(_) => self.retire_menus(tree, id),
+            Behavior::Collection(_) => self.retire_collection(tree, id),
+            Behavior::Layers(_) => self.retire_layers(tree, id),
+            Behavior::Feedback(_) => self.retire_feedback(tree, id),
+            Behavior::TreeView(_) => self.retire_tree_view(tree, store, id),
+            _ => {}
+        }
+        self.timed.remove(&id);
+        self.ranges.remove(&id);
+        self.indicators.remove(&id);
+        self.tabs_lifecycle.remove(&id);
         let Some(control) = self.controls.remove(id) else {
             return;
         };
@@ -503,9 +604,6 @@ impl BaseRuntime {
         node: NodeId,
         owner: PartOwner,
     ) -> bool {
-        if !matches!(owner.part, TAB | PANEL) {
-            return false;
-        }
         let keys = &mut self.controls[owner.control].keys;
         let key = mount
             .active_prop(store, node, "item-key")
@@ -523,9 +621,207 @@ impl BaseRuntime {
         true
     }
 
-    fn project(&self, tree: &mut UiTree, id: ControlId) {
+    fn project(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(control) = self.controls.get(id) {
+            match control.behavior {
+                Behavior::Choices(_) => self.sync_choices(tree, id),
+                Behavior::Range(_) => self.sync_range(tree, id),
+                Behavior::Collection(_) => self.sync_collection(tree, id),
+                Behavior::Tabs(_) => self.sync_tabs(tree, id),
+                Behavior::Disclosure(_) => self.sync_disclosure(tree, id),
+                Behavior::Menus(_) => self.sync_menus(tree, id),
+                Behavior::Layers(_) => self.sync_layers(tree, id),
+                Behavior::Feedback(_) => self.sync_feedback(tree, id),
+                Behavior::TreeView(_) => self.sync_tree_view(tree, id),
+                _ => {}
+            }
+        }
         if let (Some(projector), Some(control)) = (&self.projector, self.controls.get(id)) {
             control.behavior.project(projector, tree, control);
         }
+        self.sync_form(tree, id);
     }
+
+    /// Supplies elapsed interaction time in addition to the frame number used for receipt settlement.
+    pub fn advance(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        frame: u64,
+        elapsed: Duration,
+    ) {
+        if !self.owns(tree, store) || frame <= self.frame {
+            return;
+        }
+        self.tick(tree, frame);
+        let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
+        active.sort_unstable();
+        for id in active {
+            let Some(control) = self.controls.get(id) else {
+                self.timed.remove(&id);
+                continue;
+            };
+            match control.behavior {
+                Behavior::Tabs(_) => self.advance_tabs(tree, id, elapsed),
+                Behavior::Disclosure(_) => self.advance_disclosure(tree, id, elapsed),
+                Behavior::Choices(_) => self.advance_choices(tree, store, id, elapsed),
+                Behavior::Layers(_) => self.advance_layers(tree, store, id, elapsed),
+                Behavior::Feedback(_) => self.advance_feedback(tree, store, id, elapsed),
+                Behavior::TreeView(_) => self.advance_tree_view(tree, store, id, elapsed),
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_control_action(
+        &self,
+        tree: &mut UiTree,
+        id: ControlId,
+        target: NodeId,
+        surface: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+        action: &'static str,
+        payload: Option<UiValue>,
+    ) -> Option<EditKey> {
+        let control = self.controls.get(id)?;
+        let action = control
+            .actions
+            .get(&(action, target))
+            .or_else(|| control.actions.get(&(action, control.root)))
+            .copied()?;
+        let tx = TransactionId::allocate();
+        let command_context = std::iter::successors(Some(target), |&node| tree.parent(node))
+            .find_map(|node| tree.layer_command_context(node, seat).cloned());
+        tree.emit_action(UiAction::Trigger {
+            source: target,
+            action,
+            payload,
+            source_kind: source,
+            seat,
+            surface: tree.surface_origin(surface),
+            tx,
+            point: None,
+            command_context,
+        });
+        Some(EditKey {
+            control: id,
+            generation: control.generation,
+            seat,
+            tx: tx.0,
+        })
+    }
+}
+
+pub(crate) fn authored_order(
+    tree: &UiTree,
+    root: NodeId,
+    mut node: NodeId,
+) -> SmallVec<[usize; 4]> {
+    let mut path = SmallVec::new();
+    while node != root {
+        let Some(parent) = tree.parent(node) else {
+            break;
+        };
+        path.push(
+            tree.children(parent)
+                .iter()
+                .position(|&child| child == node)
+                .unwrap_or_default(),
+        );
+        node = parent;
+    }
+    path.reverse();
+    path
+}
+
+fn within(tree: &UiTree, node: NodeId, root: NodeId) -> bool {
+    std::iter::successors(Some(node), |&node| tree.parent(node)).any(|node| node == root)
+}
+
+fn presenting_root(tree: &UiTree, node: NodeId) -> NodeId {
+    let mut root = node;
+    for ancestor in std::iter::successors(Some(node), |&node| tree.parent(node)) {
+        if let Some(surface) = tree.layer_surface(ancestor) {
+            return surface;
+        }
+        root = ancestor;
+    }
+    root
+}
+
+pub(crate) fn duration_prop(value: &UiValue, default_ms: u64) -> Duration {
+    crate::controls::drag_number::scalar(value)
+        .filter(|&value| value >= 0.0)
+        .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+        .unwrap_or(Duration::from_millis(default_ms))
+}
+
+fn orientation(value: &UiValue, default: Orientation) -> Orientation {
+    match value.as_str() {
+        Some("vertical") => Orientation::Vertical,
+        Some("horizontal") => Orientation::Horizontal,
+        _ => default,
+    }
+}
+
+fn rtl(tree: &UiTree, node: NodeId) -> bool {
+    std::iter::successors(Some(node), |&node| tree.parent(node))
+        .filter_map(|node| tree.style(node))
+        .find_map(|style| match style.direction {
+            LayoutDirection::Ltr => Some(false),
+            LayoutDirection::Rtl => Some(true),
+            LayoutDirection::Inherit => None,
+        })
+        .unwrap_or_else(|| tree.root_direction() == Direction::Rtl)
+}
+
+fn roving_keys(orientation: Orientation) -> ControlKeys {
+    ControlKeys::EDGES
+        | match orientation {
+            Orientation::Horizontal => ControlKeys::HORIZONTAL,
+            Orientation::Vertical => ControlKeys::VERTICAL,
+        }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_roving(
+    tree: &UiTree,
+    surface: NodeId,
+    seat: SeatId,
+    order: impl IntoIterator<Item = NodeId>,
+    current: Option<NodeId>,
+    key: &KeyCode,
+    orientation: Orientation,
+) -> Option<NodeId> {
+    let order: SmallVec<[NodeId; 12]> = order
+        .into_iter()
+        .filter(|&node| tree.can_interact_for_seat(surface, seat, node, Interaction::Focus))
+        .collect();
+    let forward = match (key, orientation) {
+        (KeyCode::Home, _) => return order.first().copied(),
+        (KeyCode::End, _) => return order.last().copied(),
+        (KeyCode::Arrow(NavDirection::Right), Orientation::Horizontal) => {
+            !rtl(tree, current.unwrap_or(surface))
+        }
+        (KeyCode::Arrow(NavDirection::Left), Orientation::Horizontal) => {
+            rtl(tree, current.unwrap_or(surface))
+        }
+        (KeyCode::Arrow(NavDirection::Down), Orientation::Vertical) => true,
+        (KeyCode::Arrow(NavDirection::Up), Orientation::Vertical) => false,
+        _ => return None,
+    };
+    RovingFocus::step(
+        &order,
+        current,
+        FocusStep {
+            direction: if forward {
+                FocusDirection::Forward
+            } else {
+                FocusDirection::Backward
+            },
+            wrap: true,
+        },
+    )
 }

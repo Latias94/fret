@@ -349,6 +349,26 @@ impl UiTree {
         id: Option<NodeId>,
         cause: FocusCause,
     ) -> bool {
+        self.focus_in_with_forwarding(root, seat, id, cause, true)
+    }
+
+    pub(super) fn restore_focus_directly(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        id: NodeId,
+    ) -> bool {
+        self.focus_in_with_forwarding(root, seat, Some(id), FocusCause::Restored, false)
+    }
+
+    fn focus_in_with_forwarding(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        id: Option<NodeId>,
+        cause: FocusCause,
+        forward: bool,
+    ) -> bool {
         let enters_popover = cause == FocusCause::Pointer
             && self.top_popover(root, id).is_some_and(|popup| {
                 self.top_popover(root, self.focused_for_seat(seat)) != Some(popup)
@@ -359,11 +379,18 @@ impl UiTree {
             Interaction::Focus
         };
         let id = if let Some(id) = id {
-            let Some(target) = self.resolve_focus_for(id, cause, &|target| {
-                self.can_interact_for_seat(root, seat, target, intent)
-            }) else {
+            let eligible = |target| self.can_interact_for_seat(root, seat, target, intent);
+            if !eligible(id) {
                 return false;
+            }
+            let target = if forward {
+                self.forwarded_focus_for(id, cause, &eligible)
+            } else {
+                id
             };
+            if !self.accepts_focus_cause(target, cause) {
+                return false;
+            }
             Some(target)
         } else {
             None
@@ -978,7 +1005,7 @@ impl UiTree {
             && self.styles.tab_indices.get(id).is_none_or(|&index| index >= 0);
         pub(crate) fn accepts_pointer_focus(&self, id: NodeId) -> bool = self.accepts_focus_cause(id, FocusCause::Pointer);
         pub(crate) fn accepts_accessibility_focus(&self, id: NodeId) -> bool = matches!(self.focus_mode(id), FocusMode::All | FocusMode::Accessibility)
-            || self.is_modal_container(id);
+            || self.control_focus_when_disabled(id) || self.is_modal_container(id);
         fn accepts_focus_cause(&self, id: NodeId, cause: FocusCause) -> bool = self.is_modal_container(id) || match cause {
             FocusCause::Navigated => self.can_focus(id),
             FocusCause::Pointer => matches!(self.focus_mode(id), FocusMode::All | FocusMode::Click),

@@ -194,18 +194,24 @@ impl UiTree {
                     }
                     overlay => overlay,
                 };
-                let interrupted = primary
-                    && ((self.drag_surface() == Some(root) && self.cancel_drag())
-                        || available && self.cancel_key_chord(root)
-                        || self.clear_pointers(root, true)
-                        || editing.is_some_and(|id| self.cancel_text_draft(id, source)));
                 let dismiss = overlay.filter(|layer| {
-                    !interrupted
-                        && layer.dismiss_on_escape
+                    layer.dismiss_on_escape
                         && (primary
                             || scope == Some(layer.root)
                             || target.is_some_and(|id| self.is_within(id, layer.root)))
                 });
+                let editor_overlay = editing.zip(dismiss).is_some_and(|(editor, layer)| {
+                    self.has_edit_control_keys(editor)
+                        && layer.needs_dismiss_receipt()
+                        && (self.is_within(editor, layer.root) || layer.anchor == Some(editor))
+                });
+                let interrupted = primary
+                    && ((self.drag_surface() == Some(root) && self.cancel_drag())
+                        || available && self.cancel_key_chord(root)
+                        || self.clear_pointers(root, true)
+                        || !editor_overlay
+                            && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                let dismiss = dismiss.filter(|_| !interrupted);
                 if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
                     let consumed = self.dismiss_layer(layer, DismissReason::Escape, source, seat);
                     if consumed && let KeyDown { ref stroke, .. } = event {
@@ -247,11 +253,11 @@ impl UiTree {
             }
             Navigate { direction, .. } => {
                 target.is_some()
-                    && editing.is_none()
                     && self.claim_control_key(
                         path,
                         &KeyStroke::logical(Arrow(direction), Default::default()),
                         false,
+                        editing.is_some(),
                     )
                     || self.navigate_input(root, seat, direction, editing.is_some())
             }
@@ -266,6 +272,10 @@ impl UiTree {
                         || self.is_text_input(id)
                         || stroke.primary_letter_for(self.shortcut_platform(), b'a')
                 });
+                if editing.is_some() && self.claim_control_key(path, &stroke, true, true) {
+                    self.reset_key_chord();
+                    return InputResponse::routed(target, true);
+                }
                 // A combobox's single-line search hands vertical arrows to its results.
                 if let Arrow(direction @ (NavDirection::Up | NavDirection::Down)) = stroke.key
                     && stroke.modifiers.without_locks() == Default::default()
@@ -320,7 +330,7 @@ impl UiTree {
                 if path.first().copied().is_some_and(|source| {
                     self.dispatch_keymap(root, target, source, &stroke, repeat, hit_filter)
                 }) || editing.is_none()
-                    && (target.is_some() && self.claim_control_key(path, &stroke, true)
+                    && (target.is_some() && self.claim_control_key(path, &stroke, true, false)
                         || stroke.modifiers.shift
                             && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
                             && owns_text_key.is_none()

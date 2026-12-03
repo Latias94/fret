@@ -1233,10 +1233,11 @@ impl<'a> SourceValidation<'a> {
                 },
         );
         if part_boundary(self.module, &node.tag).is_none() {
+            let ancestor = PartAncestor { name, parent };
             count = count.saturating_add(self.possible_parts(
                 &node.children,
                 &scope.children(),
-                parent.for_child(name),
+                PartParent::Within(&ancestor),
                 query,
             )?);
         }
@@ -1507,7 +1508,7 @@ fn missing_part(tag: &'static str, span: Span, part: &PartSpec, actual: usize) -
 
 pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {
     if module.custom_tags.iter().any(needs_part_validation) {
-        validate_parts(module, roots, PartParent::Descendant, None)?;
+        validate_parts(module, roots, PartParent::Outside, None)?;
     }
     Ok(())
 }
@@ -1520,29 +1521,41 @@ enum PartName<'a> {
 
 #[derive(Clone, Copy)]
 enum PartParent<'a> {
+    Outside,
     Controller,
-    DirectChild(PartName<'a>),
-    Descendant,
+    Within(&'a PartAncestor<'a>),
+}
+
+struct PartAncestor<'a> {
+    name: PartName<'a>,
+    parent: PartParent<'a>,
 }
 
 impl PartParent<'_> {
     fn allows(self, placement: PartPlacement) -> bool {
         match placement {
             PartPlacement::Descendant => true,
+            PartPlacement::DescendantOf(name) => {
+                let mut parent = self;
+                while let Self::Within(ancestor) = parent {
+                    if matches!(ancestor.name, PartName::Unknown)
+                        || matches!(ancestor.name, PartName::Known(Some(part)) if part == name)
+                    {
+                        return true;
+                    }
+                    parent = ancestor.parent;
+                }
+                false
+            }
             PartPlacement::DirectChild => matches!(self, Self::Controller),
             PartPlacement::DirectChildOrChildOf(name) => match self {
-                Self::Controller | Self::DirectChild(PartName::Unknown) => true,
-                Self::DirectChild(PartName::Known(part)) => part == Some(name),
-                Self::Descendant => false,
+                Self::Controller => true,
+                Self::Within(ancestor) if matches!(ancestor.parent, Self::Controller) => {
+                    matches!(ancestor.name, PartName::Unknown)
+                        || matches!(ancestor.name, PartName::Known(Some(part)) if part == name)
+                }
+                _ => false,
             },
-        }
-    }
-
-    fn for_child<'a>(self, name: PartName<'a>) -> PartParent<'a> {
-        if matches!(self, Self::Controller) {
-            PartParent::DirectChild(name)
-        } else {
-            PartParent::Descendant
         }
     }
 }
@@ -1691,10 +1704,14 @@ fn validate_parts(
             validate_parts(module, children, PartParent::Controller, Some(&mut parts))?;
             parts.finish()?;
         } else {
+            let ancestor = PartAncestor {
+                name: PartName::Known(name),
+                parent,
+            };
             validate_parts(
                 module,
                 children,
-                parent.for_child(PartName::Known(name)),
+                PartParent::Within(&ancestor),
                 enclosing.as_deref_mut(),
             )?;
         }
@@ -1775,11 +1792,11 @@ impl LiveParts<'_> {
                 parts.observe(name, parent, node.span, nested)?;
             }
             if nested.is_none() {
-                self.visit(
-                    self.tree.children(id),
-                    parent.for_child(PartName::Known(name)),
-                    parts,
-                )?;
+                let ancestor = PartAncestor {
+                    name: PartName::Known(name),
+                    parent,
+                };
+                self.visit(self.tree.children(id), PartParent::Within(&ancestor), parts)?;
             }
         }
         Ok(())

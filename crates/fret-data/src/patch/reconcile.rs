@@ -119,6 +119,14 @@ impl MountedNode {
 
 pub(super) type ActiveProps = SmallVec<[(SmolStr, UiValue); 2]>;
 
+/// Controller policy for bindings inside a retained subtree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtreeBindings {
+    FollowVisibility,
+    KeepActive,
+    Suspend,
+}
+
 data_records! { [Default] pub(crate) struct MountChanges {
     pub(crate) structural_dirty: bool,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
@@ -127,14 +135,18 @@ data_records! { [Default] pub(crate) struct MountChanges {
     parts_changed: FxHashSet<NodeId>, reordered: FxHashSet<NodeId>,
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
+    subtree_bindings: FxHashMap<NodeId, SubtreeBindings>,
 } }
 impl MountChanges {
     accessors! {
         pub(super) fn props(&self, id: NodeId) -> &[(SmolStr, UiValue)] = self.values.get(&id).map_or(&[], |props| props.as_slice());
         pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&UiValue> = find_prop(self.props(id), name);
         pub(crate) fn keeps_bindings(&self, id: NodeId) -> bool =
-            !self.live_binding_parts.is_empty() && self.prop(id, "part").and_then(UiValue::as_str)
+            self.subtree_bindings.get(&id) == Some(&SubtreeBindings::KeepActive)
+            || !self.live_binding_parts.is_empty() && self.prop(id, "part").and_then(UiValue::as_str)
                 .is_some_and(|name| self.live_binding_parts.contains(&name));
+        pub(crate) fn suspends_bindings(&self, id: NodeId) -> bool =
+            self.subtree_bindings.get(&id) == Some(&SubtreeBindings::Suspend);
         pub(crate) fn changed(&mut self, id: NodeId) -> () = { self.record(id, Change::Properties); };
         fn part_changed(&mut self, id: NodeId) -> () = {
             if self.track_changes && self.pending.get(&id) != Some(&Change::Spawned) {
@@ -263,6 +275,7 @@ impl MountChanges {
             self.reordered.remove(&id);
             self.semantics.remove(&id);
             self.configuration.remove(&id);
+            self.subtree_bindings.remove(&id);
             if self.track_changes {
                 self.sessions_reset.remove(&id);
                 if self.pending.remove(&id) != Some(Change::Spawned) || host_container {
@@ -292,6 +305,7 @@ data_records! {
         lifetime: Arc<()>,
         exiting: FxHashSet<NodeId>,
         exit_paint: FxHashSet<NodeId>,
+        dormant_children: FxHashSet<NodeId>,
     }
 }
 
@@ -306,6 +320,45 @@ impl Drop for MountedBlueprint {
 }
 
 impl MountedBlueprint {
+    /// Overrides visibility-based binding delivery for a live subtree of this mount.
+    pub fn set_subtree_bindings(
+        &self,
+        store: &mut DataStore,
+        node: NodeId,
+        policy: SubtreeBindings,
+    ) -> bool {
+        if !self.is_live_node(node) || self.ensure_mounted(store).is_err() {
+            return false;
+        }
+        let policies = &mut store.mount_changes_mut(self.token).subtree_bindings;
+        match policy {
+            SubtreeBindings::FollowVisibility => policies.remove(&node).is_some(),
+            _ => policies.insert(node, policy) != Some(policy),
+        }
+    }
+
+    /// Schedules authored children to unmount or remount at the next flush. The owning part
+    /// remains mounted so controllers can retain stable IDs and semantic relationships.
+    pub fn set_children_mounted(
+        &mut self,
+        store: &mut DataStore,
+        node: NodeId,
+        mounted: bool,
+    ) -> bool {
+        if !self.is_live_node(node) || self.ensure_mounted(store).is_err() {
+            return false;
+        }
+        let changed = if mounted {
+            self.dormant_children.remove(&node)
+        } else {
+            self.dormant_children.insert(node)
+        };
+        if changed {
+            store.mount_changes_mut(self.token).structural_dirty = true;
+        }
+        changed
+    }
+
     accessors! {
         pub fn root(&self) -> NodeId = self.root;
         pub fn presenting_surface(&self) -> NodeId = self.surface;
@@ -873,7 +926,6 @@ impl MountedBlueprint {
             && tree.layers().contains(id)
             && tree.start_exit(id)
         {
-            tree.set_pseudo_state(id, PseudoState::OPEN, false);
             self.layers.insert(id, request);
             return false;
         }
@@ -893,7 +945,6 @@ impl MountedBlueprint {
                     None => tree.open_layer(surface, layer),
                 };
                 if opened.is_ok() {
-                    tree.set_pseudo_state(id, PseudoState::OPEN, true);
                     let node = &mut self.nodes[id];
                     if !was_exiting
                         && !tree.pseudo_state(id).contains(PseudoState::STARTING)
@@ -1181,6 +1232,7 @@ impl MountedBlueprint {
                 self.key_contexts.remove(&id);
                 self.node_instances.remove(id);
                 self.exit_paint.remove(&id);
+                self.dormant_children.remove(&id);
                 false
             });
             let mut resets = SessionResets {
@@ -1553,7 +1605,21 @@ impl MountedBlueprint {
             if writes_changed {
                 tree.set_write_bindings(id, &node.writes);
             }
-            self.reconcile(tree, store, id, (program, item.children), reset, resets)?;
+            let children = if self.dormant_children.contains(&id) {
+                let children: SmallVec<[NodeId; 8]> = tree
+                    .children(id)
+                    .iter()
+                    .copied()
+                    .filter(|child| self.nodes.contains_key(*child))
+                    .collect();
+                for child in children {
+                    self.remove(tree, store, child);
+                }
+                Vec::new()
+            } else {
+                item.children
+            };
+            self.reconcile(tree, store, id, (program, children), reset, resets)?;
             next.push(id);
         }
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
@@ -1652,6 +1718,7 @@ impl MountedBlueprint {
             self.key_contexts.remove(&id);
             self.exiting.remove(&id);
             self.exit_paint.remove(&id);
+            self.dormant_children.remove(&id);
             self.node_instances.remove(id);
             if let Some(node) = self.nodes.remove(id) {
                 store
@@ -1734,6 +1801,7 @@ accessors! {
             instances: Instances::default(), node_instances: SparseSecondaryMap::new(),
             root_theme: ThemeScope::default(),
             key_contexts: FxHashSet::default(),
+            dormant_children: FxHashSet::default(),
             lifetime: Arc::new(()),
         };
         let themes = mounted.next_theme_stack(&program, store, &[]);

@@ -1,7 +1,10 @@
+use std::time::Duration;
+
 use fret_core::{
-    FocusMode, NodeId, PseudoState, SeatId, UiTree,
-    behaviors::Interaction,
-    input::{ControlKeys, KeyCode, NavDirection},
+    FocusMode, NodeId, PointerFilter, PseudoState, SeatId, UiTree,
+    behaviors::KeepLifecycle,
+    input::{ControlKeys, KeyCode},
+    layout::{Length, Position},
     semantics::Orientation,
 };
 use fret_data::UiValue;
@@ -12,7 +15,7 @@ use smol_str::SmolStr;
 use crate::{
     ControlProjector, ControlState, PartBinding,
     projector::{Projection, activatable, activation},
-    registry::{PANEL, STRIP, TAB},
+    registry::{INDICATOR, PANEL, STRIP, TAB},
 };
 
 #[derive(Debug)]
@@ -20,6 +23,11 @@ pub(crate) struct Tabs {
     pub tabs: SmallVec<[Tab; 4]>,
     pub orientation: Orientation,
     pub automatic: bool,
+    pub roving: Option<NodeId>,
+    pub selected: Option<SmolStr>,
+    pub recent: SmallVec<[SmolStr; 4]>,
+    pub lifecycle: KeepLifecycle,
+    pub indicator: Indicator,
 }
 
 impl Default for Tabs {
@@ -28,6 +36,11 @@ impl Default for Tabs {
             tabs: SmallVec::new(),
             orientation: Orientation::Horizontal,
             automatic: true,
+            roving: None,
+            selected: None,
+            recent: SmallVec::new(),
+            lifecycle: KeepLifecycle::Keep,
+            indicator: Indicator::default(),
         }
     }
 }
@@ -47,6 +60,13 @@ impl Tabs {
             Orientation::Horizontal
         };
         self.automatic = prop("activation").as_str() != Some("manual");
+        self.lifecycle = match prop("keep-lifecycle").as_str() {
+            Some("release") => KeepLifecycle::Release,
+            Some("destroy") => KeepLifecycle::Destroy,
+            _ => KeepLifecycle::Keep,
+        };
+        self.indicator.transformed = prop("indicator-space").as_str() == Some("transformed");
+        self.indicator.duration = crate::runtime::duration_prop(&prop("indicator-duration"), 160);
     }
 
     pub fn sync_parts(
@@ -75,24 +95,8 @@ impl Tabs {
                     })
                 }),
         );
-        self.tabs.sort_by_cached_key(|tab| {
-            let mut path = SmallVec::<[usize; 4]>::new();
-            let mut node = tab.header;
-            while node != root {
-                let Some(parent) = tree.parent(node) else {
-                    break;
-                };
-                path.push(
-                    tree.children(parent)
-                        .iter()
-                        .position(|&child| child == node)
-                        .unwrap_or_default(),
-                );
-                node = parent;
-            }
-            path.reverse();
-            path
-        });
+        self.tabs
+            .sort_by_cached_key(|tab| crate::runtime::authored_order(tree, root, tab.header));
     }
 
     fn control_keys(&self) -> ControlKeys {
@@ -111,19 +115,15 @@ impl Tabs {
         target: NodeId,
         key: &KeyCode,
     ) -> Option<NodeId> {
-        let current = self.tabs.iter().position(|tab| tab.header == target)?;
-        let len = self.tabs.len();
-        let indices = (0..len).map(|offset| match key {
-            KeyCode::Home => offset,
-            KeyCode::End => len - 1 - offset,
-            KeyCode::Arrow(NavDirection::Right | NavDirection::Down) => {
-                (current + 1 + offset) % len
-            }
-            _ => (current + len - 1 - offset) % len,
-        });
-        indices
-            .map(|index| self.tabs[index].header)
-            .find(|&node| tree.can_interact_for_seat(surface, seat, node, Interaction::Focus))
+        crate::runtime::next_roving(
+            tree,
+            surface,
+            seat,
+            self.tabs.iter().map(|tab| tab.header),
+            Some(target),
+            key,
+            self.orientation,
+        )
     }
 
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
@@ -139,18 +139,17 @@ impl Tabs {
             projector.project(tree, control.spec, node, part, projection);
         }
 
-        let accepted = control.accepted.as_str();
+        let accepted = self.selected.as_deref();
         let displayed = control.displayed_value().as_str();
         let selected = self
             .tabs
             .iter()
             .find(|tab| Some(tab.key.as_str()) == accepted);
-        let tab_stop = selected
-            .filter(|tab| {
-                !tree
-                    .pseudo_state(tab.header)
-                    .contains(PseudoState::DISABLED)
-            })
+        let tab_stop = self
+            .roving
+            .and_then(|node| self.tabs.iter().find(|tab| tab.header == node))
+            .filter(|tab| enabled(tree, tab.header))
+            .or(selected)
             .or_else(|| {
                 self.tabs.iter().find(|tab| {
                     !tree
@@ -194,6 +193,142 @@ impl Tabs {
             };
             projector.project(tree, control.spec, part.node, Some(PANEL), projection);
             tree.set_control_hidden(part.node, !active);
+        }
+        if let Some(node) = control.part(INDICATOR) {
+            tree.set_control_hidden(node, selected.is_none());
+            projector.project(
+                tree,
+                control.spec,
+                node,
+                Some(INDICATOR),
+                Projection {
+                    semantics: fret_core::semantics::ControlSemantics {
+                        inert: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn enabled(tree: &UiTree, node: NodeId) -> bool {
+    !tree.pseudo_state(node).contains(PseudoState::DISABLED)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Indicator {
+    from: Option<[f32; 2]>,
+    value: Option<[f32; 2]>,
+    target: Option<[f32; 2]>,
+    elapsed: Duration,
+    duration: Duration,
+    transformed: bool,
+    axis: usize,
+}
+
+impl Indicator {
+    pub fn update(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        header: NodeId,
+        orientation: Orientation,
+    ) -> Option<[f32; 2]> {
+        let parent = tree.parent(node)?;
+        let axis = usize::from(orientation == Orientation::Vertical);
+        let parent_bounds = tree.bounds(parent)?;
+        let header_rect = if self.transformed {
+            tree.visual_bounds(header)?
+        } else {
+            tree.bounds(header)?
+        };
+        let start = [header_rect.x, header_rect.y];
+        let end = [start[0] + header_rect.width, start[1] + header_rect.height];
+        let projected = if self.transformed {
+            let corners = [start, end, [start[0], end[1]], [end[0], start[1]]];
+            let mut first = f32::INFINITY;
+            let mut last = f32::NEG_INFINITY;
+            for corner in corners {
+                let point = tree.layout_point(parent, corner)?[axis];
+                first = first.min(point);
+                last = last.max(point);
+            }
+            [first + tree.scroll_offset(parent)[axis], last - first]
+        } else {
+            [start[axis], [header_rect.width, header_rect.height][axis]]
+        };
+        if projected[1] <= 0.0 || !projected.iter().all(|value| value.is_finite()) {
+            return self.value;
+        }
+        let parent_border = tree.box_model(parent).map_or(0.0, |model| {
+            if axis == 0 {
+                model.padding.x - model.border.x
+            } else {
+                model.padding.y - model.border.y
+            }
+        });
+        let target = [
+            projected[0] - [parent_bounds.x, parent_bounds.y][axis] - parent_border,
+            projected[1],
+        ];
+        if self.target != Some(target) {
+            self.from = self.value;
+            self.target = Some(target);
+            self.elapsed = Duration::ZERO;
+        }
+        if self.value.is_none()
+            || self.duration.is_zero()
+            || tree.reduced_motion()
+            || self.axis != axis
+        {
+            self.value = Some(target);
+            self.from = Some(target);
+            self.elapsed = self.duration;
+        }
+        self.axis = axis;
+        self.value
+    }
+
+    pub fn advance(&mut self, elapsed: Duration) {
+        let (Some(from), Some(target)) = (self.from, self.target) else {
+            return;
+        };
+        self.elapsed = self.elapsed.saturating_add(elapsed).min(self.duration);
+        let fraction = if self.duration.is_zero() {
+            1.0
+        } else {
+            self.elapsed.as_secs_f32() / self.duration.as_secs_f32()
+        };
+        let eased = fraction * fraction * (3.0 - 2.0 * fraction);
+        self.value = Some(std::array::from_fn(|index| {
+            from[index] + (target[index] - from[index]) * eased
+        }));
+    }
+
+    pub fn moving(&self) -> bool {
+        self.value != self.target
+    }
+
+    pub fn apply(&self, tree: &mut UiTree, node: NodeId) {
+        if let Some([start, length]) = self.value
+            && let Ok(mut marker) = tree.node_mut(node)
+        {
+            let _ = marker.edit_style(|style| {
+                style.position = Position::Absolute;
+                style.pointer_filter = PointerFilter::IgnoreTree;
+                style.focus_mode = FocusMode::None;
+                if self.axis == 0 {
+                    style.inset.left = Some(Length::Px(start));
+                    style.inset.right = Some(Length::Auto);
+                    style.width = Length::Px(length);
+                } else {
+                    style.inset.top = Length::Px(start);
+                    style.inset.bottom = Length::Auto;
+                    style.height = Length::Px(length);
+                }
+            });
         }
     }
 }

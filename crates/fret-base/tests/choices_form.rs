@@ -1,0 +1,755 @@
+use std::time::Duration;
+
+use fret_base::{
+    BaseRuntime, ControlAttachErrorKind, ControlEvent, ControlInput, DraftPhase, WriteOutcome,
+    WriteRejection,
+};
+use fret_core::{
+    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
+    NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    layout::{LayoutPass, ViewportMetrics},
+    semantics::{
+        Orientation, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
+    },
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+const RACK: &str = r#"
+action strike
+action seal
+action wrench
+action route_change
+template SignalRack {
+    box flex-direction=column {
+        base_button on-press=strike {
+            box height=32 { box id=lever part=trigger class=handle width=88 height=32; }
+        }
+        hold_button on-press=seal hold-ms=400 cancel-threshold=6 {
+            box id=seal-pad part=trigger height=34 width=100 aria-label="Seal"
+        }
+        switch id=circuit bind:value="{powered}" {
+            box id=wire part=trigger height=30 aria-label="Power"
+        }
+        checkbox id=latch default-value=#null {
+            text "Latch" id=lock part=trigger height=30
+        }
+        checkbox_group id=filters default-value="{initial_filters}" {
+            text "All" id=all-filters part=trigger height=27
+            box flex-direction=row height=28 {
+                text "Lime" id=lime-chip part=item item-key=lime width=80
+                text "Ash" id=ash-chip part=item item-key=ash width=80
+                text "Clay" id=clay-chip part=item item-key=clay width=80 disabled=#true
+            }
+        }
+        radio_group id=routes orientation=horizontal direction=rtl value="{route}" on-change=route_change {
+            box flex-direction=row height=34 {
+                text "Canal" id=canal-pad part=item item-key=canal width=80
+                text "Hill" id=hill-pad part=item item-key=hill width=80 disabled=#true
+                text "Harbor" id=harbor-pad part=item item-key=harbor width=80
+                text "Forest" id=forest-pad part=item item-key=forest width=80
+            }
+        }
+        toggle_group id=marks multiple=#true allow-empty=#false {
+            box flex-direction=row height=34 {
+                text "Pin" id=pin-pad part=item item-key=pin width=80
+                text "Flag" id=flag-pad part=item item-key=flag width=80
+            }
+        }
+        toggle_group id=marker {
+            text "Dot" id=dot-pad part=item item-key=dot height=27
+        }
+        toolbar id=bench orientation=vertical {
+            box flex-direction=column {
+                button "Wrench" id=wrench-pad part=item height=30 on-click=wrench
+                button "Clamp" id=clamp-pad part=item height=30
+                toggle id=lathe part=item {
+                    text "Lathe" id=lathe-pad part=trigger height=30
+                }
+            }
+        }
+        button "Exit" id=exit-pad height=30
+    }
+}
+"#;
+
+const LEDGER: &str = r#"
+action archive
+template LedgerPage {
+    box flex-direction=column {
+        form id=ledger on-submit=archive {
+            box flex-direction=column {
+                fieldset id=details disabled="{frozen}" flex-direction=column {
+                    text "Record" part=label id=heading
+                    field id=origin required=#true required-message="Name the origin" {
+                        box flex-direction=column {
+                            text "Origin" id=origin-label part=label
+                            text_input id=origin-editor part=input height=34 width=240
+                            text "" id=origin-error part=error height=24
+                        }
+                    }
+                    field id=destination required=#true {
+                        text_input id=destination-editor part=input height=34 width=240
+                        text "" id=destination-error part=error height=24
+                    }
+                    field id=amount error="{host_error}" {
+                        box part=input {
+                            drag_number id=weight bind:value="{weight}" min=0 max=100 {
+                                text_input id=weight-editor part=input height=34 width=240
+                            }
+                        }
+                        text "" id=weight-error part=error height=24
+                    }
+                }
+                box id=archive-pad part=trigger class=stamp height=32 aria-label="Archive"
+                box id=divider height=16
+            }
+        }
+    }
+}
+"#;
+
+struct Harness {
+    tree: UiTree,
+    store: DataStore,
+    runtime: BaseRuntime,
+    mount: MountedBlueprint,
+    text: TextLayoutCache,
+}
+
+impl Harness {
+    fn new(source: &str, template: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut runtime = BaseRuntime::default();
+        for (path, value) in [
+            ("powered", UiValue::Bool(false)),
+            ("initial_filters", list(&["lime"])),
+            ("route", UiValue::from("canal")),
+            ("weight", UiValue::F64(25.0)),
+            ("host_error", UiValue::Null),
+            ("frozen", UiValue::Bool(false)),
+        ] {
+            let path = store.path(path);
+            let _ = store.set(path, value);
+        }
+        let mount = runtime
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                template,
+                Default::default(),
+            )
+            .unwrap();
+        let mut ui = Self {
+            tree,
+            store,
+            runtime,
+            mount,
+            text: TextLayoutCache::new(),
+        };
+        ui.layout();
+        ui
+    }
+
+    fn layout(&mut self) {
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([360.0, 640.0])).with_text(&mut self.text, 1.0),
+        );
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(key))
+            .unwrap()
+    }
+
+    fn control(&self, key: &str) -> &fret_base::ControlState {
+        self.runtime
+            .state(self.runtime.control(self.node(key)).unwrap())
+            .unwrap()
+    }
+
+    fn focus(&mut self, key: &str) {
+        let target = self.node(key);
+        assert!(self.tree.set_focus_in(self.mount.root(), target));
+    }
+
+    fn dispatch(&mut self, event: InputEvent) -> fret_core::InputResponse {
+        self.runtime.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event,
+            Default::default(),
+        )
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        let _ = self.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, Default::default()),
+            repeat: false,
+        });
+    }
+
+    fn pointer(&mut self, key: &str, down: bool) -> [f32; 2] {
+        let bounds = self.tree.visual_bounds(self.node(key)).unwrap();
+        let point = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let _ = self.dispatch(if down {
+            InputEvent::PointerDown { id, button, point }
+        } else {
+            InputEvent::PointerUp { id, button, point }
+        });
+        point
+    }
+
+    fn advance(&mut self, frame: u64, millis: u64) {
+        self.runtime.advance(
+            &mut self.tree,
+            &mut self.store,
+            frame,
+            Duration::from_millis(millis),
+        );
+    }
+
+    fn action_count(&mut self, name: &str) -> usize {
+        self.tree
+            .drain_actions()
+            .filter(|action| match action {
+                UiAction::Trigger { action, .. } => self
+                    .store
+                    .action_interner()
+                    .resolve(*action)
+                    .is_some_and(|resolved| resolved.ends_with(name)),
+                _ => false,
+            })
+            .count()
+    }
+
+    fn attr(&self, node: &str, key: &str) -> Option<&str> {
+        self.tree.state_attr(self.node(node), key)
+    }
+
+    fn semantics(&self, target: &str) -> fret_core::semantics::SemanticsNode {
+        self.tree.semantic_node(self.node(target)).unwrap()
+    }
+
+    fn activate(&mut self, target: &str) -> Option<fret_base::EditKey> {
+        self.send(target, ControlEvent::Activate)
+    }
+
+    fn send(&mut self, target: &str, event: ControlEvent) -> Option<fret_base::EditKey> {
+        let target = self.node(target);
+        self.runtime.handle(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            ControlInput {
+                target,
+                source: ChangeSource::Keyboard,
+                seat: SeatId::PRIMARY,
+                event,
+            },
+        )
+    }
+
+    fn set(&mut self, path: &str, value: UiValue) {
+        let path = self.store.path(path);
+        assert!(self.store.set(path, value));
+        self.runtime
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+        self.layout();
+    }
+}
+
+fn list(keys: &[&str]) -> UiValue {
+    UiValue::from(
+        keys.iter()
+            .map(|&key| UiValue::from(key))
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn trigger_uses_core_press_and_keyboard_activation_once() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    ui.pointer("lever", true);
+    assert!(
+        ui.tree
+            .pseudo_state(ui.node("lever"))
+            .contains(PseudoState::ACTIVE)
+    );
+    assert_eq!(ui.action_count("strike"), 0);
+    ui.pointer("lever", false);
+    assert!(
+        !ui.tree
+            .pseudo_state(ui.node("lever"))
+            .contains(PseudoState::ACTIVE)
+    );
+    assert_eq!(ui.action_count("strike"), 1);
+    ui.focus("lever");
+    ui.key(KeyCode::Space);
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.action_count("strike"), 2);
+    assert_eq!(ui.semantics("lever").role, SemanticsRole::Button);
+    let mut disabled = Harness::new(
+        &RACK.replace("on-press=strike", "on-press=strike disabled=#true"),
+        "SignalRack",
+    );
+    disabled.pointer("lever", true);
+    disabled.pointer("lever", false);
+    assert!(disabled.activate("lever").is_none());
+    assert_eq!(disabled.action_count("strike"), 0);
+    assert!(
+        disabled
+            .semantics("lever")
+            .flags
+            .contains(SemanticsFlags::DISABLED)
+    );
+}
+
+#[test]
+fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    ui.pointer("seal-pad", true);
+    ui.advance(1, 100);
+    let progress: f32 = ui
+        .attr("seal-pad", "data-progress")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((progress - 0.25).abs() < f32::EPSILON);
+    ui.pointer("seal-pad", false);
+    ui.advance(2, 400);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
+    assert_eq!(ui.action_count("seal"), 0);
+
+    let [x, y] = ui.pointer("seal-pad", true);
+    let _ = ui.dispatch(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point: [x + 8.0, y],
+        delta: [8.0, 0.0],
+    });
+    ui.pointer("seal-pad", false);
+    ui.advance(3, 400);
+    assert_eq!(ui.action_count("seal"), 0);
+
+    ui.pointer("seal-pad", true);
+    let _ = ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    ui.advance(4, 400);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
+    assert_eq!(ui.action_count("seal"), 0);
+    ui.pointer("seal-pad", false);
+
+    ui.focus("seal-pad");
+    ui.key(KeyCode::Space);
+    ui.key(KeyCode::Escape);
+    ui.advance(5, 400);
+    assert_eq!(ui.action_count("seal"), 0);
+    ui.key(KeyCode::Space);
+    ui.advance(6, 399);
+    assert_eq!(ui.action_count("seal"), 0);
+    ui.advance(7, 1);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("complete"));
+    ui.advance(8, 400);
+    let _ = ui.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+    });
+    assert_eq!(ui.action_count("seal"), 1);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
+
+    ui.pointer("seal-pad", true);
+    ui.advance(9, 400);
+    ui.pointer("seal-pad", false);
+    assert_eq!(ui.action_count("seal"), 1);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
+}
+
+#[test]
+fn switch_receipts_and_checkbox_group_project_only_accepted_state() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    assert_eq!(ui.semantics("wire").role, SemanticsRole::Switch);
+    assert!(
+        ui.send("wire", ControlEvent::Commit(UiValue::Null))
+            .is_none()
+    );
+    let node = ui.node("wire");
+    let request = SemanticActionRequest::new(&ui.tree, node, SemanticsActions::ACTIVATE, None);
+    let write = ui
+        .runtime
+        .dispatch_semantic(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.mount.root(),
+            SeatId::PRIMARY,
+            request,
+        )
+        .unwrap();
+    assert_eq!(ui.attr("wire", "data-state"), Some("off"));
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        write,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(true),
+            revision: 2
+        }
+    ));
+    assert_eq!(ui.attr("wire", "data-state"), Some("on"));
+    let flags = ui.semantics("wire").flags;
+    assert!(flags.contains(SemanticsFlags::CHECKED));
+    assert!(!flags.contains(SemanticsFlags::MIXED));
+
+    assert!(ui.semantics("lock").flags.contains(SemanticsFlags::MIXED));
+    ui.activate("lock").unwrap();
+    assert!(ui.semantics("lock").flags.contains(SemanticsFlags::CHECKED));
+    assert!(
+        ui.semantics("all-filters")
+            .flags
+            .contains(SemanticsFlags::MIXED)
+    );
+    ui.activate("all-filters").unwrap();
+    assert_eq!(
+        ui.control("filters").accepted_value(),
+        &list(&["lime", "ash"])
+    );
+    assert!(
+        ui.semantics("all-filters")
+            .flags
+            .contains(SemanticsFlags::CHECKED)
+    );
+    assert!(ui.activate("clay-chip").is_none());
+    ui.activate("ash-chip").unwrap();
+    assert!(
+        ui.semantics("all-filters")
+            .flags
+            .contains(SemanticsFlags::MIXED)
+    );
+    ui.activate("all-filters").unwrap();
+    ui.activate("all-filters").unwrap();
+    assert_eq!(ui.control("filters").accepted_value(), &list(&[]));
+}
+
+#[test]
+fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    ui.focus("canal-pad");
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(ui.node("forest-pad")));
+    assert_eq!(
+        ui.semantics("routes").orientation,
+        Some(Orientation::Horizontal)
+    );
+    assert_eq!(ui.semantics("forest-pad").role, SemanticsRole::RadioButton);
+    assert!(
+        ui.semantics("canal-pad")
+            .flags
+            .contains(SemanticsFlags::CHECKED)
+    );
+    assert_eq!(ui.action_count("route_change"), 1);
+    ui.set("route", UiValue::from("forest"));
+    assert!(
+        ui.semantics("forest-pad")
+            .flags
+            .contains(SemanticsFlags::CHECKED)
+    );
+    ui.focus("canal-pad");
+    ui.key(KeyCode::Arrow(NavDirection::Down));
+    assert_eq!(ui.tree.focused(), Some(ui.node("harbor-pad")));
+    assert_eq!(ui.action_count("route_change"), 1);
+    ui.set("route", UiValue::from("harbor"));
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("pin-pad")));
+    ui.key(KeyCode::Space);
+    ui.key(KeyCode::Space);
+    assert_eq!(ui.control("marks").accepted_value(), &list(&["pin"]));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(ui.node("flag-pad")));
+    assert_eq!(ui.control("marks").accepted_value(), &list(&["pin"]));
+    ui.key(KeyCode::Space);
+    assert_eq!(
+        ui.control("marks").accepted_value(),
+        &list(&["pin", "flag"])
+    );
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("dot-pad")));
+    ui.key(KeyCode::Space);
+    assert_eq!(ui.control("marker").accepted_value(), &UiValue::from("dot"));
+    ui.key(KeyCode::Space);
+    assert_eq!(ui.control("marker").accepted_value(), &UiValue::Null);
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("wrench-pad")));
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.action_count("wrench"), 1);
+    ui.key(KeyCode::Arrow(NavDirection::Down));
+    assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
+    ui.key(KeyCode::Arrow(NavDirection::Down));
+    assert_eq!(ui.tree.focused(), Some(ui.node("lathe-pad")));
+    ui.key(KeyCode::Space);
+    assert_eq!(ui.control("lathe").accepted_value(), &UiValue::Bool(true));
+    ui.key(KeyCode::Arrow(NavDirection::Up));
+    assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("exit-pad")));
+    ui.key(KeyCode::Tab);
+    ui.focus("dot-pad");
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
+    assert_eq!(ui.semantics("bench").role, SemanticsRole::Toolbar);
+}
+
+#[test]
+fn field_validates_on_submit_and_tracks_focus_touch_and_fill_independently() {
+    let mut ui = Harness::new(LEDGER, "LedgerPage");
+    assert_eq!(ui.attr("origin", "data-invalid"), None);
+    ui.focus("origin-editor");
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.attr("origin", "data-touched"), Some("true"));
+    assert_eq!(ui.attr("origin", "data-dirty"), None);
+    assert_eq!(ui.attr("origin", "data-error"), None);
+    assert!(ui.activate("archive-pad").is_none());
+    assert_eq!(ui.action_count("archive"), 0);
+    assert_eq!(ui.tree.focused(), Some(ui.node("origin-editor")));
+    assert_eq!(ui.attr("origin", "data-error-code"), Some("valueMissing"));
+    assert_eq!(ui.attr("origin", "data-focused"), Some("true"));
+    assert_eq!(ui.attr("ledger", "data-valid"), Some("false"));
+    let input = ui.semantics("origin-editor");
+    assert_eq!(input.labelled_by, Some(ui.node("origin-label")));
+    assert_eq!(input.described_by, Some(ui.node("origin-error")));
+    assert!(input.flags.contains(SemanticsFlags::INVALID));
+
+    let _ = ui.dispatch(InputEvent::ImePreedit {
+        text: "名".into(),
+        selection_utf16: None,
+    });
+    assert_eq!(ui.attr("origin", "data-filled"), None);
+    assert_eq!(ui.attr("origin", "data-dirty"), None);
+    assert_eq!(ui.attr("origin", "data-error-code"), Some("valueMissing"));
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.action_count("archive"), 0);
+    let _ = ui.dispatch(InputEvent::TextCommit("名".into()));
+    assert_eq!(ui.attr("origin", "data-filled"), Some("true"));
+    assert_eq!(ui.attr("origin", "data-dirty"), Some("true"));
+    assert_eq!(ui.attr("origin", "data-valid"), Some("true"));
+    assert_eq!(ui.attr("origin", "data-error"), None);
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.tree.focused(), Some(ui.node("destination-editor")));
+    let _ = ui.dispatch(InputEvent::TextCommit("South".into()));
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.action_count("archive"), 1);
+    assert_eq!(ui.semantics("ledger").role, SemanticsRole::Form);
+}
+
+#[test]
+fn disabled_fieldset_preserves_host_errors_and_excludes_disabled_fields_from_submit() {
+    let mut ui = Harness::new(LEDGER, "LedgerPage");
+    ui.set("host_error", UiValue::from("Weight unavailable"));
+    ui.set("frozen", UiValue::Bool(true));
+    assert_eq!(ui.attr("amount", "data-disabled"), Some("true"));
+    assert_eq!(ui.attr("amount", "data-error"), Some("Weight unavailable"));
+    assert!(
+        ui.semantics("amount")
+            .flags
+            .contains(SemanticsFlags::DISABLED | SemanticsFlags::INVALID)
+    );
+    ui.pointer("divider", true);
+    ui.pointer("divider", false);
+    assert_eq!(ui.action_count("archive"), 0);
+    ui.activate("archive-pad").unwrap();
+    assert_eq!(ui.action_count("archive"), 1);
+    ui.set("frozen", UiValue::Bool(false));
+    assert!(ui.activate("archive-pad").is_none());
+    assert_eq!(ui.tree.focused(), Some(ui.node("origin-editor")));
+}
+
+#[test]
+fn standalone_field_shows_required_error_after_user_clears_text() {
+    let source = r#"
+template Ticket {
+    field id=subject required=#true {
+        text_input id=subject-input part=input width=180 height=34
+        text "" id=subject-error part=error
+    }
+}
+"#;
+    let mut ui = Harness::new(source, "Ticket");
+    ui.focus("subject-input");
+    assert_eq!(ui.attr("subject", "data-valid"), None);
+    let _ = ui.dispatch(InputEvent::TextCommit("X".into()));
+    assert_eq!(ui.attr("subject", "data-valid"), Some("true"));
+    ui.key(KeyCode::Backspace);
+    assert_eq!(ui.attr("subject", "data-filled"), None);
+    assert_eq!(ui.attr("subject", "data-dirty"), Some("true"));
+    assert_eq!(ui.attr("subject", "data-touched"), None);
+    assert_eq!(ui.attr("subject", "data-error-code"), Some("valueMissing"));
+    assert!(
+        ui.semantics("subject-input")
+            .flags
+            .contains(SemanticsFlags::INVALID)
+    );
+}
+
+#[test]
+fn nested_write_rejection_displays_inline_without_retiring_draft_or_focus() {
+    let mut ui = Harness::new(LEDGER, "LedgerPage");
+    ui.focus("weight-editor");
+    let draft = UiValue::F64(83.0);
+    let key = ui
+        .send("weight-editor", ControlEvent::Commit(draft.clone()))
+        .unwrap();
+    let rejection = WriteRejection {
+        code: "read_only_record".into(),
+        message: "This record is locked".into(),
+    };
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Rejected(rejection)
+    ));
+    assert_eq!(ui.control("weight").draft_value(), Some(&draft));
+    assert_eq!(ui.control("weight").accepted_value(), &UiValue::F64(25.0));
+    assert_eq!(ui.tree.focused(), Some(ui.node("weight-editor")));
+    assert_eq!(
+        ui.attr("amount", "data-error-code"),
+        Some("read_only_record")
+    );
+    assert_eq!(
+        ui.attr("amount", "data-error"),
+        Some("This record is locked")
+    );
+    assert!(
+        matches!(ui.tree.kind(ui.node("weight-error")), Some(NodeKind::Text(text)) if text == "This record is locked")
+    );
+}
+
+#[test]
+fn enter_confirms_the_field_before_the_form_can_submit() {
+    let source = LEDGER.replace("required=#true", "required=#false");
+    let mut ui = Harness::new(&source, "LedgerPage");
+    ui.focus("weight-editor");
+    let editor = ui.node("weight-editor");
+    assert!(ui.tree.set_text_selection_utf16(editor, [0, 2]));
+    assert!(ui.dispatch(InputEvent::TextCommit("42".into())).consumed);
+    assert_eq!(
+        ui.control("weight").draft_phase(),
+        Some(DraftPhase::Editing)
+    );
+    assert!(ui.activate("archive-pad").is_none());
+    ui.key(KeyCode::Enter);
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let [
+        UiAction::SetPath {
+            phase: EditPhase::Begin,
+            ..
+        },
+        commit @ UiAction::SetPath {
+            phase: EditPhase::Commit,
+            mode: EditMode::Absolute(UiValue::F64(42.0)),
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected only the field's write actions, got {actions:?}");
+    };
+    let key = ui.runtime.edit_key_for_action(commit).unwrap();
+    assert!(ui.activate("archive-pad").is_none());
+    ui.advance(1, 0);
+    assert_eq!(
+        ui.control("weight").draft_phase(),
+        Some(DraftPhase::AwaitingReceipt)
+    );
+    ui.key(KeyCode::Enter);
+    assert!(ui.activate("archive-pad").is_none());
+    assert!(ui.tree.pending_actions().is_empty());
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: UiValue::F64(42.0),
+            revision: 2
+        },
+    ));
+    assert_eq!(ui.control("weight").accepted_value(), &UiValue::F64(42.0));
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.action_count("archive"), 1);
+
+    let source = source.replace("bind:value=\"{weight}\"", "default-value=25");
+    let mut ui = Harness::new(&source, "LedgerPage");
+    ui.focus("weight-editor");
+    let editor = ui.node("weight-editor");
+    assert!(ui.tree.set_text_selection_utf16(editor, [0, 2]));
+    assert!(ui.dispatch(InputEvent::TextCommit("42".into())).consumed);
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.control("weight").accepted_value(), &UiValue::F64(42.0));
+    assert_eq!(ui.action_count("archive"), 0);
+}
+
+#[test]
+fn invalid_part_cardinality_rejects_the_replacement_skin_without_detaching_live_parts() {
+    let mut ui = Harness::new(LEDGER, "LedgerPage");
+    ui.focus("origin-editor");
+    let editor = ui.node("origin-editor");
+    let source = LEDGER.replace(
+        "id=origin-editor part=input",
+        "id=origin-editor part=decoration",
+    );
+    let error = ui
+        .runtime
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(&source).unwrap(),
+        )
+        .unwrap_err();
+    let error = error.control_attachment().unwrap();
+    assert_eq!(error.tag, "field");
+    assert_eq!(error.part, "input");
+    assert!(matches!(
+        error.kind,
+        ControlAttachErrorKind::Missing {
+            minimum: 1,
+            actual: 0
+        }
+    ));
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(ui.node("origin-editor"), editor);
+
+    let source = LEDGER.replace(
+        "text \"Origin\" id=origin-label part=label",
+        "text \"Origin\" part=label; text \"Duplicate\" part=label;",
+    );
+    let error = ui
+        .runtime
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(&source).unwrap(),
+        )
+        .unwrap_err();
+    let error = error.control_attachment().unwrap();
+    assert_eq!(error.tag, "field");
+    assert_eq!(error.part, "label");
+    assert!(matches!(
+        error.kind,
+        ControlAttachErrorKind::Duplicate {
+            maximum: 1,
+            actual: 2
+        }
+    ));
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(ui.node("origin-editor"), editor);
+}

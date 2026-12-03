@@ -106,6 +106,7 @@ impl ProjectSchema {
                     .map(|part| {
                         let (placement, parent) = match part.placement {
                             PartPlacement::Descendant => ("descendant", None),
+                            PartPlacement::DescendantOf(parent) => ("descendant-of", Some(parent)),
                             PartPlacement::DirectChild => ("direct-child", None),
                             PartPlacement::DirectChildOrChildOf(parent) => {
                                 ("direct-child-or-child-of", Some(parent))

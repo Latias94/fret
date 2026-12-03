@@ -1,0 +1,714 @@
+use fret_base::{
+    BaseRuntime, Collection, CollectionItem, ControlId, ControlState, DismissReason, WriteOutcome,
+    WriteRejection, fuzzy_match,
+};
+use fret_core::{
+    ActionId, ChangeSource, CommandAvailability, CommandDescriptor, EditMode, EditPhase,
+    InputEvent, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree,
+    layout::{LayoutPass, ViewportMetrics},
+    semantics::{HasPopup, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, VirtualRowPool, parse_blueprint, patch::MountedBlueprint};
+use smol_str::SmolStr;
+
+#[derive(Clone, Copy)]
+struct Skin {
+    template: &'static str,
+    control: &'static str,
+    opener: &'static str,
+    editor: &'static str,
+    content: &'static str,
+    results: &'static str,
+    group: &'static str,
+    rows: [&'static str; 4],
+    prior: &'static str,
+    class: &'static str,
+    nested: bool,
+}
+
+const SKINS: [Skin; 2] = [
+    Skin {
+        template: "Beacon",
+        control: "dial",
+        opener: "knob",
+        editor: "tuner",
+        content: "channels",
+        results: "matches",
+        group: "band",
+        rows: ["walk", "trunk", "branch", "canopy"],
+        prior: "station",
+        class: "polished",
+        nested: false,
+    },
+    Skin {
+        template: "Gallery",
+        control: "index",
+        opener: "latch",
+        editor: "lookup",
+        content: "drawer",
+        results: "catalogue",
+        group: "folio",
+        rows: ["margin", "groove", "shelf", "panel"],
+        prior: "workbench",
+        class: "engraved",
+        nested: true,
+    },
+];
+
+impl Skin {
+    fn source(self, kind: &str, properties: &str) -> String {
+        let opener = match kind {
+            "select" | "command_palette" => format!(
+                "box id={} part=trigger width=100 height=30 aria-label=Open;",
+                self.opener
+            ),
+            _ => String::new(),
+        };
+        let editor = format!(
+            "text_input id={} part=input height=36 width=130 aria-label=Find;",
+            self.editor
+        );
+        let outside = if matches!(kind, "combobox" | "autocomplete") {
+            editor.as_str()
+        } else {
+            opener.as_str()
+        };
+        let mut rows = String::new();
+        for (index, (key, label)) in [
+            ("aster", "Aster"),
+            ("birch", "Birch"),
+            ("cedar", "Cedar"),
+            ("cypress", "Cypress"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let node = self.rows[index];
+            let disabled = if key == "birch" { "disabled=#true" } else { "" };
+            let row = if kind == "command_palette" {
+                format!(
+                    r#"box id={node} part=option height=32 {{
+                        text "" part=option-label;
+                        text "" part=shortcut;
+                        text "" part=disabled-reason;
+                    }}"#
+                )
+            } else if self.nested {
+                format!(
+                    r#"box id={node} part=option item-key={key} {disabled} height=32 {{
+                        box {{ text "{label}" part=option-label; }}
+                    }}"#
+                )
+            } else {
+                format!(
+                    r#"text "{label}" id={node} part=option item-key={key} {disabled} height=32;"#
+                )
+            };
+            rows.push_str(&row);
+            rows.push('\n');
+        }
+        if kind == "command_palette" {
+            rows = format!(
+                "{editor} box id={} part=results flex-direction=column {{ {rows} }}",
+                self.results
+            );
+        } else {
+            rows = format!(
+                "box id={} part=group aria-label=Plants flex-direction=column {{ {rows} }}",
+                self.group
+            );
+        }
+        let content = format!(
+            "box id={} part=content flex-direction=column width=150 {{ {rows} }}",
+            self.content
+        );
+        let body = if self.nested {
+            format!("box flex-direction=column {{ {outside} box {{ {content} }} }}")
+        } else {
+            format!("{outside} {content}")
+        };
+        let Self {
+            template,
+            control,
+            prior,
+            class,
+            ..
+        } = self;
+        format!(
+            "template {template} {{
+                box width=440 height=360 flex-direction=column {{
+                    box id={prior} focusable=#true height=26;
+                    {kind} id={control} class={class} {properties} width=180 flex-direction=column {{
+                        {body}
+                    }}
+                }}
+            }}"
+        )
+    }
+}
+
+struct Harness {
+    tree: UiTree,
+    store: DataStore,
+    runtime: BaseRuntime,
+    mount: MountedBlueprint,
+    text: TextLayoutCache,
+}
+
+impl Harness {
+    fn new(source: &str, template: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let selection = store.path("selection");
+        assert!(store.set(selection, "aster".into()));
+        let mut runtime = BaseRuntime::default();
+        let mount = runtime
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                template,
+                Default::default(),
+            )
+            .unwrap();
+        let mut ui = Self {
+            tree,
+            store,
+            runtime,
+            mount,
+            text: TextLayoutCache::new(),
+        };
+        ui.layout();
+        ui
+    }
+
+    fn skin(skin: Skin, kind: &str, properties: &str) -> Self {
+        Self::new(&skin.source(kind, properties), skin.template)
+    }
+
+    fn layout(&mut self) {
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([440.0, 360.0])).with_text(&mut self.text, 1.0),
+        );
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(key))
+            .unwrap()
+    }
+
+    fn control(&self, key: &str) -> ControlId {
+        self.runtime.control(self.node(key)).unwrap()
+    }
+
+    fn collection(&self, skin: Skin) -> &Collection {
+        self.runtime.collection(self.control(skin.control)).unwrap()
+    }
+
+    fn state(&self, skin: Skin) -> &ControlState {
+        self.runtime.state(self.control(skin.control)).unwrap()
+    }
+
+    fn focus(&mut self, key: &str) {
+        assert!(self.tree.set_focus_in(self.mount.root(), self.node(key)));
+    }
+
+    fn dispatch(&mut self, event: InputEvent) -> InputResponse {
+        self.runtime.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event,
+            Default::default(),
+        )
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        self.stroke(key, Modifiers::default());
+    }
+
+    fn stroke(&mut self, key: KeyCode, modifiers: Modifiers) {
+        assert!(
+            self.dispatch(InputEvent::KeyDown {
+                stroke: KeyStroke::logical(key, modifiers),
+                repeat: false,
+            })
+            .consumed
+        );
+    }
+
+    fn pointer(&mut self, node: NodeId, down: bool) -> InputResponse {
+        let bounds = self.tree.visual_bounds(node).unwrap();
+        let point = [bounds.x + 4.0, bounds.y + 4.0];
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        self.dispatch(if down {
+            InputEvent::PointerDown { id, point, button }
+        } else {
+            InputEvent::PointerUp { id, point, button }
+        })
+    }
+
+    fn active(&self, owner: NodeId) -> Option<NodeId> {
+        self.tree.semantic_node(owner).unwrap().active_descendant
+    }
+}
+
+#[test]
+fn listbox_groups_skip_disabled_and_multiselect_with_typeahead() {
+    for skin in SKINS {
+        let mut ui = Harness::skin(skin, "listbox", "multiple=#true");
+        let owner = ui.node(skin.control);
+        let [aster, birch, cedar, cypress] = skin.rows.map(|key| ui.node(key));
+        let list = ui.tree.semantic_node(owner).unwrap();
+        assert_eq!(list.role, SemanticsRole::ListBox);
+        assert!(list.multiselectable);
+        assert_eq!(
+            ui.tree.semantic_node(ui.node(skin.group)).unwrap().role,
+            SemanticsRole::Group
+        );
+        assert!(
+            ui.tree
+                .semantic_flags(birch)
+                .contains(SemanticsFlags::DISABLED)
+        );
+        ui.focus(skin.control);
+        assert_eq!(ui.active(owner), Some(aster));
+        ui.key(KeyCode::Space);
+        ui.key(KeyCode::Arrow(NavDirection::Down));
+        assert_eq!(ui.active(owner), Some(cedar));
+        ui.key(KeyCode::Space);
+        assert_eq!(
+            ui.state(skin).accepted_value(),
+            &UiValue::List(["aster".into(), "cedar".into()].into())
+        );
+        assert!(
+            ui.tree
+                .semantic_flags(cedar)
+                .contains(SemanticsFlags::SELECTED)
+        );
+        ui.key(KeyCode::Home);
+        ui.key(KeyCode::Character("c".into()));
+        assert_eq!(ui.active(owner), Some(cedar));
+        ui.key(KeyCode::Character("c".into()));
+        assert_eq!(ui.active(owner), Some(cypress));
+        let _ = ui.tree.tick_caret(1.0);
+        ui.key(KeyCode::Character("A".into()));
+        assert_eq!(ui.active(owner), Some(aster));
+        ui.stroke(
+            KeyCode::Space,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ui.tree.focused(), Some(owner));
+        assert_eq!(
+            ui.state(skin).accepted_value(),
+            &UiValue::List(["aster".into(), "cedar".into()].into())
+        );
+    }
+}
+
+#[test]
+fn select_keeps_focus_and_popup_until_write_acceptance() {
+    for skin in SKINS {
+        let mut ui = Harness::skin(skin, "select", r#"bind:value="{selection}""#);
+        let opener = ui.node(skin.opener);
+        let popup = ui.node(skin.content);
+        let [aster, _, cedar, _] = skin.rows.map(|key| ui.node(key));
+        ui.focus(skin.opener);
+        ui.key(KeyCode::Enter);
+        ui.layout();
+        let semantics = ui.tree.semantic_node(opener).unwrap();
+        assert_eq!(semantics.has_popup, Some(HasPopup::ListBox));
+        assert_eq!(semantics.controls, [popup]);
+        assert_eq!(semantics.active_descendant, Some(aster));
+        assert!(semantics.flags.contains(SemanticsFlags::EXPANDED));
+        assert!(ui.pointer(cedar, true).consumed);
+        assert_eq!(ui.tree.focused(), Some(opener));
+        assert!(ui.pointer(cedar, false).consumed);
+        let first = ui.state(skin).edit_key().unwrap();
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        assert!(actions.iter().any(|action| matches!(action,
+            UiAction::SetPath { mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse, .. }
+                if value.as_str() == Some("cedar") && ui.runtime.edit_key_for_action(action) == Some(first)
+        )));
+        assert!(ui.runtime.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            first,
+            WriteOutcome::Rejected(WriteRejection {
+                code: "locked".into(),
+                message: "Selection locked".into(),
+            })
+        ));
+        assert!(ui.collection(skin).open_state(&ui.tree).presented);
+        assert_eq!(ui.tree.focused(), Some(opener));
+        assert_eq!(ui.state(skin).accepted_value().as_str(), Some("aster"));
+        assert_eq!(
+            ui.state(skin).draft_value().and_then(UiValue::as_str),
+            Some("cedar")
+        );
+        ui.key(KeyCode::Escape);
+        let attempt = ui.tree.drain_dismiss_attempts().next().unwrap();
+        assert_eq!(
+            (attempt.root, attempt.reason),
+            (popup, DismissReason::Escape)
+        );
+        assert!(
+            ui.runtime
+                .resolve_collection_dismissal(&mut ui.tree, &ui.store, attempt, false)
+        );
+        assert!(ui.collection(skin).open_state(&ui.tree).presented);
+        ui.key(KeyCode::Enter);
+        let retry = ui.state(skin).edit_key().unwrap();
+        assert_ne!(retry, first);
+        assert!(ui.runtime.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            retry,
+            WriteOutcome::Accepted {
+                canonical: "cedar".into(),
+                revision: 7,
+            }
+        ));
+        assert_eq!(ui.state(skin).accepted_value().as_str(), Some("cedar"));
+        assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+        assert_eq!(ui.tree.focused(), Some(opener));
+        assert_eq!(ui.active(opener), None);
+    }
+}
+
+#[test]
+fn multiple_select_stays_open_and_an_anchor_click_toggles_it() {
+    for skin in SKINS {
+        let mut ui = Harness::skin(skin, "select", "multiple=#true");
+        let opener = ui.node(skin.opener);
+        let popup = ui.node(skin.content);
+        assert!(ui.pointer(opener, true).consumed);
+        assert!(ui.pointer(opener, false).consumed);
+        ui.layout();
+        assert!(ui.tree.semantic_node(popup).unwrap().multiselectable);
+        ui.key(KeyCode::Space);
+        ui.key(KeyCode::Character("c".into()));
+        ui.key(KeyCode::Space);
+        assert_eq!(
+            ui.state(skin).accepted_value(),
+            &UiValue::List(["aster".into(), "cedar".into()].into())
+        );
+        assert!(ui.collection(skin).open_state(&ui.tree).presented);
+        assert!(ui.pointer(opener, true).consumed);
+        assert!(ui.pointer(opener, false).consumed);
+        assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+        assert!(ui.tree.drain_dismiss_attempts().next().is_none());
+        assert_eq!(ui.tree.focused(), Some(opener));
+    }
+}
+
+#[test]
+fn editable_collections_keep_physical_focus_and_only_autocomplete_commits_free_text() {
+    for skin in SKINS {
+        for kind in ["combobox", "autocomplete"] {
+            let mut ui = Harness::skin(skin, kind, "");
+            let input = ui.node(skin.editor);
+            let [_, _, cedar, cypress] = skin.rows.map(|key| ui.node(key));
+            ui.focus(skin.editor);
+            ui.dispatch(InputEvent::TextCommit("C".into()));
+            ui.layout();
+            assert_eq!(ui.collection(skin).filter_query(), "C");
+            assert_eq!(ui.active(input), Some(cedar));
+            ui.key(KeyCode::Arrow(NavDirection::Down));
+            assert_eq!(ui.active(input), Some(cypress));
+            assert_eq!(ui.tree.focused(), Some(input));
+            let selection = ui.tree.selected_range_utf16(input);
+            assert!(ui.pointer(cedar, true).consumed);
+            assert_eq!(ui.tree.focused(), Some(input));
+            assert_eq!(ui.tree.selected_range_utf16(input), selection);
+            assert!(ui.pointer(cedar, false).consumed);
+            assert_eq!(ui.state(skin).accepted_value().as_str(), Some("cedar"));
+            assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+            let platform = ui.tree.shortcut_platform();
+            ui.stroke(KeyCode::Character("a".into()), platform.primary_modifiers());
+            ui.dispatch(InputEvent::TextCommit("new entry".into()));
+            ui.key(KeyCode::Enter);
+            assert_eq!(ui.tree.focused(), Some(input));
+            if kind == "autocomplete" {
+                assert_eq!(ui.state(skin).accepted_value().as_str(), Some("new entry"));
+            } else {
+                assert_eq!(ui.state(skin).accepted_value().as_str(), Some("cedar"));
+                assert_eq!(ui.collection(skin).filter_query(), "new entry");
+                assert_eq!(ui.active(input), None);
+                assert!(ui.collection(skin).open_state(&ui.tree).presented);
+                ui.key(KeyCode::Escape);
+                let attempt = ui.tree.drain_dismiss_attempts().next().unwrap();
+                assert!(ui.runtime.resolve_collection_dismissal(
+                    &mut ui.tree,
+                    &ui.store,
+                    attempt,
+                    false,
+                ));
+                assert_eq!(ui.collection(skin).inline_input_value(), "new entry");
+                assert_eq!(ui.collection(skin).filter_query(), "new entry");
+                assert_eq!(ui.tree.focused(), Some(input));
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_uses_opening_context_shortcuts_stable_matches_and_ime() {
+    const LOCKED: ActionId = ActionId(11);
+    const RUN: ActionId = ActionId(12);
+    const HIDDEN: ActionId = ActionId(13);
+    for skin in SKINS {
+        let mut ui = Harness::skin(skin, "command_palette", "");
+        let root = ui.mount.root();
+        let prior = ui.node(skin.prior);
+        let input = ui.node(skin.editor);
+        let [disabled, enabled, ..] = skin.rows.map(|key| ui.node(key));
+        ui.focus(skin.prior);
+        ui.tree.set_command_entity(prior, Some(UiValue::I64(73)));
+        ui.tree.commands_mut().register(
+            CommandDescriptor::new(RUN, "Open 🧑‍🚀 log")
+                .with_enablement(|_, context, _| context.entity() == Some(&UiValue::I64(73))),
+        );
+        ui.tree.commands_mut().register(
+            CommandDescriptor::new(LOCKED, "Open 🧑‍🚀 log").with_availability(|_, _, _| {
+                CommandAvailability::Disabled {
+                    reason: Some("Read-only workspace".into()),
+                }
+            }),
+        );
+        ui.tree.commands_mut().register(
+            CommandDescriptor::new(HIDDEN, "Open 🧑‍🚀 log")
+                .with_availability(|_, _, _| CommandAvailability::Hidden),
+        );
+        let chord = |function| {
+            KeyChord::single(KeyStroke::logical(
+                KeyCode::Function(function),
+                Default::default(),
+            ))
+        };
+        assert!(
+            ui.tree
+                .install_keymap(root, vec![KeyBinding::new(chord(2), RUN)])
+        );
+        assert!(ui.tree.commands_mut().remap(RUN, Some(chord(4))));
+        let id = ui.control(skin.control);
+        assert!(
+            ui.runtime
+                .open_collection(&mut ui.tree, root, id, SeatId::PRIMARY)
+        );
+        ui.layout();
+        assert_eq!(ui.tree.focused(), Some(input));
+        assert_eq!(ui.active(input), Some(enabled));
+        let row = ui.tree.semantic_node(disabled).unwrap();
+        assert_eq!(row.description.as_deref(), Some("Read-only workspace"));
+        assert!(row.flags.contains(SemanticsFlags::DISABLED));
+        assert_eq!(ui.tree.state_attr(enabled, "data-shortcut"), Some("F4"));
+        ui.key(KeyCode::Arrow(NavDirection::Up));
+        assert_eq!(ui.active(input), Some(disabled));
+        ui.key(KeyCode::Enter);
+        assert!(ui.tree.pending_actions().is_empty());
+        assert!(ui.collection(skin).open_state(&ui.tree).presented);
+        ui.key(KeyCode::Arrow(NavDirection::Down));
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "🧑‍🚀".into(),
+            selection_utf16: None,
+        });
+        assert!(ui.tree.marked_range_utf16(input).is_some());
+        assert_eq!(ui.collection(skin).inline_input_value(), "🧑‍🚀");
+        assert_eq!(ui.collection(skin).filter_query(), "");
+        ui.key(KeyCode::Enter);
+        assert!(ui.tree.pending_actions().is_empty());
+        ui.dispatch(InputEvent::TextCommit("🧑‍🚀".into()));
+        assert_eq!(ui.collection(skin).filter_query(), "🧑‍🚀");
+        let results = ui.collection(skin).command_results();
+        assert_eq!(
+            results.iter().map(|entry| entry.action).collect::<Vec<_>>(),
+            [LOCKED, RUN]
+        );
+        assert_eq!(results[0].matched, results[1].matched);
+        assert_eq!(results[1].matched.grapheme_ranges.len(), 1);
+        assert_eq!(results[1].matched.grapheme_ranges.first(), Some(&(5..6)));
+        assert_eq!(
+            ui.tree.state_attr(enabled, "data-match-graphemes"),
+            Some("5:6")
+        );
+        ui.key(KeyCode::Enter);
+        assert!(
+            matches!(ui.tree.drain_actions().next(), Some(UiAction::Trigger {
+            action: RUN, source, source_kind: ChangeSource::Keyboard, command_context: Some(context), ..
+        }) if source == prior && context.entity() == Some(&UiValue::I64(73)))
+        );
+        assert_eq!(ui.tree.focused(), Some(prior));
+        assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+    }
+}
+
+#[test]
+fn missing_content_is_reported_for_the_authored_skin() {
+    for skin in SKINS {
+        let source = skin.source("select", "").replace("part=content", "");
+        let mut runtime = BaseRuntime::default();
+        let error = runtime
+            .mount(
+                &mut UiTree::new(),
+                &mut DataStore::new(),
+                parse_blueprint(&source).unwrap(),
+                skin.template,
+                Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("select") && error.contains("content"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn fuzzy_matches_keep_utf8_and_extended_graphemes_aligned() {
+    let text = "A e\u{301} 🧑‍🚀!";
+    let matched = fuzzy_match(text, "E\u{301}🧑‍🚀!").unwrap();
+    assert_eq!(matched.grapheme_ranges, [2..3, 4..6]);
+    assert_eq!(
+        matched
+            .byte_ranges
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect::<Vec<_>>(),
+        ["e\u{301}", "🧑‍🚀!"]
+    );
+    assert!(fuzzy_match(text, "e").is_none());
+    assert!(fuzzy_match(text, "🚀").is_none());
+    assert!(fuzzy_match(text, "!").unwrap().score < fuzzy_match("!", "!").unwrap().score);
+    assert!(fuzzy_match(text, "").unwrap().grapheme_ranges.is_empty());
+}
+
+#[test]
+fn virtual_listbox_reuses_mounts_and_retires_stale_actions_across_ten_thousand_rows() {
+    const ROWS: usize = 10_000;
+    const SLOTS: usize = 32;
+    let mut ui = Harness::new(
+        "template Spool { listbox id=spool { box part=content; } }",
+        "Spool",
+    );
+    let module = parse_blueprint(
+        r#"
+        template Spindle {
+            state title ""
+            text "{title}" height=20 flex-shrink=0;
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut pool = VirtualRowPool::new(module, "Spindle", SLOTS, ["title"]);
+    let keys: Vec<SmolStr> = (0..ROWS)
+        .map(|index| format!("row-{index}").into())
+        .collect();
+    let data: Vec<_> = (0..ROWS)
+        .map(|index| [UiValue::from(format!("Row {index}").as_str())])
+        .collect();
+    let owner = ui.node("spool");
+    let id = ui.control("spool");
+    let items = keys
+        .iter()
+        .cloned()
+        .zip(&data)
+        .map(|(key, values)| CollectionItem::new(key, values[0].as_str().unwrap()))
+        .collect();
+    assert!(ui.runtime.set_collection_items(&mut ui.tree, id, items));
+    let window = |ui: &mut Harness, pool: &mut VirtualRowPool<SmolStr>, offset: usize| {
+        assert!(
+            ui.runtime
+                .reconcile_collection_window(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    id,
+                    pool,
+                    (offset..offset + SLOTS).map(|index| (index, &data[index][..])),
+                )
+                .unwrap()
+        );
+    };
+    window(&mut ui, &mut pool, 0);
+    let warmed = ui.tree.len();
+    let retained: Vec<_> = keys[..SLOTS]
+        .iter()
+        .map(|key| {
+            let mount = pool.row_mount(key).unwrap();
+            (
+                mount.root_instance(),
+                mount.root(),
+                pool.row_path(key, "title").unwrap(),
+            )
+        })
+        .collect();
+    let (_, first, path) = retained[0];
+    let mut removals = ui.tree.removal_cursor();
+    let token = pool.slot_token(&keys[0]).unwrap();
+    let stale = SemanticActionRequest::new(&ui.tree, first, SemanticsActions::ACTIVATE, None);
+    assert_eq!(ui.active(owner), Some(first));
+    assert_eq!(
+        ui.tree.semantic_node(first).unwrap().size_of_set,
+        Some(ROWS)
+    );
+    window(&mut ui, &mut pool, 1);
+    assert_eq!(ui.active(owner), None);
+    assert!(!pool.accepts_slot_token(token));
+    assert!(!pool.set_guarded(&mut ui.store, token, path, "stale".into()));
+    assert!(
+        ui.runtime
+            .dispatch_semantic(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.mount.root(),
+                SeatId::PRIMARY,
+                stale
+            )
+            .is_none()
+    );
+    assert!(ui.tree.node_for_semantics_id(stale.semantics_id).is_none());
+    for offset in 2..=ROWS - SLOTS {
+        window(&mut ui, &mut pool, offset);
+        assert_eq!(pool.resident_slots(), SLOTS);
+        assert_eq!(ui.tree.len(), warmed);
+        let index = offset + SLOTS - 1;
+        let (instance, node, path) = retained[index % SLOTS];
+        let mount = pool.row_mount(&keys[index]).unwrap();
+        assert_eq!((mount.root_instance(), mount.root()), (instance, node));
+        assert_eq!(pool.row_path(&keys[index], "title"), Some(path));
+        assert_eq!(ui.store.get(path), Some(&data[index][0]));
+    }
+    assert_eq!(ui.tree.drain_removals(&mut removals).unwrap().count(), 0);
+    let last = pool.row_mount(&keys[ROWS - 1]).unwrap().root();
+    assert_eq!(
+        ui.tree.semantic_node(last).unwrap().position_in_set,
+        Some(ROWS)
+    );
+    let request = SemanticActionRequest::new(&ui.tree, last, SemanticsActions::ACTIVATE, None);
+    assert!(
+        ui.runtime
+            .dispatch_semantic(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.mount.root(),
+                SeatId::PRIMARY,
+                request
+            )
+            .is_some()
+    );
+    assert_eq!(
+        ui.runtime.state(id).unwrap().accepted_value().as_str(),
+        Some(keys[ROWS - 1].as_str())
+    );
+}

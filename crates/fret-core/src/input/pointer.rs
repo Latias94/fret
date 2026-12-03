@@ -28,6 +28,19 @@ fn wheel_delta(phase: PointerPhase) -> Option<[f32; 2]> {
 }
 
 impl UiTree {
+    /// Redirects primary pointer focus from `node` and its routed descendants to `owner`.
+    /// Hit testing, capture, and activation retain their original targets. A delegated
+    /// pointer press does not place a text caret in the owner. Pass `None` to clear it.
+    pub fn set_control_pointer_focus(&mut self, node: NodeId, owner: Option<NodeId>) {
+        if let Some(owner) =
+            owner.filter(|&owner| self.kind(node).is_some() && self.kind(owner).is_some())
+        {
+            self.input.control_pointer_focus.insert(node, owner);
+        } else {
+            self.input.control_pointer_focus.remove(node);
+        }
+    }
+
     accessors! {
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
@@ -578,7 +591,14 @@ impl UiTree {
                 matches!(phase, Down(_)) || wheel_event && modal.is_none()
             })
             && capture.is_none()
-            && hit.is_none_or(|hit| !self.layer_contains_hit(layer, hit))
+            && hit.is_none_or(|hit| {
+                !(self.layer_contains_hit(layer, hit)
+                    || layer.managed_dismissal
+                        && layer.kind == LayerKind::Popover
+                        && layer
+                            .anchor
+                            .is_some_and(|anchor| self.is_within(hit, anchor)))
+            })
         {
             let was_shielded = shield.is_some();
             self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
@@ -782,16 +802,23 @@ impl UiTree {
         }
         if matches!(phase, Down(PointerButton::Primary)) {
             let old_focus = self.focused();
-            let focus = viewport_owner
+            let direct_focus = viewport_owner
                 .filter(|&id| self.accepts_pointer_focus(id))
                 .or_else(|| {
                     path.iter()
                         .copied()
                         .find(|&id| self.accepts_pointer_focus(id))
                 });
-            if let Some(focus) = focus {
+            let delegated = path
+                .iter()
+                .find_map(|&node| self.input.control_pointer_focus.get(node).copied())
+                .is_some_and(|owner| {
+                    self.focus_in(root, SeatId::PRIMARY, Some(owner), FocusCause::Pointer)
+                });
+            let text_focus = direct_focus.filter(|_| !delegated);
+            if let Some(focus) = text_focus {
                 self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
-            } else {
+            } else if !delegated {
                 self.blur_pointer_focus(root);
             }
             if capture.is_none() && (viewport_owner.is_none() || self.drag_source(target).is_some())
@@ -822,7 +849,7 @@ impl UiTree {
                         point: Some(point),
                     }),
                 );
-                if let Some(focus) = focus {
+                if let Some(focus) = text_focus {
                     self.start_text_selection(
                         root,
                         id,

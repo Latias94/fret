@@ -15,13 +15,15 @@ impl BaseRuntime {
     pub(super) fn sync_port(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         mount: &MountedBlueprint,
         id: ControlId,
     ) {
         let control = &self.controls[id];
         let root = control.root;
-        let spec = control.spec.value_port();
+        let Some(spec) = control.spec.value_port() else {
+            return;
+        };
         let next = ValuePort::resolve(mount, root, id, spec);
         let initial = !control.initialized;
         let changed = initial || control.port != next;
@@ -135,14 +137,14 @@ impl BaseRuntime {
             if !awaits_host_receipt {
                 let (key, source) = (write.key, write.source);
                 self.in_flight_writes.retain(|write| write.key != key);
-                self.accept(tree, key, value, revision, source);
+                self.accept(tree, store, key, value, revision, source);
             }
             return;
         }
         if self.controls[id].draft.is_some() {
             if !awaits_host_receipt && self.controls[id].draft_phase() != Some(DraftPhase::Editing)
             {
-                self.reopen_after_outcome(id);
+                self.reopen_after_outcome(tree, id);
             }
             self.controls[id].issue = Some(WriteIssue::Conflict {
                 current: value.clone(),
@@ -186,6 +188,7 @@ impl BaseRuntime {
             host_begun: false,
         };
         control.draft = Some(draft);
+        self.active_edits.insert(id);
         Some(key)
     }
 
@@ -247,16 +250,17 @@ impl BaseRuntime {
         match control.port {
             ValuePort::Local(_) => {
                 let revision = control.revision.wrapping_add(1);
-                self.accept(tree, key, value, revision, source);
+                self.accept(tree, store, key, value, revision, source);
             }
             ValuePort::TwoWay { write, .. } if control.port.writes_locally(store) => {
                 if let Some(revision) = store.commit_local_value(write.path, value.clone()) {
-                    self.accept_with_readback(tree, key, value, revision, source);
+                    self.accept_with_readback(tree, store, key, value, revision, source);
                 } else {
                     control.issue = Some(WriteIssue::Rejected(WriteRejection {
                         code: "local-write".into(),
                         message: "The local path rejected this value".into(),
                     }));
+                    self.finish_menu_write(tree, key, false);
                 }
             }
             _ => {
@@ -325,7 +329,7 @@ impl BaseRuntime {
     pub fn acknowledge_write(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         key: EditKey,
         outcome: WriteOutcome,
     ) -> bool {
@@ -355,6 +359,7 @@ impl BaseRuntime {
             } if control.behavior.accepts(&canonical) => {
                 self.accept_with_readback(
                     tree,
+                    store,
                     key,
                     canonical,
                     revision,
@@ -363,12 +368,12 @@ impl BaseRuntime {
             }
             WriteOutcome::Rejected(rejection) => {
                 self.in_flight_writes.remove(index);
-                self.reopen_after_outcome(key.control);
+                self.reopen_after_outcome(tree, key.control);
                 self.controls[key.control].issue = Some(WriteIssue::Rejected(rejection));
             }
             WriteOutcome::Conflict { current, revision } if control.behavior.accepts(&current) => {
                 self.in_flight_writes.remove(index);
-                self.reopen_after_outcome(key.control);
+                self.reopen_after_outcome(tree, key.control);
                 self.controls[key.control].issue = Some(WriteIssue::Conflict {
                     current: current.clone(),
                     revision,
@@ -405,19 +410,21 @@ impl BaseRuntime {
         }
     }
 
-    fn reopen_after_outcome(&mut self, id: ControlId) {
+    fn reopen_after_outcome(&mut self, tree: &mut UiTree, id: ControlId) {
         if let Some(draft) = self.controls[id].draft.as_mut() {
             let key = draft.key;
             self.in_flight_writes.retain(|write| write.key != key);
             draft.key.tx = TransactionId::allocate().0;
             draft.phase = DraftPhase::Editing;
             draft.host_begun = false;
+            self.finish_menu_write(tree, key, false);
         }
     }
 
     fn accept_with_readback(
         &mut self,
         tree: &mut UiTree,
+        store: &mut DataStore,
         key: EditKey,
         value: UiValue,
         revision: u64,
@@ -440,17 +447,20 @@ impl BaseRuntime {
                 acknowledged_revision: Some(revision),
             });
         }
-        self.accept(tree, key, value, revision, source);
+        self.accept(tree, store, key, value, revision, source);
     }
 
     fn accept(
         &mut self,
         tree: &mut UiTree,
+        store: &mut DataStore,
         key: EditKey,
         value: UiValue,
         revision: u64,
         source: ChangeSource,
     ) {
+        let closed = value == UiValue::Bool(false);
+        self.active_edits.remove(&key.control);
         let changed = self.publish_value(key.control, value, revision, source);
         let control = &mut self.controls[key.control];
         control.draft = None;
@@ -467,9 +477,15 @@ impl BaseRuntime {
                 [0.0; 2],
             );
         }
+        self.collection_accepted(tree, key);
+        self.menu_value_accepted(tree, key, source);
+        if let Some(switch) = self.finish_menu_write(tree, key, closed) {
+            self.project(tree, key.control);
+            self.finish_bar_switch(tree, store, switch, true);
+        }
     }
 
-    fn publish_value(
+    pub(super) fn publish_value(
         &mut self,
         id: ControlId,
         value: UiValue,
@@ -483,14 +499,16 @@ impl BaseRuntime {
             return false;
         }
         let previous = std::mem::replace(&mut control.accepted, value.clone());
-        self.delta.ports.push(PortDelta::ValueChanged {
-            control: id,
-            port: control.spec.value_port().name,
-            previous,
-            current: value,
-            revision,
-            source,
-        });
+        if let Some(spec) = control.spec.value_port() {
+            self.delta.ports.push(PortDelta::ValueChanged {
+                control: id,
+                port: spec.name,
+                previous,
+                current: value,
+                revision,
+                source,
+            });
+        }
         true
     }
 
@@ -501,6 +519,7 @@ impl BaseRuntime {
         id: ControlId,
         invalidate: bool,
     ) {
+        self.cancel_range_drag(tree, id);
         let Some(control) = self.controls.get_mut(id) else {
             return;
         };
@@ -512,6 +531,7 @@ impl BaseRuntime {
         let Some(draft) = control.draft.take() else {
             return;
         };
+        self.active_edits.remove(&id);
         control.issue = None;
         self.in_flight_writes.retain(|write| write.key != draft.key);
         self.delta.cancelled.push(draft.key);
@@ -538,6 +558,7 @@ impl BaseRuntime {
                 EditPhase::Cancel,
             ));
         }
+        self.finish_menu_write(tree, draft.key, false);
     }
 }
 

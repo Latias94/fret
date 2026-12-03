@@ -19,8 +19,13 @@ pub(crate) const TAB: PartId = PartId("tab");
 pub(crate) const PANEL: PartId = PartId("panel");
 pub(crate) const INPUT: PartId = PartId("input");
 pub(crate) const HANDLE: PartId = PartId("handle");
+pub(crate) const ITEM: PartId = PartId("item");
+pub(crate) const CONTENT: PartId = PartId("content");
+pub(crate) const INDICATOR: PartId = PartId("indicator");
 
-const fn schema_parts<const COUNT: usize>(parts: [ControlPartSpec; COUNT]) -> [PartSpec; COUNT] {
+pub(crate) const fn schema_parts<const COUNT: usize>(
+    parts: [ControlPartSpec; COUNT],
+) -> [PartSpec; COUNT] {
     let mut result = [PartSpec::optional(""); COUNT];
     let mut index = 0;
     while index < COUNT {
@@ -39,7 +44,7 @@ const NUMBER: &[&str] = &[
     "data-disabled",
     "data-scrubbing",
 ];
-const fn project(
+pub(crate) const fn project(
     part: Option<PartId>,
     role: Role,
     pseudo_states: P,
@@ -53,19 +58,20 @@ const fn project(
     }
 }
 
-const fn value_ports(value: ControlPortSpec) -> [ControlPortSpec; 2] {
+pub(crate) const fn action_port(name: &'static str) -> ControlPortSpec {
+    ControlPortSpec {
+        name,
+        kind: PortKind::Action,
+        default_prop: None,
+        request_action: None,
+    }
+}
+
+pub(crate) const fn value_ports(value: ControlPortSpec) -> [ControlPortSpec; 2] {
     let Some(name) = value.request_action else {
         panic!("missing request action")
     };
-    [
-        value,
-        ControlPortSpec {
-            name,
-            kind: PortKind::Action,
-            default_prop: None,
-            request_action: None,
-        },
-    ]
+    [value, action_port(name)]
 }
 
 const TOGGLE_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Bool);
@@ -90,10 +96,11 @@ const TOGGLE: ControlSpec = ControlSpec {
 };
 
 const TABS_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
-const TABS_PARTS: [ControlPartSpec; 3] = [
+const TABS_PARTS: [ControlPartSpec; 4] = [
     ControlPartSpec::new(STRIP.0, Count::ZeroOrOne),
     ControlPartSpec::new(TAB.0, Count::OneOrMore),
     ControlPartSpec::new(PANEL.0, Count::OneOrMore),
+    ControlPartSpec::new(INDICATOR.0, Count::ZeroOrOne),
 ];
 const TABS: ControlSpec = ControlSpec {
     tag: "tabs",
@@ -107,6 +114,15 @@ const TABS: ControlSpec = ControlSpec {
         TABS_VALUE.value_properties()[1],
         PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"])),
         PropSpec::new("activation", PropType::Enum(&["automatic", "manual"])),
+        PropSpec::new(
+            "keep-lifecycle",
+            PropType::Enum(&["keep", "release", "destroy"]),
+        ),
+        PropSpec::new(
+            "indicator-space",
+            PropType::Enum(&["layout", "transformed"]),
+        ),
+        PropSpec::new("indicator-duration", PropType::Scalar),
     ],
     projections: &[
         project(None, Role::Tabs, P::INVALID, ORIENTED),
@@ -118,6 +134,7 @@ const TABS: ControlSpec = ControlSpec {
             SELECTION,
         ),
         project(Some(PANEL), Role::TabPanel, P::INVALID, SELECTION),
+        project(Some(INDICATOR), Role::Box, P::empty(), &[]),
     ],
 };
 
@@ -141,6 +158,11 @@ const DRAG_NUMBER: ControlSpec = ControlSpec {
         PropSpec::new("step", PropType::Scalar),
         PropSpec::new("drag-speed", PropType::Scalar),
         PropSpec::new("integer", PropType::Bool),
+        PropSpec::new("soft-min", PropType::Scalar),
+        PropSpec::new("soft-max", PropType::Scalar),
+        PropSpec::new("snap-step", PropType::Scalar),
+        PropSpec::new("log-scale", PropType::Bool),
+        PropSpec::new("relative", PropType::Bool),
     ],
     projections: &[
         project(None, Role::Box, P::INVALID, NUMBER),
@@ -149,11 +171,60 @@ const DRAG_NUMBER: ControlSpec = ControlSpec {
     ],
 };
 
-pub const CONTROL_SPECS: &[ControlSpec] = &[TOGGLE, TABS, DRAG_NUMBER];
-pub const CONTROL_TAGS: &[CustomTagSpec] = &[
-    TOGGLE.to_custom_tag_spec(),
-    TABS.to_custom_tag_spec(),
-    DRAG_NUMBER.to_custom_tag_spec(),
+macro_rules! catalog {
+    ($($spec:path),+ $(,)?) => {
+        pub const CONTROL_SPECS: &[ControlSpec] = &[$($spec),+];
+        pub const CONTROL_TAGS: &[CustomTagSpec] = &[$($spec.to_custom_tag_spec()),+];
+    };
+}
+
+use crate::runtime::{
+    choices, collection, disclosure, form, layers, menus, range, toasts, tree_view,
+};
+
+catalog![
+    choices::BUTTON,
+    choices::HOLD_BUTTON,
+    TOGGLE,
+    choices::TOGGLE_GROUP,
+    choices::CHECKBOX,
+    choices::CHECKBOX_GROUP,
+    choices::SWITCH,
+    choices::RADIO_GROUP,
+    choices::TOOLBAR,
+    form::FIELD,
+    form::FIELDSET,
+    form::FORM,
+    DRAG_NUMBER,
+    range::SLIDER,
+    range::SPLIT_PANE,
+    range::SCROLL_BAR,
+    range::SCROLL_AREA,
+    collection::LISTBOX,
+    collection::SELECT,
+    collection::COMBOBOX,
+    collection::AUTOCOMPLETE,
+    collection::COMMAND_PALETTE,
+    disclosure::COLLAPSIBLE,
+    disclosure::ACCORDION,
+    TABS,
+    menus::MENU,
+    menus::MENU_BAR,
+    menus::CONTEXT_MENU,
+    menus::MENU_ITEM,
+    menus::MENU_ITEM_CHECKBOX,
+    menus::MENU_ITEM_RADIO,
+    menus::RADIAL_MENU,
+    layers::DIALOG,
+    layers::ALERT_DIALOG,
+    layers::SHEET,
+    layers::DRAWER,
+    layers::POPOVER,
+    layers::TOOLTIP,
+    layers::HOVER_CARD,
+    toasts::TOAST_VIEWPORT,
+    toasts::METER,
+    tree_view::TREE_VIEW,
 ];
 
 pub(crate) fn mounted_spec(mount: &MountedBlueprint, node: NodeId) -> Option<&'static ControlSpec> {

@@ -36,6 +36,8 @@ records! {
         pub click_through_dismiss: bool,
         /// Optional first focus target within a popover, menu, or modal.
         pub initial_focus: Option<NodeId>,
+        /// For modals, focus the supplied target directly and fall back to the modal root.
+        pub initial_focus_or_root: bool,
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +113,7 @@ impl Layer {
             managed_dismissal: false,
             click_through_dismiss: false,
             initial_focus: None,
+            initial_focus_or_root: false,
             block_shortcuts: false,
             hide_on_close: false,
         }
@@ -436,6 +439,15 @@ impl UiTree {
         }
         if (trapping || layer.kind.is_popover()) && self.is_available(id) {
             for seat in seats {
+                if layer.initial_focus_or_root && trapping {
+                    if !layer.initial_focus.is_some_and(|child| {
+                        self.is_within(child, id)
+                            && self.restore_focus_directly(surface, seat, child)
+                    }) {
+                        self.restore_focus_directly(surface, seat, id);
+                    }
+                    continue;
+                }
                 let focused = layer
                     .initial_focus
                     .filter(|&child| {
@@ -641,7 +653,6 @@ impl UiTree {
             self.publish_placement_metrics_change();
         }
         self.clear_state_attr_channel(root, AttrChannel::PLACEMENT);
-        self.set_pseudo_state(root, PseudoState::OPEN, false);
         if let std::collections::hash_map::Entry::Occupied(mut roots) =
             self.layers.by_surface.entry(surface)
         {
@@ -867,6 +878,17 @@ impl UiTree {
         self.layers.dismiss_attempts.drain(..)
     }
 
+    /// Takes the queued requests for layers managed by one controller runtime.
+    pub fn take_matching_dismiss_attempts(
+        &mut self,
+        mut predicate: impl FnMut(DismissAttempt) -> bool,
+    ) -> SmallVec<[DismissAttempt; 4]> {
+        self.layers
+            .dismiss_attempts
+            .extract_if(.., |attempt| predicate(*attempt))
+            .collect()
+    }
+
     /// Resolves a pending request. Rejection leaves edits, focus, and open state untouched.
     #[must_use]
     pub fn resolve_dismiss_attempt(&mut self, attempt: DismissAttempt, accept: bool) -> bool {
@@ -953,11 +975,8 @@ impl UiTree {
                 self.emit_cue(anchor, CueTrigger::Close, source, seat, self.center(anchor))
             });
         }
-        if self.start_exit_for_seat(root, source, seat) {
-            self.set_pseudo_state(root, PseudoState::OPEN, false);
-            true
-        } else {
-            self.close_layer_with(
+        self.start_exit_for_seat(root, source, seat)
+            || self.close_layer_with(
                 root,
                 if layer.kind == LayerKind::Modal {
                     LayerClose::Cancel
@@ -965,7 +984,6 @@ impl UiTree {
                     LayerClose::Blur
                 },
             )
-        }
     }
 
     pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {

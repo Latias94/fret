@@ -1,0 +1,780 @@
+use std::time::Duration;
+
+use fret_base::{
+    BaseRuntime, ControlAttachErrorKind, ControlEvent, ControlId, ControlInput, EditKey,
+    WriteOutcome,
+};
+use fret_core::{
+    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
+    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    layout::{LayoutPass, Length, ViewportMetrics},
+    semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+const SOURCE: &str = r#"
+action file_sample
+style ".paper" { opacity 0.9; }
+template Solarium {
+    box width=480 height=640 flex-direction=column {
+        collapsible id=ledger default-open=#true reveal-duration=100 {
+            box { text "Inventory" id=ledger_handle class=paper part=trigger width=140 height=24; }
+            box id=ledger_content part=content height=36 {
+                button "Inventory action" id=ledger_action width=140 height=26
+            }
+        }
+        accordion id=books multiple=#true reveal-duration=0 {
+            box flex-direction=column {
+                text "Seed" id=seed_button part=trigger item-key=seed height=22
+                box id=seed_details part=content item-key=seed height=20
+                text "Soil" id=soil_button part=trigger item-key=soil height=22
+                box id=soil_details part=content item-key=soil height=20
+            }
+        }
+        tabs id=seasons default-value=spring keep-lifecycle=destroy indicator-duration=100 {
+            box part=strip flex-direction=row width=320 height=36 {
+                text "Spring" id=spring_tab part=tab item-key=spring width=70
+                text "Summer" id=summer_tab part=tab item-key=summer width=90 disabled="{hide_summer}"
+                text "Autumn" id=autumn_tab part=tab item-key=autumn width=80
+                box id=marker part=indicator height=2
+            }
+            box flex-direction=column {
+                box part=panel item-key=spring height=24 { text "Buds" id=buds; }
+                box part=panel item-key=summer height=24 { text "Fruit" id=fruit; }
+                box part=panel item-key=autumn height=24 { text "Leaves" id=leaves; }
+            }
+        }
+        menu_bar id=bench flex-direction=row {
+            menu part=entry id=tools width=90 {
+                text "Tools" id=tools_tab part=trigger width=90 height=26
+                box id=tools_items part=content width=102 height=75 flex-direction=column {
+                    menu_item id=restricted part=entry disabled=#true aria-label="Restricted" height=25
+                    menu_item_checkbox id=wash part=entry aria-label="Wash" height=25
+                    menu_item id=file part=entry on-select=file_sample aria-label="File sample" height=25
+                }
+            }
+            menu part=entry id=plants width=100 {
+                text "Plants" id=plants_tab part=trigger width=100 height=26
+                box id=plants_items part=content width=108 height=55 flex-direction=column {
+                    menu_item_radio part=entry id=tree_choice group=species default-value=#true height=25
+                    menu_item_radio part=entry id=fern_choice group=species height=25
+                }
+            }
+        }
+        context_menu id=context {
+            box id=worktop part=trigger width=140 height=28
+            box id=context_items part=content width=102 height=44 {
+                text "Sample" part=item item-key=sample height=26
+            }
+        }
+        radial_menu id=dial width=160 height=160 deadzone=20 {
+            box part=item id=east item-key=east width=32 height=26
+            box part=item id=south item-key=south width=32 height=26
+            box part=item id=west item-key=west width=32 height=26
+            box part=item id=north item-key=north width=32 height=26
+        }
+    }
+}
+"#;
+
+struct Harness {
+    tree: UiTree,
+    store: DataStore,
+    runtime: BaseRuntime,
+    mount: MountedBlueprint,
+    text: TextLayoutCache,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::from_source(SOURCE)
+    }
+
+    fn from_source(source: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        for (path, value) in [
+            ("hide_summer", UiValue::Bool(false)),
+            ("tools_open", UiValue::Bool(false)),
+            ("plants_open", UiValue::Bool(false)),
+            ("tree_checked", UiValue::Bool(true)),
+            ("fern_checked", UiValue::Bool(true)),
+            ("caption", UiValue::from("Buds")),
+        ] {
+            let path = store.path(path);
+            assert!(store.set(path, value));
+        }
+        let mut runtime = BaseRuntime::default();
+        let mount = runtime
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Solarium",
+                Default::default(),
+            )
+            .unwrap();
+        let mut ui = Self {
+            tree,
+            store,
+            runtime,
+            mount,
+            text: TextLayoutCache::new(),
+        };
+        ui.layout();
+        ui
+    }
+
+    fn layout(&mut self) {
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([480.0, 640.0])).with_text(&mut self.text, 1.0),
+        );
+        self.runtime.sync_layout(&mut self.tree);
+    }
+
+    fn find(&self, key: &str) -> Option<NodeId> {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(key))
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.find(key)
+            .unwrap_or_else(|| panic!("missing node {key}"))
+    }
+
+    fn control(&self, key: &str) -> ControlId {
+        self.runtime.control(self.node(key)).unwrap()
+    }
+
+    fn value(&self, key: &str) -> &UiValue {
+        self.runtime
+            .state(self.control(key))
+            .unwrap()
+            .accepted_value()
+    }
+
+    fn activate(&mut self, key: &str) -> bool {
+        let target = self.node(key);
+        self.runtime
+            .handle(
+                &mut self.tree,
+                &mut self.store,
+                self.mount.root(),
+                ControlInput {
+                    target,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Keyboard,
+                    event: ControlEvent::Activate,
+                },
+            )
+            .is_some()
+    }
+
+    fn dispatch(&mut self, event: InputEvent) -> fret_core::InputResponse {
+        self.runtime.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event,
+            Default::default(),
+        )
+    }
+
+    fn key(&mut self, key: KeyCode, modifiers: Modifiers) -> bool {
+        self.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, modifiers),
+            repeat: false,
+        })
+        .consumed
+    }
+
+    fn flush(&mut self) {
+        self.runtime
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+    }
+
+    fn open_request(&mut self, menu: &str, open: bool) -> EditKey {
+        let actions = self.store.drain_actions(&mut self.tree);
+        let [
+            action @ UiAction::Trigger {
+                source,
+                payload: Some(UiValue::Bool(requested)),
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected one open change request, got {actions:?}");
+        };
+        assert_eq!(*source, self.node(menu));
+        assert_eq!(*requested, open);
+        self.runtime.edit_key_for_action(action).unwrap()
+    }
+
+    fn acknowledge(&mut self, key: EditKey, open: bool, revision: u64) {
+        assert!(self.runtime.acknowledge_write(
+            &mut self.tree,
+            &mut self.store,
+            key,
+            WriteOutcome::Accepted {
+                canonical: UiValue::Bool(open),
+                revision
+            },
+        ));
+        self.layout();
+    }
+
+    fn advance(&mut self, frame: u64, millis: u64) {
+        self.runtime.advance(
+            &mut self.tree,
+            &mut self.store,
+            frame,
+            Duration::from_millis(millis),
+        );
+    }
+}
+
+fn controlled_menus() -> Harness {
+    let source = SOURCE
+        .replacen(
+            "action file_sample",
+            "action file_sample\naction menu_open",
+            1,
+        )
+        .replace(
+            "id=tools width",
+            "id=tools open=\"{tools_open}\" on-open-change=menu_open width",
+        )
+        .replace(
+            "id=plants width",
+            "id=plants open=\"{plants_open}\" on-open-change=menu_open width",
+        );
+    Harness::from_source(&source)
+}
+
+#[test]
+fn bound_menu_radios_project_one_selection_per_group() {
+    let source = SOURCE
+        .replace(
+            "group=species default-value=#true",
+            "group=species bind:value=\"{tree_checked}\"",
+        )
+        .replace(
+            "id=fern_choice group=species",
+            "id=fern_choice group=species bind:value=\"{fern_checked}\"",
+        );
+    let mut ui = Harness::from_source(&source);
+    assert!(ui.activate("plants_tab"));
+    let checked = |ui: &Harness, id| {
+        ui.tree
+            .pseudo_state(ui.node(id))
+            .contains(PseudoState::CHECKED)
+    };
+    assert_ne!(checked(&ui, "tree_choice"), checked(&ui, "fern_choice"));
+
+    let initially_checked = if checked(&ui, "tree_choice") {
+        "tree_choice"
+    } else {
+        "fern_choice"
+    };
+    let next = if initially_checked == "tree_choice" {
+        "fern_choice"
+    } else {
+        "tree_choice"
+    };
+    assert!(ui.activate(next));
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let commit = actions
+        .iter()
+        .find(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: fret_core::EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let key = ui.runtime.edit_key_for_action(commit).unwrap();
+    ui.acknowledge(key, true, 2);
+    assert!(checked(&ui, next));
+    assert!(!checked(&ui, initially_checked));
+    assert_eq!(
+        ui.tree.state_attr(ui.node(next), "data-state"),
+        Some("checked")
+    );
+    assert_eq!(
+        ui.tree.state_attr(ui.node(initially_checked), "data-state"),
+        Some("unchecked")
+    );
+}
+
+#[test]
+fn a_canonical_open_receipt_releases_the_menu_dismissal_attempt() {
+    for outside_click in [false, true] {
+        let mut ui = controlled_menus();
+        let content = ui.node("tools_items");
+        assert!(ui.activate("tools_tab"));
+        let opening = ui.open_request("tools", true);
+        ui.acknowledge(opening, true, 1);
+        assert!(ui.key(KeyCode::Escape, Modifiers::default()));
+        let first = ui.open_request("tools", false);
+        ui.acknowledge(first, true, 2);
+        assert_eq!(ui.tree.layer_surface(content), Some(ui.mount.root()));
+
+        if outside_click {
+            let point = [470.0, 630.0];
+            let id = PointerId::Mouse;
+            let button = PointerButton::Primary;
+            ui.dispatch(InputEvent::PointerDown { id, point, button });
+            ui.dispatch(InputEvent::PointerUp { id, point, button });
+        } else {
+            assert!(ui.key(KeyCode::Escape, Modifiers::default()));
+        }
+        let second = ui.open_request("tools", false);
+        assert_ne!(second, first);
+        ui.acknowledge(second, false, 3);
+        assert!(ui.tree.layer_surface(content).is_none());
+    }
+}
+
+#[test]
+fn controlled_menu_bar_completes_arrow_switches_after_the_close_receipt() {
+    let mut ui = controlled_menus();
+    let root = ui.mount.root();
+    assert!(ui.activate("tools_tab"));
+    let opening = ui.open_request("tools", true);
+    ui.acknowledge(opening, true, 1);
+
+    for (direction, previous, next, trigger) in [
+        (NavDirection::Right, "tools", "plants", "plants_tab"),
+        (NavDirection::Left, "plants", "tools", "tools_tab"),
+    ] {
+        let previous_content = ui.node(&format!("{previous}_items"));
+        let next_content = ui.node(&format!("{next}_items"));
+        let previous_focus = ui.tree.focused().unwrap();
+        assert!(ui.key(KeyCode::Arrow(direction), Modifiers::default()));
+        let closing = ui.open_request(previous, false);
+        assert_eq!(ui.tree.focused(), Some(previous_focus));
+        assert_eq!(ui.tree.layer_surface(previous_content), Some(root));
+        assert!(ui.tree.layer_surface(next_content).is_none());
+
+        ui.acknowledge(closing, false, 2);
+        assert!(ui.tree.layer_surface(previous_content).is_none());
+        assert_eq!(ui.tree.focused(), Some(ui.node(trigger)));
+        let opening = ui.open_request(next, true);
+        ui.acknowledge(opening, true, 3);
+        assert_eq!(ui.tree.layer_surface(next_content), Some(root));
+        let focused = ui.tree.focused().unwrap();
+        assert_eq!(
+            ui.tree.parent(focused),
+            Some(next_content),
+            "{next} focused {:?}",
+            ui.tree.key(focused)
+        );
+    }
+}
+
+#[test]
+fn nested_drag_number_opens_its_context_menu_only_when_idle() {
+    let source = SOURCE.replace(
+        "box id=worktop part=trigger width=140 height=28",
+        r#"box id=worktop part=trigger width=140 height=28 {
+            drag_number id=quantity default-value=4 flex-direction=row {
+                box id=scrub part=handle width=56 height=26
+                text_input id=number part=input width=70 height=26
+            }
+        }"#,
+    );
+    let mut ui = Harness::from_source(&source);
+    let root = ui.mount.root();
+    let content = ui.node("context_items");
+    let scrub = ui.node("scrub");
+    let bounds = ui.tree.visual_bounds(scrub).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let id = PointerId::Mouse;
+    let secondary = PointerButton::Secondary;
+    assert!(
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            point,
+            button: secondary
+        })
+        .consumed
+    );
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        point,
+        button: secondary,
+    });
+    assert_eq!(ui.tree.layer_surface(content), Some(root));
+    assert!(ui.key(KeyCode::Escape, Modifiers::default()));
+    assert!(
+        ui.tree.layer_surface(content).is_none(),
+        "pointer-opened menu did not close"
+    );
+    ui.layout();
+
+    assert!(ui.tree.set_focus_in(root, ui.node("number")));
+    assert!(ui.key(
+        KeyCode::Function(10),
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(ui.tree.layer_surface(content), Some(root));
+    assert!(ui.key(KeyCode::Escape, Modifiers::default()));
+    assert!(
+        ui.tree.layer_surface(content).is_none(),
+        "keyboard-opened menu did not close"
+    );
+    ui.layout();
+
+    assert!(
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            point,
+            button: PointerButton::Primary
+        })
+        .consumed
+    );
+    assert_eq!(ui.tree.pointer_capture(id).unwrap().target, scrub);
+    assert!(
+        ui.tree.layer_surface(content).is_none(),
+        "scrub press opened the context menu"
+    );
+    assert!(
+        ui.runtime
+            .state(ui.control("quantity"))
+            .unwrap()
+            .draft_phase()
+            .is_some()
+    );
+    assert!(
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            point,
+            button: secondary
+        })
+        .consumed
+    );
+    assert!(ui.tree.pointer_capture(id).is_none());
+    assert!(
+        ui.runtime
+            .state(ui.control("quantity"))
+            .unwrap()
+            .draft_phase()
+            .is_none()
+    );
+    assert!(ui.tree.layer_surface(content).is_none());
+}
+
+#[test]
+fn tabs_keep_bindings_active_release_retained_state_and_destroy_inactive_children() {
+    for lifecycle in ["keep", "release", "destroy"] {
+        let source = SOURCE
+            .replace(
+                "keep-lifecycle=destroy",
+                &format!("keep-lifecycle={lifecycle}"),
+            )
+            .replace(
+                "text \"Buds\" id=buds;",
+                r#"
+                text id=buds text="{caption}"
+                toggle id=tagged { box id=tag_switch part=trigger height=20; }
+            "#,
+            );
+        let mut ui = Harness::from_source(&source);
+        let label = ui.node("buds");
+        let toggle = ui.control("tagged");
+        assert!(ui.activate("tag_switch"));
+        assert_eq!(ui.value("tagged"), &UiValue::Bool(true));
+        assert!(ui.activate("summer_tab"));
+        ui.flush();
+        let path = ui.store.path("caption");
+        assert!(ui.store.set(path, UiValue::from("Seedlings")));
+        ui.flush();
+        ui.layout();
+        match lifecycle {
+            "keep" => assert!(
+                matches!(ui.tree.kind(label), Some(NodeKind::Text(text)) if text == "Seedlings")
+            ),
+            "release" => {
+                assert_eq!(ui.control("tagged"), toggle);
+                assert!(
+                    matches!(ui.tree.kind(label), Some(NodeKind::Text(text)) if text == "Buds")
+                );
+                assert!(!ui.activate("tag_switch"));
+            }
+            "destroy" => {
+                assert!(ui.tree.kind(label).is_none());
+                assert!(ui.runtime.state(toggle).is_none());
+            }
+            _ => unreachable!(),
+        }
+        assert!(ui.activate("spring_tab"));
+        ui.flush();
+        assert!(
+            matches!(ui.tree.kind(ui.node("buds")), Some(NodeKind::Text(text)) if text == "Seedlings")
+        );
+        if lifecycle == "destroy" {
+            assert_ne!(ui.control("tagged"), toggle);
+            assert_eq!(ui.value("tagged"), &UiValue::Bool(false));
+        } else {
+            assert_eq!(ui.node("buds"), label);
+            assert_eq!(ui.control("tagged"), toggle);
+            assert_eq!(ui.value("tagged"), &UiValue::Bool(true));
+        }
+    }
+}
+
+#[test]
+fn collapse_restores_focus_before_reveal_ends_and_accordion_links_parts() {
+    let mut ui = Harness::new();
+    let root = ui.mount.root();
+    let action = ui.node("ledger_action");
+    let trigger = ui.node("ledger_handle");
+    let content = ui.node("ledger_content");
+    assert!(ui.tree.set_focus_in(root, action));
+    assert!(ui.activate("ledger_handle"));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    let semantics = ui.tree.semantic_node(trigger).unwrap();
+    assert!(semantics.flags.contains(SemanticsFlags::COLLAPSED));
+    assert_eq!(semantics.controls, [content]);
+    assert!(!ui.tree.set_focus_in(root, action));
+    ui.advance(1, 50);
+    ui.layout();
+    let revealed = ui.tree.bounds(content).unwrap().height;
+    assert!(revealed > 0.0 && revealed < 36.0, "{revealed}");
+    ui.advance(2, 50);
+    ui.layout();
+    assert!(
+        ui.tree
+            .semantic_node(content)
+            .unwrap()
+            .flags
+            .contains(SemanticsFlags::HIDDEN)
+    );
+
+    assert!(ui.activate("seed_button"));
+    assert!(ui.activate("soil_button"));
+    for (button, panel) in [
+        ("seed_button", "seed_details"),
+        ("soil_button", "soil_details"),
+    ] {
+        let node = ui.tree.semantic_node(ui.node(button)).unwrap();
+        assert_eq!(node.controls, [ui.node(panel)]);
+        assert!(node.flags.contains(SemanticsFlags::EXPANDED));
+    }
+}
+
+#[test]
+fn tabs_remount_inactive_children_fall_back_by_recency_and_reverse_the_indicator() {
+    let mut ui = Harness::new();
+    let old_buds = ui.node("buds");
+    let marker = ui.node("marker");
+    let offset = |ui: &Harness| ui.tree.style(marker).unwrap().inset.left.unwrap();
+    let at_spring = offset(&ui);
+    assert!(ui.find("fruit").is_none());
+    assert!(ui.activate("summer_tab"));
+    ui.flush();
+    ui.layout();
+    assert!(ui.find("buds").is_none());
+    assert!(ui.find("fruit").is_some());
+    ui.advance(1, 50);
+    let between = offset(&ui);
+    assert_ne!(between, at_spring);
+    assert!(ui.activate("spring_tab"));
+    ui.flush();
+    ui.layout();
+    assert_eq!(offset(&ui), between);
+    ui.advance(2, 100);
+    assert_eq!(offset(&ui), at_spring);
+    assert_ne!(ui.node("buds"), old_buds);
+    assert!(matches!(at_spring, Length::Px(_)));
+
+    assert!(ui.activate("autumn_tab"));
+    assert!(ui.activate("summer_tab"));
+    let path = ui.store.path("hide_summer");
+    assert!(ui.store.set(path, UiValue::Bool(true)));
+    ui.flush();
+    assert_eq!(ui.value("seasons").as_str(), Some("autumn"));
+    assert!(ui.find("leaves").is_some());
+}
+
+#[test]
+fn menus_discover_disabled_entries_switch_and_share_context_targets() {
+    let mut ui = Harness::new();
+    let root = ui.mount.root();
+    assert!(ui.activate("tools_tab"));
+    ui.layout();
+    assert_eq!(ui.tree.layer_surface(ui.node("tools_items")), Some(root));
+    let disabled = ui.node("restricted");
+    assert!(ui.tree.set_focus_in(root, disabled));
+    let node = ui.tree.semantic_node(disabled).unwrap();
+    assert_eq!(node.role, SemanticsRole::MenuItem);
+    assert!(
+        node.flags
+            .contains(SemanticsFlags::DISABLED | SemanticsFlags::FOCUSABLE)
+    );
+    assert!(!node.actions.contains(SemanticsActions::ACTIVATE));
+    assert!(!ui.activate("restricted"));
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Down), Modifiers::default()));
+    assert_eq!(ui.tree.focused(), Some(ui.node("wash")));
+    assert!(ui.activate("wash"));
+    assert_eq!(ui.value("wash"), &UiValue::Bool(true));
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Right), Modifiers::default()));
+    assert!(ui.tree.layer_surface(ui.node("tools_items")).is_none());
+    assert_eq!(ui.tree.layer_surface(ui.node("plants_items")), Some(root));
+    ui.layout();
+    assert!(ui.activate("fern_choice"));
+    assert_eq!(ui.value("fern_choice"), &UiValue::Bool(true));
+    assert_eq!(ui.value("tree_choice"), &UiValue::Bool(false));
+    assert!(ui.key(KeyCode::Escape, Modifiers::default()));
+
+    let target = ui.node("worktop");
+    let layer = ui.node("context_items");
+    assert!(ui.tree.set_focus_in(root, target));
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    assert!(ui.key(KeyCode::Function(10), shift));
+    let keyboard_context = ui
+        .tree
+        .layer_command_context(layer, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
+    assert!(ui.key(KeyCode::Escape, Modifiers::default()));
+    ui.layout();
+    let bounds = ui.tree.visual_bounds(target).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    assert!(
+        ui.dispatch(InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Secondary,
+            point
+        })
+        .consumed
+    );
+    let pointer_context = ui
+        .tree
+        .layer_command_context(layer, SeatId::PRIMARY)
+        .unwrap();
+    assert_eq!(keyboard_context.target(), target);
+    assert_eq!(pointer_context.target(), keyboard_context.target());
+}
+
+#[test]
+fn radial_menu_respects_deadzone_and_commits_the_released_sector() {
+    let mut ui = Harness::new();
+    let target = ui.node("dial");
+    let bounds = ui.tree.visual_bounds(target).unwrap();
+    let center = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let west = [center[0] - 55.0, center[1]];
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    assert!(
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            button,
+            point: center
+        })
+        .consumed
+    );
+    assert!(
+        ui.dispatch(InputEvent::PointerUp {
+            id,
+            button,
+            point: center
+        })
+        .consumed
+    );
+    assert_eq!(ui.value("dial"), &UiValue::Null);
+    assert!(
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            button,
+            point: center
+        })
+        .consumed
+    );
+    assert!(
+        ui.dispatch(InputEvent::PointerMove {
+            id,
+            point: west,
+            delta: [-55.0, 0.0]
+        })
+        .consumed
+    );
+    assert!(
+        ui.tree
+            .pseudo_state(ui.node("west"))
+            .contains(PseudoState::SELECTED)
+    );
+    assert!(
+        ui.dispatch(InputEvent::PointerUp {
+            id,
+            button,
+            point: west
+        })
+        .consumed
+    );
+    assert_eq!(ui.value("dial").as_str(), Some("west"));
+}
+
+#[test]
+fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
+    let mut ui = Harness::new();
+    let root = ui.mount.root();
+    let content = ui.node("ledger_content");
+    let count = ui.tree.len();
+    for (candidate, expected) in [
+        (
+            SOURCE.replace("id=ledger_content part=content", "id=ledger_content"),
+            ControlAttachErrorKind::Missing {
+                minimum: 1,
+                actual: 0,
+            },
+        ),
+        (
+            SOURCE.replace(
+                "box id=ledger_content",
+                "box part=content; box id=ledger_content",
+            ),
+            ControlAttachErrorKind::Duplicate {
+                maximum: 1,
+                actual: 2,
+            },
+        ),
+    ] {
+        let error = ui
+            .runtime
+            .reload(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.mount,
+                parse_blueprint(&candidate).unwrap(),
+            )
+            .unwrap_err();
+        let details = error.control_attachment().unwrap();
+        assert_eq!(details.part, "content");
+        assert_eq!(details.kind, expected);
+        assert_eq!(ui.mount.root(), root);
+        assert_eq!(ui.node("ledger_content"), content);
+        assert_eq!(ui.tree.len(), count);
+    }
+}

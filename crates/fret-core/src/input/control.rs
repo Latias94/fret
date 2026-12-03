@@ -4,7 +4,7 @@ use super::{InputPath, KeyCode, KeyStroke, NavDirection, ShortcutPlatform};
 use crate::{NodeId, UiTree, layout::OverscrollBehavior};
 
 bitflags! {
-    /// Keys claimed by a focused controller after capture, editing and keymaps.
+    /// Keys claimed by a focused controller after capture, normally after editing and keymaps.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct ControlKeys: u16 {
         const HORIZONTAL = 1 << 0;
@@ -22,12 +22,19 @@ bitflags! {
         const SPACE = 1 << 11;
         const PRIMARY_SPACE = 1 << 12;
         const F2 = 1 << 13;
+        const ENTER = 1 << 14;
+        /// Gives matching keys priority over text editing and lets an owning managed
+        /// overlay receive Escape before the text draft is canceled.
+        const EDITING = 1 << 15;
     }
 }
 
 impl ControlKeys {
     fn matches(self, stroke: &KeyStroke, platform: ShortcutPlatform) -> bool {
-        use KeyCode::{Arrow, Character, Delete, End, Function, Home, PageDown, PageUp, Space};
+        use KeyCode::{
+            Arrow, Character, Delete, End, Enter, Function, Home, NumpadEnter, PageDown, PageUp,
+            Space,
+        };
         use NavDirection::{Down, Left, Right, Up};
         let modifiers = stroke.modifiers;
         if modifiers.shortcut() {
@@ -46,6 +53,7 @@ impl ControlKeys {
         let flag = match &stroke.key {
             Arrow(Left | Right) => Self::HORIZONTAL,
             Arrow(Up | Down) => Self::VERTICAL,
+            Enter | NumpadEnter => Self::ENTER,
             Home | End => Self::EDGES,
             PageUp | PageDown => Self::PAGE,
             Space => Self::SPACE,
@@ -101,11 +109,19 @@ impl UiTree {
             .is_some_and(|node| !node.control_keys.is_empty())
     }
 
+    pub(super) fn has_edit_control_keys(&self, id: NodeId) -> bool {
+        self.input
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.control_keys.contains(ControlKeys::EDITING))
+    }
+
     pub(super) fn claim_control_key(
         &mut self,
         path: &InputPath,
         stroke: &KeyStroke,
         keyboard: bool,
+        editing: bool,
     ) -> bool {
         let platform = self.shortcut_platform();
         self.input.control_key = path
@@ -115,6 +131,7 @@ impl UiTree {
             .find(|&id| {
                 self.input.nodes.get(id).is_some_and(|node| {
                     (keyboard || !node.control_keys.contains(ControlKeys::KEYBOARD_ONLY))
+                        && (!editing || node.control_keys.contains(ControlKeys::EDITING))
                         && node.control_keys.matches(stroke, platform)
                 })
             });

@@ -53,7 +53,7 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 
 ALLOWED_EXTERNAL_DEPS = {
     "fret-a11y": {"accesskit"},
-    "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str"},
+    "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str", "unicode-segmentation"},
     "fret-canvas": set(),
     "fret-dock": {"serde", "thiserror"},
 }

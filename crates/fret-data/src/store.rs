@@ -2379,15 +2379,15 @@ fn binding_can_run(
         "display" | "open" | "layer" | "class" | "@caller-class"
     ) || prop.starts_with("class:");
     let mut current = Some(binding.node);
+    let changes = mounts.get(&binding.owner).map(|mount| &mount.changes);
     while let Some(node) = current {
         let at_target = node == binding.node;
         let surface = tree.layer_surface(node);
-        if !(crate::schema::is_identity_property(prop)
-            || tree.eligibility(node).is_painted()
-            || at_target && reveals_self
-            || mounts
-                .get(&binding.owner)
-                .is_some_and(|mount| mount.changes.keeps_bindings(node)))
+        if changes.is_some_and(|changes| changes.suspends_bindings(node))
+            || !(crate::schema::is_identity_property(prop)
+                || tree.eligibility(node).is_painted()
+                || at_target && reveals_self
+                || changes.is_some_and(|changes| changes.keeps_bindings(node)))
             || binding_exiting(tree, node) && !(at_target && prop == "open" && surface.is_some())
         {
             return false;
@@ -2396,7 +2396,10 @@ fn binding_can_run(
         current = if let Some(surface) = surface {
             if successors(parent, |&id| tree.parent(id))
                 .take_while(|&id| id != surface)
-                .any(|id| binding_exiting(tree, id))
+                .any(|id| {
+                    binding_exiting(tree, id)
+                        || changes.is_some_and(|changes| changes.suspends_bindings(id))
+                })
             {
                 return false;
             }
