@@ -2,6 +2,7 @@ use std::path::Path;
 
 use fret_core::{
     NodeId, NodeKind, UiAction, UiTree, layout::ViewportMetrics, semantics::SemanticsRole,
+    text::TextLayoutCache,
 };
 use fret_data::{
     ColorScheme, DataStore, SurfaceEnvironment,
@@ -59,12 +60,13 @@ fn find(tree: &UiTree, root: NodeId, name: &str, predicate: impl Fn(NodeId) -> b
 fn step(
     surface: &mut HostedSurface,
     input: SurfaceFrameInput,
+    text: &mut TextLayoutCache,
     mount: &mut MountedBlueprint,
     tables: &mut Tables,
     grids: &mut GridMounts,
 ) {
     surface
-        .step_with_mount_deltas(input, [mount], |tree, store, mount, delta| {
+        .step_with_mount_deltas(input, text, [mount], |tree, store, mount, delta| {
             tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});
             assert!(
                 grids
@@ -97,7 +99,8 @@ fn main() {
     let viewport = ViewportMetrics::new([960., 640.]);
     let mut environment = SurfaceEnvironment::new(viewport, 1., 1.);
     environment.color_scheme = Some(ColorScheme::Dark);
-    let module = blueprint.compile(&fret_bindgen::standard_tags()).unwrap();
+    let tags = [fret_widgets::WIDGET_TAGS, &[DATA_TABLE_TAG, DATA_GRID_TAG]].concat();
+    let module = blueprint.compile(&tags).unwrap();
     let mut mount = module
         .mount(
             &mut tree,
@@ -112,10 +115,18 @@ fn main() {
         .unwrap();
     let root = mount.root();
     let mut surface = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let input = SurfaceFrameInput::new(root, viewport, 1., 0.);
     let mut tables = Tables::default();
     let mut grids = GridMounts::default();
-    step(&mut surface, input, &mut mount, &mut tables, &mut grids);
+    step(
+        &mut surface,
+        input,
+        &mut text,
+        &mut mount,
+        &mut tables,
+        &mut grids,
+    );
 
     let keyed = |key| {
         find(&surface.tree, root, key, |node| {
@@ -135,7 +146,14 @@ fn main() {
     ));
     assert!(settings_open);
     assert!(surface.store.set_typed(open, true));
-    step(&mut surface, input, &mut mount, &mut tables, &mut grids);
+    step(
+        &mut surface,
+        input,
+        &mut text,
+        &mut mount,
+        &mut tables,
+        &mut grids,
+    );
     let dialog = find(&surface.tree, root, "dialog-panel", |node| {
         surface.tree.key(node) == Some("dialog-panel")
     });
@@ -174,7 +192,14 @@ fn main() {
     assert_eq!(tiles.lanes(), 4);
     assert!(surface.store.set_typed(row_height, 30.0));
     assert!(surface.store.set_typed(tile_width, 96.0));
-    step(&mut surface, input, &mut mount, &mut tables, &mut grids);
+    step(
+        &mut surface,
+        input,
+        &mut text,
+        &mut mount,
+        &mut tables,
+        &mut grids,
+    );
     assert_eq!(tables.get(table).unwrap().table.row_height(), 30.);
     let tiles = grids.get(grid).unwrap();
     assert_eq!(tiles.lanes(), 3);

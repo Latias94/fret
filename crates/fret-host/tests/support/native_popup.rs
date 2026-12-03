@@ -12,7 +12,7 @@ use crate::session::{
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
 use fret_core::layout::{AvailableSpace, Display, Length, Size};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
-use fret_core::text::ResolvedTextStyle;
+use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
 use fret_data::{BlueprintError, DataStore, parse_blueprint};
@@ -88,6 +88,7 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
         }),
     );
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let scale = 1.25;
     let request = NativePopup {
         owner: HostWindowId::PRIMARY,
@@ -106,6 +107,7 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
                 &HostEnvironment::default(),
                 measurement_coordinates(working_area, scale.into(), 1.0),
             ),
+            &mut text,
         )
         .unwrap();
     assert_eq!(frame.position, PhysicalPosition::new(-480, 655));
@@ -126,11 +128,12 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
                 &HostEnvironment::default(),
                 measurement_coordinates(narrow_area, scale.into(), 1.0),
             ),
+            &mut text,
         )
         .unwrap();
     assert_eq!(frame.size, PhysicalSize::new(380, 101));
     let input = request.frame_input(root, narrow_area, scale, 0.0);
-    ui.step_with_app(POPUP, input, &mut App).unwrap();
+    ui.step_with_app(POPUP, input, &mut text, &mut App).unwrap();
     assert_eq!(ui.tree.bounds(root), Some(Rect::new(0.0, 0.0, 304.0, 81.0)));
 }
 
@@ -180,6 +183,7 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
         fail_next: false,
     };
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let request = NativePopup {
         owner: HostWindowId::PRIMARY,
         surface: POPUP,
@@ -201,20 +205,27 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
             let previous = ui.tree.bounds(root);
             app.fail_next = true;
             assert!(matches!(
-                request.measure(&mut ui, &mut app, anchor, area, (&preferences, coords)),
+                request.measure(&mut ui, &mut app, anchor, area, (&preferences, coords), &mut text),
                 Err(HostError::Blueprint(error)) if error.message == "popup refresh failed"
             ));
             assert_eq!(ui.tree.bounds(root), previous);
             assert_eq!(ui.tree.children(content).len(), 2);
         }
         let frame = request
-            .measure(&mut ui, &mut app, anchor, area, (&preferences, coords))
+            .measure(
+                &mut ui,
+                &mut app,
+                anchor,
+                area,
+                (&preferences, coords),
+                &mut text,
+            )
             .unwrap();
         assert_eq!(frame.size, size);
         let client = SurfaceCoordinates::new([size.width, size.height], 1.25, 1.0);
         let mut input = frame_input(root, client.surface(), 0.0);
         preferences.sync(POPUP, &mut ui, &mut app, &mut input, client);
-        ui.step_with_app(POPUP, input, &mut app).unwrap();
+        ui.step_with_app(POPUP, input, &mut text, &mut app).unwrap();
         let path = ui
             .store
             .surface_environment_path(ui.tree.id(), root, "$env.vw")
@@ -405,12 +416,20 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
         tree.set_focus(Some(root));
         let tree_id = tree.id();
         let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
-        ui.step(frame_input(root, screen, 0.0), None).unwrap();
+        let mut text = TextLayoutCache::new();
+        ui.step(frame_input(root, screen, 0.0), &mut text, None)
+            .unwrap();
         let paint = ui.draw_list().commands().to_vec();
         assert!(!paint.is_empty());
         let mut surfaces = [(id, (ui, lifecycle))].into_iter().collect();
 
-        let _ = suspend_surface(&mut App, &mut Default::default(), &mut surfaces, id);
+        let _ = suspend_surface(
+            &mut App,
+            &mut Default::default(),
+            &mut surfaces,
+            id,
+            &mut text,
+        );
 
         let Some(retained_paint) = retained_paint else {
             assert!(!surfaces.contains_key(&id));
@@ -427,7 +446,13 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
         }
 
         // Closing a reopened popup before its first presentation keeps the remembered focus.
-        let _ = suspend_surface(&mut App, &mut Default::default(), &mut surfaces, id);
+        let _ = suspend_surface(
+            &mut App,
+            &mut Default::default(),
+            &mut surfaces,
+            id,
+            &mut text,
+        );
         assert_eq!(surfaces[&id].0.focused, Some(root));
     }
 }

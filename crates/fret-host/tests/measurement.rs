@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
-use fret_core::text::ResolvedTextStyle;
+use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{NodeId, NodeKind, UiTree};
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
@@ -67,15 +67,18 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
     let root = mount.root();
     let mut app = ChartApp { mount };
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let input = SurfaceFrameInput::new(root, ViewportMetrics::new([180.0, 180.0]), 2.0, 0.0);
 
-    ui.layout_with_app(CHART_SURFACE, input, &mut app);
+    ui.layout_with_app(CHART_SURFACE, input, &mut text, &mut app);
     assert!(ui.tree.children(root).is_empty());
 
     assert!(ui.store.set_typed(visible, true));
     for (authored_width, height) in [(96, 40.0), (64, 24.0)] {
         let _ = ui.store.set_typed(width, authored_width);
-        let frame = ui.step_with_app(CHART_SURFACE, input, &mut app).unwrap();
+        let frame = ui
+            .step_with_app(CHART_SURFACE, input, &mut text, &mut app)
+            .unwrap();
         assert!(frame.repainted);
         let chart = ui.tree.children(root)[0];
         let bounds = Rect::new(0.0, 0.0, authored_width as f32, height);
@@ -86,7 +89,7 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
         ));
     }
     assert!(
-        !ui.step_with_app(CHART_SURFACE, input, &mut app)
+        !ui.step_with_app(CHART_SURFACE, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );

@@ -14,27 +14,32 @@ class PackageArchiveTests(unittest.TestCase):
     ROOT = "test-kit-0.2.0"
     ENTRIES = {"Cargo.toml", "src/lib.rs", "build.rs"}
 
-    def archive(self, missing=None):
+    def archive(self, missing=None, extra=()):
         output = io.BytesIO()
         with tarfile.open(fileobj=output, mode="w") as archive:
-            for name in sorted(self.ENTRIES - {missing}):
+            for name in sorted((self.ENTRIES | set(extra)) - {missing}):
                 data = name.encode("utf-8")
                 member = tarfile.TarInfo(f"{self.ROOT}/{name}")
                 member.size = len(data)
                 archive.addfile(member, io.BytesIO(data))
         return gzip.compress(output.getvalue())
 
-    def verify(self, content):
+    def verify(self, content, **options):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / f"{self.ROOT}.crate"
             path.write_bytes(content)
-            check_archive(path, {}, check_assets=True)
+            check_archive(path, {}, check_assets=True, **options)
 
     def test_required_regular_files(self):
         self.verify(self.archive())
         for name in self.ENTRIES:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"missing {name}"):
                 self.verify(self.archive(missing=name))
+
+    def test_cli_archive_requires_the_binary_entry(self):
+        with self.assertRaisesRegex(ValueError, "missing src/main.rs"):
+            self.verify(self.archive(), executable=True)
+        self.verify(self.archive(extra=["src/main.rs"]), executable=True)
 
     def test_gzip_truncation_crc_and_isize(self):
         content = self.archive()

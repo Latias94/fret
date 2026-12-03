@@ -50,3 +50,14 @@ supplies audio or haptics. The provider serves the files listed in `assets`.
 
 When updating a registry, copy the new source bytes to the matching crate-local asset
 directory. The parity suite checks both file lists and exact bytes.
+
+## Registry tests
+
+Run the App and Studio suites for behavior, accessibility, contrast, geometry, and frame budgets.
+Enable `registry-goldens` to compare rendered PNGs with a native `wgpu` adapter. Set
+`FRET_UPDATE_GOLDENS=1` when running the golden cases to refresh the baseline images.
+
+```sh
+cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test registries
+cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test registries --features registry-goldens
+```

@@ -54,12 +54,13 @@ impl NativePopup {
         anchor: Rect,
         area: Rect,
         (preferences, coordinates): (&HostEnvironment, SurfaceCoordinates),
+        text: &mut fret_core::text::TextLayoutCache,
     ) -> Result<Frame, HostError> {
         let scale = coordinates.scale() as f32;
         let mut input = self.frame_input(ui.root, area, scale, 0.0);
         preferences.sync(self.surface, ui, app, &mut input, coordinates);
-        ui.flush_mounts_with_app(self.surface, app)?;
-        ui.layout_with_app(self.surface, input, app);
+        ui.flush_mounts_with_app(self.surface, text, app)?;
+        ui.layout_with_app(self.surface, input, text, app);
         let size = ui.tree.bounds(ui.root).ok_or(HostError::PopupUnavailable)?;
         popup_frame(
             anchor,
@@ -143,7 +144,10 @@ impl<A: HostApp> Driver<A> {
         let zoom = owner.coordinates.zoom();
         let environment = owner.environment.clone();
         let mut options = owner.options;
-        options.visual_inspector = false;
+        #[cfg(feature = "devtools")]
+        {
+            options.visual_inspector = false;
+        }
         options.scale_policy = fret_core::UiScalePolicy::NativeDpi;
         options.scale_snap = fret_core::UiScaleSnap::Continuous;
         #[cfg(target_os = "windows")]
@@ -165,6 +169,7 @@ impl<A: HostApp> Driver<A> {
                 &environment,
                 measurement_coordinates(target.area, target.monitor.scale_factor(), zoom),
             ),
+            &mut host.text,
         );
         let id = HostWindowId(host.next_window);
         host.next_window += 1;
@@ -386,6 +391,7 @@ impl<A: HostApp> Driver<A> {
                     &environment,
                     measurement_coordinates(target.area, target.monitor.scale_factor(), zoom),
                 ),
+                &mut host.text,
             );
             if let Err(HostError::Blueprint(_)) = &measured {
                 // Restore the client metrics after a failed working-area probe.

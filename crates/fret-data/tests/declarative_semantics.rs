@@ -864,3 +864,49 @@ fn a11y_style_rules_preserve_text_and_resolve_scoped_ids_and_local_state() {
         Some(fret_core::CursorIcon::NotAllowed)
     );
 }
+
+#[test]
+fn authored_value_text_and_error_message_update_and_clear_with_bindings_and_patches() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let description = store.key::<SmolStr>("value_description");
+    let show = store.key::<bool>("show_error");
+    assert!(store.set_typed(description, "Low".into()));
+    assert!(store.set_typed(show, false));
+    let mut mounted = mount(
+        r##"
+        template Main {
+            box id=meter role=meter aria-valuetext="{value_description}"
+            text_input id=field aria-errormessage="#hint" aria-required=#true
+            text "A value is required" id=hint when="{show_error}"
+        }
+        "##,
+        &mut tree,
+        &mut store,
+    );
+    let [meter, field] = children(&tree, mounted.root());
+    let properties = |tree: &UiTree, node| tree.semantic_node(node).unwrap().properties.unwrap();
+    assert_eq!(properties(&tree, meter).valuetext.as_deref(), Some("Low"));
+    assert!(properties(&tree, field).error_message.is_none());
+
+    assert!(store.set_typed(description, "High".into()));
+    assert!(store.set_typed(show, true));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let [_, _, error] = children(&tree, mounted.root());
+    assert_eq!(properties(&tree, meter).valuetext.as_deref(), Some("High"));
+    assert_eq!(properties(&tree, field).error_message, Some(error));
+
+    assert!(tree.remove_subtree(error));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(properties(&tree, field).error_message.is_none());
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint("template Main { box id=meter role=meter; text_input id=field; }").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mounted.root()), &[meter, field]);
+    assert!(tree.semantic_node(meter).unwrap().properties.is_none());
+    assert!(tree.semantic_node(field).unwrap().properties.is_none());
+}

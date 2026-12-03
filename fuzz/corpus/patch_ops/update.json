@@ -1,0 +1,4 @@
+[
+  {"SetLocalState": {"path": "count", "value": {"I64": 2}}},
+  {"SetComputed": {"path": "total", "expression": "count * 2"}}
+]

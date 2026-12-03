@@ -1,9 +1,9 @@
 use super::{HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, surface_input};
 use crate::dock::SurfaceId;
-use crate::session::{HostApp, LockOwner, frame_input, window::apply_cursor_lock};
+use crate::session::{HostApp, LockOwner, frame_input, native_fonts, window::apply_cursor_lock};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{AvailableSpace, Length, Size};
-use fret_core::text::ResolvedTextStyle;
+use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{
     CursorIcon, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiTree, UiValue,
 };
@@ -50,8 +50,9 @@ fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
         )
         .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut text = native_fonts();
     let coordinates = SurfaceCoordinates::new([200, 200], 2.0, 1.0);
-    ui.layout(coordinates.surface());
+    ui.layout(coordinates.surface(), &mut text);
     (ui, number, coordinates)
 }
 
@@ -232,11 +233,13 @@ fn resized_surface_measures_custom_height_before_routing_pointer_input() {
     );
     tree.append_child(root, button).unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut app = App(button);
     let old = SurfaceCoordinates::new([100, 100], 1.0, 1.0);
     ui.layout_with_app(
         SurfaceId::ROOT,
         frame_input(root, old.surface(), 0.0),
+        &mut text,
         &mut app,
     );
     assert_eq!(ui.tree.bounds(button).unwrap().height, 25.0);
@@ -245,7 +248,7 @@ fn resized_surface_measures_custom_height_before_routing_pointer_input() {
     let resized = SurfaceCoordinates::new([200, 100], 1.0, 1.0);
     let input = frame_input(root, resized.surface(), 0.0);
     let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
-    ui.prepare_input_layout(SurfaceId::ROOT, &down, input, &mut app)
+    ui.prepare_input_layout(SurfaceId::ROOT, &down, input, &mut text, &mut app)
         .unwrap();
     assert_eq!(surface_input(&mut ui, &down, |_| None).target, Some(button));
     let bounds = ui.tree.bounds(button).unwrap();
@@ -256,7 +259,7 @@ fn resized_surface_measures_custom_height_before_routing_pointer_input() {
         .node_mut(button)
         .and_then(|mut node| node.edit_style(|style| style.width = Length::Px(40.0)))
         .unwrap();
-    ui.prepare_input_layout(SurfaceId::ROOT, &down, input, &mut app)
+    ui.prepare_input_layout(SurfaceId::ROOT, &down, input, &mut text, &mut app)
         .unwrap();
     let response: fret_core::InputResponse = surface_input(&mut ui, &down, |_| None);
     assert!(!response.consumed);

@@ -1,0 +1,14 @@
+[
+  {"SetLocalState": {"path": "count", "value": {"I64": 3}}},
+  {"UpsertNode": {
+    "parent": {"Template": "Main"},
+    "node": {
+      "tag": "viewport",
+      "entries": [],
+      "children": [],
+      "span": {"file_id": 0, "start": 0, "len": 0},
+      "exported": false,
+      "has_block": false
+    }
+  }}
+]

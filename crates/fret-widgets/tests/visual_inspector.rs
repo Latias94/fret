@@ -1,3 +1,5 @@
+#![cfg(feature = "devtools")]
+
 use fret_core::input::{KeyCode, KeyStroke, Modifiers, PhysicalKey};
 use fret_core::layout::{Display, LayoutPass, Length, Size, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};

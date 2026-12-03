@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{NodeId, TreeId, UiTree};
 
-use super::{A11yChange, access_ids::ReboundIds};
+use super::{A11yChange, access_ids::ReboundIds, announcements::Announcements};
 
 const HISTORY_LIMIT: usize = 4096;
 type Change = (NodeId, A11yChange);
@@ -31,11 +31,13 @@ pub(crate) struct A11yChanges {
     position: u64,
     pub(super) rebound_ids: ReboundIds,
     pub(super) active_descendants: FxHashMap<NodeId, smallvec::SmallVec<[NodeId; 1]>>,
+    pub(super) announcements: Announcements,
 }
 
 impl A11yChanges {
     pub(crate) fn remove_node(&mut self, node: NodeId) {
         self.rebound_ids.remove(node);
+        self.announcements.remove(node);
         self.record(node, A11yChange::Removed);
     }
 

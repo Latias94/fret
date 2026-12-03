@@ -1,0 +1,1 @@
+greeting-part = Hello, { $name }

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::dock::{Dockspace, PresentationOutcome, PresentationReceipt};
 use crate::session::driver::suspend_surface;
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiAction, UiTree,
     behaviors::{KeepLifecycle, Layer, LayerKind},
@@ -227,7 +228,14 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
         assert!(surfaces[&ORIGIN].0.tree.has_pending_drag_events());
 
         let mut app = App::default();
-        suspend_surface(&mut app, &mut Default::default(), &mut surfaces, ORIGIN);
+        let mut text = TextLayoutCache::new();
+        suspend_surface(
+            &mut app,
+            &mut Default::default(),
+            &mut surfaces,
+            ORIGIN,
+            &mut text,
+        );
         assert_eq!(app.0, ["cancel", "authored cancellation", "destroy"]);
         assert!(!surfaces.contains_key(&ORIGIN));
     }
@@ -608,6 +616,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
             _: Option<&fret_core::InputEvent>,
             response: &mut InputResponse,
             _: &mut ClipboardService,
+            _: &mut TextLayoutCache,
         ) -> Vec<super::HostCommand> {
             assert_eq!(response.pointer_lock, Some(true));
             self.0.push(id);
@@ -639,6 +648,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
         clipboard: ClipboardService::default(),
         app: App::default(),
     };
+    let mut text = TextLayoutCache::new();
     for surface in [SurfaceId(0), SurfaceId(1)] {
         finish_presentation(
             &mut window,
@@ -664,6 +674,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
                     &mut window.tabs[active.0 as usize],
                     None,
                     &mut response,
+                    &mut text,
                 );
                 window.locked = response.pointer_lock.unwrap();
             },

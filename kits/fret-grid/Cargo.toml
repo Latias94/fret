@@ -7,9 +7,6 @@ license.workspace = true
 description = "Headless responsive and two-axis virtual grids for Fret"
 exclude = ["/tests/"]
 
-[features]
-registry-goldens = ["fret-test/golden"]
-
 [dependencies]
 fret-core.workspace = true
 fret-data.workspace = true
@@ -18,10 +15,7 @@ fret-widgets.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-fret-bindgen = { path = "../fret-bindgen" }
 fret-table = { path = "../fret-table" }
-fret-test = { workspace = true, default-features = false, features = ["widgets"] }
-swash = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 fret-host = { path = "../../crates/fret-host", default-features = false }

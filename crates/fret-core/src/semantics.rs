@@ -1,6 +1,9 @@
 //! The host-neutral semantics shared by accessibility, inspection, and headless tests.
 
-use std::hash::{Hash, Hasher};
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use bitflags::bitflags;
 use slotmap::Key;
@@ -19,9 +22,11 @@ use crate::{
 use self::{SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R};
 
 mod access_ids;
+mod announcements;
 mod cursor;
 mod projection;
 
+pub use announcements::{A11yAnnouncementCursor, LiveAnnouncement};
 pub(crate) use cursor::A11yChanges;
 pub use cursor::{A11yCursor, A11yLagged};
 pub use projection::SemanticsProjection;
@@ -45,6 +50,7 @@ records! {
         ComboBox, MultilineTextInput, Switch, Slider, RadioButton, Table, Row, Cell, Alert, Status,
         Menu, MenuItem, MenuItemCheckBox, Separator, Splitter, ScrollBar, RadioGroup, AlertDialog,
         ProgressIndicator, ColumnHeader, Group, Form, MenuBar, MenuItemRadio, Toolbar, Tooltip, Meter,
+        Heading, Link, List, ListItem, Grid, GridCell, Navigation, Main, Region,
     }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     pub enum LiveRegion { Polite, Assertive }
@@ -52,6 +58,23 @@ records! {
     pub enum Orientation { Horizontal, Vertical }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     pub enum HasPopup { Menu, ListBox, Tree, Grid, Dialog }
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    pub enum SortDirection { None, Ascending, Descending, Other }
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    pub enum AriaCurrent { False, True, Page, Step, Location, Date, Time }
+    #[derive(Clone, Default, Eq, PartialEq, Hash)]
+    #[non_exhaustive]
+    pub struct SemanticsProperties {
+        /// Human-readable alternative to a range control's numeric value.
+        pub valuetext: Option<SmolStr>,
+        /// The node containing the validation message for this control.
+        pub error_message: Option<NodeId>,
+        pub required: Option<bool>,
+        pub busy: Option<bool>,
+        pub sort_direction: Option<SortDirection>,
+        pub keyshortcuts: Option<SmolStr>,
+        pub current: Option<AriaCurrent>,
+    }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     /// A byte range in one source document.
     pub struct SourceSpan { pub file_id: u32, pub start: usize, pub len: usize }
@@ -85,6 +108,8 @@ records! {
         pub has_popup: Option<HasPopup>,
         pub controls: Vec<NodeId>,
         pub owns: Vec<NodeId>, pub multiselectable: bool,
+        /// Additional ARIA properties, allocated only when used.
+        pub properties: Option<Arc<SemanticsProperties>>,
     }
     #[derive(Clone, Default, PartialEq)]
     /// Controller-owned fields layered over authored labels, descriptions and links.
@@ -104,6 +129,8 @@ records! {
         pub focus_when_disabled: bool,
         /// Keeps the subtree painted for an exit transition while retiring interaction.
         pub inert: bool,
+        /// Overrides individual authored properties when set.
+        pub properties: Option<Arc<SemanticsProperties>>,
     }
 }
 
@@ -244,6 +271,15 @@ impl SemanticsRole {
             "tooltip" => Self::Tooltip,
             "meter" => Self::Meter,
             "form" => Self::Form,
+            "heading" => Self::Heading,
+            "link" => Self::Link,
+            "list" => Self::List,
+            "listitem" | "list-item" => Self::ListItem,
+            "grid" => Self::Grid,
+            "gridcell" | "grid-cell" => Self::GridCell,
+            "navigation" => Self::Navigation,
+            "main" => Self::Main,
+            "region" => Self::Region,
             "group" => Self::Group,
             "tree" => Self::Tree,
             "treeitem" | "tree-item" => Self::TreeItem,
@@ -279,6 +315,11 @@ impl SemanticsNode {
         self
     }
 
+    /// Edits optional properties without changing previously resolved copies.
+    pub fn properties_mut(&mut self) -> &mut SemanticsProperties {
+        Arc::make_mut(self.properties.get_or_insert_default())
+    }
+
     accessors! {
         pub(crate) fn hash(&self, hash: &mut impl Hasher) -> () = (
             (self.role, self.flags, self.actions, self.labelled_by, self.described_by, self.source_span),
@@ -288,8 +329,31 @@ impl SemanticsNode {
                 self.live, self.active_descendant, self.level, self.position_in_set, self.size_of_set,
                 self.orientation, self.has_popup, self.multiselectable,
             ),
-            (&self.controls, &self.owns),
+            (&self.controls, &self.owns, &self.properties),
         ).hash(hash);
+    }
+}
+
+impl ControlSemantics {
+    /// Edits the properties this controller can override.
+    pub fn properties_mut(&mut self) -> &mut SemanticsProperties {
+        Arc::make_mut(self.properties.get_or_insert_default())
+    }
+}
+
+impl SemanticsProperties {
+    fn apply_overlay(&mut self, control: &Self) {
+        if let Some(valuetext) = &control.valuetext {
+            self.valuetext = Some(valuetext.clone());
+        }
+        self.error_message = control.error_message.or(self.error_message);
+        self.required = control.required.or(self.required);
+        self.busy = control.busy.or(self.busy);
+        self.sort_direction = control.sort_direction.or(self.sort_direction);
+        if let Some(keyshortcuts) = &control.keyshortcuts {
+            self.keyshortcuts = Some(keyshortcuts.clone());
+        }
+        self.current = control.current.or(self.current);
     }
 }
 
@@ -696,6 +760,13 @@ impl UiTree {
             node.description = control.description.clone().or(node.description);
             node.live = control.live.or(node.live);
             node.multiselectable |= control.multiselectable;
+            if let Some(properties) = &control.properties {
+                if node.properties.is_some() {
+                    node.properties_mut().apply_overlay(properties);
+                } else {
+                    node.properties = Some(Arc::clone(properties));
+                }
+            }
         }
         let click = self.has_node_event(id, &EventKind::Click);
         let config = self.text_edit(id).and_then(TextEditState::config);

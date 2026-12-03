@@ -29,10 +29,11 @@ jobs:
             . -> target
             kits -> kits/target
 
-      - name: Check formatting (core + kits)
+      - name: Check formatting (core, kits & fuzz)
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path kits/Cargo.toml --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 
       - name: Check crate boundaries and budgets
         run: python3 tools/check_boundaries.py
@@ -45,13 +46,14 @@ jobs:
           cargo clippy -p fret-core --features complex-scripts -- -D warnings
           cargo clippy -p fret-host --features complex-scripts -- -D warnings
           cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo check -p fret-host --no-default-features
 
       - name: Check WASM / WebGPU targets
         run: |
-          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets -p fret-a11y
+          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets -p fret-a11y -p fret-dock -p fret-canvas -p fret-base
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
-          cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent
+          cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent -p fret-ui-assets
 
       - name: Check rustdoc (zero warnings)
         env:
@@ -73,6 +75,7 @@ jobs:
           workspaces: |
             . -> target
             kits -> kits/target
+            fuzz -> fuzz/target
 
       - name: Run core CPU tests (default + complex-scripts)
         run: |
@@ -86,9 +89,12 @@ jobs:
 
       - name: Run companion kits & CPU registry tests
         run: |
-          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-fluent -p fret-ui-assets
+          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-ui-assets
           cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
           cargo check --manifest-path kits/Cargo.toml --no-default-features --features golden --tests -p fret-test
+
+      - name: Replay parser and sandbox fuzz corpus
+        run: cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 
       - name: Run the widget-free CurveEditor GPU test
         if: runner.os == 'macOS'
@@ -96,7 +102,7 @@ jobs:
 
       - name: Compare App and Studio registry goldens
         if: runner.os == 'macOS'
-        run: cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries
+        run: cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries
 
   package:
     name: Package & License Archive Check
@@ -110,8 +116,9 @@ jobs:
         run: |
           cargo package --workspace --locked --no-verify --target-dir target/ci-package
           # The core crates are unpublished until the release. Resolve the normalized kit manifest locally.
-          cargo package --manifest-path kits/Cargo.toml -p fret-ui-assets -p fret-bindgen -p fret-table -p fret-grid -p fret-test \
+          cargo package --manifest-path kits/Cargo.toml -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-table -p fret-grid -p fret-test \
             --locked --no-verify --target-dir target/ci-package-kits \
+            --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
             --config 'patch.crates-io.fret-data.path="crates/fret-data"' \
             --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
             --config 'patch.crates-io.fret-render.path="crates/fret-render"' \

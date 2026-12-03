@@ -18,21 +18,38 @@ class BoundaryReportTests(unittest.TestCase):
             "fret-core": ["fret-widgets"],
             "fret-data": ["winit"],
         }
-        packages = [
-            {
-                "name": name,
-                "dependencies": [
-                    {"name": dependency, "kind": None}
-                    for dependency in dependencies.get(name, [])
-                ],
-            }
-            for name in check_boundaries.ALLOWED_INTERNAL_DEPS
-        ]
+        workspaces = {
+            "Cargo.toml": check_boundaries.ALLOWED_INTERNAL_DEPS,
+            "kits/Cargo.toml": check_boundaries.KIT_DEPS,
+            "fuzz/Cargo.toml": {"fret-fuzz": set()},
+        }
+
+        def metadata(command, **_kwargs):
+            manifest = command[-1]
+            return json.dumps({"packages": [
+                {
+                    "name": name,
+                    "manifest_path": (
+                        check_boundaries.ROOT / "crates" / name / "Cargo.toml"
+                        if manifest == "Cargo.toml" else
+                        check_boundaries.ROOT / "kits" / name / "Cargo.toml"
+                        if manifest == "kits/Cargo.toml" else
+                        check_boundaries.ROOT / manifest
+                    ),
+                    "targets": [],
+                    "dependencies": [
+                        {"name": dependency, "kind": None}
+                        for dependency in dependencies.get(name, [])
+                    ],
+                }
+                for name in workspaces[manifest]
+            ]}, default=str)
+
         stdout, stderr = StringIO(), StringIO()
         with patch.object(
             check_boundaries.subprocess,
             "check_output",
-            return_value=json.dumps({"packages": packages}),
+            side_effect=metadata,
         ):
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 self.assertEqual(check_boundaries.main(), 1)
@@ -45,7 +62,8 @@ class BoundaryReportTests(unittest.TestCase):
             statuses,
             {
                 name: "[FAILED]" if name in dependencies else "[OK]"
-                for name in check_boundaries.ALLOWED_INTERNAL_DEPS
+                for packages in workspaces.values()
+                for name in packages
             },
         )
         self.assertIn("disallowed internal dependencies ['fret-widgets']", stderr.getvalue())

@@ -1,12 +1,12 @@
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
-    PseudoState, UiValue, behaviors::LayerKind, observe::SnapshotMode,
+    PseudoState, UiValue, behaviors::LayerKind, observe::SnapshotMode, text::TextLayoutCache,
 };
-use fret_host::session::{HostApp, HostedSurface};
+use fret_host::session::HostedSurface;
 use fret_render::UiSurface;
 
 use super::{
-    APP_SURFACE, DUAL_SURFACE, GalleryApp, Result, click_node, dispatch_gallery_event,
+    APP_SURFACE, DUAL_SURFACE, HeadlessGallery, Result, click_node, dispatch_gallery_event,
     find_node_by_key, find_nodes_by_key, settings, step_headless,
 };
 
@@ -57,7 +57,11 @@ fn modal(ui: &HostedSurface) -> Option<NodeId> {
         .map(|layer| layer.root)
 }
 
-fn check_settings_error(ui: &mut HostedSurface, field: NodeId) -> Result<()> {
+fn check_settings_error(
+    ui: &HostedSurface,
+    field: NodeId,
+    text_cache: &mut TextLayoutCache,
+) -> Result<()> {
     use accesskit::{Invalid, NodeId as AccessId, TreeId};
     use fret_a11y::{Accessibility, GraftTarget};
 
@@ -71,7 +75,7 @@ fn check_settings_error(ui: &mut HostedSurface, field: NodeId) -> Result<()> {
     let updates = bridge.update(
         &ui.tree,
         ui.root,
-        &mut ui.text,
+        text_cache,
         GraftTarget {
             tree_id: TreeId::ROOT,
             scale: 1.0,
@@ -111,7 +115,7 @@ fn check_settings_summary(ui: &HostedSurface, project: &str, samples: &str) -> R
 }
 
 pub(super) fn verify_settings(
-    app: &mut GalleryApp,
+    gallery: &mut HeadlessGallery,
     ui: &mut HostedSurface,
     screen: UiSurface,
 ) -> Result<()> {
@@ -137,31 +141,32 @@ pub(super) fn verify_settings(
         .map_err(|_| "expected Project name and Samples")?;
     let save = required(ui, "dialog-confirm")?;
     let trigger = required(ui, "dialog-trigger")?;
-    let edit = |app: &mut GalleryApp, ui: &mut HostedSurface, field, value: &str| -> Result<()> {
-        click_node(app, surface, ui, field, screen)?;
-        let draft = ui
-            .tree
-            .text_edit(field)
-            .ok_or("missing retained draft")?
-            .draft();
-        assert!(
-            ui.tree
-                .set_text_selection_utf16(field, [0, draft.encode_utf16().count()])
-        );
-        dispatch_gallery_event(app, surface, ui, InputEvent::TextCommit(value.into()));
-        step_headless(app, surface, ui, screen)
-    };
-    let open = |app: &mut GalleryApp, ui: &mut HostedSurface| -> Result<()> {
+    let edit =
+        |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, field, value: &str| -> Result<()> {
+            click_node(gallery, surface, ui, field, screen)?;
+            let draft = ui
+                .tree
+                .text_edit(field)
+                .ok_or("missing retained draft")?
+                .draft();
+            assert!(
+                ui.tree
+                    .set_text_selection_utf16(field, [0, draft.encode_utf16().count()])
+            );
+            dispatch_gallery_event(gallery, surface, ui, InputEvent::TextCommit(value.into()));
+            step_headless(gallery, surface, ui, screen)
+        };
+    let open = |gallery: &mut HeadlessGallery, ui: &mut HostedSurface| -> Result<()> {
         if modal(ui).is_none() {
-            click_node(app, surface, ui, trigger, screen)?;
-            step_headless(app, surface, ui, screen)?;
+            click_node(gallery, surface, ui, trigger, screen)?;
+            step_headless(gallery, surface, ui, screen)?;
         }
         assert_eq!(modal(ui), Some(panel));
         assert_eq!(ui.tree.focused(), Some(name));
         Ok(())
     };
 
-    open(app, ui)?;
+    open(gallery, ui)?;
     let placement = ui
         .tree
         .layer_placement(panel)
@@ -170,20 +175,20 @@ pub(super) fn verify_settings(
         placement.target,
         fret_core::behaviors::PlacementTarget::ViewportCenter
     );
-    edit(app, ui, samples, "65")?;
+    edit(gallery, ui, samples, "65")?;
     assert!(required(ui, "settings-dirty").is_ok());
-    click_node(app, surface, ui, save, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    click_node(gallery, surface, ui, save, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), Some(panel));
     assert_eq!(ui.store.get(path), Some(&initial));
     assert_eq!(ui.store.revision(path), Some(revision));
     assert_eq!(ui.store.get(undo_path), Some(&false.into()));
-    check_settings_error(ui, samples)?;
+    check_settings_error(ui, samples, &mut gallery.text_cache)?;
 
-    edit(app, ui, samples, "16")?;
-    edit(app, ui, name, "Atlas Review")?;
-    click_node(app, surface, ui, save, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    edit(gallery, ui, samples, "16")?;
+    edit(gallery, ui, name, "Atlas Review")?;
+    click_node(gallery, surface, ui, save, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), None);
     let edited = ui
         .store
@@ -198,27 +203,27 @@ pub(super) fn verify_settings(
     assert_eq!(ui.store.revision(path), Some(revision + 1));
     check_settings_summary(ui, "Project: Atlas Review", "Samples: 16")?;
     let undo = by_test_id(ui, "settings-undo")?;
-    click_node(app, surface, ui, undo, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    click_node(gallery, surface, ui, undo, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.store.get(path), Some(&initial));
     assert_eq!(ui.store.get(undo_path), Some(&false.into()));
     check_settings_summary(ui, "Project: Atlas", "Samples: 8")?;
     let restored = ui.store.revision(path).ok_or("missing restored revision")?;
 
     for dismissal in ["cancel", "escape", "backdrop"] {
-        open(app, ui)?;
+        open(gallery, ui)?;
         assert_eq!(
             ui.tree.text_edit(samples).map(|edit| edit.draft()),
             Some("8")
         );
-        edit(app, ui, samples, "32")?;
+        edit(gallery, ui, samples, "32")?;
         match dismissal {
             "cancel" => {
                 let button = required(ui, "dialog-cancel")?;
-                click_node(app, surface, ui, button, screen)?;
+                click_node(gallery, surface, ui, button, screen)?;
             }
             "escape" => {
-                dispatch_gallery_event(app, surface, ui, gallery_key(KeyCode::Escape));
+                dispatch_gallery_event(gallery, surface, ui, gallery_key(KeyCode::Escape));
             }
             _ => {
                 for event in [
@@ -233,48 +238,48 @@ pub(super) fn verify_settings(
                         point: [4.0, 60.0],
                     },
                 ] {
-                    dispatch_gallery_event(app, surface, ui, event);
+                    dispatch_gallery_event(gallery, surface, ui, event);
                 }
             }
         }
-        step_headless(app, surface, ui, screen)?;
+        step_headless(gallery, surface, ui, screen)?;
         assert_eq!(modal(ui), None, "{dismissal} left Settings open");
         assert_eq!(ui.store.revision(path), Some(restored));
         assert_eq!(ui.store.get(undo_path), Some(&false.into()));
     }
 
-    open(app, ui)?;
-    edit(app, ui, samples, "16")?;
+    open(gallery, ui)?;
+    edit(gallery, ui, samples, "16")?;
     assert!(settings::change_samples_in_host(&mut ui.store, 24));
     let external = ui.store.get(path).cloned();
-    step_headless(app, surface, ui, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     let warning = required(ui, "settings-conflict")?;
     assert!(
         matches!(ui.tree.kind(warning), Some(NodeKind::Text(message)) if message.contains("changed elsewhere"))
     );
     let revision = ui.store.revision(path);
-    click_node(app, surface, ui, save, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    click_node(gallery, surface, ui, save, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), Some(panel));
     assert_eq!(ui.store.get(path), external.as_ref());
     assert_eq!(ui.store.revision(path), revision);
     assert_eq!(ui.store.get(undo_path), Some(&false.into()));
     let reload = by_test_id(ui, "settings-reload")?;
-    click_node(app, surface, ui, reload, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    click_node(gallery, surface, ui, reload, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert!(required(ui, "settings-conflict").is_err());
     assert_eq!(
         ui.tree.text_edit(samples).map(|edit| edit.draft()),
         Some("24")
     );
     let cancel = required(ui, "dialog-cancel")?;
-    click_node(app, surface, ui, cancel, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    click_node(gallery, surface, ui, cancel, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
 
-    open(app, ui)?;
-    edit(app, ui, samples, "32")?;
-    click_node(app, surface, ui, save, screen)?;
-    step_headless(app, surface, ui, screen)?;
+    open(gallery, ui)?;
+    edit(gallery, ui, samples, "32")?;
+    click_node(gallery, surface, ui, save, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), None);
     assert_eq!(ui.store.get(undo_path), Some(&true.into()));
     assert!(ui.tree.activate_semantic(ui.root, undo));
@@ -282,14 +287,8 @@ pub(super) fn verify_settings(
     assert!(settings::change_samples_in_host(&mut ui.store, 48));
     let external = ui.store.get(path).cloned();
     let external_revision = ui.store.revision(path);
-    app.on_actions(
-        surface,
-        ui,
-        None,
-        &mut Default::default(),
-        &mut Default::default(),
-    );
-    step_headless(app, surface, ui, screen)?;
+    gallery.actions(surface, ui, None, &mut Default::default());
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.store.get(path), external.as_ref());
     assert_eq!(ui.store.revision(path), external_revision);
     assert_eq!(ui.store.get(undo_path), Some(&false.into()));
@@ -298,7 +297,7 @@ pub(super) fn verify_settings(
 }
 
 fn verify_radios(
-    app: &mut GalleryApp,
+    gallery: &mut HeadlessGallery,
     ui: &mut HostedSurface,
     screen: UiSurface,
     next_control: NodeId,
@@ -317,20 +316,20 @@ fn verify_radios(
         .ok_or("missing host render quality")?;
     assert_eq!(ui.store.origin(path), Some(fret_data::PathOrigin::Host));
 
-    let key = |app: &mut GalleryApp, ui: &mut HostedSurface, event| -> Result<()> {
+    let key = |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, event| -> Result<()> {
         assert!(
-            dispatch_gallery_event(app, APP_SURFACE, ui, event)
+            dispatch_gallery_event(gallery, APP_SURFACE, ui, event)
                 .0
                 .consumed
         );
-        step_headless(app, APP_SURFACE, ui, screen)
+        step_headless(gallery, APP_SURFACE, ui, screen)
     };
-    key(app, ui, gallery_key(KeyCode::Tab))?;
+    key(gallery, ui, gallery_key(KeyCode::Tab))?;
     assert_eq!(ui.tree.focused(), Some(balanced));
-    key(app, ui, gallery_key(KeyCode::Tab))?;
+    key(gallery, ui, gallery_key(KeyCode::Tab))?;
     assert_eq!(ui.tree.focused(), Some(next_control));
     key(
-        app,
+        gallery,
         ui,
         InputEvent::KeyDown {
             stroke: KeyStroke::logical(
@@ -346,7 +345,7 @@ fn verify_radios(
     assert_eq!(ui.tree.focused(), Some(balanced));
 
     for (choice, label) in [(draft, "Draft"), (high, "High")] {
-        key(app, ui, gallery_key(KeyCode::Arrow(NavDirection::Up)))?;
+        key(gallery, ui, gallery_key(KeyCode::Arrow(NavDirection::Up)))?;
         assert_eq!(ui.tree.focused(), Some(choice));
         assert_eq!(ui.store.get(path).and_then(UiValue::as_str), Some(label));
     }
@@ -356,7 +355,7 @@ fn verify_radios(
     let updates = bridge.update(
         &ui.tree,
         ui.root,
-        &mut ui.text,
+        &mut gallery.text_cache,
         GraftTarget {
             tree_id: TreeId::ROOT,
             scale: 1.0,
@@ -395,7 +394,7 @@ fn verify_radios(
 }
 
 pub(super) fn verify_staples(
-    app: &mut GalleryApp,
+    gallery: &mut HeadlessGallery,
     ui: &mut HostedSurface,
     screen: UiSurface,
 ) -> Result<()> {
@@ -427,11 +426,11 @@ pub(super) fn verify_staples(
     ] {
         required(ui, key)?;
     }
-    let click = |app: &mut GalleryApp, ui: &mut HostedSurface, node| -> Result<()> {
+    let click = |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, node| -> Result<()> {
         let _ = ui.tree.scroll_into_view(ui.root, node);
-        step_headless(app, surface, ui, screen)?;
-        click_node(app, surface, ui, node, screen)?;
-        step_headless(app, surface, ui, screen)
+        step_headless(gallery, surface, ui, screen)?;
+        click_node(gallery, surface, ui, node, screen)?;
+        step_headless(gallery, surface, ui, screen)
     };
     let search = required(ui, "search-input")?;
     assert_eq!(
@@ -439,7 +438,7 @@ pub(super) fn verify_staples(
         Some("png")
     );
     let clear = required(ui, "search-clear")?;
-    click(app, ui, clear)?;
+    click(gallery, ui, clear)?;
     assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
     assert_eq!(ui.tree.focused(), Some(search));
     assert!(required(ui, "search-clear").is_err());
@@ -447,50 +446,52 @@ pub(super) fn verify_staples(
         matches!(ui.tree.kind(required(ui, "search-match-count")?), Some(NodeKind::Text(count)) if count.as_str() == "2")
     );
     assert!(
-        dispatch_gallery_event(app, surface, ui, InputEvent::TextCommit("jpeg".into()))
+        dispatch_gallery_event(gallery, surface, ui, InputEvent::TextCommit("jpeg".into()))
             .0
             .consumed
     );
-    step_headless(app, surface, ui, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(
         ui.tree.text_edit(search).map(|edit| edit.draft()),
         Some("jpeg")
     );
     assert!(
-        dispatch_gallery_event(app, surface, ui, gallery_key(KeyCode::Escape))
+        dispatch_gallery_event(gallery, surface, ui, gallery_key(KeyCode::Escape))
             .0
             .consumed
     );
-    step_headless(app, surface, ui, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
 
     let segments = find_nodes_by_key(&ui.tree, ui.root, "segment");
-    click(app, ui, *segments.first().ok_or("missing segment")?)?;
+    click(gallery, ui, *segments.first().ok_or("missing segment")?)?;
     dispatch_gallery_event(
-        app,
+        gallery,
         surface,
         ui,
         gallery_key(KeyCode::Arrow(NavDirection::Right)),
     );
-    step_headless(app, surface, ui, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(
-        app.get_local_str(surface, &ui.store, "preview_mode")
+        gallery
+            .app
+            .get_local_str(surface, &ui.store, "preview_mode")
             .as_deref(),
         Some("history")
     );
 
     let combo = required(ui, "combobox-trigger")?;
-    verify_radios(app, ui, screen, combo)?;
-    click(app, ui, combo)?;
+    verify_radios(gallery, ui, screen, combo)?;
+    click(gallery, ui, combo)?;
     let query = required(ui, "combobox-search")?;
     assert_eq!(ui.tree.focused(), Some(query));
     dispatch_gallery_event(
-        app,
+        gallery,
         surface,
         ui,
         InputEvent::TextCommit("unavailable".into()),
     );
-    step_headless(app, surface, ui, screen)?;
+    step_headless(gallery, surface, ui, screen)?;
     let empty = required(ui, "combobox-empty")?;
     assert!(
         ui.tree
@@ -503,8 +504,13 @@ pub(super) fn verify_staples(
         ui.tree
             .set_text_selection_utf16(query, [0, "unavailable".len()])
     );
-    dispatch_gallery_event(app, surface, ui, InputEvent::TextCommit(" HIGH ".into()));
-    step_headless(app, surface, ui, screen)?;
+    dispatch_gallery_event(
+        gallery,
+        surface,
+        ui,
+        InputEvent::TextCommit(" HIGH ".into()),
+    );
+    step_headless(gallery, surface, ui, screen)?;
     assert!(
         !ui.tree
             .snapshot(SnapshotMode::Public)
@@ -523,7 +529,7 @@ pub(super) fn verify_staples(
         .ok_or("missing High combobox option")?;
     assert!(
         dispatch_gallery_event(
-            app,
+            gallery,
             surface,
             ui,
             gallery_key(KeyCode::Arrow(NavDirection::Down))
@@ -532,34 +538,38 @@ pub(super) fn verify_staples(
         .consumed
     );
     assert_eq!(ui.tree.focused(), Some(high));
-    dispatch_gallery_event(app, surface, ui, gallery_key(KeyCode::Enter));
-    step_headless(app, surface, ui, screen)?;
+    dispatch_gallery_event(gallery, surface, ui, gallery_key(KeyCode::Enter));
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(
-        app.get_local_str(surface, &ui.store, "asset_choice")
+        gallery
+            .app
+            .get_local_str(surface, &ui.store, "asset_choice")
             .as_deref(),
         Some("High")
     );
     assert_eq!(ui.tree.layer_surface(popup), None);
 
     let transfer = by_test_id(ui, "transfer-activity")?;
-    click(app, ui, transfer)?;
+    click(gallery, ui, transfer)?;
     let spinner = required(ui, "spinner")?;
     assert!(ui.tree.kind(spinner).is_some());
-    click(app, ui, transfer)?;
+    click(gallery, ui, transfer)?;
     assert!(required(ui, "spinner").is_err());
 
     let trigger = by_label(ui, "Clear notes")?;
-    click(app, ui, trigger)?;
+    click(gallery, ui, trigger)?;
     assert!(modal(ui).is_some());
-    dispatch_gallery_event(app, surface, ui, gallery_key(KeyCode::Escape));
-    step_headless(app, surface, ui, screen)?;
+    dispatch_gallery_event(gallery, surface, ui, gallery_key(KeyCode::Escape));
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), None);
     assert_eq!(
-        app.get_local_str(surface, &ui.store, "workspace_notes")
+        gallery
+            .app
+            .get_local_str(surface, &ui.store, "workspace_notes")
             .as_deref(),
         Some("Keep a copy of the approved preview.")
     );
-    click(app, ui, trigger)?;
+    click(gallery, ui, trigger)?;
     let panel = modal(ui).ok_or("missing confirmation dialog")?;
     let confirm = find_nodes_by_key(&ui.tree, panel, "button")
         .into_iter()
@@ -569,10 +579,12 @@ pub(super) fn verify_staples(
                 .is_some_and(|node| node.label.as_deref() == Some("Clear notes"))
         })
         .ok_or("missing confirmation button")?;
-    click(app, ui, confirm)?;
+    click(gallery, ui, confirm)?;
     assert_eq!(modal(ui), None);
     assert_eq!(
-        app.get_local_str(surface, &ui.store, "workspace_notes")
+        gallery
+            .app
+            .get_local_str(surface, &ui.store, "workspace_notes")
             .as_deref(),
         Some("")
     );

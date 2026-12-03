@@ -1,6 +1,6 @@
 use allocation_counter::measure;
 use fret_core::layout::{
-    EdgeInsets, FlexDirection, GridTrack, LayoutPass, Length, ViewportMetrics,
+    EdgeInsets, FlexDirection, GridTrack, LayoutPass, Length, Overflow, ScrollMode, ViewportMetrics,
 };
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, UiValue};
 use fret_render::{BoxShadow, Color, Corners, QuadDecoration};
@@ -132,4 +132,41 @@ fn hot_style_setters_do_not_clone_authored_grid_tracks_or_decoration() {
     assert_eq!(style.background, Color::WHITE);
     assert_eq!(style.margin, EdgeInsets::ZERO);
     assert_eq!(setter_allocations.count_total, 0);
+}
+
+#[test]
+fn scroll_and_clip_queries_allocate_nothing_for_heap_backed_styles() {
+    let mut tree = UiTree::new();
+    let style = NodeStyle::default().with(|style| {
+        style.grid_template_columns = vec![GridTrack::fr(1.0); 64];
+    });
+    let visible = tree.spawn(NodeKind::Box, style.clone());
+    let overflow = style
+        .clone()
+        .with(|style| style.overflow_x = Overflow::Scroll);
+    let scrolling = tree.spawn(NodeKind::Box, overflow.clone());
+    let clipped = tree.spawn(
+        NodeKind::Box,
+        overflow.with(|style| style.scroll_mode = ScrollMode::Never),
+    );
+    let reveal = tree.spawn(
+        NodeKind::Box,
+        style.with(|style| style.reveal_height = Some(0.5)),
+    );
+    let removed = tree.spawn(NodeKind::Box, NodeStyle::default());
+    assert!(tree.remove_subtree(removed));
+
+    let allocations = measure(|| {
+        for (id, scrolls, clips) in [
+            (visible, false, false),
+            (scrolling, true, true),
+            (clipped, false, true),
+            (reveal, false, true),
+            (removed, false, false),
+        ] {
+            assert_eq!(tree.node_scrolls(id), scrolls);
+            assert_eq!(tree.node_clips_children(id), clips);
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
 }

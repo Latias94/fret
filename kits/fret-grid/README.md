@@ -73,6 +73,3 @@ matrix can also swap occupied cells.
 
 For grids registered in one `GridMounts`, call `GridMounts::apply_drop` with the
 origin and destination root nodes.
-
-Registry image comparisons are opt-in with the `registry-goldens` feature.
-Set `FRET_UPDATE_GOLDENS=1` when running the registry tests to refresh the golden PNGs.

@@ -1,0 +1,487 @@
+use accesskit::{Action, Live, Node, NodeId as AccessId, Role, TreeId, TreeUpdate, Uuid};
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_core::{
+    DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, UiTree,
+    layout::{FlexDirection, GridTrack, LayoutPass, Length, Overflow, ScrollMode, ViewportMetrics},
+    semantics::{
+        AriaCurrent, ControlSemantics, LiveRegion, SemanticsFlags as F, SemanticsNode,
+        SemanticsNumeric, SemanticsRole, SortDirection,
+    },
+    text::TextLayoutCache,
+};
+
+use super::{Accessibility, GraftTarget, ROOT, SYNTHETIC_BIT, access_id};
+
+const WINDOW: GraftTarget = GraftTarget {
+    tree_id: TreeId::ROOT,
+    scale: 1.0,
+};
+
+fn active_bridge() -> Accessibility {
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    bridge
+}
+
+fn window_update(bridge: &mut Accessibility, tree: &UiTree, root: NodeId) -> TreeUpdate {
+    let [update]: [TreeUpdate; 1] = bridge
+        .update(tree, root, &mut TextLayoutCache::new(), WINDOW)
+        .try_into()
+        .unwrap();
+    update
+}
+
+fn node(update: &TreeUpdate, id: AccessId) -> &Node {
+    &update.nodes.iter().find(|(node, _)| *node == id).unwrap().1
+}
+
+fn add_box(tree: &mut UiTree, parent: NodeId) -> NodeId {
+    tree.spawn_child(parent, NodeKind::Box, NodeStyle::default())
+        .unwrap()
+}
+
+fn set_semantics(tree: &mut UiTree, id: NodeId, semantics: SemanticsNode) {
+    tree.node_mut(id)
+        .unwrap()
+        .set_semantics(Some(semantics))
+        .unwrap();
+}
+
+#[test]
+fn authored_roles_project_to_their_accesskit_roles() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let roles = [
+        ("menubar", Role::MenuBar),
+        ("menu-item-radio", Role::MenuItemRadio),
+        ("toolbar", Role::Toolbar),
+        ("meter", Role::Meter),
+        ("tooltip", Role::Tooltip),
+        ("heading", Role::Heading),
+        ("link", Role::Link),
+        ("list", Role::List),
+        ("list-item", Role::ListItem),
+        ("grid", Role::Grid),
+        ("gridcell", Role::GridCell),
+        ("navigation", Role::Navigation),
+        ("main", Role::Main),
+        ("region", Role::Region),
+        ("form", Role::Form),
+    ];
+    let expected = roles.map(|(name, role)| {
+        let id = add_box(&mut tree, root);
+        set_semantics(
+            &mut tree,
+            id,
+            SemanticsNode::new(SemanticsRole::from_name(name).unwrap()),
+        );
+        (access_id(&tree, id), role)
+    });
+    let initial = window_update(&mut active_bridge(), &tree, root);
+    for (id, role) in expected {
+        assert_eq!(node(&initial, id).role(), role);
+    }
+}
+
+#[test]
+fn properties_project_and_controller_overrides_preserve_editable_text() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let meter = add_box(&mut tree, root);
+    let error = add_box(&mut tree, root);
+    let column = add_box(&mut tree, root);
+    let link = add_box(&mut tree, root);
+    let input = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("Editable".into()),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    tree.set_text_input(input, Some(Default::default()));
+
+    let numeric = SemanticsNumeric {
+        value: 60.0,
+        min: 0.0,
+        max: 100.0,
+        step: 1.0,
+    };
+    set_semantics(
+        &mut tree,
+        meter,
+        SemanticsNode::new(SemanticsRole::Meter).with(|semantics| {
+            semantics.numeric = Some(numeric);
+            semantics.value = Some("60 percent".into());
+            let properties = semantics.properties_mut();
+            properties.valuetext = Some("3 out of 5".into());
+            properties.busy = Some(true);
+        }),
+    );
+    set_semantics(
+        &mut tree,
+        input,
+        SemanticsNode::new(SemanticsRole::TextInput).with(|semantics| {
+            semantics.flags = F::INVALID;
+            let properties = semantics.properties_mut();
+            properties.error_message = Some(error);
+            properties.required = Some(true);
+            properties.valuetext = Some("Range description".into());
+        }),
+    );
+    set_semantics(
+        &mut tree,
+        column,
+        SemanticsNode::new(SemanticsRole::ColumnHeader).with(|semantics| {
+            semantics.properties_mut().sort_direction = Some(SortDirection::Descending);
+        }),
+    );
+    set_semantics(
+        &mut tree,
+        link,
+        SemanticsNode::new(SemanticsRole::Link).with(|semantics| {
+            let properties = semantics.properties_mut();
+            properties.keyshortcuts = Some("Control+G".into());
+            properties.current = Some(AriaCurrent::Page);
+        }),
+    );
+
+    let mut bridge = active_bridge();
+    let initial = window_update(&mut bridge, &tree, root);
+    let range = node(&initial, access_id(&tree, meter));
+    assert_eq!(range.value(), Some("3 out of 5"));
+    assert_eq!(range.numeric_value(), Some(numeric.value));
+    assert!(range.is_busy());
+    let editor = node(&initial, access_id(&tree, input));
+    assert_eq!(editor.value(), Some("Editable"));
+    assert_eq!(editor.invalid(), Some(accesskit::Invalid::True));
+    assert_eq!(editor.error_message(), Some(access_id(&tree, error)));
+    assert!(editor.is_required());
+    assert_eq!(
+        node(&initial, access_id(&tree, column)).sort_direction(),
+        Some(accesskit::SortDirection::Descending)
+    );
+    let link_node = node(&initial, access_id(&tree, link));
+    assert_eq!(link_node.keyboard_shortcut(), Some("Control+G"));
+    assert_eq!(link_node.aria_current(), Some(accesskit::AriaCurrent::Page));
+
+    let mut managed = ControlSemantics {
+        role: SemanticsRole::Meter,
+        numeric: Some(numeric),
+        ..Default::default()
+    };
+    managed.properties_mut().valuetext = Some("60 of 100".into());
+    managed.properties_mut().busy = Some(false);
+    tree.set_control_semantics(meter, Some(managed));
+    let delta = window_update(&mut bridge, &tree, root);
+    assert_eq!(delta.nodes.len(), 1);
+    let range = node(&delta, access_id(&tree, meter));
+    assert_eq!(range.value(), Some("60 of 100"));
+    assert!(!range.is_busy());
+}
+
+#[test]
+fn error_message_links_follow_surface_privacy_identity_and_removal() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let control = add_box(&mut tree, root);
+    let error = add_box(&mut tree, root);
+    let mut bridge = active_bridge();
+    set_semantics(
+        &mut tree,
+        control,
+        SemanticsNode::new(SemanticsRole::TextInput).with(|semantics| {
+            semantics.flags = F::INVALID;
+            let properties = semantics.properties_mut();
+            properties.error_message = Some(error);
+            properties.keyshortcuts = Some("Control+F".into());
+        }),
+    );
+    let check = |bridge: &mut Accessibility, tree: &UiTree, expected| {
+        let delta = window_update(bridge, tree, root);
+        assert_eq!(
+            node(&delta, access_id(tree, control)).error_message(),
+            expected
+        );
+    };
+    let previous = access_id(&tree, error);
+    check(&mut bridge, &tree, Some(previous));
+
+    set_semantics(
+        &mut tree,
+        error,
+        SemanticsNode::default().with(|semantics| semantics.flags = F::SECRET),
+    );
+    check(&mut bridge, &tree, None);
+    tree.node_mut(error).unwrap().set_semantics(None).unwrap();
+    check(&mut bridge, &tree, Some(previous));
+
+    tree.append_child(other, error).unwrap();
+    check(&mut bridge, &tree, None);
+    tree.append_child(root, error).unwrap();
+    check(&mut bridge, &tree, Some(previous));
+    tree.rotate_semantic_ids(error);
+    let rotated = access_id(&tree, error);
+    assert_ne!(rotated, previous);
+    check(&mut bridge, &tree, Some(rotated));
+
+    set_semantics(
+        &mut tree,
+        root,
+        SemanticsNode::default().with(|semantics| semantics.flags = F::SECRET),
+    );
+    let delta = window_update(&mut bridge, &tree, root);
+    let private = node(&delta, access_id(&tree, control));
+    assert_eq!(private.role(), Role::PasswordInput);
+    assert!(private.error_message().is_none() && private.keyboard_shortcut().is_none());
+    tree.node_mut(root).unwrap().set_semantics(None).unwrap();
+    check(&mut bridge, &tree, Some(rotated));
+    assert!(tree.remove_subtree(error));
+    check(&mut bridge, &tree, None);
+}
+
+#[derive(Default)]
+struct Announced(Vec<(String, Live)>);
+
+impl TreeChangeHandler for Announced {
+    fn node_added(&mut self, node: &NodeRef) {
+        if node.live() != Live::Off
+            && let Some(label) = node.label()
+        {
+            self.0.push((label, node.live()));
+        }
+    }
+    fn node_removed(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+}
+
+#[test]
+fn announcements_are_incremental_repeated_and_independent_per_surface_and_consumer() {
+    let mut tree = UiTree::new();
+    let left = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let right = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut bridge = active_bridge();
+    let mut second_reader = active_bridge();
+    let mut right_reader = active_bridge();
+    tree.announce(left, "Before subscription", LiveRegion::Polite);
+    let initial = window_update(&mut bridge, &tree, left);
+    assert_eq!(node(&initial, ROOT).children(), &[access_id(&tree, left)]);
+    let mut consumer = Tree::new(initial, true);
+    let _ = window_update(&mut second_reader, &tree, left);
+    let _ = window_update(&mut right_reader, &tree, right);
+
+    tree.announce(left, "Saved", LiveRegion::Polite);
+    tree.announce(left, "Saved", LiveRegion::Polite);
+    tree.announce(left, "Upload failed", LiveRegion::Assertive);
+    tree.clear_dirty();
+    let mut text = TextLayoutCache::new();
+    assert!(
+        right_reader
+            .update(&tree, right, &mut text, WINDOW)
+            .is_empty()
+    );
+    let late = window_update(&mut active_bridge(), &tree, left);
+    assert_eq!(node(&late, ROOT).children(), &[access_id(&tree, left)]);
+
+    let delta = window_update(&mut bridge, &tree, left);
+    assert_eq!(delta.nodes.len(), 4);
+    assert!(delta.tree.is_none());
+    let &[surface, first, repeat, last] = node(&delta, ROOT).children() else {
+        panic!("expected the surface and three announcement nodes");
+    };
+    assert_eq!(surface, access_id(&tree, left));
+    assert_ne!(first, repeat);
+    for (id, role, label, priority) in [
+        (first, Role::Status, "Saved", Live::Polite),
+        (repeat, Role::Status, "Saved", Live::Polite),
+        (last, Role::Alert, "Upload failed", Live::Assertive),
+    ] {
+        assert_ne!(id.0 & SYNTHETIC_BIT, 0);
+        let message = node(&delta, id);
+        assert_eq!(
+            (message.role(), message.label(), message.live()),
+            (role, Some(label), Some(priority))
+        );
+        assert!(message.is_live_atomic());
+    }
+    let mut announced = Announced::default();
+    consumer.update_and_process_changes(delta, &mut announced);
+    assert_eq!(announced.0.len(), 3);
+    assert_eq!(
+        announced
+            .0
+            .iter()
+            .filter(|(message, _)| message == "Saved")
+            .count(),
+        2
+    );
+    let independent = window_update(&mut second_reader, &tree, left);
+    assert_eq!(node(&independent, ROOT).children().len(), 4);
+
+    let cleanup = window_update(&mut bridge, &tree, left);
+    assert_eq!(cleanup.nodes.len(), 1);
+    consumer.update_and_process_changes(cleanup, &mut announced);
+    assert!(
+        consumer
+            .state()
+            .node_by_tree_local_id(first, TreeId::ROOT)
+            .is_none()
+    );
+    assert_eq!(announced.0.len(), 3);
+    assert!(bridge.update(&tree, left, &mut text, WINDOW).is_empty());
+}
+
+#[test]
+fn announcements_survive_structural_lag_and_expire_on_reset_or_surface_removal() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let child = add_box(&mut tree, root);
+    let mut bridge = active_bridge();
+    let _ = window_update(&mut bridge, &tree, root);
+    tree.announce(root, "After rebuild", LiveRegion::Assertive);
+    for _ in 0..5_000 {
+        tree.mark_dirty(child, DirtyFlags::A11Y);
+    }
+    let rebuilt = window_update(&mut bridge, &tree, root);
+    assert!(
+        rebuilt
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == access_id(&tree, child))
+    );
+    assert!(
+        rebuilt
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("After rebuild"))
+    );
+
+    tree.announce(root, "Before reset", LiveRegion::Polite);
+    bridge.reset();
+    let restarted = window_update(&mut bridge, &tree, root);
+    assert_eq!(node(&restarted, ROOT).children(), &[access_id(&tree, root)]);
+
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.announce(root, "Before switching", LiveRegion::Polite);
+    let switched = window_update(&mut bridge, &tree, other);
+    assert_eq!(node(&switched, ROOT).children(), &[access_id(&tree, other)]);
+    let switched_back = window_update(&mut bridge, &tree, root);
+    assert_eq!(
+        node(&switched_back, ROOT).children(),
+        &[access_id(&tree, root)]
+    );
+    tree.announce(root, "Before removal", LiveRegion::Polite);
+    assert!(tree.remove_subtree(root));
+    let removed = window_update(&mut bridge, &tree, root);
+    assert!(node(&removed, ROOT).children().is_empty());
+}
+
+#[test]
+fn graft_rebuild_retries_unaccepted_announcements() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut bridge = active_bridge();
+    let mut text = TextLayoutCache::new();
+    let target = GraftTarget {
+        tree_id: TreeId(Uuid::from_u128(1)),
+        scale: 1.0,
+    };
+    let [native, graft, focus]: [TreeUpdate; 3] = bridge
+        .update(&tree, root, &mut text, target)
+        .try_into()
+        .unwrap();
+    let mut consumer = Tree::new(native, true);
+    let mut announced = Announced::default();
+    for update in [graft, focus] {
+        consumer.update_and_process_changes(update, &mut announced);
+    }
+
+    tree.announce(root, "Saved", LiveRegion::Polite);
+    bridge.update_if_active(&tree, root, &mut text, target, |_| {});
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+    let mut calls = 0;
+    bridge.update_if_active(&tree, root, &mut text, target, |produce| {
+        calls += 1;
+        if calls == 1 {
+            let native = produce();
+            assert_eq!(native.tree_id, TreeId::ROOT);
+            consumer.update_and_process_changes(native, &mut announced);
+        }
+    });
+    assert_eq!(calls, 2);
+    assert!(announced.0.is_empty());
+    bridge.update_if_active(&tree, root, &mut text, target, |produce| {
+        consumer.update_and_process_changes(produce(), &mut announced);
+    });
+    assert_eq!(announced.0, [("Saved".to_owned(), Live::Polite)]);
+}
+
+#[test]
+fn projects_reveal_clips_and_scroll_from_retained_style_flags() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.flex_direction = FlexDirection::Column;
+        }),
+    );
+    let viewport = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(30.0);
+                style.flex_shrink = 0.0;
+                style.flex_direction = FlexDirection::Column;
+                style.overflow_y = Overflow::Scroll;
+                style.grid_template_columns = vec![GridTrack::fr(1.0); 64];
+            }),
+        )
+        .unwrap();
+    let content = tree
+        .spawn_child(
+            viewport,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(80.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let reveal = add_box(&mut tree, root);
+    tree.node_mut(reveal)
+        .unwrap()
+        .edit_style(|style| style.reveal_height = Some(0.5))
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 120.0])));
+
+    let mut bridge = active_bridge();
+    let initial = window_update(&mut bridge, &tree, root);
+    assert!(!node(&initial, access_id(&tree, root)).clips_children());
+    let reveal = node(&initial, access_id(&tree, reveal));
+    assert!(reveal.clips_children() && reveal.scroll_y().is_none());
+    let viewport_id = access_id(&tree, viewport);
+    let scroll = node(&initial, viewport_id);
+    assert!(scroll.clips_children() && scroll.supports_action(Action::ScrollDown));
+    assert_eq!(scroll.scroll_y_max(), Some(50.0));
+    assert!(tree.set_scroll_offset(viewport, [0.0, 12.0]));
+    let delta = window_update(&mut bridge, &tree, root);
+    assert_eq!(node(&delta, viewport_id).scroll_y(), Some(12.0));
+    assert!(
+        !delta
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == access_id(&tree, content))
+    );
+
+    tree.node_mut(viewport)
+        .unwrap()
+        .edit_style(|style| style.scroll_mode = ScrollMode::Never)
+        .unwrap();
+    let delta = window_update(&mut bridge, &tree, root);
+    let clipped = node(&delta, viewport_id);
+    assert!(clipped.clips_children());
+    assert!(clipped.scroll_y().is_none() && !clipped.supports_action(Action::ScrollDown));
+}

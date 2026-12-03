@@ -1,6 +1,7 @@
 use super::*;
 use fret_core::UiTree;
-use fret_core::layout::ViewportMetrics;
+use fret_core::layout::{Direction, ViewportMetrics};
+use fret_core::text::TextLayoutCache;
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 use fret_render::Color;
 
@@ -44,7 +45,7 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     let module = parse_blueprint(
         r##"
         template Main {
-            box bg="{$env.color-scheme == 'dark' ? '#141418' : '#ffffff'}";
+            box width="2rem" bg="{$env.color-scheme == 'dark' ? '#141418' : '#ffffff'}";
         }
     "##,
     )
@@ -57,6 +58,7 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     let root = mount.root();
     let content = tree.children(root)[0];
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut app = App {
         mount,
         breakpoints: Breakpoints::default(),
@@ -67,6 +69,8 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     let observed = HostEnvironment {
         high_contrast: true,
         reduced_motion: true,
+        reduced_transparency: true,
+        text_scale_factor: 1.5,
         locale: Some("AR-eg".into()),
         safe_area: Edges {
             top: 12.0,
@@ -77,7 +81,8 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
 
     assert!(environment.refresh(observed.clone(), Some(Theme::Dark)));
     environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
-    ui.step_with_app(SurfaceId::ROOT, input, &mut app).unwrap();
+    ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
+        .unwrap();
     assert_eq!(
         ui.tree.style(content).unwrap().background,
         Color::from_srgb8(20, 20, 24, 255)
@@ -85,6 +90,8 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     assert_eq!(ui.tree.root_direction(), Direction::Rtl);
     assert!(ui.tree.reduced_motion());
     assert_eq!(input.viewport.safe_area.top, 8.0);
+    assert_eq!(input.viewport.root_font_size, 24.0);
+    assert_eq!(ui.tree.bounds(content).unwrap().width, 48.0);
     let token = |ui: &HostedSurface, name| {
         ui.store
             .get(
@@ -98,19 +105,27 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     assert_eq!(token(&ui, "$env.vw"), Some(UiValue::F64(840.0)));
     assert_eq!(token(&ui, "$env.scale"), Some(UiValue::F64(2.0)));
     assert_eq!(token(&ui, "$env.high-contrast"), Some(UiValue::Bool(true)));
+    assert_eq!(
+        token(&ui, "$env.reduced-transparency"),
+        Some(UiValue::Bool(true))
+    );
+    assert_eq!(token(&ui, "$env.font-scale"), Some(UiValue::F64(1.5)));
 
     assert!(!environment.refresh(observed.clone(), None));
     environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
     assert!(
-        !ui.step_with_app(SurfaceId::ROOT, input, &mut app)
+        !ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
     assert_eq!(token(&ui, "$env.color-scheme"), Some("dark".into()));
+    assert_eq!(input.viewport.root_font_size, 24.0);
 
     assert!(environment.refresh(
         HostEnvironment {
             locale: Some("ar-latn".into()),
+            reduced_transparency: false,
+            text_scale_factor: 1.0,
             ..observed
         },
         Some(Theme::Light)
@@ -119,13 +134,19 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     coordinates.pixels = [1220, 800];
     environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
     assert!(
-        ui.step_with_app(SurfaceId::ROOT, input, &mut app)
+        ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
     assert_eq!(ui.tree.style(content).unwrap().background, Color::WHITE);
     assert_eq!(ui.tree.root_direction(), Direction::Ltr);
     assert_eq!(token(&ui, "$env.bp"), Some("sm".into()));
+    assert_eq!(
+        token(&ui, "$env.reduced-transparency"),
+        Some(UiValue::Bool(false))
+    );
+    assert_eq!(token(&ui, "$env.font-scale"), Some(UiValue::F64(1.0)));
+    assert_eq!(ui.tree.bounds(content).unwrap().width, 32.0);
 
     app.breakpoints = Breakpoints {
         sm: 0.0,
@@ -134,6 +155,7 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
         xl: 600.0,
     };
     environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
-    ui.step_with_app(SurfaceId::ROOT, input, &mut app).unwrap();
+    ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
+        .unwrap();
     assert_eq!(token(&ui, "$env.bp"), Some("xl".into()));
 }

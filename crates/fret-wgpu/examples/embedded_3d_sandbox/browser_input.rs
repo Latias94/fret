@@ -37,6 +37,7 @@ pub(super) fn key_event(
             ctrl: modifiers & 2 != 0,
             alt: modifiers & 4 != 0,
             meta: modifiers & 8 != 0,
+            ..Modifiers::default()
         },
     };
     if down {

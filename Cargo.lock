@@ -1275,6 +1275,7 @@ dependencies = [
  "winsafe",
  "wl-clipboard-rs",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

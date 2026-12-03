@@ -1,19 +1,6 @@
 # fret-bindgen
 
-Generate Rust handles and name constants from a `.fret` manifest without compiling a UI tree into Rust.
-
-```sh
-fret-bindgen ui/hud.fret --root assets --package '@kit=vendor/kit' \
-  --entry Hud --module hud_bindings -o src/hud_bindings.rs \
-  --path-type 'player.level=crate::Level' \
-  --action-name hud.cast=cast_spell
-```
-
-The command writes Rust source to stdout unless given `-o`. Relative input paths are resolved under `--root`, or under the input file's directory when `--root` is omitted. Imports resolve relative to their declaring files. Repeat `--package @org/pkg=<dir>` or `--package @kit=<dir>` to map packages to directories. A package URI can also be the input file. `--builtin` adds the official embedded registries beneath filesystem mappings. `--entry` selects a canonical template name (such as `hud::Hud`) and its reachable bindings. Omit it to describe the whole document. `--module` wraps the output in a public Rust module.
-
-`fret bindgen` runs the same command. Run `fret check <file-or-directory> --builtin` to validate an import graph or recursively check a project. `--deny-warnings` treats unused private styles as errors. `--schema-json` writes the project schema to stdout or to the supplied file. `fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` convert between W3C DTCG 2025.10 JSON and a `.fret` token layer.
-
-Use `--base-controls` with `fret check` or `fret bindgen` for documents mounted by `fret_base::BaseRuntime`. The flag uses `fret_base::CONTROL_TAGS` for validation, handle generation, and schema export. Library callers can pass the same descriptors through `Options::custom_tags`.
+Generate Rust handles and name constants from a compiled `.fret` manifest. Use this library in `[build-dependencies]` or run `fret bindgen` from the developer CLI. [fret-cli](../fret-cli/README.md)
 
 ```rust
 use fret_bindgen::{Options, generate};
@@ -28,6 +15,8 @@ assert!(generated.dependencies.is_empty());
 ```
 
 `generate` accepts an inline document or a blueprint from `fret_data::asset::load_blueprint`. `generate_with_provider` also loads imports and returns `Ok(None)` while a source is pending. For a build script, write `Generated::code` to `OUT_DIR` for `include!`, and map the sorted, unique `Generated::dependencies` back to files for `cargo:rerun-if-changed`. Dependencies include the root and all transitive source documents, not referenced images, shaders, or sounds; their logical URIs are independent of the CLI's on-disk roots.
+
+The compiler recognizes core tags by default. Set `Options::custom_tags` to the descriptors used by your runtime, such as `fret_base::CONTROL_TAGS` or `fret_widgets::WIDGET_TAGS` plus any table and grid tags.
 
 ## Generated API
 

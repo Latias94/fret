@@ -69,6 +69,7 @@ impl UiTree {
         let mut pending: smallvec::SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(node) = pending.pop() {
             self.a11y_changes.rebound_ids.rotate(node);
+            self.a11y_changes.announcements.clear(node);
             self.invalidate_drop_destination(node);
             self.mark_semantics(node);
             self.invalidate_recycled_drag_preview(node);

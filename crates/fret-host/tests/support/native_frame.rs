@@ -1,5 +1,6 @@
 use fret_core::layout::{Length, ViewportMetrics};
 use fret_core::paint::{PaintOverlay, PaintOverlayContext};
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     CursorIcon, CursorResolver, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerId,
     UiTree,
@@ -50,6 +51,7 @@ impl HostApp for ExternalWidget {
         event: Option<&InputEvent>,
         _: &mut InputResponse,
         _: &mut ClipboardService,
+        _: &mut TextLayoutCache,
     ) -> Vec<crate::session::HostCommand> {
         if matches!(event, Some(InputEvent::PointerMove { .. })) {
             self.payload += 1;
@@ -201,6 +203,7 @@ fn native_host_decides_before_publishing_modal_dismissal() {
     let draft = tree.text_edit(field).unwrap().draft().to_owned();
     assert_ne!(draft, "Saved");
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut app = App {
         allow: false,
         observations: Vec::new(),
@@ -225,7 +228,8 @@ fn native_host_decides_before_publishing_modal_dismissal() {
                 SURFACE,
                 &mut ui,
                 Some(&down),
-                &mut response
+                &mut response,
+                &mut text,
             )
             .is_empty()
         );
@@ -293,6 +297,7 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
     .unwrap();
     let root = mount.root();
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut app = ExternalWidget {
         id: root,
         payload: 42,
@@ -300,7 +305,7 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
     };
     let mut input = SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, 100.0]), 1.0, 0.0);
     assert!(
-        ui.step_with_overlay(input, [&mut mount], &mut app)
+        ui.step_with_overlay(input, &mut text, [&mut mount], &mut app)
             .unwrap()
             .repainted
     );
@@ -334,7 +339,7 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
     app.payload = 43;
     input.force_extract = true;
     assert!(
-        ui.step_with_app(SURFACE, input, &mut app)
+        ui.step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
@@ -344,8 +349,9 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
 #[test]
 fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() {
     let (mut ui, mut app, input) = fixture();
+    let mut text = TextLayoutCache::new();
     assert!(
-        ui.step_with_app(SURFACE, input, &mut app)
+        ui.step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
@@ -364,7 +370,8 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
             SURFACE,
             &mut ui,
             Some(&event),
-            &mut InputResponse::default()
+            &mut InputResponse::default(),
+            &mut text,
         )
         .is_empty()
     );
@@ -373,7 +380,7 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
 
     assert!(ui.tree.take_anim_frame_request());
     assert!(
-        ui.step_with_app(SURFACE, input, &mut app)
+        ui.step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
@@ -383,14 +390,14 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
     app.payload = 2;
     ui.tree.request_anim_frame(ui.root);
     assert!(
-        !ui.step_with_app(SURFACE, input, &mut app)
+        !ui.step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
     assert_eq!(overlay_payload(&ui), &[1]);
     assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
     assert!(
-        ui.step_with_app(SURFACE, input, &mut app)
+        ui.step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap()
             .repainted
     );
@@ -428,14 +435,18 @@ fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
     let root = mounted.root();
     let label = tree.find_by_key(root, "size").unwrap();
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let mut app = App(mounted);
 
     for width in [100.0, 200.0] {
         let input = SurfaceFrameInput::new(root, ViewportMetrics::new([width, 30.0]), 1.0, 0.0);
-        ui.step_with_app(SURFACE, input, &mut app).unwrap();
+        ui.step_with_app(SURFACE, input, &mut text, &mut app)
+            .unwrap();
         assert!(!ui.tree.has_active_animations());
         assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand));
-        ui.step_with_app(SURFACE, input, &mut app).unwrap();
+        ui.step_with_app(SURFACE, input, &mut text, &mut app)
+            .unwrap();
         assert!(
             matches!(ui.tree.kind(label), Some(NodeKind::Text(value)) if value.as_str() == width.to_string())
         );
@@ -446,7 +457,10 @@ fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
 #[test]
 fn hosted_cursor_uses_application_coordinates_after_synthetic_hover() {
     let (mut ui, mut app, input) = fixture();
-    let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    let mut text = TextLayoutCache::new();
+    let _ = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
     let _ = ui.tree.dispatch(
         ui.root,
         InputEvent::PointerMove {
@@ -465,13 +479,15 @@ fn hosted_cursor_uses_application_coordinates_after_synthetic_hover() {
             ..Default::default()
         })
         .unwrap();
-    let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    let _ = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
     assert_eq!(ui.cursor_with_app(SURFACE, &app), CursorIcon::Crosshair);
 }
 
 #[test]
 fn reflected_inspector_aligns_a_mixed_font_label_and_numeric_editor() {
-    use fret_core::{layout::LayoutPass, paint::PaintCache, text::TextLayoutCache};
+    use fret_core::{layout::LayoutPass, paint::PaintCache};
     use fret_data::{DataStore, FieldKind, UiValue, fret_schema};
     use fret_widgets::{Widgets, build_inspector};
 
@@ -540,7 +556,10 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     }
 
     let (mut ui, mut app, input) = fixture();
-    let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    let mut text = TextLayoutCache::new();
+    let _ = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
     ui.tree
         .set_click_action(ui.root, Some(fret_core::ActionId(7)));
     ui.tree
@@ -566,8 +585,8 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     }
     let mut consumers = [Consumer::default(), Consumer::default()];
     let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
-    consumers[0].publish(&mut bridges[0], Some(&mut ui), coordinates);
-    consumers[1].publish(&mut bridges[1], None, coordinates);
+    consumers[0].publish(&mut bridges[0], Some(&mut ui), coordinates, &mut text);
+    consumers[1].publish(&mut bridges[1], None, coordinates, &mut text);
     let old_tree = ui.tree_id;
     let origin = ui.surface_origin();
     let root_id = AccessId(ui.tree.semantics_id(ui.root));
@@ -588,7 +607,7 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
         dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
             .is_some()
     );
-    consumers[0].publish(&mut bridges[0], None, coordinates);
+    consumers[0].publish(&mut bridges[0], None, coordinates, &mut text);
     ui.suspend_for_transfer();
     assert_eq!(dock.window(SURFACE), Some(destination));
     assert_eq!(ui.surface_origin(), origin);
@@ -601,6 +620,7 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
         &mut ui,
         None,
         &mut response,
+        &mut text,
     );
     assert!(
         matches!(delivered.0.as_slice(), [(SURFACE, UiAction::Trigger { action: ActionId(8), surface, .. })] if *surface == origin)
@@ -630,7 +650,7 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
     let _ = ui
         .tree
         .dispatch(ui.root, InputEvent::WindowFocus(true), Default::default());
-    consumers[1].publish(&mut bridges[1], Some(&mut ui), coordinates);
+    consumers[1].publish(&mut bridges[1], Some(&mut ui), coordinates, &mut text);
     let new_tree = ui.tree_id;
     assert_ne!(old_tree, new_tree);
     assert_eq!(
@@ -656,6 +676,7 @@ impl Consumer {
         bridge: &mut crate::a11y::Accessibility,
         ui: Option<&mut HostedSurface>,
         coordinates: crate::session::SurfaceCoordinates,
+        text: &mut TextLayoutCache,
     ) {
         use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
         struct IgnoreChanges;
@@ -665,7 +686,7 @@ impl Consumer {
             fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
             fn node_removed(&mut self, _: &NodeRef<'_>) {}
         }
-        crate::session::window::publish_accessibility(bridge, ui, coordinates, |produce| {
+        crate::session::window::publish_accessibility(bridge, ui, coordinates, text, |produce| {
             let update = produce();
             self.updates += 1;
             if let Some(tree) = &mut self.tree {
@@ -729,13 +750,14 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
         .unwrap();
     set_label(&mut tree, status, "Idle");
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
-    ui.layout(coordinates.surface());
+    ui.layout(coordinates.surface(), &mut text);
     let (node_id, tree_id) = (AccessId(ui.tree.semantics_id(status)), ui.tree_id);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let mut consumer = Consumer::default();
-    consumer.publish(&mut bridge, Some(&mut ui), coordinates);
+    consumer.publish(&mut bridge, Some(&mut ui), coordinates, &mut text);
     let updates = consumer.updates;
     let assert_label = |consumer: &Consumer, label| {
         let status = consumer
@@ -747,8 +769,9 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
     };
     let mut publish =
         |ui: &mut HostedSurface, pending: &mut bool, app: &mut App, consumer: &mut Consumer| {
-            let (ui, _) = super::flush_active_semantics(Some((SURFACE, ui)), pending, app)?;
-            consumer.publish(&mut bridge, ui, coordinates);
+            let (ui, _) =
+                super::flush_active_semantics(Some((SURFACE, ui)), pending, app, &mut text)?;
+            consumer.publish(&mut bridge, ui, coordinates, &mut text);
             Ok::<(), HostError>(())
         };
     let mut pending = true;
@@ -796,10 +819,11 @@ fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     };
     set_label(&mut ui, "Idle");
     let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
-    ui.layout(coordinates.surface());
-    ui.tree.clear_dirty();
 
     let mut host = HostSession::new(HostConfig::default(), ui);
+    let ui = &mut host.surfaces.get_mut(&SURFACE).unwrap().0;
+    ui.layout(coordinates.surface(), &mut host.text);
+    ui.tree.clear_dirty();
     host.ensure_gpu(None)
         .expect("GPU for native submission counter");
     let gpu = host.gpu.as_mut().unwrap();
@@ -814,19 +838,20 @@ fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     assert_eq!(gpu.window_submissions(), 1);
 
     let ui = &mut host.surfaces.get_mut(&SURFACE).unwrap().0;
+    let text = &mut host.text;
     let [mut front, mut sibling] = [Accessibility::default(), Accessibility::default()];
     front.set_active(true);
     sibling.set_active(true);
     let [mut first, mut second] = [Consumer::default(), Consumer::default()];
-    first.publish(&mut front, Some(ui), coordinates);
-    second.publish(&mut sibling, None, coordinates);
+    first.publish(&mut front, Some(ui), coordinates, text);
+    second.publish(&mut sibling, None, coordinates, text);
     let updates = first.updates;
     set_label(ui, "Saving");
     set_label(ui, "Saved");
     assert!(!redraw_after_input(&ui.tree, false));
-    first.publish(&mut front, Some(ui), coordinates);
-    first.publish(&mut front, Some(ui), coordinates);
-    second.publish(&mut sibling, None, coordinates);
+    first.publish(&mut front, Some(ui), coordinates, text);
+    first.publish(&mut front, Some(ui), coordinates, text);
+    second.publish(&mut sibling, None, coordinates, text);
 
     assert_eq!(first.updates, updates + 1);
     assert_eq!(second.updates, 1);
@@ -841,6 +866,7 @@ fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     assert_eq!(gpu.window_submissions(), 1);
 }
 
+#[cfg(feature = "devtools")]
 #[test]
 fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
     use fret_core::input::{KeyCode, KeyStroke};
@@ -858,6 +884,7 @@ fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
     }
 
     let (mut ui, mut app, input) = fixture();
+    let mut text = crate::session::native_fonts();
     let frames = Arc::new(AtomicUsize::new(0));
     let observer: Arc<dyn UiObserver> = Arc::new(Observer(frames.clone()));
     ui.tree.set_observer(Some(observer.clone()));
@@ -866,24 +893,26 @@ fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
         repeat,
     };
     assert!(
-        !ui.inspector_input(SURFACE, &mut app, false, &key(false))
+        !ui.inspector_input(SURFACE, &mut app, false, &key(false), &mut text)
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(false))
+        ui.inspector_input(SURFACE, &mut app, true, &key(false), &mut text)
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 2);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(true))
+        ui.inspector_input(SURFACE, &mut app, true, &key(true), &mut text)
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 2);
-    let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    let _ = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
     assert_eq!(frames.load(Ordering::Relaxed), 1);
     assert!(
-        ui.inspector_input(SURFACE, &mut app, true, &key(false))
+        ui.inspector_input(SURFACE, &mut app, true, &key(false), &mut text)
             .unwrap()
     );
     assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);

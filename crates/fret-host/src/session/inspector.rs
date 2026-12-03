@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::observe::{CoreFrameStats, InvalidationCause, UiObserver};
+use fret_core::text::TextLayoutCache;
 use fret_core::{DirtyFlags, InputEvent, KeyCode, Modifiers, NodeId};
 use fret_data::{frame::SurfaceFrameInput, patch::MountedBlueprint};
 use fret_widgets::devtools::{
@@ -59,6 +60,7 @@ impl HostedSurface {
         app: &mut impl HostApp,
         enabled: bool,
         event: &InputEvent,
+        text: &mut TextLayoutCache,
     ) -> Result<bool, VisualInspectorError> {
         if enabled
             && matches!(event,
@@ -67,7 +69,7 @@ impl HostedSurface {
         {
             if matches!(event, InputEvent::KeyDown { repeat: false, .. }) {
                 if self.inspector.is_some() {
-                    self.close_inspector(&mut app.frame_mounts(surface).collect::<Vec<_>>())?;
+                    self.close_inspector(&mut app.frame_mounts(surface).collect::<Vec<_>>(), text)?;
                 } else {
                     let panel = VisualInspector::mount(&mut self.tree, self.root, &mut self.store)?;
                     let observation = Arc::new(InspectorObserver {
@@ -96,6 +98,7 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         app: &mut impl HostApp,
+        text: &mut TextLayoutCache,
     ) -> Result<(), VisualInspectorError> {
         if self.inspector.is_none() || self.tree.pending_actions().is_empty() {
             return Ok(());
@@ -118,7 +121,7 @@ impl HostedSurface {
             match response {
                 Ok(VisualAction::Handled) => {}
                 Ok(VisualAction::Close) => {
-                    let close = self.close_inspector(&mut mounts);
+                    let close = self.close_inspector(&mut mounts, text);
                     result = result.and(close);
                 }
                 Ok(_) => self.tree.emit_action(action),
@@ -131,6 +134,7 @@ impl HostedSurface {
     fn close_inspector(
         &mut self,
         mounts: &mut [&mut MountedBlueprint],
+        text: &mut TextLayoutCache,
     ) -> Result<(), VisualInspectorError> {
         if let Some(HostInspector { panel, observation }) = self.inspector.take() {
             let current: Arc<dyn UiObserver> = observation.clone();
@@ -141,7 +145,7 @@ impl HostedSurface {
             {
                 self.tree.set_observer(observation.app.clone());
             }
-            panel.close(&mut self.tree, &mut self.store, mounts, &mut self.text)?;
+            panel.close(&mut self.tree, &mut self.store, mounts, text)?;
         }
         Ok(())
     }
@@ -150,10 +154,11 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), VisualInspectorError> {
         if let Some(inspector) = &mut self.inspector {
-            input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
+            input.layout_with_measure(&mut self.tree, text, app_measure(app, surface));
             let panel = &mut inspector.panel;
             panel.set_stats(
                 &mut self.store,

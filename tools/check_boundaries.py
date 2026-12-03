@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +39,31 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     },
 }
 
+KIT_DEPS: dict[str, set[str]] = {
+    "fret-bindgen": {"fret-data"},
+    "fret-cli": {
+        "fret-base", "fret-bindgen", "fret-data", "fret-grid", "fret-table",
+        "fret-ui-assets", "fret-widgets",
+    },
+    "fret-derive": set(),
+    "fret-fluent": {"fret-core", "fret-data"},
+    "fret-grid": {"fret-core", "fret-data", "fret-render", "fret-widgets"},
+    "fret-table": {"fret-core", "fret-data", "fret-widgets"},
+    "fret-test": {"fret-core", "fret-data", "fret-render", "fret-wgpu", "fret-widgets"},
+    "fret-ui-assets": {"fret-data"},
+}
+
 PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}
+HOST_DEPS = {
+    "winit", "wgpu", "accesskit", "accesskit_winit", "notify", "arboard", "zbus",
+    "x11rb", "objc2", "objc2-app-kit", "windows", "windows-sys", "windows-registry",
+    "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys",
+}
+
+HOSTLESS = {
+    "fret-render", "fret-core", "fret-data", "fret-dock", "fret-base", "fret-canvas",
+    "fret-widgets", "fret-fluent", "fret-grid", "fret-table", "fret-ui-assets",
+}
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
@@ -58,65 +83,95 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 ALLOWED_EXTERNAL_DEPS = {
     "fret-a11y": {"accesskit"},
     "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str", "unicode-segmentation"},
+    "fret-bindgen": {"syn", "quote", "thiserror"},
     "fret-canvas": set(),
     "fret-dock": {"serde", "thiserror"},
+    "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }
 
 MAX_WGSL_FILES = 5
 
 
-def main() -> int:
+def read_manifest(path: Path) -> dict:
+    with path.open("rb") as file:
+        return tomllib.load(file)
+
+
+def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[str]) -> None:
+    root = read_manifest(ROOT / manifest)
+    workspace_lints = root["workspace"].get("lints", {})
     meta_raw = subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest],
         cwd=ROOT,
         text=True,
     )
     meta = json.loads(meta_raw)
     packages = {pkg["name"]: pkg for pkg in meta["packages"]}
 
-    errors: list[str] = []
-
-    unknown = sorted(set(packages) - set(ALLOWED_INTERNAL_DEPS))
+    unknown = sorted(set(packages) - set(allowed))
     if unknown:
         errors.append(
-            f"Unregistered workspace crate(s): {unknown}. "
-            "Register each new crate in ALLOWED_INTERNAL_DEPS and FORBIDDEN_EXTERNAL_DEPS "
-            "in tools/check_boundaries.py."
+            f"{manifest}: unregistered workspace crate(s) {unknown}. "
+            "Register their dependency boundaries in tools/check_boundaries.py."
         )
 
-    missing = sorted(set(ALLOWED_INTERNAL_DEPS) - set(packages))
+    missing = sorted(set(allowed) - set(packages))
     if missing:
-        errors.append(f"Registered crate(s) missing from workspace: {missing}")
+        errors.append(f"{manifest}: registered crate(s) missing from workspace {missing}")
 
-    print("Fret Layering & Boundary Report:")
-    for name in sorted(ALLOWED_INTERNAL_DEPS):
+    for name in sorted(allowed):
         pkg = packages.get(name)
         if not pkg:
             continue
 
         error_count = len(errors)
-        normal_deps = {
+        dependencies = {
             dep["name"]
             for dep in pkg["dependencies"]
-            if dep.get("kind") in (None, "normal")
+            if dep.get("kind") != "dev"
         }
-        internal_deps = normal_deps & set(ALLOWED_INTERNAL_DEPS)
-        disallowed_internal = sorted(internal_deps - ALLOWED_INTERNAL_DEPS[name])
+        internal_deps = {dep for dep in dependencies if dep.startswith("fret-")}
+        disallowed_internal = sorted(internal_deps - allowed[name])
         if disallowed_internal:
             errors.append(
                 f"{name}: disallowed internal dependencies {disallowed_internal}"
             )
 
-        disallowed_external = normal_deps & FORBIDDEN_EXTERNAL_DEPS[name]
+        external = dependencies - internal_deps
+        disallowed_external = external & FORBIDDEN_EXTERNAL_DEPS.get(name, set())
+        if name in HOSTLESS:
+            disallowed_external |= external & (HOST_DEPS | PROC_MACRO_DEPS)
         if name in ALLOWED_EXTERNAL_DEPS:
-            disallowed_external |= normal_deps - internal_deps - ALLOWED_EXTERNAL_DEPS[name]
+            disallowed_external |= external - ALLOWED_EXTERNAL_DEPS[name]
+        disallowed_external |= {
+            dep for dep in external
+            if dep in {"nara", "bevy", "godot"} or dep.startswith(("bevy_", "bevy-"))
+        }
         if disallowed_external:
             errors.append(
                 f"{name}: forbidden external dependencies {sorted(disallowed_external)}"
             )
 
+        lints = read_manifest(Path(pkg["manifest_path"])).get("lints", {})
+        if lints.get("workspace"):
+            lints = workspace_lints
+        if lints.get("rust", {}).get("unsafe_code") != "forbid":
+            errors.append(f'{name}: expected unsafe_code = "forbid"')
+        if name in ALLOWED_INTERNAL_DEPS and any(
+            "proc-macro" in target["kind"] for target in pkg["targets"]
+        ):
+            errors.append(f"{name}: runtime crates cannot expose proc-macros")
+
         status = "OK" if len(errors) == error_count else "FAILED"
         print(f"  {name:16s}  [{status}]")
+
+
+def main() -> int:
+    errors: list[str] = []
+    print("Fret Layering & Boundary Report:")
+    check_workspace("Cargo.toml", ALLOWED_INTERNAL_DEPS, errors)
+    check_workspace("kits/Cargo.toml", KIT_DEPS, errors)
+    check_workspace("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data"}}, errors)
 
     # Enforce built-in WGSL file cap in fret-wgpu
     wgsl_files = list((ROOT / "crates" / "fret-wgpu").rglob("*.wgsl"))

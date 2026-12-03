@@ -278,9 +278,10 @@ fn native_context_menu_routes_from_the_requested_row_to_its_outliner_handler() {
     assert!(tree.set_focus_in(root, focus));
 
     let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let snapshot = update(&mut bridge, &ui.tree, root, &mut ui.text);
+    let snapshot = update(&mut bridge, &ui.tree, root, &mut text);
     assert!(node(&snapshot, access_id(row)).supports_action(Action::ShowContextMenu));
     assert!(ui.accessibility_action(
         SurfaceId::ROOT,
@@ -320,6 +321,7 @@ fn the_host_remeasures_intrinsic_text_after_a_font_change() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Text("Hello world".into()), NodeStyle::default());
     let mut ui = HostedSurface::new(tree, fret_data::DataStore::new(), Widgets::default(), root);
+    let mut text = TextLayoutCache::new();
     let surface = UiSurface::ScreenOverlay {
         width: 400.0,
         height: 80.0,
@@ -334,23 +336,23 @@ fn the_host_remeasures_intrinsic_text_after_a_font_change() {
             family.into_iter().map(|(id, _)| id),
         );
     };
-    register(&mut ui.text, ttf_noto_sans::REGULAR);
-    ui.layout(surface);
+    register(&mut text, ttf_noto_sans::REGULAR);
+    ui.layout(surface, &mut text);
     let original = ui.tree.bounds(root).unwrap().width;
     assert!(original > 0.0);
     ui.tree.clear_dirty();
     let mut cursor = ui.tree.subscribe_a11y();
-    ui.text.font_collection_mut().clear();
-    ui.layout(surface);
+    text.font_collection_mut().clear();
+    ui.layout(surface, &mut text);
     assert!((ui.tree.bounds(root).unwrap().width - original).abs() > 0.5);
     assert!(cursor.pull(&ui.tree).unwrap().any(|(id, _)| id == root));
 
-    let revision = ui.text.font_db_rev();
-    ui.text = TextLayoutCache::new();
-    ui.text.font_collection_mut().clear();
-    register(&mut ui.text, ttf_noto_sans::REGULAR);
-    assert_eq!(ui.text.font_db_rev(), revision);
-    ui.layout(surface);
+    let revision = text.font_db_rev();
+    text = TextLayoutCache::new();
+    text.font_collection_mut().clear();
+    register(&mut text, ttf_noto_sans::REGULAR);
+    assert_eq!(text.font_db_rev(), revision);
+    ui.layout(surface, &mut text);
     assert_eq!(ui.tree.bounds(root).unwrap().width, original);
 }
 
@@ -391,9 +393,10 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
         )],
     );
     let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    update(&mut bridge, &ui.tree, root, &mut ui.text);
+    update(&mut bridge, &ui.tree, root, &mut text);
     let mut app = SemanticHost::default();
     for (native, action, numeric, trigger) in [
         (Action::Click, A::ACTIVATE, None, Some(ActionId(1))),
@@ -498,9 +501,11 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
         .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0)))
         .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    update(&mut bridge, &ui.tree, root, &mut ui.text);
+    update(&mut bridge, &ui.tree, root, &mut text);
     let mut app = SemanticHost::default();
     let click = |id| request(id, Action::Click, None);
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
@@ -508,7 +513,7 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
         ui.tree.layers().top_overlay(ui.root).unwrap().kind,
         LayerKind::Menu
     );
-    update(&mut bridge, &ui.tree, root, &mut ui.text);
+    update(&mut bridge, &ui.tree, root, &mut text);
     assert!(!ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
     assert!(ui.tree.layers().top_overlay(ui.root).is_none());
@@ -563,14 +568,18 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
         )
         .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
-    ui.layout(UiSurface::ScreenOverlay {
-        width: 220.0,
-        height: 180.0,
-        scale_factor: 1.0,
-    });
+    let mut text = TextLayoutCache::new();
+    ui.layout(
+        UiSurface::ScreenOverlay {
+            width: 220.0,
+            height: 180.0,
+            scale_factor: 1.0,
+        },
+        &mut text,
+    );
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &ui.tree, root, &mut ui.text);
+    let first = update(&mut bridge, &ui.tree, root, &mut text);
     assert_eq!(node(&first, access_id(bar)).numeric_value(), Some(0.0));
     assert_eq!(ui.tree.scroll_limit(viewport), [0.0, -100.0]);
     assert!(ui.tree.set_scroll_offset(viewport, [0.0, -80.0]));
@@ -629,9 +638,11 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let inside = spawn_input(&mut tree, trap, "inside");
     tree.append_child(root, trap).unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &ui.tree, root, &mut ui.text);
+    let first = update(&mut bridge, &ui.tree, root, &mut text);
     let selection = *node(&first, access_id(field)).text_selection().unwrap();
     let mut app = SemanticHost {
         claim: true,

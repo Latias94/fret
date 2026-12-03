@@ -17,6 +17,8 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
+default = ["devtools"]
+devtools = []
 complex-scripts = ["fret-data/complex-scripts"]
 
 [dependencies]

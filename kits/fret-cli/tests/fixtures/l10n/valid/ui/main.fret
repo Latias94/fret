@@ -1,0 +1,12 @@
+import "nested/shared.fret" as=shared
+computed compact "t('compact')"
+
+template Main {
+    text (t)"title"
+    text "Ready: {t('headline', name=t('guest'), fallback=t('offline'))} {show ? t('visible') : t('hidden')}"
+    text "{t('items', domain='inventory', context='toolbar', plural=inventory_count)}"
+    text (string)"{t('ignored-literal')}"
+    text "{{t('ignored-escaped')}}"
+    /-text (t)"ignored-comment"
+    use "shared::Label"
+}

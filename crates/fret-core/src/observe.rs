@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 
 use crate::{
     DirtyFlags, NodeId, PseudoState, UiTree,
-    semantics::{SemanticsFlags, SemanticsNode},
+    semantics::{SemanticsFlags, SemanticsNode, SemanticsProperties},
     tree::{accessors, records},
 };
 
@@ -150,6 +150,10 @@ impl UiTree {
             let sem = &node.semantics;
             sem.labelled_by.is_some()
                 || sem.described_by.is_some()
+                || sem
+                    .properties
+                    .as_ref()
+                    .is_some_and(|props| props.error_message.is_some())
                 || sem.active_descendant.is_some()
                 || !sem.controls.is_empty()
                 || !sem.owns.is_empty()
@@ -165,6 +169,18 @@ impl UiTree {
                 let sem = &mut node.semantics;
                 sem.labelled_by = sem.labelled_by.filter(valid);
                 sem.described_by = sem.described_by.filter(valid);
+                if sem
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.error_message)
+                    .is_some_and(|target| !valid(&target))
+                {
+                    let properties = sem.properties_mut();
+                    properties.error_message = None;
+                    if *properties == SemanticsProperties::default() {
+                        sem.properties = None;
+                    }
+                }
                 sem.active_descendant = sem.active_descendant.filter(valid);
                 sem.controls.retain(valid);
                 sem.owns.retain(valid);

@@ -67,6 +67,6 @@ CPU checks. Enable `registry-goldens` for the comparisons on a native `wgpu` ada
 
 ```bash
 cargo test --manifest-path kits/Cargo.toml -p fret-grid --test registries
-cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries
-FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries goldens
+cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries
+FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries goldens
 ```

@@ -15,8 +15,8 @@ import tempfile
 
 from check_package import workspace_members
 
-KITS = {"fret-bindgen", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"}
-DIRECT_DEPS = ("fret-bindgen", "fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-ui-assets")
+KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"}
+DIRECT_DEPS = ("fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-ui-assets", "fret-widgets")
 ACTIONS = {
     "app": {
         "FretUiAppCommandExecute", "GalleryAccordionToggle", "GalleryApply", "GalleryDraftShow",
@@ -55,18 +55,22 @@ def unpack(path: Path, destination: Path) -> Path:
 
 
 def workspace(root: Path, core: Path, kits: Path) -> None:
-    manifests = [(core, workspace_members("Cargo.toml")), (kits, workspace_members("kits/Cargo.toml"))]
+    companion_packages = [
+        package for package in workspace_members("kits/Cargo.toml") if package["name"] in KITS
+    ]
+    manifests = [(core, workspace_members("Cargo.toml")), (kits, companion_packages)]
     packages = {}
     for archive_dir, members in manifests:
         for pkg in members:
             name, version = pkg["name"], pkg["version"]
-            if archive_dir == kits and name not in KITS:
-                continue
             path = unpack(archive_dir / f"{name}-{version}.crate", root / "unpacked")
             packages[name] = (version, path.relative_to(root).as_posix())
 
     members = [path for _, path in packages.values()]
-    dependencies = [f'{name} = {{ version = "={packages[name][0]}", default-features = false }}' for name in DIRECT_DEPS]
+    dependencies = []
+    for name in DIRECT_DEPS:
+        features = ', features = ["hot-reload"]' if name == "fret-host" else ""
+        dependencies.append(f'{name} = {{ version = "={packages[name][0]}", default-features = false{features} }}')
     patches = [f'{name} = {{ path = {json.dumps(path)} }}' for name, (_, path) in sorted(packages.items())]
     (root / "Cargo.toml").write_text("\n".join([
         '[package]', 'name = "fret-packaged-smoke"', 'version = "0.0.0"', 'edition = "2024"',
@@ -80,10 +84,12 @@ def workspace(root: Path, core: Path, kits: Path) -> None:
 
 
 def smoke(root: Path, mode: str) -> None:
+    target_dir = os.environ.get("CARGO_TARGET_DIR", str(root / "target"))
+
     def cargo(*args: str, capture: bool = False) -> str | None:
         command, *arguments = args
         result = subprocess.run(
-            ["cargo", command, "--target-dir", str(root / "target"), *arguments],
+            ["cargo", command, "--target-dir", target_dir, *arguments],
             cwd=root, check=True, text=True, stdout=subprocess.PIPE if capture else None,
         )
         return result.stdout
@@ -94,7 +100,7 @@ def smoke(root: Path, mode: str) -> None:
     if mode != "fs-only":
         cargo("run", "--bin", "builtin")
         for registry, expected in ACTIONS.items():
-            code = cargo("run", "--quiet", "-p", "fret-bindgen", "--bin", "fret-bindgen", "--",
+            code = cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "bindgen",
                          "--builtin", "--entry", "Gallery", f"@fret-ui/{registry}/gallery.fret", capture=True)
             _, marker, tail = code.partition("pub enum Action {\n")
             if not marker:

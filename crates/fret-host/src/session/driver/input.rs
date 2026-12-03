@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use fret_core::input::{DragKindId, PointerPhase as Mouse, ScrollPhase};
+use fret_core::text::TextLayoutCache;
 use fret_core::{InputEvent, InputResponse, Modifiers, PointerButton, PointerId, UiTree};
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -346,10 +347,11 @@ fn settle_input_lock(
     ui: &mut HostedSurface,
     revision: u64,
     response: &mut InputResponse,
+    text: &mut TextLayoutCache,
     apply: impl FnOnce(bool, bool) -> bool,
 ) -> (Result<(), HostError>, bool) {
     let flushed = if ui.store.value_revision() != revision {
-        ui.flush_mounts_with_app(surface, app)
+        ui.flush_mounts_with_app(surface, text, app)
     } else {
         Ok(())
     };
@@ -380,6 +382,7 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
             _: Option<&InputEvent>,
             response: &mut InputResponse,
             _: &mut ClipboardService,
+            _: &mut TextLayoutCache,
         ) -> Vec<HostCommand> {
             response.pointer_lock = Some(true);
             Vec::new()
@@ -410,6 +413,7 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
             &mut ui,
             None,
             &mut response,
+            &mut TextLayoutCache::new(),
         );
         assert_eq!(response.pointer_lock, Some(true));
         assert_eq!(mouse_lock_hides_cursor(&ui.tree), hide_cursor);
@@ -446,6 +450,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
             _: Option<&InputEvent>,
             _: &mut InputResponse,
             _: &mut ClipboardService,
+            _: &mut TextLayoutCache,
         ) -> Vec<HostCommand> {
             assert!(ui.store.set(self.disabled, UiValue::Bool(true)));
             Vec::new()
@@ -484,7 +489,9 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     let root = mount.root();
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     let mut app = DisableOnAction { disabled, mount };
-    ui.flush_mounts_with_app(SurfaceId::ROOT, &mut app).unwrap();
+    let mut text = TextLayoutCache::new();
+    ui.flush_mounts_with_app(SurfaceId::ROOT, &mut text, &mut app)
+        .unwrap();
     ui.tree
         .layout(LayoutPass::new(ViewportMetrics::new([120.0, 32.0])));
     let _ = ui.widgets.dispatch(
@@ -509,6 +516,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
         &mut ui,
         None,
         &mut response,
+        &mut text,
     );
     let mut lock_owner = LockOwner::FretWidget;
     let mut visible = false;
@@ -518,6 +526,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
         &mut ui,
         revision,
         &mut response,
+        &mut text,
         |lock, hide_cursor| {
             assert!(!lock);
             apply_cursor_lock(
@@ -728,7 +737,7 @@ impl<A: HostApp> Driver<A> {
         if self
             .session
             .active_mut(id)
-            .is_some_and(|(_, _, ui)| ui.advance_shortcut_clock(now))
+            .is_some_and(|(_, _, ui, _)| ui.advance_shortcut_clock(now))
         {
             self.actions(event_loop, id, None, InputResponse::default());
         }
@@ -758,7 +767,8 @@ impl<A: HostApp> Driver<A> {
             return InputResponse::default();
         };
         let revision = ui.store.value_revision();
-        if let Err(error) = ui.inspector_actions(surface, &mut self.app) {
+        #[cfg(feature = "devtools")]
+        if let Err(error) = ui.inspector_actions(surface, &mut self.app, &mut host.text) {
             self.app.on_error(id, &error.to_string());
         }
         let mut commands = drain_actions(
@@ -768,6 +778,7 @@ impl<A: HostApp> Driver<A> {
             ui,
             event,
             &mut response,
+            &mut host.text,
         );
         let (flushed, applied) = settle_input_lock(
             &mut self.app,
@@ -775,6 +786,7 @@ impl<A: HostApp> Driver<A> {
             ui,
             revision,
             &mut response,
+            &mut host.text,
             |lock, hide_cursor| window.pointer_lock(lock, hide_cursor),
         );
         if let Err(error) = flushed {
@@ -794,6 +806,7 @@ impl<A: HostApp> Driver<A> {
                 ui,
                 Some(&MOUSE_CANCEL),
                 &mut response,
+                &mut host.text,
             ));
             let (flushed, _) = settle_input_lock(
                 &mut self.app,
@@ -801,6 +814,7 @@ impl<A: HostApp> Driver<A> {
                 ui,
                 revision,
                 &mut response,
+                &mut host.text,
                 |lock, _| lock || window.pointer_lock(false, true),
             );
             if let Err(error) = flushed {
@@ -844,7 +858,9 @@ impl<A: HostApp> Driver<A> {
             && window.window.is_minimized() != Some(true)
             && window.caret_clock.tick(ui, now);
         let input = window.frame_input(ui, 0.0);
-        if let Err(error) = ui.prepare_input_layout(surface, &event, input, &mut self.app) {
+        if let Err(error) =
+            ui.prepare_input_layout(surface, &event, input, &mut host.text, &mut self.app)
+        {
             if caret_changed {
                 window.window.request_redraw();
             }
@@ -862,19 +878,22 @@ impl<A: HostApp> Driver<A> {
             }
             return InputResponse::default();
         }
-        if self.app.intercept_input(surface, ui, &event)
+        let intercepted = self.app.intercept_input(surface, ui, &event);
+        #[cfg(feature = "devtools")]
+        let intercepted = intercepted
             || ui
                 .inspector_input(
                     surface,
                     &mut self.app,
                     window.options.visual_inspector,
                     &event,
+                    &mut host.text,
                 )
                 .unwrap_or_else(|error| {
                     self.app.on_error(id, &error.to_string());
                     true
-                })
-        {
+                });
+        if intercepted {
             cancel_intercepted_key_chord(ui, &event);
             if let Some(lock) = ui.tree.take_pointer_lock_request() {
                 return self.actions(
@@ -939,7 +958,7 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn sync_window_input(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
         let dragging = self.session.drag.attached_to(id);
-        let Some((window, _, ui)) = self.session.active_mut(id) else {
+        let Some((window, _, ui, text)) = self.session.active_mut(id) else {
             return;
         };
         let focused = window.window.has_focus();
@@ -954,7 +973,7 @@ impl<A: HostApp> Driver<A> {
         if focused != ui.tree.window_has_focus(ui.root) {
             self.focus_changed(event_loop, id, focused);
         } else {
-            window.update_ime(ui);
+            window.update_ime(ui, text);
         }
     }
 
@@ -1008,8 +1027,8 @@ impl<A: HostApp> Driver<A> {
             }
         }
         self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
-        if focused && let Some((window, _, ui)) = self.session.active_mut(id) {
-            window.update_ime(ui);
+        if focused && let Some((window, _, ui, text)) = self.session.active_mut(id) {
+            window.update_ime(ui, text);
         }
     }
 
@@ -1111,7 +1130,7 @@ impl<A: HostApp> Driver<A> {
                     self.cancel_presentation(event_loop, id);
                 } else {
                     self.sync_dock_container(id);
-                    self.sync_environment(id, None);
+                    self.sync_environment(id, None, false);
                 }
             }
             WindowEvent::ScaleFactorChanged {
@@ -1126,10 +1145,10 @@ impl<A: HostApp> Driver<A> {
                     .map(|gpu| gpu.device.limits().max_texture_dimension_2d);
                 window.scale_factor_changed(scale_factor, inner_size_writer, limit);
                 self.sync_dock_container(id);
-                self.sync_environment(id, None);
+                self.sync_environment(id, None, false);
                 self.sync_popups(event_loop, id);
             }
-            WindowEvent::ThemeChanged(theme) => self.sync_environment(id, Some(theme)),
+            WindowEvent::ThemeChanged(theme) => self.sync_environment(id, Some(theme), true),
             WindowEvent::Occluded(occluded) => {
                 window.occluded = occluded && window.revealed;
                 if window.occluded {
@@ -1144,7 +1163,7 @@ impl<A: HostApp> Driver<A> {
             WindowEvent::CloseRequested => self.request_close(event_loop, id),
             WindowEvent::Focused(focused) => {
                 if focused {
-                    self.sync_environment(id, None);
+                    self.sync_environment(id, None, true);
                 }
                 self.focus_changed(event_loop, id, focused);
             }
@@ -1346,7 +1365,7 @@ impl<A: HostApp> Driver<A> {
                 } else if enabled {
                     // Wayland can activate text input after the first cursor area was sent.
                     if let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {
-                        window.update_ime(ui);
+                        window.update_ime(ui, &mut self.session.text);
                     }
                 }
             }
@@ -1383,24 +1402,23 @@ impl<A: HostApp> Driver<A> {
         &mut self,
         id: HostWindowId,
         theme: Option<winit::window::Theme>,
+        refresh_portal: bool,
     ) {
         let Some(window) = live_window(&mut self.session.windows, id) else {
             return;
         };
-        let environment = HostEnvironment::native(&window.window);
+        let cached = (!refresh_portal).then_some(&window.environment);
+        let environment = HostEnvironment::native(&window.window, theme, cached);
         if window
             .environment
-            .refresh(environment, window.options.theme.or(theme))
+            .refresh(environment, window.options.theme)
         {
             window.extracted = None;
             window.window.request_redraw();
         }
         if let Some((surface, ui)) = window.active_surface(&mut self.session.surfaces) {
             let mut input = window.frame_input(ui, 0.0);
-            window.safe_area =
-                window
-                    .environment
-                    .sync(surface, ui, &mut self.app, &mut input, window.coordinates);
+            window.sync_surface_environment(surface, ui, &mut self.app, &mut input);
         }
     }
 }

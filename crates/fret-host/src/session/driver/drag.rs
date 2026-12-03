@@ -297,7 +297,7 @@ impl<A: HostApp> Driver<A> {
     }
     pub(super) fn detach_drag(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
         let host = &mut self.session;
-        let Some((window, surface, ui)) = host.active_mut(id) else {
+        let Some((window, surface, ui, _)) = host.active_mut(id) else {
             return;
         };
         let Some(drag) = ui.tree.take_drag_session() else {
@@ -598,6 +598,7 @@ impl<A: HostApp> Driver<A> {
                     ui,
                     None,
                     &mut InputResponse::default(),
+                    &mut self.session.text,
                 );
                 self.commands(event_loop, commands);
             }

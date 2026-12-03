@@ -5,6 +5,7 @@
 
 pub mod asset;
 pub mod color;
+#[cfg(feature = "devtools")]
 pub mod devtools;
 pub mod edit_history;
 pub mod primitives;
@@ -13,6 +14,7 @@ mod runtime;
 mod toast;
 pub mod virtual_list;
 
+#[cfg(feature = "devtools")]
 pub use devtools::VisualInspector;
 pub use edit_history::{EditHistory, HistoryEntry, MergeMode, TransactionCoalescer};
 pub use primitives::{

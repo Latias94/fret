@@ -2,6 +2,8 @@
 
 pub use accesskit;
 
+#[cfg(test)]
+mod projection_tests;
 mod text;
 
 use std::{
@@ -17,8 +19,9 @@ use fret_core::{
     NodeEligibility, NodeId, UiTree,
     behaviors::{Interaction, LayerKind},
     semantics::{
-        A11yChange, A11yCursor, SemanticActionRequest, SemanticScroll, SemanticsActions as A,
-        SemanticsFlags as F, SemanticsNode, SemanticsProjection, SemanticsRole,
+        A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveRegion,
+        SemanticActionRequest, SemanticScroll, SemanticsActions as A, SemanticsFlags as F,
+        SemanticsNode, SemanticsProjection, SemanticsRole, SortDirection,
     },
     text::{TextContent, TextLayoutCache},
 };
@@ -30,7 +33,7 @@ const INHERITED_FLAGS: F = F::SECRET
     .union(F::READ_ONLY)
     .union(F::AGENT_HIDDEN);
 const INLINE_CHILD_LIMIT: usize = 32;
-const TEXT_BIT: u64 = 1 << 63;
+const SYNTHETIC_BIT: u64 = 1 << 63;
 // Each AccessKit tree has its own ID namespace. Fret reserves the envelope IDs.
 const ROOT: AccessId = AccessId(0);
 const GRAFT: AccessId = AccessId(1);
@@ -253,6 +256,8 @@ pub struct GraftTarget {
 pub struct Accessibility {
     active: bool,
     cursor: Option<A11yCursor>,
+    announcements: Option<A11yAnnouncementCursor>,
+    published_announcements: bool,
     source_tree: Option<fret_core::TreeId>,
     scope: Option<(NodeId, TreeId)>,
     roots: Vec<NodeId>,
@@ -325,14 +330,24 @@ impl Accessibility {
         }
         let mut updates = Vec::new().into_iter();
         let mut sent = None;
+        let mut retry_announcements = None;
         deliver(&mut || {
             if let Some((tree_id, focus)) = sent {
                 return update(tree_id, false, focus, Vec::new());
             }
+            let checkpoint =
+                if target.tree_id != TreeId::ROOT && self.presents(tree, root, target.tree_id) {
+                    self.announcements.clone()
+                } else {
+                    None
+                };
             updates = self.update(tree, root, text, target).into_iter();
             let first = updates.next().unwrap_or_else(|| {
                 update(target.tree_id, false, self.focus(tree, root), Vec::new())
             });
+            if first.tree_id != target.tree_id {
+                retry_announcements = checkpoint;
+            }
             sent = Some((first.tree_id, first.focus));
             first
         });
@@ -345,10 +360,22 @@ impl Accessibility {
                     .unwrap_or_else(|| update(tree_id, false, focus, Vec::new()))
             });
             if pending.is_some() {
-                self.reset();
+                if let Some(cursor) = retry_announcements {
+                    self.announcements = Some(cursor);
+                }
+                // An interrupted graft must rebuild. Keep the announcement subscription at
+                // the last accepted surface update so the retry delivers each message once.
+                self.cursor = None;
                 break;
             }
+            if tree_id == target.tree_id {
+                retry_announcements = None;
+            }
         }
+    }
+
+    fn presents(&self, tree: &UiTree, root: NodeId, tree_id: TreeId) -> bool {
+        self.source_tree == Some(tree.id()) && self.scope == Some((root, tree_id))
     }
 
     fn needs_update(
@@ -359,20 +386,25 @@ impl Accessibility {
         (scale, origin): (f64, [f64; 2]),
     ) -> bool {
         self.active
-            && (self.source_tree != Some(tree.id())
-                || self.scope != Some((root, tree_id))
+            && (!self.presents(tree, root, tree_id)
                 || self.scale != scale
                 || self.origin != origin
                 || self.focus != Some(self.focus(tree, root))
                 || self.window_active != tree.window_has_focus(root)
+                || self.published_announcements
+                || self
+                    .announcements
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.has_pending(tree))
                 || self
                     .cursor
                     .as_ref()
-                    .is_some_and(|cursor| cursor.has_pending(tree)))
+                    .is_none_or(|cursor| cursor.has_pending(tree)))
     }
 
     /// Builds updates for an active consumer. Submit them in order to the same adapter.
     /// The window graft precedes the first subtree update and its focus notification follows it.
+    /// The initial publication subscribes to future live announcements for this surface.
     #[must_use]
     pub fn update(
         &mut self,
@@ -387,14 +419,27 @@ impl Accessibility {
         }
         let tree_id = target.tree_id;
         let (scale, origin) = projection;
-        let initial = self.source_tree != Some(tree.id()) || self.scope != Some((root, tree_id));
+        let same_surface = self.presents(tree, root, tree_id);
+        let initial = !same_surface || self.cursor.is_none();
         if initial {
+            let announcements = if same_surface {
+                self.announcements.take()
+            } else {
+                None
+            };
             self.reset();
+            self.announcements = announcements;
         }
         let changes = self
             .cursor
             .get_or_insert_with(|| tree.subscribe_a11y())
             .pull(tree);
+        let announcements = self
+            .announcements
+            .get_or_insert_with(|| tree.subscribe_a11y_announcements(root))
+            .pull(tree);
+        let had_announcements = self.published_announcements;
+        self.published_announcements = !announcements.is_empty();
         let snapshot = initial || changes.is_err();
         let mut semantics = tree.semantics_projection();
         let scope = ProjectionScope::new(tree, root, &mut semantics);
@@ -441,13 +486,30 @@ impl Accessibility {
                 graft_after = Some(parent);
             }
         }
-        if snapshot || roots_changed || native && mapping_changed {
+        if snapshot
+            || roots_changed
+            || native && mapping_changed
+            || had_announcements
+            || self.published_announcements
+        {
             let role = if native {
                 Role::Window
             } else {
                 Role::GenericContainer
             };
-            let children = scope.roots.iter().map(|&id| access_id(tree, id)).collect();
+            let mut children: Vec<_> = scope.roots.iter().map(|&id| access_id(tree, id)).collect();
+            children.extend(announcements.into_iter().map(|announcement| {
+                let id = synthetic_id(&mut self.next_synthetic);
+                let mut message = Node::new(match announcement.priority {
+                    LiveRegion::Polite => Role::Status,
+                    LiveRegion::Assertive => Role::Alert,
+                });
+                message.set_label(announcement.text.as_str());
+                message.set_live(live_priority(announcement.priority));
+                message.set_live_atomic();
+                nodes.push((id, message));
+                id
+            }));
             let (scale, origin) = if native {
                 (scale, origin)
             } else {
@@ -600,10 +662,8 @@ impl Accessibility {
                     .filter(|child| cascade || !self.nodes.contains_key(child)),
             );
 
-            let style = tree.style(id);
-            let scrollable = style.as_ref().is_some_and(|style| style.scrolls());
-            let clips = style.as_ref().is_some_and(|style| style.clips_children());
-            let mut node = project_node(&semantic, clips);
+            let scrollable = tree.node_scrolls(id);
+            let mut node = project_node(tree, id, &semantic);
             place(&mut node, spatial(tree, id, parent));
             project_links(&mut pass, id, &semantic, &mut node);
             if scrollable || node.role() == Role::ScrollView {
@@ -775,6 +835,7 @@ impl Accessibility {
     }
 
     fn route_action(&self, tree: &mut UiTree, request: ActionRequest) -> Option<ActionResult> {
+        self.cursor.as_ref()?;
         (self.source_tree == Some(tree.id())).then_some(())?;
         let (root, _) = self
             .scope
@@ -881,8 +942,8 @@ fn access_id(tree: &UiTree, id: NodeId) -> AccessId {
 
 fn synthetic_id(next: &mut u64) -> AccessId {
     *next += 1;
-    assert!(*next < TEXT_BIT, "synthetic ID space exhausted");
-    AccessId(TEXT_BIT | *next)
+    assert!(*next < SYNTHETIC_BIT, "synthetic ID space exhausted");
+    AccessId(SYNTHETIC_BIT | *next)
 }
 
 fn local_rect(tree: &UiTree, id: NodeId) -> Rect {
@@ -996,6 +1057,10 @@ fn link_targets(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Vec<Node
         relations.labelled_by,
         relations.described_by,
         semantic.active_descendant,
+        semantic
+            .properties
+            .as_ref()
+            .and_then(|props| props.error_message),
     ]
     .into_iter()
     .flatten()
@@ -1032,6 +1097,14 @@ fn project_links(
         .filter(|&target| flags(target).is_some())
     {
         node.set_described_by([access_id(target)]);
+    }
+    if let Some(target) = semantic
+        .properties
+        .as_ref()
+        .and_then(|props| props.error_message)
+        .filter(|&target| flags(target).is_some())
+    {
+        node.set_error_message(access_id(target));
     }
     if let Some(target) = semantic
         .active_descendant
@@ -1100,6 +1173,10 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::MultilineTextInput => Role::MultilineTextInput,
         R::Button => Role::Button,
         R::Image => Role::Image,
+        R::Heading => Role::Heading,
+        R::Link => Role::Link,
+        R::List => Role::List,
+        R::ListItem => Role::ListItem,
         R::Viewport => Role::Pane,
         R::Custom => Role::Group,
         R::ScrollView => Role::ScrollView,
@@ -1121,8 +1198,10 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::RadioButton => Role::RadioButton,
         R::RadioGroup => Role::RadioGroup,
         R::Table => Role::Table,
+        R::Grid => Role::Grid,
         R::Row => Role::Row,
         R::Cell => Role::Cell,
+        R::GridCell => Role::GridCell,
         R::ColumnHeader => Role::ColumnHeader,
         R::Alert => Role::Alert,
         R::Status => Role::Status,
@@ -1136,6 +1215,9 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::Meter => Role::Meter,
         R::Group => Role::Group,
         R::Form => Role::Form,
+        R::Navigation => Role::Navigation,
+        R::Main => Role::Main,
+        R::Region => Role::Region,
         R::Separator => Role::Splitter,
         R::Splitter => Role::Splitter,
         R::ScrollBar => Role::ScrollBar,
@@ -1148,8 +1230,15 @@ fn bounds(rect: Rect) -> accesskit::Rect {
     accesskit::Rect::new(x, y, x + width, y + height)
 }
 
-fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
-    use fret_core::semantics::{HasPopup, LiveRegion, Orientation};
+fn live_priority(live: LiveRegion) -> accesskit::Live {
+    match live {
+        LiveRegion::Polite => accesskit::Live::Polite,
+        LiveRegion::Assertive => accesskit::Live::Assertive,
+    }
+}
+
+fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
+    use fret_core::semantics::{HasPopup, Orientation};
 
     let flags = semantic.flags;
     let role = role(semantic);
@@ -1159,8 +1248,51 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
         node.set_label(label);
     }
     let fallback = label.filter(|_| role == Role::Label);
-    if let Some(value) = semantic.value.as_deref().or(fallback) {
+    let properties = semantic.properties.as_deref();
+    let valuetext = properties
+        .and_then(|props| props.valuetext.as_deref())
+        .filter(|_| {
+            // AccessKit uses the same property for range descriptions and editable text.
+            !matches!(
+                role,
+                Role::Label | Role::TextInput | Role::MultilineTextInput | Role::PasswordInput
+            ) && tree
+                .text_edit(id)
+                .is_none_or(|edit| edit.config().is_none())
+        });
+    if let Some(value) = valuetext.or(semantic.value.as_deref()).or(fallback) {
         node.set_value(value);
+    }
+    if let Some(props) = properties {
+        if props.required == Some(true) {
+            node.set_required();
+        }
+        if props.busy == Some(true) {
+            node.set_busy();
+        }
+        let sort = match props.sort_direction {
+            None | Some(SortDirection::None) => None,
+            Some(SortDirection::Ascending) => Some(accesskit::SortDirection::Ascending),
+            Some(SortDirection::Descending) => Some(accesskit::SortDirection::Descending),
+            Some(SortDirection::Other) => Some(accesskit::SortDirection::Other),
+        };
+        if let Some(sort) = sort {
+            node.set_sort_direction(sort);
+        }
+        if let Some(shortcuts) = &props.keyshortcuts {
+            node.set_keyboard_shortcut(shortcuts.as_str());
+        }
+        if let Some(current) = props.current {
+            node.set_aria_current(match current {
+                AriaCurrent::False => accesskit::AriaCurrent::False,
+                AriaCurrent::True => accesskit::AriaCurrent::True,
+                AriaCurrent::Page => accesskit::AriaCurrent::Page,
+                AriaCurrent::Step => accesskit::AriaCurrent::Step,
+                AriaCurrent::Location => accesskit::AriaCurrent::Location,
+                AriaCurrent::Date => accesskit::AriaCurrent::Date,
+                AriaCurrent::Time => accesskit::AriaCurrent::Time,
+            });
+        }
     }
     if let Some(description) = &semantic.description {
         node.set_description(description.as_str());
@@ -1172,10 +1304,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
         node.set_placeholder(placeholder.as_str());
     }
     if let Some(live) = semantic.live {
-        node.set_live(match live {
-            LiveRegion::Polite => accesskit::Live::Polite,
-            LiveRegion::Assertive => accesskit::Live::Assertive,
-        });
+        node.set_live(live_priority(live));
     }
     if let Some(orientation) = semantic.orientation {
         node.set_orientation(match orientation {
@@ -1197,7 +1326,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
     }
     if let Some(size) = semantic.size_of_set {
         node.set_size_of_set(size);
-        if role == Role::Table {
+        if matches!(role, Role::Table | Role::Grid) {
             node.set_row_count(size);
         }
     }
@@ -1208,7 +1337,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
         node.set_position_in_set(index);
         match role {
             Role::Row => node.set_row_index(index),
-            Role::Cell | Role::ColumnHeader => node.set_column_index(index),
+            Role::Cell | Role::GridCell | Role::ColumnHeader => node.set_column_index(index),
             _ => {}
         }
     }
@@ -1218,7 +1347,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
     if semantic.multiselectable {
         node.set_multiselectable();
     }
-    if clips {
+    if tree.node_clips_children(id) {
         node.set_clips_children();
     }
     for (flag, set) in BOOL_FIELDS {

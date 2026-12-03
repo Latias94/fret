@@ -10,6 +10,7 @@ pub use fret_a11y as a11y;
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{
     ClipboardError, ClipboardImage, ClipboardService, CloseReason, DeviceErrorState, FrameRequests,
-    HostApp, HostConfig, HostEnvironment, HostError, HostSession, LockOwner, SharedGpuConfig,
-    SharedGpuContext, UiSurfaceRuntime, gamepad_button_key,
+    Fullscreen, HostApp, HostCommand, HostConfig, HostEnvironment, HostError, HostSession, Icon,
+    LockOwner, ResizeDirection, SharedGpuConfig, SharedGpuContext, UiSurfaceRuntime,
+    UserAttentionType, WindowLevel, gamepad_button_key,
 };

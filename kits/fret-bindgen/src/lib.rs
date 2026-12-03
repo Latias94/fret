@@ -1,11 +1,7 @@
 #![doc = include_str!("../README.md")]
 
-pub mod dtcg;
 mod paths;
-mod project_schema;
 mod render;
-
-pub use project_schema::ProjectSchema;
 
 use std::{
     borrow::Cow,
@@ -20,7 +16,7 @@ use fret_data::{
 use thiserror::Error;
 
 /// Configures which handles are emitted and their Rust names and types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Canonical template name to generate for. `None` describes the whole document.
     pub entry: Option<String>,
@@ -32,30 +28,8 @@ pub struct Options {
     pub path_names: BTreeMap<String, String>,
     /// Field names for actions. These also determine the constant and enum variant names.
     pub action_names: BTreeMap<String, String>,
-    /// Tags recognized by the compiler. Defaults to [`standard_tags`].
+    /// Additional tags recognized by the compiler. Supply the descriptors used by your runtime.
     pub custom_tags: Vec<CustomTagSpec>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            entry: None,
-            module: None,
-            path_types: BTreeMap::new(),
-            path_names: BTreeMap::new(),
-            action_names: BTreeMap::new(),
-            custom_tags: standard_tags(),
-        }
-    }
-}
-
-/// Descriptors for the built-in widget controllers and the table and grid kits.
-pub fn standard_tags() -> Vec<CustomTagSpec> {
-    fret_widgets::WIDGET_TAGS
-        .iter()
-        .copied()
-        .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
-        .collect()
 }
 
 /// Rust source and the deduplicated source documents that produced it.

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use fret_core::input::{DragKindId, DropTarget};
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PseudoState, UiAction, UiTree,
     layout::Length,
@@ -48,6 +49,7 @@ fn file_drop_surface() -> (HostedSurface, NodeId) {
 
 fn dispatch(
     ui: &mut HostedSurface,
+    text: &mut TextLayoutCache,
     metrics: SurfaceCoordinates,
     event: InputEvent,
 ) -> InputResponse {
@@ -55,7 +57,7 @@ fn dispatch(
     impl HostApp for App {}
 
     let input = frame_input(ui.root, metrics.surface(), 0.0);
-    ui.prepare_input_layout(SurfaceId::ROOT, &event, input, &mut App)
+    ui.prepare_input_layout(SurfaceId::ROOT, &event, input, text, &mut App)
         .unwrap();
     surface_input(ui, &event, |_| {
         panic!("a file drag must never use the clipboard")
@@ -65,6 +67,7 @@ fn dispatch(
 #[test]
 fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
     let (mut ui, zone) = file_drop_surface();
+    let mut text = TextLayoutCache::new();
     let metrics = SurfaceCoordinates::new([270, 180], 2.0, 1.5);
     let mut files = FileDrag::default();
     let paths = [PathBuf::from("outline.fret"), PathBuf::from("花.png")];
@@ -80,17 +83,23 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
             point: [20.0, 30.0]
         }
     );
-    assert_eq!(dispatch(&mut ui, metrics, hover).target, Some(zone));
+    assert_eq!(
+        dispatch(&mut ui, &mut text, metrics, hover).target,
+        Some(zone)
+    );
     assert!(ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
     assert!(files.drain(Some(point)).is_none());
 
     files.leave();
-    assert!(dispatch(&mut ui, metrics, files.drain(None).unwrap()).consumed);
+    assert!(dispatch(&mut ui, &mut text, metrics, files.drain(None).unwrap()).consumed);
     assert!(!ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
     files.drop_file(paths[0].clone(), Some(point));
     files.drop_file(paths[1].clone(), Some([80.0, 20.0]));
     let event = files.drain(Some([80.0, 20.0])).unwrap();
-    assert_eq!(dispatch(&mut ui, metrics, event).target, Some(zone));
+    assert_eq!(
+        dispatch(&mut ui, &mut text, metrics, event).target,
+        Some(zone)
+    );
     assert!(!files.pending());
     let actions = ui.tree.drain_actions().collect::<Vec<_>>();
     assert_eq!(
@@ -111,6 +120,7 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
 #[test]
 fn wayland_files_reach_the_drop_zone_after_cursor_left_clears_hover() {
     let (mut ui, zone) = file_drop_surface();
+    let mut text = TextLayoutCache::new();
     let metrics = SurfaceCoordinates::new([270, 180], 2.0, 1.5);
     let paths = [PathBuf::from("outline.fret"), PathBuf::from("花.png")];
     let mut files = FileDrag::default();
@@ -118,13 +128,16 @@ fn wayland_files_reach_the_drop_zone_after_cursor_left_clears_hover() {
         files.hover(path.clone());
     }
     let hover = files.drain(Some([12.0, 18.0])).unwrap();
-    assert_eq!(dispatch(&mut ui, metrics, hover).target, Some(zone));
+    assert_eq!(
+        dispatch(&mut ui, &mut text, metrics, hover).target,
+        Some(zone)
+    );
     assert!(ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
 
     files.cursor_left(Some(metrics.logical([60.0, 90.0])));
     let leave = files.drain(None).unwrap();
     assert_eq!(leave, InputEvent::ExternalFileLeave);
-    let _ = dispatch(&mut ui, metrics, leave);
+    let _ = dispatch(&mut ui, &mut text, metrics, leave);
     assert!(!ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
 
     for path in &paths {
@@ -138,7 +151,10 @@ fn wayland_files_reach_the_drop_zone_after_cursor_left_clears_hover() {
             point: [20.0, 30.0]
         }
     );
-    assert_eq!(dispatch(&mut ui, metrics, drop).target, Some(zone));
+    assert_eq!(
+        dispatch(&mut ui, &mut text, metrics, drop).target,
+        Some(zone)
+    );
     assert_eq!(
         ui.tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::ExternalFileDrop {

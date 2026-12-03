@@ -273,6 +273,7 @@ impl HostedSurface {
         surface: SurfaceId,
         event: &InputEvent,
         input: SurfaceFrameInput,
+        text: &mut fret_core::text::TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
         use InputEvent::*;
@@ -291,28 +292,32 @@ impl HostedSurface {
                 delta, ..
             } if *delta != [0.0; 2])
         {
-            self.flush_mounts_with_app(surface, app)?;
+            self.flush_mounts_with_app(surface, text, app)?;
             let focused_editor = self
                 .tree
                 .focused()
                 .is_some_and(|id| self.tree.text_edit(id).is_some());
-            if focused_editor || self.input_layout_pending(input) {
-                self.solve_layout_with_app(surface, input, app);
+            if focused_editor || self.input_layout_pending(input, text) {
+                self.solve_layout_with_app(surface, input, text, app);
             } else {
                 self.tree.reconcile_active_pointer_hover();
             }
-            if self.widgets.sync_layout(&mut self.tree) || self.input_layout_pending(input) {
-                self.solve_layout_with_app(surface, input, app);
+            if self.widgets.sync_layout(&mut self.tree) || self.input_layout_pending(input, text) {
+                self.solve_layout_with_app(surface, input, text, app);
             }
         }
         Ok(())
     }
 
-    fn input_layout_pending(&mut self, input: SurfaceFrameInput) -> bool {
+    fn input_layout_pending(
+        &self,
+        input: SurfaceFrameInput,
+        text: &mut fret_core::text::TextLayoutCache,
+    ) -> bool {
         let mut pass = LayoutPass::new(input.viewport)
             .for_surface(input.render_surface())
             .for_root(self.root, input.root_sizing)
-            .with_text(&mut self.text, input.scale_factor());
+            .with_text(text, input.scale_factor());
         if let Some(mapping) = input.mapping() {
             pass = pass.with_mapping(mapping);
         }
@@ -406,22 +411,23 @@ fn input_layout_tracks_pending_geometry_independent_of_paint_invalidation() {
     );
     tree.append_child(root, child).unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = fret_core::text::TextLayoutCache::new();
     let movement = Mouse::Move([1.0, 0.0]).at(PointerId::Mouse, [10.0, 10.0]);
     let frame = |coordinates: SurfaceCoordinates| {
         super::frame_input(root, coordinates.surface(), 0.0).with_mapping(coordinates.mapping())
     };
     let normal = frame(SurfaceCoordinates::new([320, 180], 1.0, 1.0));
 
-    assert!(ui.input_layout_pending(normal));
-    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut app)
+    assert!(ui.input_layout_pending(normal, &mut text));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut text, &mut app)
         .unwrap();
     assert_eq!(ui.tree.bounds(root).unwrap().width, 320.0);
     assert_eq!(ui.tree.bounds(child).unwrap().width, 24.0);
-    assert!(!ui.input_layout_pending(normal));
+    assert!(!ui.input_layout_pending(normal, &mut text));
 
     ui.tree.mark_dirty(child, DirtyFlags::PAINT);
-    assert!(!ui.input_layout_pending(normal));
-    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut app)
+    assert!(!ui.input_layout_pending(normal, &mut text));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut text, &mut app)
         .unwrap();
     assert_eq!(app.flushes, 2);
 
@@ -431,25 +437,25 @@ fn input_layout_tracks_pending_geometry_independent_of_paint_invalidation() {
         .edit_style(|style| style.width = Length::Px(48.0))
         .unwrap();
     ui.tree.clear_dirty();
-    assert!(ui.input_layout_pending(normal));
-    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut app)
+    assert!(ui.input_layout_pending(normal, &mut text));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, normal, &mut text, &mut app)
         .unwrap();
     assert_eq!(ui.tree.bounds(child).unwrap().width, 48.0);
-    assert!(!ui.input_layout_pending(normal));
+    assert!(!ui.input_layout_pending(normal, &mut text));
 
     let resized = frame(SurfaceCoordinates::new([400, 180], 1.0, 1.0));
-    assert!(ui.input_layout_pending(resized));
-    ui.prepare_input_layout(SurfaceId::ROOT, &movement, resized, &mut app)
+    assert!(ui.input_layout_pending(resized, &mut text));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, resized, &mut text, &mut app)
         .unwrap();
     assert_eq!(ui.tree.bounds(root).unwrap().width, 400.0);
 
     let retina = frame(SurfaceCoordinates::new([800, 360], 2.0, 1.0));
     assert_eq!(retina.viewport, resized.viewport);
-    assert!(ui.input_layout_pending(retina));
-    ui.prepare_input_layout(SurfaceId::ROOT, &movement, retina, &mut app)
+    assert!(ui.input_layout_pending(retina, &mut text));
+    ui.prepare_input_layout(SurfaceId::ROOT, &movement, retina, &mut text, &mut app)
         .unwrap();
     assert_eq!(ui.tree.surface_mapping(root), retina.mapping());
-    assert!(!ui.input_layout_pending(retina));
+    assert!(!ui.input_layout_pending(retina, &mut text));
 }
 
 #[cfg(test)]
@@ -484,21 +490,22 @@ fn input_layout_synchronizes_virtual_rows_after_scroll_without_a_dirty_solve() {
         )
         .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut text = fret_core::text::TextLayoutCache::new();
     let input = super::frame_input(
         root,
         SurfaceCoordinates::new([320, 180], 1.0, 1.0).surface(),
         0.0,
     );
     let motion = Mouse::Move([0.0, 1.0]).at(PointerId::Mouse, [10.0, 10.0]);
-    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut App)
+    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut text, &mut App)
         .unwrap();
     assert!(ui.widgets.tree_row(outline, "row-0").is_some());
     assert_eq!(ui.widgets.tree_row(outline, "row-80"), None);
 
     let offset = ui.tree.scroll_limit(outline);
     assert!(ui.tree.set_scroll_offset(outline, offset));
-    assert!(!ui.input_layout_pending(input));
-    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut App)
+    assert!(!ui.input_layout_pending(input, &mut text));
+    ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut text, &mut App)
         .unwrap();
     assert_eq!(ui.widgets.tree_row(outline, "row-0"), None);
     let last = ui.widgets.tree_row(outline, "row-99").unwrap();
@@ -544,8 +551,14 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
             1.0,
             0.0,
         );
-        ui.prepare_input_layout(SurfaceId::ROOT, &key("c", platform, false), input, &mut App)
-            .unwrap();
+        ui.prepare_input_layout(
+            SurfaceId::ROOT,
+            &key("c", platform, false),
+            input,
+            &mut fret_core::text::TextLayoutCache::new(),
+            &mut App,
+        )
+        .unwrap();
         assert_eq!(ui.tree.shortcut_platform(), platform);
         let reject = |_: Option<&str>| panic!("unexpected clipboard access");
         assert!(!surface_input(&mut ui, &key("c", other, false), reject).consumed);

@@ -57,8 +57,13 @@ fn main() {
     assert!(reload.watches(&button));
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    let tags = [
+        fret_widgets::WIDGET_TAGS,
+        &[fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG],
+    ]
+    .concat();
     let mut mount = source
-        .compile(&fret_bindgen::standard_tags())
+        .compile(&tags)
         .unwrap()
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();

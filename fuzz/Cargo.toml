@@ -1,0 +1,57 @@
+[package]
+name = "fret-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+resolver = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+fuzzing = ["dep:libfuzzer-sys"]
+
+[dependencies]
+fret-core = { path = "../crates/fret-core" }
+fret-data = { path = "../crates/fret-data" }
+libfuzzer-sys = { version = "0.4", optional = true }
+serde_json = "1"
+
+[[bin]]
+name = "parse_blueprint"
+path = "fuzz_targets/parse_blueprint.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_expr"
+path = "fuzz_targets/parse_expr.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "patch_ops"
+path = "fuzz_targets/patch_ops.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asset_uri"
+path = "fuzz_targets/asset_uri.rs"
+required-features = ["fuzzing"]
+test = false
+doc = false
+bench = false

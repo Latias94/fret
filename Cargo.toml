@@ -13,7 +13,7 @@ members = [
     "crates/fret-wgpu",
     "crates/fret-widgets",
 ]
-exclude = ["benches/fret-bench", "kits"]
+exclude = ["benches/fret-bench", "fuzz", "kits"]
 resolver = "2"
 
 [workspace.package]

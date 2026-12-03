@@ -6,7 +6,9 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Hostless multi-viewport docking and presentation protocol for Fret."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

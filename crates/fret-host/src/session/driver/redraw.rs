@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use fret_core::text::TextLayoutCache;
 use fret_core::{InputResponse, PointerButton, input::PointerPhase};
 use fret_wgpu::PassTargetKey;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -44,12 +45,13 @@ fn flush_active_semantics<'ui>(
     active: Option<(SurfaceId, &'ui mut HostedSurface)>,
     pending: &mut bool,
     app: &mut impl HostApp,
+    text: &mut TextLayoutCache,
 ) -> Result<(Option<&'ui mut HostedSurface>, bool), HostError> {
     let Some((surface, ui)) = active else {
         return Ok((None, false));
     };
     let redraw = if *pending {
-        ui.flush_mounts_with_app(surface, app)?;
+        ui.flush_mounts_with_app(surface, text, app)?;
         *pending = false;
         redraw_after_input(&ui.tree, false)
     } else {
@@ -63,9 +65,10 @@ fn flush_window_semantics(
     window: &mut NativeWindow,
     surfaces: &mut Surfaces,
     app: &mut impl HostApp,
+    text: &mut TextLayoutCache,
 ) -> bool {
     let active = window.active_surface(surfaces);
-    let (ui, redraw) = match flush_active_semantics(active, &mut window.semantic_flush, app) {
+    let (ui, redraw) = match flush_active_semantics(active, &mut window.semantic_flush, app, text) {
         Ok(update) => update,
         Err(error) => {
             app.on_error(id, &error.to_string());
@@ -75,7 +78,7 @@ fn flush_window_semantics(
     if redraw {
         window.window.request_redraw();
     }
-    window.publish_accessibility(ui);
+    window.publish_accessibility(ui, text);
     true
 }
 
@@ -193,6 +196,7 @@ impl<A: HostApp> Driver<A> {
                     ui,
                     None,
                     &mut InputResponse::default(),
+                    &mut self.session.text,
                 ));
                 if moved == surface
                     && let Some((drag, point)) = drag
@@ -221,7 +225,7 @@ impl<A: HostApp> Driver<A> {
             self.report_layout(source);
             self.sync_popups(event_loop, source);
         }
-        if let Some((window, active, ui)) = self.session.active_mut(id)
+        if let Some((window, active, ui, _)) = self.session.active_mut(id)
             && active == surface
         {
             if let Some(focus) = ui.focused.take() {
@@ -308,7 +312,13 @@ impl<A: HostApp> Driver<A> {
         }
         let host = &mut self.session;
         if let Some(window) = live_window(&mut host.windows, id)
-            && !flush_window_semantics(id, window, &mut host.surfaces, &mut self.app)
+            && !flush_window_semantics(
+                id,
+                window,
+                &mut host.surfaces,
+                &mut self.app,
+                &mut host.text,
+            )
         {
             return Ok(());
         }
@@ -402,19 +412,16 @@ impl<A: HostApp> Driver<A> {
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut input = window.frame_input(ui, dt);
-        window.safe_area =
-            window
-                .environment
-                .sync(surface, ui, &mut self.app, &mut input, window.coordinates);
+        window.sync_surface_environment(surface, ui, &mut self.app, &mut input);
         let screen = input.render_surface();
         input.force_extract = window.extracted != Some(surface);
         if input.force_extract && window.popup.is_none() {
-            ui.flush_mounts_with_app(surface, &mut self.app)?;
-            ui.layout_with_app(surface, input, &mut self.app);
+            ui.flush_mounts_with_app(surface, &mut host.text, &mut self.app)?;
+            ui.layout_with_app(surface, input, &mut host.text, &mut self.app);
         }
         let FrameRequests { redraw, siblings } =
             self.app
-                .before_frame(surface, ui, gpu, &mut encoder, screen, dt);
+                .before_frame(surface, ui, gpu, &mut encoder, input, &mut host.text);
         if gpu.errors.is_lost() {
             return Ok(());
         }
@@ -439,12 +446,15 @@ impl<A: HostApp> Driver<A> {
         let renderer = &mut *registry;
         #[cfg(not(feature = "vello"))]
         let renderer = &mut gpu.renderer;
-        ui.step_with_app(surface, input, &mut self.app)?;
+        ui.step_with_app(surface, input, &mut host.text, &mut self.app)?;
         window.extracted = Some(surface);
         window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
         let graphics = window.gpu.as_mut().expect("acquired window surface");
         let target = PassTargetKey::new(graphics.config.format);
+        #[cfg(feature = "devtools")]
         let inspector_trace = ui.inspector_wants_batch_trace();
+        #[cfg(not(feature = "devtools"))]
+        let inspector_trace = false;
         let app_trace = self.app.wants_batch_trace(surface);
         ui.frame_stats = if inspector_trace || app_trace {
             let (stats, mut trace) = renderer.prepare_with_trace(
@@ -453,8 +463,9 @@ impl<A: HostApp> Driver<A> {
                 &ui.list,
                 target,
                 screen,
-                &ui.text,
+                &host.text,
             )?;
+            #[cfg(feature = "devtools")]
             if inspector_trace && app_trace {
                 let batches: Vec<_> = trace.collect();
                 ui.inspector_batch_trace(batches.iter().copied());
@@ -464,6 +475,8 @@ impl<A: HostApp> Driver<A> {
             } else {
                 self.app.batch_trace(surface, &mut trace);
             }
+            #[cfg(not(feature = "devtools"))]
+            self.app.batch_trace(surface, &mut trace);
             stats
         } else {
             renderer.prepare_with_resolver(
@@ -472,7 +485,7 @@ impl<A: HostApp> Driver<A> {
                 &ui.list,
                 target,
                 screen,
-                &ui.text,
+                &host.text,
             )?
         };
         let extent = [frame.texture.width(), frame.texture.height()];
@@ -547,7 +560,7 @@ impl<A: HostApp> Driver<A> {
             self,
             |driver| driver.settle_frame(event_loop, id, surface),
             |driver| {
-                let (_, active, ui) = driver.session.active_mut(id)?;
+                let (_, active, ui, _) = driver.session.active_mut(id)?;
                 (active == surface)
                     .then(|| ui.tree.take_pointer_lock_request())
                     .flatten()
@@ -561,13 +574,13 @@ impl<A: HostApp> Driver<A> {
         if self
             .session
             .active_mut(id)
-            .is_some_and(|(_, _, ui)| ui.tree.has_input_output())
+            .is_some_and(|(_, _, ui, _)| ui.tree.has_input_output())
         {
             self.actions(event_loop, id, None, InputResponse::default());
         }
         self.sync_popups(event_loop, id);
-        if let Some((window, _, ui)) = self.session.active_mut(id) {
-            window.update_ime(ui);
+        if let Some((window, _, ui, text)) = self.session.active_mut(id) {
+            window.update_ime(ui, text);
         }
         let mut commands = self.app.presented(surface, id, stats);
         commands.extend(
@@ -691,7 +704,13 @@ impl<A: HostApp> Driver<A> {
             .iter_mut()
             .filter(|(_, window)| !window.retiring)
         {
-            flush_window_semantics(id, window, &mut host.surfaces, &mut self.app);
+            flush_window_semantics(
+                id,
+                window,
+                &mut host.surfaces,
+                &mut self.app,
+                &mut host.text,
+            );
         }
         if let Some(gpu) = self
             .session
@@ -767,7 +786,7 @@ impl<A: HostApp> Driver<A> {
         }
         for id in expired_shortcuts {
             self.advance_window_shortcut_clock(event_loop, id, now);
-            if let Some((_, _, ui)) = self.session.active_mut(id) {
+            if let Some((_, _, ui, _)) = self.session.active_mut(id) {
                 deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
         }

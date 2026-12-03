@@ -8,6 +8,7 @@ mod environment;
 pub mod expr;
 pub mod frame;
 mod handles;
+pub mod hot_reload;
 pub mod i18n;
 mod macros;
 mod motion;

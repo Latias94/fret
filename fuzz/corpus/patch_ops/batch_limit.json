@@ -1,0 +1,5 @@
+[
+  {"SetLocalState": {"path": "count", "value": {"I64": 2}}},
+  {"SetLocalState": {"path": "step", "value": {"I64": 1}}},
+  {"SetLocalState": {"path": "page", "value": {"I64": 3}}}
+]

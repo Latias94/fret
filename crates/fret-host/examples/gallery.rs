@@ -61,11 +61,14 @@ use settings::SettingsForm;
 use verification::{gallery_key, verify_settings, verify_staples};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type GallerySurfaces = [(SurfaceId, HostedSurface); 3];
 
 const APP_SURFACE: SurfaceId = SurfaceId::ROOT;
 const STUDIO_SURFACE: SurfaceId = SurfaceId(2);
 const DUAL_SURFACE: SurfaceId = SurfaceId(3);
 const WINDOW_SIZE: [u32; 2] = [1220, 860];
+const HEADLESS_TARGET: fret_wgpu::PassTargetKey =
+    fret_wgpu::PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
 const PALETTE_OPEN: &str = "showcase.palette.open";
 const PALETTE_OPEN_PATH: &str = "showcase.palette_open";
 const PALETTE_RESULTS_PATH: &str = "showcase.palette_results";
@@ -704,7 +707,6 @@ fn mount_showcase(
     id: SurfaceId,
     blueprint: UiBlueprint,
     tags: &[CustomTagSpec],
-    headless: bool,
 ) -> Result<(HostedSurface, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let mut store = seed_gallery_store();
@@ -739,8 +741,7 @@ fn mount_showcase(
             ..Default::default()
         },
     )?;
-    let mut ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
-    ui.text = showcase_fonts(headless);
+    let ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
     Ok((ui, mount))
 }
 
@@ -993,21 +994,13 @@ impl HostApp for GalleryApp {
         ui: &mut HostedSurface,
         _gpu: &mut fret_host::session::SharedGpuContext,
         _encoder: &mut wgpu::CommandEncoder,
-        screen: UiSurface,
-        dt: f32,
+        input: SurfaceFrameInput,
+        _text: &mut TextLayoutCache,
     ) -> FrameRequests {
         let mut requests = FrameRequests::default();
         if id == APP_SURFACE {
-            self.collections.frame(
-                SurfaceFrameInput::new(
-                    ui.root,
-                    fret_core::layout::ViewportMetrics::new(screen.logical_size().into()),
-                    screen.scale_factor(),
-                    dt,
-                )
-                .for_surface(screen),
-            );
-            if self.tick_toasts(ui, dt) {
+            self.collections.frame(input);
+            if self.tick_toasts(ui, input.delta_seconds) {
                 requests.redraw = RedrawPolicy::Continuous;
             }
         }
@@ -1055,6 +1048,7 @@ impl HostApp for GalleryApp {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
+        _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         if id == APP_SURFACE
@@ -1356,7 +1350,7 @@ impl HostApp for GalleryApp {
     }
 }
 
-fn build_all(headless: bool) -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
+fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
     let mut shells = MemoryAssetProvider::default();
     for (uri, source) in [
         ("app_showcase.fret", APP_SHELL_FRET),
@@ -1371,19 +1365,16 @@ fn build_all(headless: bool) -> Result<(GalleryApp, [(SurfaceId, HostedSurface);
         APP_SURFACE,
         blueprint(&mut assets, "app_showcase.fret")?,
         &tags,
-        headless,
     )?;
     let (studio_ui, studio_mount) = mount_showcase(
         STUDIO_SURFACE,
         blueprint(&mut assets, "studio_showcase.fret")?,
         &tags,
-        headless,
     )?;
     let (dual_ui, dual_mount) = mount_showcase(
         DUAL_SURFACE,
         blueprint(&mut assets, "dual_showcase.fret")?,
         &tags,
-        headless,
     )?;
 
     let mut mounts = BTreeMap::new();
@@ -1419,12 +1410,42 @@ fn build_all(headless: bool) -> Result<(GalleryApp, [(SurfaceId, HostedSurface);
     ))
 }
 
+struct HeadlessGallery {
+    app: GalleryApp,
+    text_cache: TextLayoutCache,
+}
+
+impl HeadlessGallery {
+    fn new() -> Result<(Self, GallerySurfaces)> {
+        let (app, surfaces) = build_all()?;
+        let text_cache = showcase_fonts(true);
+        Ok((Self { app, text_cache }, surfaces))
+    }
+
+    fn actions(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) -> Vec<HostCommand> {
+        self.app.on_actions(
+            id,
+            ui,
+            event,
+            response,
+            &mut ClipboardService::default(),
+            &mut self.text_cache,
+        )
+    }
+}
+
 fn render_png(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &mut fret_wgpu::WgpuUiRenderer,
     ui: &HostedSurface,
-    target: fret_wgpu::PassTargetKey,
+    text_cache: &TextLayoutCache,
     screen: UiSurface,
     out_path: &Path,
 ) -> Result<(fret_wgpu::FrameStats, usize)> {
@@ -1448,7 +1469,7 @@ fn render_png(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: HEADLESS_TARGET.color_format(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -1459,9 +1480,9 @@ fn render_png(
         &mut pass,
         queue,
         ui.draw_list(),
-        target,
+        HEADLESS_TARGET,
         screen,
-        &ui.text,
+        text_cache,
     )?;
     if stats.draw_calls == 0 {
         return Err(format!("rendered zero draw calls for {}", out_path.display()).into());
@@ -1563,7 +1584,7 @@ fn find_node_by_key(
 }
 
 fn click_node(
-    app: &mut GalleryApp,
+    gallery: &mut HeadlessGallery,
     id: SurfaceId,
     ui: &mut HostedSurface,
     node: fret_core::NodeId,
@@ -1571,26 +1592,39 @@ fn click_node(
 ) -> Result<(Vec<HostCommand>, String)> {
     let input = headless_frame_input(ui.root, screen);
     let press = PointerPhase::Down(PointerButton::Primary);
-    ui.prepare_input_layout(id, &press.at(PointerId::Mouse, [0.0; 2]), input, app)?;
+    ui.prepare_input_layout(
+        id,
+        &press.at(PointerId::Mouse, [0.0; 2]),
+        input,
+        &mut gallery.text_cache,
+        &mut gallery.app,
+    )?;
     let rect = ui
         .tree
         .visual_bounds(node)
         .ok_or_else(|| format!("node {node:?} has no bounds"))?;
     let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-    let (_, mut commands) = dispatch_gallery_event(app, id, ui, press.at(PointerId::Mouse, point));
+    let (_, mut commands) =
+        dispatch_gallery_event(gallery, id, ui, press.at(PointerId::Mouse, point));
     let release = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
-    ui.prepare_input_layout(id, &release, input, app)?;
-    commands.extend(dispatch_gallery_event(app, id, ui, release).1);
-    Ok((commands, app.status.clone()))
+    ui.prepare_input_layout(
+        id,
+        &release,
+        input,
+        &mut gallery.text_cache,
+        &mut gallery.app,
+    )?;
+    commands.extend(dispatch_gallery_event(gallery, id, ui, release).1);
+    Ok((commands, gallery.app.status.clone()))
 }
 
 fn dispatch_gallery_event(
-    app: &mut GalleryApp,
+    gallery: &mut HeadlessGallery,
     id: SurfaceId,
     ui: &mut HostedSurface,
     event: InputEvent,
 ) -> (InputResponse, Vec<HostCommand>) {
-    if app.intercept_input(id, ui, &event) {
+    if gallery.app.intercept_input(id, ui, &event) {
         return (
             InputResponse {
                 consumed: true,
@@ -1604,16 +1638,10 @@ fn dispatch_gallery_event(
             .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
     let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
     for attempt in attempts {
-        let accept = app.accept_dismiss_attempt(id, ui, attempt);
+        let accept = gallery.app.accept_dismiss_attempt(id, ui, attempt);
         let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
     }
-    let commands = app.on_actions(
-        id,
-        ui,
-        Some(&event),
-        &mut response,
-        &mut ClipboardService::default(),
-    );
+    let commands = gallery.actions(id, ui, Some(&event), &mut response);
     (response, commands)
 }
 
@@ -1628,11 +1656,12 @@ fn headless_frame_input(root: NodeId, screen: UiSurface) -> SurfaceFrameInput {
 }
 
 fn step_headless(
-    app: &mut GalleryApp,
+    gallery: &mut HeadlessGallery,
     id: SurfaceId,
     ui: &mut HostedSurface,
     screen: UiSurface,
 ) -> Result<()> {
+    let HeadlessGallery { app, text_cache } = gallery;
     let scheme = match app.theme.system_theme() {
         Theme::Dark => fret_data::ColorScheme::Dark,
         Theme::Light => fret_data::ColorScheme::Light,
@@ -1656,23 +1685,19 @@ fn step_headless(
         app.collections.frame(input);
     }
     app.sync_shared_paths(id, ui);
-    ui.step_with_app(id, input, app)?;
+    ui.step_with_app(id, input, text_cache, app)?;
     // Entrance timelines start after overlay placement during the first layout.
     input.delta_seconds = 0.16;
-    ui.step_with_app(id, input, app)?;
+    ui.step_with_app(id, input, text_cache, app)?;
     Ok(())
 }
 
-fn run_headless(
-    mut app: GalleryApp,
-    mut surfaces: [(SurfaceId, HostedSurface); 3],
-    dump_dir: Option<PathBuf>,
-) -> Result<()> {
+fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
+    let (mut gallery, mut surfaces) = HeadlessGallery::new()?;
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let mut renderer = fret_wgpu::WgpuUiRenderer::new(&device, &adapter)?;
-    let target = fret_wgpu::PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
     let screen = UiSurface::Offscreen {
         width: WINDOW_SIZE[0] as f32,
         height: WINDOW_SIZE[1] as f32,
@@ -1692,9 +1717,9 @@ fn run_headless(
             ("rtl", GalleryTheme::Dark, true),
         ];
         for (variant, theme, rtl) in cases {
-            app.theme = theme;
-            app.rtl = rtl;
-            step_headless(&mut app, *id, ui, screen)?;
+            gallery.app.theme = theme;
+            gallery.app.rtl = rtl;
+            step_headless(&mut gallery, *id, ui, screen)?;
             let root_box = find_node_by_key(&ui.tree, ui.root, "showcase-root")
                 .ok_or("missing showcase-root node")?;
             let bounds = ui
@@ -1723,8 +1748,15 @@ fn run_headless(
             }
             if let Some(dir) = &dump_dir {
                 let path = dir.join(format!("{surface_name}-{variant}.png"));
-                let (stats, _) =
-                    render_png(&device, &queue, &mut renderer, ui, target, screen, &path)?;
+                let (stats, _) = render_png(
+                    &device,
+                    &queue,
+                    &mut renderer,
+                    ui,
+                    &gallery.text_cache,
+                    screen,
+                    &path,
+                )?;
                 eprintln!(
                     "dumped {} (draws={}, missing_glyphs={missing_glyphs})",
                     path.display(),
@@ -1736,9 +1768,9 @@ fn run_headless(
                     &mut pass,
                     &queue,
                     ui.draw_list(),
-                    target,
+                    HEADLESS_TARGET,
                     screen,
-                    &ui.text,
+                    &gallery.text_cache,
                 )?;
                 if stats.draw_calls == 0 {
                     return Err(format!("surface {id:?} rendered zero draw calls").into());
@@ -1747,8 +1779,8 @@ fn run_headless(
         }
     }
     // Verify HiDPI 2x rendering on App Dark (matches macOS Retina displays).
-    app.theme = GalleryTheme::Dark;
-    app.rtl = false;
+    gallery.app.theme = GalleryTheme::Dark;
+    gallery.app.rtl = false;
     {
         let (id, ui) = &mut surfaces[0];
         let screen_2x = UiSurface::Offscreen {
@@ -1756,23 +1788,30 @@ fn run_headless(
             height: WINDOW_SIZE[1] as f32,
             scale_factor: 2.0,
         };
-        step_headless(&mut app, *id, ui, screen_2x)?;
+        step_headless(&mut gallery, *id, ui, screen_2x)?;
         if let Some(dir) = &dump_dir {
             let path = dir.join("app-dark-2x.png");
-            let (stats, missing) =
-                render_png(&device, &queue, &mut renderer, ui, target, screen_2x, &path)?;
+            let (stats, missing) = render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                ui,
+                &gallery.text_cache,
+                screen_2x,
+                &path,
+            )?;
             if missing != 0 {
                 return Err(format!("app-dark-2x rendered {missing} missing glyphs").into());
             }
             eprintln!("dumped {} (draws={})", path.display(), stats.draw_calls);
         }
         // Reset back to 1x for interactive checks.
-        step_headless(&mut app, *id, ui, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         // 1. Open & close Export Dialog
         let trigger = find_node_by_key(&ui.tree, ui.root, "dialog-trigger")
             .ok_or("missing dialog-trigger")?;
-        click_node(&mut app, *id, ui, trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App dialog-trigger did not open modal layer".into());
         }
@@ -1782,23 +1821,23 @@ fn run_headless(
                 &queue,
                 &mut renderer,
                 ui,
-                target,
+                &gallery.text_cache,
                 screen,
                 &dir.join("app-dialog-open.png"),
             )?;
         }
         let cancel =
             find_node_by_key(&ui.tree, ui.root, "dialog-cancel").ok_or("missing dialog-cancel")?;
-        click_node(&mut app, *id, ui, cancel, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, cancel, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 0 {
             return Err("App dialog-cancel did not close modal layer".into());
         }
         // 2. Open & dismiss Popover
         let trigger = find_node_by_key(&ui.tree, ui.root, "popover-trigger")
             .ok_or("missing popover-trigger")?;
-        click_node(&mut app, *id, ui, trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App popover-trigger did not open popover layer".into());
         }
@@ -1808,18 +1847,18 @@ fn run_headless(
                 &queue,
                 &mut renderer,
                 ui,
-                target,
+                &gallery.text_cache,
                 screen,
                 &dir.join("app-popover-open.png"),
             )?;
         }
-        click_node(&mut app, *id, ui, trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         // 3. Open & dismiss Menu (verify dark shadow fix!)
         let trigger =
             find_node_by_key(&ui.tree, ui.root, "menu-trigger").ok_or("missing menu-trigger")?;
-        click_node(&mut app, *id, ui, trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App menu-trigger did not open menu layer".into());
         }
@@ -1829,18 +1868,18 @@ fn run_headless(
                 &queue,
                 &mut renderer,
                 ui,
-                target,
+                &gallery.text_cache,
                 screen,
                 &dir.join("app-menu-open.png"),
             )?;
         }
-        click_node(&mut app, *id, ui, trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         // 4. Open Select dropdown
         let trigger = find_node_by_key(&ui.tree, ui.root, "select-trigger")
             .ok_or("missing select-trigger")?;
-        click_node(&mut app, *id, ui, trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App select-trigger did not open select layer".into());
         }
@@ -1850,21 +1889,27 @@ fn run_headless(
                 &queue,
                 &mut renderer,
                 ui,
-                target,
+                &gallery.text_cache,
                 screen,
                 &dir.join("app-select-open.png"),
             )?;
         }
-        dispatch_gallery_event(&mut app, *id, ui, gallery_key(fret_core::KeyCode::Escape));
-        step_headless(&mut app, *id, ui, screen)?;
+        dispatch_gallery_event(
+            &mut gallery,
+            *id,
+            ui,
+            gallery_key(fret_core::KeyCode::Escape),
+        );
+        step_headless(&mut gallery, *id, ui, screen)?;
         // 5. Toggle Accordion second section ("Metadata")
         let toggles = find_nodes_by_key(&ui.tree, ui.root, "accordion-toggle");
         if toggles.len() < 2 {
             return Err("expected at least 2 accordion toggles".into());
         }
-        click_node(&mut app, *id, ui, toggles[1], screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
-        if app
+        click_node(&mut gallery, *id, ui, toggles[1], screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
+        if gallery
+            .app
             .get_local_str(*id, &ui.store, "accordion_expanded")
             .as_deref()
             != Some("metadata")
@@ -1878,36 +1923,37 @@ fn run_headless(
                 ("app-dark-scrolled.png", GalleryTheme::Dark),
                 ("app-light-scrolled.png", GalleryTheme::Light),
             ] {
-                app.theme = theme;
+                gallery.app.theme = theme;
                 let _ = ui.tree.set_scroll_offset(scroll, [0.0, 620.0]);
-                step_headless(&mut app, *id, ui, screen)?;
+                step_headless(&mut gallery, *id, ui, screen)?;
                 render_png(
                     &device,
                     &queue,
                     &mut renderer,
                     ui,
-                    target,
+                    &gallery.text_cache,
                     screen,
                     &dir.join(name),
                 )?;
             }
             let _ = ui.tree.set_scroll_offset(scroll, [0.0, 0.0]);
-            app.theme = GalleryTheme::Dark;
-            step_headless(&mut app, *id, ui, screen)?;
+            gallery.app.theme = GalleryTheme::Dark;
+            step_headless(&mut gallery, *id, ui, screen)?;
         }
-        verify_staples(&mut app, ui, screen)?;
+        verify_staples(&mut gallery, ui, screen)?;
     }
     // Verify Studio interactive controls (AssetTile selection, ColorField swatch, LogConsole clear)
     {
         let (id, ui) = &mut surfaces[1];
-        step_headless(&mut app, *id, ui, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         let tiles = find_nodes_by_key(&ui.tree, ui.root, "tile");
         if tiles.len() < 2 {
             return Err("expected at least 2 Studio asset tiles".into());
         }
-        click_node(&mut app, *id, ui, tiles[1], screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
-        if app
+        click_node(&mut gallery, *id, ui, tiles[1], screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
+        if gallery
+            .app
             .get_local_str(*id, &ui.store, "studio_selected_asset")
             .as_deref()
             != Some("light")
@@ -1918,19 +1964,19 @@ fn run_headless(
     // Verify Dual Coexistence: topbar is immediately clickable (no modal trap) AND modal opens cleanly
     {
         let (id, ui) = &mut surfaces[2];
-        step_headless(&mut app, *id, ui, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         let light_btn =
             find_node_by_key(&ui.tree, ui.root, "theme-light").ok_or("missing theme-light")?;
-        click_node(&mut app, *id, ui, light_btn, screen)?;
-        if app.theme != GalleryTheme::Light {
+        click_node(&mut gallery, *id, ui, light_btn, screen)?;
+        if gallery.app.theme != GalleryTheme::Light {
             return Err("Dual Coexistence topbar theme-light was blocked".into());
         }
-        app.theme = GalleryTheme::Dark;
-        step_headless(&mut app, *id, ui, screen)?;
+        gallery.app.theme = GalleryTheme::Dark;
+        step_headless(&mut gallery, *id, ui, screen)?;
         let dialog_trigger = find_node_by_key(&ui.tree, ui.root, "dialog-trigger")
             .ok_or("missing dual dialog-trigger")?;
-        click_node(&mut app, *id, ui, dialog_trigger, screen)?;
-        step_headless(&mut app, *id, ui, screen)?;
+        click_node(&mut gallery, *id, ui, dialog_trigger, screen)?;
+        step_headless(&mut gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("Dual Coexistence dialog-trigger did not open modal".into());
         }
@@ -1940,12 +1986,12 @@ fn run_headless(
                 &queue,
                 &mut renderer,
                 ui,
-                target,
+                &gallery.text_cache,
                 screen,
                 &dir.join("dual-dialog-open.png"),
             )?;
         }
-        verify_settings(&mut app, ui, screen)?;
+        verify_settings(&mut gallery, ui, screen)?;
     }
     println!(
         "GALLERY_HEADLESS_OK (App, Studio, Dual across Dark/Light/High Contrast/RTL; overlays, staples, and Settings)"
@@ -1969,10 +2015,10 @@ fn main() -> Result<()> {
             _ => {}
         }
     }
-    let (app, surfaces) = build_all(headless)?;
     if headless {
-        return run_headless(app, surfaces, dump_dir);
+        return run_headless(dump_dir);
     }
+    let (app, surfaces) = build_all()?;
     let [(_, app_ui), (studio_id, studio_ui), (dual_id, dual_ui)] = surfaces;
     let mut host = HostSession::new(
         HostConfig::new(
@@ -1982,6 +2028,7 @@ fn main() -> Result<()> {
         ),
         app_ui,
     );
+    *host.text_cache_mut() = showcase_fonts(false);
     if !host.add_tab(studio_id, studio_ui, KeepLifecycle::Keep)
         || !host.add_tab(dual_id, dual_ui, KeepLifecycle::Keep)
     {
@@ -2021,14 +2068,14 @@ mod tests {
 
     #[test]
     fn settings_drafts_validate_save_undo_discard_and_detect_stale_revisions() -> Result<()> {
-        let (mut app, [_, _, (id, mut ui)]) = build_all(true)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
-        verify_settings(&mut app, &mut ui, SCREEN)
+        let (mut gallery, [_, _, (id, mut ui)]) = HeadlessGallery::new()?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        verify_settings(&mut gallery, &mut ui, SCREEN)
     }
 
     #[test]
     fn headless_click_lays_out_a_moved_target_before_picking() -> Result<()> {
-        let (mut app, _) = build_all(true)?;
+        let (mut gallery, _) = HeadlessGallery::new()?;
         let id = DUAL_SURFACE;
         let (mut ui, mount) = mount_showcase(
             id,
@@ -2043,12 +2090,11 @@ mod tests {
                 "#,
             )?,
             &[],
-            true,
         )?;
-        app.mounts.insert(id, mount);
+        gallery.app.mounts.insert(id, mount);
         let x = ui.store.path("test.button_x");
         assert!(ui.store.set(x, 10_i64.into()));
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let button = verification::required(&ui, "theme-light")?;
         let old = ui
             .tree
@@ -2058,8 +2104,8 @@ mod tests {
         assert!(ui.store.set(x, 128_i64.into()));
         assert_eq!(ui.tree.visual_bounds(button), Some(old));
 
-        click_node(&mut app, id, &mut ui, button, SCREEN)?;
-        assert_eq!(app.theme, GalleryTheme::Light);
+        click_node(&mut gallery, id, &mut ui, button, SCREEN)?;
+        assert_eq!(gallery.app.theme, GalleryTheme::Light);
         assert_eq!(ui.tree.visual_bounds(button).unwrap().x, 128.0);
         Ok(())
     }
@@ -2068,8 +2114,8 @@ mod tests {
     fn app_staples_and_pooled_collections_use_the_gallery_paths() -> Result<()> {
         use fret_core::semantics::SemanticsRole;
 
-        let (mut app, [(id, mut ui), _, _]) = build_all(true)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let table = verification::required(&ui, "data-table")?;
         let headers = verification::required(&ui, "data-table-columns")?;
         let viewport = verification::required(&ui, "data-table-viewport")?;
@@ -2109,31 +2155,31 @@ mod tests {
             ui.tree.semantic_node(tile).map(|node| node.role),
             Some(SemanticsRole::Option)
         );
-        click_node(&mut app, id, &mut ui, tile, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        click_node(&mut gallery, id, &mut ui, tile, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(ui.tree.pseudo_state(tile).contains(PseudoState::SELECTED));
         let toast = verification::required(&ui, "toast-dismiss")?;
-        click_node(&mut app, id, &mut ui, toast, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
-        assert_eq!(app.toasts.visible().count(), 0);
-        verify_staples(&mut app, &mut ui, SCREEN)
+        click_node(&mut gallery, id, &mut ui, toast, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        assert_eq!(gallery.app.toasts.visible().count(), 0);
+        verify_staples(&mut gallery, &mut ui, SCREEN)
     }
 
     #[test]
     fn delayed_toast_dismiss_keeps_the_promoted_notification() -> Result<()> {
-        let (mut app, [(id, mut ui), _, _]) = build_all(true)?;
-        app.toasts = ToastQueue::new(NonZeroUsize::MIN);
-        let first = app.toasts.push(Toast {
+        let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
+        gallery.app.toasts = ToastQueue::new(NonZeroUsize::MIN);
+        let first = gallery.app.toasts.push(Toast {
             message: "First notification".into(),
             timeout: Some(Duration::from_secs(1)),
             live: LiveRegion::Polite,
         });
-        let second = app.toasts.push(Toast {
+        let second = gallery.app.toasts.push(Toast {
             message: "Second notification".into(),
             timeout: None,
             live: LiveRegion::Polite,
         });
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let dismiss = verification::required(&ui, "toast-dismiss")?;
         assert!(ui.tree.activate_semantic(ui.root, dismiss));
         let [delayed]: [UiAction; 1] = ui
@@ -2145,17 +2191,14 @@ mod tests {
             matches!(&delayed, UiAction::Trigger { payload: Some(value), .. }
                 if value.as_str().and_then(|id| id.parse().ok()) == Some(first))
         );
-        assert!(app.toasts.tick(Duration::from_secs(1)));
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        assert!(gallery.app.toasts.tick(Duration::from_secs(1)));
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         ui.tree.emit_action(delayed);
-        app.on_actions(
-            id,
-            &mut ui,
-            None,
-            &mut Default::default(),
-            &mut Default::default(),
+        gallery.actions(id, &mut ui, None, &mut Default::default());
+        assert_eq!(
+            gallery.app.toasts.visible().next().map(|(id, _)| id),
+            Some(second)
         );
-        assert_eq!(app.toasts.visible().next().map(|(id, _)| id), Some(second));
         let payload = ui.store.find_path("showcase.toast_id").unwrap();
         assert_eq!(
             ui.store
@@ -2170,18 +2213,18 @@ mod tests {
             Some("Second notification")
         );
         let dismiss = verification::required(&ui, "toast-dismiss")?;
-        click_node(&mut app, id, &mut ui, dismiss, SCREEN)?;
-        assert_eq!(app.toasts.visible().len(), 0);
+        click_node(&mut gallery, id, &mut ui, dismiss, SCREEN)?;
+        assert_eq!(gallery.app.toasts.visible().len(), 0);
         Ok(())
     }
 
     #[test]
     fn studio_outliner_commits_host_selection() -> Result<()> {
-        let (mut app, [_, (id, mut ui), _]) = build_all(true)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let (mut gallery, [_, (id, mut ui), _]) = HeadlessGallery::new()?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let row = verification::required(&ui, "key")?;
-        click_node(&mut app, id, &mut ui, row, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        click_node(&mut gallery, id, &mut ui, row, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let path = ui.store.find_path("gallery.outliner_selection").unwrap();
         assert_eq!(
             ui.store.get(path).and_then(UiValue::as_list),
@@ -2195,15 +2238,15 @@ mod tests {
     fn gallery_menu_uses_native_check_submenu_and_tooltip_dwell() -> Result<()> {
         use fret_core::behaviors::LayerKind;
 
-        let (mut app, [(id, mut ui), _, _]) = build_all(true)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let tip = verification::required(&ui, "tooltip-trigger")?;
         let bounds = ui
             .tree
             .visual_bounds(tip)
             .ok_or("missing tooltip trigger bounds")?;
         dispatch_gallery_event(
-            &mut app,
+            &mut gallery,
             id,
             &mut ui,
             InputEvent::PointerMove {
@@ -2212,14 +2255,14 @@ mod tests {
                 delta: [0.0; 2],
             },
         );
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(
             !ui.tree
                 .surface_layers(ui.root)
                 .any(|layer| layer.kind == LayerKind::Tooltip)
         );
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(
             ui.tree
                 .surface_layers(ui.root)
@@ -2227,23 +2270,25 @@ mod tests {
         );
 
         let trigger = verification::required(&ui, "menu-trigger")?;
-        click_node(&mut app, id, &mut ui, trigger, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        click_node(&mut gallery, id, &mut ui, trigger, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let separator = verification::required(&ui, "menu-separator")?;
         assert_eq!(
             ui.tree.semantic_node(separator).map(|node| node.role),
             Some(fret_core::semantics::SemanticsRole::Separator)
         );
         let check = verification::required(&ui, "menu-check")?;
-        click_node(&mut app, id, &mut ui, check, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        click_node(&mut gallery, id, &mut ui, check, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(
             ui.tree
                 .semantic_flags(check)
                 .contains(SemanticsFlags::CHECKED)
         );
         assert_eq!(
-            app.get_local_str(id, &ui.store, "menu_selection")
+            gallery
+                .app
+                .get_local_str(id, &ui.store, "menu_selection")
                 .as_deref(),
             Some("grid")
         );
@@ -2252,20 +2297,22 @@ mod tests {
             .surface_layers(ui.root)
             .all(|layer| layer.kind != LayerKind::Menu)
         {
-            click_node(&mut app, id, &mut ui, trigger, SCREEN)?;
-            step_headless(&mut app, id, &mut ui, SCREEN)?;
+            click_node(&mut gallery, id, &mut ui, trigger, SCREEN)?;
+            step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         }
         let submenu = verification::required(&ui, "menu-submenu")?;
-        click_node(&mut app, id, &mut ui, submenu, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        click_node(&mut gallery, id, &mut ui, submenu, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let child = verification::required(&ui, "menu-submenu-panel")?;
         assert_eq!(ui.tree.layer_surface(child), Some(ui.root));
         let choice =
             find_node_by_key(&ui.tree, child, "menu-option").ok_or("missing submenu option")?;
-        click_node(&mut app, id, &mut ui, choice, SCREEN)?;
-        step_headless(&mut app, id, &mut ui, SCREEN)?;
+        click_node(&mut gallery, id, &mut ui, choice, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert_eq!(
-            app.get_local_str(id, &ui.store, "menu_selection")
+            gallery
+                .app
+                .get_local_str(id, &ui.store, "menu_selection")
                 .as_deref(),
             Some("png")
         );
@@ -2297,7 +2344,6 @@ mod tests {
             APP_SURFACE,
             blueprint(&mut provider, "password.fret")?,
             &custom_tags(),
-            true,
         )?;
         let frame = SurfaceFrameInput::new(
             ui.root,
@@ -2305,7 +2351,8 @@ mod tests {
             1.0,
             0.0,
         );
-        ui.step(frame, [&mut mount])?;
+        let mut text_cache = showcase_fonts(true);
+        ui.step(frame, &mut text_cache, [&mut mount])?;
         let input = verification::required(&ui, "password-input")?;
         let submit = verification::required(&ui, "password-submit")?;
         assert!(ui.tree.set_focus_in(ui.root, input));
@@ -2327,7 +2374,7 @@ mod tests {
         let updates = bridge.update(
             &ui.tree,
             ui.root,
-            &mut ui.text,
+            &mut text_cache,
             GraftTarget {
                 tree_id: TreeId::ROOT,
                 scale: 1.0,
@@ -2401,9 +2448,9 @@ mod tests {
 
     #[test]
     fn native_palette_updates_shortcuts_and_executes_with_the_original_row_focus() -> Result<()> {
-        let (mut app, [_, (id, mut ui), _]) = build_all(true)?;
+        let (mut gallery, [_, (id, mut ui), _]) = HeadlessGallery::new()?;
         let screen = SCREEN;
-        step_headless(&mut app, id, &mut ui, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
         let root = ui.root;
         let mut modifiers = ui.tree.shortcut_platform().primary_modifiers();
         modifiers.shift = true;
@@ -2411,26 +2458,21 @@ mod tests {
             stroke: KeyStroke::logical(KeyCode::Character("p".into()), modifiers),
             repeat: false,
         };
-        let open_palette = |app: &mut GalleryApp, ui: &mut HostedSurface, focus| -> Result<()> {
-            assert!(ui.tree.set_focus_in(root, focus));
-            assert!(!app.intercept_input(id, ui, &event));
-            let mut response =
-                ui.widgets
-                    .dispatch(&mut ui.tree, root, event.clone(), Default::default());
-            assert!(response.consumed);
-            let _ = app.on_actions(
-                id,
-                ui,
-                Some(&event),
-                &mut response,
-                &mut ClipboardService::default(),
-            );
-            step_headless(app, id, ui, screen)
-        };
+        let open_palette =
+            |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, focus| -> Result<()> {
+                assert!(ui.tree.set_focus_in(root, focus));
+                assert!(!gallery.app.intercept_input(id, ui, &event));
+                let mut response =
+                    ui.widgets
+                        .dispatch(&mut ui.tree, root, event.clone(), Default::default());
+                assert!(response.consumed);
+                let _ = gallery.actions(id, ui, Some(&event), &mut response);
+                step_headless(gallery, id, ui, screen)
+            };
 
         let clear =
             find_node_by_key(&ui.tree, root, "clear").ok_or("missing Clear Diagnostics button")?;
-        open_palette(&mut app, &mut ui, clear)?;
+        open_palette(&mut gallery, &mut ui, clear)?;
         let disabled = find_node_by_key(&ui.tree, root, "showcase-palette-result")
             .ok_or("missing disabled Rename result")?;
         assert!(
@@ -2440,12 +2482,12 @@ mod tests {
         );
         let close = find_node_by_key(&ui.tree, root, "command-palette-close")
             .ok_or("missing palette close button")?;
-        click_node(&mut app, id, &mut ui, close, screen)?;
-        step_headless(&mut app, id, &mut ui, screen)?;
+        click_node(&mut gallery, id, &mut ui, close, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
 
         let row = find_node_by_key(&ui.tree, root, "camera").ok_or("missing Camera Rig row")?;
-        open_palette(&mut app, &mut ui, row)?;
-        let context = &app.palette_contexts[&id];
+        open_palette(&mut gallery, &mut ui, row)?;
+        let context = &gallery.app.palette_contexts[&id];
         assert_eq!(context.surface(), root);
         assert_eq!(context.seat(), SeatId::PRIMARY);
         assert_eq!(context.focus(), Some(row));
@@ -2459,21 +2501,21 @@ mod tests {
             Some(fret_core::behaviors::PlacementTarget::ViewportTop(_))
         ));
         dispatch_gallery_event(
-            &mut app,
+            &mut gallery,
             id,
             &mut ui,
             InputEvent::TextCommit("export".into()),
         );
-        step_headless(&mut app, id, &mut ui, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
         assert!(find_node_by_key(&ui.tree, root, "showcase-palette-result").is_none());
         assert!(ui.tree.set_text_selection_utf16(search, [0, 6]));
         dispatch_gallery_event(
-            &mut app,
+            &mut gallery,
             id,
             &mut ui,
             InputEvent::TextCommit(" REN ".into()),
         );
-        step_headless(&mut app, id, &mut ui, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
         let shortcut = find_node_by_key(&ui.tree, root, "showcase-palette-shortcut")
             .ok_or("missing shortcut label")?;
         assert!(
@@ -2488,16 +2530,19 @@ mod tests {
                 Default::default()
             )))
         ));
-        step_headless(&mut app, id, &mut ui, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
         assert!(
             matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F4")
         );
         let result = find_node_by_key(&ui.tree, root, "showcase-palette-result")
             .ok_or("missing Rename result")?;
-        click_node(&mut app, id, &mut ui, result, screen)?;
-        assert_eq!(app.status, "Rename requested for scene object camera");
+        click_node(&mut gallery, id, &mut ui, result, screen)?;
+        assert_eq!(
+            gallery.app.status,
+            "Rename requested for scene object camera"
+        );
         assert_eq!(ui.tree.focused(), Some(row));
-        step_headless(&mut app, id, &mut ui, screen)?;
+        step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(ui.tree.surface_layers(root).count(), 0);
         Ok(())
     }

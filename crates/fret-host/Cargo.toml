@@ -17,32 +17,42 @@ exclude = ["/tests/", "/examples/"]
 workspace = true
 
 [features]
-default = ["system-fonts"]
+default = ["system-fonts", "hot-reload", "devtools"]
 bundled-fonts = ["fret-core/bundled-fonts"]
 complex-scripts = ["fret-widgets/complex-scripts"]
+devtools = ["fret-widgets/devtools"]
+hot-reload = ["dep:notify"]
 system-fonts = ["fret-core/system-fonts"]
 vello = ["fret-wgpu/vello"]
 
+[[example]]
+name = "editor"
+required-features = ["devtools"]
+
+[[example]]
+name = "live_hud"
+required-features = ["hot-reload"]
+
 [dependencies]
-accesskit = { workspace = true }
 fret-a11y = { workspace = true }
-fret-core = { workspace = true }
 fret-data = { workspace = true, features = ["atlas"] }
 fret-dock = { workspace = true }
-fret-render = { workspace = true }
-fret-wgpu = { workspace = true }
-fret-widgets = { workspace = true }
-thiserror = { workspace = true }
-winit = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
+accesskit = { workspace = true }
 accesskit_winit = "0.34.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
+fret-core = { workspace = true }
+fret-render = { workspace = true }
+fret-wgpu = { workspace = true }
+fret-widgets = { version = "0.2.0", path = "../fret-widgets", default-features = false }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 pollster = { workspace = true }
 sys-locale = "0.3"
+thiserror = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 wgpu = { workspace = true }
+winit = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -52,6 +62,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 [target.'cfg(target_os = "linux")'.dependencies]
 wl-clipboard-rs = "0.9"
 x11rb = { version = "0.13", default-features = false }
+zbus = "5.19"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-win = "5.4"

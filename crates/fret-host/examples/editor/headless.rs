@@ -7,6 +7,7 @@ use fret_core::input::Modifiers;
 use fret_core::layout::ViewportMetrics;
 use fret_core::observe::SnapshotMode;
 use fret_core::semantics::SemanticsFlags;
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, PseudoState, Transform2d,
     UiAction, value::VectorChannel,
@@ -42,6 +43,29 @@ const SURFACE: UiSurface = UiSurface::Offscreen {
     scale_factor: 1.0,
 };
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct HeadlessEditor {
+    app: Editor,
+    text: TextLayoutCache,
+}
+
+impl HeadlessEditor {
+    fn new() -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
+        let mut text = super::editor_fonts(false);
+        let (app, scene, console, preview) = Editor::new(&mut text)?;
+        Ok((Self { app, text }, scene, console, preview))
+    }
+}
+
+fn frame_input(root: NodeId) -> SurfaceFrameInput {
+    SurfaceFrameInput::new(
+        root,
+        ViewportMetrics::new(SURFACE.logical_size().into()),
+        SURFACE.scale_factor(),
+        0.0,
+    )
+    .for_surface(SURFACE)
+}
 
 struct Gpu {
     device: wgpu::Device,
@@ -82,15 +106,18 @@ impl Gpu {
 
     fn frame(
         &mut self,
-        editor: &mut Editor,
+        editor: &mut HeadlessEditor,
         id: SurfaceId,
         ui: &mut HostedSurface,
     ) -> Result<(FrameStats, wgpu::SubmissionIndex)> {
+        let HeadlessEditor { app, text } = editor;
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let input = frame_input(ui.root);
+        let surface = input.render_surface();
         if id == SCENE {
-            editor.workspace.sync_preview_history(ui)?;
-            editor.workspace.prepare(ui, SURFACE);
-            editor.workspace.draw_scene(
+            app.workspace.sync_preview_history(ui)?;
+            app.prepare_scene(ui, input, text);
+            app.workspace.draw_scene(
                 ui,
                 &self.device,
                 &self.queue,
@@ -98,21 +125,18 @@ impl Gpu {
                 &mut encoder,
             );
         } else if id == CONSOLE {
-            editor.prepare_console(ui);
+            app.prepare_console(ui);
         } else if id == PREVIEW {
-            editor.preview.prepare(
-                ui,
-                &editor.workspace.studio.catalog,
-                &editor.workspace.document,
-            )?;
+            app.preview
+                .prepare(ui, &app.workspace.studio.catalog, &app.workspace.document)?;
         }
         #[cfg(feature = "vello")]
         let mut prepass = self.vectors.begin_prepass();
         #[cfg(feature = "vello")]
-        editor.vector_frame(
+        app.vector_frame(
             id,
             ui,
-            VectorFrame::new(&mut prepass, &mut encoder, SURFACE),
+            VectorFrame::new(&mut prepass, &mut encoder, surface),
         )?;
         #[cfg(feature = "vello")]
         let mut registry = self.renderer.texture_transaction();
@@ -123,23 +147,14 @@ impl Gpu {
         let renderer = &mut *registry;
         #[cfg(not(feature = "vello"))]
         let renderer = &mut self.renderer;
-        ui.step(
-            SurfaceFrameInput::new(
-                ui.root,
-                ViewportMetrics::new(SURFACE.logical_size().into()),
-                1.0,
-                0.0,
-            )
-            .for_surface(SURFACE),
-            editor.frame_mounts(id),
-        )?;
+        ui.step(input, text, app.frame_mounts(id))?;
         let stats = renderer.prepare_with_resolver(
             &mut self.pass,
             &self.queue,
             ui.draw_list(),
             TARGET,
-            SURFACE,
-            &ui.text,
+            surface,
+            text,
         )?;
         ui.frame_stats = stats;
         renderer.prepare_layers(
@@ -236,12 +251,13 @@ impl Gpu {
 }
 
 fn dispatch(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     id: SurfaceId,
     ui: &mut HostedSurface,
     event: InputEvent,
 ) -> InputResponse {
-    if editor.intercept_input(id, ui, &event) {
+    let HeadlessEditor { app, text } = editor;
+    if app.intercept_input(id, ui, &event) {
         return InputResponse {
             consumed: true,
             ..Default::default()
@@ -252,12 +268,19 @@ fn dispatch(
             .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
     let attempts = ui.tree.drain_dismiss_attempts().collect::<Vec<_>>();
     for attempt in attempts {
-        let accept = editor.accept_dismiss_attempt(id, ui, attempt);
+        let accept = app.accept_dismiss_attempt(id, ui, attempt);
         let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
     }
     ui.store
         .resolve_authored_events(&mut ui.tree, |_, _, _| false);
-    let commands = editor.on_actions(id, ui, Some(&event), &mut response, &mut Default::default());
+    let commands = app.on_actions(
+        id,
+        ui,
+        Some(&event),
+        &mut response,
+        &mut Default::default(),
+        text,
+    );
     assert!(
         commands
             .iter()
@@ -265,13 +288,13 @@ fn dispatch(
         "unexpected host command {commands:?}"
     );
     assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
-    ui.flush_with_mount_deltas(editor.frame_mounts(id), |_, _, _, _| {})
+    ui.flush_with_mount_deltas(text, app.frame_mounts(id), |_, _, _, _| {})
         .expect("editor bindings");
     response
 }
 
 fn native_key(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     ui: &mut HostedSurface,
     key: Key,
     text: Option<&str>,
@@ -281,7 +304,7 @@ fn native_key(
 }
 
 fn surface_key(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     id: SurfaceId,
     ui: &mut HostedSurface,
     key: Key,
@@ -337,7 +360,7 @@ fn center(ui: &HostedSurface, node: NodeId) -> [f32; 2] {
 }
 
 fn press(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     id: SurfaceId,
     ui: &mut HostedSurface,
     [x, y]: [f32; 2],
@@ -354,7 +377,7 @@ fn press(
     )
 }
 
-fn release(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f32; 2]) {
+fn release(editor: &mut HeadlessEditor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f32; 2]) {
     dispatch(
         editor,
         id,
@@ -367,14 +390,14 @@ fn release(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [
     );
 }
 
-fn click(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, node: NodeId) {
+fn click(editor: &mut HeadlessEditor, id: SurfaceId, ui: &mut HostedSurface, node: NodeId) {
     let point = center(ui, node);
     assert!(press(editor, id, ui, point).consumed);
     release(editor, id, ui, point);
 }
 
 fn motion(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     ui: &mut HostedSurface,
     [x, y]: [f32; 2],
     delta: [f32; 2],
@@ -391,7 +414,13 @@ fn motion(
     )
 }
 
-fn wheel(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f32; 2], dy: f32) {
+fn wheel(
+    editor: &mut HeadlessEditor,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    [x, y]: [f32; 2],
+    dy: f32,
+) {
     assert!(dispatch(editor, id, ui, wheel_event([x, y], dy)).consumed);
 }
 
@@ -425,8 +454,8 @@ fn changed_pixels(before: &[u8], after: &[u8], rect: Rect) -> usize {
         .count()
 }
 
-fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
-    let node = editor.workspace.viewport;
+fn viewport(editor: &mut HeadlessEditor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+    let node = editor.app.workspace.viewport;
     let (stats, _) = gpu.frame(editor, SCENE, ui)?;
     assert_eq!(stats.external_textures, SCENE_TEXTURES);
     assert_eq!(
@@ -468,7 +497,7 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
         "the selected 3D object is visible in the leased texture"
     );
 
-    let yaw = editor.workspace.camera.yaw;
+    let yaw = editor.app.workspace.camera.yaw;
     let margin = if fit.y > outer.y + 2.0 {
         [x, (fit.y + outer.y) * 0.5]
     } else {
@@ -478,7 +507,7 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
     assert_eq!(press(editor, SCENE, ui, margin).viewport_hit, None);
     motion(editor, ui, [margin[0] + 30.0, margin[1]], [30.0, 0.0]);
     release(editor, SCENE, ui, [margin[0] + 30.0, margin[1]]);
-    assert_eq!(editor.workspace.camera.yaw, yaw);
+    assert_eq!(editor.app.workspace.camera.yaw, yaw);
 
     let response = press(editor, SCENE, ui, [x, y]);
     let (target, local) = response.viewport_hit.expect("scene input handoff");
@@ -486,7 +515,7 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
     assert!((local[0] - fit.width * 0.5).abs() < 1.0 && (local[1] - fit.height * 0.5).abs() < 1.0);
     motion(editor, ui, [x + 85.0, y + 28.0], [85.0, 28.0]);
     release(editor, SCENE, ui, [x + 85.0, y + 28.0]);
-    assert_ne!(editor.workspace.camera.yaw, yaw);
+    assert_ne!(editor.app.workspace.camera.yaw, yaw);
     gpu.frame(editor, SCENE, ui)?;
     assert!(
         changed_pixels(&before, &gpu.pixels()?, fit) > 1_000,
@@ -500,32 +529,37 @@ fn camera_orbit_and_zoom_each_schedule_one_scene_redraw() -> Result<()> {
     use fret_core::input::{PointerPhase, ScrollPhase};
     use fret_host::session::HostCommand;
 
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
-    let [x, y] = center(&ui, editor.workspace.viewport);
-    let dispatch = |editor: &mut Editor, ui: &mut HostedSurface, phase: PointerPhase, point| {
-        let event = phase.at(PointerId::Mouse, point);
-        let mut response =
-            ui.widgets
-                .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
-        editor
-            .workspace
-            .actions(ui, Some(&event), &mut response, &mut Default::default())
-    };
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
+    let [x, y] = center(&ui, editor.app.workspace.viewport);
+    let dispatch =
+        |editor: &mut HeadlessEditor, ui: &mut HostedSurface, phase: PointerPhase, point| {
+            let event = phase.at(PointerId::Mouse, point);
+            let mut response =
+                ui.widgets
+                    .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+            editor.app.workspace.actions(
+                ui,
+                Some(&event),
+                &mut response,
+                &mut Default::default(),
+                &mut editor.text,
+            )
+        };
     let _ = dispatch(
         &mut editor,
         &mut ui,
         PointerPhase::Down(PointerButton::Primary),
         [x, y],
     )?;
-    let yaw = editor.workspace.camera.yaw;
-    editor.workspace.scene_dirty = false;
+    let yaw = editor.app.workspace.camera.yaw;
+    editor.app.workspace.scene_dirty = false;
     let commands = dispatch(
         &mut editor,
         &mut ui,
         PointerPhase::Move([16.0, 4.0]),
         [x + 16.0, y + 4.0],
     )?;
-    assert_ne!(editor.workspace.camera.yaw, yaw);
+    assert_ne!(editor.app.workspace.camera.yaw, yaw);
     assert_eq!(
         commands
             .iter()
@@ -544,7 +578,7 @@ fn camera_orbit_and_zoom_each_schedule_one_scene_redraw() -> Result<()> {
         PointerPhase::Wheel([0.0, 40.0], Default::default()),
         PointerPhase::TrackpadScroll([0.0, 24.0], Default::default(), ScrollPhase::Moved),
     ] {
-        editor.workspace.scene_dirty = false;
+        editor.app.workspace.scene_dirty = false;
         let commands = dispatch(&mut editor, &mut ui, phase, [x, y])?;
         assert_eq!(
             commands
@@ -564,8 +598,8 @@ fn curve_bounds(ui: &HostedSurface) -> Result<Rect> {
         .ok_or_else(|| "missing curve overlay bounds".into())
 }
 
-fn assert_residency(editor: &Editor, ui: &HostedSurface) {
-    let hierarchy = &editor.workspace.hierarchy;
+fn assert_residency(editor: &HeadlessEditor, ui: &HostedSurface) {
+    let hierarchy = &editor.app.workspace.hierarchy;
     let height = ui
         .tree
         .bounds(hierarchy.panel)
@@ -590,23 +624,30 @@ fn assert_residency(editor: &Editor, ui: &HostedSurface) {
     );
 }
 
-fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
-    assert_eq!(editor.workspace.document.targets.objects.len(), 10_000);
-    let outline = editor.workspace.hierarchy.outline;
+fn hierarchy_and_undo(editor: &mut HeadlessEditor, ui: &mut HostedSurface) -> Result<()> {
+    assert_eq!(editor.app.workspace.document.targets.objects.len(), 10_000);
+    let outline = editor.app.workspace.hierarchy.outline;
     assert_eq!(
         ui.widgets.tree_model(outline).unwrap().visible().len(),
         10_000
     );
     assert_residency(editor, ui);
-    let original = editor.workspace.hierarchy.resident(ui).to_vec();
-    let panel = center(ui, editor.workspace.hierarchy.panel);
-    let first_row = editor.workspace.hierarchy.row(ui, 0).expect("first sector");
+    let original = editor.app.workspace.hierarchy.resident(ui).to_vec();
+    let panel = center(ui, editor.app.workspace.hierarchy.panel);
+    let first_row = editor
+        .app
+        .workspace
+        .hierarchy
+        .row(ui, 0)
+        .expect("first sector");
     let third = editor
+        .app
         .workspace
         .hierarchy
         .row(ui, 2)
         .expect("third-level row");
     let fourth = editor
+        .app
         .workspace
         .hierarchy
         .row(ui, 3)
@@ -615,7 +656,7 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
     assert_eq!(ui.tree.semantic_node(fourth).unwrap().level, Some(3));
     let fold = ui.widgets.tree_row_parts(third).unwrap().fold.unwrap();
     click(editor, SCENE, ui, fold);
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     assert!(
         !ui.widgets
             .tree_model(outline)
@@ -624,10 +665,10 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
             .unwrap()
             .expanded
     );
-    assert!(editor.workspace.hierarchy.row(ui, 3).is_none());
+    assert!(editor.app.workspace.hierarchy.row(ui, 3).is_none());
     click(editor, SCENE, ui, fold);
-    ui.layout(SURFACE);
-    assert!(editor.workspace.hierarchy.row(ui, 3).is_some());
+    ui.layout(SURFACE, &mut editor.text);
+    assert!(editor.app.workspace.hierarchy.row(ui, 3).is_some());
 
     click(editor, SCENE, ui, first_row);
     native_key(
@@ -637,10 +678,11 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
         None,
         Modifiers::default(),
     );
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     assert_residency(editor, ui);
     assert!(
         editor
+            .app
             .workspace
             .hierarchy
             .resident(ui)
@@ -648,16 +690,17 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
             .any(|node| original.contains(node)),
         "slots recycle across the 10k model"
     );
-    let last_id = editor.workspace.document.targets.objects.len() - 1;
+    let last_id = editor.app.workspace.document.targets.objects.len() - 1;
     let last = editor
+        .app
         .workspace
         .hierarchy
         .row(ui, last_id)
         .expect("last object returned after keyboard scrolling");
     assert_eq!(ui.tree.focused(), Some(last));
     assert!(ui.tree.pseudo_state(last).contains(PseudoState::SELECTED));
-    assert_eq!(editor.workspace.selected, [TargetId(last_id as u64)]);
-    assert!(editor.workspace.hierarchy.row(ui, 0).is_none());
+    assert_eq!(editor.app.workspace.selected, [TargetId(last_id as u64)]);
+    assert!(editor.app.workspace.hierarchy.row(ui, 0).is_none());
 
     // Shift navigation extends the selection after the model scrolls and materializes the target.
     native_key(
@@ -670,16 +713,17 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
             ..Default::default()
         },
     );
-    ui.layout(SURFACE);
-    let selected = editor.workspace.selected.clone();
+    ui.layout(SURFACE, &mut editor.text);
+    let selected = editor.app.workspace.selected.clone();
     assert_eq!(
         selected,
         [TargetId((last_id - 1) as u64), TargetId(last_id as u64)]
     );
     let before =
-        [last_id - 1, last_id].map(|id| editor.workspace.document.targets.objects[id].size);
+        [last_id - 1, last_id].map(|id| editor.app.workspace.document.targets.objects[id].size);
     assert_ne!(before[0], before[1]);
     let size_node = editor
+        .app
         .workspace
         .inspector
         .editor_node(model::SIZE, None)
@@ -691,18 +735,19 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
         Some(true)
     );
     motion(editor, ui, [x + 48.0, y], [30.0, 0.0]);
-    assert_eq!(editor.workspace.document.history.undo_len(), 0);
-    let after = [last_id - 1, last_id].map(|id| editor.workspace.document.targets.objects[id].size);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 0);
+    let after =
+        [last_id - 1, last_id].map(|id| editor.app.workspace.document.targets.objects[id].size);
     let delta = after[0] - before[0];
     assert!(delta > 0.0 && (after[1] - before[1] - delta).abs() < 1e-9);
     release(editor, SCENE, ui, [x + 48.0, y]);
-    assert_eq!(editor.workspace.document.history.undo_len(), 1);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 1);
 
     wheel(editor, SCENE, ui, panel, -1_000_000.0);
-    ui.layout(SURFACE);
-    let first = editor.workspace.hierarchy.row(ui, 0).unwrap();
+    ui.layout(SURFACE, &mut editor.text);
+    let first = editor.app.workspace.hierarchy.row(ui, 0).unwrap();
     click(editor, SCENE, ui, first);
-    let first_size = editor.workspace.document.targets.objects[0].size;
+    let first_size = editor.app.workspace.document.targets.objects[0].size;
     native_key(
         editor,
         ui,
@@ -710,24 +755,25 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
         Some("z"),
         Modifiers::PRIMARY,
     );
-    assert_eq!(editor.workspace.document.history.undo_len(), 0);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 0);
     assert_eq!(
-        [last_id - 1, last_id].map(|id| editor.workspace.document.targets.objects[id].size),
+        [last_id - 1, last_id].map(|id| editor.app.workspace.document.targets.objects[id].size),
         before
     );
     assert_eq!(
-        editor.workspace.document.targets.objects[0].size,
+        editor.app.workspace.document.targets.objects[0].size,
         first_size
     );
     assert!(
-        editor.workspace.selected == [TargetId(0)],
+        editor.app.workspace.selected == [TargetId(0)],
         "unexpected selection with {} objects",
-        editor.workspace.selected.len()
+        editor.app.workspace.selected.len()
     );
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     assert_residency(editor, ui);
     assert!(
         editor
+            .app
             .workspace
             .inspector
             .editor_node(model::POSITION, Some(VectorChannel::X))
@@ -736,15 +782,15 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()>
     Ok(())
 }
 
-fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
+fn color_actions(editor: &mut HeadlessEditor, ui: &mut HostedSurface) -> Result<()> {
     let parsed = parse_hex("#00800080").expect("valid RGBA hex");
     assert!((parsed.g - 0.21586).abs() < 0.0001 && (parsed.a - 0.50196).abs() < 0.0001);
     assert_eq!(format_hex(parsed), "#00800080");
     let launch = find(ui, "edit-tint")?;
     click(editor, SCENE, ui, launch);
-    ui.layout(SURFACE);
-    let plane = editor.workspace.studio.color.sv();
-    let history = editor.workspace.document.history.undo_len();
+    ui.layout(SURFACE, &mut editor.text);
+    let plane = editor.app.workspace.studio.color.sv();
+    let history = editor.app.workspace.document.history.undo_len();
     let [x, y] = center(ui, plane);
     let response = press(editor, SCENE, ui, [x, y]);
     assert_eq!(response.viewport_hit.map(|hit| hit.0), Some(plane));
@@ -756,13 +802,16 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
     );
     let outside = [x - 320.0, y - 240.0];
     motion(editor, ui, outside, [-320.0, -240.0]);
-    assert_eq!(editor.workspace.document.history.undo_len(), history);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), history);
     release(editor, SCENE, ui, outside);
-    assert_eq!(editor.workspace.document.history.undo_len(), history + 1);
+    assert_eq!(
+        editor.app.workspace.document.history.undo_len(),
+        history + 1
+    );
     assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
 
     let hex = find(ui, "color-picker-hex")?;
-    let before = editor.workspace.document.targets.objects[0].tint_revision;
+    let before = editor.app.workspace.document.targets.objects[0].tint_revision;
     click(editor, SCENE, ui, hex);
     native_key(
         editor,
@@ -787,10 +836,13 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
         Modifiers::default(),
     );
     assert_eq!(
-        editor.workspace.document.targets.objects[0].tint_revision,
+        editor.app.workspace.document.targets.objects[0].tint_revision,
         before
     );
-    assert_eq!(editor.workspace.document.history.undo_len(), history + 1);
+    assert_eq!(
+        editor.app.workspace.document.history.undo_len(),
+        history + 1
+    );
     native_key(
         editor,
         ui,
@@ -798,7 +850,7 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
         Some("z"),
         Modifiers::PRIMARY,
     );
-    assert_eq!(editor.workspace.document.history.undo_len(), history);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), history);
 
     // Drive Alpha through its authored number field with a mixed red/blue selection.
     for (id, color) in [
@@ -808,10 +860,10 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
     .into_iter()
     .enumerate()
     {
-        editor.workspace.document.targets.objects[id].tint = color;
+        editor.app.workspace.document.targets.objects[id].tint = color;
     }
-    let first = editor.workspace.hierarchy.row(ui, 0).unwrap();
-    let second = editor.workspace.hierarchy.row(ui, 1).unwrap();
+    let first = editor.app.workspace.hierarchy.row(ui, 0).unwrap();
+    let second = editor.app.workspace.hierarchy.row(ui, 1).unwrap();
     click(editor, SCENE, ui, first);
     native_key(
         editor,
@@ -823,13 +875,13 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
             ..Default::default()
         },
     );
-    assert_eq!(editor.workspace.selected, [TargetId(0), TargetId(1)]);
-    let before = [0, 1].map(|id| editor.workspace.document.targets.objects[id].tint);
+    assert_eq!(editor.app.workspace.selected, [TargetId(0), TargetId(1)]);
+    let before = [0, 1].map(|id| editor.app.workspace.document.targets.objects[id].tint);
     assert_ne!(before[0], before[1]);
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     click(editor, SCENE, ui, launch);
-    ui.layout(SURFACE);
-    let panel = editor.workspace.studio.color.panel();
+    ui.layout(SURFACE, &mut editor.text);
+    let panel = editor.app.workspace.studio.color.panel();
     let input = find_label(ui, panel, "Alpha").ok_or("Alpha number input")?;
     click(editor, SCENE, ui, input);
     native_key(
@@ -857,11 +909,14 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
     );
     for (id, color) in before.into_iter().enumerate() {
         assert_eq!(
-            editor.workspace.document.targets.objects[id].tint,
+            editor.app.workspace.document.targets.objects[id].tint,
             color.modulate_alpha(0.5)
         );
     }
-    assert_eq!(editor.workspace.document.history.undo_len(), history + 1);
+    assert_eq!(
+        editor.app.workspace.document.history.undo_len(),
+        history + 1
+    );
     native_key(
         editor,
         ui,
@@ -870,12 +925,12 @@ fn color_actions(editor: &mut Editor, ui: &mut HostedSurface) -> Result<()> {
         Modifiers::PRIMARY,
     );
     assert_eq!(
-        [0, 1].map(|id| editor.workspace.document.targets.objects[id].tint),
+        [0, 1].map(|id| editor.app.workspace.document.targets.objects[id].tint),
         before
     );
     click(editor, SCENE, ui, second);
     click(editor, SCENE, ui, first);
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     Ok(())
 }
 
@@ -938,14 +993,18 @@ fn fractional_sv_pixel(ui: &HostedSurface, plane: NodeId) -> ([usize; 2], [f32; 
     )
 }
 
-fn color_readback(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
-    let object = &mut editor.workspace.document.targets.objects[0];
+fn color_readback(
+    editor: &mut HeadlessEditor,
+    ui: &mut HostedSurface,
+    gpu: &mut Gpu,
+) -> Result<()> {
+    let object = &mut editor.app.workspace.document.targets.objects[0];
     object.tint = Color::from_srgb8(255, 0, 0, 255);
-    editor.workspace.refresh_inspector(ui)?;
+    editor.app.workspace.refresh_inspector(ui)?;
     let launch = find(ui, "edit-tint")?;
     click(editor, SCENE, ui, launch);
     gpu.frame(editor, SCENE, ui)?;
-    let plane = editor.workspace.studio.color.sv();
+    let plane = editor.app.workspace.studio.color.sv();
     let [sv, hue] = color_sample_pixels(ui, plane)?;
     let pixels = gpu.pixels()?;
     assert_eq!(
@@ -961,10 +1020,10 @@ fn color_readback(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) ->
 
     click(editor, SCENE, ui, plane);
     assert_eq!(
-        format_hex(editor.workspace.document.targets.objects[0].tint),
+        format_hex(editor.app.workspace.document.targets.objects[0].tint),
         "#804040"
     );
-    let panel = editor.workspace.studio.color.panel();
+    let panel = editor.app.workspace.studio.color.panel();
     offset_color_panel(ui, panel)?;
     gpu.frame(editor, SCENE, ui)?;
     let (sample, point, expected) = fractional_sv_pixel(ui, plane);
@@ -998,8 +1057,8 @@ fn inspector_tint_swatch_opens_picker_without_crowding_the_channel_editors() -> 
         layout::{AvailableSpace, Direction},
     };
 
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
-    let inspector = &editor.workspace.inspector;
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
+    let inspector = &editor.app.workspace.inspector;
     let swatch = ui
         .tree
         .find_by_key(inspector.root, "color-swatch")
@@ -1034,7 +1093,7 @@ fn inspector_tint_swatch_opens_picker_without_crowding_the_channel_editors() -> 
             .text_style(node)
             .ok_or("Tint channel text style")?
             .resolve(Direction::Ltr, None, 16.0);
-        let (width, _) = ui.text.measure_intrinsic(
+        let (width, _) = editor.text.measure_intrinsic(
             (ui.tree.id(), node),
             expected,
             text_style,
@@ -1047,21 +1106,21 @@ fn inspector_tint_swatch_opens_picker_without_crowding_the_channel_editors() -> 
     assert!(
         ui.tree
             .layers()
-            .contains(editor.workspace.studio.color.panel())
+            .contains(editor.app.workspace.studio.color.panel())
     );
     Ok(())
 }
 
 #[test]
 fn fractional_sv_pixel_agrees_with_pointer_sampling_at_the_physical_center() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
-    editor.workspace.document.targets.objects[0].tint = Color::from_srgb8(255, 0, 0, 255);
-    editor.workspace.refresh_inspector(&mut ui)?;
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
+    editor.app.workspace.document.targets.objects[0].tint = Color::from_srgb8(255, 0, 0, 255);
+    editor.app.workspace.refresh_inspector(&mut ui)?;
     let launch = find(&ui, "edit-tint")?;
     click(&mut editor, SCENE, &mut ui, launch);
-    let plane = editor.workspace.studio.color.sv();
-    offset_color_panel(&mut ui, editor.workspace.studio.color.panel())?;
-    ui.layout(SURFACE);
+    let plane = editor.app.workspace.studio.color.sv();
+    offset_color_panel(&mut ui, editor.app.workspace.studio.color.panel())?;
+    ui.layout(SURFACE, &mut editor.text);
     let (_, point, expected) = fractional_sv_pixel(&ui, plane);
     assert_eq!(format_hex(expected), "#7E5151");
     assert_eq!(
@@ -1070,14 +1129,14 @@ fn fractional_sv_pixel_agrees_with_pointer_sampling_at_the_physical_center() -> 
     );
     release(&mut editor, SCENE, &mut ui, point);
     assert_eq!(
-        format_hex(editor.workspace.document.targets.objects[0].tint),
+        format_hex(editor.app.workspace.document.targets.objects[0].tint),
         format_hex(expected)
     );
     Ok(())
 }
 
 fn asset_drop(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     scene: &mut HostedSurface,
     preview: &mut HostedSurface,
     asset_id: AssetId,
@@ -1092,7 +1151,14 @@ fn asset_drop(
         .find_map(|&tile| {
             let node = scene.tree.find_by_key(tile, "tile")?;
             let kind = scene.tree.authored_semantics(node)?.label.as_deref()?;
-            let expected = editor.workspace.studio.catalog.get(asset_id)?.name.as_str();
+            let expected = editor
+                .app
+                .workspace
+                .studio
+                .catalog
+                .get(asset_id)?
+                .name
+                .as_str();
             (kind == expected).then_some(node)
         })
         .ok_or_else(|| format!("AssetGrid tile {key}"))?;
@@ -1105,6 +1171,7 @@ fn asset_drop(
         .ok_or("project asset drag started")?;
     assert_eq!(session.payload().handles.as_slice(), [asset_id.0]);
     let target = editor
+        .app
         .preview
         .inspector
         .editor_node(field, None)
@@ -1118,6 +1185,7 @@ fn asset_drop(
     );
     if delete_in_flight {
         editor
+            .app
             .workspace
             .studio
             .catalog
@@ -1145,25 +1213,25 @@ fn asset_drop(
             } if *actual == target => Some(source.is_none()),
             _ => None,
         });
-    editor.preview.actions(
+    editor.app.preview.actions(
         preview,
-        &editor.workspace.studio.catalog,
-        &mut editor.workspace.document,
+        &editor.app.workspace.studio.catalog,
+        &mut editor.app.workspace.document,
         &mut response,
     )?;
     scene.tree.flush_drag_events();
     let _ = scene.store.drain_actions(&mut scene.tree);
-    preview.layout(super::screen([432, 400]));
+    preview.layout(super::screen([432, 400]), &mut editor.text);
     Ok(foreign)
 }
 
 fn asset_assignments(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     scene: &mut HostedSurface,
     preview: &mut HostedSurface,
 ) -> Result<()> {
-    let read = |editor: &Editor| {
-        let document = &editor.workspace.document;
+    let read = |editor: &HeadlessEditor| {
+        let document = &editor.app.workspace.document;
         (
             document.targets.preview.mesh_revision,
             document.history.undo_len(),
@@ -1175,7 +1243,7 @@ fn asset_assignments(
         Some(true)
     );
     assert_eq!(read(editor), (before.0 + 1, before.1 + 1));
-    assert_eq!(editor.workspace.document.targets.preview.mesh, "stage");
+    assert_eq!(editor.app.workspace.document.targets.preview.mesh, "stage");
     let accepted = read(editor);
     assert_eq!(
         asset_drop(editor, scene, preview, OPTICS, model::MESH, false)?,
@@ -1188,6 +1256,7 @@ fn asset_assignments(
     );
     assert_eq!(read(editor), accepted, "read-only asset property");
     let asset = editor
+        .app
         .workspace
         .studio
         .catalog
@@ -1200,8 +1269,9 @@ fn asset_assignments(
         Some(true)
     );
     assert_eq!(read(editor), accepted, "deleted project asset");
-    editor.workspace.studio.catalog.insert(asset)?;
+    editor.app.workspace.studio.catalog.insert(asset)?;
     let trigger = editor
+        .app
         .preview
         .inspector
         .editor_node(model::MESH, None)
@@ -1215,8 +1285,17 @@ fn asset_assignments(
         Some("z"),
         Modifiers::PRIMARY,
     );
-    assert!(editor.workspace.document.targets.preview.mesh.is_empty());
-    assert_eq!(editor.workspace.document.history.undo_len(), before.1);
+    assert!(
+        editor
+            .app
+            .workspace
+            .document
+            .targets
+            .preview
+            .mesh
+            .is_empty()
+    );
+    assert_eq!(editor.app.workspace.document.history.undo_len(), before.1);
     assert_eq!(preview.tree.focused(), Some(trigger));
 
     surface_key(
@@ -1230,8 +1309,11 @@ fn asset_assignments(
             ..Modifiers::PRIMARY
         },
     );
-    assert_eq!(editor.workspace.document.targets.preview.mesh, "stage");
-    assert_eq!(editor.workspace.document.history.undo_len(), before.1 + 1);
+    assert_eq!(editor.app.workspace.document.targets.preview.mesh, "stage");
+    assert_eq!(
+        editor.app.workspace.document.history.undo_len(),
+        before.1 + 1
+    );
     assert_eq!(preview.tree.focused(), Some(trigger));
     surface_key(
         editor,
@@ -1241,10 +1323,19 @@ fn asset_assignments(
         Some("z"),
         Modifiers::PRIMARY,
     );
-    assert!(editor.workspace.document.targets.preview.mesh.is_empty());
+    assert!(
+        editor
+            .app
+            .workspace
+            .document
+            .targets
+            .preview
+            .mesh
+            .is_empty()
+    );
 
     click(editor, PREVIEW, preview, trigger);
-    preview.layout(super::screen([432, 400]));
+    preview.layout(super::screen([432, 400]), &mut editor.text);
     let results = find(preview, "asset-picker-results")?;
     assert_eq!(
         preview.widgets.tree_model(results).unwrap().visible().len(),
@@ -1262,7 +1353,7 @@ fn asset_assignments(
             Modifiers::default(),
         );
     }
-    preview.layout(super::screen([432, 400]));
+    preview.layout(super::screen([432, 400]), &mut editor.text);
     assert_eq!(
         preview.widgets.tree_model(results).unwrap().visible().len(),
         1
@@ -1272,64 +1363,97 @@ fn asset_assignments(
         .tree_row(results, &STAGE.0.to_string())
         .ok_or("search result Stage")?;
     click(editor, PREVIEW, preview, row);
-    assert_eq!(editor.workspace.document.targets.preview.mesh, "stage");
+    assert_eq!(editor.app.workspace.document.targets.preview.mesh, "stage");
     click(editor, PREVIEW, preview, trigger);
-    preview.layout(super::screen([432, 400]));
+    preview.layout(super::screen([432, 400]), &mut editor.text);
     let clear = find(preview, "asset-picker-clear")?;
     click(editor, PREVIEW, preview, clear);
-    assert!(editor.workspace.document.targets.preview.mesh.is_empty());
-    assert_eq!(editor.workspace.document.history.undo_len(), before.1 + 2);
+    assert!(
+        editor
+            .app
+            .workspace
+            .document
+            .targets
+            .preview
+            .mesh
+            .is_empty()
+    );
+    assert_eq!(
+        editor.app.workspace.document.history.undo_len(),
+        before.1 + 2
+    );
     Ok(())
 }
 
-fn console(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+fn console(editor: &mut HeadlessEditor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
     let (stats, _) = gpu.frame(editor, CONSOLE, ui)?;
     assert_eq!(stats.external_textures, 0);
     assert!(stats.glyph_instances > 200);
-    assert!((1..=45).contains(&editor.console.rows.pool.len()));
-    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
-    assert!(editor.console.rows.pool.get(&(LOG_COUNT - 1)).is_some());
+    assert!((1..=45).contains(&editor.app.console.rows.pool.len()));
+    assert_eq!(
+        editor.app.console.rows.offset,
+        editor.app.console.rows.limit()
+    );
+    assert!(editor.app.console.rows.pool.get(&(LOG_COUNT - 1)).is_some());
 
     let append = find(ui, "append")?;
     let mode = find(ui, "row_mode")?;
     let latest = find(ui, "latest")?;
     click(editor, CONSOLE, ui, append);
     gpu.frame(editor, CONSOLE, ui)?;
-    assert_eq!(editor.console.count, LOG_COUNT + 1);
-    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
-    assert!(editor.console.rows.pool.get(&LOG_COUNT).is_some());
+    assert_eq!(editor.app.console.count, LOG_COUNT + 1);
+    assert_eq!(
+        editor.app.console.rows.offset,
+        editor.app.console.rows.limit()
+    );
+    assert!(editor.app.console.rows.pool.get(&LOG_COUNT).is_some());
 
-    let panel = center(ui, editor.console.rows.panel);
+    let panel = center(ui, editor.app.console.rows.panel);
     wheel(editor, CONSOLE, ui, panel, -620.0);
     gpu.frame(editor, CONSOLE, ui)?;
-    let reading = editor.console.rows.offset;
-    let first = editor.console.rows.axis.lookup(reading);
+    let reading = editor.app.console.rows.offset;
+    let first = editor.app.console.rows.axis.lookup(reading);
     click(editor, CONSOLE, ui, append);
     gpu.frame(editor, CONSOLE, ui)?;
-    assert_eq!(editor.console.count, LOG_COUNT + 2);
-    assert_eq!(editor.console.rows.offset, reading);
+    assert_eq!(editor.app.console.count, LOG_COUNT + 2);
+    assert_eq!(editor.app.console.rows.offset, reading);
 
     click(editor, CONSOLE, ui, mode);
     gpu.frame(editor, CONSOLE, ui)?;
-    assert!(!editor.console.variable);
+    assert!(!editor.app.console.variable);
     assert_eq!(
-        editor.console.rows.axis.lookup(editor.console.rows.offset),
+        editor
+            .app
+            .console
+            .rows
+            .axis
+            .lookup(editor.app.console.rows.offset),
         first
     );
     click(editor, CONSOLE, ui, latest);
     click(editor, CONSOLE, ui, append);
     gpu.frame(editor, CONSOLE, ui)?;
-    assert_eq!(editor.console.count, LOG_COUNT + 3);
-    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
-    assert!(editor.console.rows.pool.get(&(LOG_COUNT + 2)).is_some());
+    assert_eq!(editor.app.console.count, LOG_COUNT + 3);
+    assert_eq!(
+        editor.app.console.rows.offset,
+        editor.app.console.rows.limit()
+    );
+    assert!(editor.app.console.rows.pool.get(&(LOG_COUNT + 2)).is_some());
     click(editor, CONSOLE, ui, mode);
     gpu.frame(editor, CONSOLE, ui)?;
-    assert!(editor.console.variable);
-    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
+    assert!(editor.app.console.variable);
+    assert_eq!(
+        editor.app.console.rows.offset,
+        editor.app.console.rows.limit()
+    );
     Ok(())
 }
 
-fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+fn visual_inspector(
+    editor: &mut HeadlessEditor,
+    ui: &mut HostedSurface,
+    gpu: &mut Gpu,
+) -> Result<()> {
     let toggle = find_label(ui, ui.root, "Inspect UI").ok_or("Inspect UI button")?;
     click(editor, SCENE, ui, toggle);
     gpu.frame(editor, SCENE, ui)?;
@@ -1347,6 +1471,7 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
             .id
     };
     let namespace = editor
+        .app
         .workspace
         .visual
         .as_ref()
@@ -1363,12 +1488,12 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
     assert!(read(ui, "stats").as_str().unwrap().contains("Batch breaks"));
     let pick = find_control(ui, "Pick");
     click(editor, SCENE, ui, pick);
-    let viewport = editor.workspace.viewport;
+    let viewport = editor.app.workspace.viewport;
     let point = center(ui, viewport);
     assert!(press(editor, SCENE, ui, point).consumed);
     release(editor, SCENE, ui, point);
     assert_eq!(
-        editor.workspace.visual.as_ref().unwrap().selected(),
+        editor.app.workspace.visual.as_ref().unwrap().selected(),
         Some(viewport)
     );
     gpu.frame(editor, SCENE, ui)?;
@@ -1379,18 +1504,22 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
         ui.tree.style(viewport).unwrap().background,
         fret_render::Color::from_srgb8(57, 90, 145, 255)
     );
-    assert!(ui.tree.parent(editor.workspace.inspector.root).is_some());
+    assert!(
+        ui.tree
+            .parent(editor.app.workspace.inspector.root)
+            .is_some()
+    );
     let close = find_control(ui, "Close");
-    assert!(ui.text.semantic_lines(&ui.tree, close).next().is_some());
+    assert!(editor.text.semantic_lines(&ui.tree, close).next().is_some());
     click(editor, SCENE, ui, close);
-    assert!(editor.workspace.visual.is_none());
-    assert!(ui.text.semantic_lines(&ui.tree, close).next().is_none());
+    assert!(editor.app.workspace.visual.is_none());
+    assert!(editor.text.semantic_lines(&ui.tree, close).next().is_none());
     gpu.frame(editor, SCENE, ui)?;
     Ok(())
 }
 
 fn benchmark_scroll(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     id: SurfaceId,
     ui: &mut HostedSurface,
     panel: NodeId,
@@ -1398,14 +1527,13 @@ fn benchmark_scroll(
     frame: usize,
 ) -> Result<()> {
     let event = wheel_event(center(ui, panel), dy);
-    let input = SurfaceFrameInput::new(
-        ui.root,
-        ViewportMetrics::new(SURFACE.logical_size().into()),
-        1.0,
-        0.0,
-    )
-    .for_surface(SURFACE);
-    ui.prepare_input_layout(id, &event, input, editor)?;
+    ui.prepare_input_layout(
+        id,
+        &event,
+        frame_input(ui.root),
+        &mut editor.text,
+        &mut editor.app,
+    )?;
     let before = ui.tree.scroll_offset(panel);
     let response = dispatch(editor, id, ui, event);
     if id == SCENE && ui.tree.scroll_offset(panel) == before {
@@ -1420,7 +1548,7 @@ fn benchmark_scroll(
 }
 
 fn benchmark(
-    editor: &mut Editor,
+    editor: &mut HeadlessEditor,
     id: SurfaceId,
     ui: &mut HostedSurface,
     gpu: &mut Gpu,
@@ -1429,9 +1557,9 @@ fn benchmark(
     const WARMUP: usize = 16;
     const SAMPLES: usize = 120;
     let (name, panel) = if id == SCENE {
-        ("scene + hierarchy", editor.workspace.hierarchy.panel)
+        ("scene + hierarchy", editor.app.workspace.hierarchy.panel)
     } else {
-        ("variable console", editor.console.rows.panel)
+        ("variable console", editor.app.console.rows.panel)
     };
     if id == SCENE {
         let midpoint = ui.tree.scroll_limit(panel).map(|limit| limit * 0.5);
@@ -1445,8 +1573,8 @@ fn benchmark(
         let start = Instant::now();
         let direction = if step % 32 < 16 { 1.0 } else { -1.0 };
         if id == SCENE {
-            editor.workspace.camera.orbit(1.25, direction * 0.25);
-            editor.workspace.scene_dirty = true;
+            editor.app.workspace.camera.orbit(1.25, direction * 0.25);
+            editor.app.workspace.scene_dirty = true;
         }
         benchmark_scroll(
             editor,
@@ -1489,14 +1617,8 @@ fn benchmark(
     Ok(())
 }
 
-pub(super) fn run(
-    mut editor: Editor,
-    mut scene: HostedSurface,
-    mut logs: HostedSurface,
-    mut preview: HostedSurface,
-    enforce_budget: bool,
-    dump_dir: Option<std::path::PathBuf>,
-) -> Result<()> {
+pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) -> Result<()> {
+    let (mut editor, mut scene, mut logs, mut preview) = HeadlessEditor::new()?;
     let enforce = enforce_budget || !cfg!(debug_assertions);
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
@@ -1550,7 +1672,7 @@ pub(super) fn run(
 
 #[test]
 fn color_picker_keyboard_opens_on_hue_tabs_inside_and_restores_trigger() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
     let trigger = find(&ui, "edit-tint")?;
     assert!(ui.tree.set_focus_in(ui.root, trigger));
     native_key(
@@ -1561,7 +1683,7 @@ fn color_picker_keyboard_opens_on_hue_tabs_inside_and_restores_trigger() -> Resu
         Modifiers::default(),
     );
     let hue = find(&ui, "color-picker-hue")?;
-    let color = &editor.workspace.studio.color;
+    let color = &editor.app.workspace.studio.color;
     let panel = color.panel();
     assert!(ui.tree.layers().contains(panel));
     let style = ui.tree.style(hue).unwrap();
@@ -1573,7 +1695,7 @@ fn color_picker_keyboard_opens_on_hue_tabs_inside_and_restores_trigger() -> Resu
         style.autofocus,
         ui.tree.semantic_flags(hue)
     );
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     let _ = color_sample_pixels(&ui, color.sv())?;
     native_key(
         &mut editor,
@@ -1601,14 +1723,15 @@ fn color_picker_keyboard_opens_on_hue_tabs_inside_and_restores_trigger() -> Resu
 
 #[test]
 fn asset_picker_keyboard_opens_on_search_filters_tabs_and_restores_trigger() -> Result<()> {
-    let (mut editor, _, _, mut ui) = Editor::new(false)?;
+    let (mut editor, _, _, mut ui) = HeadlessEditor::new()?;
     let trigger = editor
+        .app
         .preview
         .inspector
         .editor_node(model::MESH, None)
         .unwrap();
     assert!(ui.tree.set_focus_in(ui.root, trigger));
-    let key = |editor: &mut Editor, ui: &mut HostedSurface, named| {
+    let key = |editor: &mut HeadlessEditor, ui: &mut HostedSurface, named| {
         surface_key(
             editor,
             PREVIEW,
@@ -1634,7 +1757,7 @@ fn asset_picker_keyboard_opens_on_search_filters_tabs_and_restores_trigger() -> 
             Modifiers::default(),
         );
     }
-    ui.layout(super::screen([432, 400]));
+    ui.layout(super::screen([432, 400]), &mut editor.text);
     assert_eq!(ui.widgets.tree_model(results).unwrap().visible().len(), 1);
     key(&mut editor, &mut ui, NamedKey::Tab);
     assert_ne!(ui.tree.focused(), Some(search));
@@ -1645,14 +1768,23 @@ fn asset_picker_keyboard_opens_on_search_filters_tabs_and_restores_trigger() -> 
     key(&mut editor, &mut ui, NamedKey::Escape);
     assert!(!ui.tree.layers().contains(panel));
     assert_eq!(ui.tree.focused(), Some(trigger));
-    assert!(editor.workspace.document.targets.preview.mesh.is_empty());
+    assert!(
+        editor
+            .app
+            .workspace
+            .document
+            .targets
+            .preview
+            .mesh
+            .is_empty()
+    );
     Ok(())
 }
 
 #[test]
 fn outliner_benchmark_requires_scroll_motion() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
-    let panel = editor.workspace.hierarchy.panel;
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
+    let panel = editor.app.workspace.hierarchy.panel;
     let error = benchmark_scroll(&mut editor, SCENE, &mut ui, panel, -24.0, 1).unwrap_err();
     assert!(error.to_string().contains("Outliner did not scroll"));
     for frame in 1..=16 {
@@ -1664,7 +1796,7 @@ fn outliner_benchmark_requires_scroll_motion() -> Result<()> {
 
 #[test]
 fn editor_studio_routes_headless_cpu_interactions() -> Result<()> {
-    let (mut editor, mut scene, _, mut preview) = Editor::new(false)?;
+    let (mut editor, mut scene, _, mut preview) = HeadlessEditor::new()?;
     hierarchy_and_undo(&mut editor, &mut scene)?;
     color_actions(&mut editor, &mut scene)?;
     asset_assignments(&mut editor, &mut scene, &mut preview)?;
@@ -1673,7 +1805,7 @@ fn editor_studio_routes_headless_cpu_interactions() -> Result<()> {
 
 #[test]
 fn undo_toolbar_uses_the_registered_command_availability() -> Result<()> {
-    let (editor, mut ui, _, _) = Editor::new(false)?;
+    let (editor, mut ui, _, _) = HeadlessEditor::new()?;
     let button = super::find(&ui, "undo")?;
     let action = ui.store.action_interner_mut().intern("editor.undo");
     let context = ui
@@ -1709,13 +1841,13 @@ fn undo_toolbar_uses_the_registered_command_availability() -> Result<()> {
             .dispatch(&mut ui.tree, ui.root, event, Default::default());
     }
     assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
-    assert_eq!(editor.workspace.document.history.undo_len(), 0);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 0);
     Ok(())
 }
 
 #[test]
 fn inspect_toolbar_revalidates_and_dispatches_the_command() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
     let button = find_label(&ui, ui.root, "Inspect UI").expect("Inspect UI button");
     let action = ui
         .store
@@ -1726,21 +1858,21 @@ fn inspect_toolbar_revalidates_and_dispatches_the_command() -> Result<()> {
         .commands_mut()
         .register(descriptor.clone().with_enablement(|_, _, _| false));
     click(&mut editor, SCENE, &mut ui, button);
-    assert!(editor.workspace.visual.is_none());
+    assert!(editor.app.workspace.visual.is_none());
 
     ui.tree.commands_mut().register(descriptor);
     click(&mut editor, SCENE, &mut ui, button);
-    assert!(editor.workspace.visual.is_some());
+    assert!(editor.app.workspace.visual.is_some());
     Ok(())
 }
 
 #[test]
 fn editor_command_menu_only_closes_after_preflight() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
-    ui.layout(SURFACE);
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
+    ui.layout(SURFACE, &mut editor.text);
     let file = find_label(&ui, ui.root, "File").expect("File trigger");
     click(&mut editor, SCENE, &mut ui, file);
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     let panel = ui
         .tree
         .surface_layers(ui.root)
@@ -1785,10 +1917,10 @@ fn editor_command_menu_only_closes_after_preflight() -> Result<()> {
 
 #[test]
 fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Result<()> {
-    let (mut editor, mut ui, _, mut preview) = Editor::new(false)?;
+    let (mut editor, mut ui, _, mut preview) = HeadlessEditor::new()?;
     let root = ui.root;
-    let outline = editor.workspace.hierarchy.outline;
-    let row = editor.workspace.hierarchy.row(&ui, 4).unwrap();
+    let outline = editor.app.workspace.hierarchy.outline;
+    let row = editor.app.workspace.hierarchy.row(&ui, 4).unwrap();
     assert!(ui.tree.set_focus_in(root, row));
     native_key(
         &mut editor,
@@ -1797,7 +1929,7 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
         None,
         Modifiers::default(),
     );
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     let popup = ui
         .tree
         .surface_layers(root)
@@ -1807,7 +1939,7 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
     let rename = find_label(&ui, popup, "Rename").unwrap();
     click(&mut editor, SCENE, &mut ui, rename);
     assert_eq!(super::get_str(&ui.store, "editor.rename_key"), Some("4"));
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
     native_key(
         &mut editor,
         &mut ui,
@@ -1815,10 +1947,10 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
         None,
         Modifiers::default(),
     );
-    ui.layout(SURFACE);
+    ui.layout(SURFACE, &mut editor.text);
 
-    let row = editor.workspace.hierarchy.row(&ui, 4).unwrap();
-    let destination = editor.workspace.hierarchy.row(&ui, 5).unwrap();
+    let row = editor.app.workspace.hierarchy.row(&ui, 4).unwrap();
+    let destination = editor.app.workspace.hierarchy.row(&ui, 5).unwrap();
     let from = center(&ui, row);
     let mut to = center(&ui, destination);
     to[1] += 10.0;
@@ -1837,7 +1969,7 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
             .to_string()
     };
     assert_eq!(parent(&ui), "1");
-    assert_eq!(editor.workspace.document.history.undo_len(), 1);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 1);
     native_key(
         &mut editor,
         &mut ui,
@@ -1846,9 +1978,10 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
         Modifiers::PRIMARY,
     );
     assert_eq!(parent(&ui), "2");
-    assert_eq!(editor.workspace.document.history.undo_len(), 0);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 0);
 
     let trigger = editor
+        .app
         .preview
         .inspector
         .editor_node(model::MESH, None)
@@ -1865,41 +1998,42 @@ fn editor_studio_context_menu_and_reparent_use_the_focused_model_entity() -> Res
             ..Modifiers::PRIMARY
         },
     );
-    assert!(editor.workspace.sync_preview_history(&mut ui)?);
+    assert!(editor.app.workspace.sync_preview_history(&mut ui)?);
     assert_eq!(parent(&ui), "1");
-    assert_eq!(editor.workspace.document.history.undo_len(), 1);
+    assert_eq!(editor.app.workspace.document.history.undo_len(), 1);
     assert_eq!(preview.tree.focused(), Some(trigger));
     Ok(())
 }
 
 #[test]
 fn editor_batch_delete_updates_the_tree_and_document() -> Result<()> {
-    let (mut editor, mut ui, _, _) = Editor::new(false)?;
+    let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
     editor
+        .app
         .workspace
         .delete(&mut ui, &["1".into(), "3".into(), "12".into()])?;
     let model = ui
         .widgets
-        .tree_model(editor.workspace.hierarchy.outline)
+        .tree_model(editor.app.workspace.hierarchy.outline)
         .unwrap();
     for removed in [1, 2, 3, 4, 5, 6, 7, 12, 13, 14] {
         assert!(model.row(&removed.to_string()).is_none());
-        assert!(!editor.workspace.document.targets.objects[removed].alive);
+        assert!(!editor.app.workspace.document.targets.objects[removed].alive);
     }
     for retained in [0, 8, 9, 10, 11, 15] {
         assert!(model.row(&retained.to_string()).is_some());
-        assert!(editor.workspace.document.targets.objects[retained].alive);
+        assert!(editor.app.workspace.document.targets.objects[retained].alive);
     }
-    assert!(editor.workspace.selected.is_empty());
+    assert!(editor.app.workspace.selected.is_empty());
     Ok(())
 }
 
 #[test]
 fn editor_log_console_filters_the_virtual_source() -> Result<()> {
-    let (mut editor, _, mut ui, _) = Editor::new(false)?;
-    editor.prepare_console(&mut ui);
-    ui.layout(SURFACE);
-    assert_eq!(editor.console.rows.axis.item_count(), LOG_COUNT);
+    let (mut editor, _, mut ui, _) = HeadlessEditor::new()?;
+    editor.app.prepare_console(&mut ui);
+    ui.layout(SURFACE, &mut editor.text);
+    assert_eq!(editor.app.console.rows.axis.item_count(), LOG_COUNT);
     let search = find(&ui, "search")?;
     click(&mut editor, CONSOLE, &mut ui, search);
     for key in ["M", "I", "S", "S", "I", "N", "G"] {
@@ -1912,15 +2046,15 @@ fn editor_log_console_filters_the_virtual_source() -> Result<()> {
             Modifiers::default(),
         );
     }
-    editor.prepare_console(&mut ui);
-    let results = editor.console.rows.axis.item_count();
+    editor.app.prepare_console(&mut ui);
+    let results = editor.app.console.rows.axis.item_count();
     assert!(results > 0 && results < LOG_COUNT);
-    assert!(editor.console.rows.pool.len() < 45);
+    assert!(editor.app.console.rows.pool.len() < 45);
 
     let errors = find_label(&ui, ui.root, "Show Errors").ok_or("LogConsole severity toggle")?;
     click(&mut editor, CONSOLE, &mut ui, errors);
-    editor.prepare_console(&mut ui);
-    assert_eq!(editor.console.rows.axis.item_count(), 0);
-    assert!(editor.console.rows.pool.is_empty());
+    editor.app.prepare_console(&mut ui);
+    assert_eq!(editor.app.console.rows.axis.item_count(), 0);
+    assert!(editor.app.console.rows.pool.is_empty());
     Ok(())
 }

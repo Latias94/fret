@@ -1,5 +1,5 @@
 [workspace]
-members = ["fret-bindgen", "fret-derive", "fret-fluent", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"]
+members = ["fret-bindgen", "fret-cli", "fret-derive", "fret-fluent", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"]
 resolver = "2"
 
 [workspace.package]

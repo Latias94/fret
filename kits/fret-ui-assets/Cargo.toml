@@ -9,6 +9,9 @@ description = "Embedded App, Studio, and icon registries for Fret."
 readme = "README.md"
 exclude = ["/tests/"]
 
+[features]
+registry-goldens = ["fret-test/golden"]
+
 [dependencies]
 fret-data.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -18,11 +21,17 @@ serde_json = "1"
 fret-data.workspace = true
 
 [dev-dependencies]
+fret-bindgen = { path = "../fret-bindgen" }
 fret-core = { path = "../../crates/fret-core" }
 fret-grid = { path = "../fret-grid" }
 fret-render = { path = "../../crates/fret-render" }
 fret-table = { path = "../fret-table" }
+fret-test = { workspace = true, features = ["widgets"] }
 fret-widgets = { path = "../../crates/fret-widgets" }
+swash = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+fret-a11y = { path = "../../crates/fret-a11y" }
 
 [lints]
 workspace = true

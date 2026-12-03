@@ -172,7 +172,8 @@ cargo test --manifest-path kits/Cargo.toml --workspace
 cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
 cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test
 cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens
+cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens
+cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 cargo run --manifest-path benches/fret-bench/Cargo.toml --release --features fret --bin fret
 cargo package --workspace --locked --no-verify --target-dir "$package_target_dir"
 python3 tools/check_package.py "$package_target_dir/package"

@@ -48,10 +48,13 @@ pub struct SurfaceEnvironment {
     pub scale: f32,
     pub color_scheme: Option<ColorScheme>,
     pub high_contrast: bool,
+    pub reduced_transparency: bool,
+    /// Accessible text size multiplier, independent of DPI and UI zoom.
+    pub font_scale: f32,
     pub breakpoints: Breakpoints,
 }
 
-pub(crate) const NAMES: [&str; 12] = [
+pub(crate) const NAMES: [&str; 14] = [
     "$env.vw",
     "$env.vh",
     "$env.bp",
@@ -64,6 +67,8 @@ pub(crate) const NAMES: [&str; 12] = [
     "$env.scale",
     "$env.color-scheme",
     "$env.high-contrast",
+    "$env.reduced-transparency",
+    "$env.font-scale",
 ];
 pub(crate) const METRIC_COUNT: usize = 10;
 
@@ -84,6 +89,8 @@ impl SurfaceEnvironment {
             scale,
             color_scheme: None,
             high_contrast: false,
+            reduced_transparency: false,
+            font_scale: 1.0,
             breakpoints: Breakpoints::default(),
         }
     }
@@ -96,6 +103,17 @@ impl SurfaceEnvironment {
     #[must_use]
     pub fn with_breakpoints(mut self, breakpoints: Breakpoints) -> Self {
         self.breakpoints = breakpoints;
+        self
+    }
+
+    /// Applies a text size multiplier to this environment's initial root font size.
+    #[must_use]
+    pub fn with_font_scale(mut self, scale: f32) -> Self {
+        let root_font_size = self.viewport.root_font_size * scale;
+        if scale.is_finite() && scale > 0.0 && root_font_size.is_finite() && root_font_size > 0.0 {
+            self.font_scale = scale;
+            self.viewport.root_font_size = root_font_size;
+        }
         self
     }
 
@@ -119,12 +137,17 @@ impl SurfaceEnvironment {
         ]
     }
 
-    pub(crate) fn preferences(self) -> [UiValue; 2] {
+    pub(crate) fn preferences(self) -> [UiValue; 4] {
         let scheme = match self.color_scheme {
             Some(ColorScheme::Light) => UiValue::Str(Arc::clone(&COLOR_SCHEMES[0])),
             Some(ColorScheme::Dark) => UiValue::Str(Arc::clone(&COLOR_SCHEMES[1])),
             None => UiValue::Null,
         };
-        [scheme, UiValue::Bool(self.high_contrast)]
+        [
+            scheme,
+            UiValue::Bool(self.high_contrast),
+            UiValue::Bool(self.reduced_transparency),
+            UiValue::F64(f64::from(self.font_scale)),
+        ]
     }
 }

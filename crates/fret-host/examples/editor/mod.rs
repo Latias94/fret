@@ -25,6 +25,7 @@ use fret_core::{
 use fret_data::asset::{
     AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint,
 };
+use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{EnvironmentScope, MountOptions, MountedBlueprint};
 use fret_data::{DataStore, UiBlueprint};
 use fret_host::dock::{CloseDecision, ClosePlan, HostWindowId, SurfaceId};
@@ -106,6 +107,7 @@ impl Workspace {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
+        text: &mut TextLayoutCache,
     ) -> Result<Vec<HostCommand>> {
         let mut commands = Vec::new();
         if self.sync_preview_history(ui)? {
@@ -146,7 +148,7 @@ impl Workspace {
                 match action {
                     InspectorAction::BatchApplied(_) => self.scene_dirty = true,
                     InspectorAction::Forward(action) => {
-                        self.scene_action(ui, action, clipboard, &mut commands)?;
+                        self.scene_action(ui, action, clipboard, text, &mut commands)?;
                     }
                     _ => {}
                 }
@@ -156,7 +158,7 @@ impl Workspace {
                 break;
             }
             for action in actions {
-                self.scene_action(ui, action, clipboard, &mut commands)?;
+                self.scene_action(ui, action, clipboard, text, &mut commands)?;
             }
         }
         self.update_history_label(ui);
@@ -175,9 +177,10 @@ impl Workspace {
         ui: &mut HostedSurface,
         action: UiAction,
         clipboard: &mut ClipboardService,
+        text: &mut TextLayoutCache,
         commands: &mut Vec<HostCommand>,
     ) -> Result<()> {
-        if self.visual_action(ui, &action) {
+        if self.visual_action(ui, &action, text) {
             return Ok(());
         }
         if let Some(direction) = HistoryDirection::from_action(&ui.store, &action) {
@@ -481,7 +484,12 @@ impl Workspace {
         Ok(())
     }
 
-    fn visual_action(&mut self, ui: &mut HostedSurface, action: &UiAction) -> bool {
+    fn visual_action(
+        &mut self,
+        ui: &mut HostedSurface,
+        action: &UiAction,
+        text: &mut TextLayoutCache,
+    ) -> bool {
         let toggle = matches!(action, UiAction::Trigger { action, .. }
             if ui.store.action_interner().resolve(*action) == Some("editor.visual_inspector"));
         if toggle && self.visual.is_none() {
@@ -512,12 +520,9 @@ impl Workspace {
             && let Some(panel) = self.visual.take()
         {
             ui.tree.set_observer(None);
-            if let Err(error) = panel.close(
-                &mut ui.tree,
-                &mut ui.store,
-                &mut [&mut self.mount],
-                &mut ui.text,
-            ) {
+            if let Err(error) =
+                panel.close(&mut ui.tree, &mut ui.store, &mut [&mut self.mount], text)
+            {
                 eprintln!("Visual Inspector: {error}");
             }
         }
@@ -569,23 +574,6 @@ impl Workspace {
                 format!("Undo ({count})"),
             ),
         }
-    }
-
-    fn prepare(&mut self, ui: &mut HostedSurface, screen: UiSurface) -> bool {
-        self.update_snap(ui);
-        self.update_history_label(ui);
-        self.studio.refresh_toolbar(ui);
-        self.visual.as_mut().is_some_and(|panel| {
-            ui.layout(screen);
-            panel.set_stats(
-                &mut ui.store,
-                panel.frame_stats(),
-                ui.frame_stats.batch_breaks,
-            );
-            panel
-                .sync(&mut ui.tree, &mut ui.store)
-                .expect("embedded inspector bindings")
-        })
     }
 
     fn draw_scene(
@@ -654,9 +642,10 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(interactive: bool) -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
+    fn new(
+        text: &mut TextLayoutCache,
+    ) -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
         let (blueprint, skin) = load_editor_sources()?;
-        let font = Blob::new(Arc::new(ttf_noto_sans::REGULAR));
 
         let document = Document::default();
         let selected = vec![TargetId(0)];
@@ -686,13 +675,8 @@ impl Editor {
             let _ = store.set(path, UiValue::Texture(id));
         }
         set_label(&mut store, "editor.undo_label", "Undo");
-        let (mut primary, mut mount) = mount_surface(
-            blueprint.clone(),
-            "EditorWorkspace",
-            store,
-            font.clone(),
-            interactive,
-        )?;
+        let (mut primary, mut mount) =
+            mount_surface(blueprint.clone(), "EditorWorkspace", store, text)?;
         let viewport = find(&primary, "viewport")?;
         primary
             .tree
@@ -715,10 +699,11 @@ impl Editor {
         inspector.set_color_swatch_action(&mut primary.store, Some("editor.color_show"));
         let studio = Studio::new(&mut primary, &mount, &inspector, &document)?;
         primary.flush_with_mount_deltas(
+            text,
             std::iter::once(&mut mount).chain(inspector.skin_mount()),
             |_, _, _, _| {},
         )?;
-        primary.layout(screen(SIZE));
+        primary.layout(screen(SIZE), text);
         let outline = find(&primary, "outline")?;
         let panel = find(&primary, "rows")?;
         debug_assert!(
@@ -733,8 +718,8 @@ impl Editor {
             "editor.hierarchy",
             Hierarchy::model_rows(&document.targets.objects),
         );
-        primary.flush_with_mount_deltas([&mut mount], |_, _, _, _| {})?;
-        primary.layout(screen(SIZE));
+        primary.flush_with_mount_deltas(text, [&mut mount], |_, _, _, _| {})?;
+        primary.layout(screen(SIZE), text);
         let hierarchy = Hierarchy::new(&primary, outline, panel, fixed_nodes)?;
         let workspace = Workspace {
             mount,
@@ -764,13 +749,8 @@ impl Editor {
         set_label(&mut store, "editor.log_count", "100000 entries");
         set_label(&mut store, "editor.row_mode", "Uniform rows");
         set_label(&mut store, "editor.window_action", "Tear Out");
-        let (mut console_ui, console_mount) = mount_surface(
-            blueprint.clone(),
-            "EditorConsole",
-            store,
-            font.clone(),
-            interactive,
-        )?;
+        let (mut console_ui, console_mount) =
+            mount_surface(blueprint.clone(), "EditorConsole", store, text)?;
         let dock_grip = find(&console_ui, "console_window")?;
         console_ui.set_dock_drag_handle(dock_grip, CONSOLE);
         let console = Console::new(
@@ -778,9 +758,8 @@ impl Editor {
             &console_mount,
             find(&console_ui, "console_list")?,
         )?;
-        console_ui.layout(screen(SIZE));
-        let (preview, preview_ui) =
-            Preview::new(blueprint, skin, font, &workspace.document, interactive)?;
+        console_ui.layout(screen(SIZE), text);
+        let (preview, preview_ui) = Preview::new(blueprint, skin, &workspace.document, text)?;
 
         Ok((
             Self {
@@ -829,6 +808,30 @@ impl Editor {
             }
         }
         commands
+    }
+
+    fn prepare_scene(
+        &mut self,
+        ui: &mut HostedSurface,
+        input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
+    ) -> bool {
+        self.workspace.update_snap(ui);
+        self.workspace.update_history_label(ui);
+        self.workspace.studio.refresh_toolbar(ui);
+        if self.workspace.visual.is_some() {
+            ui.layout_with_app(SCENE, input, text, self);
+        }
+        self.workspace.visual.as_mut().is_some_and(|panel| {
+            panel.set_stats(
+                &mut ui.store,
+                panel.frame_stats(),
+                ui.frame_stats.batch_breaks,
+            );
+            panel
+                .sync(&mut ui.tree, &mut ui.store)
+                .expect("embedded inspector bindings")
+        })
     }
 
     fn prepare_console(&mut self, ui: &mut HostedSurface) {
@@ -976,8 +979,8 @@ impl HostApp for Editor {
         ui: &mut HostedSurface,
         gpu: &mut SharedGpuContext,
         encoder: &mut wgpu::CommandEncoder,
-        screen: UiSurface,
-        _dt: f32,
+        input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
     ) -> fret_host::FrameRequests {
         if id == SCENE {
             let replayed = self
@@ -987,7 +990,7 @@ impl HostApp for Editor {
                     eprintln!("editor history: {error}");
                     false
                 });
-            let redraw = self.workspace.prepare(ui, screen);
+            let redraw = self.prepare_scene(ui, input, text);
             self.workspace
                 .draw_scene(ui, &gpu.device, &gpu.queue, &mut gpu.renderer, encoder);
             return fret_host::FrameRequests {
@@ -1052,11 +1055,12 @@ impl HostApp for Editor {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
+        text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         match id {
             SCENE => self
                 .workspace
-                .actions(ui, event, response, clipboard)
+                .actions(ui, event, response, clipboard, text)
                 .unwrap_or_else(|error| {
                     eprintln!("editor action: {error}");
                     Vec::new()
@@ -1197,12 +1201,27 @@ fn load_editor_sources() -> Result<(UiBlueprint, UiBlueprint)> {
     Ok((load("editor.fret")?, load("inspector.fret")?))
 }
 
+fn editor_fonts(interactive: bool) -> TextLayoutCache {
+    #[cfg(feature = "system-fonts")]
+    let mut text = if interactive {
+        TextLayoutCache::with_system_fonts()
+    } else {
+        TextLayoutCache::new()
+    };
+    #[cfg(not(feature = "system-fonts"))]
+    let mut text = {
+        let _ = interactive;
+        TextLayoutCache::new()
+    };
+    text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
+    text
+}
+
 fn mount_surface(
     blueprint: UiBlueprint,
     template: &str,
     mut store: DataStore,
-    font: Blob<u8>,
-    interactive: bool,
+    text: &mut TextLayoutCache,
 ) -> Result<(HostedSurface, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let tags = [WIDGET_TAGS, &[fret_grid::DATA_GRID_TAG]].concat();
@@ -1216,15 +1235,7 @@ fn mount_surface(
         },
     )?;
     let mut ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
-    if !interactive {
-        ui.text = TextLayoutCache::new();
-    }
-    #[cfg(all(feature = "bundled-fonts", feature = "system-fonts"))]
-    if interactive {
-        ui.text = TextLayoutCache::with_system_fonts();
-    }
-    ui.text.register_font_blob(font);
-    ui.flush_with_mount_deltas([&mut mount], |_, _, _, _| {})?;
+    ui.flush_with_mount_deltas(text, [&mut mount], |_, _, _, _| {})?;
     Ok((ui, mount))
 }
 
@@ -1322,11 +1333,13 @@ pub(super) fn run() -> Result<()> {
                 .into(),
         );
     }
-    let (mut editor, primary, console, preview) = Editor::new(!headless)?;
     if headless {
-        return headless::run(editor, primary, console, preview, enforce, dump_dir);
+        return headless::run(enforce, dump_dir);
     }
+    let mut text = editor_fonts(true);
+    let (mut editor, primary, console, preview) = Editor::new(&mut text)?;
     let mut host = HostSession::new(config("Fret Editor", SIZE), primary);
+    *host.text_cache_mut() = text;
     if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
         return Err("could not register the Console tab".into());
     }

@@ -690,6 +690,8 @@ impl DataStore {
             if !preferences && let Some(last) = published.last {
                 environment.color_scheme = last.color_scheme;
                 environment.high_contrast = last.high_contrast;
+                environment.reduced_transparency = last.reduced_transparency;
+                environment.font_scale = last.font_scale;
                 environment.breakpoints = last.breakpoints;
             }
             if published.metrics_published

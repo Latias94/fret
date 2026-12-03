@@ -1,0 +1,4 @@
+template Main {
+    text (t)"a"
+    text (t)"title"
+}

@@ -1,24 +1,32 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::fs;
-    use std::io::Write;
-    use std::path::Path;
-    use std::sync::mpsc::{self, Receiver};
-    use std::time::{Duration, Instant};
+    #[cfg(feature = "hot-reload")]
+    use std::{
+        fs,
+        io::Write,
+        path::Path,
+        sync::mpsc::{self, Receiver},
+        time::{Duration, Instant},
+    };
 
-    use fret_core::{InputEvent, NodeKind, NodeStyle, UiTree, layout::ViewportMetrics};
+    use fret_core::{
+        InputEvent, NodeKind, NodeStyle, UiTree, layout::ViewportMetrics, text::TextLayoutCache,
+    };
     use fret_data::DataStore;
     use fret_data::asset::{
         AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, MemoryAssetProvider,
         load_blueprint,
     };
     use fret_data::{frame::SurfaceFrameInput, patch::mount_blueprint};
+    #[cfg(feature = "hot-reload")]
+    use fret_host::hot_reload::FsAssetProvider;
     use fret_host::{
-        hot_reload::{FsAssetProvider, LiveBlueprint, ReloadError, ReloadOutcome},
+        hot_reload::{LiveBlueprint, ReloadError, ReloadOutcome},
         session::HostedSurface,
     };
     use fret_render::DrawCmd;
 
+    #[cfg(feature = "hot-reload")]
     fn watched(root: &Path) -> (FsAssetProvider, Receiver<()>) {
         let (send, wake) = mpsc::channel();
         let assets = FsAssetProvider::with_wakeup(root, move || {
@@ -28,6 +36,7 @@ mod native {
         (assets, wake)
     }
 
+    #[cfg(feature = "hot-reload")]
     fn wait_for(assets: &mut FsAssetProvider, wake: &Receiver<()>, uris: &[&str]) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut pending = uris.to_vec();
@@ -48,6 +57,7 @@ mod native {
         }
     }
 
+    #[cfg(feature = "hot-reload")]
     fn ready_bytes(assets: &mut FsAssetProvider, uri: &str, expected: &[u8]) -> u64 {
         let status = assets.fetch(uri);
         let AssetStatus::Ready { bytes, rev } = status else {
@@ -108,6 +118,7 @@ mod native {
         );
     }
 
+    #[cfg(feature = "hot-reload")]
     #[test]
     fn recursive_watcher_recovers_a_missing_transitive_import_and_tracks_atomic_saves() {
         let dir = tempfile::tempdir().unwrap();
@@ -153,6 +164,7 @@ mod native {
         assert_eq!(assets.revision(colors), Some(missing_rev + 4));
     }
 
+    #[cfg(feature = "hot-reload")]
     #[test]
     fn released_assets_leave_the_snapshot_cache_and_can_be_fetched_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -243,9 +255,10 @@ template Main {
         let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
         tree.append_child(surface, main).unwrap();
         let mut ui = HostedSurface::new(tree, store, Default::default(), surface);
-        assert!(ui.text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        let mut text = TextLayoutCache::new();
+        assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
         let input = SurfaceFrameInput::new(surface, ViewportMetrics::new([500.0, 240.0]), 1.0, 0.0);
-        ui.step(input, [&mut mount]).unwrap();
+        ui.step(input, &mut text, [&mut mount]).unwrap();
         assert!(ui.tree.set_focus_in(surface, editor));
         let _ = ui.tree.dispatch(
             surface,
@@ -255,7 +268,7 @@ template Main {
             },
             Default::default(),
         );
-        ui.step(input, [&mut mount]).unwrap();
+        ui.step(input, &mut text, [&mut mount]).unwrap();
         let draft = ui.tree.text_edit(editor).unwrap().draft().to_owned();
         assert!(draft.contains("未保存"));
         let marked = ui.tree.marked_range_utf16(editor).unwrap();
@@ -340,7 +353,7 @@ template Main {
             assert!(live.watches(&original));
             diagnostics.push(diagnostic.clone());
 
-            assert!(ui.step(input, [&mut mount]).unwrap().repainted);
+            assert!(ui.step(input, &mut text, [&mut mount]).unwrap().repainted);
             let layer = ui.tree.surface_layers(surface).next().unwrap();
             assert_eq!(*banner.get_or_insert(layer.root), layer.root);
             let NodeKind::Text(text) = ui.tree.kind(layer.root).unwrap() else {
@@ -378,7 +391,7 @@ template Main {
             .unwrap(),
             ReloadOutcome::Applied,
         );
-        assert!(ui.step(input, [&mut mount]).unwrap().repainted);
+        assert!(ui.step(input, &mut text, [&mut mount]).unwrap().repainted);
         assert!(ui.tree.surface_layers(surface).next().is_none());
         assert!(live.banner_diagnostic().is_none());
         assert!(!live.watches(&original));
@@ -403,6 +416,7 @@ template Main {
         }
     }
 
+    #[cfg(feature = "hot-reload")]
     #[test]
     fn atlas_font_and_shader_share_the_revision_contract() {
         let dir = tempfile::tempdir().unwrap();
@@ -420,7 +434,7 @@ template Main {
         ));
     }
 
-    #[cfg(windows)]
+    #[cfg(all(feature = "hot-reload", windows))]
     #[test]
     fn nested_package_asset_reloads_under_a_verbatim_windows_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -439,7 +453,7 @@ template Main {
         assert_eq!(ready_bytes(&mut assets, uri, b"updated!"), rev + 1);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "hot-reload", target_os = "macos"))]
     #[test]
     fn kqueue_refreshes_sibling_assets_from_one_directory_event() {
         use std::cell::Cell;
@@ -498,7 +512,7 @@ template Main {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "hot-reload", target_os = "macos"))]
     #[test]
     fn kqueue_renews_the_resolved_watch_for_a_replaced_symlink_target() {
         use std::os::unix::fs::symlink;

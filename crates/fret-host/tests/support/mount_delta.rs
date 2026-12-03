@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::layout::{Length, ViewportMetrics};
 use fret_core::paint::{PaintOverlay, PaintOverlayContext};
+use fret_core::text::TextLayoutCache;
 use fret_core::{InputEvent, NodeId, PointerId, UiTree};
 use fret_data::asset::{AssetBytes, AssetUri, MemoryAssetProvider};
 use fret_data::frame::SurfaceFrameInput;
@@ -112,15 +113,16 @@ fn fixture(blueprint: UiBlueprint) -> (HostedSurface, MountedBlueprint, SurfaceF
 #[test]
 fn hosted_surface_dispatches_tracked_mounts_before_layout_and_overlay() {
     let (mut ui, mut mount, input, panel) = fixture(parse_blueprint(SOURCE).unwrap());
+    let mut text = TextLayoutCache::new();
     let mut panels = Panels::default();
-    ui.flush_with_mount_deltas([&mut mount], panels.receive())
+    ui.flush_with_mount_deltas(&mut text, [&mut mount], panels.receive())
         .unwrap();
     assert_eq!(panels.heights.get(&panel), Some(&12));
     assert_eq!(mount.take_delta(&mut ui.store), MountDelta::default());
 
     let height = ui.store.key::<i64>("height");
     assert!(ui.store.set_typed(height, 24));
-    ui.step_with_mount_deltas(input, [&mut mount], panels.receive())
+    ui.step_with_mount_deltas(input, &mut text, [&mut mount], panels.receive())
         .unwrap();
     assert_eq!(panels.heights.get(&panel), Some(&24));
     assert_eq!(ui.tree.bounds(panel).unwrap().height, 24.0);
@@ -131,15 +133,21 @@ fn hosted_surface_dispatches_tracked_mounts_before_layout_and_overlay() {
     };
     assert!(ui.store.set_typed(height, 32));
     assert!(
-        ui.step_with_overlay_and_mount_deltas(input, [&mut mount], &mut overlay, panels.receive())
-            .unwrap()
-            .repainted
+        ui.step_with_overlay_and_mount_deltas(
+            input,
+            &mut text,
+            [&mut mount],
+            &mut overlay,
+            panels.receive(),
+        )
+        .unwrap()
+        .repainted
     );
     assert_eq!(overlay.painted_height, Some(32.0));
 
     let visible = ui.store.key::<bool>("visible");
     assert!(ui.store.set_typed(visible, false));
-    ui.step_with_mount_deltas(input, [&mut mount], panels.receive())
+    ui.step_with_mount_deltas(input, &mut text, [&mut mount], panels.receive())
         .unwrap();
     assert!(panels.heights.is_empty());
     assert!(ui.tree.kind(panel).is_none());
@@ -181,6 +189,7 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
     let uri = AssetUri::new("panel.fret").unwrap();
     let mut live = LiveBlueprint::new(uri.clone(), &blueprint);
     let (mut ui, mount, input, panel) = fixture(blueprint);
+    let mut text = TextLayoutCache::new();
     let mut app = PanelApp {
         mount,
         panels: Panels::default(),
@@ -191,7 +200,7 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
         point: [4.0, 4.0],
         delta: [0.0, 0.0],
     };
-    ui.prepare_input_layout(SURFACE, &pointer_move, input, &mut app)
+    ui.prepare_input_layout(SURFACE, &pointer_move, input, &mut text, &mut app)
         .unwrap();
     assert_eq!(ui.tree.bounds(panel).unwrap().height, 12.0);
 
@@ -214,13 +223,15 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
         .unwrap(),
         ReloadOutcome::Applied
     );
-    ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    ui.step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&36));
     assert_eq!(ui.tree.bounds(panel).unwrap().height, 36.0);
 
     let final_delta = app.mount.unmount(&mut ui.tree, &mut ui.store);
     assert_eq!(final_delta.removed, [panel]);
-    ui.flush_mounts_with_app(SURFACE, &mut app).unwrap();
+    ui.flush_mounts_with_app(SURFACE, &mut text, &mut app)
+        .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&36));
     app.panels.receive()(&mut ui.tree, &ui.store, &app.mount, &final_delta);
     assert!(app.panels.heights.is_empty());
@@ -229,29 +240,31 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
 #[test]
 fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
     let (mut ui, mount, _, panel) = fixture(parse_blueprint(SOURCE).unwrap());
+    let mut text = TextLayoutCache::new();
     let mut app = PanelApp {
         mount,
         panels: Panels::default(),
         final_delta: None,
     };
-    ui.flush_mounts_with_app(SURFACE, &mut app).unwrap();
+    ui.flush_mounts_with_app(SURFACE, &mut text, &mut app)
+        .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&12));
 
     let mut surfaces = HashMap::from([(SURFACE, (ui, KeepLifecycle::Keep))]);
     let mut clipboard = Default::default();
     for lifecycle in [KeepLifecycle::Keep, KeepLifecycle::Release] {
         surfaces.get_mut(&SURFACE).unwrap().1 = lifecycle;
-        suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE);
+        suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE, &mut text);
         assert!(app.final_delta.is_none());
         assert_eq!(app.panels.heights.get(&panel), Some(&12));
     }
 
     surfaces.get_mut(&SURFACE).unwrap().1 = KeepLifecycle::Destroy;
-    suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE);
+    suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE, &mut text);
     assert!(!surfaces.contains_key(&SURFACE));
     assert!(app.panels.heights.is_empty());
     assert_eq!(app.final_delta.as_ref().unwrap().removed, [panel]);
-    suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE);
+    suspend_surface(&mut app, &mut clipboard, &mut surfaces, SURFACE, &mut text);
 }
 
 #[test]
@@ -304,10 +317,15 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         tree.append_child(parent.host_slot("sibling").unwrap(), sibling.root())
             .unwrap();
         let mut ui = HostedSurface::new(tree, store, Default::default(), parent.root());
+        let mut text = TextLayoutCache::new();
         let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([96.0, 80.0]), 1.0, 0.0);
         let mut panels = Panels::default();
-        ui.flush_with_mount_deltas([&mut parent, &mut child, &mut sibling], panels.receive())
-            .unwrap();
+        ui.flush_with_mount_deltas(
+            &mut text,
+            [&mut parent, &mut child, &mut sibling],
+            panels.receive(),
+        )
+        .unwrap();
         assert_eq!(panels.heights.get(&child_panel), Some(&12));
         assert_eq!(panels.heights.get(&sibling_panel), Some(&12));
         assert_eq!(ui.widgets.kind(child_toggle), Some(WidgetKind::Toggle));
@@ -319,7 +337,7 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         } else {
             [&mut parent, &mut child, &mut sibling]
         };
-        ui.step_with_mount_deltas(input, mounts, panels.receive())
+        ui.step_with_mount_deltas(input, &mut text, mounts, panels.receive())
             .unwrap();
         assert_eq!(child.root(), NodeId::default());
         assert!(ui.tree.kind(child_panel).is_none());
@@ -329,9 +347,13 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         assert_eq!(panels.heights.get(&sibling_panel), Some(&24));
         assert_eq!(ui.tree.bounds(sibling_panel).unwrap().height, 24.0);
 
-        ui.flush_with_mount_deltas([&mut parent, &mut child, &mut sibling], |_, _, _, delta| {
-            panic!("unexpected delta after retirement: {delta:?}");
-        })
+        ui.flush_with_mount_deltas(
+            &mut text,
+            [&mut parent, &mut child, &mut sibling],
+            |_, _, _, delta| {
+                panic!("unexpected delta after retirement: {delta:?}");
+            },
+        )
         .unwrap();
     }
 }

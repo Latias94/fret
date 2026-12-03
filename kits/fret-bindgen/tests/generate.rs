@@ -1,4 +1,4 @@
-use std::{path::Path, process::Command, sync::Arc};
+use std::sync::Arc;
 
 use fret_bindgen::{Error, Generated, Options, generate, generate_with_provider};
 use fret_core::{ChangeSource, UiAction, UiTree, layout::Length};
@@ -34,36 +34,19 @@ fn fixture_options() -> Options {
 }
 
 #[test]
-fn output_matches_compiled_fixture_and_cli() {
+fn output_matches_compiled_fixture() {
     let blueprint = parse_blueprint(SOURCE).unwrap();
     let result = generate(&blueprint, &fixture_options()).unwrap();
     assert_eq!(result.code, GENERATED);
     assert!(result.dependencies.is_empty());
-
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hud.fret");
-    let output = Command::new(env!("CARGO_BIN_EXE_fret-bindgen"))
-        .args([
-            "--module",
-            "bindings",
-            "--path-type",
-            "player.level=crate::Level",
-            "--action-name",
-            "hud.cast=cast_spell",
-        ])
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, GENERATED.as_bytes());
 }
 
 #[test]
 fn compositing_bindings_are_typed_paths_and_render_slots_are_not_host_slots() {
-    let blueprint = parse_blueprint(include_str!("fixtures/check/w2a_compositing.fret")).unwrap();
+    let blueprint = parse_blueprint(include_str!(
+        "../../fret-cli/tests/fixtures/check/w2a_compositing.fret"
+    ))
+    .unwrap();
     let result = generate(&blueprint, &Options::default()).unwrap();
     for (field, ty, path) in [
         ("graphics_slot", "::core::primitive::i64", "graphics.slot"),
@@ -95,72 +78,6 @@ fn compositing_bindings_are_typed_paths_and_render_slots_are_not_host_slots() {
     assert!(result.code.contains("OVERLAY: &str = \"overlay\""));
     assert!(!result.code.contains("4294967295"));
     assert!(!result.code.contains("EXTERNAL: &str"));
-}
-
-#[test]
-fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let root = fixtures.join("project");
-    let mut package = std::ffi::OsString::from("@kit=");
-    package.push(&fixtures);
-    let run = |entry: &str, map_package: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fret-bindgen"));
-        command.arg("--root").arg(&root);
-        if map_package {
-            command.arg("--package").arg(&package);
-        }
-        command
-            .args(["ui/main.fret", "--entry", entry, "--module", "project_ui"])
-            .output()
-            .unwrap()
-    };
-
-    let output = run("Main", true);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let code = String::from_utf8(output.stdout).unwrap();
-    assert!(code.contains("pub mod project_ui {"));
-    for source_name in [
-        "Main",
-        "hud::Hud",
-        "hud::night",
-        "project",
-        "hud_tools",
-        "footer",
-        "host.message",
-        "@kit/project/shared.fret",
-        "@kit/hud.fret",
-        "@kit/fx/glow.wgsl",
-    ] {
-        assert!(
-            code.contains(&format!("{source_name:?}")),
-            "missing {source_name}"
-        );
-    }
-    for source_name in [
-        "Other",
-        "unrelated.path",
-        "unrelated_slot",
-        "ui/unrelated.wgsl",
-    ] {
-        assert!(
-            !code.contains(&format!("{source_name:?}")),
-            "unexpected {source_name}"
-        );
-    }
-
-    let missing = run("Main", false);
-    assert!(!missing.status.success());
-    assert!(
-        String::from_utf8_lossy(&missing.stderr)
-            .contains("no directory mapped for package \"@kit\"")
-    );
-    let unknown = run("Missing", true);
-    assert!(!unknown.status.success());
-    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown template `Missing`"));
 }
 
 #[test]
@@ -422,7 +339,8 @@ fn invalid_contracts_keep_source_spans() {
         matches!(generate(&blueprint, &Options::default()), Err(Error::Blueprint(error))
         if error.span == blueprint.declarations[0].arg(1).unwrap().span)
     );
-    let blueprint = parse_blueprint(r#"template Entry { toggle bind:value="{a + b}"; }"#).unwrap();
+    let blueprint =
+        parse_blueprint(r#"template Entry { text_input bind:value="{a + b}"; }"#).unwrap();
     assert!(
         matches!(generate(&blueprint, &Options::default()), Err(Error::Blueprint(error))
         if error.message == "expected a path or a literal vector channel"

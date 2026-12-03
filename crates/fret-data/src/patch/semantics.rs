@@ -3,7 +3,8 @@ use std::cell::LazyCell;
 use fret_core::{
     NodeId, RemovalCursor, UiTree,
     semantics::{
-        LiveRegion, Orientation, SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole,
+        AriaCurrent, LiveRegion, Orientation, SemanticsFlags, SemanticsNode, SemanticsNumeric,
+        SemanticsProperties, SemanticsRole, SortDirection,
     },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -28,11 +29,19 @@ pub(super) enum SemanticProperty {
     Secret,
     LabelledBy,
     DescribedBy,
+    ValueText,
+    ErrorMessage,
+    Required,
+    Busy,
+    Sort,
+    KeyShortcuts,
+    Current,
 }
 
 impl SemanticProperty {
-    pub(super) const RELATIONS: [Self; 2] = [Self::LabelledBy, Self::DescribedBy];
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const RELATIONS: [Self; 3] =
+        [Self::LabelledBy, Self::DescribedBy, Self::ErrorMessage];
+    pub(super) const ALL: [Self; 19] = [
         Self::Role,
         Self::Label,
         Self::Invalid,
@@ -45,6 +54,13 @@ impl SemanticProperty {
         Self::Secret,
         Self::LabelledBy,
         Self::DescribedBy,
+        Self::ValueText,
+        Self::ErrorMessage,
+        Self::Required,
+        Self::Busy,
+        Self::Sort,
+        Self::KeyShortcuts,
+        Self::Current,
     ];
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
@@ -65,6 +81,13 @@ impl SemanticProperty {
             Self::Secret => "secret",
             Self::LabelledBy => "labelled-by",
             Self::DescribedBy => "described-by",
+            Self::ValueText => "aria-valuetext",
+            Self::ErrorMessage => "aria-errormessage",
+            Self::Required => "aria-required",
+            Self::Busy => "aria-busy",
+            Self::Sort => "aria-sort",
+            Self::KeyShortcuts => "aria-keyshortcuts",
+            Self::Current => "aria-current",
         }
     }
 }
@@ -191,6 +214,9 @@ pub(super) fn apply(
         return 0;
     }
     let defaults = LazyCell::new(|| defaults.map_or_else(SemanticsNode::default, |make| make()));
+    let empty_properties = SemanticsProperties::default();
+    let defaults_properties =
+        LazyCell::new(|| defaults.properties.as_deref().unwrap_or(&empty_properties));
     let mut patched = 0;
     if fields.contains(&SemanticProperty::Placeholder) {
         let hint = changes
@@ -299,15 +325,76 @@ pub(super) fn apply(
                 };
                 update(slot, relation)
             }
+            SemanticProperty::ValueText => update(
+                &mut node.properties_mut().valuetext,
+                value
+                    .and_then(UiValue::as_str)
+                    .map(SmolStr::new)
+                    .or_else(|| defaults_properties.valuetext.clone()),
+            ),
+            SemanticProperty::ErrorMessage => update(
+                &mut node.properties_mut().error_message,
+                match value {
+                    None | Some(UiValue::Null) => defaults_properties.error_message,
+                    _ => links.and_then(|links| links.resolve(tree, id, value)),
+                },
+            ),
+            SemanticProperty::Required => update(
+                &mut node.properties_mut().required,
+                value
+                    .and_then(UiValue::as_bool)
+                    .or(defaults_properties.required),
+            ),
+            SemanticProperty::Busy => update(
+                &mut node.properties_mut().busy,
+                value
+                    .and_then(UiValue::as_bool)
+                    .or(defaults_properties.busy),
+            ),
+            SemanticProperty::Sort => update(
+                &mut node.properties_mut().sort_direction,
+                match value.and_then(UiValue::as_str) {
+                    Some("none") => Some(SortDirection::None),
+                    Some("ascending") => Some(SortDirection::Ascending),
+                    Some("descending") => Some(SortDirection::Descending),
+                    Some("other") => Some(SortDirection::Other),
+                    _ => defaults_properties.sort_direction,
+                },
+            ),
+            SemanticProperty::KeyShortcuts => update(
+                &mut node.properties_mut().keyshortcuts,
+                value
+                    .and_then(UiValue::as_str)
+                    .map(SmolStr::new)
+                    .or_else(|| defaults_properties.keyshortcuts.clone()),
+            ),
+            SemanticProperty::Current => update(
+                &mut node.properties_mut().current,
+                value.and_then(current).or(defaults_properties.current),
+            ),
         };
         semantics_changed += usize::from(changed);
     }
     if semantics_changed != 0 {
+        node.properties = node.properties.filter(|props| **props != empty_properties);
         let _ = tree
             .node_mut(id)
             .and_then(|mut target| target.set_semantics(Some(node)));
     }
     patched + semantics_changed
+}
+
+fn current(value: &UiValue) -> Option<AriaCurrent> {
+    Some(match (value.as_bool(), value.as_str()) {
+        (Some(false), _) | (_, Some("false")) => AriaCurrent::False,
+        (Some(true), _) | (_, Some("true")) => AriaCurrent::True,
+        (_, Some("page")) => AriaCurrent::Page,
+        (_, Some("step")) => AriaCurrent::Step,
+        (_, Some("location")) => AriaCurrent::Location,
+        (_, Some("date")) => AriaCurrent::Date,
+        (_, Some("time")) => AriaCurrent::Time,
+        _ => return None,
+    })
 }
 
 fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {

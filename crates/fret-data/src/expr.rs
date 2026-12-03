@@ -116,6 +116,18 @@ pub struct LocalizeArgs {
     context: Option<SmolStr>,
     has_plural: bool,
 }
+
+/// Static metadata for a translation lookup in a compiled expression.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalizationCall<'a> {
+    pub key: &'a str,
+    pub attr: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub names: &'a [SmolStr],
+    pub has_context: bool,
+    pub has_plural: bool,
+}
+
 impl LocalizeArgs {
     fn split(&self) -> (&[ExprOp], Option<&ExprOp>) {
         let count = self.program.names.len() + usize::from(self.has_plural);
@@ -300,6 +312,36 @@ impl CompiledExpr {
                 }),
                 Nested(expr) => expr.collect_path_accesses(accesses),
                 _ => {}
+            }
+        }
+    }
+
+    /// Visits every translation lookup, including conditional branches, arguments, and fallbacks.
+    pub fn visit_localizations<'a>(&'a self, mut visit: impl FnMut(LocalizationCall<'a>)) {
+        self.walk_localizations(&mut visit);
+    }
+
+    fn walk_localizations<'a>(&'a self, visit: &mut impl FnMut(LocalizationCall<'a>)) {
+        let ops = match self {
+            Direct(_) => return,
+            Format(code) | StackOps(code) => &code.0.ops,
+            Localize {
+                key, attr, args, ..
+            } => {
+                visit(LocalizationCall {
+                    key,
+                    attr: attr.as_deref(),
+                    domain: args.domain.as_deref(),
+                    names: &args.program.names,
+                    has_context: args.context.is_some(),
+                    has_plural: args.has_plural,
+                });
+                &args.program.ops
+            }
+        };
+        for op in ops {
+            if let Nested(expr) = op {
+                expr.walk_localizations(visit);
             }
         }
     }

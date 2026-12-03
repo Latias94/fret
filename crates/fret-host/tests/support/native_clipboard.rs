@@ -1,4 +1,5 @@
 use super::{HostedSurface, NativeKey, ime_input, surface_input};
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     ActionId, InputEvent, NodeKind, NodeStyle, UiTree, Utf16Range,
     input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers},
@@ -304,6 +305,7 @@ fn action_drain_releases_pointer_lock_without_a_native_input_event() {
     assert_eq!(tree.take_pointer_lock_request(), Some(true));
     tree.reset_interactive_state(root);
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let mut response = Default::default();
     drain_actions(
         &mut App,
@@ -312,6 +314,7 @@ fn action_drain_releases_pointer_lock_without_a_native_input_event() {
         &mut ui,
         None,
         &mut response,
+        &mut text,
     );
     assert_eq!(response.pointer_lock, Some(false));
     assert!(ui.tree.take_pointer_lock_request().is_none());
@@ -340,7 +343,8 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
-    assert!(ui.tree.ime_query(root, &mut ui.text).is_none());
+    let mut text = TextLayoutCache::new();
+    assert!(ui.tree.ime_query(root, &mut text).is_none());
     assert!(ui.tree.copy_selection(root).is_none());
     for key in ["c", "x", "v"] {
         let event = InputEvent::KeyDown {
@@ -464,6 +468,8 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let down = InputEvent::PointerDown {
         id: PointerId::Mouse,
         button: PointerButton::Primary,
@@ -471,7 +477,7 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     };
     surface_input(&mut ui, &down, |_| None);
     assert_eq!(ui.tree.focused(), Some(editor));
-    assert!(ui.tree.ime_query(root, &mut ui.text).is_some());
+    assert!(ui.tree.ime_query(root, &mut text).is_some());
     assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
     let key = |key: &str| InputEvent::KeyDown {
         stroke: KeyStroke {

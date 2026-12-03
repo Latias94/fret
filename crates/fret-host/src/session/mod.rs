@@ -1,11 +1,13 @@
 //! Native windows, a shared GPU, and per-window input and presentation state.
 
 mod clipboard;
+mod commands;
 mod driver;
 mod environment;
 mod files;
 mod gpu;
 mod input;
+#[cfg(feature = "devtools")]
 mod inspector;
 mod key;
 #[cfg(test)]
@@ -24,6 +26,7 @@ pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
 pub use key::{NativeKey, gamepad_button_key};
 pub use popup::NativePopup;
 pub use window::SurfaceCoordinates;
+pub use winit::window::{Fullscreen, Icon, ResizeDirection, UserAttentionType, WindowLevel};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,6 +56,7 @@ use winit::window::WindowId;
 
 use self::driver::{Driver, MouseDrag, MouseMotionBatch};
 use self::gpu::GpuOwnership;
+#[cfg(feature = "devtools")]
 use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
@@ -82,7 +86,7 @@ records! {
         pub present_mode: wgpu::PresentMode,
         /// `None` follows the system theme.
         pub theme: Option<winit::window::Theme>,
-        /// Enables the F12 inspector shortcut in this window.
+        /// Enables the F12 inspector shortcut with the `devtools` feature.
         pub visual_inspector: bool,
         pub ui_scale_policy: fret_core::UiScalePolicy,
         pub ui_scale_snap: fret_core::UiScaleSnap,
@@ -131,6 +135,7 @@ records! {
         Render(#[from] fret_wgpu::RenderError),
         #[error(transparent)]
         Blueprint(#[from] fret_data::BlueprintError),
+        #[cfg(feature = "devtools")]
         #[error(transparent)]
         Inspector(#[from] fret_widgets::devtools::VisualInspectorError),
         #[cfg(feature = "vello")]
@@ -148,8 +153,10 @@ records! {
     #[derive(Debug)]
     pub struct HostedSurface {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
-        pub text: TextLayoutCache, pub frame_stats: FrameStats, paint_cache: PaintCache, list: DrawList,
-        focused: Option<NodeId>, tree_id: TreeId, inspector: Option<HostInspector>,
+        pub frame_stats: FrameStats, paint_cache: PaintCache, list: DrawList,
+        focused: Option<NodeId>, tree_id: TreeId,
+        #[cfg(feature = "devtools")]
+        inspector: Option<HostInspector>,
         shortcut_epoch: Instant,
     }
 }
@@ -160,10 +167,12 @@ impl HostedSurface {
             tree.set_default_shortcut_platform(ShortcutPlatform::from_os(std::env::consts::OS));
             Self {
                 tree, store, widgets, root,
-                text: native_fonts(), frame_stats: FrameStats::default(),
+                frame_stats: FrameStats::default(),
                 paint_cache: PaintCache::new(),
                 list: DrawList::with_capacity(256, 1024),
-                focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), inspector: None,
+                focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
+                #[cfg(feature = "devtools")]
+                inspector: None,
                 shortcut_epoch: Instant::now(),
             }
         };
@@ -194,12 +203,12 @@ impl HostedSurface {
             .checked_add(self.tree.key_chord_deadline()?)
     }
 
-    /// Resolves layout with native text measurement and the default intrinsic sizes.
-    pub fn layout(&mut self, surface: UiSurface) {
+    /// Resolves layout with caller-provided fonts and the default intrinsic sizes.
+    pub fn layout(&mut self, surface: UiSurface, text: &mut TextLayoutCache) {
         let input = frame_input(self.root, surface, 0.0);
-        input.layout(&mut self.tree, &mut self.text);
+        input.layout(&mut self.tree, text);
         if self.widgets.sync_layout(&mut self.tree) {
-            input.layout(&mut self.tree, &mut self.text);
+            input.layout(&mut self.tree, text);
         }
     }
 
@@ -208,11 +217,12 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) {
-        self.solve_layout_with_app(surface, input, app);
+        self.solve_layout_with_app(surface, input, text, app);
         if self.widgets.sync_layout(&mut self.tree) {
-            self.solve_layout_with_app(surface, input, app);
+            self.solve_layout_with_app(surface, input, text, app);
         }
     }
 
@@ -220,10 +230,11 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         mut input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) {
         input.root = self.root;
-        input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
+        input.layout_with_measure(&mut self.tree, text, app_measure(app, surface));
     }
 
     pub fn draw_list(&self) -> &DrawList {
@@ -238,10 +249,11 @@ impl HostedSurface {
     /// Dispatch that delta to the external controllers at the point of unmount.
     pub fn flush_with_mount_deltas<'mount>(
         &mut self,
+        text: &mut TextLayoutCache,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), HostError> {
-        self.widget_frame()
+        self.widget_frame(text)
             .flush_with_mount_deltas(mounts, receive)?;
         Ok(())
     }
@@ -250,22 +262,24 @@ impl HostedSurface {
     pub fn step<'mount>(
         &mut self,
         mut input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
-        Ok(self.widget_frame().step(input, mounts)?)
+        Ok(self.widget_frame(text).step(input, mounts)?)
     }
 
     /// Runs the embedded frame with built-in widget and application overlays in paint order.
     pub fn step_with_overlay<'mount>(
         &mut self,
         mut input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         overlay: &mut dyn PaintOverlay,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self
-            .widget_frame()
+            .widget_frame(text)
             .step_with_overlay(input, mounts, overlay)?)
     }
 
@@ -273,12 +287,13 @@ impl HostedSurface {
     pub fn step_with_mount_deltas<'mount>(
         &mut self,
         mut input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self
-            .widget_frame()
+            .widget_frame(text)
             .step_with_mount_deltas(input, mounts, receive)?)
     }
 
@@ -286,13 +301,14 @@ impl HostedSurface {
     pub fn step_with_overlay_and_mount_deltas<'mount>(
         &mut self,
         mut input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         overlay: &mut dyn PaintOverlay,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self
-            .widget_frame()
+            .widget_frame(text)
             .step_with_overlay_and_mount_deltas(input, mounts, overlay, receive)?)
     }
 
@@ -301,13 +317,15 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         mut input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         input.publish_metrics(&self.tree, &mut self.store);
-        self.flush_mounts_with_app(surface, app)?;
-        self.sync_inspector(surface, input, app)?;
-        Ok(self.widget_frame().finish(input, |input, tree, text| {
+        self.flush_mounts_with_app(surface, text, app)?;
+        #[cfg(feature = "devtools")]
+        self.sync_inspector(surface, input, text, app)?;
+        Ok(self.widget_frame(text).finish(input, |input, tree, text| {
             input.layout_with_measure(tree, text, app_measure(app, surface));
             app.paint_overlay(surface)
         }))
@@ -321,17 +339,18 @@ impl HostedSurface {
     fn flush_mounts_with_app(
         &mut self,
         surface: SurfaceId,
+        text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
-        Ok(app.flush_surface_mounts(surface, &mut self.widget_frame())?)
+        Ok(app.flush_surface_mounts(surface, &mut self.widget_frame(text))?)
     }
 
-    fn widget_frame(&mut self) -> UiSurfaceRuntime<'_> {
+    fn widget_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {
         UiSurfaceRuntime {
             frame: SurfaceFrame {
                 tree: &mut self.tree,
                 store: &mut self.store,
-                text: &mut self.text,
+                text,
                 paint_cache: &mut self.paint_cache,
                 draw_list: &mut self.list,
             },
@@ -426,6 +445,20 @@ records! {
         #[cfg(feature = "vello")]
         RemoveVelloLayer(fret_render::TextureId),
         SetPointerLock { window: HostWindowId, owner: LockOwner },
+        /// Sets the native title. Titles containing NUL bytes are reported to [`HostApp::on_error`].
+        SetTitle { window: HostWindowId, title: String },
+        SetIcon { window: HostWindowId, icon: Option<Icon> },
+        SetMaximized { window: HostWindowId, maximized: bool },
+        SetMinimized { window: HostWindowId, minimized: bool },
+        SetFullscreen { window: HostWindowId, fullscreen: Option<Fullscreen> },
+        /// Issue from the mouse press on a custom title bar.
+        DragWindow { window: HostWindowId },
+        /// Issue from the mouse press on a custom resize handle.
+        DragResizeWindow { window: HostWindowId, direction: ResizeDirection },
+        SetWindowLevel { window: HostWindowId, level: WindowLevel },
+        RequestUserAttention { window: HostWindowId, request: Option<UserAttentionType> },
+        /// Updates the native document-edited indicator on macOS.
+        SetDocumentEdited { window: HostWindowId, edited: bool },
         Exit,
     }
     #[derive(Debug)]
@@ -530,7 +563,7 @@ pub trait HostApp {
         fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
-            _encoder: &mut wgpu::CommandEncoder, _screen: UiSurface, _dt: f32,
+            _encoder: &mut wgpu::CommandEncoder, _input: SurfaceFrameInput, _text: &mut TextLayoutCache,
         ) -> FrameRequests = FrameRequests::default();
         /// Supplies platform preferences that are managed by the embedding application.
         fn environment(&mut self, _id: SurfaceId, _preferences: &mut HostEnvironment) -> () = ();
@@ -543,6 +576,7 @@ pub trait HostApp {
         fn on_actions(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface,
             _event: Option<&InputEvent>, _response: &mut InputResponse, _clipboard: &mut ClipboardService,
+            _text: &mut TextLayoutCache,
         ) -> Vec<HostCommand> = Vec::new();
         /// Receives queued actions with the logical dock ID and their original tree and root.
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
@@ -578,6 +612,7 @@ pub trait HostApp {
 records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
+        text: TextLayoutCache,
         dock: Dockspace, drag: MouseDrag, mouse_motion: MouseMotionBatch,
         restored_windows: Vec<(HostWindowId, WindowGeometry)>,
         clipboard: ClipboardService,
@@ -625,6 +660,11 @@ impl HostSession {
     /// Accesses the shared clipboard before handing the session to the native event loop.
     pub fn clipboard(&mut self) -> &mut ClipboardService {
         &mut self.clipboard
+    }
+
+    /// Registers fonts and configures shaping for every surface in this session.
+    pub fn text_cache_mut(&mut self) -> &mut TextLayoutCache {
+        &mut self.text
     }
 
     /// Restores a workspace before [`Self::run`]. Install its surfaces with [`Self::add_tab`]
@@ -685,6 +725,7 @@ impl HostSession {
             instance: Option<wgpu::Instance>,
         ) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
+            text: native_fonts(),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
             drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(), restored_windows: Vec::new(),
             clipboard: ClipboardService::default(),
@@ -699,10 +740,10 @@ impl HostSession {
             next_window: 2, fatal: None, shutdown_deadline: None, exiting: false,
             deferred_close: HashMap::new(), exit_pending: None,
         };
-        fn active_mut(&mut self, id: HostWindowId) -> Option<(&mut NativeWindow, SurfaceId, &mut HostedSurface)> = {
+        fn active_mut(&mut self, id: HostWindowId) -> Option<(&mut NativeWindow, SurfaceId, &mut HostedSurface, &mut TextLayoutCache)> = {
             let window = live_window(&mut self.windows, id)?;
             let (surface, ui) = window.active_surface(&mut self.surfaces)?;
-            Some((window, surface, ui))
+            Some((window, surface, ui, &mut self.text))
         };
         #[must_use]
         pub fn add_tab(&mut self, id: SurfaceId, ui: HostedSurface, lifecycle: KeepLifecycle) -> bool = {

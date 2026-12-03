@@ -3,8 +3,9 @@ use fret_core::behaviors::{Layer, LayerKind, Tooltip};
 use fret_core::layout::{LayoutDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics};
 use fret_core::observe::SnapshotMode;
 use fret_core::semantics::{
-    A11yChange, HasPopup, LiveRegion, Orientation, SemanticScroll, SemanticsActions as A,
-    SemanticsFlags as F, SemanticsNode, SemanticsRole as R, SourceSpan,
+    A11yChange, AriaCurrent, HasPopup, LiveAnnouncement, LiveRegion, Orientation, SemanticScroll,
+    SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsRole as R, SortDirection,
+    SourceSpan,
 };
 use fret_core::text::TextEditConfig;
 use fret_core::{
@@ -34,13 +35,19 @@ fn authored_metadata_survives_resolution_and_changes_the_semantic_fingerprint() 
         .and_then(|mut node| node.set_semantics(Some(semantics.clone())))
         .unwrap();
     let mut cursor = tree.subscribe_a11y();
-    let edits: [fn(&mut SemanticsNode); 6] = [
+    let edits: [fn(&mut SemanticsNode); 12] = [
         |sem| sem.live = Some(LiveRegion::Polite),
         |sem| sem.position_in_set = Some(1),
         |sem| sem.size_of_set = Some(1_000),
         |sem| sem.placeholder = Some("Pick a value".into()),
         |sem| sem.orientation = Some(Orientation::Vertical),
         |sem| sem.has_popup = Some(HasPopup::ListBox),
+        |sem| sem.properties_mut().valuetext = Some("Medium".into()),
+        |sem| sem.properties_mut().required = Some(true),
+        |sem| sem.properties_mut().busy = Some(false),
+        |sem| sem.properties_mut().sort_direction = Some(SortDirection::Other),
+        |sem| sem.properties_mut().keyshortcuts = Some("Alt+G".into()),
+        |sem| sem.properties_mut().current = Some(AriaCurrent::Location),
     ];
     for edit in edits {
         let previous = tree.snapshot(SnapshotMode::Public).fingerprint();
@@ -64,6 +71,54 @@ fn authored_metadata_survives_resolution_and_changes_the_semantic_fingerprint() 
     assert_eq!(R::from_name("radio"), Some(R::RadioButton));
     assert_eq!(R::from_name("row"), Some(R::Row));
     assert_eq!(R::from_name("cell"), Some(R::Cell));
+}
+
+#[test]
+fn public_snapshots_clear_validation_links_to_private_targets() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let control = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let message = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let mut authored = SemanticsNode::new(R::TextInput);
+    authored.properties_mut().error_message = Some(message);
+    tree.node_mut(control)
+        .unwrap()
+        .set_semantics(Some(authored))
+        .unwrap();
+    let snapshot = |tree: &UiTree| {
+        tree.snapshot(SnapshotMode::Public)
+            .nodes
+            .into_iter()
+            .find(|node| node.id == control)
+            .unwrap()
+            .semantics
+    };
+    assert_eq!(
+        snapshot(&tree).properties.unwrap().error_message,
+        Some(message)
+    );
+    for flags in [F::SECRET, F::AGENT_HIDDEN, F::HIDDEN] {
+        tree.node_mut(message)
+            .unwrap()
+            .set_semantics(Some(
+                SemanticsNode::default().with(|node| node.flags = flags),
+            ))
+            .unwrap();
+        assert!(snapshot(&tree).properties.is_none());
+    }
+    assert_eq!(
+        tree.authored_semantics(control)
+            .unwrap()
+            .properties
+            .as_ref()
+            .unwrap()
+            .error_message,
+        Some(message)
+    );
 }
 
 #[test]
@@ -97,6 +152,8 @@ fn multiline_role_comes_from_edit_config_and_secret_metadata_is_redacted() {
             node.set_semantics(Some(SemanticsNode::new(R::TextInput).with(|node| {
                 node.label = Some("private".into());
                 node.placeholder = Some("private hint".into());
+                node.properties_mut().valuetext = Some("private alternate value".into());
+                node.properties_mut().keyshortcuts = Some("private shortcut".into());
                 node.live = Some(LiveRegion::Assertive);
                 node.active_descendant = Some(root);
                 node.controls.push(root);
@@ -441,4 +498,83 @@ fn accessibility_cursors_merge_geometry_full_updates_and_removal_independently()
     assert_eq!(pull(&mut first, &tree), [(node, A11yChange::Transform)]);
     assert_eq!(pull(&mut second, &tree), expected);
     assert!(!second.has_pending(&tree));
+}
+
+#[test]
+fn announcement_history_is_bounded_per_surface_and_leaves_node_state_untouched() {
+    let mut tree = UiTree::new();
+    let first = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let second = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let node_cursor = tree.subscribe_a11y();
+    let mut lagged = tree.subscribe_a11y_announcements(first);
+    let mut fast = tree.subscribe_a11y_announcements(first);
+    let mut other = tree.subscribe_a11y_announcements(second);
+    tree.clear_dirty();
+    let fingerprint = tree.snapshot(SnapshotMode::Public).fingerprint();
+    tree.announce(second, "Unrelated surface", LiveRegion::Assertive);
+    assert!(!lagged.has_pending(&tree));
+    for index in 0..40 {
+        let message = index.to_string();
+        tree.announce(first, &message, LiveRegion::Polite);
+        let [announcement]: [LiveAnnouncement; 1] = fast.pull(&tree).try_into().unwrap();
+        assert_eq!(announcement.text, message);
+    }
+    let mut late = tree.subscribe_a11y_announcements(first);
+    assert!(late.pull(&tree).is_empty());
+    assert!(!lagged.has_pending(&UiTree::new()));
+    assert!(lagged.pull(&UiTree::new()).is_empty());
+    let latest = lagged.pull(&tree);
+    assert_eq!(latest.len(), 32);
+    for (announcement, index) in latest.iter().zip(8..40) {
+        assert_eq!(announcement.text, index.to_string());
+    }
+    assert!(lagged.pull(&tree).is_empty());
+    let other = other.pull(&tree);
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].text, "Unrelated surface");
+    assert_eq!(other[0].priority, LiveRegion::Assertive);
+    assert!(!node_cursor.has_pending(&tree));
+    assert!(tree.dirty_nodes().is_empty());
+    assert_eq!(
+        tree.snapshot(SnapshotMode::Public).fingerprint(),
+        fingerprint
+    );
+}
+
+#[test]
+fn announcements_discard_private_hidden_and_recycled_surface_messages() {
+    let mut tree = UiTree::new();
+    let parent = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let surface = tree
+        .spawn_child(parent, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let mut cursor = tree.subscribe_a11y_announcements(surface);
+    for flags in [F::SECRET, F::HIDDEN, F::DEBUG_OVERLAY] {
+        tree.announce(surface, "While still public", LiveRegion::Polite);
+        tree.node_mut(parent)
+            .unwrap()
+            .set_semantics(Some(
+                SemanticsNode::default().with(|node| node.flags = flags),
+            ))
+            .unwrap();
+        assert!(cursor.pull(&tree).is_empty());
+        tree.announce(surface, "While unavailable", LiveRegion::Assertive);
+        tree.node_mut(parent).unwrap().set_semantics(None).unwrap();
+        assert!(!cursor.has_pending(&tree));
+    }
+    tree.announce(surface, "Before identity rotation", LiveRegion::Polite);
+    tree.rotate_semantic_ids(surface);
+    assert!(cursor.pull(&tree).is_empty());
+    tree.announce(surface, "After identity rotation", LiveRegion::Assertive);
+    assert_eq!(cursor.pull(&tree)[0].text, "After identity rotation");
+    drop(cursor);
+    assert_eq!(
+        measure(|| tree.announce(
+            surface,
+            "An unsubscribed surface retains no messages",
+            LiveRegion::Polite
+        ))
+        .count_total,
+        0
+    );
 }

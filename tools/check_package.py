@@ -19,11 +19,19 @@ REGISTRIES = ("fret-ui-app", "fret-ui-studio", "fret-ui-icons")
 ENTRY_FILES = {"Cargo.toml", "src/lib.rs"}
 
 
-def check_archive(path: Path, expected: dict[str, bytes], *, check_assets: bool = False) -> None:
+def check_archive(
+    path: Path,
+    expected: dict[str, bytes],
+    *,
+    check_assets: bool = False,
+    executable: bool = False,
+) -> None:
     root = PurePosixPath(path.stem)
     required = ENTRY_FILES | expected.keys()
     if check_assets:
         required.add("build.rs")
+    if executable:
+        required.add("src/main.rs")
     found: set[str] = set()
     try:
         with gzip.open(path, "rb") as compressed:
@@ -77,15 +85,21 @@ def release_files(package: dict) -> dict[str, bytes]:
     return {"README.md": local_readme.read_bytes(), **{name: (ROOT / name).read_bytes() for name in LICENSES}}
 
 
-def check_workspace(archive_dir: Path) -> None:
+def check_workspace(archive_dir: Path) -> list[str]:
     packages = workspace_members("Cargo.toml")
     if not packages:
         raise ValueError("expected at least one workspace package")
 
+    errors = []
     for package in sorted(packages, key=lambda package: package["name"]):
         path = archive_dir / f"{package['name']}-{package['version']}.crate"
-        check_archive(path, release_files(package))
-        print(f"Verified {path.name}")
+        try:
+            check_archive(path, release_files(package))
+        except (OSError, ValueError) as error:
+            errors.append(str(error))
+        else:
+            print(f"Verified {path.name}")
+    return errors
 
 
 def check_kits(archive_dir: Path) -> None:
@@ -102,26 +116,34 @@ def check_kits(archive_dir: Path) -> None:
     path = archive_dir / f"{package['name']}-{package['version']}.crate"
     check_archive(path, expected, check_assets=True)
     print(f"Verified {path.name}")
-    for name in ("fret-bindgen", "fret-grid", "fret-table", "fret-test"):
-        path = archive_dir / f"{name}-{packages[name]['version']}.crate"
+    for name in ("fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test"):
+        package = packages[name]
+        path = archive_dir / f"{name}-{package['version']}.crate"
         if path.exists():
-            check_archive(path, {})
+            executable = name == "fret-cli"
+            expected = {}
+            if executable:
+                readme = Path(package["manifest_path"]).with_name("README.md")
+                expected["README.md"] = readme.read_bytes()
+            check_archive(path, expected, executable=executable)
             print(f"Verified {path.name}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive_dir", type=Path, help="Cargo's package archive directory")
-    parser.add_argument("--kits-archive-dir", type=Path, help="Cargo's archive directory for the asset kit")
+    parser.add_argument("--kits-archive-dir", type=Path, help="Cargo's archive directory for the companion kits")
     args = parser.parse_args()
+    errors = []
     try:
-        check_workspace(args.archive_dir)
+        errors.extend(check_workspace(args.archive_dir))
         if args.kits_archive_dir is not None:
             check_kits(args.kits_archive_dir)
     except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        errors.append(str(error))
+    for error in errors:
         print(error, file=sys.stderr)
-        return 1
-    return 0
+    return int(bool(errors))
 
 
 if __name__ == "__main__":

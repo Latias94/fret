@@ -11,7 +11,9 @@ caller-owned views.
 | `fret-test` | Pump a deterministic clock, drive real Fret input, inspect semantics and actions, and capture sRGB PNG fixtures. |
 | `fret-derive` | Derive inspector schemas and typed field get/set bridges from Rust structs. |
 | `fret-bindgen` | Generate host path and action handles from the `.fret` manifest. |
+| `fret-cli` | Check `.fret` projects, generate handles, convert tokens, and validate Fluent catalogs. |
 | `fret-fluent` | Resolve localizer bindings against Fluent messages and attributes. |
+| `fret-ui-assets` | Embed the official App, Studio, and icon registries. |
 
 ## Virtualization
 

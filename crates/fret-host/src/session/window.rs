@@ -103,6 +103,7 @@ pub(super) struct WindowOptions {
     present_mode: wgpu::PresentMode,
     transparent: bool,
     pub(super) theme: Option<Theme>,
+    #[cfg(feature = "devtools")]
     pub(super) visual_inspector: bool,
     pub(super) scale_policy: UiScalePolicy,
     pub(super) scale_snap: UiScaleSnap,
@@ -115,6 +116,7 @@ impl From<&HostConfig> for WindowOptions {
             present_mode: config.present_mode,
             transparent: config.transparent,
             theme: config.theme,
+            #[cfg(feature = "devtools")]
             visual_inspector: config.visual_inspector,
             scale_policy: config.ui_scale_policy,
             scale_snap: config.ui_scale_snap,
@@ -373,7 +375,7 @@ records! {
         pub(super) options: WindowOptions,
         pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
         pub(super) environment: HostEnvironment,
-        pub(super) safe_area: fret_core::layout::Edges<f32>,
+        safe_area: fret_core::layout::Edges<f32>, root_font_size: f32,
         pub(super) revealed: bool, pub(super) occluded: bool,
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         pub(super) semantic_flush: bool,
@@ -403,11 +405,12 @@ impl NativeWindow {
             let inner_size = window.inner_size();
             let coordinates = SurfaceCoordinates::new([inner_size.width, inner_size.height], window.scale_factor(), 1.0)
                 .with_policy(options.scale_policy, options.scale_snap);
-            let mut environment = HostEnvironment::native(&window);
+            let mut environment = HostEnvironment::native(&window, None, None);
             environment.theme = options.theme.or(environment.theme);
             Self {
                 environment, options,
                 safe_area: Default::default(),
+                root_font_size: fret_core::layout::ViewportMetrics::new([0.0; 2]).root_font_size,
                 revealed: false, occluded: false,
                 window, gpu: None, inner_size, surface_dirty: false, coordinates, accesskit,
                 a11y: Accessibility::default(),
@@ -460,7 +463,7 @@ impl NativeWindow {
     ) -> Option<SurfaceId> {
         if self.active == surface {
             if surface.is_none() {
-                self.publish_accessibility(None);
+                self.clear_accessibility();
             }
             return self.active;
         }
@@ -480,13 +483,22 @@ impl NativeWindow {
         let previous = std::mem::replace(&mut self.active, surface);
         self.semantic_flush = false;
         if surface.is_none() {
-            self.publish_accessibility(None);
+            self.clear_accessibility();
         }
         previous
     }
 
-    pub(super) fn publish_accessibility(&mut self, ui: Option<&mut HostedSurface>) {
-        publish_accessibility(&mut self.a11y, ui, self.coordinates, |update| {
+    fn clear_accessibility(&mut self) {
+        self.a11y
+            .clear_window_if_active(|update| self.accesskit.update_if_active(update));
+    }
+
+    pub(super) fn publish_accessibility(
+        &mut self,
+        ui: Option<&mut HostedSurface>,
+        text: &mut fret_core::text::TextLayoutCache,
+    ) {
+        publish_accessibility(&mut self.a11y, ui, self.coordinates, text, |update| {
             self.accesskit.update_if_active(update);
         });
     }
@@ -584,10 +596,24 @@ impl NativeWindow {
     pub(super) fn frame_input(&self, ui: &HostedSurface, dt: f32) -> SurfaceFrameInput {
         let mapping = self.coordinates.mapping_with_safe_area(self.safe_area);
         let mut input = frame_input(ui.root, mapping.render_surface(), dt).with_mapping(mapping);
+        input.viewport.root_font_size = self.root_font_size;
         if self.popup.is_some() {
             input.root_sizing = fret_core::layout::RootSizing::Pane;
         }
         input
+    }
+
+    pub(super) fn sync_surface_environment(
+        &mut self,
+        surface: SurfaceId,
+        ui: &mut HostedSurface,
+        app: &mut impl super::HostApp,
+        input: &mut SurfaceFrameInput,
+    ) {
+        self.safe_area = self
+            .environment
+            .sync(surface, ui, app, input, self.coordinates);
+        self.root_font_size = input.viewport.root_font_size;
     }
 
     pub(super) fn point(&self, cursor: PhysicalPosition<f64>) -> Option<[f32; 2]> {
@@ -645,11 +671,15 @@ impl NativeWindow {
         )
     }
 
-    pub(super) fn update_ime(&mut self, ui: &mut HostedSurface) {
+    pub(super) fn update_ime(
+        &mut self,
+        ui: &mut HostedSurface,
+        text: &mut fret_core::text::TextLayoutCache,
+    ) {
         if self.transfer_blur {
             return;
         }
-        self.sync_ime(ui.tree.ime_query(ui.root, &mut ui.text));
+        self.sync_ime(ui.tree.ime_query(ui.root, text));
     }
 
     pub(super) fn disable_ime(&mut self) {
@@ -719,6 +749,7 @@ pub(super) fn publish_accessibility(
     bridge: &mut Accessibility,
     ui: Option<&mut HostedSurface>,
     coordinates: SurfaceCoordinates,
+    text: &mut fret_core::text::TextLayoutCache,
     deliver: impl FnMut(&mut dyn FnMut() -> accesskit::TreeUpdate),
 ) {
     let Some(ui) = ui else {
@@ -729,7 +760,7 @@ pub(super) fn publish_accessibility(
         tree_id: ui.tree_id,
         scale: coordinates.scale(),
     };
-    bridge.update_if_active(&ui.tree, ui.root, &mut ui.text, target, deliver);
+    bridge.update_if_active(&ui.tree, ui.root, text, target, deliver);
 }
 
 pub(super) type Windows = HashMap<HostWindowId, NativeWindow>;

@@ -87,6 +87,7 @@ pub(super) fn drain_actions(
     ui: &mut HostedSurface,
     event: Option<&InputEvent>,
     response: &mut InputResponse,
+    text: &mut fret_core::text::TextLayoutCache,
 ) -> Vec<HostCommand> {
     let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
     for attempt in attempts {
@@ -97,7 +98,7 @@ pub(super) fn drain_actions(
         .resolve_authored_events(&mut ui.tree, |event, action, prompt| {
             app.confirm_authored_action(surface, event, action, prompt)
         });
-    let commands = app.on_actions(surface, ui, event, response, clipboard);
+    let commands = app.on_actions(surface, ui, event, response, clipboard, text);
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);
     }
@@ -117,6 +118,7 @@ pub(super) fn suspend_surface(
     clipboard: &mut ClipboardService,
     surfaces: &mut Surfaces,
     surface: SurfaceId,
+    text: &mut fret_core::text::TextLayoutCache,
 ) -> Vec<HostCommand> {
     let Some((ui, lifecycle)) = surfaces.get_mut(&surface) else {
         return Vec::new();
@@ -130,6 +132,7 @@ pub(super) fn suspend_surface(
             ui,
             None,
             &mut InputResponse::default(),
+            text,
         ));
     }
     ui.suspend();
@@ -140,6 +143,7 @@ pub(super) fn suspend_surface(
         ui,
         None,
         &mut InputResponse::default(),
+        text,
     ));
     match lifecycle {
         KeepLifecycle::Release => ui.list = DrawList::new(),
@@ -225,7 +229,7 @@ impl<A: HostApp> Driver<A> {
                 window.revealed = true;
             }
             window.window.request_redraw();
-            self.sync_environment(id, event_loop.system_theme());
+            self.sync_environment(id, event_loop.system_theme(), false);
             self.sync_window_input(event_loop, id);
             self.report_layout(id);
         }
@@ -301,7 +305,7 @@ impl<A: HostApp> Driver<A> {
                         window.window.request_redraw();
                         self.sync_dock_container(id);
                     }
-                    self.sync_environment(id, None);
+                    self.sync_environment(id, None, false);
                     Ok(())
                 }
                 command @ (SetSplitRatio { .. } | SnapshotWorkspace) => {
@@ -339,6 +343,27 @@ impl<A: HostApp> Driver<A> {
                     .ok_or(HostError::Dock),
                 Exit => {
                     self.request_exit(event_loop);
+                    Ok(())
+                }
+                command @ (SetTitle { .. }
+                | SetIcon { .. }
+                | SetMaximized { .. }
+                | SetMinimized { .. }
+                | SetFullscreen { .. }
+                | DragWindow { .. }
+                | DragResizeWindow { .. }
+                | SetWindowLevel { .. }
+                | RequestUserAttention { .. }
+                | SetDocumentEdited { .. }) => {
+                    let unhandled = super::commands::dispatch_window_action(
+                        command,
+                        &mut self.app,
+                        |id, action| {
+                            live_window(&mut host.windows, id)
+                                .map_or(Ok(()), |window| action.apply(&window.window))
+                        },
+                    );
+                    debug_assert!(unhandled.is_none());
                     Ok(())
                 }
             };
@@ -491,6 +516,7 @@ impl<A: HostApp> Driver<A> {
             &mut self.session.clipboard,
             &mut self.session.surfaces,
             surface,
+            &mut self.session.text,
         )
     }
 
@@ -771,6 +797,66 @@ mod workspace_tests {
             GpuOwnership::Owned(Default::default()),
             None,
         )
+    }
+
+    #[test]
+    fn six_panels_share_the_registered_font_and_draw_list_namespace() {
+        struct App;
+        impl HostApp for App {}
+
+        let panel = |count: usize| {
+            let mut ui = surface();
+            let label = ui.tree.spawn(
+                NodeKind::Text("A".repeat(count).into()),
+                NodeStyle::default(),
+            );
+            ui.tree.append_child(ui.root, label).unwrap();
+            ui
+        };
+        let mut session = HostSession::with_instance(
+            HostConfig::default(),
+            panel(1),
+            GpuOwnership::Owned(Default::default()),
+            None,
+        );
+        *session.text_cache_mut() = fret_core::text::TextLayoutCache::new();
+        assert!(
+            session
+                .text_cache_mut()
+                .register_font_bytes(ttf_noto_sans::REGULAR)
+                > 0
+        );
+        let namespace = session.text_cache_mut().font_namespace();
+        let ids = [
+            SurfaceId::ROOT,
+            SurfaceId(2),
+            SurfaceId(3),
+            SurfaceId(4),
+            SurfaceId(5),
+            SurfaceId(6),
+        ];
+        for (index, &id) in ids.iter().enumerate().skip(1) {
+            assert!(session.add_tab(id, panel(index + 1), KeepLifecycle::Keep));
+        }
+
+        let mut font_id = None;
+        for (index, id) in ids.into_iter().enumerate() {
+            let (ui, _) = session.surfaces.get_mut(&id).unwrap();
+            let viewport = fret_core::layout::ViewportMetrics::new([240.0, 64.0]);
+            let input = fret_data::frame::SurfaceFrameInput::new(
+                ui.root,
+                viewport,
+                1.0 + (index % 2) as f32,
+                0.0,
+            );
+            ui.step_with_app(id, input, &mut session.text, &mut App)
+                .unwrap();
+            let list = ui.draw_list();
+            assert_eq!(list.font_scope().namespace, namespace);
+            assert_eq!(list.glyphs().len(), index + 1);
+            let resolved_font = list.glyphs()[0].key.font_id;
+            assert_eq!(*font_id.get_or_insert(resolved_font), resolved_font);
+        }
     }
 
     #[test]

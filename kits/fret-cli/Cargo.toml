@@ -1,0 +1,33 @@
+[package]
+name = "fret-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Validate Fret projects, generate Rust bindings, and check localization catalogs."
+exclude = ["/tests/"]
+
+[[bin]]
+name = "fret"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+fluent-syntax = "0.12"
+fret-base.workspace = true
+fret-bindgen = { version = "0.2.0", path = "../fret-bindgen" }
+fret-data.workspace = true
+fret-grid.workspace = true
+fret-table.workspace = true
+fret-ui-assets.workspace = true
+fret-widgets.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+fret-core.workspace = true
+fret-render.workspace = true

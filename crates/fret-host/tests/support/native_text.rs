@@ -1,6 +1,7 @@
 use super::{CaretClock, HostedSurface, ImeCache, ImeUpdate, SurfaceCoordinates};
 use crate::session::{input::surface_input, key::input_modifiers};
 use fret_core::input::PointerPhase;
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     ImePurpose, ImeQuery, InputEvent, NodeKind, NodeStyle, PointerButton, PointerId, UiTree,
     Utf16Range,
@@ -9,7 +10,7 @@ use fret_render::Rect;
 use std::time::{Duration, Instant};
 use winit::{keyboard::ModifiersState, window::ImePurpose as WinitIme};
 
-fn editor() -> HostedSurface {
+fn editor() -> (HostedSurface, TextLayoutCache) {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("alpha beta".into()),
@@ -18,9 +19,13 @@ fn editor() -> HostedSurface {
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
-    assert!(ui.text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
-    ui.layout(SurfaceCoordinates::new([240, 60], 1.0, 1.0).surface());
-    ui
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    ui.layout(
+        SurfaceCoordinates::new([240, 60], 1.0, 1.0).surface(),
+        &mut text,
+    );
+    (ui, text)
 }
 
 #[test]
@@ -81,31 +86,31 @@ fn native_ime_sends_only_changes_to_the_window() {
 
 #[test]
 fn native_ime_restores_the_same_candidate_area_after_refocus() {
-    let mut ui = editor();
+    let (mut ui, mut text) = editor();
     assert!(ui.tree.set_text_selection_utf16(ui.root, [2, 5]));
     let mut cache = ImeCache::default();
-    let mut sync = |ui: &mut HostedSurface| {
+    let mut sync = |ui: &HostedSurface| {
         let mut calls = Vec::new();
-        let query = ui.tree.ime_query(ui.root, &mut ui.text);
+        let query = ui.tree.ime_query(ui.root, &mut text);
         cache.sync(query, 1.0, |call| calls.push(call));
         calls
     };
-    let first = sync(&mut ui);
+    let first = sync(&ui);
     assert!(matches!(
         first.as_slice(),
         [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
     ));
 
     surface_input(&mut ui, &InputEvent::WindowFocus(false), |_| None);
-    assert_eq!(sync(&mut ui), [ImeUpdate::Allowed(false)]);
-    assert!(sync(&mut ui).is_empty());
+    assert_eq!(sync(&ui), [ImeUpdate::Allowed(false)]);
+    assert!(sync(&ui).is_empty());
     assert_eq!(
         ui.tree.selected_range_utf16(ui.root),
         Some(Utf16Range::new(2, 5))
     );
 
     surface_input(&mut ui, &InputEvent::WindowFocus(true), |_| None);
-    assert_eq!(sync(&mut ui), first);
+    assert_eq!(sync(&ui), first);
 }
 
 #[test]
@@ -125,10 +130,10 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
     let [docked, floating] = [HostWindowId::PRIMARY, HostWindowId(2)];
     let mut dock = Dockspace::default();
     assert!(dock.register(surface, docked));
-    let mut ui = editor();
+    let (mut ui, mut text) = editor();
     let node = ui.root;
     assert!(
-        ui.text.register_font_bytes(include_bytes!(
+        text.register_font_bytes(include_bytes!(
             "../../../fret-wgpu/tests/fixtures/atlas_cjk.otf"
         )) > 0
     );
@@ -172,16 +177,16 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
             UiScaleSnap::Continuous,
         ),
     ];
-    let sync = |ui: &mut HostedSurface, cache: &mut ImeCache, coords| {
+    let sync = |ui: &HostedSurface, cache: &mut ImeCache, coords, text: &mut TextLayoutCache| {
         let mut calls = Vec::new();
-        cache.sync_for_window(ui.tree.ime_query(node, &mut ui.text), coords, |event| {
+        cache.sync_for_window(ui.tree.ime_query(node, text), coords, |event| {
             calls.push(event)
         });
         calls
     };
     let mut caches = [ImeCache::default(), ImeCache::default()];
     assert!(matches!(
-        sync(&mut ui, &mut caches[0], coordinates[0]).as_slice(),
+        sync(&ui, &mut caches[0], coordinates[0], &mut text).as_slice(),
         [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
     ));
     assert!(!caches[0].accepts_event(&Ime::Enabled));
@@ -223,15 +228,15 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
         assert_ne!(ui.tree_id, initial_tree_id);
         initial_tree_id = ui.tree_id;
         assert_eq!(dock.window(surface), Some(destination));
-        assert!(ui.tree.ime_query(node, &mut ui.text).is_none());
+        assert!(ui.tree.ime_query(node, &mut text).is_none());
         let mapping = coordinates[to].mapping();
         let input = SurfaceFrameInput::new(node, mapping.into(), mapping.scale(), 0.0)
             .with_mapping(mapping);
-        ui.layout_with_app(surface, input, &mut App);
+        ui.layout_with_app(surface, input, &mut text, &mut App);
         dispatch(&mut ui, InputEvent::WindowFocus(true));
         verify_edit(&ui);
 
-        let rect = ui.tree.ime_query(node, &mut ui.text).unwrap().cursor_area;
+        let rect = ui.tree.ime_query(node, &mut text).unwrap().cursor_area;
         assert!(rect.width > 0.0 && rect.height > 0.0);
         let area = ImeUpdate::CursorArea([
             f64::from(rect.x) * scale + x,
@@ -239,7 +244,7 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
             f64::from(rect.width) * scale,
             f64::from(rect.height) * scale,
         ]);
-        let calls = sync(&mut ui, &mut caches[to], coordinates[to]);
+        let calls = sync(&ui, &mut caches[to], coordinates[to], &mut text);
         let [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(actual)] = calls.as_slice() else {
             panic!("destination must enable IME and send a fresh candidate area: {calls:?}");
         };
@@ -255,7 +260,7 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
         assert!(!caches[to].accepts_event(&Ime::Disabled));
         assert!(!caches[to].accepts_event(&Ime::Enabled));
         assert_eq!(
-            sync(&mut ui, &mut caches[to], coordinates[to]),
+            sync(&ui, &mut caches[to], coordinates[to], &mut text),
             [ImeUpdate::CursorArea(*actual)]
         );
         verify_edit(&ui);
@@ -283,11 +288,11 @@ fn ime_commit_during_a_pending_transfer_survives_rollback() {
     let destination = HostWindowId(2);
     let surface = SurfaceId::ROOT;
     assert!(dock.register(surface, source));
-    let mut ui = editor();
+    let (mut ui, mut text) = editor();
     let node = ui.root;
     let coordinates = SurfaceCoordinates::new([240, 60], 1.0, 1.0);
     let mut ime = ImeCache::default();
-    ime.sync_for_window(ui.tree.ime_query(node, &mut ui.text), coordinates, |_| {});
+    ime.sync_for_window(ui.tree.ime_query(node, &mut text), coordinates, |_| {});
     assert!(ime.input_event(Ime::Enabled, false).is_none());
     let preedit = ime
         .input_event(Ime::Preedit("中".into(), None), false)
@@ -323,7 +328,7 @@ fn ime_commit_during_a_pending_transfer_survives_rollback() {
 
 #[test]
 fn native_clock_schedules_only_the_next_caret_change() {
-    let mut ui = editor();
+    let (mut ui, _) = editor();
     let start = Instant::now();
     let mut clock = CaretClock::new(start);
     let (changed, deadline) = clock.tick_for_wait(&mut ui, start);
@@ -356,16 +361,16 @@ fn native_clock_schedules_only_the_next_caret_change() {
 
 #[test]
 fn native_clock_expires_idle_clicks_and_native_shift_extends_selection() {
-    let mut ui = editor();
-    let point_for = |ui: &mut HostedSurface, index| {
+    let (mut ui, mut text) = editor();
+    let mut point_for = |ui: &HostedSurface, index| {
         let rect = ui
             .tree
-            .bounds_for_range_utf16(ui.root, Utf16Range::new(index, index), &mut ui.text)
+            .bounds_for_range_utf16(ui.root, Utf16Range::new(index, index), &mut text)
             .unwrap();
         [rect.x, rect.y + rect.height * 0.5]
     };
-    let alpha = point_for(&mut ui, 1);
-    let beta = point_for(&mut ui, 7);
+    let alpha = point_for(&ui, 1);
+    let beta = point_for(&ui, 7);
     let start = Instant::now();
     let mut clock = CaretClock::new(start);
     let mut click = |ui: &mut HostedSurface, elapsed: Duration, point| {

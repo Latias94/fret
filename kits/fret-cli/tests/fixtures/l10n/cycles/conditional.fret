@@ -1,0 +1,3 @@
+template Main {
+    text "{t('a', form='short')}"
+}

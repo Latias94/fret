@@ -8,6 +8,7 @@ use std::{
 
 use fret_core::input::ShortcutPlatform;
 use fret_core::semantics::SemanticsRole;
+use fret_core::text::TextLayoutCache;
 use fret_core::{
     CommandAvailability, CommandContext, CommandDescriptor, InputEvent, InputResponse, NodeId,
     SeatId, UiAction, UiTree, UiValue,
@@ -639,9 +640,8 @@ impl Preview {
     pub fn new(
         blueprint: UiBlueprint,
         skin: UiBlueprint,
-        font: fret_core::text::Blob<u8>,
         document: &Document,
-        interactive: bool,
+        text: &mut TextLayoutCache,
     ) -> Result<(Self, HostedSurface)> {
         let mut store = DataStore::new();
         set_label(
@@ -649,7 +649,7 @@ impl Preview {
             "editor.preview_status",
             "Drop a Mesh from the Asset Browser",
         );
-        let (mut ui, mount) = mount_surface(blueprint, "EditorPreview", store, font, interactive)?;
+        let (mut ui, mount) = mount_surface(blueprint, "EditorPreview", store, text)?;
         for command in [UNDO, REDO] {
             let action = ui.store.action_interner_mut().intern(command.name);
             ui.tree
@@ -667,7 +667,7 @@ impl Preview {
         )?;
         let fields = find(&ui, "preview_fields")?;
         ui.tree.append_child(fields, inspector.root)?;
-        ui.layout(super::screen([432, 400]));
+        ui.layout(super::screen([432, 400]), text);
         Ok((
             Self {
                 mount,

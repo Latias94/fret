@@ -626,6 +626,19 @@ fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
 }
 
 impl UiTree {
+    /// Whether the retained overflow and reveal settings clip the node's children.
+    pub fn node_clips_children(&self, id: NodeId) -> bool {
+        self.clip_axes(id).contains(&true)
+    }
+
+    /// Whether the retained style enables scrolling on either axis.
+    pub fn node_scrolls(&self, id: NodeId) -> bool {
+        self.styles
+            .flags
+            .get(id)
+            .is_some_and(|style| style.scrolls())
+    }
+
     /// Horizontal and vertical child clipping, including reveals and reserved gutters.
     pub fn clip_axes(&self, id: NodeId) -> [bool; 2] {
         self.styles

@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use fret_core::{NodeId, UiTree, layout::ViewportMetrics};
+use fret_core::{NodeId, UiTree, layout::ViewportMetrics, text::TextLayoutCache};
 use fret_data::{
     BlueprintError, DataStore,
     frame::SurfaceFrameInput,
@@ -86,6 +86,7 @@ fn hosted_surface_routes_the_same_delta_to_tables_and_grids() {
     let root = mount.root();
     let (table, grid) = (tree.children(root)[0], tree.children(root)[1]);
     let mut surface = HostedSurface::new(tree, store, Default::default(), root);
+    let mut text = TextLayoutCache::new();
     let input = SurfaceFrameInput::new(
         NodeId::default(),
         ViewportMetrics::new([320., 180.]),
@@ -95,7 +96,7 @@ fn hosted_surface_routes_the_same_delta_to_tables_and_grids() {
 
     let mut kits = Controllers::default();
     surface
-        .flush_with_mount_deltas([&mut mount], |tree, store, mount, delta| {
+        .flush_with_mount_deltas(&mut text, [&mut mount], |tree, store, mount, delta| {
             kits.apply(tree, store, Some(mount), delta)
         })
         .unwrap();
@@ -105,9 +106,12 @@ fn hosted_surface_routes_the_same_delta_to_tables_and_grids() {
     assert!(surface.store.set_typed(height, 36));
     assert!(surface.store.set_typed(overscan, 4));
     surface
-        .step_with_mount_deltas(input, [&mut mount], |tree, store, mount, delta| {
-            kits.apply(tree, store, Some(mount), delta)
-        })
+        .step_with_mount_deltas(
+            input,
+            &mut text,
+            [&mut mount],
+            |tree, store, mount, delta| kits.apply(tree, store, Some(mount), delta),
+        )
         .unwrap();
     assert_eq!(kits.tables.get(table).unwrap().table.row_height(), 36.);
     assert_eq!(kits.grids.get(grid).unwrap().options().overscan, 4);
@@ -115,14 +119,14 @@ fn hosted_surface_routes_the_same_delta_to_tables_and_grids() {
     let mut app = App { mount, kits };
     assert!(surface.store.set_typed(visible, false));
     surface
-        .step_with_app(SurfaceId::ROOT, input, &mut app)
+        .step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
         .unwrap();
     assert!(app.kits.tables.get(table).is_none());
     assert!(app.kits.grids.get(grid).is_none());
 
     assert!(surface.store.set_typed(visible, true));
     surface
-        .step_with_app(SurfaceId::ROOT, input, &mut app)
+        .step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
         .unwrap();
     let (table, grid) = (
         surface.tree.children(root)[0],
@@ -172,12 +176,14 @@ fn table_row_height_catches_up_when_a_later_mount_reveals_its_host_slot() {
     tree.append_child(parent.host_slot("table").unwrap(), child.root())
         .unwrap();
     let mut surface = HostedSurface::new(tree, store, Default::default(), parent.root());
+    let mut text = TextLayoutCache::new();
     let input = SurfaceFrameInput::new(surface.root, ViewportMetrics::new([320., 180.]), 1., 0.);
     let mut tables = Tables::default();
     let mut step = |surface: &mut HostedSurface| {
         surface
             .step_with_mount_deltas(
                 input,
+                &mut text,
                 [&mut child, &mut parent],
                 |tree, store, mount, delta| {
                     tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});

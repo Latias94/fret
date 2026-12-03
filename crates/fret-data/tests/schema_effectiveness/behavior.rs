@@ -3,7 +3,10 @@ use fret_core::{
     SeatId, UiAction,
     input::{CueTrigger, HapticKind},
     layout::Length,
-    semantics::{LiveRegion, Orientation, SemanticsActions, SemanticsFlags, SemanticsRole},
+    semantics::{
+        AriaCurrent, LiveRegion, Orientation, SemanticsActions, SemanticsFlags, SemanticsRole,
+        SortDirection,
+    },
 };
 use fret_data::{
     DataStore, UiValue, parse_blueprint,
@@ -108,13 +111,27 @@ fn semantics(coverage: &mut Coverage) {
         "secret",
         "labelled-by",
         "described-by",
+        "aria-valuetext",
+        "aria-errormessage",
+        "aria-required",
+        "aria-busy",
+        "aria-sort",
+        "aria-keyshortcuts",
+        "aria-current",
     ]);
     let scene = Fixture::new(
         r##"
         style text_input {
             aria-valuenow 47;
+            aria-valuetext "Nearly half";
             aria-invalid #true;
             aria-expanded #true;
+            aria-required #true;
+            aria-busy #true;
+            aria-sort descending;
+            aria-keyshortcuts "Control+E";
+            aria-current #true;
+            aria-errormessage "#hint";
             labelled-by "#caption";
             described-by "#hint";
         }
@@ -147,9 +164,18 @@ fn semantics(coverage: &mut Coverage) {
         Some(scene.find("hint")),
         "described-by"
     );
+    let properties = semantics.properties.unwrap();
+    assert_eq!(properties.valuetext.as_deref(), Some("Nearly half"));
+    assert_eq!(properties.error_message, Some(scene.find("hint")));
+    assert_eq!(properties.required, Some(true));
+    assert_eq!(properties.busy, Some(true));
+    assert_eq!(properties.sort_direction, Some(SortDirection::Descending));
+    assert_eq!(properties.keyshortcuts.as_deref(), Some("Control+E"));
+    assert_eq!(properties.current, Some(AriaCurrent::True));
     let private = scene.tree.semantic_node(scene.find("private")).unwrap();
     assert!(private.flags.contains(SemanticsFlags::SECRET), "secret");
     assert_eq!(private.value, None);
+    assert!(private.properties.is_none());
 }
 
 fn input_state(coverage: &mut Coverage) {

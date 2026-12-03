@@ -1,0 +1,8 @@
+template Main {
+    text (t)"missing"
+    text "{t('greeting', user=profile.name)}"
+    text "{t('menu', attr='wrong')}"
+    text "{t('menu.label')}"
+    text "{t('plain', extra=7)}"
+    text (t)"dangling"
+}
