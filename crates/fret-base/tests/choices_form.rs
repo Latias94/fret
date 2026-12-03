@@ -22,7 +22,7 @@ action wrench
 action route_change
 template SignalRack {
     box flex-direction=column {
-        base_button on-press=strike {
+        base_button on-press=strike arg="signal" {
             box height=32 { box id=lever part=trigger class=handle width=88 height=32; }
         }
         hold_button on-press=seal hold-ms=400 cancel-threshold=6 {
@@ -297,8 +297,18 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     assert_eq!(ui.action_count("strike"), 1);
     ui.focus("lever");
     ui.key(KeyCode::Space);
+    assert_eq!(ui.action_count("strike"), 0);
+    let _ = ui.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+    });
+    let mut actions = ui.tree.drain_actions();
+    assert!(matches!(actions.next(), Some(UiAction::Trigger {
+        payload: Some(UiValue::Str(payload)), ..
+    }) if payload.as_ref() == "signal"));
+    assert!(actions.next().is_none());
+    drop(actions);
     ui.key(KeyCode::Enter);
-    assert_eq!(ui.action_count("strike"), 2);
+    assert_eq!(ui.action_count("strike"), 1);
     assert_eq!(ui.semantics("lever").role, SemanticsRole::Button);
     let mut disabled = Harness::new(
         &RACK.replace("on-press=strike", "on-press=strike disabled=#true"),

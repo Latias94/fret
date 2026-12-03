@@ -233,9 +233,8 @@ impl HostedSurface {
         {
             return false;
         }
-        let control = self
-            .controls
-            .part_owner(target)
+        let part_owner = self.controls.part_owner(target);
+        let control = part_owner
             .map(|owner| owner.control)
             .or_else(|| self.controls.control(target));
         let kind = control
@@ -262,6 +261,14 @@ impl HostedSurface {
                 .is_some()
         };
         match action {
+            SemanticsActions::ACTIVATE
+                if part_owner.is_some_and(|owner| {
+                    matches!(owner.part.0, "trigger" | "option" | "close")
+                        && self.controls.collection(owner.control).is_some()
+                }) =>
+            {
+                dispatch(self)
+            }
             SemanticsActions::ACTIVATE => {
                 let triggered = self.tree.activate_semantic(self.root, target);
                 dispatch(self) || triggered

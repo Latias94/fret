@@ -1304,7 +1304,8 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
     let mut tree = UiTree::new();
     let root = box_node(&mut tree, None);
     let table = box_node(&mut tree, Some(root));
-    let row = box_node(&mut tree, Some(table));
+    let row_band = box_node(&mut tree, Some(table));
+    let row = box_node(&mut tree, Some(row_band));
     let cell = box_node(&mut tree, Some(row));
     let list = box_node(&mut tree, Some(root));
     let content = box_node(&mut tree, Some(list));
@@ -1337,6 +1338,7 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
                 .unwrap()
         };
         assert_eq!(get(table).data().row_count(), Some(rows));
+        assert_eq!(get(table).data().column_count(), Some(columns));
         assert_eq!(get(row).data().row_index(), Some(9));
         assert_eq!(get(cell).data().column_index(), Some(2));
         for (id, index, inherited) in [(row, 9, rows), (cell, 2, columns), (item, 142, items)] {
@@ -1369,6 +1371,248 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
     );
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
     check(&consumer, 13, 6, 250);
+
+    tree.node_mut(row)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(R::Row).with(|sem| {
+            sem.position_in_set = Some(10);
+            sem.size_of_set = Some(9);
+        })))
+        .unwrap();
+    replay(&mut consumer, projection.update(&mut tree, root));
+    check(&consumer, 13, 9, 250);
+
+    assert!(tree.remove_subtree(row_band));
+    replay(&mut consumer, projection.update(&mut tree, root));
+    let state = consumer.state();
+    let table = state
+        .node_by_tree_local_id(access_id(table), TreeId::ROOT)
+        .unwrap();
+    assert_eq!(table.data().row_count(), Some(13));
+    assert_eq!(table.data().column_count(), None);
+}
+
+#[test]
+fn button_press_state_is_explicit_in_consumer_replay() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let toggle = box_node(&mut tree, Some(root));
+    let plain = box_node(&mut tree, Some(root));
+    let checked = box_node(&mut tree, Some(root));
+    let mixed = box_node(&mut tree, Some(root));
+    for (node, flags) in [(checked, F::CHECKED), (mixed, F::MIXED)] {
+        let mut semantics = SemanticsNode::new(R::Button);
+        semantics.flags = flags;
+        tree.node_mut(node)
+            .unwrap()
+            .set_semantics(Some(semantics))
+            .unwrap();
+    }
+    let channel = tree.intern_state_attr_channel("toggle");
+    tree.node_mut(plain)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(R::Button)))
+        .unwrap();
+    let set_pressed = |tree: &mut UiTree, pressed: Option<bool>| {
+        tree.set_state_attr(
+            toggle,
+            channel,
+            "data-pressed",
+            pressed.map(|pressed| if pressed { "true" } else { "false" }),
+        );
+        tree.set_control_semantics(
+            toggle,
+            pressed.map(|pressed| ControlSemantics {
+                role: R::Button,
+                owned: fret_core::PseudoState::CHECKED,
+                state: if pressed {
+                    fret_core::PseudoState::CHECKED
+                } else {
+                    fret_core::PseudoState::empty()
+                },
+                ..Default::default()
+            }),
+        );
+        if pressed.is_none() {
+            tree.node_mut(toggle)
+                .unwrap()
+                .set_semantics(Some(SemanticsNode::new(R::Button)))
+                .unwrap();
+        }
+    };
+    let projected = |consumer: &Tree, id| {
+        let node = consumer
+            .state()
+            .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+            .unwrap();
+        assert_eq!(node.role(), Role::Button);
+        node.toggled()
+    };
+    set_pressed(&mut tree, Some(false));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    assert_eq!(projected(&consumer, toggle), Some(Toggled::False));
+    assert_eq!(projected(&consumer, plain), None);
+    assert_eq!(projected(&consumer, checked), Some(Toggled::True));
+    assert_eq!(projected(&consumer, mixed), Some(Toggled::Mixed));
+    for (pressed, expected) in [(Some(true), Some(Toggled::True)), (None, None)] {
+        set_pressed(&mut tree, pressed);
+        replay(&mut consumer, projection.update(&mut tree, root));
+        assert_eq!(projected(&consumer, toggle), expected);
+        assert_eq!(projected(&consumer, plain), None);
+    }
+}
+
+#[test]
+fn table_columns_follow_intermediate_roles_and_child_order_incrementally() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let table = box_node(&mut tree, Some(root));
+    let group = box_node(&mut tree, Some(table));
+    let nested = box_node(&mut tree, Some(group));
+    let narrow = box_node(&mut tree, Some(group));
+    let wide = box_node(&mut tree, Some(nested));
+    let set = |tree: &mut UiTree, node, role, columns| {
+        let mut semantic = SemanticsNode::new(role);
+        semantic.size_of_set = columns;
+        tree.node_mut(node)
+            .unwrap()
+            .set_semantics(Some(semantic))
+            .unwrap();
+    };
+    set(&mut tree, table, R::Table, None);
+    set(&mut tree, wide, R::Row, Some(5));
+    set(&mut tree, narrow, R::Row, Some(2));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let columns = |consumer: &Tree| {
+        consumer
+            .state()
+            .node_by_tree_local_id(access_id(table), TreeId::ROOT)
+            .unwrap()
+            .data()
+            .column_count()
+    };
+    assert_eq!(columns(&consumer), Some(5));
+
+    for (role, order, expected) in [
+        (R::Grid, [nested, narrow], 2),
+        (R::Box, [nested, narrow], 5),
+        (R::Box, [narrow, nested], 2),
+    ] {
+        set(&mut tree, nested, role, None);
+        tree.reorder_children(group, &order).unwrap();
+        replay(&mut consumer, projection.update(&mut tree, root));
+        let mut fresh = Projection::new(TreeId::ROOT);
+        let snapshot = Tree::new(fresh.update(&mut tree, root), true);
+        assert_eq!(columns(&consumer), columns(&snapshot));
+        assert_eq!(columns(&consumer), Some(expected));
+    }
+}
+
+#[test]
+fn editable_combo_box_replays_native_text_edits_and_notifies_its_controller() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let trigger = box_node(&mut tree, Some(root));
+    let editor = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("initial".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    for id in [trigger, editor] {
+        tree.node_mut(id)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::new(R::ComboBox)))
+            .unwrap();
+    }
+    tree.set_text_input(editor, Some(Default::default()));
+    assert!(tree.set_focus_in(root, editor));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let check = |consumer: &Tree, value| {
+        let get = |id| {
+            consumer
+                .state()
+                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+                .unwrap()
+        };
+        assert_eq!(get(trigger).role(), Role::ComboBox);
+        assert_eq!(get(editor).role(), Role::EditableComboBox);
+        assert_eq!(get(editor).raw_value(), Some(value));
+        assert!(get(editor).data().supports_action(Action::SetValue));
+        assert!(
+            get(editor)
+                .data()
+                .supports_action(Action::ReplaceSelectedText)
+        );
+    };
+    check(&consumer, "initial");
+
+    for (action, value, expected) in [
+        (Action::SetValue, "abc", "abc"),
+        (Action::ReplaceSelectedText, "z", "azc"),
+    ] {
+        if action == Action::ReplaceSelectedText {
+            assert!(tree.set_text_selection_utf16(editor, [1, 2]));
+        }
+        let expected_notification =
+            fret_core::semantics::SemanticActionRequest::new(&tree, editor, A::EDIT_TEXT, None);
+        assert_eq!(
+            projection.act(
+                &mut tree,
+                editor,
+                action,
+                Some(ActionData::Value(value.into())),
+            ),
+            ActionResult::Widget(expected_notification)
+        );
+        replay(&mut consumer, projection.update(&mut tree, root));
+        check(&consumer, expected);
+    }
+}
+
+#[test]
+fn editable_spin_button_preserves_explicit_value_text_and_numeric_value() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let editor = tree
+        .spawn_child(root, NodeKind::Text("12".into()), NodeStyle::default())
+        .unwrap();
+    tree.set_text_input(editor, Some(Default::default()));
+    let set_valuetext = |tree: &mut UiTree, value: Option<&str>| {
+        tree.node_mut(editor)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::new(R::SpinButton).with(|sem| {
+                sem.numeric = Some(fret_core::semantics::SemanticsNumeric {
+                    value: 12.0,
+                    min: 0.0,
+                    max: 24.0,
+                    step: 1.0,
+                });
+                sem.properties_mut().valuetext = value.map(Into::into);
+            })))
+            .unwrap();
+    };
+    set_valuetext(&mut tree, Some("12 hours"));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let check = |consumer: &Tree, value| {
+        let node = consumer
+            .state()
+            .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+            .unwrap();
+        assert_eq!(node.role(), Role::SpinButton);
+        assert_eq!(node.raw_value(), Some(value));
+        assert_eq!(node.numeric_value(), Some(12.0));
+    };
+    check(&consumer, "12 hours");
+
+    set_valuetext(&mut tree, None);
+    replay(&mut consumer, projection.update(&mut tree, root));
+    check(&consumer, "12");
 }
 
 #[test]

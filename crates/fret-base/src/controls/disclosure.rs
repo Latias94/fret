@@ -1,21 +1,27 @@
-use std::time::Duration;
+use std::{collections::hash_map::Entry, time::Duration};
 
 use fret_core::{
-    ChangeSource, FocusMode, NodeId, PseudoState as P, SeatId, UiTree,
-    input::ControlKeys,
+    ChangeReason, ChangeSource, EditMode, EditPhase, FocusMode, NodeId, NodeStyle,
+    PseudoState as P, SeatId, UiAction, UiTree,
+    behaviors::Interaction,
+    input::{ControlKeys, TransactionId},
+    layout::Length,
     semantics::{Orientation, SemanticsActions as A, SemanticsRole as R},
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
     schema::{PropSpec, PropType},
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
 
 use super::{BaseRuntime, RoutedInput, next_roving, orientation, within};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
-    ControlProjector, ControlSpec, ControlState, EditKey, PartCardinality as Count, PortKind,
+    ControlProjector, ControlSpec, ControlState, EditKey, PartCardinality as Count, PartId,
+    PortDelta, PortKind,
     controls::Behavior,
+    port::WriteRoute,
     projector::{Projection, activation},
     registry::{CONTENT, TRIGGER, project, schema_parts, value_ports},
 };
@@ -27,21 +33,23 @@ const OPEN: ControlPortSpec = ControlPortSpec {
     kind: PortKind::Bool,
 };
 const VALUES: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
+const HEADING: PartId = PartId("heading");
 const ATTRS: &[&str] = &["data-state", "data-orientation"];
 const PARTS: [ControlPartSpec; 2] = [
     ControlPartSpec::new(TRIGGER.0, Count::One),
     ControlPartSpec::new(CONTENT.0, Count::One),
 ];
-const REPEATED: [ControlPartSpec; 2] = [
+const REPEATED: [ControlPartSpec; 3] = [
     ControlPartSpec::new(TRIGGER.0, Count::OneOrMore),
     ControlPartSpec::new(CONTENT.0, Count::OneOrMore),
+    ControlPartSpec::new(HEADING.0, Count::ZeroOrMore),
 ];
 const AXIS: PropSpec = PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"]));
 const REVEAL: PropSpec = PropSpec::new("reveal-duration", PropType::Scalar);
-const PROJECTIONS: &[crate::ProjectionSpec] = &[
+const PROJECTIONS: [crate::ProjectionSpec; 3] = [
     project(None, R::Group, P::INVALID, ATTRS),
     project(Some(TRIGGER), R::Button, P::OPEN.union(P::INVALID), ATTRS),
-    project(Some(CONTENT), R::Group, P::OPEN, ATTRS),
+    project(Some(CONTENT), R::Group, P::OPEN.union(P::INVALID), ATTRS),
 ];
 
 pub(crate) const COLLAPSIBLE: ControlSpec = ControlSpec {
@@ -56,8 +64,9 @@ pub(crate) const COLLAPSIBLE: ControlSpec = ControlSpec {
         OPEN.value_properties()[1],
         AXIS,
         REVEAL,
+        PropSpec::new("atomic-change", PropType::Bool),
     ],
-    projections: PROJECTIONS,
+    projections: &PROJECTIONS,
     focus_owner: Some(TRIGGER),
     active_descendant_target: None,
     keyed_parts: &[],
@@ -72,6 +81,7 @@ pub(crate) const ACCORDION: ControlSpec = ControlSpec {
     schema_parts: &[
         REPEATED[0].to_part_spec().with_paired_key(CONTENT.0),
         REPEATED[1].to_part_spec().with_paired_key(TRIGGER.0),
+        REPEATED[2].to_part_spec(),
     ],
     ports: &value_ports(VALUES),
     properties: &[
@@ -80,8 +90,15 @@ pub(crate) const ACCORDION: ControlSpec = ControlSpec {
         AXIS,
         REVEAL,
         PropSpec::new("multiple", PropType::Bool),
+        PropSpec::new("collapsible", PropType::Bool),
+        PropSpec::new("heading-level", PropType::Scalar),
     ],
-    projections: PROJECTIONS,
+    projections: &[
+        PROJECTIONS[0],
+        PROJECTIONS[1],
+        PROJECTIONS[2],
+        project(Some(HEADING), R::Heading, P::empty(), &[]),
+    ],
     keyed_parts: &[TRIGGER, CONTENT],
     ..COLLAPSIBLE
 };
@@ -90,15 +107,142 @@ pub(crate) const ACCORDION: ControlSpec = ControlSpec {
 pub(crate) struct Disclosure {
     accordion: bool,
     multiple: bool,
+    collapsible: bool,
+    atomic_change: bool,
+    heading_level: usize,
     orientation: Orientation,
     duration: Duration,
+    parts_dirty: bool,
+    triggers: FxHashMap<SmolStr, NodeId>,
+    counterparts: FxHashMap<NodeId, NodeId>,
+    duplicates: FxHashSet<NodeId>,
+    last_accepted: Option<UiValue>,
     panels: FxHashMap<NodeId, Reveal>,
+    moving: FxHashSet<NodeId>,
 }
 
 #[derive(Debug)]
 struct Reveal {
     progress: f32,
     open: bool,
+    frozen: Option<FrozenSize>,
+}
+
+#[derive(Debug)]
+struct FrozenSize {
+    axis: Orientation,
+    size: Length,
+    original: [Length; 4],
+    grow: f32,
+}
+
+impl FrozenSize {
+    fn fields(axis: Orientation, style: &mut NodeStyle) -> [&mut Length; 4] {
+        if axis == Orientation::Vertical {
+            [
+                &mut style.height,
+                &mut style.min_height,
+                &mut style.max_height,
+                &mut style.flex_basis,
+            ]
+        } else {
+            [
+                &mut style.width,
+                &mut style.min_width,
+                &mut style.max_width,
+                &mut style.flex_basis,
+            ]
+        }
+    }
+
+    fn apply(&mut self, style: &mut NodeStyle, first: bool) {
+        for (index, field) in Self::fields(self.axis, style).into_iter().enumerate() {
+            let imposed = if index == 3 { Length::Auto } else { self.size };
+            if first || *field != imposed {
+                self.original[index] = *field;
+                *field = imposed;
+            }
+        }
+        if first || style.flex_grow != 0.0 {
+            self.grow = std::mem::replace(&mut style.flex_grow, 0.0);
+        }
+    }
+
+    fn restore(self, style: &mut NodeStyle) {
+        for (index, field) in Self::fields(self.axis, style).into_iter().enumerate() {
+            let imposed = if index == 3 { Length::Auto } else { self.size };
+            if *field == imposed {
+                *field = self.original[index];
+            }
+        }
+        if style.flex_grow == 0.0 {
+            style.flex_grow = self.grow;
+        }
+    }
+}
+
+impl Reveal {
+    fn eased(&self) -> f32 {
+        self.progress * self.progress * (3.0 - 2.0 * self.progress)
+    }
+
+    fn moving(&self) -> bool {
+        self.progress != f32::from(self.open)
+    }
+
+    fn freeze(&mut self, tree: &mut UiTree, node: NodeId, axis: Orientation) {
+        let Some(bounds) = tree.local_bounds(node) else {
+            return;
+        };
+        let visible = if axis == Orientation::Vertical {
+            bounds.height
+        } else {
+            bounds.width
+        };
+        if visible <= 0.0 || self.eased() <= 0.0 {
+            return;
+        }
+        let mut frozen = FrozenSize {
+            axis,
+            size: Length::Px(visible / self.eased()),
+            original: [Length::Auto; 4],
+            grow: 0.0,
+        };
+        if let Ok(mut slot) = tree.node_mut(node) {
+            let _ = slot.edit_style(|style| frozen.apply(style, true));
+            self.frozen = Some(frozen);
+        }
+    }
+
+    fn update(&mut self, tree: &mut UiTree, node: NodeId, axis: Orientation) {
+        let moving = self.moving();
+        let eased = self.eased();
+        tree.set_control_hidden(node, !self.open && !moving);
+        if let Ok(mut slot) = tree.node_mut(node) {
+            if self
+                .frozen
+                .as_ref()
+                .is_some_and(|freeze| !moving || freeze.axis != axis)
+                && let Some(frozen) = self.frozen.take()
+            {
+                let _ = slot.edit_style(|style| frozen.restore(style));
+            } else if let Some(frozen) = &mut self.frozen {
+                let _ = slot.edit_style(|style| frozen.apply(style, false));
+            }
+            let factor = if moving {
+                UiValue::F64(f64::from(eased.min(1.0 - f32::EPSILON)))
+            } else {
+                UiValue::Null
+            };
+            let (property, other) = if axis == Orientation::Vertical {
+                ("reveal-height", "reveal-width")
+            } else {
+                ("reveal-width", "reveal-height")
+            };
+            let _ = slot.apply_property(other, &UiValue::Null);
+            let _ = slot.apply_property(property, &factor);
+        }
+    }
 }
 
 impl Disclosure {
@@ -106,16 +250,34 @@ impl Disclosure {
         Self {
             accordion: kind == ControlKind::Accordion,
             multiple: false,
+            collapsible: true,
+            atomic_change: false,
+            heading_level: 3,
             orientation: Orientation::Vertical,
             duration: Duration::from_millis(160),
+            parts_dirty: true,
+            triggers: FxHashMap::default(),
+            counterparts: FxHashMap::default(),
+            duplicates: FxHashSet::default(),
+            last_accepted: None,
             panels: FxHashMap::default(),
+            moving: FxHashSet::default(),
         }
     }
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.orientation = orientation(&prop("orientation"), Orientation::Vertical);
         self.multiple = prop("multiple") == UiValue::Bool(true);
+        self.collapsible = prop("collapsible") != UiValue::Bool(false);
+        self.atomic_change = prop("atomic-change").as_bool() == Some(true);
+        let level = prop("heading-level");
+        self.heading_level = level
+            .as_f64()
+            .or_else(|| level.as_i64().map(|level| level as f64))
+            .filter(|level| (1.0..=6.0).contains(level) && level.fract() == 0.0)
+            .map_or(3, |level| level as usize);
         self.duration = super::duration_prop(&prop("reveal-duration"), 160);
+        self.parts_dirty = true;
     }
 
     pub(crate) fn default_value(&self) -> UiValue {
@@ -135,12 +297,139 @@ impl Disclosure {
             return matches!(value, UiValue::Bool(_));
         }
         if self.multiple {
-            value
-                .as_list()
-                .is_some_and(|items| items.iter().all(|item| item.as_str().is_some()))
+            let mut seen = FxHashSet::default();
+            value.as_list().is_some_and(|items| {
+                items.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|key| self.triggers.contains_key(key) && seen.insert(key))
+                })
+            })
         } else {
-            matches!(value, UiValue::Str(_) | UiValue::Null)
+            self.has_key(value) || self.collapsible && *value == UiValue::Null
         }
+    }
+
+    fn has_key(&self, value: &UiValue) -> bool {
+        value
+            .as_str()
+            .is_some_and(|key| self.triggers.contains_key(key))
+    }
+
+    fn locked(&self, open: bool) -> bool {
+        self.accordion && !self.multiple && !self.collapsible && open
+    }
+
+    fn normalize<'a>(
+        &self,
+        value: &UiValue,
+        fallback: impl FnOnce() -> Option<&'a str>,
+    ) -> UiValue {
+        if !self.accordion {
+            return if self.accepts(value) {
+                value.clone()
+            } else {
+                self.last_accepted.clone().unwrap_or(UiValue::Bool(false))
+            };
+        }
+        let value = match value {
+            UiValue::Str(_) | UiValue::Null | UiValue::List(_) => value,
+            _ => self.last_accepted.as_ref().unwrap_or(&UiValue::Null),
+        };
+        if self.multiple {
+            if self.accepts(value) {
+                return value.clone();
+            }
+            let mut seen = FxHashSet::default();
+            return Self::members(value)
+                .iter()
+                .filter(|item| {
+                    item.as_str()
+                        .is_some_and(|key| self.triggers.contains_key(key) && seen.insert(key))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        let first = |value: &UiValue| {
+            Self::members(value)
+                .iter()
+                .find(|item| self.has_key(item))
+                .cloned()
+        };
+        first(value)
+            .or_else(|| {
+                if self.collapsible {
+                    return None;
+                }
+                self.last_accepted
+                    .as_ref()
+                    .and_then(first)
+                    .or_else(|| fallback().map(UiValue::from))
+            })
+            .unwrap_or_default()
+    }
+
+    fn members(value: &UiValue) -> &[UiValue] {
+        value
+            .as_list()
+            .unwrap_or_else(|| std::slice::from_ref(value))
+    }
+
+    fn sync_parts(
+        &mut self,
+        tree: &mut UiTree,
+        parts: &[crate::PartBinding],
+        keys: &FxHashMap<NodeId, SmolStr>,
+    ) {
+        self.parts_dirty = false;
+        self.triggers.clear();
+        self.counterparts.clear();
+        self.duplicates.clear();
+        let mut content = FxHashSet::default();
+        let mut panels = FxHashSet::default();
+        let mut trigger = None;
+        for part in parts.iter().filter(|part| part.owner.part == TRIGGER) {
+            if !self.accordion {
+                trigger = Some(part.node);
+            } else if let Some(key) = keys.get(&part.node) {
+                match self.triggers.entry(key.clone()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(part.node);
+                    }
+                    Entry::Occupied(_) => {
+                        self.duplicates.insert(part.node);
+                    }
+                }
+            }
+        }
+        for part in parts.iter().filter(|part| part.owner.part == CONTENT) {
+            panels.insert(part.node);
+            let trigger = if self.accordion {
+                keys.get(&part.node).and_then(|key| {
+                    if !content.insert(key) {
+                        self.duplicates.insert(part.node);
+                        return None;
+                    }
+                    self.triggers.get(key).copied()
+                })
+            } else {
+                trigger
+            };
+            if let Some(trigger) = trigger {
+                self.counterparts.insert(trigger, part.node);
+                self.counterparts.insert(part.node, trigger);
+            }
+        }
+        self.panels.retain(|node, reveal| {
+            if panels.contains(node) {
+                return true;
+            }
+            reveal.open = true;
+            reveal.progress = 1.0;
+            reveal.update(tree, *node, self.orientation);
+            false
+        });
+        self.moving.retain(|node| panels.contains(node));
     }
 
     fn open(&self, value: &UiValue, key: Option<&str>) -> bool {
@@ -156,11 +445,14 @@ impl Disclosure {
     }
 
     fn proposal(&self, control: &ControlState, trigger: NodeId) -> Option<UiValue> {
-        let value = control.displayed_value();
+        let value = control.accepted_value();
         if !self.accordion {
             return Some(UiValue::Bool(!self.open(value, None)));
         }
         let key = control.part_key(trigger)?;
+        if self.duplicates.contains(&trigger) || self.locked(self.open(value, Some(key))) {
+            return None;
+        }
         if self.multiple {
             let mut values = value.as_list().unwrap_or_default().to_vec();
             if self.open(value, Some(key)) {
@@ -174,23 +466,6 @@ impl Disclosure {
         } else {
             Some(UiValue::from(key))
         }
-    }
-
-    fn counterpart(
-        &self,
-        control: &ControlState,
-        node: NodeId,
-        key: crate::PartId,
-    ) -> Option<NodeId> {
-        if !self.accordion {
-            return control.part(key);
-        }
-        let item = control.part_key(node)?;
-        control
-            .parts
-            .iter()
-            .find(|part| part.owner.part == key && control.part_key(part.node) == Some(item))
-            .map(|part| part.node)
     }
 
     pub(crate) fn project(
@@ -211,13 +486,23 @@ impl Disclosure {
         );
         for binding in &control.parts {
             let node = binding.node;
-            let open = self.open(&control.accepted, control.part_key(node));
+            if binding.owner.part == HEADING {
+                let mut projection = Projection::default();
+                projection.semantics.level = Some(self.heading_level);
+                projector.project(tree, control.spec, node, Some(HEADING), projection);
+                continue;
+            }
+            let duplicate = self.duplicates.contains(&node);
+            let open = !duplicate && self.open(&control.accepted, control.part_key(node));
             let mut projection = Projection {
                 pseudo: control.projected_state(),
                 state: Some(if open { "open" } else { "closed" }),
                 ..Default::default()
             };
             projection.pseudo.set(P::OPEN, open);
+            projection
+                .pseudo
+                .set(P::INVALID, duplicate || control.issue().is_some());
             projection.semantics.orientation = Some(self.orientation);
             if binding.owner.part == TRIGGER {
                 activation(
@@ -233,29 +518,15 @@ impl Disclosure {
                 projection
                     .semantics
                     .controls
-                    .extend(self.counterpart(control, node, CONTENT));
-                if control.writable() {
+                    .extend(self.counterparts.get(&node).copied());
+                projection.semantics.aria_disabled = duplicate || self.locked(open);
+                projection.semantics.focus_when_disabled = self.locked(open);
+                if control.writable() && !projection.semantics.aria_disabled {
                     projection.semantics.actions =
                         A::ACTIVATE | if open { A::COLLAPSE } else { A::EXPAND };
                 }
-            } else if let Some(reveal) = self.panels.get(&node) {
-                tree.set_control_hidden(node, !open && reveal.progress == 0.0);
+            } else {
                 projection.semantics.inert = !open;
-                if let Ok(mut slot) = tree.node_mut(node) {
-                    let eased = reveal.progress * reveal.progress * (3.0 - 2.0 * reveal.progress);
-                    let property = if self.orientation == Orientation::Vertical {
-                        "reveal-height"
-                    } else {
-                        "reveal-width"
-                    };
-                    let other = if self.orientation == Orientation::Vertical {
-                        "reveal-width"
-                    } else {
-                        "reveal-height"
-                    };
-                    let _ = slot.apply_property(other, &UiValue::F64(1.0));
-                    let _ = slot.apply_property(property, &UiValue::F64(f64::from(eased)));
-                }
             }
             projector.project(
                 tree,
@@ -274,10 +545,58 @@ impl BaseRuntime {
         let Behavior::Disclosure(disclosure) = &mut control.behavior else {
             return;
         };
+        if disclosure.parts_dirty {
+            disclosure.sync_parts(tree, &control.parts, &control.keys);
+        }
+        let fallback = || {
+            let mut triggers = control.parts.iter().filter(|part| {
+                part.owner.part == TRIGGER
+                    && control.keys.contains_key(&part.node)
+                    && !disclosure.duplicates.contains(&part.node)
+            });
+            triggers
+                .clone()
+                .find(|part| !tree.pseudo_state(part.node).contains(P::DISABLED))
+                .or_else(|| triggers.next())
+                .and_then(|part| control.keys.get(&part.node).map(SmolStr::as_str))
+        };
+        let accepted = &mut control.value_state.accepted;
+        let canonical = if control.value_state.secret {
+            UiValue::Null
+        } else {
+            disclosure.normalize(accepted, fallback)
+        };
+        if *accepted != canonical {
+            let raw = std::mem::replace(accepted, canonical.clone());
+            if let Some(PortDelta::ValueChanged {
+                control: changed,
+                current,
+                previous,
+                ..
+            }) = self.delta.ports.last_mut()
+                && *changed == id
+                && *current == raw
+            {
+                *current = canonical.clone();
+                if *previous == *current {
+                    self.delta.ports.pop();
+                }
+            } else if let Some(port) = control.spec.value_port() {
+                self.delta.ports.push(PortDelta::ValueChanged {
+                    control: id,
+                    port: port.name,
+                    previous: raw,
+                    current: canonical.clone(),
+                    revision: control.value_state.revision,
+                    source: control.value_state.source,
+                    reason: control.value_state.reason,
+                });
+            }
+        }
+        disclosure.last_accepted = (!control.value_state.secret).then_some(canonical);
         let mut recoveries = smallvec::SmallVec::<[_; 2]>::new();
-        disclosure
-            .panels
-            .retain(|node, _| control.parts.iter().any(|part| part.node == *node));
+        let mut updates = smallvec::SmallVec::<[_; 4]>::new();
+        let immediate = disclosure.duration.is_zero() || tree.reduced_motion();
         for part in control
             .parts
             .iter()
@@ -285,37 +604,51 @@ impl BaseRuntime {
         {
             let node = part.node;
             let key = control.keys.get(&node).map(smol_str::SmolStr::as_str);
-            let open = disclosure.open(&control.value_state.accepted, key);
-            let reveal = disclosure.panels.entry(node).or_insert(Reveal {
+            let open = !disclosure.duplicates.contains(&node)
+                && disclosure.open(&control.value_state.accepted, key);
+            let entry = disclosure.panels.entry(node);
+            let added = matches!(entry, Entry::Vacant(_));
+            let reveal = entry.or_insert(Reveal {
                 progress: f32::from(open),
                 open,
+                frozen: None,
             });
+            let changed = reveal.open != open;
             if reveal.open && !open {
-                recoveries.extend(
-                    tree.focused_seats()
-                        .filter(|(_, focused)| within(tree, *focused, node))
-                        .map(|(seat, _)| (seat, node)),
-                );
+                if let Some(&trigger) = disclosure.counterparts.get(&node) {
+                    recoveries.extend(
+                        tree.focused_seats()
+                            .filter(|(_, focused)| within(tree, *focused, node))
+                            .map(|(seat, _)| (seat, trigger)),
+                    );
+                }
+                if !immediate && reveal.frozen.is_none() {
+                    reveal.freeze(tree, node, disclosure.orientation);
+                }
             }
             reveal.open = open;
-            if disclosure.duration.is_zero() {
+            if immediate {
                 reveal.progress = f32::from(open);
             }
-        }
-        let moving = disclosure
-            .panels
-            .values()
-            .any(|reveal| reveal.progress != f32::from(reveal.open));
-        for (seat, node) in recoveries {
-            let Behavior::Disclosure(disclosure) = &control.behavior else {
-                break;
-            };
-            if let Some(trigger) = disclosure.counterpart(control, node, TRIGGER) {
-                let surface = super::presenting_root(tree, control.root);
-                let _ = tree.set_focus_for_seat(surface, seat, trigger);
+            if added || changed || reveal.frozen.is_some() || disclosure.moving.contains(&node) {
+                updates.push(node);
             }
         }
-        if moving {
+        for (seat, trigger) in recoveries {
+            let surface = super::presenting_root(tree, control.root);
+            let _ = tree.set_focus_for_seat(surface, seat, trigger);
+        }
+        for node in updates {
+            if let Some(reveal) = disclosure.panels.get_mut(&node) {
+                reveal.update(tree, node, disclosure.orientation);
+                if reveal.moving() {
+                    disclosure.moving.insert(node);
+                } else {
+                    disclosure.moving.remove(&node);
+                }
+            }
+        }
+        if !disclosure.moving.is_empty() {
             self.timed.insert(id);
             tree.request_anim_frame(control.root);
         } else {
@@ -329,18 +662,32 @@ impl BaseRuntime {
         id: ControlId,
         elapsed: Duration,
     ) {
-        let Behavior::Disclosure(disclosure) = &mut self.controls[id].behavior else {
+        let control = &mut self.controls[id];
+        let Behavior::Disclosure(disclosure) = &mut control.behavior else {
             return;
         };
-        let travel = (elapsed.as_secs_f32() / disclosure.duration.as_secs_f32()).clamp(0.0, 1.0);
-        for reveal in disclosure.panels.values_mut() {
+        let travel = if disclosure.duration.is_zero() || tree.reduced_motion() {
+            1.0
+        } else {
+            (elapsed.as_secs_f32() / disclosure.duration.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        disclosure.moving.retain(|node| {
+            let Some(reveal) = disclosure.panels.get_mut(node) else {
+                return false;
+            };
             reveal.progress = if reveal.open {
                 (reveal.progress + travel).min(1.0)
             } else {
                 (reveal.progress - travel).max(0.0)
             };
+            reveal.update(tree, *node, disclosure.orientation);
+            reveal.moving()
+        });
+        if disclosure.moving.is_empty() {
+            self.timed.remove(&id);
+        } else {
+            tree.request_anim_frame(control.root);
         }
-        self.project(tree, id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -362,6 +709,41 @@ impl BaseRuntime {
             return None;
         }
         let value = disclosure.proposal(control, target)?;
+        if disclosure.atomic_change
+            && let Some(WriteRoute::HostPath(path)) = control
+                .port
+                .write_route(store, self.transactional_row_source)
+        {
+            if !control.writable()
+                || control.port.is_secret(store)
+                || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
+            {
+                return None;
+            }
+            let (path, channel) = store
+                .vector_projection(path)
+                .map_or((path, None), |(path, channel)| (path, Some(channel)));
+            let tx = TransactionId::allocate();
+            return tree
+                .try_emit_action(UiAction::SetPath {
+                    source: control.root,
+                    path,
+                    mode: EditMode::Absolute(value),
+                    phase: EditPhase::Commit,
+                    source_kind: source,
+                    reason: ChangeReason::TriggerToggle,
+                    seat,
+                    surface: tree.surface_origin(surface),
+                    tx,
+                    channel,
+                })
+                .then_some(EditKey {
+                    control: id,
+                    generation: control.generation,
+                    seat,
+                    tx: tx.0,
+                });
+        }
         self.handle_with_reason(
             tree,
             store,
@@ -397,7 +779,9 @@ impl BaseRuntime {
         let triggers = control
             .parts
             .iter()
-            .filter(|part| part.owner.part == TRIGGER)
+            .filter(|part| {
+                part.owner.part == TRIGGER && !disclosure.duplicates.contains(&part.node)
+            })
             .map(|part| part.node);
         next_roving(
             input.tree,

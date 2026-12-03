@@ -6,7 +6,7 @@ style ".app-radio-title" {
     font-weight 500
 }
 style ".app-radio-options" { gap $space.xs; align-items start; }
-style ".app-radio-options.vertical" { flex-direction column; }
+style ".app-radio-options[data-orientation='vertical']" { flex-direction column; }
 style ".app-radio-option" {
     min-height $control.row-height
     min-width 0
@@ -35,9 +35,10 @@ style ".app-radio-marker" {
     radius $radius.pill
     transition border-color "80ms" ease-out
 }
-style ".app-radio-marker.checked" { border-color $accent.primary; }
+style ".app-radio-marker[data-state='checked']" { border-color $accent.primary; }
 style ".app-radio-marker:disabled" { border-color $border.default; }
-style ".app-radio-dot" { width 8; height 8; bg $accent.primary; radius $radius.pill; }
+style ".app-radio-dot" { width 8; height 8; bg $accent.primary; radius $radius.pill; opacity 0; }
+style ".app-radio-dot[data-state='checked']" { opacity 1; }
 style ".app-radio-dot:disabled" { bg $text.disabled; }
 style ".app-radio-caption" {
     min-width 0
@@ -56,17 +57,19 @@ export template RadioGroup {
     param selected
     param label: string = "Options"
     param orientation: string = "vertical"
+    param activation: string = "automatic"
+    param enter_activates: bool = #false
     param disabled: bool = #false
 
     box id=radio-group part=root class=app-radio-group disabled="{disabled}" ...rest {
         text id=radio-group-label part=label class=app-radio-title value="{label}"
-        radio_group id=radio-options part=options class=app-radio-options class:vertical="{orientation != 'horizontal'}" \
-            labelled-by="#radio-group-label" orientation="{orientation}" bind:value="{selected}" when="{(len(items) ?? 0) > 0}" {
+        radio_group id=radio-options part=options class=app-radio-options labelled-by="#radio-group-label" \
+            orientation="{orientation}" activation="{activation}" enter-activates="{enter_activates}" bind:value="{selected}" when="{(len(items) ?? 0) > 0}" {
             for id=radio-items item=item in="{items}" key=id {
                 box id=radio-option part=item class=app-radio-option item-key="{item.id}" labelled-by="#radio-caption" \
                     disabled="{item.disabled == true}" {
-                    box id=radio-marker part=indicator class=app-radio-marker class:checked="{selected == item.id}" pointer-filter=ignore-tree {
-                        box id=radio-dot part=dot class=app-radio-dot when="{selected == item.id}"
+                    box id=radio-marker part=indicator class=app-radio-marker pointer-filter=ignore-tree {
+                        box id=radio-dot part=dot class=app-radio-dot pointer-filter=ignore-tree
                     }
                     text id=radio-caption class=app-radio-caption value="{item.label}"
                 }

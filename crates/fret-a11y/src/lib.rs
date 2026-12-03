@@ -206,6 +206,43 @@ impl ProjectionPass<'_> {
         }
         Some(semantic)
     }
+
+    fn table_ancestor(&mut self, parent: NodeId) -> Option<NodeId> {
+        for id in ancestors(self.tree, parent) {
+            match self.node(id)?.role {
+                SemanticsRole::Table | SemanticsRole::Grid => return Some(id),
+                SemanticsRole::Row => return None,
+                _ if self.scope.root_set.contains(&id) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn column_count(&mut self, table: NodeId) -> Option<usize> {
+        let mut pending: Vec<_> = self.tree.children(table).iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            if self.scope.root_set.contains(&id)
+                || self.tree.layers().is_layer_root(id)
+                || self.flags(id).is_none()
+            {
+                continue;
+            }
+            let Some(semantic) = self.semantics.node(id) else {
+                continue;
+            };
+            match semantic.role {
+                SemanticsRole::Row => {
+                    if semantic.size_of_set.is_some() {
+                        return semantic.size_of_set;
+                    }
+                }
+                SemanticsRole::Table | SemanticsRole::Grid => {}
+                _ => pending.extend(self.tree.children(id).iter().rev().copied()),
+            }
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -675,6 +712,31 @@ impl Accessibility {
             } else {
                 Vec::new()
             };
+            if !snapshot {
+                let old_columns = old
+                    .as_ref()
+                    .filter(|old| old.shell.role() == Role::Row)
+                    .and_then(|old| old.shell.size_of_set());
+                let columns = semantic
+                    .as_ref()
+                    .filter(|sem| sem.role == SemanticsRole::Row)
+                    .and_then(|sem| sem.size_of_set);
+                let role = semantic.as_ref().map(|sem| role(sem, false));
+                let table_boundary = |role| matches!(role, Role::Table | Role::Grid | Role::Row);
+                if old_columns != columns
+                    || old
+                        .as_ref()
+                        .is_some_and(|old| table_boundary(old.shell.role()))
+                        != role.is_some_and(table_boundary)
+                    || old.as_ref().is_some_and(|old| old.children != children)
+                    || old.is_some() && old_parent != parent
+                {
+                    work.rebuild(
+                        old_parent.and_then(|parent| self.published_table_ancestor(parent)),
+                    );
+                    work.rebuild(parent.and_then(|parent| pass.table_ancestor(parent)));
+                }
+            }
             if let Some(old) = &old
                 && !old.children.is_empty()
                 && old.children != children
@@ -706,6 +768,11 @@ impl Accessibility {
 
             let scrollable = tree.node_scrolls(id);
             let mut node = project_node(tree, id, &semantic);
+            if matches!(node.role(), Role::Table | Role::Grid)
+                && let Some(columns) = pass.column_count(id)
+            {
+                node.set_column_count(columns);
+            }
             place(&mut node, spatial(tree, id, parent));
             project_links(&mut pass, id, &semantic, &mut node);
             if scrollable || node.role() == Role::ScrollView {
@@ -823,6 +890,17 @@ impl Accessibility {
         output
     }
 
+    fn published_table_ancestor(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            let published = self.nodes.get(&id)?;
+            match published.shell.role() {
+                Role::Table | Role::Grid => return Some(id),
+                Role::Row => return None,
+                _ => id = published.parent?,
+            }
+        }
+    }
+
     fn track_links(&mut self, id: NodeId, old: &[NodeId], new: &[NodeId]) {
         for target in old
             .iter()
@@ -870,6 +948,7 @@ impl Accessibility {
     }
 
     /// Applies a native request or returns a validated action for the caller's controller.
+    /// Editable combo boxes return an `EDIT_TEXT` notification after applying a text edit.
     #[must_use]
     pub fn action(&self, tree: &mut UiTree, request: ActionRequest) -> ActionResult {
         self.route_action(tree, request)
@@ -912,9 +991,8 @@ impl Accessibility {
         {
             return None;
         }
-        let action = capability;
         let semantics_id = tree.semantics_id(id);
-        let widget = |numeric| {
+        let widget = |action, numeric| {
             Some(ActionResult::Widget(SemanticActionRequest {
                 target: id,
                 semantics_id,
@@ -923,8 +1001,30 @@ impl Accessibility {
             }))
         };
         let handled = match (request.action, request.data) {
-            (Action::Click, None) => return widget(None),
-            (Action::Focus, None) => tree.set_accessibility_focus(root, id),
+            (Action::Click, None) => return widget(capability, None),
+            (Action::Focus, None) => {
+                if let Some(previous) = tree.focused()
+                    && tree
+                        .state_attr(previous, "data-a11y-tab-focus-request")
+                        .is_some()
+                {
+                    let channel = tree.intern_state_attr_channel("accesskit-tab-focus");
+                    tree.set_state_attr(previous, channel, "data-a11y-tab-focus-request", None);
+                }
+                let applied = tree.set_accessibility_focus(root, id);
+                if applied
+                    && tree.focused() == Some(id)
+                    && semantic.role == SemanticsRole::Tab
+                    && !semantic.flags.contains(F::SELECTED)
+                    && tree.state_attr(id, "data-activation") == Some("automatic")
+                {
+                    let channel = tree.intern_state_attr_channel("accesskit-tab-focus");
+                    tree.set_state_attr(id, channel, "data-a11y-tab-focus-request", Some("true"));
+                    tree.mark_dirty(id, fret_core::DirtyFlags::LAYOUT);
+                    tree.request_anim_frame(id);
+                }
+                applied
+            }
             (Action::SetTextSelection, Some(ActionData::SetTextSelection(selection))) => {
                 let edit = tree.text_edit(id)?;
                 let text = published
@@ -935,12 +1035,21 @@ impl Accessibility {
                 let focus = text.utf16(selection.focus)?;
                 tree.set_visual_text_selection_utf16(id, [anchor, focus])
             }
-            (Action::ReplaceSelectedText, Some(ActionData::Value(value))) => {
-                tree.edit_semantic_text_utf16(root, id, tree.selected_range_utf16(id)?, &value)
-            }
-            (Action::SetValue, Some(ActionData::Value(value))) => {
-                let end = tree.text_edit(id)?.draft().encode_utf16().count();
-                tree.edit_semantic_text_utf16(root, id, fret_core::Utf16Range::new(0, end), &value)
+            (
+                action @ (Action::ReplaceSelectedText | Action::SetValue),
+                Some(ActionData::Value(value)),
+            ) => {
+                let range = if action == Action::ReplaceSelectedText {
+                    tree.selected_range_utf16(id)?
+                } else {
+                    let end = tree.text_edit(id)?.draft().encode_utf16().count();
+                    fret_core::Utf16Range::new(0, end)
+                };
+                let applied = tree.edit_semantic_text_utf16(root, id, range, &value);
+                if applied && semantic.role == SemanticsRole::ComboBox {
+                    return widget(A::EDIT_TEXT, None);
+                }
+                applied
             }
             (Action::SetValue | Action::Increment | Action::Decrement, data) => {
                 let absolute = match data {
@@ -948,13 +1057,13 @@ impl Accessibility {
                     Some(ActionData::NumericValue(value)) => Some(value),
                     _ => return None,
                 };
-                let value = semantic.numeric?.action_value(action, absolute)?;
-                return widget(Some(value));
+                let value = semantic.numeric?.action_value(capability, absolute)?;
+                return widget(capability, Some(value));
             }
-            (Action::Expand | Action::Collapse, None) => return widget(None),
+            (Action::Expand | Action::Collapse, None) => return widget(capability, None),
             (Action::SetScrollOffset, Some(ActionData::SetScrollOffset(point))) => {
                 let scroll = SemanticScroll::Offset([point.x as f32, point.y as f32]);
-                tree.run_semantic_navigation(root, id, action, Some(scroll))
+                tree.run_semantic_navigation(root, id, capability, Some(scroll))
             }
             (
                 Action::ScrollUp | Action::ScrollDown | Action::ScrollLeft | Action::ScrollRight,
@@ -965,13 +1074,13 @@ impl Accessibility {
                     Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item))
                 )
                 .then_some(SemanticScroll::Item);
-                tree.run_semantic_navigation(root, id, action, scroll)
+                tree.run_semantic_navigation(root, id, capability, scroll)
             }
             (Action::ScrollIntoView, None | Some(ActionData::ScrollHint(_)))
             | (
                 Action::ShowContextMenu | Action::Blur | Action::ShowTooltip | Action::HideTooltip,
                 None,
-            ) => tree.run_semantic_navigation(root, id, action, None),
+            ) => tree.run_semantic_navigation(root, id, capability, None),
             _ => return None,
         };
         handled.then_some(ActionResult::Handled)
@@ -1098,6 +1207,8 @@ fn link_targets(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Vec<Node
     let mut targets: Vec<_> = [
         relations.labelled_by,
         relations.described_by,
+        semantic.labelled_by,
+        semantic.described_by,
         semantic.active_descendant,
         semantic
             .properties
@@ -1202,7 +1313,7 @@ fn update(tree_id: TreeId, initial: bool, focus: AccessId, nodes: Nodes) -> Tree
     }
 }
 
-fn role(semantic: &SemanticsNode) -> Role {
+fn role(semantic: &SemanticsNode, editable: bool) -> Role {
     use SemanticsRole as R;
     match semantic.role {
         R::Auto | R::Box if semantic.flags.contains(F::MODAL) => Role::Dialog,
@@ -1234,6 +1345,7 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::Dialog => Role::Dialog,
         R::AlertDialog => Role::AlertDialog,
         R::ProgressIndicator => Role::ProgressIndicator,
+        R::ComboBox if editable => Role::EditableComboBox,
         R::ComboBox => Role::ComboBox,
         R::Switch => Role::Switch,
         R::Slider => Role::Slider,
@@ -1283,7 +1395,24 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     use fret_core::semantics::{HasPopup, Orientation};
 
     let flags = semantic.flags;
-    let role = role(semantic);
+    let editable = tree
+        .text_edit(id)
+        .is_some_and(|edit| edit.config().is_some());
+    let pressed = match semantic.role {
+        SemanticsRole::Button | SemanticsRole::Switch => {
+            match tree.state_attr(id, "data-pressed") {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let role = if pressed.is_some() {
+        Role::Button
+    } else {
+        role(semantic, editable)
+    };
     let mut node = Node::new(role);
     let label = semantic.label.as_deref();
     if let Some(label) = label.filter(|_| role != Role::Label) {
@@ -1295,12 +1424,15 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         .and_then(|props| props.valuetext.as_deref())
         .filter(|_| {
             // AccessKit uses the same property for range descriptions and editable text.
-            !matches!(
-                role,
-                Role::Label | Role::TextInput | Role::MultilineTextInput | Role::PasswordInput
-            ) && tree
-                .text_edit(id)
-                .is_none_or(|edit| edit.config().is_none())
+            role == Role::SpinButton
+                || !editable
+                    && !matches!(
+                        role,
+                        Role::Label
+                            | Role::TextInput
+                            | Role::MultilineTextInput
+                            | Role::PasswordInput
+                    )
         });
     if let Some(value) = valuetext.or(semantic.value.as_deref()).or(fallback) {
         node.set_value(value);
@@ -1397,23 +1529,24 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
             set(&mut node);
         }
     }
-    if flags.contains(F::MIXED) {
-        node.set_toggled(Toggled::Mixed);
-    } else if flags.contains(F::CHECKED)
-        || matches!(
-            role,
-            Role::CheckBox
-                | Role::RadioButton
-                | Role::Switch
-                | Role::MenuItemCheckBox
-                | Role::MenuItemRadio
-        )
-    {
-        let toggled = if flags.contains(F::CHECKED) {
-            Toggled::True
-        } else {
-            Toggled::False
-        };
+    let toggled = match role {
+        Role::Button if pressed.is_some() => pressed.map(|pressed| {
+            if pressed {
+                Toggled::True
+            } else {
+                Toggled::False
+            }
+        }),
+        _ if flags.contains(F::MIXED) => Some(Toggled::Mixed),
+        _ if flags.contains(F::CHECKED) => Some(Toggled::True),
+        Role::CheckBox
+        | Role::RadioButton
+        | Role::Switch
+        | Role::MenuItemCheckBox
+        | Role::MenuItemRadio => Some(Toggled::False),
+        _ => None,
+    };
+    if let Some(toggled) = toggled {
         node.set_toggled(toggled);
     }
     let caps = semantic.actions;

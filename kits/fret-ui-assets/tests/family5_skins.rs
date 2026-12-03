@@ -1,0 +1,1260 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{sync::Arc, time::Duration};
+
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{
+    Accessibility, ActionResult, GraftTarget,
+    accesskit::{Action, ActionRequest, NodeId as AccessId, Role, Toggled, TreeId},
+};
+use fret_core::{
+    EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    PointerButton, PointerId, SeatId, UiAction, input::PointerPhase, text::TextLayoutCache,
+};
+use fret_data::{
+    DataStore, UiValue,
+    asset::{
+        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
+        MemoryAssetProvider, load_blueprint,
+    },
+};
+use fret_test::{FretTester, ddmin};
+use fret_ui_assets::BuiltinAssetProvider;
+
+const OFFICIAL: &str = r##"
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/accordion.fret"
+import "@fret-ui/app/components/button.fret"
+import "@fret-ui/app/components/checkbox.fret"
+import "@fret-ui/app/components/checkbox_group.fret"
+import "@fret-ui/app/components/radio_group.fret"
+import "@fret-ui/app/components/switch.fret"
+import "@fret-ui/app/components/tabs.fret"
+import "@fret-ui/app/components/toggle.fret"
+import "@fret-ui/studio/themes/dark.fret" as=studio
+import "@fret-ui/studio/components/dock_tab_bar.fret" as=studio
+import "@fret-ui/studio/components/icon_button.fret" as=studio
+import "@fret-ui/studio/components/inspector_section.fret" as=studio
+
+template StudioTest {
+    box width=320 flex-direction=column gap=8 theme=inspector_audit {
+        button "Before" id=before height=24
+        use studio::DockTabBar tabs="{dock_rows}" active="{tab_selection}" on_close=close
+        button "After" id=after height=24
+        toolbar { use studio::IconButton part=item label="Save" icon="m0 0 8 8" on_click=press action_arg=studio; }
+        use studio::InspectorSection label="Inspector" default_expanded=#true { text "Content"; }
+    }
+}
+
+theme inspector_audit {
+    export style "::part(toggle)" { padding-start 9; }
+    export style "::part(body)" { padding-top 13; }
+}
+
+template ControlledTest {
+    box flex-direction=column width=320 {
+        use Accordion items="{rows}" expanded="{accordion_value}" on_toggle=select reveal_duration=0
+        use Button part=item label="Save" action="{button_action}" payload=save disabled="{blocked}"
+    }
+}
+
+template AutomaticTest {
+    tabs id=automatic value="{tab_selection}" on-change=select {
+        box part=strip {
+            box id=tab-a part=tab item-key=a width=80 height=24 on-click=close
+            box id=tab-b part=tab item-key=b width=80 height=24
+            box id=tab-c part=tab item-key=c width=80 height=24 forward-focus="#destination" on-click=close {
+                button "Destination" id=destination width=80 height=24
+            }
+        }
+    }
+}
+
+template TabsTest {
+    box width=320 flex-direction=column {
+        button "Before" id=before height=24
+        use Tabs items="{rows}" selected="{tab_selection}" activation=manual orientation=vertical on-close=close {
+            slot tabs {
+                box id=tab-a part=tab item-key="{first_key}" aria-label="Alpha" height=28 width=130 closable=#true
+                box id=tab-b part=tab item-key=b aria-label="Beta" height=28 width=130 closable=#true when="{middle}" disabled="{blocked}"
+                box id=tab-c part=tab item-key=c aria-label="Gamma" height=28 width=130 closable=#true
+            }
+            slot panel { text "Content"; }
+        }
+        button "After" id=after height=24
+    }
+}
+
+template DisclosureTest {
+    box width=320 flex-direction=column {
+        use Accordion items="{rows}" expanded="{expanded}" multiple="{multiple}" collapsible=#false reveal_duration=0 heading_level=4
+        use Collapsible open="{disclosure_open}" reveal_duration=0 { text "More details"; }
+    }
+}
+
+template ButtonsTest {
+    box width=320 flex-direction=column gap=12 {
+        use Button label="Save" action=press payload=save
+        use Button label="Commit" action=press payload=commit hold_ms=100
+    }
+}
+
+template ChoicesTest {
+    box width=320 flex-direction=column gap=8 {
+        use Toggle checked="{pressed}"
+        use ToggleGroup items="{rows}" selected="{toggles}" allow_empty=#false
+        use Checkbox checked="{checked}"
+        use CheckboxGroup items="{rows}" selected="{checks}" select_all_label="Select all"
+        use Switch checked="{enabled}"
+        button "Before" id=before height=24
+        use RadioGroup items="{rows}" selected="{radio_selection}" activation=manual
+    }
+}
+"##;
+
+const INDEPENDENT: &str = r##"
+template TabsTest {
+    box width=320 flex-direction=column {
+    button "Before" id=before height=24
+    tabs id=tabs flex-direction=column bind:value="{tab_selection}" activation=manual orientation=vertical on-close=close {
+        box id=tabs-list part=strip flex-direction=column {
+            text "Alpha" id=tab-a part=tab item-key="{first_key}" height=28 width=130 closable=#true
+            text "Beta" id=tab-b part=tab item-key=b height=28 width=130 closable=#true when="{middle}" disabled="{blocked}"
+            text "Gamma" id=tab-c part=tab item-key=c height=28 width=130 closable=#true
+        }
+        text "Alpha content" id=panel-a part=panel item-key=a height=24
+        text "Beta content" id=panel-b part=panel item-key=b height=24
+        text "Gamma content" id=panel-c part=panel item-key=c height=24
+    }
+    button "After" id=after height=24
+    }
+}
+
+template DisclosureTest {
+    box width=320 flex-direction=column {
+        accordion id=accordion-sections value="{expanded}" multiple="{multiple}" collapsible=#false reveal-duration=0 heading-level=4 {
+            box flex-direction=column {
+                for item=row in="{rows}" key=id {
+                    box flex-direction=column {
+                        box part=heading {
+                            text id=accordion-toggle part=trigger item-key="{row.id}" value="{row.label}" height=32
+                        }
+                        box id=accordion-mark width=14 height=14 visual-from="#accordion-toggle open" pointer-filter=ignore-tree
+                        text id=accordion-body part=content item-key="{row.id}" value="{row.content}" height=22
+                    }
+                }
+            }
+        }
+        collapsible bind:open="{disclosure_open}" reveal-duration=0 flex-direction=column {
+            text "Details" id=collapsible-toggle part=trigger width=180 height=28
+            text "More details" id=collapsible-body part=content width=180 height=24
+        }
+    }
+}
+
+template ButtonsTest {
+    box width=320 gap=12 {
+        base_button {
+            text "Save" id=button part=trigger width=96 height=36 on-press=press arg=save
+        }
+        hold_button hold-ms=100 {
+            box id=hold-button part=trigger height=42 width=110 aria-label="Commit" on-press=press arg=commit {
+                box align-items=center { text "Commit" id=caption width=60 height=28; }
+            }
+        }
+    }
+}
+
+template ChoicesTest {
+    box width=320 flex-direction=column gap=8 {
+        toggle bind:value="{pressed}" { text "Toggle" id=toggle-trigger part=trigger height=26; }
+        toggle_group id=toggle-group bind:value="{toggles}" allow-empty=#false {
+            for item=row in="{rows}" key=id {
+                text id=toggle-item part=item item-key="{row.id}" value="{row.label}" width=85 height=26
+            }
+        }
+        checkbox bind:value="{checked}" {
+            box id=checkbox part=trigger aria-label="Show grid" height=28 {
+                box id=checkbox-glyph part=glyph width=16 height=16 pointer-filter=ignore-tree
+            }
+        }
+        checkbox_group id=checkbox-group bind:value="{checks}" flex-direction=column {
+            text "Select all" id=checkbox-group-all part=trigger height=26
+            for item=row in="{rows}" key=id {
+                text id=checkbox-group-item part=item item-key="{row.id}" value="{row.label}" disabled="{row.disabled}" height=26
+            }
+        }
+        switch bind:value="{enabled}" {
+            box id=switch part=trigger aria-label="Auto-save" height=28 {
+                box id=switch-thumb part=thumb width=14 height=14 pointer-filter=ignore-tree
+            }
+        }
+        button "Before" id=before height=24
+        radio_group id=radio-options bind:value="{radio_selection}" orientation=vertical activation=manual flex-direction=column {
+            for item=row in="{rows}" key=id {
+                box id=radio-option part=item item-key="{row.id}" disabled="{row.disabled}" aria-label="{row.label}" height=26 {
+                    box id=radio-dot part=dot width=12 height=12 pointer-filter=ignore-tree
+                }
+            }
+        }
+    }
+}
+"##;
+
+const CONTRACT: &str = r#"
+extern rows list
+extern dock_rows list
+state accordion_value "c" type=any
+state button_action "press" type=any
+extern expanded list
+extern multiple bool
+extern tab_selection string
+extern first_key string
+extern middle bool
+extern blocked bool
+extern radio_selection string
+extern initial_checks list
+state disclosure_open #false
+state pressed #false
+state toggles "a"
+state checked #null type=any
+state checks "{initial_checks}" type=any
+action press
+action close
+action select
+"#;
+
+fn mount(source: &str, template: &str) -> FretTester {
+    let builtin = BuiltinAssetProvider::new();
+    let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
+    let mut provider = CompositeAssetProvider::new(memory, builtin).unwrap();
+    provider
+        .primary_mut()
+        .insert(
+            "family5.fret",
+            AssetBytes::Shared(Arc::from(format!("{source}\n{CONTRACT}").into_bytes())),
+        )
+        .unwrap();
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut provider, &AssetUri::new("family5.fret").unwrap()).unwrap()
+    else {
+        panic!("fixture must load synchronously");
+    };
+    let mut store = DataStore::new();
+    let rows = [
+        ("a", "Alpha", false),
+        ("b", "Beta", true),
+        ("c", "Gamma", false),
+    ]
+    .map(|(key, label, disabled)| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), key.into()),
+                ("label".into(), label.into()),
+                ("content".into(), label.into()),
+                ("disabled".into(), disabled.into()),
+            ]
+            .into(),
+        ))
+    });
+    let dock_rows = ["a", "b", "c"].map(|key| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), key.into()),
+                ("label".into(), key.into()),
+                ("dirty".into(), (key == "b").into()),
+                ("closable".into(), true.into()),
+            ]
+            .into(),
+        ))
+    });
+    for (path, value) in [
+        ("rows", UiValue::List(rows.into())),
+        ("dock_rows", UiValue::List(dock_rows.into())),
+        ("expanded", vec!["a".into(), "c".into()].into()),
+        ("multiple", true.into()),
+        ("tab_selection", "b".into()),
+        ("first_key", "a".into()),
+        ("middle", true.into()),
+        ("blocked", false.into()),
+        ("initial_checks", vec!["a".into()].into()),
+        ("enabled", false.into()),
+        ("radio_selection", "a".into()),
+    ] {
+        let path = store.path(path);
+        assert!(store.set(path, value));
+    }
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        template,
+        (480.0, 600.0),
+        fret_base::CONTROL_TAGS,
+        store,
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+fn node(ui: &FretTester, key: &str) -> NodeId {
+    ui.tree
+        .find_by_key(ui.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn part(ui: &FretTester, root: &str, role: &str, key: &str) -> NodeId {
+    let control = ui.base.control(node(ui, root)).unwrap();
+    let state = ui.base.state(control).unwrap();
+    state
+        .parts()
+        .iter()
+        .find(|part| part.owner.part.0 == role && state.part_key(part.node) == Some(key))
+        .unwrap_or_else(|| panic!("missing {root}/{role}/{key}"))
+        .node
+}
+
+fn set(ui: &mut FretTester, path: &str, value: impl Into<UiValue>) {
+    let id = ui
+        .store
+        .find_path(path)
+        .or_else(|| ui.store.find_path(&ui.mounted()?.namespace().qualify(path)))
+        .unwrap();
+    let value = value.into();
+    assert!(
+        ui.store.get(id) == Some(&value) || ui.store.set(id, value),
+        "could not inject {path}"
+    );
+    ui.pump(Duration::ZERO).unwrap();
+}
+
+fn focus(ui: &mut FretTester, node: NodeId) {
+    let root = ui.root();
+    assert!(ui.tree.set_focus_in(root, node));
+}
+
+fn key(ui: &mut FretTester, code: KeyCode, release: bool) {
+    let stroke = KeyStroke::logical(code, Default::default());
+    ui.dispatch(if release {
+        InputEvent::KeyUp { stroke }
+    } else {
+        InputEvent::KeyDown {
+            stroke,
+            repeat: false,
+        }
+    });
+}
+
+fn tap(ui: &mut FretTester, code: KeyCode) {
+    key(ui, code.clone(), false);
+    key(ui, code, true);
+    ui.pump(Duration::ZERO).unwrap();
+}
+
+fn tab(ui: &mut FretTester, backward: bool) {
+    let stroke = KeyStroke {
+        key: KeyCode::Tab,
+        modifiers: Modifiers {
+            shift: backward,
+            ..Default::default()
+        },
+        physical_key: None,
+    };
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    });
+    ui.dispatch(InputEvent::KeyUp { stroke });
+}
+
+fn pointer(ui: &mut FretTester, target: NodeId, phase: PointerPhase) {
+    let rect = ui.tree.visual_bounds(target).unwrap();
+    let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+    ui.dispatch(phase.at(PointerId::Mouse, point));
+}
+
+fn payloads(ui: &mut FretTester, name: &str) -> Vec<Option<UiValue>> {
+    ui.take_output()
+        .actions
+        .into_iter()
+        .map(|action| match action {
+            UiAction::Trigger {
+                action,
+                payload,
+                source,
+                seat,
+                surface,
+                tx,
+                point: None,
+                command_context: None,
+                ..
+            } if ui.store.action_interner().resolve(action) == Some(name)
+                && seat == SeatId::PRIMARY
+                && surface == ui.tree.surface_origin(ui.root())
+                && tx.0 != 0
+                && ui.tree.kind(source).is_some() =>
+            {
+                payload
+            }
+            unexpected => panic!("unexpected {name} action: {unexpected:?}"),
+        })
+        .collect()
+}
+
+struct DiscardChanges;
+
+impl TreeChangeHandler for DiscardChanges {
+    fn node_added(&mut self, _: &NodeRef<'_>) {}
+    fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
+    fn node_removed(&mut self, _: &NodeRef<'_>) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
+}
+
+struct Replay {
+    bridge: Accessibility,
+    text: TextLayoutCache,
+    consumer: Tree,
+}
+
+impl Replay {
+    const TARGET: GraftTarget = GraftTarget {
+        tree_id: TreeId::ROOT,
+        scale: 1.0,
+    };
+
+    fn new(ui: &FretTester) -> Self {
+        let mut bridge = Accessibility::default();
+        let mut text = TextLayoutCache::new();
+        bridge.set_active(true);
+        let [initial]: [_; 1] = bridge
+            .update(&ui.tree, ui.root(), &mut text, Self::TARGET)
+            .try_into()
+            .unwrap();
+        Self {
+            bridge,
+            text,
+            consumer: Tree::new(initial, true),
+        }
+    }
+
+    fn update(&mut self, ui: &FretTester) {
+        for update in self
+            .bridge
+            .update(&ui.tree, ui.root(), &mut self.text, Self::TARGET)
+        {
+            assert!(update.tree.is_none(), "expected an incremental tree update");
+            self.consumer
+                .update_and_process_changes(update, &mut DiscardChanges);
+        }
+    }
+
+    fn get(&self, id: AccessId) -> Option<NodeRef<'_>> {
+        self.consumer
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+    }
+
+    fn node(&self, ui: &FretTester, node: NodeId) -> NodeRef<'_> {
+        self.get(access_id(ui, node))
+            .unwrap_or_else(|| panic!("missing AccessKit node {node:?}"))
+    }
+
+    fn deliver(&self, ui: &mut FretTester, node: NodeId, action: Action) -> bool {
+        let target_node = access_id(ui, node);
+        let result = self.bridge.action(
+            &mut ui.tree,
+            ActionRequest {
+                action,
+                target_node,
+                target_tree: TreeId::ROOT,
+                data: None,
+            },
+        );
+        match result {
+            ActionResult::Widget(request) => {
+                ui.run_semantic_action(request);
+                true
+            }
+            ActionResult::Handled => true,
+            _ => false,
+        }
+    }
+}
+
+fn access_id(ui: &FretTester, node: NodeId) -> AccessId {
+    AccessId(ui.tree.semantics_id(node))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UiOp {
+    MiddleDown,
+    Rebind,
+    MiddleUp,
+    FocusMiddle,
+    DisableMiddle,
+    RemoveMiddle,
+    Traverse(bool),
+}
+
+fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
+    let mut ui = mount(source, "TabsTest");
+    let mut native = Replay::new(&ui);
+    let first = node(&ui, "tab-a");
+    let last = node(&ui, "tab-c");
+    let tabs = native.node(&ui, node(&ui, "tabs"));
+    let list = native.node(&ui, node(&ui, "tabs-list"));
+    if tabs.role() == Role::TabList || list.role() != Role::TabList {
+        return Err("only the strip is a TabList");
+    }
+    if ui.tree.bounds(first).unwrap().y >= ui.tree.bounds(last).unwrap().y {
+        return Err("the vertical strip arranges headers along its navigation axis");
+    }
+    let middle = node(&ui, "tab-b");
+    let middle_id = access_id(&ui, middle);
+    let panel = part(&ui, "tabs", "panel", "b");
+    let panel_id = access_id(&ui, panel);
+    let data = native.node(&ui, panel);
+    let header = native.node(&ui, middle);
+    if data.role() != Role::TabPanel
+        || data.data().labelled_by() != [middle_id]
+        || header.role() != Role::Tab
+        || header.data().controls() != [panel_id]
+        || header.data().is_selected() != Some(true)
+    {
+        return Err("active header and panel have reciprocal native links");
+    }
+    let mut first_key = "a";
+    let mut credential = None;
+    let mut blocked = false;
+    let mut removed = false;
+    if !native.deliver(&mut ui, last, Action::Focus) || ui.tree.focused() != Some(last) {
+        return Err("an unselected manual header remains natively focusable");
+    }
+    for &op in ops {
+        let restore = matches!(op, UiOp::RemoveMiddle) && !removed;
+        match op {
+            UiOp::MiddleDown => {
+                pointer(&mut ui, first, PointerPhase::Down(PointerButton::Middle));
+                credential = Some(first_key);
+            }
+            UiOp::Rebind => {
+                first_key = "renamed";
+                set(&mut ui, "first_key", first_key);
+                if node(&ui, "tab-a") != first {
+                    return Err("rebind must retain the pressed node");
+                }
+            }
+            UiOp::MiddleUp => {
+                pointer(&mut ui, first, PointerPhase::Up(PointerButton::Middle));
+            }
+            UiOp::FocusMiddle if !blocked && !removed => {
+                if !native.deliver(&mut ui, middle, Action::Focus) {
+                    return Err("enabled headers remain natively focusable");
+                }
+                tap(&mut ui, KeyCode::Delete);
+            }
+            UiOp::DisableMiddle => {
+                blocked = true;
+                set(&mut ui, "blocked", true);
+            }
+            UiOp::RemoveMiddle => {
+                let restore = ui.tree.focused() == Some(middle);
+                removed = true;
+                set(&mut ui, "middle", false);
+                if restore && ui.tree.focused() != Some(last) {
+                    return Err("focused removal must restore the successor");
+                }
+            }
+            UiOp::FocusMiddle => {}
+            UiOp::Traverse(backward) => {
+                let before = node(&ui, "before");
+                let after = node(&ui, "after");
+                let (start, end) = if backward {
+                    (after, before)
+                } else {
+                    (before, after)
+                };
+                focus(&mut ui, start);
+                tab(&mut ui, backward);
+                let stop = ui.tree.focused();
+                if stop != Some(first)
+                    && stop != Some(last)
+                    && (stop != Some(middle) || blocked || removed)
+                {
+                    return Err("tab traversal did not enter an enabled header");
+                }
+                tab(&mut ui, backward);
+                if ui.tree.focused() != Some(end) {
+                    return Err("strip has more than one sequential tab stop");
+                }
+            }
+        }
+        let expected = match op {
+            UiOp::MiddleUp => credential.take().filter(|&key| key == first_key),
+            UiOp::FocusMiddle if !blocked && !removed => Some("b"),
+            _ => None,
+        };
+        let requested = if restore {
+            let actions = ui.take_output().actions;
+            let expected_path = ui.store.find_path("tab_selection").unwrap();
+            if !matches!(actions.as_slice(), [UiAction::SetPath {
+                source, path, mode: EditMode::Absolute(value), phase: EditPhase::Commit,
+                seat: SeatId::PRIMARY, surface, tx, channel: None, ..
+            }] if *source == node(&ui, "tabs") && *path == expected_path && value.as_str() == Some("c")
+                && *surface == ui.tree.surface_origin(ui.root()) && tx.0 != 0)
+            {
+                return Err("removing the selected tab did not produce its fallback SetPath");
+            }
+            Vec::new()
+        } else {
+            payloads(&mut ui, "close")
+        };
+        if match expected {
+            Some(key) => requested.as_slice() != [Some(UiValue::from(key))],
+            None => !requested.is_empty(),
+        } {
+            return Err("only a current key credential or Delete requests one close");
+        }
+        native.update(&ui);
+        if removed && native.get(middle_id).is_some() {
+            return Err("removed header must retire from the native consumer");
+        }
+        if removed && native.node(&ui, last).data().is_selected() != Some(true) {
+            return Err("removing the selected header selects its successor");
+        }
+        if (removed || blocked) && ui.tree.focused() == Some(middle) {
+            return Err("disabled and removed headers cannot retain focus");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tabs_replay_shrinkable_close_credentials_and_focus_recovery() {
+    for (name, source) in [("App", OFFICIAL), ("independent", INDEPENDENT)] {
+        for ops in [
+            [
+                UiOp::MiddleDown,
+                UiOp::Rebind,
+                UiOp::MiddleUp,
+                UiOp::MiddleDown,
+                UiOp::MiddleUp,
+            ]
+            .as_slice(),
+            &[UiOp::FocusMiddle, UiOp::RemoveMiddle],
+            &[UiOp::FocusMiddle, UiOp::DisableMiddle, UiOp::FocusMiddle],
+            &[
+                UiOp::Traverse(false),
+                UiOp::FocusMiddle,
+                UiOp::Traverse(true),
+                UiOp::RemoveMiddle,
+                UiOp::Traverse(false),
+            ],
+        ] {
+            if let Err(failure) = tabs_replay(source, ops) {
+                let minimal = ddmin(ops, |ops| tabs_replay(source, ops) == Err(failure)).unwrap();
+                panic!("{name}: {failure}; minimized operations: {minimal:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
+    let mut ui = mount(OFFICIAL, "ControlledTest");
+    let mut native = Replay::new(&ui);
+    let accordion = node(&ui, "accordion-sections");
+    let alpha = part(&ui, "accordion-sections", "trigger", "a");
+    set(&mut ui, "accordion_value", UiValue::Null);
+    native.update(&ui);
+    assert_eq!(node(&ui, "accordion-sections"), accordion);
+    assert_eq!(part(&ui, "accordion-sections", "trigger", "a"), alpha);
+    assert_eq!(native.node(&ui, alpha).data().is_expanded(), Some(false));
+    let id = ui.base.control(accordion).unwrap();
+    assert!(matches!(
+        ui.base.state(id).unwrap().port(),
+        fret_base::ValuePort::Controlled { .. }
+    ));
+    focus(&mut ui, alpha);
+    tap(&mut ui, KeyCode::Enter);
+    assert_eq!(payloads(&mut ui, "select"), [Some("a".into())]);
+    native.update(&ui);
+    assert_eq!(native.node(&ui, alpha).data().is_expanded(), Some(false));
+
+    let button = node(&ui, "button");
+    for (path, value) in [
+        ("blocked", true.into()),
+        ("button_action", UiValue::Null),
+        ("blocked", false.into()),
+        ("button_action", "press".into()),
+    ] {
+        set(&mut ui, path, value);
+        native.update(&ui);
+        assert_eq!(node(&ui, "button"), button);
+        assert!(ui.take_output().actions.is_empty());
+    }
+    focus(&mut ui, button);
+    key(&mut ui, KeyCode::Space, false);
+    assert!(ui.take_output().actions.is_empty());
+    key(&mut ui, KeyCode::Space, true);
+    assert_eq!(payloads(&mut ui, "press"), [Some("save".into())]);
+}
+
+#[test]
+fn studio_parts_keep_activation_projection_styling_and_tab_order() {
+    let custom = OFFICIAL
+        .replace(" as=studio", "")
+        .replace("use studio::", "use ");
+    let mut ui = mount(&custom, "StudioTest");
+    let native = Replay::new(&ui);
+    let button = node(&ui, "icon-button");
+    let wrapper = node(&ui, "icon-button-control");
+    assert_eq!(ui.base.part_owner(button).unwrap().part.0, "trigger");
+    assert_eq!(ui.base.part_owner(wrapper).unwrap().part.0, "item");
+    focus(&mut ui, button);
+    tap(&mut ui, KeyCode::Space);
+    assert_eq!(payloads(&mut ui, "press"), [Some("studio".into())]);
+
+    let before = node(&ui, "before");
+    let after = node(&ui, "after");
+    let selected = part(&ui, "tabs", "tab", "b");
+    let close = part(&ui, "tabs", "close", "b");
+    let selected_dot = ui.tree.find_by_key(selected, "dirty").unwrap();
+    for name in ["data-dirty", "data-closable"] {
+        assert_eq!(ui.tree.state_attr(selected_dot, name), Some("true"));
+        assert_eq!(
+            ui.tree.state_attr(selected_dot, name),
+            ui.tree.state_attr(close, name)
+        );
+    }
+    assert!(
+        native
+            .node(&ui, close)
+            .data()
+            .supports_action(Action::Focus)
+    );
+    for backward in [false, true] {
+        let (start, end) = if backward {
+            (after, before)
+        } else {
+            (before, after)
+        };
+        focus(&mut ui, start);
+        tab(&mut ui, backward);
+        assert_eq!(ui.tree.focused(), Some(selected));
+        tab(&mut ui, backward);
+        assert_eq!(ui.tree.focused(), Some(end));
+    }
+    assert!(ui.take_output().actions.is_empty());
+
+    let toggle = node(&ui, "toggle");
+    let toggle_style = ui.tree.box_model(node(&ui, "header")).unwrap();
+    let body = node(&ui, "body");
+    assert_eq!(toggle_style.content.x - toggle_style.padding.x, 9.0);
+    let body_style = ui.tree.box_model(body).unwrap();
+    assert_eq!(body_style.content.y - body_style.padding.y, 13.0);
+    assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(true));
+    focus(&mut ui, toggle);
+    tap(&mut ui, KeyCode::Enter);
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        ui.tree
+            .semantic_flags(body)
+            .contains(fret_core::semantics::SemanticsFlags::HIDDEN)
+    );
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn accesskit_and_keyboard_tab_focus_do_not_activate_or_select_forwarded_headers() {
+    let mut ui = mount(OFFICIAL, "AutomaticTest");
+    let mut native = Replay::new(&ui);
+    let first = node(&ui, "tab-a");
+    let middle = node(&ui, "tab-b");
+    let last = node(&ui, "tab-c");
+    let destination = node(&ui, "destination");
+    assert!(native.deliver(&mut ui, last, Action::Focus));
+    assert_eq!(ui.tree.focused(), Some(destination));
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.take_output().actions.is_empty());
+    focus(&mut ui, middle);
+    tap(&mut ui, KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(destination));
+    assert!(ui.take_output().actions.is_empty());
+
+    for expected in [vec![Some("a".into())], Vec::new()] {
+        assert!(native.deliver(&mut ui, first, Action::Focus));
+        assert_eq!(ui.tree.focused(), Some(first));
+        ui.pump(Duration::ZERO).unwrap();
+        assert_eq!(payloads(&mut ui, "select"), expected);
+        native.update(&ui);
+    }
+}
+
+#[test]
+fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
+    for source in [OFFICIAL, INDEPENDENT] {
+        let mut ui = mount(source, "DisclosureTest");
+        let toggle = node(&ui, "collapsible-toggle");
+        let body_id = access_id(&ui, node(&ui, "collapsible-body"));
+        let mut native = Replay::new(&ui);
+        assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(false));
+        assert!(native.get(body_id).is_none());
+        assert!(native.deliver(&mut ui, toggle, Action::Expand));
+        ui.pump(Duration::ZERO).unwrap();
+        native.update(&ui);
+        assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(true));
+        assert_eq!(native.node(&ui, toggle).data().controls(), [body_id]);
+        let root = "accordion-sections";
+        let alpha = part(&ui, root, "trigger", "a");
+        let gamma = part(&ui, root, "trigger", "c");
+        for multiple in [true, false] {
+            set(&mut ui, "multiple", multiple);
+            native.update(&ui);
+            for (trigger, key, open) in [(alpha, "a", true), (gamma, "c", multiple)] {
+                let section = ui.tree.parent(ui.tree.parent(trigger).unwrap()).unwrap();
+                let mark = ui.tree.find_by_key(section, "accordion-mark").unwrap();
+                let entry = native.node(&ui, trigger);
+                assert_eq!(entry.role(), Role::Button);
+                assert_eq!(entry.data().is_expanded(), Some(open));
+                assert_eq!(
+                    ui.tree.state_attr(mark, "data-visual-open"),
+                    open.then_some("true")
+                );
+                if open {
+                    let content = part(&ui, root, "content", key);
+                    assert_eq!(entry.data().controls(), [access_id(&ui, content)]);
+                }
+                let heading = native.node(&ui, ui.tree.parent(trigger).unwrap());
+                assert_eq!(heading.role(), Role::Heading);
+                assert_eq!(heading.data().level(), Some(4));
+            }
+        }
+        focus(&mut ui, alpha);
+        tap(&mut ui, KeyCode::Enter);
+        native.update(&ui);
+        let active = native.node(&ui, alpha);
+        assert_eq!(active.data().is_expanded(), Some(true));
+        assert!(!active.data().supports_action(Action::Collapse));
+        assert_eq!(ui.tree.focused(), Some(alpha));
+    }
+}
+
+#[test]
+fn button_and_hold_skins_deliver_one_payload_after_a_valid_press() {
+    for source in [OFFICIAL, INDEPENDENT] {
+        let mut ui = mount(source, "ButtonsTest");
+        let button = node(&ui, "button");
+        let hold = node(&ui, "hold-button");
+        let child = ui.tree.find_by_key(hold, "caption").unwrap();
+        let mut native = Replay::new(&ui);
+        for target in [button, hold] {
+            let target = native.node(&ui, target);
+            assert_eq!(target.role(), Role::Button);
+            assert_eq!(target.data().toggled(), None);
+            assert!(target.data().supports_action(Action::Click));
+        }
+
+        focus(&mut ui, button);
+        key(&mut ui, KeyCode::Space, false);
+        assert!(payloads(&mut ui, "press").is_empty());
+        key(&mut ui, KeyCode::Space, true);
+        assert_eq!(payloads(&mut ui, "press"), [Some("save".into())]);
+
+        for cancel in [true, false] {
+            focus(&mut ui, hold);
+            pointer(&mut ui, child, PointerPhase::Down(PointerButton::Primary));
+            ui.pump(Duration::from_millis(99)).unwrap();
+            assert_eq!(ui.tree.state_attr(hold, "data-state"), Some("holding"));
+            assert!(payloads(&mut ui, "press").is_empty());
+            if cancel {
+                focus(&mut ui, button);
+            }
+            ui.pump(Duration::from_millis(1)).unwrap();
+            pointer(&mut ui, child, PointerPhase::Up(PointerButton::Primary));
+            if cancel {
+                assert!(payloads(&mut ui, "press").is_empty());
+            } else {
+                assert_eq!(payloads(&mut ui, "press"), [Some("commit".into())]);
+            }
+            native.update(&ui);
+        }
+        assert!(native.deliver(&mut ui, hold, Action::Click));
+        ui.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(ui.tree.state_attr(hold, "data-state"), Some("ready"));
+        assert!(payloads(&mut ui, "press").is_empty());
+        assert!(native.deliver(&mut ui, hold, Action::Click));
+        assert_eq!(payloads(&mut ui, "press"), [Some("commit".into())]);
+    }
+}
+
+#[test]
+fn choices_replay_accepted_state_and_controlled_roving() {
+    for source in [OFFICIAL, INDEPENDENT] {
+        let mut ui = mount(source, "ChoicesTest");
+        let mut native = Replay::new(&ui);
+        let toggle = node(&ui, "toggle-trigger");
+        let toggle_a = part(&ui, "toggle-group", "item", "a");
+        let toggle_c = part(&ui, "toggle-group", "item", "c");
+        let checkbox = node(&ui, "checkbox");
+        let glyph = node(&ui, "checkbox-glyph");
+        let all = node(&ui, "checkbox-group-all");
+        let group = node(&ui, "checkbox-group");
+        let switch = node(&ui, "switch");
+        let thumb = node(&ui, "switch-thumb");
+        for (node, role, state) in [
+            (toggle, Role::Button, Toggled::False),
+            (toggle_a, Role::Button, Toggled::True),
+            (toggle_c, Role::Button, Toggled::False),
+            (checkbox, Role::CheckBox, Toggled::Mixed),
+            (all, Role::CheckBox, Toggled::Mixed),
+            (switch, Role::Switch, Toggled::False),
+        ] {
+            let entry = native.node(&ui, node);
+            assert_eq!(entry.role(), role);
+            assert_eq!(entry.data().toggled(), Some(state));
+        }
+        assert_eq!(native.node(&ui, group).data().toggled(), None);
+        assert_eq!(ui.tree.state_attr(glyph, "data-state"), Some("mixed"));
+        focus(&mut ui, checkbox);
+        tap(&mut ui, KeyCode::Enter);
+        native.update(&ui);
+        assert_eq!(
+            native.node(&ui, checkbox).data().toggled(),
+            Some(Toggled::Mixed)
+        );
+        tap(&mut ui, KeyCode::Space);
+        assert_eq!(ui.tree.state_attr(glyph, "data-state"), Some("checked"));
+        for (target, on) in [
+            (toggle, true),
+            (toggle_c, true),
+            (all, true),
+            (toggle, false),
+        ] {
+            assert!(native.deliver(&mut ui, target, Action::Click));
+            ui.pump(Duration::ZERO).unwrap();
+            native.update(&ui);
+            assert_eq!(
+                native.node(&ui, target).data().toggled(),
+                Some(if on { Toggled::True } else { Toggled::False })
+            );
+        }
+        assert_eq!(
+            native.node(&ui, toggle_a).data().toggled(),
+            Some(Toggled::False)
+        );
+        assert_eq!(
+            native
+                .node(&ui, part(&ui, "checkbox-group", "item", "b"))
+                .data()
+                .toggled(),
+            Some(Toggled::False)
+        );
+
+        for (value, checked) in [
+            (true.into(), true),
+            (UiValue::Null, true),
+            ("mixed".into(), true),
+            (false.into(), false),
+        ] {
+            set(&mut ui, "enabled", value);
+            native.update(&ui);
+            assert_eq!(
+                native.node(&ui, switch).data().toggled(),
+                Some(if checked {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            );
+            assert_eq!(
+                ui.tree.state_attr(thumb, "data-state"),
+                Some(if checked { "on" } else { "off" })
+            );
+        }
+
+        let before = node(&ui, "before");
+        let alpha = part(&ui, "radio-options", "item", "a");
+        let gamma = part(&ui, "radio-options", "item", "c");
+        let gamma_dot = ui.tree.find_by_key(gamma, "radio-dot").unwrap();
+        assert_eq!(
+            native.node(&ui, node(&ui, "radio-options")).role(),
+            Role::RadioGroup
+        );
+        focus(&mut ui, before);
+        tap(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.tree.focused(), Some(alpha));
+        tap(&mut ui, KeyCode::Arrow(NavDirection::Down));
+        assert_eq!(ui.tree.focused(), Some(gamma));
+        tap(&mut ui, KeyCode::Enter);
+        native.update(&ui);
+        assert_eq!(native.node(&ui, gamma).role(), Role::RadioButton);
+        assert_eq!(
+            native.node(&ui, gamma).data().toggled(),
+            Some(Toggled::False)
+        );
+        assert_eq!(
+            ui.tree.state_attr(gamma_dot, "data-state"),
+            Some("unchecked")
+        );
+        focus(&mut ui, alpha);
+        set(&mut ui, "radio_selection", "c");
+        focus(&mut ui, before);
+        tap(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.tree.focused(), Some(gamma));
+        native.update(&ui);
+        assert_eq!(
+            native.node(&ui, gamma).data().toggled(),
+            Some(Toggled::True)
+        );
+        assert_eq!(ui.tree.state_attr(gamma_dot, "data-state"), Some("checked"));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ControlOp {
+    Disclosure,
+    AccordionMode(bool),
+    SpaceDown,
+    SpaceUp,
+    HoldDown,
+    Tick,
+    HoldUp,
+    CancelHold,
+    Toggle,
+    SelectToggle(bool),
+    Check,
+    CheckAll,
+    Switch(bool),
+    Radio(bool),
+}
+
+fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> {
+    use ControlOp::*;
+    let mut disclosure = mount(source, "DisclosureTest");
+    let mut buttons = mount(source, "ButtonsTest");
+    let mut choices = mount(source, "ChoicesTest");
+    let (mut disclosure_tree, mut buttons_tree, mut choices_tree) = (
+        Replay::new(&disclosure),
+        Replay::new(&buttons),
+        Replay::new(&choices),
+    );
+    let (mut open, mut gamma_open, mut armed, mut hold) = (false, true, false, None);
+    let (mut toggled, mut gamma, mut checked, mut all, mut switch, mut radio) =
+        (false, false, Toggled::Mixed, Toggled::Mixed, false, false);
+    let button = node(&buttons, "button");
+    let hold_target = node(&buttons, "hold-button");
+    let caption = buttons.tree.find_by_key(hold_target, "caption").unwrap();
+    let disclosure_toggle = node(&disclosure, "collapsible-toggle");
+    let alpha_fold = part(&disclosure, "accordion-sections", "trigger", "a");
+    let gamma_fold = part(&disclosure, "accordion-sections", "trigger", "c");
+    let toggle = node(&choices, "toggle-trigger");
+    let checkbox = node(&choices, "checkbox");
+    let parent = node(&choices, "checkbox-group-all");
+    let switch_node = node(&choices, "switch");
+    let gamma_toggle = part(&choices, "toggle-group", "item", "c");
+    let alpha_radio = part(&choices, "radio-options", "item", "a");
+    let gamma_radio = part(&choices, "radio-options", "item", "c");
+    let before = node(&choices, "before");
+    let state = |value| if value { Toggled::True } else { Toggled::False };
+    for &op in ops {
+        let mut expected = None;
+        match op {
+            Disclosure => {
+                open = !open;
+                let action = if open {
+                    Action::Expand
+                } else {
+                    Action::Collapse
+                };
+                if !disclosure_tree.deliver(&mut disclosure, disclosure_toggle, action) {
+                    return Err("could not activate disclosure through AccessKit");
+                }
+            }
+            AccordionMode(value) => {
+                gamma_open &= value;
+                set(&mut disclosure, "multiple", value);
+            }
+            SpaceDown => {
+                focus(&mut buttons, button);
+                hold = None;
+                key(&mut buttons, KeyCode::Space, false);
+                armed = true;
+            }
+            SpaceUp => {
+                key(&mut buttons, KeyCode::Space, true);
+                expected = std::mem::take(&mut armed).then_some("save");
+            }
+            HoldDown if hold.is_none() => {
+                focus(&mut buttons, hold_target);
+                armed = false;
+                pointer(
+                    &mut buttons,
+                    caption,
+                    PointerPhase::Down(PointerButton::Primary),
+                );
+                hold = Some(false);
+            }
+            Tick => {
+                buttons.pump(Duration::from_millis(100)).unwrap();
+                if hold == Some(false) {
+                    hold = Some(true);
+                    expected = Some("commit");
+                }
+            }
+            HoldUp => {
+                pointer(
+                    &mut buttons,
+                    caption,
+                    PointerPhase::Up(PointerButton::Primary),
+                );
+                hold = None;
+            }
+            CancelHold => {
+                focus(&mut buttons, button);
+                buttons.dispatch(InputEvent::PointerCancel {
+                    id: PointerId::Mouse,
+                });
+                hold = None;
+                armed = false;
+            }
+            Toggle | SelectToggle(_) | Check | CheckAll => {
+                let target = match op {
+                    Toggle => {
+                        toggled = !toggled;
+                        toggle
+                    }
+                    SelectToggle(value) => {
+                        gamma = value;
+                        part(
+                            &choices,
+                            "toggle-group",
+                            "item",
+                            if value { "c" } else { "a" },
+                        )
+                    }
+                    Check => {
+                        checked = state(checked != Toggled::True);
+                        checkbox
+                    }
+                    _ => {
+                        all = state(all != Toggled::True);
+                        parent
+                    }
+                };
+                if !choices_tree.deliver(&mut choices, target, Action::Click) {
+                    return Err("could not activate choice through AccessKit");
+                }
+            }
+            Switch(value) => {
+                switch = value;
+                set(&mut choices, "enabled", value);
+            }
+            Radio(value) => {
+                radio = value;
+                set(
+                    &mut choices,
+                    "radio_selection",
+                    if value { "c" } else { "a" },
+                );
+                focus(&mut choices, before);
+                tab(&mut choices, false);
+                if choices.tree.focused() != Some(if radio { gamma_radio } else { alpha_radio }) {
+                    return Err("radio Tab entry does not follow the selected option");
+                }
+            }
+            HoldDown => {}
+        }
+        for (ui, tree) in [
+            (&mut disclosure, &mut disclosure_tree),
+            (&mut buttons, &mut buttons_tree),
+            (&mut choices, &mut choices_tree),
+        ] {
+            ui.pump(Duration::ZERO).unwrap();
+            tree.update(ui);
+        }
+        if !disclosure.take_output().actions.is_empty() || !choices.take_output().actions.is_empty()
+        {
+            return Err("a local edit emitted a host action");
+        }
+        if payloads(&mut buttons, "press")
+            != expected
+                .into_iter()
+                .map(|value| Some(UiValue::from(value)))
+                .collect::<Vec<_>>()
+        {
+            return Err("button gesture emitted the wrong actions");
+        }
+        for (node, expanded) in [
+            (disclosure_toggle, open),
+            (alpha_fold, true),
+            (gamma_fold, gamma_open),
+        ] {
+            if disclosure_tree.node(&disclosure, node).data().is_expanded() != Some(expanded) {
+                return Err("expanded state diverged in the incremental tree");
+            }
+        }
+        for (node, expected) in [
+            (toggle, state(toggled)),
+            (gamma_toggle, state(gamma)),
+            (checkbox, checked),
+            (parent, all),
+            (switch_node, state(switch)),
+            (gamma_radio, state(radio)),
+        ] {
+            if choices_tree.node(&choices, node).data().toggled() != Some(expected) {
+                return Err("choice state diverged in the incremental tree");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn both_skins_replay_shrinkable_disclosure_button_and_choice_sequences() {
+    use ControlOp::*;
+    for (name, source) in [("official", OFFICIAL), ("independent", INDEPENDENT)] {
+        for ops in [
+            &[
+                Disclosure,
+                AccordionMode(false),
+                SpaceDown,
+                SpaceUp,
+                HoldDown,
+                CancelHold,
+                Tick,
+                Disclosure,
+                HoldDown,
+                Tick,
+                HoldUp,
+            ][..],
+            &[
+                Check,
+                Toggle,
+                SelectToggle(true),
+                CheckAll,
+                Switch(true),
+                Radio(true),
+                CheckAll,
+                AccordionMode(false),
+                Radio(false),
+                SelectToggle(false),
+                Switch(false),
+                AccordionMode(true),
+                Check,
+                Toggle,
+            ],
+            &[
+                HoldDown, HoldUp, Tick, SpaceDown, SpaceUp, Disclosure, CheckAll, HoldDown, Tick,
+                HoldUp, SpaceUp,
+            ],
+        ] {
+            if let Err(failure) = replay_controls(source, ops) {
+                let minimal = ddmin(ops, |candidate| {
+                    replay_controls(source, candidate) == Err(failure)
+                })
+                .unwrap();
+                panic!("{name}: {failure}; minimized operations: {minimal:?}");
+            }
+        }
+    }
+}

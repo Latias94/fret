@@ -1,5 +1,4 @@
 import "icon_button.fret"
-import "@fret-ui/icons/index.fret" as=icons
 
 layer "studio-components" {
     style ".studio-toggle-button" { bg $surface.control; border-color $border.control; }
@@ -7,6 +6,9 @@ layer "studio-components" {
     style ".studio-toggle-button:checked:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.3)}"; }
     style ".studio-toggle-button:checked:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
     style ".studio-toggle-button:checked:disabled" { bg $surface.control; border-color $border.default; }
+    style ".studio-toggle-icon" { color $text.secondary; }
+    style ".studio-toggle-icon[data-state='checked']" { color $accent.primary; }
+    style ".studio-toggle-icon:disabled" { color $text.disabled; }
 }
 
 export template "ToggleButton" {
@@ -21,8 +23,8 @@ export template "ToggleButton" {
         button id=toggle-button part=trigger class="studio-icon-button studio-toggle-button" aria-label="{label}" tooltip="{label}" \
             on-click="{on_click}" arg="{action_arg}" {
             slot default id=slot-icon {
-                use "icons::Icon" path="{icon}" part=icon pointer-filter=ignore-tree \
-                    color="{disabled ? $text.disabled : checked == true ? $accent.primary : $text.secondary}"
+                icon path="{icon}" part=icon class=studio-toggle-icon width=16 height=16 flex-shrink=0 \
+                    view-box="0 0 24 24" stroke-width=2.25 stroke-linecap=round stroke-linejoin=round pointer-filter=ignore-tree
             }
         }
     }

@@ -227,7 +227,7 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
     assert_eq!(access("manifest").toggled(), Some(Toggled::Mixed));
 
     let editor = access("entry");
-    assert_eq!(editor.role(), Role::ComboBox);
+    assert_eq!(editor.role(), Role::EditableComboBox);
     assert_eq!(editor.controls().next().unwrap().role(), Role::ListBox);
     let option = editor.active_descendant().unwrap();
     assert_eq!(option.role(), Role::ListBoxOption);
@@ -412,7 +412,7 @@ fn independent_skin_projects_control_roles_values_and_focus() {
             .node_by_tree_local_id(access_id(node), TreeId::ROOT)
             .unwrap()
     };
-    assert_eq!(access(toggle).role(), Role::Switch);
+    assert_eq!(access(toggle).role(), Role::Button);
     assert_eq!(access(toggle).toggled(), Some(Toggled::True));
     assert_eq!(access(selected).role(), Role::Tab);
     assert_eq!(access(selected).is_selected(), Some(true));
@@ -424,6 +424,10 @@ fn independent_skin_projects_control_roles_values_and_focus() {
         [access_id(panel)]
     );
     assert_eq!(access(panel).role(), Role::TabPanel);
+    assert_eq!(
+        access(panel).labelled_by().next().unwrap().locate().0,
+        access_id(selected)
+    );
     assert!(
         nodes
             .node_by_tree_local_id(access_id(hidden), TreeId::ROOT)

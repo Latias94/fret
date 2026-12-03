@@ -4,7 +4,7 @@ layer "reset" "base" "components" "overrides"
 
 layer "components" {
     style ".app-toggle-group" { min-width 0; flex-wrap wrap; gap $space.xs; }
-    style ".app-toggle-group.vertical" { flex-direction column; flex-wrap nowrap; align-items start; }
+    style ".app-toggle-group[data-orientation='vertical']" { flex-direction column; flex-wrap nowrap; align-items start; }
     style ".app-toggle:checked:not(:disabled)" { bg $accent.subtle; border-color $border.strong; }
     style ".app-toggle:checked:hover:not(:disabled)" { bg $surface.hover; border-color $border.strong; }
     style ".app-toggle:checked:active:not(:disabled)" { bg $surface.pressed; border-color $border.strong; }
@@ -37,7 +37,7 @@ export template ToggleGroup {
     param disabled #false
     param on_change #null
 
-    toggle_group id=toggle-group part=root class=app-toggle-group class:vertical="{orientation == 'vertical'}" aria-label="{label}" \
+    toggle_group id=toggle-group part=root class=app-toggle-group aria-label="{label}" \
         bind:value="{selected}" on-change="{on_change}" multiple="{multiple}" allow-empty="{allow_empty}" orientation="{orientation}" \
         disabled="{disabled}" when="{(len(items) ?? 0) > 0}" ...rest {
         for id=toggle-items item=item in="{items}" key=id {

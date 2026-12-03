@@ -31,8 +31,8 @@ layer "components" {
         radius $radius.xs
         pointer-filter ignore-tree
     }
-    style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
-    style ".app-checkbox-mark.invalid" { border-color $status.danger; }
+    style ".app-checkbox-mark:not([data-state='unchecked'])" { bg $accent.primary; border-color $accent.primary; }
+    style ".app-checkbox-mark[data-visual-invalid]" { border-color $status.danger; }
     style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
     style ".app-checkbox-label" {
         min-width 0
@@ -45,7 +45,11 @@ layer "components" {
         wrap #false
     }
     style ".app-checkbox-label:disabled" { color $text.disabled; }
-    style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }
+    style ".app-checkbox-glyph-slot" { width 12; height 12; }
+    style ".app-checkbox-glyph-slot[data-state='unchecked']" { display none; }
+    style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; display none; }
+    style ".app-checkbox-glyph.check[data-state='checked']" { display flex; }
+    style ".app-checkbox-glyph.mixed[data-state='mixed']" { display flex; }
     style ".app-checkbox-glyph:disabled" { color $text.disabled; }
 }
 
@@ -55,9 +59,10 @@ export template Checkbox {
     param aria-invalid #false
     checkbox id=checkbox-control part=control bind:value="{checked}" ...rest {
         box id=checkbox part=trigger class=app-checkbox labelled-by="#checkbox-label" aria-invalid="{aria-invalid}" {
-            box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{checked != false}" class:invalid="{aria-invalid}" {
-                if "{checked != false}" id=checkbox-mark-visible {
-                    icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
+            box id=checkbox-mark part=indicator class=app-checkbox-mark visual-from="#checkbox invalid" {
+                box id=checkbox-glyph part=glyph class=app-checkbox-glyph-slot pointer-filter=ignore-tree {
+                    icon "m5 12 4 4L19 6" part=glyph class="app-checkbox-glyph check" stroke-width=2 pointer-filter=ignore-tree
+                    icon "M5 12h14" part=glyph class="app-checkbox-glyph mixed" stroke-width=2 pointer-filter=ignore-tree
                 }
             }
             text id=checkbox-label part=caption class=app-checkbox-label value="{label}" pointer-filter=ignore-tree

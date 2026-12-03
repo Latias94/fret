@@ -45,7 +45,7 @@ layer "components" {
         radius $radius.pill
         pointer-filter ignore-tree
     }
-    style ".app-switch-track.checked" { bg $accent.primary; border-color $accent.primary; }
+    style ".app-switch-track[data-state='on']" { bg $accent.primary; border-color $accent.primary; }
     style ".app-switch-track:disabled" { bg $surface.elevated; border-color $border.default; }
     style ".app-switch-thumb" {
         width 14
@@ -56,8 +56,8 @@ layer "components" {
         transition translate-x "120ms" spring 0.043 1
     }
     // Track width minus thumb width, both borders, and combined inline padding.
-    style ".app-switch-thumb.checked" { translate-x "{18 - $space.xs}"; bg $text.on-accent; }
-    style ".app-switch-thumb.checked:rtl" { translate-x "{$space.xs - 18}"; }
+    style ".app-switch-thumb[data-state='on']" { translate-x "{18 - $space.xs}"; bg $text.on-accent; }
+    style ".app-switch-thumb[data-state='on']:rtl" { translate-x "{$space.xs - 18}"; }
     style ".app-switch-thumb:disabled" { bg $text.disabled; box-shadow none; }
 }
 
@@ -67,8 +67,8 @@ export template Switch {
     switch id=switch-control part=control bind:value="{checked}" ...rest {
         box id=switch part=trigger class=app-switch labelled-by="#switch-label" {
             text id=switch-label part=caption class=app-switch-label value="{label}" pointer-filter=ignore-tree
-            box id=switch-track part=track class=app-switch-track class:checked="{checked == true}" {
-                box id=switch-thumb part=thumb class=app-switch-thumb class:checked="{checked == true}"
+            box id=switch-track part=track class=app-switch-track {
+                box id=switch-thumb part=thumb class=app-switch-thumb pointer-filter=ignore-tree
             }
         }
     }

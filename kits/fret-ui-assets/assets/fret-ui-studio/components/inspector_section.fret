@@ -33,6 +33,7 @@ layer "studio-components" {
         width 0
         min-width 0
         height "100%"
+        min-height 0
         flex-grow 1
         align-items center
         gap $space.sm
@@ -50,21 +51,26 @@ layer "studio-components" {
         transition rotation "120ms" spring 0.05 1
     }
     style ".studio-inspector-chevron:disabled" { color $text.disabled; }
+    style ".studio-inspector-chevron[data-visual-open]" { rotation 1.570796; }
     style ".studio-inspector-label:disabled" { color $text.disabled; }
+    style ".studio-inspector-instant:not([data-visual-open])" { display none; }
 }
 
-template "StudioInspectorDisclosure" {
-    param label
+template "StudioInspectorFrame" {
     param expanded
+    param default_expanded
+    param reveal_duration
 
-    button id=toggle part=toggle class=studio-inspector-disclosure aria-label="{label}" \
-        aria-expanded="{expanded == true}" cue-click="@fret-ui/studio/cues/click" haptic=light {
-        icon id=disclosure path=$icons::icon.chevron-right class=studio-inspector-chevron width=16 height=16 flex-shrink=0 \
-            stroke-width=2.25 stroke-linecap=round stroke-linejoin=round \
-            rotation="{expanded == true ? 1.570796 : 0}" pointer-filter=ignore-tree
-        text id=title part=title class="studio-panel-title studio-inspector-label" value="{label}" pointer-filter=ignore-tree
-        on click {
-            set "expanded" "{expanded != true}"
+    if "{expanded != null}" id=controlled-disclosure {
+        collapsible id=section part=section class=studio-inspector-section bind:open="{expanded}" atomic-change=#true \
+            reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
+            slot default id=slot-frame
+        }
+    }
+    else id=local-disclosure {
+        collapsible id=section part=section class=studio-inspector-section default-open="{default_expanded}" \
+            reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
+            slot default id=slot-frame
         }
     }
 }
@@ -74,20 +80,21 @@ export template "InspectorSection" {
     // Pass a writable boolean path to control expansion from the host.
     param expanded #null
     param default_expanded: bool = #true
-    state local_expanded: bool = "{default_expanded}"
+    param reveal_duration 0
 
-    box id=section part=section class=studio-inspector-section ...rest {
-        box id=header part=header class=studio-panel-header {
-            if "{expanded != null}" id=controlled-disclosure {
-                use "StudioInspectorDisclosure" id=section-disclosure label="{label}" expanded="{expanded}"
-            }
-            else id=local-disclosure {
-                use "StudioInspectorDisclosure" id=section-disclosure label="{label}" expanded="{local_expanded}"
+    use "StudioInspectorFrame" expanded="{expanded}" default_expanded="{default_expanded}" reveal_duration="{reveal_duration}" ...rest {
+        box id=header part=toggle class=studio-panel-header {
+            box id=toggle part=trigger class=studio-inspector-disclosure aria-label="{label}" cue-click="@fret-ui/studio/cues/click" haptic=light {
+                icon id=disclosure path=$icons::icon.chevron-right class=studio-inspector-chevron width=16 height=16 flex-shrink=0 \
+                    stroke-width=2.25 stroke-linecap=round stroke-linejoin=round visual-from="#toggle open" pointer-filter=ignore-tree
+                text id=title part=title class="studio-panel-title studio-inspector-label" value="{label}" pointer-filter=ignore-tree
             }
             slot tools id=slot-tools
         }
-        box id=body part=body display="{(expanded ?? local_expanded) == true ? 'flex' : 'none'}" flex-direction=column {
-            slot default id=slot-default
+        box id=body-content part=content flex-direction=column {
+            box id=body part=body flex-direction=column class:studio-inspector-instant="{reveal_duration == 0}" visual-from="#toggle open" {
+                slot default id=slot-default
+            }
         }
     }
 }

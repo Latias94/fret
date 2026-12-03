@@ -7,6 +7,7 @@ style ".app-accordion-section" {
 }
 
 style ".app-accordion-toggle" {
+    width "100%"
     min-height $control.height
     min-width 0
     padding-start $space.sm
@@ -47,28 +48,53 @@ style ".app-accordion-icon[data-visual-open]" { rotation 3.1415927; }
 style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
-// Use bind:value for two-way selection, or pass expanded and handle on_toggle
-// with the activated section key.
+template AppAccordionFrame {
+    param expanded
+    param on_toggle
+    param reveal_duration
+    param heading_level
+
+    if "{expanded != false || on_toggle != null}" id=controlled-accordion {
+        accordion id=accordion-sections part=root class=app-accordion value="{expanded == false ? null : expanded}" on-change="{on_toggle}" \
+            heading-level="{heading_level}" reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
+            slot default id=slot-frame
+        }
+    }
+    else id=local-accordion {
+        accordion id=accordion-sections part=root class=app-accordion \
+            heading-level="{heading_level}" reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
+            slot default id=slot-frame
+        }
+    }
+}
+
+// Use default-value for local selection, bind:value for two-way selection, or
+// pass expanded and handle on_toggle with the proposed selection value.
 export template Accordion {
     param items
-    param expanded #null
-    param value "{expanded}"
+    param expanded #false
     param on_toggle #null
     param reveal_duration 160
-    accordion id=accordion-sections part=root class=app-accordion value="{value}" \
-        reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" when="{has_slot('sections') || (len(items) ?? 0) > 0}" ...rest {
-        slot sections id=slot-sections {
-            for item=section in="{items}" key=id id=sections {
-                box id=accordion-section part=section class=app-accordion-section {
-                    box id=accordion-toggle part=trigger class=app-accordion-toggle item-key="{section.id}" \
-                        labelled-by="#accordion-title" disabled="{section.disabled == true}" \
-                        on-click="{on_toggle}" arg="{section.id}" {
-                        text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-filter=ignore-tree
-                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon visual-from="#accordion-toggle open"
-                    }
-                    box id=accordion-body part=content item-key="{section.id}" class=app-accordion-body {
-                        slot content id=slot-content section="{section}" {
-                            text id=accordion-content class=app-accordion-copy value="{section.content}"
+    param heading_level 3
+
+    if "{has_slot('sections') || (len(items) ?? 0) > 0}" id=with-sections {
+        use AppAccordionFrame expanded="{expanded}" on_toggle="{on_toggle}" reveal_duration="{reveal_duration}" heading_level="{heading_level}" ...rest {
+            slot default id=slot-accordion {
+                slot sections id=slot-sections {
+                    for item=section in="{items}" key=id id=sections {
+                        box id=accordion-section part=section class=app-accordion-section {
+                            box id=accordion-heading part=heading {
+                                box id=accordion-toggle part=trigger class=app-accordion-toggle item-key="{section.id}" \
+                                    labelled-by="#accordion-title" disabled="{section.disabled == true}" {
+                                    text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-filter=ignore-tree
+                                    icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon visual-from="#accordion-toggle open"
+                                }
+                            }
+                            box id=accordion-body part=content item-key="{section.id}" class=app-accordion-body {
+                                slot content id=slot-content section="{section}" {
+                                    text id=accordion-content class=app-accordion-copy value="{section.content}"
+                                }
+                            }
                         }
                     }
                 }

@@ -99,6 +99,8 @@ layer "components" {
         ring-offset 1
         ring-color $border.focus
     }
+    style ".app-hold-button[data-state='holding']:not([data-progress='0'])" { border-color $border.focus; }
+    style ".app-hold-button[data-progress='1']" { ring-width 2; ring-color $border.focus; }
 }
 
 layer "overrides" {
@@ -143,12 +145,82 @@ export template "Button" {
     param selected #false
     param action #null
     param payload #null
-    button id=button part=control class="app-button app-button-text" variant="{variant}" size="{size}" aria-label="{label}" \
-        disabled="{disabled}" selected="{selected}" on-click="{action}" arg="{payload}" ...rest {
-        slot prefix id=prefix
-        if "{size != 'icon' || (!has_slot('prefix') && !has_slot('suffix'))}" id=button-has-caption {
-            text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+    param part #null
+    param role #null
+    param hold_ms #null
+    if "{hold_ms != null}" id=hold-variant {
+        use HoldButton label="{label}" variant="{variant}" size="{size}" disabled="{disabled}" selected="{selected}" \
+            action="{action}" payload="{payload}" part="{part}" role="{role}" hold_ms="{hold_ms}" \
+            show_caption="{size != 'icon' || (!has_slot('prefix') && !has_slot('suffix'))}" ...rest {
+            slot prefix { slot prefix id=hold-prefix; }
+            slot suffix { slot suffix id=hold-suffix; }
         }
-        slot suffix id=suffix
+    }
+    else id=standalone-button {
+        use AppButtonFace label="{label}" variant="{variant}" size="{size}" disabled="{disabled}" selected="{selected}" \
+            action="{action}" payload="{payload}" part="{part}" role="{role}" \
+            show_caption="{size != 'icon' || (!has_slot('prefix') && !has_slot('suffix'))}" ...rest {
+            slot prefix { slot prefix id=button-prefix; }
+            slot suffix { slot suffix id=button-suffix; }
+        }
+    }
+}
+
+template AppButtonFace {
+    param label
+    param variant
+    param size
+    param disabled
+    param selected
+    param action
+    param payload
+    param part
+    param role
+    param show_caption
+
+    if "{part == 'trigger' || part == 'close'}" id=owned-trigger {
+        button id=button part="{part}" class="app-button app-button-text" variant="{variant}" size="{size}" aria-label="{label}" \
+            disabled="{disabled}" selected="{selected}" role="{role}" on-click="{action}" arg="{payload}" ...rest {
+            slot prefix id=prefix
+            if "{show_caption}" id=button-has-caption {
+                text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+            }
+            slot suffix id=suffix
+        }
+    }
+    else id=base-trigger {
+        base_button id=button part="{part ?? 'control'}" class="app-button app-button-text" variant="{variant}" size="{size}" aria-label="{label}" \
+            focusable=#true disabled="{disabled}" selected="{selected}" role="{role}" on-press="{action}" arg="{payload}" ...rest {
+            slot prefix id=prefix
+            if "{show_caption}" id=button-has-caption {
+                text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+            }
+            slot suffix id=suffix
+        }
+    }
+}
+
+template HoldButton {
+    param label "Confirm"
+    param action #null
+    param payload #null
+    param hold_ms 600
+    param disabled #false
+    param variant "solid"
+    param size "md"
+    param selected #false
+    param part #null
+    param role #null
+    param show_caption #true
+
+    hold_button id=hold-button-control part="{part ?? 'control'}" hold-ms="{hold_ms}" min-width=0 ...rest {
+        box id=hold-button part=trigger class="app-button app-button-text app-hold-button" aria-label="{label}" variant="{variant}" size="{size}" \
+            on-press="{action}" arg="{payload}" disabled="{disabled}" selected="{selected}" role="{role}" {
+            slot prefix id=prefix
+            if "{show_caption}" id=button-has-caption {
+                text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+            }
+            slot suffix id=suffix
+        }
     }
 }

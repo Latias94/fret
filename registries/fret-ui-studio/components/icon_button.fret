@@ -31,11 +31,14 @@ export template "IconButton" {
     param on_click #null
     param action_arg #null
     param disabled: bool = #false
+    param part button
 
-    button id=icon-button part=button class=studio-icon-button aria-label="{label}" tooltip="{label}" \
-        on-click="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
-        slot default id=slot-icon {
-            use "icons::Icon" path="{icon}" part=icon color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
+    base_button id=icon-button-control part="{part}" {
+        box id=icon-button part=trigger class=studio-icon-button aria-label="{label}" tooltip="{label}" \
+            on-press="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
+            slot default id=slot-icon {
+                use "icons::Icon" path="{icon}" part=icon color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
+            }
         }
     }
 }
