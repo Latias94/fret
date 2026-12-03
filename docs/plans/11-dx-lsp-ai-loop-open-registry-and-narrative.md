@@ -1,87 +1,175 @@
 # Plan 11: `.fret` DX, Anti-Muscle-Memory Grammar Polish, `fret-lsp`, Open `fret add`, AI-Native Loop & Sharp Positioning
 
-- **Priority**: P1 (Follows Plan 10 so grammar, schema, LSP, and AI artifacts target the clean single-runtime post-`fret-widgets` architecture)
-- **Status**: Ready
-- **Owning ADRs**: [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
-- **Crates & Paths**: `crates/fret-data`, `kits/fret-cli`, `kits/fret-lsp` (new), `editors/` (VS Code / Zed grammars & extension config), `llms.txt`, `README.md`, `docs/why-fret.md`, `docs/fret-language-spec.md`, `tools/check_boundaries.py`
+- **Priority**: P1, before 1.0. Builds on the shared runtime from Plan 10.
+- **Status**: In Progress ([execution index](README.md#active-sub-tracks))
+- **Owning ADRs**: [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0016](../adr/0016-cross-boundary-tooling-ai-loop-and-open-registries.md)
+- **Crates & Paths**: `crates/fret-data`, `kits/fret-bindgen`, `kits/fret-cli`, `kits/fret-lsp` (new), `registries/`, `editors/`, `llms.txt`, `benches/fret-bench`, `README.md`, `docs/why-fret.md`, `docs/fret-language-spec.md`, `tools/check_boundaries.py`
 
 ---
 
 ## Goal
-Turn `.fret` (KDL v2) from a custom-DSL adoption tax into an ergonomic advantage for both human engineers and AI coding agents — while sharpening Fret's public narrative around its strongest differentiators: **Pure-Rust, hostless Game HUD & 3D/GPU Studio UI engine** (with `@fret-ui/app` + optional `fret-cpu` delivering same-engine native launchers, settings dialogs, and lightweight companion tools).
+Make `.fret` (KDL v2) easy to author and verify for humans and coding agents. Use the same tooling
+for game HUDs, 3D/GPU studio panels, and native companion apps on `@fret-ui/app` and optional `fret-cpu`.
 
 ---
 
-## 1. Pre-1.0 Anti-Muscle-Memory Naming Audit (`crates/fret-data`, `registries/`)
-Before freezing the `.fret` grammar, audit high-frequency CSS/UI enum spellings that repeatedly trip both humans and LLMs:
-- **Standardize industry-DNA spellings cleanly** (decide one canonical spelling per property, zero dual-generation bloat):
-  - `flex-wrap`: evaluate & standardize `nowrap` (matching CSS/Taffy/Tailwind muscle memory across every web & UI developer; also align `white-space: nowrap` / `pre-wrap` / `pre-line`).
-  - `aria-hidden`: decide whether declarative `aria-hidden=#true` should be a first-class boolean semantic property projecting `SemanticsFlags::HIDDEN` on any element (eliminating the surprise seen in `workbench_outliner.fret`), rather than forcing Rust-side workarounds.
-  - Audit all other enum values and property names in `crates/fret-data/src/schema.rs` (`align-items`, `justify-content`, `overflow-wrap`, `word-break`, `text-overflow`, `pointer-filter`, `cursor`, `role`) for unnecessary spelling friction.
-- Update `docs/fret-language-spec.md`, `registries/`, and `kits/fret-ui-assets/assets/` in lockstep with reverse schema-effectiveness tests.
+## 1. Grammar, row templates, and bindgen (`11a`)
 
-## 2. World-Class `fret check` Diagnostics, `--format=compact`, Safe `--fix`, `fret fmt` & Zero-Rebuild `fret-bindgen` (`kits/fret-cli`, `kits/fret-bindgen`)
+- **Grammar.** The starting schema uses `flex-wrap=no-wrap` and `white-space=nowrap` and has no
+  authored `aria-hidden`. Settle `flex-wrap=nowrap` and `aria-hidden=#true` projecting
+  `SemanticsFlags::HIDDEN`. Check high-frequency enum and property names for avoidable friction.
+  Keep one canonical spelling per feature and update the language reference, source and embedded
+  registries, and schema-to-runtime effectiveness tests together.
+- **Declarative row templates.** Add optional `row-template=<TemplateName>` to `tree_view` so
+  the mount can attach authored rows. Resolve imports, slots, and `...rest` through the same
+  compiler path for initial mounts and reloads. Validate that `part=content` is a host slot
+  inside a vertical scroll viewport, `part=item` is unique, and `on-rename` has a usable
+  `part=input` in the row. Exercise an imported row template and a compatible reload with
+  multiple presentations.
+- **Content-gated bindgen.** Implement `Generated::write_if_changed` and use it in
+  `fret bindgen -o` / `--output` (`--out` alias). Prove style, layout, and motion edits leave
+  generated Rust bytes and mtime unchanged. Test build-script reruns separately from generated
+  writes, since `build.rs` still watches transitive `.fret` inputs. Show that declared `extern`
+  and action changes affect the generated output. Keep typed projection and exhaustive
+  `ModuleAction` enums scoped by `--entry`. Strictly validate explicitly declared contracts
+  through the manifest while documenting which dynamic paths and actions remain host-checked
+  (`Actions::decode` returns `None` for unknown IDs).
+
+## 2. Shared CLI, LSP, and MCP tooling core (`11b`)
+
+Use one hostless core for parsing, diagnostics, mechanical fixes, formatting, and schema lookup.
+Identify each source by logical URI and source version. Use UTF-8 byte spans internally and
+round-trip LSP UTF-16 positions at the adapter boundary. Apply edits only to their matching source
+version and reject duplicate or overlapping edits before modifying a source. Commands that write
+an output file use `-o` / `--output`, with `--out` as an alias for the same flag.
+
 1. **Did-You-Mean & CSS-Habit Diagnostics**:
    - Emit structured diagnostic codes (e.g., `E001_KDL_BARE_BOOL`, `E012_INVALID_ENUM`, `E021_UNKNOWN_PROP`, `E031_DISALLOWED_CSS_COMBINATOR`) with edit-distance suggestions AND curated CSS/HTML habit hints (`>` / `+` / `~` / `::before`, `true`/`false`/`null` -> `#true`/`#false`/`#null`, `16px` -> `16` or `"16px"`, `#18181b` -> `"#18181b"`, `pointer-events` -> `pointer-filter`, `overflow: hidden` -> `clip-children #true`).
    - Specifically for `E031_DISALLOWED_CSS_COMBINATOR`, emit concrete O(1) rewrite guidance pointing authors and AI to Fret's three canonical cross-level patterns (`provide`/`consume`, `:checked`/`data-*` state projection, or semantic `part` in a `ControlSpec`).
    - **Skin Contract Lints (Zero-Runtime Static Guardrails from `ControlSpec`)**: leverage `ControlSpec`'s authoritative `parts`, `ports`, and `projections` metadata inside `fret check` to catch silent skin wiring mistakes at edit/CI time:
      - `W101_UNSTYLED_CONTROL_STATE` / dead-pseudo lint (e.g., styling `:focus-visible` on `select`'s `part=option` when `SELECT` keeps focus on `part=trigger` and projects `[data-active="true"]` onto active options, with an exact `fix:` hint).
      - `W102_ACTION_WITHOUT_PART` (e.g., binding `on-rename` on `tree_view` whose row template omits `part=input`, or `on-close` on `tabs` omitting `part=close`).
-     - `W103_CONTROL_PART_AFFORDANCE` (e.g., `drag_number` `part=input` authored as plain `text` instead of `text_input` when styling `:indeterminate` without a `placeholder`).
-   - **Declarative `tree_view` Row Template Ergonomics**: support optional declarative `row-template=<TemplateName>` directly on `tree_view` (reducing mandatory Rust `set_tree_view_skin` boilerplate so multi-surface mounts like Dual views cannot silently render blank outliners).
+     - `W103_CONTROL_PART_AFFORDANCE` flags an actual missing affordance, such as a part that cannot support its required editing behavior. `DragNumber` installs text editing on plain `text`, so a working `part=input` need not use `text_input`.
+   - Mount an independent composed skin fixture using `import`, typed `param`, `slot`, and
+     `provide`/`consume` with real controllers. Assert focus ownership, emitted actions,
+     write targets, and AccessKit names and relations after composition. Include a kit-supplied
+     table or grid controller so the test covers the effect of host attachment.
 2. **AI-Optimized Machine Output (`--format=compact` & `--format=json`)**:
    - `--format=compact` prints one token-lean, zero-ANSI line per issue:
      `path:line:col [CODE] message | fix: <exact suggestion>`
-   - `--format=json` prints structured diagnostics with byte spans, severity, code, and machine-applicable `edits: [{ start, end, replacement }]`.
+   - `--format=json` prints severity, diagnostic code, logical URI, source version, byte spans,
+     and machine-applicable `edits: [{ start, end, replacement }]`.
 3. **100% Unambiguous Safe Auto-Fix (`fret check --fix`)**:
    - Applies ONLY provably safe, unambiguous mechanical fixes in place (e.g., bare KDL v1 `true`/`false`/`null` -> `#true`/`#false`/`#null`, unquoted hex color literals `#rrggbb` -> `"#rrggbb"`, unambiguous enum typo when edit distance == 1 with a single match) and re-checks cleanly.
 4. **Canonical Formatter (`fret fmt`)**:
-   - Deterministic, comment-preserving KDL v2 formatter for `.fret` files (`--check` mode for CI), eliminating style churn in human and AI edits.
+   - Add a deterministic KDL v2 formatter with `--check` for CI. Round-trip line comments, block
+     comments, and slashdash (`/-`) nodes and entries. Assert equivalent parsed meaning and
+     unchanged output on a second format.
 5. **On-Demand Symbol Lookup (`fret docs <symbol>`)**:
-   - Queries the live compiler schema (`PropSpec`, `CustomTagSpec`, parts, ports, projections, enum values, built-in expressions, and standard tokens) and prints compact, machine-friendly definitions for any tag, property, expression op, or registry template.
-6. **Zero-Rebuild `fret-bindgen` (`write_if_changed` & Modular `ModuleAction` Discipline)**:
-   - Add content-identical skip-write (`Generated::write_if_changed(path) -> io::Result<bool>`) in `kits/fret-bindgen` and use it in `fret bindgen --out` so style/layout/animation-only `.fret` edits NEVER touch the generated `.rs` `mtime` or trigger spurious `cargo` rebuilds (preserving 0ms hot-reload!).
-   - Extend `fret-bindgen` beyond `PathKey<T>` + exhaustive `pub enum Action` (`Actions::decode` — intentionally WITHOUT `#[non_exhaustive]` on project-local generated enums so Rust `match` catches added/removed `.fret` actions at compile time!) with a zero-overhead typed single-source-of-truth projection helper and a `build.rs` + CLI sync recipe.
-   - Codify **modular per-feature `ModuleAction` discipline** in `fret-bindgen` docs and `llms.txt`: generate scoped action enums per `.fret` feature module via `--entry` and keep low-level interaction noise (hover, popup open state, edit drafts) inside `fret-base` instead of flooding a giant flat host enum.
+   - Query the live compiler schema for tags, properties, parts, ports, projections, enums,
+     expressions, tokens, and registry templates. Include the compiled entry's `extern` contracts
+     with value kinds and read/write capability. Use `fret docs <control>` to show the parts,
+     projected states, and a minimal skin.
 
-## 3. Dual-Track Offscreen Verification (`fret preview --check`) (`kits/fret-cli`, `fret-cpu`, `fret-test`)
-- Single CLI command compiling & mounting any `.fret` entry (with optional `--theme light|dark|high-contrast`, `--size WxH`, `--scale 2`, `--rtl`, `--pseudo-l10n`, `--data mock.json`, `--backend cpu|gpu`, `--out preview.png`):
-  1. **Structured Text Report (Microscopic Precision)**: runs `fret check`, `FretTester::check_layout_anomalies()` (zero-size visible nodes, text truncation/overflow, clipping outside bounds), and `check_a11y_invariants()` (missing names, broken focusables, role/property violations), returning compact pass/fail lines with exact node keys and rects.
-  2. **Deterministic Offscreen PNG (Macroscopic Visual Inspection)**: renders via pure-Rust `fret-cpu` by default (zero GPU requirement, works in headless CI, Linux containers, and remote sandboxes!) or Metal/wgpu when `--backend gpu` is requested.
+## 3. Offscreen preview and coverage (`11b`)
 
-## 4. Semantic `fret-lsp` & Editor Highlighting (`kits/fret-lsp`, `editors/`)
+- `fret preview --check` compiles and mounts an entry with a reproducible fixture (font bytes,
+  locale, viewport, DPI, theme, clock, and data). Expose overrides such as `--theme`, `--size`,
+  `--scale`, `--rtl`, `--pseudo-l10n`, `--data mock.json`, and `--output preview.png`.
+- Report static checks, layout and semantic checks, and pixels separately. Include node keys
+  and rects in anomaly reports. Report each result as passed, failed, or limited by coverage.
+  List missing host resources or controllers and CPU-skipped draws, including `RenderSlot`,
+  custom `MaterialId` draws, and unsupported transforms. A valid static check does not imply
+  that host-dependent behavior or pixels were verified.
+- Use `fret-cpu` by default and `--backend gpu` for GPU-only content. Check an App form and
+  a Studio panel on CPU and a Phantom `RenderSlot` fixture on GPU. Plan 12 owns incremental
+  AccessKit consumer replay and cross-platform golden gates.
+
+## 4. Semantic `fret-lsp` (`11c`)
 - New focused workspace kit `kits/fret-lsp` (registered in `tools/check_boundaries.py`, depending ONLY on `fret-data`, `fret-bindgen`, `fret-base`, `fret-inspector`, `fret-devtools`, `fret-table`, `fret-grid`, `fret-ui-assets`, and `tower-lsp` — strictly hostless, zero `wgpu`/`winit`/`accesskit`):
   - Real-time diagnostics directly from `fret-data` + `fret check` (with quick-fix `CodeAction`s sharing the exact same edit engine as `fret check --fix`).
   - Context-aware completion for tags, parts, properties, enum values, `$design.tokens`, `$ns::tokens`, imported templates, `param`s, `slot`s, and `state`/`extern` paths.
   - Hover documentation (sharing `fret docs` renderer), Go-to-Definition, Find References, and Rename across imports, templates, styles, tokens, and `state`/`computed` declarations.
   - Document formatting wired to `fret fmt`.
-- Minimal editor packages in `editors/` (TextMate grammar + Tree-sitter/Zed language config for `.fret` KDL v2 highlighting and `fret-lsp` activation).
+- Use the existing VS Code and Zed editor packages and stdio launch configuration. Verify
+  installation and startup in both, diagnostics for an unsaved imported file, cross-namespace
+  navigation, and version-aware quick fixes. The language server stays hostless and delegates
+  any future side-pane render to the CLI preview.
 
-## 5. Open-Ecosystem `fret add` Registry Distribution (`kits/fret-cli`)
-- Design an open, vendor-neutral registry manifest schema (`fret-registry.json` / `registry.kdl`) so `fret add` works identically with:
-  - Built-in official registries (`@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`, future `@fret-ui/hud`), AND
-  - Any third-party community or private registry (local path, Git repository, or HTTPS manifest URL) with explicit source-copy mode (shadcn-style direct ownership) or package-import mode (`@org/pkg/...`) plus transitive dependency resolution and checksum/sandbox verification.
+## 5. Open `fret add` registry distribution (`11b`)
 
-## 6. Transactional `fret patch --sandbox`, CI-Pinned `llms.txt`, `SKILL.md`/`AGENTS.md` Kit & Ultra-Thin Local `fret mcp`
+- Specify a vendor-neutral manifest with recipe entry points, URI and checksum metadata,
+  versions, licenses, transitive dependencies, and a resolved lock result. Support official
+  registries and third-party sources in both source-copy and package-import (`@org/pkg/...`)
+  modes. Verify dependency checksums and sandbox policy before publishing an install.
+- Install the same third-party recipe both ways and check that both consumers mount it.
+  Verify idempotent reruns, preservation of user edits and rollback after a failed install.
+  Exercise a local source and add a contract fixture for each remote source enabled at release
+  (Git and HTTPS).
+
+## 6. Transactional `fret patch`, agent routing, and local MCP (`11b`)
 - **Transactional Sandbox Patch Loop (`fret patch --sandbox` / `--commit`)**:
-  - Overcomes the empirical low-resource DSL blind-generation cliff (`DSL-Bench` ~11.6% semantic pass rate on raw low-resource DSLs) by exposing Fret's existing sandboxed `PatchOp` engine as a deterministic CLI pipeline: accept typed JSON `PatchOp`s, apply them transactionally to an in-memory `.fret` blueprint, emit the layout-geometry + semantic-tree JSON diff plus anomaly/a11y checks (and optional `fret-cpu` PNG), and on `--commit` deterministically serialize back to canonical formatted KDL v2 (or roll back atomically on failure).
+  - Apply typed JSON `PatchOp` batches to an in-memory draft. Report layout and semantic
+    diffs, anomaly checks, and an optional PNG before offering source publication.
+  - Scope each write to an explicitly writable workspace file and an unambiguous target
+    within that source and template scope. Pin the preview's source baseline, including
+    imports that affect target resolution. Reject stale commits and ambiguous targets.
+  - Perform localized KDL edits that preserve comments, imports, and unrelated source.
+    Re-parse and revalidate the candidate before publishing. For multi-file writes, stage
+    and verify all candidates and restore the original files if publication fails.
+  - `SetLocalState` edits an authored `state` declaration. Preview mock values use a separate
+    data input and never become source edits.
 - **Explicit Agent Routing (`SKILL.md` + `AGENTS.md` Templates) & CI-Pinned `llms.txt`**:
   - Ship repo-root `llms.txt` (`< 300` lines) paired with drop-in **`SKILL.md` & `AGENTS.md` routing templates** (`docs/ai/fret-skill.md`, `docs/ai/AGENTS-snippet.md`) for Claude Code, Codex CLI, Cursor, and Gemini CLI so agents explicitly route to `llms.txt` + CLI tools rather than letting `llms.txt` sit unread.
-  - Include a high-density KDL v2 & Fret pitfall card + exact canonical syntax + O(1) cross-level styling patterns + 3 minimal runnable starter templates (Game HUD, Studio Inspector Panel, App Settings Form).
+  - Include a KDL v2 pitfall card, canonical syntax and O(1) cross-level styling patterns.
+    Keep runnable Game HUD, Studio Inspector, and App Settings snippets in the routing docs.
   - **Zero-Drift CI Enforcement**: automated tests in `kits/fret-cli/tests/` extract and run `fret check --deny-warnings` + `fret preview --check` on EVERY fenced `.fret` template in `llms.txt`, and verify the embedded enum/property reference matches `fret check --schema-json` (CI fails immediately if compiler and `llms.txt` diverge!).
+  - From a downstream checkout, follow the routes to the pinned tool and schema version.
+    Exercise one modification through preview and commit or rollback.
 - **Ultra-Thin, Security-Hardened Local `fret mcp` Bridge**:
-  - Keep local high-frequency agent inner loops on **CLI + progressive-disclosure `SKILL.md`** (fast, low-token), and expose an ultra-thin stdio/local (`127.0.0.1`) `fret mcp` server with strictly **5 core primitives** (`check`, `docs`, `patch_sandbox`, `preview_check`, `add`) sharing the exact same internal functions — enforcing a strict canonical workspace path allowlist (blocking path traversal / arbitrary file writes) and an atomic rollback stack.
+  - Expose five local stdio tools (`check`, `docs`, `patch_sandbox`, `preview_check`, `add`)
+    over the same core functions. Pin the workspace server-side, enforce scoped file writes
+    (including explicit `add` write permission), and record patch operations and rollback
+    outcomes.
 
 ## 7. Sharp External Positioning (`README.md`, `docs/why-fret.md`) — Done
-- Lead with Fret's sharpest uncontested wedge: **Pure-Rust, hostless Game HUD & 3D/GPU Studio UI engine** (showcasing `Phantom // Rift` 11–19 µs 0-alloc 3D-interleaved HUD and `@fret-ui/studio` + `editor` 4.3 ms p95 120Hz workbench with live `fret-dock`/`fret-inspector`/`fret-canvas`).
-- Position `@fret-ui/app` + optional `fret-cpu` clearly as **same-engine modern native UI for launchers, settings dialogs, and lightweight 25 MB companion tools** — zero second framework needed.
-- Include an explicit, honest **"When to pick something else"** section in `docs/why-fret.md` (ad-hoc debug panels -> `egui`; web-ecosystem SaaS apps -> existing web/desktop stacks; pure-Rust single-language refactoring -> pure-Rust code-driven UI) so engine teams immediately see Fret's exact sweet spot and trade-offs.
+
+The README leads with Phantom // Rift and the Studio workbench. App and optional `fret-cpu`
+serve native launchers, settings dialogs, and companion tools on the same runtime. The showcase
+page owns the timing scope, reproduction commands, and trade-offs in “When to pick something
+else.” [Showcases and trade-offs](../why-fret.md)
+
+## 8. Localized controls, standalone starter, and measured baselines (`11b`)
+
+- **Official control localization.** In App [`field.fret`](../../registries/fret-ui-app/components/field.fret),
+  localize `NumberField` stepper names with a named `label` argument. In Studio
+  [`tree_outliner.fret`](../../registries/fret-ui-studio/components/tree_outliner.fret), localize
+  the expand/collapse and rename-editor names. Use package-namespaced messages and English
+  fallback. Verify `fret l10n` extracts the strings and that mounted App and Studio controls
+  expose updated accessible names after a runtime locale switch, including fallback when a
+  message is absent.
+- **Standalone Settings starter.** Ship one copy-paste recipe with pinned dependencies, a
+  thin host, one `extern` → `UiAction` → host write-back round trip, and one `.fret` asset
+  reload without recompiling Rust. Smoke-test from an empty directory outside the Fret checkout.
+- **Fret AI-loop A/B.** Run an assertable HUD, Inspector, and Settings edit both as a raw `.fret`
+  edit and via `docs → PatchOp → preview`. Pin the model, tasks, inputs, and pass assertions
+  across both arms. Report pass rate, tool calls, token use, and wall time per task and arm.
+- **CPU versus GPU companion.** Build the same Settings starter with CPU and GPU release
+  configurations. Record stripped executable size, cold start to first frame, and idle RSS on
+  the same platform and font/assets. Record features, dependency graphs, and asset size so
+  CPU presentation is not mistaken for a binary that links no GPU dependencies.
+- Record measurements with commit, commands, platform and adapter where applicable, and phase
+  boundaries in [benchmark results](../../benches/fret-bench/RESULTS.md). Include reproducible
+  receipts for the showcase frame timings. Publish companion size claims only from the baseline.
 
 ## Mandatory Acceptance Criteria
-- `fret check --format=compact`, `fret check --fix`, `fret fmt --check`, `fret docs <symbol>`, `fret patch --sandbox` (with `--commit` and rollback), and `fret preview --check --backend cpu` all have deterministic integration tests in `kits/fret-cli/tests/`.
-- `fret mcp` enforces strict workspace root allowlisting (rejecting path traversal) and exposes strictly the 5 thin core primitives with zero duplicated logic.
-- `fret-bindgen` `write_if_changed` + `fret bindgen --out` have a deterministic test proving style/layout-only `.fret` edits do not rewrite the output `.rs` file or touch its `mtime`.
-- `llms.txt` is `< 300` lines (including the canonical O(1) cross-level styling patterns), paired with `docs/ai/fret-skill.md`, and CI verifies all its embedded `.fret` snippets + schema tables pass zero-warning checks and anomaly-free offscreen preview.
-- `fret-lsp` has deterministic in-process LSP protocol tests (diagnostics, quick-fix code actions, completion, hover, go-to-definition, references, rename, formatting) and passes `tools/check_boundaries.py`.
-- `fret add` supports both built-in `@fret-ui/*` and an external local/custom test registry manifest with transitive dependencies.
-- All 4 mandatory workspace checks + `kits` + `fuzz` + `wasm32` + packaging smoke pass 100%.
+
+- `11a` passes grammar and row-template tests and the bindgen byte, mtime, and contract checks.
+- `11b` passes the deterministic CLI, source transaction, coverage, composed skin, registry,
+  and runtime localization tests above. CI verifies the under-300-line `llms.txt` and its
+  routed snippets. The downstream smoke validates the five MCP operations and workspace scope,
+  and the standalone starter and both empirical baselines have reproduction receipts.
+- `11c` passes in-process LSP tests for diagnostics, quick fixes, completion, hover, navigation,
+  references, rename, and formatting, plus the VS Code and Zed launch checks.
+- Pass the [shared plan checks](README.md#shared-non-negotiable-invariants-every-plan), plus
+  kits, fuzz, wasm32, and packaging smoke.

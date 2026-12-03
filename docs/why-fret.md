@@ -19,7 +19,6 @@ and `HoldButton` cover directional selection and held confirmation.
 The warmed combat cooldown and dialogue reveal cases have mean CPU update and extraction times
 of **11.4–18.9 µs** per frame, with **zero heap allocations** over 128 frames per case. The
 GPU pass and presentation run outside this measurement.
-[Recorded result](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md#7-sharp-external-positioning-readmemd-docswhy-fretmd) |
 [Timing and allocation test](../crates/fret-host/tests/phantom_hud.rs)
 
 ### 3D and GPU studio workbench
@@ -42,7 +41,6 @@ completion, under the **8.33 ms** frame budget at 120 Hz. The workbench peaked a
 draws** and **950 resident UI nodes**. The runner orbits the camera and scrolls the hierarchy
 at 1280 × 760, with 16 warmup frames and 120 timed samples. It reports the scene and the
 100,000-entry console separately.
-[Plan 11 measurement summary](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md#7-sharp-external-positioning-readmemd-docswhy-fretmd) |
 [Offscreen runner](../crates/fret-host/examples/editor/headless.rs)
 
 ## How it fits in Rust
@@ -56,10 +54,13 @@ at 1280 × 760, with 16 warmup frames and 120 timed samples. It reports the scen
 
 Fret combines direct pass integration with a persistent structure-of-arrays `UiTree` and authored
 UI data. `NodeId`s and layout caches survive between frames. Interned `DataStore` paths feed a
-static expression DAG, and interactions emit serializable `UiAction`s. A valid `.fret` reload
+static expression DAG, and interactions emit serializable `UiAction`s. Zero-recompile hot reload
 reconciles keyed nodes in place and can preserve focus, scroll and drafts. The host supplies the
-source bytes and controls when to reload. [Retained runtime ADR](adr/0010-performance-registries-and-non-goals.md) |
-[Hot-reload ADR](adr/0003-fret-kdl-grammar-and-hot-reload.md)
+source bytes and controls when to reload. The offscreen live HUD check reports save-to-commit
+and save-to-GPU-submit timings separately. It enforces a 16 ms save-to-submit budget for
+blueprint, theme, atlas, and instance color changes and measures shader recompilation separately.
+[Hot-reload ADR](adr/0003-fret-kdl-grammar-and-hot-reload.md) |
+[Live HUD reload checks](../examples/README.md#live-hud-and-visual-ui-inspector)
 
 ### When to pick something else
 
@@ -67,10 +68,9 @@ Architecture has no free lunch. Every core advantage above comes with a delibera
 
 - **Ad-hoc debug panels and throwaway internal tools**: If you want ten lines of Rust reading and
   mutating `&mut state` directly with zero data-projection boilerplate, `egui` is a better fit.
-- **Single-language pure-Rust refactoring**: `.fret` ↔ Rust mirrors WGSL ↔ Rust — an intentional
-  boundary that buys 0 ms hot-reload and mod sandboxing at the cost of flattening rich Rust enums
-  and borrows into `UiValue` and generated handles (`fret-bindgen`). If you never need authored
-  assets or live skinning, a pure-Rust UI framework avoids that boundary altogether.
+- **Single-language pure-Rust refactoring.** The `.fret` and Rust boundary supports live skinning
+  and sandboxed mods. Projecting Rust values into `UiValue` and generated `fret-bindgen` handles
+  adds a step to host refactors. A code-driven Rust UI fits projects that want a single language.
 - **Web-ecosystem SaaS desktop apps**: Teams centered on browser APIs, arbitrary CSS descendant
   selectors (`:has()`, `::before`), or existing web component ecosystems should stay on their web
   stack rather than adopting Fret's `O(1)` single-node selector model.
@@ -102,9 +102,9 @@ Optional `fret-cpu` rasterizes the same `DrawList` into caller-owned pixel buffe
 GPU driver. It redraws up to three dirty rectangles per `DamageRegion`. The warmed 800 × 600
 single-node move measured **73.7 µs median** over 64 samples with zero heap allocations. That
 timing includes the node update, draw extraction and software rasterization.
-`fret-host` can present via `softbuffer` on desktop. In the browser, `HostBackend::Auto` tries
-WebGPU and falls back to Canvas2D if initialization fails. 3D `RenderSlot` interleaving and
-custom WGSL use `fret-wgpu`.
+With `backend-cpu`, `fret-host` presents through `softbuffer` on desktop. In the browser,
+`HostBackend::Auto` tries WebGPU and falls back to Canvas2D if initialization fails. 3D
+`RenderSlot` interleaving and custom WGSL use `fret-wgpu`.
 [CPU damage test](../crates/fret-cpu/tests/damage.rs) |
 [CPU renderer](../crates/fret-cpu/README.md) | [Host backend selection](../crates/fret-host/README.md#software-rendering)
 

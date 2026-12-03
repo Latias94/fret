@@ -6,11 +6,15 @@ readouts. Every theme defines the 36 canonical
 [semantic tokens](../docs/fret-language-spec.md#6-the-36-canonical-semantic-tokens-adr-0009), plus
 its registry's density and decoration tokens.
 
-`fret_ui_assets::BuiltinAssetProvider` ships `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons`
-without disk I/O. To override assets, put your filesystem or memory provider first in a
-`CompositeAssetProvider` and register the same package roots. The local directories also support
-copy-and-own use. Keep theme and component imports in the same namespace. You can import the
-`index.fret` catalog or only `components/<name>.fret`.
+Use `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons` today through
+`fret_ui_assets::BuiltinAssetProvider`, mount them from disk with `FsAssetProvider::mount_package`,
+or copy their `.fret` sources into your project. To override embedded assets, put your filesystem
+or memory provider first in a `CompositeAssetProvider` and register the same package roots. Keep
+theme and component imports in the same namespace. Import the `index.fret` catalog or individual
+`components/<name>.fret` files.
+
+Open third-party installation through `fret add` is specified in
+[Plan 11](../docs/plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md).
 
 ```kdl
 import "@fret-ui/app/themes/light.fret"

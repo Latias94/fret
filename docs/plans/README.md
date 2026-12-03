@@ -1,6 +1,8 @@
 # Fret Implementation Plans
 
-This directory holds self-contained, executable engineering specifications ordered by **priority and dependency** (version-agnostic). Each document is designed to be handed directly to an engineer or coding agent alongside the owning ADRs in [`docs/adr/`](../adr/README.md).
+This is Fret's canonical execution index. It owns plan status and dependency order. The plans
+define engineering scope and acceptance, the [ADRs](../adr/README.md) own architectural decisions,
+and the [roadmap](../roadmap.md) groups future work.
 
 ## Dependency DAG & Parallelism Map
 
@@ -16,7 +18,7 @@ flowchart TD
   P06 --> P07
   P01 --> P09["09 Optional Pure-CPU Backend & Damage Tracking<br/>(Parallel alongside 07)"]
   P07 --> P10["10 Retire fret-widgets & Unify BaseRuntime<br/>(Gate -> Parallel Caller Migration)"]
-  P10 --> P11["11 DX, Grammar Polish, LSP, Open fret add & AI Loop<br/>(Parallel Tracks)"]
+  P10 --> P11["11 DX, Grammar Polish, LSP, Open fret add & AI Loop<br/>(11a, then 11b, then 11c)"]
   P10 --> P12["12 State-Machine Hardening, Stateful Oracle Fuzzing & Cookbook<br/>(Parallel alongside 11)"]
 ```
 
@@ -34,8 +36,15 @@ flowchart TD
 | **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0004, ADR-0007, ADR-0009 |
 | **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0004, ADR-0013, ADR-0015 |
 | **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Done | ADR-0006, ADR-0010, ADR-0013 |
-| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | Parallel tracks (CLI/LSP/AI/Docs) | In Progress | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013, ADR-0016 |
-| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | Parallel alongside Plan 11 | Ready | ADR-0002, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
+| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | In Progress | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013, ADR-0016 |
+| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Ready | ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
+
+### Active sub-tracks
+
+- **Plan 11.** `11a` Grammar, row templates, and bindgen (In Review) → `11b` CLI, AI workflow,
+  starter, and benchmarks (Ready) → `11c` `fret-lsp` (Ready).
+- **Plan 12.** `12a` Kernel, GPU, and host hardening plus the cookbook (Ready) → `12b` Stateful
+  oracle fuzzer and dual-tier goldens (after `12a`).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

@@ -1,8 +1,8 @@
 # Fret companion kits
 
-This workspace contains opt-in extensions for Fret 0.2.0. The root release builds the seven core
-crates. Table and grid are hostless and expose their data/layout results to `.fret` skins or
-caller-owned views.
+This workspace contains opt-in extensions for Fret 0.2.0. The root workspace contains 12 crates.
+Table and grid are hostless and expose their data and layout results to `.fret` skins or
+caller-owned views. [Root workspace manifest](../Cargo.toml)
 
 | Crate | Purpose |
 | --- | --- |

@@ -8,7 +8,7 @@
 
 Production desktop applications and pro 3D/DCC editors require two capabilities simultaneously without sacrificing Fret's hostless SoA architecture or high-framerate budgets:
 1. **An orthogonal UI state model**: Real forms and editors cannot collapse hover, selection, keyboard focus, validity, editability, mixed multi-selection, and presence into one overloaded `active` flag, nor drop invalid user drafts or corrupt multi-object differences during drags.
-2. **Same-window dual-registry coexistence**: Downstream tools must be able to compose and retheme **`fret-ui-app`** (comfortable desktop/tool UI) and **`fret-ui-studio`** (matte high-density DCC/editor UI) inside one `UiTree`, one `DataStore`, and one window while sharing effective per-surface light/dark/high-contrast/RTL preferences.
+2. **Same-window dual-registry coexistence.** Downstream tools compose and retheme `fret-ui-app` and `fret-ui-studio` inside one `UiTree`, `DataStore`, and window. The registries share the presenting surface's palette and the store's locale.
 
 ## Decision
 
@@ -29,7 +29,7 @@ Extend Fret's state model ([ADR-0002](./0002-three-tier-state-and-reactive-bindi
 
 ### 2. Dual-Registry Token Coexistence in One Window
 To let `fret-ui-app` and `fret-ui-studio` coexist cleanly inside one `UiTree`, one `DataStore`, and one presenting surface without colliding on density, spacing, or radius tokens:
-1. **Per-surface shared environment tokens**: `$env.color-scheme`, `$env.high-contrast`, `$env.reduced-motion`, `$locale.dir`, and `$locale.tag` are owned per `(tree, presenting_surface)` so every registry mounted on the same presenting surface responds to light/dark/high-contrast/RTL switches together without cross-surface pollution.
+1. **Preference scopes.** `$env.color-scheme` and `$env.high-contrast` belong to each `(tree, presenting_surface)`. The `DataStore` localizer supplies `$locale.dir` and `$locale.tag`, with a host locale fallback. Each tree supplies its motion preference to the shared `DataStore`, which publishes `$env.reduced-motion` from the latest observed motion preference revision.
 2. **Namespace-scoped density & surface tokens**: Each imported registry (`import "@fret-ui/app/..." as="app"`, `import "@fret-ui/studio/..." as="studio"`) resolves `$token` lexically `[current_namespace::$token, root::$token]`. Studio preserves compact density and micro radii while an App Dialog opened over it preserves comfortable desktop form metrics.
 3. **Zero brand lock-in**: Official `fret-ui-studio` ships a color-neutral matte graphite palette + neutral/blue default accent so downstream engines rebrand the entire studio surface by overriding a handful of semantic accent tokens.
 4. **System theme selection**: A root document registers `theme dark color-scheme=dark` and `theme light color-scheme=light`, importing matching palettes under their aliases; mount and flush apply the matching surface layer before explicit overrides.
@@ -44,5 +44,5 @@ To let `fret-ui-app` and `fret-ui-studio` coexist cleanly inside one `UiTree`, o
 
 ## Consequences
 
-- Official App and Studio registries coexist cleanly in the same window with synchronized surface preferences and isolated density/surface tokens.
+- App and Studio share preferences according to those scopes while keeping their density and visual tokens isolated.
 - Rich state visualization and surface polish stay inside single-pass `SdfQuad` and `GlyphRun` batching with zero extra shaders.

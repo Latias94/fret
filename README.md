@@ -9,26 +9,18 @@ Embed Fret in your own `wgpu::RenderPass`, or use the same retained runtime with
 ### Phantom // Rift, a stylized 3D game HUD
 
 `RenderSlot` places a live Reverse-Z arena between the background HUD and foreground overlays
-in one caller-owned pass. The HUD layers 2.5D perspective, `DstIn` alpha cut-ins over
-`BackdropBlur`, and radial cooldown fills. `AlphaHitMask` lets transparent icon corners pass
-input through, while eight-way gamepad navigation drives a `RadialMenu` and `HoldButton`.
-The warmed combat and dialogue test measures **11.4–18.9 µs per CPU update and extraction
-with zero heap allocations**. [HUD source](examples/phantom_hud.fret) |
-[Frame test](crates/fret-host/tests/phantom_hud.rs) |
-[Recorded result and scope](docs/why-fret.md#game-hud-and-studio-workbench)
+in one caller-owned pass. The HUD layers tilted panels, `DstIn` alpha cut-ins over `BackdropBlur`,
+and radial cooldown fills. Transparent icon corners pass input through, and eight-way gamepad
+navigation drives a `RadialMenu` and `HoldButton`.
+[HUD source](examples/phantom_hud.fret) | [Frame measurements](docs/why-fret.md#phantom--rift)
 
 ### Studio, a 3D/GPU workbench
 
-The `editor` example uses `@fret-ui/studio` around a live 3D viewport. `fret-dock` supplies
-five-way docking and native tear-out. A virtualized `TreeOutliner` navigates the scene and a
-virtualized console handles 100,000 log entries. `fret-inspector` supports multi-selection
-scrubbing, an HDR/OKHSL color picker, four keyframe states and Undo. `fret-canvas` supplies
-interactive 1D curves and gradient ramps. The five-tab `fret-devtools` panel samples only
-while open. The Apple M4 offscreen scene run recorded **4.3 ms p95 through submission and GPU
-wait**, below the **8.33 ms** frame budget at 120 Hz. The workbench peaked at **25 draws** and
-**950 resident UI nodes**. [Editor source](crates/fret-host/examples/editor) |
-[Studio registry](registries/fret-ui-studio) |
-[Recorded result and scope](docs/why-fret.md#3d-and-gpu-studio-workbench)
+The `editor` example uses `@fret-ui/studio` around a live 3D viewport. It combines native
+tear-out docking, a virtualized outliner and log console, multi-selection editing with Undo,
+interactive curves and gradient ramps, and on-demand DevTools.
+[Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) |
+[Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
 
 ## Try it
 
@@ -48,11 +40,10 @@ Layouts, themes and bindings live in `.fret` assets and can reload while the app
 ## Native desktop with the same engine
 
 Use `@fret-ui/app` with `fret-host` for launchers, settings and account dialogs, crash reporters,
-and lightweight companion utilities. These windows use the same `.fret` authoring model,
-bindings and controls as the HUD or editor. Pair App with optional `fret-cpu` for 2D software
-rendering without a GPU driver. `DamageRegion` tracks up to three dirty rectangles. The warmed
-800 × 600 incremental redraw measured **73.7 µs median**. `HostBackend::Auto` offers a Canvas2D
-fallback when WebGPU initialization fails.
+and lightweight companion utilities. These windows share the `.fret` authoring model, bindings
+and controls used by the HUD and editor. Enable `fret-host`'s `backend-cpu` feature for software
+presentation through `softbuffer` on native desktop or Canvas2D in the browser. In the browser,
+`HostBackend::Auto` selects Canvas2D if WebGPU initialization fails.
 [App and Studio registries](registries/README.md) | [Software backend](crates/fret-cpu/README.md) |
 [CPU host setup](crates/fret-host/README.md#software-rendering)
 
@@ -69,7 +60,7 @@ fallback when WebGPU initialization fails.
 
 The workspace enforces `unsafe_code = "forbid"`. The retained core reuses layout, text and
 paint storage, and the warmed HUD path verifies allocation-free extraction.
-[Full architecture and Plan 10 migration](docs/architecture.md) |
+[Architecture and documentation map](docs/architecture.md) |
 [Why Fret and how it compares with Rust peers](docs/why-fret.md)
 
 ## Verify locally
@@ -83,7 +74,7 @@ python3 tools/check_boundaries.py
 
 [Showcase checks](docs/why-fret.md#reproduce-the-showcases) |
 [Benchmark results and measured phases](benches/fret-bench/RESULTS.md) |
-[Development and release checks](docs/development-plan.md) | [Changelog](CHANGELOG.md)
+[Implementation plans](docs/plans/README.md) | [Changelog](CHANGELOG.md)
 
 ## License
 

@@ -1,6 +1,6 @@
 # Fret Design System & Component Extensibility Spec (`v0.2.0`)
 
-This document is the canonical visual design, orthogonal UI-state, and component-composability specification for Fret's official `.fret` registries — **`registries/fret-ui-app`** (Coss UI / Base UI / shadcn v4 Neutral aesthetic) and **`registries/fret-ui-studio`** (Graphite Pro-Editor aesthetic inspired by Nara Design Kit v0.4, Zed, and Blender — keeping brand accents cleanly token-swappable). Owned by [ADR-0011](./adr/0011-design-system-ui-state-and-composability.md).
+This document defines visual design, interaction states, and composition for the official `.fret` registries. App follows the neutral Coss UI, Base UI, and shadcn visual style. Studio uses a compact graphite palette and token-based accents. [Design system decision](./adr/0011-design-system-ui-state-and-composability.md)
 
 ---
 
@@ -66,7 +66,8 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 
 ## 4. `fret-ui-studio` Spec (Graphite Pro-Editor — Anchored on `PropertyRow` & Multi-Selection)
 
-Absorbs the best structural discipline from **Blender 4.x**, **Godot 4**, **Dear ImGui**, **Zed**, and **Nara Design Kit v0.4**, while keeping accent tokens brand-neutral by default (so Nara or any downstream engine can rebrand in 5 token lines!).
+Studio follows the compact layout of Blender, Godot, Dear ImGui, and Zed. Applications can
+change the accent palette through tokens.
 
 ### 4.1 Color Tokens (`$studio::*`)
 
@@ -121,11 +122,15 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 | Default | Use the variant's input, raised or accent fill. | Use `border.default` on outlined controls. | `Pointer` for actions, `Text` for editors and the axis-specific resize cursor for handles. | Resting pose. | Expose the role, accessible name and supported actions. |
 | Hover | Use the hover fill and retain selection. | Use `border.strong` where a control has a border. Retain any focus ring. | Keep the control's action cursor. | Ease color over `80ms`. | Keep the current focus, value and selection. |
 | Active | Apply the pressed fill. | Retain selection, focus and validation indicators. | Keep the action or captured drag cursor (hidden while scrubbing `DragNumber` with `hide-scrub-cursor`). | Instant `0ms` press feedback across buttons, toggles, segmented controls, and radio items. | Route the press or drag through the control's existing action. |
-| Focus-Visible | Keep the current fill. | The standard `border.focus` ring is `2px` wide with a `1px` gap. `Select` options use a `1px` ring with `ring-offset -1`. Keep the error border visible. | Keep the control's action cursor. | Show the ring immediately. | Expose keyboard or gamepad focus and scroll the focused item into view. |
+| Focus-Visible | Keep the current fill. | The standard `border.focus` ring is `2px` wide with a `1px` gap. Keep the error border visible. | Keep the control's action cursor. | Show the ring immediately. | Expose keyboard or gamepad focus and scroll the focused item into view. |
 | Selected | Use `accent.subtle` or a checked accent fill. | Use an accent indicator, such as the `2px` inline-start bar in the outliner. Retain the focus ring. | Keep the control's action cursor. | Move a checked `Switch` thumb with its spring; checkboxes snap in `0ms`. | Publish selected or checked state for the role. |
 | Mixed | Show a dash, mixed label or centered thumb. | Retain the control border and any focus ring. | Keep the control's action cursor. | Move a thumb to its mixed position with the same spring. | Publish indeterminate or mixed state for the role. |
 | Disabled | Use a neutral fill and readable `text.disabled` ink. Disabled button captions meet `3:1`. | Use the disabled variant's border and suppress the focus ring. | Use the default cursor, or `NotAllowed` to indicate an unavailable operation. | Apply disabled styling immediately. | Publish disabled state, skip the control during Tab navigation and expose a reason when available. |
 | Invalid | Preserve the field and its draft. | Use `status.danger` for the border (preserved under `:hover`) and keep the outer focus ring independent. | Retain the text or edit cursor. | Snap validation border and feedback in `0ms`. | Publish invalid state and associate the inline error with the control. |
+
+`Select` keeps keyboard focus on the trigger while the active option receives
+`[data-active="true"]`. The option draws a `1px` ring with `ring-offset -1`.
+[Select skin](../registries/fret-ui-app/components/select.fret)
 
 ### 6.2 Restrained motion and `reduced_motion`
 
@@ -141,9 +146,22 @@ Looping non-essential keyframes hold at `t = 0`. Essential timelines keep their 
 
 ### 6.3 Official component catalog
 
-- **`@fret-ui/app`** — `Accordion`, `Alert`, `Badge`, `Button`, `Card`, `Checkbox`, `Combobox`, `CommandPalette`, `ConfirmDialog`, `DataGrid`, `DataTable`, `Dialog`, `EmptyState`, `Field`, `Input`, `InputGroup`, `Kbd`, `Menu`, `NumberField`, `PasswordInput`, `Popover`, `ProgressBar`, `RadioGroup`, `ScrollArea`, `SearchInput`, `SegmentedControl`, `Select`, `Separator`, `Slider`, `Spinner`, `Switch`, `Tabs`, `Tag`, `TextArea`, `Toast`, `Tooltip`.
-- **`@fret-ui/studio`** — `AssetGrid`, `AssetPickerPopover`, `AssetReferenceField`, `AssetTile`, `Breadcrumb`, `ColorField`, `ColorPickerPopover`, `ContextMenu`, `DockTabBar`, `IconButton`, `InspectorSection`, `LogConsole`, `MenuBar`, `PropertyGroup`, `PropertyRow`, `ScrubNumber`, `SplitPanel`, `StatusBar`, `ToggleButton`, `ToolStrip`, `TreeOutliner`, `Vec3Row`.
-- **`@fret-ui/icons`** — `Icon` and named `icon.*` path tokens. [Icon registry](../registries/fret-ui-icons/index.fret)
+- **`@fret-ui/app`** exports `Accordion`, `Alert`, `AlertDialog`, `Autocomplete`, `Avatar`, `Badge`,
+  `Breadcrumb`, `Button`, `ButtonGroup`, `Card`, `CardFrame`, `Checkbox`, `CheckboxGroup`,
+  `Collapsible`, `Combobox`, `CommandPalette`, `ConfirmDialog`, `ContextMenu`, `DataGrid`,
+  `DataTable`, `Dialog`, `Drawer`, `Empty`, `EmptyState`, `Field`, `Fieldset`, `Form`, `Frame`,
+  `FramePanel`, `HoverCard`, `Input`, `InputGroup`, `Kbd`, `Menu`, `Meter`, `NumberField`,
+  `Pagination`, `PasswordInput`, `Popover`, `Progress`, `ProgressBar`, `RadioGroup`,
+  `RangeSlider`, `ScrollArea`, `SearchInput`, `SegmentedControl`, `Select`, `Separator`, `Sheet`,
+  `Skeleton`, `Slider`, `Spinner`, `StatusIcon`, `Switch`, `Tabs`, `Tag`, `TextArea`, `Toast`,
+  `ToastViewport`, `Toggle`, `ToggleGroup`, `Toolbar`, and `Tooltip`. [App entry point](../registries/fret-ui-app/index.fret)
+- **`@fret-ui/studio`** exports `AssetGrid`, `AssetPickerPopover`, `AssetPickerRow`,
+  `AssetReferenceField`, `AssetTile`, `Breadcrumb`, `CanvasEditors`, `ColorField`,
+  `ColorPickerPopover`, `CommandPalette`, `ContextMenu`, `DockTabBar`, `IconButton`,
+  `InspectorSection`, `LogConsole`, `LogRow`, `MenuBar`, `PropertyGroup`, `PropertyRow`,
+  `ScrubNumber`, `SplitPanel`, `StatusBar`, `ToggleButton`, `ToolStrip`, `TreeOutliner`,
+  `TreeOutlinerRow`, and `Vec3Row`. [Studio entry point](../registries/fret-ui-studio/index.fret)
+- **`@fret-ui/icons`** exports `Icon` and named `icon.*` path tokens. [Icons entry point](../registries/fret-ui-icons/index.fret)
 
 ---
 

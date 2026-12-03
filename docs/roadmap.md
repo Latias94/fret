@@ -1,6 +1,8 @@
 # Fret Future Roadmap (Version-Agnostic Backlog)
 
-This document is Fret's living, **version-agnostic engineering roadmap**. Items are grouped by strategic track rather than locked to rigid release numbers so any high-leverage capability can be picked up, scoped, and implemented independently as real engine and product demands emerge.
+This roadmap groups product and ecosystem work by strategic track. Completed foundations give
+context for what remains. The [implementation plan index](plans/README.md) owns active execution,
+dependencies, and delivery status.
 
 Every roadmap item MUST preserve Fret's non-negotiable core invariants ([`AGENTS.md`](../AGENTS.md), [`docs/architecture.md`](./architecture.md), [`docs/contracts.md`](./contracts.md)) and aligns with the living capability & layer-boundary matrix in [`docs/ui-semantics-matrix.md`](./ui-semantics-matrix.md):
 - **Engine-First, Asset-Driven, Hostless Forever**: Unidirectional hostless crate layering (the UI kernel, `fret-base`, and the workbench crates are independent of graphics, windowing, and game engine SDKs). There is no artificial crate-count cap or per-crate LOC ceiling — split out focused new crates freely whenever a subsystem justifies clean isolation and register its boundaries in `tools/check_boundaries.py`.
@@ -42,17 +44,22 @@ Distilled from real downstream 3D engine integration audits and Bevy/wgpu embedd
   - `InspectorController` submits document edits through `TransactionSink`, so the host can record reflected field edits alongside gizmo transforms and hierarchy changes in one Undo history.
 - **`[DONE]` Structured Rejection Reasons & Draft-Preserving Inline Feedback (`fret-data`, `fret-base`, `fret-inspector`)**
   - Reflected writes report structured errors to the inspector skin. A rejected field edit retains the user's draft and exposes the reason for inline feedback.
-- **`[NEXT]` Explicit Single-Surface Window & Multi-Viewport Contracts (`docs/contracts.md`, `fret-host`)**
-  - Document and enforce that each OS window in `fret-host` presents one active `HostedSurface` (in-window splits belong to the retained `UiTree` or an external `dockspace` driving that root surface, while `fret-host` owns OS windows, tear-out floating windows, `NativePopup`, GPU device recovery, and AccessKit).
-  - Document that one `UiTree` owns a single `LayoutState`; projecting the same HUD simultaneously into two differently sized viewports must use two `MountedBlueprint`/`UiTree` instances sharing a projected `DataStore`.
-  - Document the `.fret` local-event contract: UI transitions contingent on host validation (e.g., closing a confirmation modal on save) must be driven by host-written `extern` paths rather than optimistic local `set`.
-- **`[NEXT]` Optional `hot-reload` Feature on `fret-host`**
-  - Gate `notify` behind a default-enabled `hot-reload` Cargo feature so embedding editors that already maintain their own file watcher avoid compiling duplicate `notify` major versions.
+- **`[NEXT]` Downstream Multi-Viewport and Commit Fixture**
+  - Exercise the [tree and surface contract](contracts.md#tree-and-surface-ownership) with the
+    same HUD at two interactive sizes, a Studio viewport, and an independent App surface.
+    Use shared host data and verify that a rejected save leaves its confirmation modal open
+    until the host accepts a later request and writes back the `extern` state.
+- **`[DONE]` Optional `hot-reload` Feature on `fret-host`**
+  - The default-enabled feature gates `notify`. Hosts with their own watchers can omit it.
 - **`[NEXT]` Zero-Upload Static UI Regression Gate on 3D Viewport Refresh**
-  - Add an automated GPU test in `editor --headless` asserting that when the 3D scene texture redraws continuously while UI panels remain static, UI `instance_upload_bytes == 0` and `atlas_upload_bytes == 0`.
+  - Warm `editor --headless`, then redraw only the scene texture. Assert changed scene pixels,
+    no UI re-extraction, and zero `instance_upload_bytes` and `atlas_upload_bytes`. Exercise
+    resize and view replacement to show the test sees fresh scene output.
 - **`[PLANNED]` Optional Tier-1 `fret-bevy` Bridge Crate & Adjacent `wgpu` Compatibility Policy**
-  - Provide an optional `RenderNode` sharing Bevy's `RenderDevice`/`RenderQueue` and HDR/MSAA render targets with zero readback copies, `AssetServer` integration for `.fret` hot-reload, and an automatic `bevy_reflect -> UiReflect` adapter, keeping `fret-core` / `fret-data` / `fret-base` / `fret-wgpu` strictly engine-agnostic.
-  - Post-1.0 adjacent-version `wgpu` support policy (`fret-wgpu` maintaining clean maintenance branches or feature-gated tracking across the latest two upstream `wgpu` minor series) so downstream 3D engines can adopt Fret without lockstep graphics upgrades.
+  - Place the Bevy bridge in a separate repository or standalone workspace. Share Bevy's
+    device, queue, and HDR/MSAA targets without readback, and bridge asset reload and reflection.
+  - Publish a post-1.0 compatibility matrix for adjacent `wgpu` versions that makes explicit
+    which pairings share an actual device and queue.
 
 ---
 
@@ -71,7 +78,13 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
   - Unified keymap collision catalog merging built-in editing/navigation shortcuts with application command bindings, plus platform-native chord rendering in `Kbd`.
   - Automated WCAG contrast guardrails for custom accent tokens in `fret tokens`.
 - **`[PLANNED]` Multi-Monitor HiDPI & Floating Workspace Polish**
-  - Cross-monitor mixed-DPI titlebar drag & tear-out stress verification on macOS/Windows/Wayland, plus persistent workspace layout migrations.
+  - Exercise titlebar drag, tear-out and dock-back at 100%, 125%, 150%, and 200% where available
+    on macOS, Windows, and Wayland. Check the IME candidate rect, focus, and first frame after
+    each move, plus persistent workspace migration. Plan 12 owns Wayland popup fallback.
+- **`[PLANNED]` Post-1.0 · Keyed Table Scroll Anchors**
+  - Add an explicit `TableRowKey` anchor policy to `fret-table` that preserves the first visible
+    row and its intra-row offset across prepend, sort, and grouping changes. Define and test a
+    deterministic fallback when that key disappears.
 
 ---
 
@@ -81,22 +94,33 @@ Addressing the real-world "last 10%" runtime gaps highlighted by Unity UI Toolki
 
 - **`[DONE]` Extreme Stylized Game UI Stress-Test Showcase (`phantom_hud`, P5R-Inspired Original Art)**
   - Runnable, 100% original-IP stylized RPG battle & pause HUD showcase over a live 3D arena (`wgpu` zero-copy embed) exercising angled/sheared command menus (`skew-x` / `skew-y` on `Affine2d`), animated halftone & jagged slash shaders (`material-param.*`), per-glyph rotated/inverted typography with hard shadows, polygon/Vello Cut-in masking, spring choreography with `UiCue` audio hooks, and controller-first navigation.
+- **`[DONE]` HUD Input and Resource Foundations**
+  - Directional `nav-up`, `nav-down`, `nav-left`, `nav-right`, and `nav-trap`, plus
+    `pointer-filter=ignore-self` and host-wired `AlphaHitMask` in a `HitFilter`.
+  - Scheme-aware `AssetProvider` and host-published texture resolution for sprites and
+    viewports. Bundled registries have a SHA-256 asset manifest.
 - **`[PLANNED]` Crisp `WorldSpace3D` MSDF Text & Text Rendering Refinements**
-  - Evaluate optional multi-channel signed distance field (MSDF) glyph atlas tier for continuous perspective zoom on diegetic `WorldSpace3D` panels without re-rasterizing bitmap glyphs on camera dolly.
-  - Empirical Windows 100% DPI (1x) grayscale stem-darkening / contrast gamma calibration against DirectWrite / ClearType baselines for crisp small UI text on non-HiDPI desktop monitors.
+  - Compare bitmap glyphs with an optional multi-channel signed distance field (MSDF) atlas
+    at oblique angles, at distance, and during a continuous dolly. Measure atlas peak bytes
+    before choosing a tier and keep the shader cap.
+  - Compare small Windows 100% DPI glyphs against DirectWrite/ClearType on light, dark, and
+    translucent surfaces before adjusting grayscale gamma or contrast.
   - Track upstream `parley` vertical-writing (`writing-mode: vertical-rl`) support for CJK diegetic banners and visual-novel layouts without forking text shaping.
-- **`[PLANNED]` Explicit Declarative Gamepad Navigation Rules**
-  - Extend spatial navigation with explicit directional overrides (`nav-up`, `nav-down`, `nav-left`, `nav-right`, `nav-trap`) and customizable focus ring / highlight visuals for console & controller-first menus.
-- **`[PLANNED]` Runtime HUD Interaction Primitives & Alpha-Threshold Passthrough**
-  - First-class click-through transparent HUD containers (`pointer-events: none` / `ignore-self` default recipes) that never swallow 3D camera/combat input.
-  - Built-in texture alpha-threshold `HitFilter` helper for irregular game buttons/cards so transparent edges automatically pass rays through to 3D scene picking.
-  - Runtime tooltips and cross-container drag-and-drop patterns (inventory slots, skill hotbars, loadout grids) as standard `.fret` recipes.
-- **`[PLANNED]` Pluggable `"protocol://"` Image URI Scheme Resolver & Shared Compressed Textures**
-  - Inspired by battle-tested engine UI pipelines (`ejoy/ant` RmlUI): route declarative image URIs through pluggable scheme resolvers (`asset://` sharing the engine's BC7/ASTC compressed GPU textures zero-copy, `rt://` / `scene://` embedding live 3D offscreen renders directly into UI image slots, `ninepatch://`, and optional async `http://` for LiveOps remote banners).
-- **`[PLANNED]` Inline Sprite Attachments in Rich Text**
-  - Support inline icon/sprite attachments flowing inside `parley` wrapped text lines (e.g., mixed CJK/Latin RPG descriptions with embedded elemental/currency/gamepad prompt icons).
-- **`[PLANNED]` Verifiable Incremental Asset Bundles**
-  - Lightweight, checksummed runtime bundle format packaging `.fret` blueprints, Fluent `.ftl` localization tables, and 9-slice sprite atlases for lean initial downloads and live-ops hot updates.
+- **`[PLANNED]` Post-1.0 · Controller and Click-Through HUD Recipes**
+  - Ship controller focus highlight, click-through, tooltip, and drag-and-drop recipes for
+    HUD inventory slots and hotbars. Provide a ready-to-wire alpha-threshold helper and verify
+    transparent edges pass rays to the 3D scene.
+- **`[PLANNED]` Post-1.0 · Resource Producers and Incremental Asset Bundles**
+  - Supply example producers for `asset://` compressed textures, `rt://` or `scene://` resolved
+    render targets, `ninepatch://`, and optional async banners. Build verifiable incremental
+    LiveOps distribution for `.fret`, Fluent messages, and sprite atlases on the hashed manifest.
+- **`[PLANNED]` Declarative Inline Sprite Authoring**
+  - Expose `.fret` authoring for existing Parley inline boxes, for example gamepad icons in
+    wrapped mixed CJK/Latin text.
+- **`[PLANNED]` Post-1.0 · Mobile Keyboard Occlusion and Rotation**
+  - Provide a mobile host recipe that injects keyboard occlusion in the surface coordinate
+    mapping. Test keyboard show/hide and rotation during IME preedit, including reflow and
+    scrolling the focused editor into view.
 - **`[EXPLORATORY]` Optional Scripting Bridge Crate (`fret-lua` / `fret-rhai`) & Curved Mesh HUD Projection**
   - Optional external crate sitting cleanly outside `DataStore` + `UiAction` for complex LiveOps client-side UI logic (inventory sorting/filtering, combat formula formatting) without bloating core `.fret` expressions.
   - Curved mesh UV projection seam for helmet/VR/racing diegetic HUDs alongside existing planar `WorldSpace3D`.
@@ -112,7 +136,13 @@ Expanding visual expressiveness while strictly keeping core built-in shaders `<=
 - **`[PLANNED]` Native `.wesl` Custom Material Authoring**
   - Support modular `.wesl` shader composition (`import`, `@if`) for caller-registered `MaterialId` pipelines (outer glow, soft masking, stylized borders, frosted glass, scanlines, health-bar trails) with smooth animation interpolation of custom `material-param.*` uniforms.
 - **`[PLANNED]` Vector Backend Evolution (`vello_gpu` Sparse Strips / `vello_cpu` / `velato`)**
-  - Align `--features vello` with Linebender's Sparse Strips `vello_gpu` (fragment-based, WebGL2 & low-end GPU friendly) and `vello_cpu` deterministic software fallback for CI, plus evaluate `velato` (Lottie playback) and `glifo` (color emoji / unified glyph extraction).
+  - Measure the existing sparse-strip `vello_gpu` path across devices. Evaluate `vello_cpu` for
+    deterministic software CI, `velato` for Lottie playback, and `glifo` for glyph extraction.
+- **`[PLANNED]` Post-1.0 · Offscreen VRAM and Tile Bandwidth**
+  - Extend `FrameStats` with backdrop copy bytes, peak offscreen attachment bytes, and filter
+    pass counts. Compare inline draws, external textures, and backdrop glass on Apple Silicon
+    and a mobile tile-based deferred renderer (TBDR). Use the comparison to set budgets and
+    choose fallbacks without adding a separate telemetry crate or more built-in shaders.
 - **`[EXPLORATORY]` Declarative Animation State Machine**
   - Rive-inspired data-driven `state-machine` layer in `.fret` compiled to zero-alloc static tables: blend continuous analog inputs (stick deflection, charge progress, drag damping) across states on top of existing transitions, springs, and keyframes.
 
@@ -122,19 +152,31 @@ Expanding visual expressiveness while strictly keeping core built-in shaders `<=
 
 Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
 
-- **`[PLANNED]` Agent-First Offscreen Driver & Layout Diagnostics (`fret drive` / `.fret-test`)**
+- **`[DONE]` Authoring, Registry, and Inspection Foundations**
+  - VS Code and Zed highlight `.fret` and have stdio language server launch configuration.
+    DevTools supports F12 picking, pseudo-state preview, and writable public Store edits.
+    The App, Studio, and Icons registries support embedded import, filesystem overlay, and
+    direct source copy. [Editor support](../editors/README.md) · [Registry guide](../registries/README.md)
+- **`[IN PROGRESS]` Local Authoring Loop**
+  - [Plan 11](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md) owns `fret-lsp`, shared
+    CLI/MCP diagnostics and preview, transactional source writeback, and open `fret add` for
+    third-party installation. Follow the [execution index](plans/README.md#active-sub-tracks)
+    for sub-track status.
+- **`[PLANNED]` Post-1.0 · Offscreen Driver and Layout Diagnostics (`fret drive` / `.fret-test`)**
   - Single CLI and scriptable scenario interface over `kits/fret-test` with zero runtime overhead in core.
   - Structured input-routing telemetry (`blockedBy`, `moved_target`, `clipped_target`) and motion settlement reports (`settled`, `reasons`).
-  - `UiSnapshot` layout diagnostics (`zeroSize`, `overflow`, `truncated`, `clipped`), on-demand schema lookup (`fret docs <symbol>`), deterministic work-count `perf` budgets (re-layouts, Parley reshapes, atlas rasterizations), and reverse property-effectiveness contract tests in `schema.rs`.
-- **`[PLANNED]` Semantic `fret-lsp` & Editor Extensions (VS Code / Zed)**
-  - Language server backed directly by `fret check` / `fret-data`: Design Token & component completion, invalid class/token/binding diagnostics, go-to-definition, and live side-pane preview.
-- **`[PLANNED]` DevTools Live Data Mocking & `PatchOp` Writeback**
-  - Add a mock `DataStore` editor to the F12 DevTools panel for testing long strings, RTL mirroring, and error states during a live session. Offer optional `PatchOp` writeback to `.fret` files.
-- **`[PLANNED]` `fret-mcp` AI-Native UI Verification Loop**
-  - Expose `.fret` schema, DTCG tokens, registry recipes, and live `PatchOp` sandboxing over MCP so coding agents iterate in a verified loop: `PatchOp` -> `fret check` -> `AccessKit` semantic assertion -> offscreen visual screenshot check.
-- **`[IN PROGRESS]` `fret add <recipe>` Open Registry Distribution, Embedded Studio Flywheel & WebGPU Playground**
-  - Hostless `wgpu` embeddability + zero-compile `.fret` hot-reload + transactional `PatchOp` / CLI / Skills / MCP AI loop + open `fret add` registries (official `@fret-ui/{app,studio,icons}` plus third-party local/Git/HTTPS registries in both source-copy and package-import modes) form Fret's core adoption flywheel across 3D game HUDs, custom engine editors, and lightweight companion apps.
-  - Zero-install `play.fret` WebGPU interactive playground and reproducible cross-framework benchmark harness (`Fret` vs `egui` with/without AccessKit vs `bevy_ui`).
+  - Extend preview diagnostics to scriptable scenarios and deterministic work-count budgets
+    for layout, text shaping, and atlas rasterization.
+- **`[PLANNED]` Post-1.0 · Interactive Preview and DevTools Integration**
+  - Reuse CLI preview in editor side panes and a zero-install WebGPU playground. Add a DevTools
+    preview-only data layer for long strings, RTL, and error states. Route any inspector source
+    writeback through the Plan 11 patch transaction.
+  - Expand the reproducible cross-framework benchmark matrix to include `egui` with and without
+    AccessKit and `bevy_ui`.
+- **`[PLANNED]` Post-1.0 · Optional Named Action Payload Schemas**
+  - Let applications declare a static payload schema for named `Action`s. Use the manifest to
+    validate statically known `arg` shapes and generate typed decoders while retaining the
+    `UiValue` ABI. Keep dynamic payload validation at the host boundary.
 
 ---
 
@@ -144,5 +186,9 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
   - Complete human line-by-line audit across all core crates (zero `unsafe`) and retire legacy crate naming on crates.io.
 - **`[PLANNED]` Grammar, ABI & Core API Freeze**
   - Stabilize `.fret` KDL v2 syntax, `DrawList` POD ABI, and core crate APIs for long-term compatibility.
+- **`[PLANNED]` Post-1.0 · Public Downstream Trial and Upgrade Receipt**
+  - Work with a volunteer public downstream project and a generic host. Publish a reproducible
+    account of first integration, first asset hot reload, and one version upgrade, including
+    what failed and what changed.
 - **`[EXPLORATORY]` Adjacent Hostless GPU Verticals**
   - Audio plugin UIs (`nih-plug` / `baseview` alternative with rock-solid HiDPI & drag handling), CAD / robotics / scientific 3D visualization workbenches, and evaluating Linebender `subduction` OS compositor integration.

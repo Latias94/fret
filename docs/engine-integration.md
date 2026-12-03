@@ -15,8 +15,10 @@ an optional native `winit` shell with docking and AccessKit. [Examples](../examp
 | Render target | `UiPassState` | Per window, offscreen target, or independently prepared view |
 
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
-per surface and retain the `UiPassState` for each concurrently prepared target. Target pipeline
-selection uses `PassTargetKey::new(color_format)`. Add `.with_depth_format(depth_format)` for a
+per surface and retain the `UiPassState` for each concurrently prepared target.
+[Tree and surface ownership](contracts.md#tree-and-surface-ownership)
+
+Target pipeline selection uses `PassTargetKey::new(color_format)`. Add `.with_depth_format(depth_format)` for a
 depth attachment and call `.with_sample_count(sample_count, &renderer)?` after setting the
 attachment formats. The renderer validates 1×, 2×, 4×, or 8× sampling against the enabled color
 and depth format capabilities. The depth comparison defaults to `LessEqual`. For Reverse-Z world
@@ -153,7 +155,9 @@ multiple windows share a model.
    `IntrinsicCrossFill` for virtual rows, and `Intrinsic { max }` to measure a popup before presentation.
    Use `EnvironmentScope::Shared(root)` in `MountOptions` when attaching an independent mount to
    an existing presenting root. `DataStore::set_surface_environment` publishes that surface's
-   metrics and preferences before the mount flush.
+   metrics and preferences before the mount flush. When several roots share a tree, schedule
+   its motion tick once and lay out and extract the additional roots directly.
+   [Tree and surface ownership](contracts.md#tree-and-surface-ownership)
 2. Call `WgpuUiRenderer::prepare_with_resolver` with the target key, logical `UiSurface`, and
    the `TextLayoutCache` as the `FontResolver`. The list carries a `FontScope` containing the cache
    namespace and revision. To share a manual font database across lists, allocate a
@@ -183,13 +187,19 @@ Use `WgpuUiRenderer::required_limits()` and `required_features()` as the device 
 Create the renderer with `WgpuUiRenderer::new(&device, &adapter)` using the device's originating
 adapter. `capabilities()` reports optional HDR, isolation, and blur support. Build a key with
 `PassTargetKey::new(format)` and the depth and raster options of the caller pass.
-`with_sample_count` accepts 1 or 4 samples, subject to the attachment formats.
+`with_sample_count` accepts 1×, 2×, 4×, or 8× sampling and validates the count against
+the enabled color and depth attachment formats.
 
 Record the scene and every texture producer before the consumer UI pass. Load an existing scene
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
 target key so opaque scene geometry can occlude the panel.
 
-**HDR & Tonemapping placement:** For standard SDR HUDs and editor chrome over an HDR 3D pipeline, composite the UI *after* scene tonemapping onto the final LDR swapchain (`Bgra8UnormSrgb` / `Rgba8UnormSrgb`) so UI colors and contrast are never distorted by ACES/AgX curves or scene bloom. When compositing UI directly inside a linear HDR pass (`Rgba16Float`, `Rgb10a2Unorm`, or `Rgba32Float`, e.g., diegetic `WorldSpace3D` panels or HDR-aware overlays), set `UiPassState::set_hdr_white_scale` to match the engine's SDR paper-white level. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature.
+For standard SDR HUDs and editor chrome over an HDR scene, composite the UI after scene
+tonemapping onto the final LDR swapchain (`Bgra8UnormSrgb` or `Rgba8UnormSrgb`). This preserves
+UI colors and contrast through ACES or AgX and scene bloom. For UI drawn into a linear HDR pass
+(`Rgba16Float`, `Rgb10a2Unorm`, or `Rgba32Float`), set `UiPassState::set_hdr_white_scale` to
+match the engine's SDR paper white. Blending UI into a float32 color attachment requires
+`FLOAT32_BLENDABLE`. Sampling a viewport texture has its own format and feature requirements.
 Call `UiPassState::set_glyph_display_transfer(ColorTransfer::Srgb)` when linear-light UI blending
 is presented through an sRGB display curve. The main pass and isolated layers use the same edge
 weights. When the main pass blends in software sRGB, both use the gamma- and contrast-adjusted
@@ -210,11 +220,23 @@ renderer `FrameStats` before adding a cache.
 
 ## Zero-copy texture producers and consumers
 
-Prefer **`ExternalTexture`** (`Viewport` / `push_external_texture`) for embedding 3D viewports, minimaps, and offscreen previews: rendering the producer in its own prior pass and sampling the resolved texture inside the UI pass avoids breaking UI batching, prevents mobile/Apple Silicon TBDR tile-memory flushes, and lets Fret apply clip rects, rounded corners, opacity, and UI overlays directly on top. Use an inline **`RenderSlot`** callback only when custom rendering must draw directly into the active UI render pass (for example, direct swapchain geometry without an intermediate target); `fret-wgpu` automatically restores its viewport, scissor, stencil reference, and active pipeline immediately after each `RenderSlot` returns.
+Use **`ExternalTexture`** (`Viewport` or `push_external_texture`) for 3D viewports, minimaps,
+and offscreen previews. Sampling the resolved view lets the main UI pass stay open while Fret
+applies clipping, rounded corners, opacity, and overlays. On tile-based deferred renderers,
+account for the separate producer pass, any MSAA resolve, and any backdrop capture, copy, and
+filter passes when estimating bandwidth.
 
-Reserve one `TextureId` for each producer. Create the texture with `RENDER_ATTACHMENT` and
-`TEXTURE_BINDING` usage and register its view. Use a sampleable resolve target if the producer
-uses MSAA. Bind that ID to a `Viewport` or add it to the draw list with `push_external_texture`.
+Use an inline **`RenderSlot`** callback for draws that must run at a specific paint order in
+the active UI pass. The callback binds its own pipeline and draw resources. On return, Fret
+restores the viewport, scissor, blend constant, and stencil reference declared on `UiRenderPass`.
+Subsequent Fret batches bind their own pipelines and draw state. When engine draws resume after
+Fret, rebind the engine pipeline, bindings, buffers, and any draw state they require.
+
+Reserve one `TextureId` for each producer. Register a single-sample, filterable 2D view with
+`TEXTURE_BINDING` usage on the renderer's device. A view of a float32 texture requires
+`FLOAT32_FILTERABLE` for this sampling path. Render into a texture with `RENDER_ATTACHMENT`
+usage and register its resolved view if the producer uses MSAA. Bind the ID to a `Viewport`
+or add it to the draw list with `push_external_texture`.
 
 ```rust,ignore
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
@@ -260,8 +282,11 @@ Render in the opposite direction by preparing a tree for `UiSurface::Offscreen`.
 material sample its target, then raycast the mesh and map hit UVs to `[u * width, v * height]`
 with the same origin, mirror, wrap, and UV subrect as the material. Send the coordinates through
 the regular pointer route. Stereo and split-screen can reuse prepared `WorldSpace3D` geometry
-across identical pass target keys. Record both eyes with their own projection and depth; use
-separate state when the eyes have different preparation inputs or targets.
+across identical pass target keys. Stereo records each eye separately with its own projection
+and scene depth. Use separate state when the eyes have different preparation inputs or targets.
+Single-pass GPU multiview is outside the stereo contract. For large sets of `WorldSpace3D`
+panels, the host performs coarse frustum culling before `prepare` and uses the visible panels
+and nearest scene intersection for new pointer hits. [Rendering scope](adr/0010-performance-registries-and-non-goals.md)
 
 ## Fluent messages and right-to-left layout
 

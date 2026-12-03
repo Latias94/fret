@@ -16,15 +16,15 @@ Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI fra
    - Hostless crates (render ABI, retained UI core, data/templates, headless behaviors/controllers, and specialized hostless subsystems) never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine.
    - The `wgpu` renderer (`fret-wgpu`) depends only on `fret-render`, `wgpu`, small atlas/buffer helpers, and optional vector-layer features; it never creates windows or owns an event loop. Built-in WGSL shaders in `crates/fret-wgpu` stay hard-capped at `<= 5` `.wgsl` files.
    - Accessibility projection (`fret-a11y`) depends only on `fret-core`, `fret-render`, and `accesskit`, keeping native OS adapters strictly in the host application or optional desktop shell (`fret-host`).
-2. **Zero engine coupling**: No workspace crate depends on any specific game engine (`nara`, `bevy_*`, etc.). Engine interop happens solely through `UiReflect`, `DataStore`, `UiAction`, `DrawList`, and caller-owned `wgpu::RenderPass`es.
+2. **Engine-independent workspace.** Engines integrate through `UiReflect`, `DataStore`, `UiAction`, `DrawList`, and caller-owned `wgpu::RenderPass`es. The workspace remains independent of engine SDKs.
 3. **Memory safety & authoring model**:
    - Workspace-wide `unsafe_code = "forbid"` is enforced in root `Cargo.toml`.
    - Core authoring stays declarative (`.fret` KDL v2 + typed Rust handles) with zero UI/RSX proc-macros or direct `syn`/`quote`/`proc-macro2` dependencies in runtime workspace crates (standard library/derive macros remain permitted in opt-in external crates).
 4. **Deterministic clocks & cross-target portability**:
    - Hostless runtime and GPU renderer crates avoid ambient OS clocks (`Instant::now()`, `SystemTime::now()`), ambient filesystem I/O, and OS windowing calls.
-   - Every clock has an explicit caller-supplied owner: tree-level animation ticks accept non-negative step durations `dt` (clamping zero/non-finite inputs and advancing once per tree even when multiple surfaces present that tree), while shortcut deadlines accept caller-supplied monotonic epochs. Identical input and time sequences produce identical logical state and emitted actions.
+   - The caller owns the clock. It ticks motion once per `UiTree` per frame with a finite, non-negative step `dt`. Multiple presenting roots on one tree share that tick. Independent trees have independent clocks. Shortcut deadlines use caller-supplied monotonic epochs. Identical input and time sequences produce identical logical state and actions. [Tree and surface ownership](../contracts.md#tree-and-surface-ownership)
    - Native integrations such as OS system-font discovery are explicit opt-in contracts; hostless and GPU crates compile cleanly for native desktop, embedded 3D engines, and WebAssembly (`wasm32-unknown-unknown` + WebGPU).
-5. **Single coherent model**: Maintain one retained scene graph and one render pipeline — no `Compat` dual renderers, no parallel legacy authoring models, no diagnostics mega-crate, and no binary hot-patching.
+5. **Single coherent model.** One authoring model feeds the retained scene graph and one shared `DrawList` ABI serves `fret-wgpu` and `fret-cpu`. Diagnostics use `FrameStats` and `UiSnapshot`. Live UI edits reload assets without recompiling Rust.
 6. **Automated enforcement**: `tools/check_boundaries.py` mechanically verifies registered crate boundaries, forbidden external/UI-proc-macro dependencies, hostless isolation, and the `<= 5` WGSL cap.
 
 ## Consequences

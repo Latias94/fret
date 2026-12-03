@@ -33,7 +33,7 @@ Official styled UI packs live outside core runtime crates and follow a three-lay
 1. **Layer 1 — Unstyled Hostless Core & Headless SDK.** `fret-core` and `fret-data` provide native layout, input, and the built-in `scroll_view`. `fret-base` provides authored controls and virtualization through the shared `BaseRuntime` and `CONTROL_TAGS` ([ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)).
 2. **Layer 2 — Official Pure-`.fret` Component Registries**: Declarative templates and themes implementing the 36 canonical semantic tokens ([ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)) plus scenario-specific extensions. Consumers may import packages (`@fret-ui/...`) or copy templates into their project for direct ownership, keeping compiler-free hot-reload in both paths.
 3. **Layer 3 — Headless Data Engines & Specialized Kits**: `fret-dock`, `fret-canvas`, `fret-inspector`, and `fret-devtools` supply focused workbench capabilities. The companion `fret-table` and `fret-grid` crates and external domain engines use the same `.fret` skin contracts.
-- **Scenario-orthogonal registry naming**: Official registries are named strictly by product vertical — **`fret-ui-app`** (modern desktop/tool apps), **`fret-ui-studio`** (high-density 3D/DCC editors), and **`fret-ui-hud`** (stylized game/gamepad HUDs) — never carrying third-party brand names.
+- **Registry naming.** Product registries use brand-neutral vertical names. `fret-ui-app` serves desktop apps and tools, and `fret-ui-studio` serves dense 3D editors. `fret-ui-hud` is the planned name for a future game HUD registry. `fret-ui-icons` supplies shared icon assets.
 
 ### 3. Accepted Trade-Offs & Explicit Non-Goals
 - **Accepted trade-off**: `.fret` validates bindings at compile, load, and mount time (with optional static checks via `fret check` and typed handle generation via `fret-bindgen`). Complex mutations flow through `UiAction` and `DataStore` so templates hot-reload cleanly in place.
@@ -42,8 +42,10 @@ Official styled UI packs live outside core runtime crates and follow a three-lay
   2. **Word/Notion-scale rich document editors, PDF engines, IDE code editors & full HTML/CSS/SVG engines**: Fret targets UI controls, HUDs, inspectors, and bounded rich text; complex vector scenes opt into `CustomMaterial` or `--features vello`.
   3. **Web-ecosystem SaaS marketing/AI-chat component suites**: Belong in user applications or external packages, never core crates.
   4. **Ultra-low-RAM MCU / `no_std` embedded rendering**: Fret targets desktop/mobile/WASM `wgpu` (Metal, Vulkan, DX12, WebGPU) plus the optional pure-Rust `fret-cpu` software backend for lightweight 2D utilities, CI, and WebGPU fallback.
+  5. **Single-pass GPU multiview stereo.** The stereo contract records each eye separately with its own projection and depth.
+  6. **Commercial cloud visual collaboration and enterprise multi-agent orchestration.** The public repository delivers an embeddable runtime, portable recipes, and local verification contracts.
 
 ## Consequences
 
 - Fret preserves a lean, safe, hostless retained SoA core free of speculative cache machinery and component-library bloat.
-- Official UI aesthetics (`fret-ui-app`, `fret-ui-studio`, `fret-ui-hud`) evolve rapidly as hot-reloadable `.fret` assets without adding visual code to core Rust crates.
+- Official registries evolve as hot-reloadable `.fret` assets, with visual styling owned by the registries and behavior owned by the runtime.

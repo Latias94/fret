@@ -14,7 +14,7 @@ Games, desktop applications, and GPU tools require runtime theme switching (Dark
 - `.fret` declares base `tokens { ... }`, named `theme "<name>" { ... }` layers, and inline token blocks in templates.
 - Each mount's ordered stack starts with the presenting surface's effective palette and optional high-contrast layer, followed by caller-supplied layers. Orthogonal density layers supply metric tokens independently of color palettes.
 - Resolved tokens write into `DataStore` under `PathOrigin::Token` (excluded from host Undo drains), dirtying only subscribed nodes (`PAINT` for colors, `LAYOUT` for lengths) and triggering active transitions automatically.
-- Subtree tokens belong to a mount on one presenting surface and a stable lexical instance within it. Lookup walks inline scopes outward, then named subtree layers, then the mount stack and package defaults. Projected slots keep the caller scope; overlays with a literal `#id` anchor inherit the opener's logical scope.
+- Subtree tokens belong to a mount on one presenting surface and a stable lexical instance within it. Lookup walks inline scopes outward, then named subtree layers, the mount stack, and package defaults. Projected slots keep the caller scope. A layer inherits the theme of its unique active opener in the same authored body, found by a literal `#id` anchor or a binding that resolves to one. Changes to a bound anchor re-resolve the opener and its theme.
 
 ### 2. Perceptual Linear-Safe Color Algebra
 - Expression color inputs and outputs use straight linear RGBA `Color` ([ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)).

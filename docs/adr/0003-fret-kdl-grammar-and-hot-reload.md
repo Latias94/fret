@@ -21,7 +21,7 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while binary pat
 - **Authoritative style precedence**:
   1. Style declarations default to **file-private lexical scope** (`export style` opts into cross-file visibility).
   2. Declared `@layer` groups establish coarse precedence in declaration order (with deterministic ordering across imports and hot-reload); unlayered styles outrank layered styles.
-  3. Within a layer, rules sort by specificity `(ids, classes + attrs + pseudos, tag | part)` (single-node `:not(...)` contributes the specificity of its inner single-node selector), followed by caller-supplied rule tie-breaking and source order.
+  3. Within a layer, rules sort by specificity `(ids, classes + attrs + pseudos, tag | part)`, followed by caller-supplied rule tie-breaking and source order. `:not(...)` takes a comma-separated list of single-node compound selectors, excludes a node if any argument matches, and contributes the greatest argument specificity.
   4. Inline/bound properties outrank ordinary stylesheet rules without letting visual style overrides alter a property's single write target ([ADR-0012](./0012-foundation-contracts-overlays-and-local-actions.md)); active paint transitions interpolate above resolved static style values.
 - **Explicit tokens over inheritance**: Nodes resolve explicit tokens/props rather than CSS ancestor `color`/`font-*` inheritance. Runtime sparse state attributes (`data-*`) are updated by owning controllers and invalidate only the affected node.
 
@@ -34,8 +34,10 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while binary pat
 When a `.fret` file or any transitive `import` changes (or an external live patch arrives):
 1. Parse into a `UiBlueprint`, validate a shadow draft if needed, and lower to an immutable `Arc<CompiledModule>`. Different windows can mount the same module with separate instance namespaces. Errors roll back atomically and report KDL `SourceSpan`s.
 2. Reconcile in-place against the existing mounted `UiTree` using stable match keys: `(parent, explicit id/key)` first, falling back to `(parent, tag, sibling_ordinal)`. Sibling flow nodes require distinct explicit IDs; slot names participate in projected child identity.
-3. **Node reuse and session migration**: Compatible explicit-ID matches keep their `NodeId` and live interaction sessions across reloads when tags, write targets, and commit policies stay compatible. Stylesheet-only edits skip template re-expansion. `MountDelta::sessions_reset` reports reused nodes whose controller state must reset.
+3. **Node reuse and session migration.** Compatible explicit-ID matches keep their `NodeId` and live sessions when tags, write targets, and commit policies match. A stylesheet-only replacement skips template re-expansion when the mount has nodes, both modules are trusted and free of style links, the replacement carries no explicit state writes, and the mount has no pending structural changes. `MountDelta::sessions_reset` identifies reused nodes whose controller sessions must reset.
 4. Recompute affected cascades and reverse binding edges, flushing pending values before recovering focus.
+
+<a name="3-tree-ownership"></a>
 
 ### 5. Tree Ownership & Single Patch Path
 - **Blueprint-owned nodes**: `.fret` owns declared child structure, cascade styles, and bound properties; Rust updates bound values through `DataStore`.

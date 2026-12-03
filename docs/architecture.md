@@ -4,6 +4,22 @@ Fret is a pure-Rust, hostless, data-driven retained UI engine for game HUDs and 
 tools. A caller can embed `fret-wgpu` in an existing render pass, use the same runtime for native
 windows with `fret-host`, or rasterize 2D UI with optional `fret-cpu`.
 
+## Authoritative Documentation Map (Single Source of Truth)
+
+| Document | Owns |
+| --- | --- |
+| [Architecture](#fret-architecture) | System topology, crate responsibilities, and the frame pipeline. |
+| [Core contracts](contracts.md) | Public runtime invariants, data ownership, and lifecycle guarantees. |
+| [Engine integration](engine-integration.md) | Host setup, input routing, frame scheduling, and rendering recipes. |
+| [`.fret` language reference](fret-language-spec.md) | Authoring syntax, declarations, expressions, properties, and selectors. |
+| [Design system](design-system.md) | Official registry visuals, interaction states, and composition patterns. |
+| [UI semantics matrix](ui-semantics-matrix.md) | Capability coverage, ownership by layer, and implementation status. |
+| [Architecture decision records](adr/README.md) | Accepted architectural decisions, rationale, and trade-offs. |
+| [Implementation plans](plans/README.md) | Canonical execution index, dependencies, delivery status, and acceptance criteria. |
+| [Roadmap](roadmap.md) | Future product and ecosystem tracks. |
+
+Link to the owning document when referring to a contract, decision, or implementation plan.
+
 ## Frame pipeline
 
 ```mermaid
@@ -95,11 +111,3 @@ buffers. 3D interleaving and custom WGSL materials use `fret-wgpu`.
   headless testing. The workspace forbids unsafe code and checks unidirectional crate
   dependencies and the shader limit. [Accessibility ADR](adr/0005-incremental-layout-text-ime-and-a11y.md) |
   [Boundary checker](../tools/check_boundaries.py)
-
-## Further reading
-
-- [Why Fret and showcase measurements](why-fret.md)
-- [`.fret` language reference](fret-language-spec.md)
-- [Core contracts](contracts.md)
-- [Architecture decision records](adr/README.md)
-- [Development plan](development-plan.md)

@@ -3,12 +3,7 @@
 Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI framework** (Unity UI
 Toolkit / NoesisGUI / RmlUi paradigm).
 
-Start here before editing code:
-- Architecture: `docs/architecture.md`
-- Core Contracts (0.x — Pre-1.0): `docs/contracts.md`
-- ADRs: `docs/adr/README.md`
-- Execution Roadmap & Work Units: `docs/development-plan.md`
-- Future Roadmap (Version-Agnostic): `docs/roadmap.md`
+Start with the [architecture and documentation map](docs/architecture.md). Read the [core contracts](docs/contracts.md) and [owning ADRs](docs/adr/README.md) before editing code. Find active work in the [implementation plan index](docs/plans/README.md) and future tracks in the [roadmap](docs/roadmap.md).
 
 ---
 
@@ -27,8 +22,8 @@ Never introduce any of the following regressions:
 
 1. **No whole-window cloning or per-phase validation scans**: Mutate SoA arenas in place. Never clone unchanged subtrees on partial updates or run full-tree inventory/ancestry proof walks during layout, input, or paint.
 2. **No speculative GPU chunk caches before profiling**: Upload compact POD instance streams into a single grow-only `wgpu` storage buffer. Never build persistent GPU geometry allocators or chunk-reassembly caches without a frozen benchmark proving upload bandwidth is the bottleneck.
-3. **No shader permutation explosion**: Built-in shaders in `crates/fret-wgpu/src/shaders/` are hard-capped at **≤ 5 `.wgsl` files**. Custom visual effects belong strictly to caller-registered `MaterialId` pipelines or the optional `vello_gpu` offscreen seam.
-4. **No dual generations or telemetry mega-crates**: Keep strictly one authoring model and one render path (zero `Compat` fallbacks). Keep frame metrics to `FrameStats` plus the lightweight `UiSnapshot` observer hook — never create a standalone diagnostics crate.
+3. **No shader permutation explosion.** Limit `crates/fret-wgpu` to **five `.wgsl` files** across the entire crate. Use caller-registered `MaterialId` pipelines or the optional `vello_gpu` offscreen seam for custom visual effects.
+4. **No dual generations or telemetry mega-crates.** Keep one authoring model and one shared `DrawList` ABI for `fret-wgpu` and optional `fret-cpu`, with zero legacy `Compat` fallbacks. Keep frame metrics in `FrameStats` and the lightweight `UiSnapshot` observer hook.
 5. **No re-implementing upstream layout/shaping or breaking batching**: Delegate layout to `taffy` and line-breaking/bidi/shaping directly to `parley::Layout::break_all_lines`. Clip ordinary quads/glyphs via per-instance shader `clip_rect` — never emit per-label hardware `set_scissor_rect` or per-label paint bindings.
 
 ## Layering & Automated Checks
@@ -53,7 +48,7 @@ New focused crates can be added to the workspace whenever a subsystem warrants i
 ## Agent / Codex Workflow
 
 1. **Trunk-based development**: Work directly on `main`. Do not create feature branches or worktrees unless explicitly requested.
-2. Implement **one Milestone Unit or Roadmap Track at a time** from `docs/development-plan.md` or `docs/roadmap.md`.
+2. Implement **one plan unit or roadmap track at a time** from the [implementation plan index](docs/plans/README.md) or the [roadmap](docs/roadmap.md).
 3. Read the owning ADR(s) and keep edits cohesive, cleanly layered, and free of legacy compatibility shims (pre-1.0).
 4. Write focused unit/integration tests verifying every acceptance criterion in that unit.
 5. Enforce unidirectional hostless layering in `tools/check_boundaries.py` along with formatting, clippy, and Rust safety lints.

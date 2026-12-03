@@ -3,6 +3,20 @@
 Run these commands from the repository root. Examples load this directory by default.
 Set `FRET_EXAMPLES_DIR` to run with a different copy of the assets.
 
+## Phantom // Rift
+
+The stylized game HUD interleaves a live Reverse-Z arena between HUD layers in the caller's
+main pass. It exercises 2.5D panels, alpha cut-ins, radial cooldowns, alpha hit testing, and
+controller-first navigation. The headless test drives combat and dialogue and checks warmed
+CPU update and extraction allocations.
+[Example source](../crates/fret-host/examples/phantom_hud.rs) · [HUD asset](phantom_hud.fret) ·
+[Headless tests](../crates/fret-host/tests/phantom_hud.rs)
+
+```bash
+cargo run --release -p fret-host --example phantom_hud
+cargo test --release -p fret-host --test phantom_hud warmed_frame_has_no_heap_allocations -- --nocapture
+```
+
 ## Game HUD and diegetic 3D UI
 
 ```bash
@@ -54,7 +68,8 @@ cargo run -p fret-host --example live_hud -- --headless-input
 Move focus between Shield, Pulse, Scan, and Repair using the D-pad or arrow keys and confirm to
 start a cooldown. Press F12 to toggle the Visual UI Inspector. Use Pick and click a HUD node to
 see its margins, borders, padding, and content bounds. The inspector shows core counters and
-GPU batch breaks. Toggle Hover, Focus, or Active, edit a property, and export the KDL v2 diff.
+GPU batch breaks. Preview Hover, Focus, or Active and edit a writable public path in the Store
+view. Source writeback is planned in [Plan 11](../docs/plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md).
 
 While the window is open, save a title or theme change, edit the `HOT_GLOW` RGB values, or replace
 the atlas descriptor and page. The live HUD sends the RGB as instance data when the rest of the
@@ -63,8 +78,8 @@ new pipeline. Accepted edits preserve focus, scroll, cooldowns, and drafts. Reje
 the current frame visible. A paired atlas descriptor and image must agree on the page dimensions
 before the new revision becomes visible. [HUD](./hud.fret) · [Theme](./hud_theme.fret) · [Atlas](./hud_assets) · [Cooldown shader](./hud_glow.wgsl)
 
-`--headless-input` drives the HUD through Fret's keyboard, gamepad, and pointer paths and exercises
-the inspector from toggle through pick, edit, and export. `--headless` uses a temporary asset
+`--headless-input` drives the HUD through Fret's keyboard, gamepad, and pointer paths and checks
+inspector picking, box model, pseudo-state previews, and Store editing. `--headless` uses a temporary asset
 directory. It checks the 16 ms save-to-submit threshold for blueprint, theme, atlas, and
 `HOT_GLOW` color edits and verifies the submitted ring color after each RGB save. A separate
 shader body edit checks the new pixels and reports pipeline compilation and save-to-submit
@@ -103,8 +118,8 @@ cargo run --release -p fret-host --example gallery
 cargo run -p fret-host --example gallery -- --headless
 ```
 
-Switch live between the **App (18)** registry, the **Studio (10)** registry, and **Dual Coexistence**
-(App 36 px `Dialog` inside a Studio 28 px workspace), toggle Dark / Light / High-Contrast palettes
-and LTR / RTL layout direction, and interact with every authored control, overlay, scrubber,
-resizable `PropertyRow` divider, and OS clipboard action. Set `FRET_REGISTRIES_DIR` to point to a
-different copy of `registries/`.
+Switch between App, Studio, and Dual Coexistence (an App 36 px `Dialog` inside a Studio 28 px
+workspace). Toggle Dark, Light, and High-Contrast palettes and LTR or RTL layout direction to
+try the controls, overlays, resizable `PropertyRow` divider, and clipboard actions. Set
+`FRET_REGISTRIES_DIR` to point to a different copy of `registries/`.
+[App catalog](../registries/fret-ui-app/index.fret) · [Studio catalog](../registries/fret-ui-studio/index.fret)

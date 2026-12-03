@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-12-03
 - **Builds On**: [ADR-0001](./0001-hostless-topology-and-budgets.md), [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
-- **References**: `crates/fret-render/src/damage.rs`, `crates/fret-cpu/`, `crates/fret-host/src/platform/cpu.rs`, `docs/plans/09-cpu-software-renderer-backend.md`
+- **References**: `crates/fret-render/src/damage.rs`, `crates/fret-cpu/`, `crates/fret-host/src/cpu/`, `docs/plans/09-cpu-software-renderer-backend.md`
 
 ## Context
 
@@ -21,15 +21,15 @@ Fret's core (`fret-core`, `fret-data`, `fret-render`) is hostless and already em
 - **GPU-only seams**: 3D `RenderSlot` pass interleaving, `WorldSpace3D` depth-tested surfaces, and caller-registered custom WGSL `CustomMaterial` pipelines remain strictly `fret-wgpu` capabilities (returning explicit unsupported diagnostics or clean fallback on `fret-cpu` rather than emulating a software 3D/WGSL VM).
 
 ### 3. Bounded `DamageRegion` & Zero-Allocation Incremental Redraw
-- `fret-render` defines a compact, stack-allocated `DamageRegion` tracking at most **3 physical-pixel rectangles** (coalescing cleanly to `Full` on overflow) plus `DamageHistory` for double- and triple-buffered swapchains.
+- `fret-render` defines a stack-allocated `DamageRegion` of at most three disjoint rectangles. Extraction and the CPU renderer use logical pixels. Presenters round outward when converting damage to physical buffer coordinates. The region merges overlaps and handles a fourth disjoint rectangle by merging the pair with the least area growth. `DamageRegion::FULL` represents target-wide invalidation, such as an unknown buffer age in `DamageHistory`.
 - `fret-core::paint` computes previous vs. current visual bounds (including outer shadow bleed and 2.5D extents) during extraction so steady incremental edits redraw only the union of old and new dirty rects.
 - Warmed incremental CPU redraws allocate zero heap memory on the hot path (verified by `warmed_incremental_frame_allocates_nothing`).
 
 ### 4. Host Backend Selection (`HostBackend::Auto`) & Dual-Tier Golden Strategy
 - Behind optional `fret-host --features backend-cpu`, hosts can select `Gpu`, `Cpu`, or `Auto` (presenting via `softbuffer` on native desktop and falling back from WebGPU to HTML Canvas2D on `wasm32` when WebGPU initialization fails).
-- **Dual-tier visual regression**: Cross-platform layout, typography, and theme golden suites anchor on 100% deterministic `fret-cpu` offscreen rasterization (eliminating OS/GPU-driver antialiasing drift across macOS, Linux, and Windows), while fixed-hardware `fret-wgpu` Metal/GPU goldens focus on GPU shaders, backdrop blur, 3D interleaving, and batching invariants.
+- **Dual-tier visual regression.** CPU goldens cover layout, typography, and themes with fixed rendering inputs. GPU goldens cover shaders, backdrop blur, 3D interleaving, and batching on a documented backend and adapter. [Plan 12 verification](../plans/12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md)
 
 ## Consequences
 
-- Fret powers game HUDs and 3D GPU studio tools via `fret-wgpu`, AND lightweight companion tools, Web Canvas2D fallbacks, and headless CI `fret preview --check` via `fret-cpu`, from one retained runtime and one `.fret` authoring pipeline.
+- One retained runtime and `.fret` authoring pipeline serves GPU HUDs and studio tools as well as software-rendered companions, browser Canvas2D fallbacks, and headless verification.
 - Neither backend forces dependencies or compromises onto the other.

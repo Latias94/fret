@@ -25,10 +25,11 @@ Factor cross-cutting interaction mechanisms into compact, closure-free Rust data
 
 ### 3. Persistent Pooled Virtualization & Row Identity Retirement
 - **`VirtualAxis` & Row Pooling**: Factor virtualization into pure-math `VirtualAxis` (`SizeModel::Uniform` `O(1)` and non-subtractive monotonic `SizeModel::Variable(SegmentTree<f64>)` `O(log N)`, lanes, sticky headers, pinned indices, end-anchor compensation) paired with persistent keyed row pools.
-- **Slot identity vs logical `RowKey`**: Pooled view slots reuse retained sub-mounts and local `PathId`s in place across scrolling without reusing logical row identity. Rebinding a slot from row A to row B atomically:
+- **`VirtualRowPool` for authored rows.** `TreeView` and `LogConsole` reuse retained template sub-mounts and fixed local `PathId`s across scrolling. The logical `RowKey` is independent of the slot. Rebinding a slot from row A to row B atomically:
   1. Retires active input captures, drafts, drags, command snapshots, and `active_descendant` targeting row A;
   2. Revokes row A's semantic mapping and rotates external AccessKit `AccessId`s before publishing row B;
-  3. Increments the slot `generation` so late `SetPath` or drop actions carrying row A's generation are rejected cleanly.
+  3. Advances the slot `generation` so a `SlotToken` captured for row A cannot authorize work on row B.
+- **`NodePool` for table and grid.** `fret-table` and `fret-grid` reuse retained nodes by their logical keys. Recycling retires subtree interactions and rotates semantic IDs. The kits populate node data directly, while `VirtualRowPool` rebinds template-local paths.
 
 ### 4. Reflection-Driven Property Inspection (`UiReflect`)
 - `UiReflect` exposes recursive schemas (`Optional`, `List`, `Map`, `Record`), leaf/channel paths, field metadata, and structured write rejection without forcing full-object clones per frame.

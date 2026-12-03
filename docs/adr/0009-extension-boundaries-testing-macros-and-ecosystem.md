@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-11-28
-- **References**: `repo-ref/flutter/packages/flutter_test/`, `repo-ref/zed/crates/gpui/src/test.rs`, `repo-ref/RmlUi/`, `repo-ref/godot/scene/`, `repo-ref/bevy/crates/{bevy_ui,bevy_picking}`, `repo-ref/nara/`, `repo-ref/egui/`
+- **References**: `repo-ref/flutter/packages/flutter_test/`, `repo-ref/zed/crates/gpui/src/test.rs`, `repo-ref/RmlUi/`, `repo-ref/godot/scene/`, `repo-ref/bevy/crates/{bevy_ui,bevy_picking}`, `repo-ref/egui/`
 
 ## Context
 
