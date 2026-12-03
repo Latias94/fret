@@ -1,7 +1,7 @@
 # Plan 09: Optional Pure-CPU Software Renderer Backend (`fret-cpu`) & Bounded Damage Tracking
 
 - **Priority**: P2 (Parallelizable independently against `fret-render`; runs cleanly alongside Plan 07)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
 - **Crates**: `crates/fret-cpu` (new hostless pure-CPU backend), `crates/fret-render` (`DamageRegion`), `crates/fret-core` (damage accumulation), `crates/fret-host` (optional `backend-cpu` presentation via `softbuffer` / Canvas2D), `tools/check_boundaries.py`
 

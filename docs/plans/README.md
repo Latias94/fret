@@ -29,7 +29,7 @@ flowchart TD
 | **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | Done | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
 | **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | In Progress | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
 | **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0004, ADR-0007, ADR-0009 |
-| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | In Progress | ADR-0001, ADR-0004, ADR-0013 |
+| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0004, ADR-0013 |
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

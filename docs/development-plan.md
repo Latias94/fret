@@ -20,7 +20,7 @@ Start here before implementing any stage:
 | P1 | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./plans/06-host-a11y-cli-i18n-and-wasm-hardening.md) | Parallel (after `04a`) | Done |
 | P1 | [07-app-and-studio-design-systems.md](./plans/07-app-and-studio-design-systems.md) | Parallel (2 tracks: App + Studio) | In Progress |
 | P2 | [08-stylized-3d-hud-showcase.md](./plans/08-stylized-3d-hud-showcase.md) | Parallel (after `03`) | Done |
-| P2 | [09-cpu-software-renderer-backend.md](./plans/09-cpu-software-renderer-backend.md) | Parallel (alongside `07`) | In Progress |
+| P2 | [09-cpu-software-renderer-backend.md](./plans/09-cpu-software-renderer-backend.md) | Parallel (alongside `07`) | Done |
 
 ## Historical Archives
 

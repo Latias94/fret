@@ -41,7 +41,7 @@ Official styled UI packs live outside core runtime crates and follow a three-lay
   1. **Zero-boilerplate 10-line immediate debug panels**: Immediate-mode UIs remain better suited for ad-hoc throwaway debug windows.
   2. **Word/Notion-scale rich document editors, PDF engines, IDE code editors & full HTML/CSS/SVG engines**: Fret targets UI controls, HUDs, inspectors, and bounded rich text; complex vector scenes opt into `CustomMaterial` or `--features vello`.
   3. **Web-ecosystem SaaS marketing/AI-chat component suites**: Belong in user applications or external packages, never core crates.
-  4. **GPU-less / ultra-low-RAM MCU software rendering**: Fret targets modern `wgpu` (Metal, Vulkan, DX12, WebGPU).
+  4. **Ultra-low-RAM MCU / `no_std` embedded rendering**: Fret targets desktop/mobile/WASM `wgpu` (Metal, Vulkan, DX12, WebGPU) plus the optional pure-Rust `fret-cpu` software backend for lightweight 2D utilities, CI, and WebGPU fallback.
 
 ## Consequences
 
