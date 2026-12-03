@@ -6,6 +6,7 @@ use fret_core::{
     ActionId, ChangeSource, CommandAvailability, CommandDescriptor, EditMode, EditPhase,
     InputEvent, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers, NavDirection,
     NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree,
+    behaviors::Interaction,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{HasPopup, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -324,6 +325,8 @@ fn select_keeps_focus_and_popup_until_write_acceptance() {
         ui.focus(skin.opener);
         ui.key(KeyCode::Enter);
         ui.layout();
+        assert_eq!(ui.tree.state_attr(popup, "data-state"), Some("open"));
+        ui.tree.set_exit_transition(popup, true);
         let semantics = ui.tree.semantic_node(opener).unwrap();
         assert_eq!(semantics.has_popup, Some(HasPopup::ListBox));
         assert_eq!(semantics.controls, [popup]);
@@ -379,6 +382,16 @@ fn select_keeps_focus_and_popup_until_write_acceptance() {
         ));
         assert_eq!(ui.state(skin).accepted_value().as_str(), Some("cedar"));
         assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+        assert!(
+            ui.tree
+                .pseudo_state(popup)
+                .contains(fret_core::PseudoState::EXITING)
+        );
+        assert_eq!(ui.tree.state_attr(popup, "data-state"), Some("closed"));
+        assert!(!ui.tree.eligibility(popup).is_focus_eligible());
+        ui.tree.finish_exit_transition(popup);
+        let _ = ui.tree.tick_animations(0.0);
+        assert!(!ui.tree.layers().contains(popup));
         assert_eq!(ui.tree.focused(), Some(opener));
         assert_eq!(ui.active(opener), None);
     }
@@ -548,6 +561,85 @@ fn palette_uses_opening_context_shortcuts_stable_matches_and_ime() {
         );
         assert_eq!(ui.tree.focused(), Some(prior));
         assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+    }
+}
+
+#[test]
+fn palette_close_freezes_rendered_query_and_results_until_reopen() {
+    const RUN: ActionId = ActionId(12);
+    const OTHER: ActionId = ActionId(13);
+    for skin in SKINS {
+        for key in [Some(KeyCode::Enter), Some(KeyCode::Escape), None] {
+            let mut ui = Harness::skin(skin, "command_palette", "");
+            let root = ui.mount.root();
+            let popup = ui.node(skin.content);
+            let input = ui.node(skin.editor);
+            let [row, second_row, ..] = skin.rows.map(|name| ui.node(name));
+            ui.focus(skin.prior);
+            ui.tree.set_exit_transition(popup, true);
+            ui.tree
+                .commands_mut()
+                .register(CommandDescriptor::new(RUN, "Launch console"));
+            ui.tree
+                .commands_mut()
+                .register(CommandDescriptor::new(OTHER, "Quit"));
+            let id = ui.control(skin.control);
+            assert!(
+                ui.runtime
+                    .open_collection(&mut ui.tree, root, id, SeatId::PRIMARY)
+            );
+            ui.dispatch(InputEvent::TextCommit("Launch".into()));
+            ui.layout();
+            let row_bounds = ui.tree.visual_bounds(row).unwrap();
+            assert!(!ui.tree.eligibility(second_row).is_painted());
+
+            if let Some(key) = key {
+                ui.key(key);
+            } else {
+                assert!(ui.pointer(ui.node(skin.prior), true).consumed);
+                assert!(ui.pointer(ui.node(skin.prior), false).consumed);
+            }
+            let attempt = ui.tree.drain_dismiss_attempts().next();
+            if let Some(attempt) = attempt {
+                assert!(ui.runtime.resolve_collection_dismissal(
+                    &mut ui.tree,
+                    &ui.store,
+                    attempt,
+                    true,
+                ));
+            }
+            ui.layout();
+            assert!(!ui.collection(skin).open_state(&ui.tree).presented);
+            assert!(
+                ui.tree
+                    .pseudo_state(popup)
+                    .contains(fret_core::PseudoState::EXITING)
+            );
+            assert_eq!(ui.collection(skin).filter_query(), "");
+            assert!(ui.collection(skin).command_results().is_empty());
+            assert_eq!(ui.tree.visual_bounds(row), Some(row_bounds));
+            assert!(ui.tree.eligibility(row).is_painted());
+            assert!(!ui.tree.can_interact_in(root, row, Interaction::Read));
+            assert!(!ui.tree.eligibility(second_row).is_painted());
+            assert!(
+                matches!(ui.tree.kind(input), Some(fret_core::NodeKind::Text(query)) if query == "Launch")
+            );
+            assert_eq!(
+                ui.tree.state_attr(row, "data-label"),
+                Some("Launch console")
+            );
+
+            assert!(
+                ui.runtime
+                    .open_collection(&mut ui.tree, root, id, SeatId::PRIMARY)
+            );
+            ui.layout();
+            assert!(
+                matches!(ui.tree.kind(input), Some(fret_core::NodeKind::Text(query)) if query.is_empty())
+            );
+            assert_eq!(ui.collection(skin).command_results().len(), 2);
+            assert!(ui.tree.eligibility(second_row).is_painted());
+        }
     }
 }
 

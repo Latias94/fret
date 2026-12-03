@@ -125,7 +125,7 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
-        project(Some(CONTENT), Role::ListBox, P::empty(), &[]),
+        project(Some(CONTENT), Role::ListBox, P::empty(), &["data-state"]),
         OPTION_PROJECTION,
         GROUP_PROJECTION,
     ],
@@ -649,6 +649,18 @@ impl Collection {
         self.results.clear();
     }
 
+    fn reset_closed_search(&mut self, tree: &mut UiTree, input: Option<NodeId>) {
+        if self.palette()
+            && self
+                .content
+                .is_some_and(|content| tree.pseudo_state(content).contains(P::EXITING))
+            && let Some(input) = input
+        {
+            set_text(tree, input, self.inline_input_value.as_str());
+        }
+        self.reset_search();
+    }
+
     fn refresh_commands(&mut self, tree: &UiTree) {
         let previous = self
             .active
@@ -709,10 +721,16 @@ impl Collection {
         control: &ControlState,
     ) {
         let open = self.open.presented;
+        let exiting_palette = self.palette()
+            && self
+                .content
+                .is_some_and(|content| tree.pseudo_state(content).contains(P::EXITING));
         let owner = self.editor_owner(control);
-        for &row in &self.rows {
-            if !self.external || self.live_row(tree, row) {
-                self.project_row(projector, tree, control, owner, row);
+        if !exiting_palette {
+            for &row in &self.rows {
+                if !self.external || self.live_row(tree, row) {
+                    self.project_row(projector, tree, control, owner, row);
+                }
             }
         }
         let mut root = Projection {
@@ -745,8 +763,7 @@ impl Collection {
         }
         projector.project(tree, control.spec, control.root, None, root);
 
-        let input = control.part(INPUT);
-        if let Some(input) = input {
+        if let Some(input) = control.part(INPUT).filter(|_| !exiting_palette) {
             if !matches!(tree.kind(input), Some(NodeKind::Text(_))) {
                 set_text(tree, input, "");
             }
@@ -778,10 +795,11 @@ impl Collection {
         for part in control
             .parts
             .iter()
-            .filter(|part| matches!(part.owner.part, GROUP | CONTENT | RESULTS))
+            .filter(|part| !exiting_palette && matches!(part.owner.part, GROUP | CONTENT | RESULTS))
         {
             let mut projection = Projection::default();
             projection.semantics.multiselectable = part.owner.part == CONTENT && self.multiple;
+            projection.state = Some(if open { "open" } else { "closed" });
             projector.project(
                 tree,
                 control.spec,
@@ -1143,7 +1161,7 @@ impl BaseRuntime {
             })
         {
             collection.open.retire();
-            collection.reset_search();
+            collection.reset_closed_search(tree, focus_owner);
         }
         if collection.focus_request.as_ref().is_some_and(|request| {
             Some(request.owner) != focus_owner || collection.pending_focus_index(tree).is_none()
@@ -1205,6 +1223,7 @@ impl BaseRuntime {
             tree.unregister_layer(content);
         }
         for node in rows {
+            tree.clear_logical_focus_item(node);
             tree.set_control_pointer_focus(node, None);
             if external {
                 self.owners.remove(&node);
@@ -1254,6 +1273,29 @@ fn same_selection(previous: &UiValue, next: &UiValue) -> bool {
 }
 
 impl BaseRuntime {
+    pub(super) fn restore_collection_item(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        request: fret_core::behaviors::LogicalFocusRestore,
+    ) {
+        let Some(collection) = self.collection(id) else {
+            return;
+        };
+        let index = collection.focus_index(&request.key).or_else(|| {
+            let start = request.previous_index.min(collection.items.len());
+            (start..collection.items.len())
+                .chain((0..start).rev())
+                .find(|&index| collection.enabled(index) && collection.position(index).is_some())
+        });
+        if let Some(key) = index
+            .and_then(|index| collection.items.get(index))
+            .map(|item| item.key.clone())
+        {
+            self.focus_collection_item(tree, request.surface, id, &key, request.seat);
+        }
+    }
+
     /// Opens a popup on the given surface, capturing the focused command context for a palette.
     pub fn open_collection(
         &mut self,
@@ -1364,6 +1406,9 @@ impl BaseRuntime {
         else {
             return false;
         };
+        let input = self
+            .state(owner.control)
+            .and_then(|control| control.part(INPUT));
         let Some(collection) = self
             .collection_mut(owner.control)
             .filter(|collection| collection.content == Some(attempt.root))
@@ -1374,7 +1419,7 @@ impl BaseRuntime {
             return false;
         }
         if accept && !collection.open.requested_open {
-            collection.reset_search();
+            collection.reset_closed_search(tree, input);
             self.cancel(tree, owner.control, false);
             self.project(tree, owner.control);
         }
@@ -1502,7 +1547,7 @@ impl BaseRuntime {
                 && tree.execute_overlay_command(content, action, &context, None, source)
             {
                 collection.open.set_requested_open(false);
-                collection.reset_search();
+                collection.reset_closed_search(tree, input);
                 self.project(tree, id);
                 return self.collection_event_key(id, seat);
             }
@@ -1567,8 +1612,9 @@ impl BaseRuntime {
         if input.tree.kind(target).is_none() {
             return false;
         }
-        if let InputEvent::PointerMove { .. } = input.event {
+        if let InputEvent::PointerMove { id: pointer, .. } = *input.event {
             if !input.composing
+                && input.tree.pointer_hovers(pointer, target)
                 && (!collection.popup() || collection.open.presented)
                 && let Some(&row) = successors(Some(target), |&node| input.tree.parent(node))
                     .take_while(|node| *node != self.controls[id].root)
@@ -1884,9 +1930,10 @@ impl BaseRuntime {
 impl Collection {
     fn close(&mut self, tree: &mut UiTree) {
         if let Some(content) = self.content {
-            let _ = tree.close_layer(content);
+            let _ = tree.retire_layer(content);
         }
         self.open.set_requested_open(false);
+        self.open.retire();
         self.reset_search();
     }
 }
@@ -2111,12 +2158,18 @@ impl BaseRuntime {
             content,
             window.iter().map(|(key, _, values)| (key.clone(), *values)),
         )?;
+        let focus_owner = self
+            .collection(id)
+            .and_then(|collection| collection.editor_owner(&self.controls[id]));
         let collection = self.collection_mut(id).expect("attached collection");
         let mut previous = std::mem::take(&mut collection.rows);
         collection.rows.reserve(window.len());
         for (key, index, _) in window {
             if let Some(mount) = pool.row_mount(&key) {
                 let node = mount.root();
+                if let Some(owner) = focus_owner {
+                    tree.set_logical_focus_item(node, owner, key, index);
+                }
                 collection.rows.push(Row {
                     node,
                     identity: tree.semantics_id(node),
@@ -2133,6 +2186,7 @@ impl BaseRuntime {
         let active: SmallVec<[NodeId; 32]> = collection.rows.iter().map(|row| row.node).collect();
         collection.resolve_item_focus(tree);
         for row in previous {
+            tree.clear_logical_focus_item(row.node);
             self.owners.remove(&row.node);
             tree.set_control_pointer_focus(row.node, None);
             if let Some(projector) = &self.projector {
@@ -2142,6 +2196,7 @@ impl BaseRuntime {
         self.owners
             .extend(active.into_iter().map(|node| (node, owner)));
         self.project(tree, id);
+        self.settle_logical_focus(tree);
         Ok(true)
     }
 }

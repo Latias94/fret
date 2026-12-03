@@ -72,7 +72,9 @@ fn refresh_node(
     seeds: &mut [Option<UiValue>],
 ) {
     style::refresh_node(tree, store, id, node, mount, initialize, seeds);
-    sync_texture_resource(tree, store, id, node, mount.0);
+    if !tree.is_exiting_subtree(id) {
+        sync_texture_resource(tree, store, id, node, mount.0);
+    }
 }
 
 data_records! {
@@ -140,6 +142,7 @@ data_records! { [Default] pub(crate) struct MountChanges {
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
     subtree_bindings: FxHashMap<NodeId, SubtreeBindings>,
+    open_changed: SmallVec<[NodeId; 4]>,
 } }
 impl MountChanges {
     accessors! {
@@ -243,6 +246,9 @@ impl MountChanges {
             && current != value
         {
             current.clone_from(value);
+            if prop == "open" {
+                self.open_changed.push(id);
+            }
             if let Some(field) = SemanticProperty::from_name(prop) {
                 self.mark_semantics(id, field);
             }
@@ -308,7 +314,9 @@ data_records! {
         root_theme: ThemeScope,
         lifetime: Arc<()>,
         exiting: FxHashSet<NodeId>,
+        retiring_layers: FxHashSet<NodeId>,
         exit_paint: FxHashSet<NodeId>,
+        deferred_presence: FxHashSet<NodeId>,
         dormant_children: FxHashSet<NodeId>,
     }
 }
@@ -324,6 +332,18 @@ impl Drop for MountedBlueprint {
 }
 
 impl MountedBlueprint {
+    pub(super) fn bind_visuals(&mut self, tree: &mut UiTree) {
+        if let Some(links) = &mut self.links {
+            links.bind_visuals(tree);
+        }
+    }
+
+    pub(super) fn unbind_visuals(&mut self, tree: &mut UiTree) {
+        if let Some(links) = &mut self.links {
+            links.unbind_visuals(tree);
+        }
+    }
+
     /// Overrides visibility-based binding delivery for a live subtree of this mount.
     pub fn set_subtree_bindings(
         &self,
@@ -599,25 +619,69 @@ impl MountedBlueprint {
         Ok(())
     }
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
+        self.flush_with_presence(tree, store, |_, _, _, _| {})
+    }
+
+    /// Delivers changed open ports before ordinary bindings can replace a closing layer's paint.
+    pub fn flush_with_presence(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mut settle: impl FnMut(&mut UiTree, &mut DataStore, &Self, &[NodeId]),
+    ) -> Result<FlushStats> {
         self.check_owner(tree, store)?;
         if store.mount_changes(self.token).is_none() {
             return Ok(FlushStats::default());
         }
         self.ensure_root(tree)?;
-        self.reap_exits(tree, store);
         let derived = store.evaluate_derived(tree);
+        let mut stats = store.flush_open_bindings(tree, self.token);
+        let mut changed = std::mem::take(&mut store.mount_changes_mut(self.token).open_changed);
+        if !changed.is_empty() {
+            changed.sort_unstable();
+            changed.dedup();
+            for &id in &changed {
+                if self.layers.contains_key(&id)
+                    && self
+                        .active_prop(store, id, "open")
+                        .and_then(|value| value.as_bool())
+                        == Some(false)
+                    && tree.layers().contains(id)
+                {
+                    let _ = tree.retire_layer(id);
+                }
+            }
+            settle(tree, store, self, &changed);
+        }
+        self.retiring_layers.retain(|&id| {
+            if !tree.layers().contains(id) {
+                return false;
+            }
+            if !tree.pseudo_state(id).contains(PseudoState::EXITING) {
+                store.mount_changes_mut(self.token).queue_configuration(id);
+                return false;
+            }
+            true
+        });
+        let deferred = self.deferred_presence.len();
+        self.deferred_presence
+            .retain(|&id| tree.pseudo_state(id).contains(PseudoState::EXITING));
+        if self.deferred_presence.len() != deferred {
+            store.mount_changes_mut(self.token).structural_dirty = true;
+        }
         let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
         if themes.is_some()
             || store
                 .mount_changes(self.token)
                 .is_some_and(|changes| changes.structural_dirty)
         {
-            self.refresh_selectors(tree, store);
-            let mut stats = self.apply(tree, store, None, themes, false)?;
+            stats.accumulate(self.apply(tree, store, None, themes, false)?);
             stats.derived_evaluated += derived;
-            return Ok(stats);
+        } else {
+            stats.accumulate(self.flush_changes(tree, store, derived));
         }
-        Ok(self.flush_changes(tree, store, derived))
+        self.reap_exits(tree, store);
+        Ok(stats)
     }
 
     fn next_theme_stack(
@@ -654,7 +718,23 @@ impl MountedBlueprint {
             .filter(|&id| !tree.animation_running(id))
             .collect();
         for id in finished {
-            self.remove(tree, store, id);
+            self.remove_completed_exit(tree, store, id);
+        }
+    }
+
+    fn remove_completed_exit(&mut self, tree: &mut UiTree, store: &mut DataStore, id: NodeId) {
+        let key = (tree.id(), id);
+        let completion = tree
+            .finish_branch_exit(id)
+            .filter(|&epoch| tree.has_transition_completion(id, epoch))
+            .and_then(|epoch| {
+                let mut routes = store.events.remove(&key)?;
+                routes.retain_for_completion(epoch);
+                Some(routes)
+            });
+        self.remove(tree, store, id);
+        if let Some(routes) = completion {
+            store.events.insert(key, routes);
         }
     }
 
@@ -954,12 +1034,18 @@ impl MountedBlueprint {
             LayerRequest::read(tree, surface, id, values, self.links.as_deref())
         });
         if request.is_none() {
+            self.retiring_layers.remove(&id);
             if self.layers.remove(&id).is_some() {
                 tree.unregister_layer(id);
             }
             return false;
         }
         if self.layers.get(&id) == Some(&request) {
+            if request == Some(LayerRequest::Parked)
+                && !tree.pseudo_state(id).contains(PseudoState::EXITING)
+            {
+                let _ = tree.close_layer(id);
+            }
             return false;
         }
         let was_exiting = tree.pseudo_state(id).contains(PseudoState::EXITING);
@@ -973,13 +1059,14 @@ impl MountedBlueprint {
                 Ok(false) => {}
             }
         }
-        if request == Some(LayerRequest::Parked)
-            && tree.layers().contains(id)
-            && tree.start_exit(id)
-        {
+        if request == Some(LayerRequest::Parked) && tree.retire_layer(id) {
+            if tree.pseudo_state(id).contains(PseudoState::EXITING) {
+                self.retiring_layers.insert(id);
+            }
             self.layers.insert(id, request);
             return false;
         }
+        self.retiring_layers.remove(&id);
         if !was_exiting || !matches!(request, Some(LayerRequest::Open(..))) {
             let _ = tree.close_layer(id);
         }
@@ -1083,7 +1170,9 @@ impl MountedBlueprint {
                             (self.token, &self.program),
                             change.origin,
                         );
-                        sync_texture_resource(tree, store, id, &self.nodes[id], self.token);
+                        if !tree.is_exiting_subtree(id) {
+                            sync_texture_resource(tree, store, id, &self.nodes[id], self.token);
+                        }
                         let changes = store.mount_changes_mut(self.token);
                         if let Some(fields) = changes.semantics.remove(&id) {
                             self.apply_semantics(tree, id, &fields, changes);
@@ -1163,6 +1252,7 @@ impl MountedBlueprint {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             let prop = canonical_property(&node.tag, property);
+            if prop == "visual-from" { return false; }
             let position = node.active.iter().position(|Property(name, ..)| name == prop);
             match (position, value.map(PropertyValue::Literal)) {
                 (Some(i), Some(value)) if node.active[i].1 != value => node.active[i].1 = value,
@@ -1301,6 +1391,7 @@ impl MountedBlueprint {
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
                 store.unsubscribe_node(tree.id(), id);
                 store.events.remove(&(tree.id(), id));
+                if let Some(links) = &mut self.links { links.unregister(tree, id); }
                 self.drag_rules.remove(&id);
                 self.key_contexts.remove(&id);
                 self.node_instances.remove(id);
@@ -1311,10 +1402,9 @@ impl MountedBlueprint {
             let mut resets = SessionResets {
                 reload: replacement.is_some() && style_spans.is_none(), style_spans, ..Default::default()
             };
-            if has_links {
-                self.links.get_or_insert_with(Box::default).begin_rebuild();
-            } else {
-                self.links = None;
+            if has_links { self.links.get_or_insert_with(Box::default); }
+            if let Some(links) = &mut self.links {
+                links.begin_rebuild();
             }
             let candidate = Arc::clone(program);
             self.reconcile(tree, store, self.root, (&candidate, desired), false, &mut resets)?;
@@ -1595,10 +1685,12 @@ impl MountedBlueprint {
             let node = &mut self.nodes[id];
             if let Some(links) = &mut self.links {
                 links.register(
+                    tree,
                     item.link_scope,
                     id,
                     item.explicit_id.then_some(&node.identity.key),
                     item.has_links,
+                    item.visual,
                 );
             }
             let writes_changed = reset
@@ -1696,18 +1788,22 @@ impl MountedBlueprint {
             } else {
                 item.children
             };
-            self.reconcile(tree, store, id, (program, children), reset, resets)?;
+            if tree.layers().contains(id) && tree.pseudo_state(id).contains(PseudoState::EXITING) {
+                self.deferred_presence.insert(id);
+            } else {
+                self.reconcile(tree, store, id, (program, children), reset, resets)?;
+            }
             next.push(id);
         }
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
             if self.exiting.contains(&id) {
                 next.push(id);
-            } else if tree.start_exit(id) {
+            } else if tree.start_branch_exit(id) {
                 self.exiting.insert(id);
                 self.retire_exit_subtree(tree, store, id);
                 next.push(id);
             } else {
-                self.remove(tree, store, id);
+                self.remove_completed_exit(tree, store, id);
             }
         }
         if has_external {
@@ -1760,6 +1856,9 @@ impl MountedBlueprint {
                 );
             }
             self.exit_paint.insert(id);
+            if let Some(links) = &mut self.links {
+                links.unregister(tree, id);
+            }
             tree.cancel_path_edits(id);
             if let Some(previous) = self.drag_rules.remove(&id) {
                 DragConfig::default().apply(tree, id, &previous, Arc::downgrade(&self.lifetime));
@@ -1774,11 +1873,14 @@ impl MountedBlueprint {
             changes.proposed_parts.remove(&id);
             changes.semantics.remove(&id);
             store.unsubscribe_node(tree.id(), id);
-            store.retire_node_events(tree, id);
-            // The root's direct animation completion action belongs to the exit timeline.
+            if id == root {
+                store.retain_exit_handlers(tree, id, &self.lifetime);
+            } else {
+                store.retire_node_events(tree, id);
+            }
             node.event
                 .actions
-                .retain(|(event, _)| id == root && *event == EventKind::AnimationEnd);
+                .retain(|(event, _)| id == root && super::events::is_exit_completion(event));
             tree.set_event_actions(id, &node.event.actions);
             tree.set_write_bindings(id, &[]);
         }
@@ -1790,13 +1892,18 @@ impl MountedBlueprint {
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
             self.layers.remove(&id);
+            self.retiring_layers.remove(&id);
             self.drag_rules.remove(&id);
             self.focus_rules.remove(&id);
             self.key_contexts.remove(&id);
             self.exiting.remove(&id);
             self.exit_paint.remove(&id);
+            self.deferred_presence.remove(&id);
             self.dormant_children.remove(&id);
             self.node_instances.remove(id);
+            if let Some(links) = &mut self.links {
+                links.unregister(tree, id);
+            }
             if let Some(node) = self.nodes.remove(id) {
                 store
                     .mount_changes_mut(self.token)
@@ -1874,7 +1981,7 @@ accessors! {
             tree: tree.id(), store: store.id(), root, surface, template: template.into(), namespace,
             program: Arc::clone(&program),
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
-            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), exit_paint: FxHashSet::default(), focus_rules: FxHashMap::default(), drag_rules: FxHashMap::default(),
+            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), retiring_layers: FxHashSet::default(), exit_paint: FxHashSet::default(), deferred_presence: FxHashSet::default(), focus_rules: FxHashMap::default(), drag_rules: FxHashMap::default(),
             instances: Instances::default(), node_instances: SparseSecondaryMap::new(),
             root_theme: ThemeScope::default(),
             key_contexts: FxHashSet::default(),

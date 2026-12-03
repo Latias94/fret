@@ -246,12 +246,20 @@ fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
     assert_eq!(scrim(&tree), (vec![(viewport, 7.0)], vec![upper_scrim]));
 
     let wheel = PointerPhase::Wheel([0.0, 80.0], Modifiers::default());
+    for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
+        route(&mut tree, phase, [58.0, 12.0]);
+    }
+    assert!(!tree.layers().contains(popover));
+    assert!(tree.layers().contains(upper));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
     for accept in [false, true] {
         route(&mut tree, wheel, [12.0, 12.0]);
         route(&mut tree, wheel, [58.0, 12.0]);
         assert_eq!(tree.drain_dismiss_attempts().count(), 0);
-        assert!(tree.layers().contains(popover));
         route(&mut tree, PointerPhase::Down(PRIMARY), [58.0, 12.0]);
+        assert!(tree.drain_dismiss_attempts().next().is_none());
+        route(&mut tree, PointerPhase::Move([1.0, 0.0]), [59.0, 12.0]);
+        route(&mut tree, PointerPhase::Up(PRIMARY), [59.0, 12.0]);
         let [attempt] = tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
             panic!("expected one dismiss attempt");
         };
@@ -265,8 +273,6 @@ fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
         assert!(tree.pending_actions().is_empty());
         assert!(tree.resolve_dismiss_attempt(attempt, accept));
         assert!(!tree.resolve_dismiss_attempt(attempt, true));
-        route(&mut tree, PointerPhase::Move([1.0, 0.0]), [59.0, 12.0]);
-        route(&mut tree, PointerPhase::Up(PRIMARY), [59.0, 12.0]);
         if accept {
             assert!(tree.pseudo_state(upper).contains(PseudoState::EXITING));
             assert_eq!(tree.focused(), Some(restore));
@@ -1229,7 +1235,7 @@ fn clicking_a_popover_can_take_focus_from_a_non_modal_trap() {
 }
 
 #[test]
-fn cascading_menu_routes_to_ancestors_and_closes_the_entire_group_in_one_press() {
+fn cascading_menu_routes_to_ancestors_and_dismisses_one_layer_per_press() {
     let mut tree = UiTree::new();
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
     let trigger = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -1310,9 +1316,13 @@ fn cascading_menu_routes_to_ancestors_and_closes_the_entire_group_in_one_press()
         );
     }
     assert_eq!(actions(&mut tree), [ActionId(9)]);
-    assert!(send(&mut tree, root, PointerPhase::Down(PRIMARY), [200.0, 150.0]).consumed);
-    assert_eq!(tree.layers().paint_order().count(), 0);
-    assert_eq!(actions(&mut tree), [ActionId(3), ActionId(2), ActionId(1)]);
+    for count in (1..=3).rev() {
+        assert!(send(&mut tree, root, PointerPhase::Down(PRIMARY), [200.0, 150.0]).consumed);
+        assert_eq!(tree.layers().paint_order().count(), count);
+        assert!(send(&mut tree, root, PointerPhase::Up(PRIMARY), [200.0, 150.0]).consumed);
+        assert_eq!(tree.layers().paint_order().count(), count - 1);
+        assert_eq!(actions(&mut tree), [ActionId(count as u32)]);
+    }
     assert_eq!(tree.focused(), Some(trigger));
 }
 
@@ -1393,6 +1403,197 @@ fn outside_press_dismisses_the_menu_before_its_parent_modal_shield() {
             assert_eq!(actions(&mut tree), expected);
         }
     }
+}
+
+#[test]
+fn intentional_presses_require_two_outside_endpoints_in_one_opening() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 200.0, 160.0));
+    let trigger = boxed(&mut tree, Some(surface), Rect::new(5.0, 5.0, 30.0, 20.0));
+    let exempt = boxed(&mut tree, Some(surface), Rect::new(150.0, 5.0, 40.0, 20.0));
+    let popup = boxed(&mut tree, None, Rect::new(50.0, 40.0, 60.0, 40.0));
+    let layer = layer(popup, LayerKind::Menu).with(|layer| {
+        layer.anchor = Some(trigger);
+        layer.dismiss_on_backdrop = true;
+    });
+    tree.set_outside_dismiss_exempt(exempt, true);
+    tree.open_layer(surface, layer).unwrap();
+    let outside = [175.0, 140.0];
+    for inside in [[65.0, 60.0], [10.0, 10.0], [165.0, 10.0]] {
+        for (down, up) in [(outside, inside), (inside, outside)] {
+            send(&mut tree, surface, PointerPhase::Down(PRIMARY), down);
+            send(&mut tree, surface, PointerPhase::Move([0.0; 2]), up);
+            send(&mut tree, surface, PointerPhase::Up(PRIMARY), up);
+            assert!(tree.layers().contains(popup));
+        }
+    }
+    send(&mut tree, surface, PointerPhase::Down(PRIMARY), outside);
+    assert!(tree.close_layer(popup));
+    tree.open_layer(surface, layer).unwrap();
+    send(&mut tree, surface, PointerPhase::Up(PRIMARY), outside);
+    assert!(tree.layers().contains(popup));
+    send(&mut tree, surface, PointerPhase::Down(PRIMARY), outside);
+    send(&mut tree, surface, PointerPhase::Up(PRIMARY), outside);
+    assert!(!tree.layers().contains(popup));
+}
+
+#[test]
+fn opening_menu_sibling_retires_the_active_sibling_during_an_older_exit() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 250.0, 160.0));
+    let parent = boxed(&mut tree, None, Rect::new(0.0, 0.0, 50.0, 40.0));
+    let first = boxed(&mut tree, None, Rect::new(50.0, 0.0, 50.0, 40.0));
+    let second = boxed(&mut tree, None, Rect::new(100.0, 0.0, 50.0, 40.0));
+    let third = boxed(&mut tree, None, Rect::new(150.0, 0.0, 50.0, 40.0));
+    tree.open_layer(surface, layer(parent, LayerKind::Menu))
+        .unwrap();
+    for sibling in [first, second, third] {
+        tree.set_exit_animation(sibling, Some(std::sync::Arc::new(Animation::default())));
+        tree.open_layer(
+            surface,
+            layer(sibling, LayerKind::Menu).with(|layer| {
+                layer.parent_layer = Some(parent);
+            }),
+        )
+        .unwrap();
+    }
+    for sibling in [first, second] {
+        assert!(tree.pseudo_state(sibling).contains(PseudoState::EXITING));
+    }
+    assert_eq!(tree.layers().open_child_layers(parent), 1);
+    assert!(!tree.pseudo_state(third).contains(PseudoState::EXITING));
+}
+
+#[test]
+fn deleted_unkeyed_opener_restores_nearest_focus_in_its_original_scope() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 320.0, 200.0));
+    let scope = boxed(&mut tree, Some(surface), Rect::new(0.0, 0.0, 240.0, 150.0));
+    tree.set_focus_scope(scope, Some(fret_core::behaviors::FocusScope::default()));
+    let opener = boxed(&mut tree, Some(scope), Rect::new(160.0, 80.0, 10.0, 10.0));
+    let nearest_in_scope = boxed(&mut tree, Some(scope), Rect::new(190.0, 80.0, 10.0, 10.0));
+    let _near_origin = boxed(&mut tree, Some(scope), Rect::new(10.0, 10.0, 10.0, 10.0));
+    let _nearer_outside = boxed(&mut tree, Some(surface), Rect::new(158.0, 80.0, 10.0, 10.0));
+    let modal = boxed(&mut tree, None, Rect::new(40.0, 30.0, 50.0, 50.0));
+    assert!(tree.set_focus_in(surface, opener));
+    tree.open_layer(
+        surface,
+        layer(modal, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(modal);
+        }),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(modal));
+    assert!(tree.remove_subtree(opener));
+    assert!(tree.close_layer(modal));
+    assert_eq!(tree.focused(), Some(nearest_in_scope));
+}
+
+#[test]
+fn a_touch_gesture_claims_one_layer_until_its_contacts_end() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 200.0, 160.0));
+    let modal = boxed(&mut tree, None, Rect::new(20.0, 20.0, 140.0, 110.0));
+    let child = boxed(&mut tree, None, Rect::new(50.0, 50.0, 40.0, 40.0));
+    for (node, kind, parent) in [
+        (modal, LayerKind::Modal, None),
+        (child, LayerKind::Popover, Some(modal)),
+    ] {
+        tree.open_layer(
+            surface,
+            layer(node, kind).with(|layer| {
+                layer.parent_layer = parent;
+                layer.dismiss_on_backdrop = true;
+            }),
+        )
+        .unwrap();
+    }
+    assert_eq!(tree.state_attr(modal, "data-nested-open"), Some("true"));
+    for id in [1, 2] {
+        let _ = tree.dispatch(
+            surface,
+            PointerPhase::Down(PRIMARY).at(PointerId::Touch(id), [5.0, 5.0]),
+            Default::default(),
+        );
+        assert!(tree.layers().contains(modal));
+        assert!(!tree.layers().contains(child));
+        assert_eq!(tree.state_attr(modal, "data-nested-open"), None);
+    }
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    for id in [1, 2] {
+        let _ = tree.dispatch(
+            surface,
+            InputEvent::PointerCancel {
+                id: PointerId::Touch(id),
+            },
+            Default::default(),
+        );
+    }
+    let _ = tree.dispatch(
+        surface,
+        PointerPhase::Down(PRIMARY).at(PointerId::Touch(3), [5.0, 5.0]),
+        Default::default(),
+    );
+    let attempt = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(attempt.root, modal);
+    assert!(tree.resolve_dismiss_attempt(attempt, true));
+    assert!(!tree.layers().contains(modal));
+}
+
+#[test]
+fn descendant_activity_tracks_hover_focus_and_forced_retirement() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 250.0, 160.0));
+    let parent = boxed(&mut tree, None, Rect::new(0.0, 0.0, 50.0, 40.0));
+    let child = boxed(&mut tree, None, Rect::new(60.0, 0.0, 50.0, 40.0));
+    let grandchild = boxed(&mut tree, None, Rect::new(120.0, 0.0, 50.0, 40.0));
+    for (node, kind, opener) in [
+        (parent, LayerKind::HoverCard, None),
+        (child, LayerKind::Popover, Some(parent)),
+        (grandchild, LayerKind::Popover, Some(child)),
+    ] {
+        tree.open_layer(
+            surface,
+            layer(node, kind).with(|layer| layer.anchor = opener),
+        )
+        .unwrap();
+    }
+    assert_eq!(tree.layers().open_child_layers(parent), 1);
+    assert_eq!(tree.layers().open_child_layers(child), 1);
+    assert_eq!(
+        send(
+            &mut tree,
+            surface,
+            PointerPhase::Move([15.0, 0.0]),
+            [130.0, 15.0]
+        )
+        .target,
+        Some(grandchild)
+    );
+    assert!(tree.layers().active_descendant_lock(parent));
+    assert!(tree.layers().active_descendant_lock(child));
+    for seat in [SeatId::PRIMARY, SeatId(1)] {
+        assert!(tree.set_focus_for_seat(surface, seat, grandchild));
+    }
+    let _ = tree.dispatch(
+        surface,
+        InputEvent::PointerCancel { id: MOUSE },
+        Default::default(),
+    );
+    tree.clear_focus_for_seat(SeatId::PRIMARY);
+    assert!(tree.layers().active_descendant_lock(parent));
+    tree.clear_focus_for_seat(SeatId(1));
+    assert!(!tree.layers().active_descendant_lock(parent));
+    assert!(!tree.layers().active_descendant_lock(child));
+
+    tree.set_exit_transition(grandchild, true);
+    assert!(tree.retire_layer(grandchild));
+    assert!(tree.pseudo_state(grandchild).contains(PseudoState::EXITING));
+    assert_eq!(tree.layers().open_child_layers(child), 0);
+    assert!(tree.remove_subtree(parent));
+    assert!(!tree.layers().contains(child));
+    assert!(!tree.layers().contains(grandchild));
+    assert!(!tree.animation_running(grandchild));
 }
 
 #[test]
@@ -1493,6 +1694,16 @@ fn wheel_outside_and_window_blur_dismiss_light_layers() {
             [80.0, 70.0]
         )
         .consumed
+    );
+    assert!(tree.layers().contains(popup));
+    assert!(actions(&mut tree).is_empty());
+    let menu = menu.with(|layer| layer.dismiss_on_wheel = true);
+    assert!(tree.update_open_layer(root, menu).unwrap());
+    send(
+        &mut tree,
+        root,
+        PointerPhase::Wheel([0.0, 5.0], Default::default()),
+        [80.0, 70.0],
     );
     assert!(!tree.layers().contains(popup));
     tree.open_layer(root, menu).unwrap();

@@ -98,17 +98,13 @@ impl SemanticProperty {
 #[derive(Debug, Default)]
 struct LinkScope {
     targets: FxHashMap<SmolStr, SmallVec<[NodeId; 1]>>,
-    sources: Vec<NodeId>,
+    sources: FxHashSet<NodeId>,
+    visuals: FxHashMap<NodeId, VisualLink>,
 }
 
 impl LinkScope {
-    fn prune(&mut self, members: &SparseSecondaryMap<NodeId, usize>) -> bool {
-        self.sources.retain(|&id| members.contains_key(id));
-        self.targets.retain(|_, ids| {
-            ids.retain(|id| members.contains_key(*id));
-            !ids.is_empty()
-        });
-        !self.sources.is_empty() || !self.targets.is_empty()
+    fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.targets.is_empty() && self.visuals.is_empty()
     }
 
     fn queue(&self, changes: &mut MountChanges) {
@@ -129,72 +125,216 @@ impl LinkScope {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct LinkIndex {
     scopes: FxHashMap<usize, LinkScope>,
-    members: SparseSecondaryMap<NodeId, usize>,
+    members: SparseSecondaryMap<NodeId, LinkMember>,
     removals: Option<RemovalCursor>,
+    scope_ids: FxHashMap<usize, usize>,
+    claimed: FxHashSet<usize>,
+    dirty: FxHashSet<usize>,
+    next_scope: usize,
+    visuals_active: bool,
+}
+
+impl Default for LinkIndex {
+    fn default() -> Self {
+        Self {
+            scopes: FxHashMap::default(),
+            members: SparseSecondaryMap::new(),
+            removals: None,
+            scope_ids: FxHashMap::default(),
+            claimed: FxHashSet::default(),
+            dirty: FxHashSet::default(),
+            next_scope: 0,
+            visuals_active: true,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LinkMember {
+    scope: usize,
+    name: Option<SmolStr>,
+    source: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct VisualLink {
+    source: SmolStr,
+    states: fret_core::PseudoState,
+}
+
+impl VisualLink {
+    pub fn parse(text: &str) -> Option<Self> {
+        use fret_core::PseudoState as P;
+        let mut terms = text.split_ascii_whitespace();
+        let source = terms
+            .next()?
+            .strip_prefix('#')
+            .filter(|id| !id.is_empty())?;
+        let mut states = P::empty();
+        for name in terms {
+            states |= match name {
+                "hover" => P::HOVERED,
+                "focus-within" => P::FOCUS_WITHIN,
+                "focus-visible-within" => P::FOCUS_VISIBLE_WITHIN,
+                "selected" => P::SELECTED,
+                "open" => P::OPEN,
+                "invalid" => P::INVALID,
+                "disabled" => P::DISABLED,
+                "active" => P::ACTIVE,
+                _ => return None,
+            };
+        }
+        (!states.is_empty()).then(|| Self {
+            source: source.into(),
+            states,
+        })
+    }
 }
 
 impl LinkIndex {
     pub(super) fn begin_rebuild(&mut self) {
-        self.scopes.clear();
-        self.members.clear();
+        self.scope_ids.clear();
+        self.claimed.clear();
+    }
+
+    pub(super) fn unbind_visuals(&mut self, tree: &mut UiTree) {
+        if std::mem::replace(&mut self.visuals_active, false) {
+            for scope in self.scopes.values() {
+                for &id in scope.visuals.keys() {
+                    tree.unbind_visual_state(id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn bind_visuals(&mut self, tree: &mut UiTree) {
+        if !std::mem::replace(&mut self.visuals_active, true) {
+            for scope in self.scopes.values() {
+                Self::bind_scope(scope, tree);
+            }
+        }
+    }
+
+    fn bind_scope(scope: &LinkScope, tree: &mut UiTree) {
+        for (&id, link) in &scope.visuals {
+            if let Some(source) = Self::named_target(scope, tree, id, &link.source, |_| true) {
+                tree.bind_visual_state(source, id, link.states);
+            } else {
+                tree.unbind_visual_state(id);
+            }
+        }
     }
 
     pub(super) fn register(
         &mut self,
+        tree: &mut UiTree,
         scope: usize,
         id: NodeId,
         name: Option<&SmolStr>,
         source: bool,
+        visual: Option<VisualLink>,
     ) {
-        if name.is_none() && !source {
+        if name.is_none() && !source && visual.is_none() {
+            self.unregister(tree, id);
             return;
         }
-        self.members.insert(id, scope);
-        let scope = self.scopes.entry(scope).or_default();
+        let previous = self.members.get(id);
+        let scope = *self.scope_ids.entry(scope).or_insert_with(|| {
+            if let Some(member) = previous
+                && self.claimed.insert(member.scope)
+            {
+                return member.scope;
+            }
+            let scope = self.next_scope;
+            self.next_scope += 1;
+            scope
+        });
+        if previous.is_some_and(|member| {
+            member.scope == scope
+                && member.name.as_ref() == name
+                && member.source == source
+                && self.scopes[&scope].visuals.get(&id) == visual.as_ref()
+        }) {
+            return;
+        }
+        self.unregister(tree, id);
+        self.members.insert(
+            id,
+            LinkMember {
+                scope,
+                name: name.cloned(),
+                source,
+            },
+        );
+        self.dirty.insert(scope);
+        let links = self.scopes.entry(scope).or_default();
         if let Some(name) = name {
-            scope.targets.entry(name.clone()).or_default().push(id);
+            links.targets.entry(name.clone()).or_default().push(id);
         }
         if source {
-            scope.sources.push(id);
+            links.sources.insert(id);
+        }
+        if let Some(visual) = visual {
+            links.visuals.insert(id, visual);
         }
     }
 
-    pub(super) fn finish(&mut self, tree: &UiTree, changes: &mut MountChanges) {
+    pub(super) fn unregister(&mut self, tree: &mut UiTree, id: NodeId) {
+        let Some(member) = self.members.remove(id) else {
+            return;
+        };
+        let links = self.scopes.get_mut(&member.scope).expect("live link scope");
+        links.sources.remove(&id);
+        if let Some(name) = member.name
+            && let Some(ids) = links.targets.get_mut(&name)
+        {
+            ids.retain(|target| *target != id);
+            if ids.is_empty() {
+                links.targets.remove(&name);
+            }
+        }
+        if links.visuals.remove(&id).is_some() {
+            tree.unbind_visual_state(id);
+        }
+        if links.is_empty() {
+            self.scopes.remove(&member.scope);
+        }
+        self.dirty.insert(member.scope);
+    }
+
+    pub(super) fn finish(&mut self, tree: &mut UiTree, changes: &mut MountChanges) {
         self.removals.get_or_insert_with(|| tree.removal_cursor());
-        for scope in self.scopes.values() {
-            scope.queue(changes);
+        for id in self.dirty.drain() {
+            if let Some(scope) = self.scopes.get(&id) {
+                scope.queue(changes);
+                if self.visuals_active {
+                    Self::bind_scope(scope, tree);
+                }
+            }
         }
     }
 
-    pub(super) fn queue_removals(&mut self, tree: &UiTree, changes: &mut MountChanges) {
+    pub(super) fn queue_removals(&mut self, tree: &mut UiTree, changes: &mut MountChanges) {
         let Some(cursor) = &mut self.removals else {
             return;
         };
-        match tree.drain_removals(cursor) {
-            Ok(removed) => {
-                let affected: FxHashSet<_> =
-                    removed.filter_map(|id| self.members.remove(id)).collect();
-                for scope in affected {
-                    let links = self.scopes.get_mut(&scope).expect("registered link scope");
-                    if links.prune(&self.members) {
-                        links.queue(changes);
-                    } else {
-                        self.scopes.remove(&scope);
-                    }
-                }
-            }
-            Err(_) => {
-                self.members.retain(|id, _| tree.kind(id).is_some());
-                self.scopes.retain(|_, scope| {
-                    let live = scope.prune(&self.members);
-                    scope.queue(changes);
-                    live
-                });
-            }
+        let removed: SmallVec<[NodeId; 8]> = match tree.drain_removals(cursor) {
+            Ok(removed) => removed
+                .filter(|&id| self.members.contains_key(id))
+                .collect(),
+            Err(_) => self
+                .members
+                .keys()
+                .filter(|&id| tree.kind(id).is_none())
+                .collect(),
+        };
+        for id in removed {
+            self.unregister(tree, id);
         }
+        self.finish(tree, changes);
     }
 
     pub(super) fn resolve(
@@ -214,7 +354,27 @@ impl LinkIndex {
         in_scope: impl Fn(NodeId) -> bool,
     ) -> Option<NodeId> {
         let name = value?.as_str()?.strip_prefix('#')?;
-        let scope = self.scopes.get(self.members.get(id)?)?;
+        self.resolve_name(tree, id, name, in_scope)
+    }
+
+    fn resolve_name(
+        &self,
+        tree: &UiTree,
+        id: NodeId,
+        name: &str,
+        in_scope: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let scope = self.scopes.get(&self.members.get(id)?.scope)?;
+        Self::named_target(scope, tree, id, name, in_scope)
+    }
+
+    fn named_target(
+        scope: &LinkScope,
+        tree: &UiTree,
+        id: NodeId,
+        name: &str,
+        in_scope: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
         let mut matches = scope
             .targets
             .get(name)?
@@ -443,6 +603,48 @@ mod tests {
     use fret_core::{NodeKind, NodeStyle, RemovalLagged};
 
     #[test]
+    fn inserting_a_scope_does_not_rebind_retained_row_visuals() {
+        let mut tree = UiTree::new();
+        let [source, part, inserted] =
+            [(); 3].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+        let name = SmolStr::new_static("source");
+        let mut links = LinkIndex::default();
+        let mut changes = MountChanges::default();
+        links.register(&mut tree, 1, source, Some(&name), false, None);
+        links.register(
+            &mut tree,
+            1,
+            part,
+            None,
+            true,
+            VisualLink::parse("#source selected"),
+        );
+        links.finish(&mut tree, &mut changes);
+        let row_scope = links.members[part].scope;
+        tree.set_pseudo_state(source, fret_core::PseudoState::SELECTED, true);
+        assert_eq!(tree.state_attr(part, "data-visual-selected"), Some("true"));
+
+        links.begin_rebuild();
+        links.register(&mut tree, 1, inserted, Some(&name), false, None);
+        links.register(&mut tree, 2, source, Some(&name), false, None);
+        links.register(
+            &mut tree,
+            2,
+            part,
+            None,
+            true,
+            VisualLink::parse("#source selected"),
+        );
+        assert_eq!(links.members[part].scope, row_scope);
+        assert_eq!(
+            links.dirty,
+            FxHashSet::from_iter([links.members[inserted].scope])
+        );
+        links.finish(&mut tree, &mut changes);
+        assert_eq!(tree.state_attr(part, "data-visual-selected"), Some("true"));
+    }
+
+    #[test]
     fn link_scope_removals_prune_readers_and_targets_in_both_paths() {
         for overflow in [false, true] {
             let mut tree = UiTree::new();
@@ -451,13 +653,13 @@ mod tests {
             let name = SmolStr::new_static("label");
             let retired_name = SmolStr::new_static("obsolete");
             let mut links = LinkIndex::default();
-            links.register(0, old_source, Some(&retired_name), true);
-            links.register(0, source, None, true);
-            links.register(0, old_target, Some(&name), false);
-            links.register(0, target, Some(&name), false);
-            links.register(1, retired_scope, None, true);
+            links.register(&mut tree, 0, old_source, Some(&retired_name), true, None);
+            links.register(&mut tree, 0, source, None, true, None);
+            links.register(&mut tree, 0, old_target, Some(&name), false, None);
+            links.register(&mut tree, 0, target, Some(&name), false, None);
+            links.register(&mut tree, 1, retired_scope, None, true, None);
             let mut changes = MountChanges::default();
-            links.finish(&tree, &mut changes);
+            links.finish(&mut tree, &mut changes);
             let mut probe = tree.removal_cursor();
             assert_eq!(links.resolve(&tree, source, Some(&"#label".into())), None);
             assert!(tree.remove_subtree(old_source));
@@ -473,10 +675,10 @@ mod tests {
                     Err(RemovalLagged)
                 ));
             }
-            links.queue_removals(&tree, &mut changes);
+            links.queue_removals(&mut tree, &mut changes);
             assert_eq!(links.members.len(), 2);
             assert_eq!(links.scopes.len(), 1);
-            assert_eq!(links.scopes[&0].sources, [source]);
+            assert_eq!(links.scopes[&0].sources, FxHashSet::from_iter([source]));
             assert_eq!(links.scopes[&0].targets.len(), 1);
             assert_eq!(links.scopes[&0].targets[&name].as_slice(), [target]);
             assert_eq!(
@@ -492,10 +694,10 @@ mod tests {
         let node = tree.spawn(NodeKind::Box, NodeStyle::default());
         let mut links = LinkIndex::default();
         let mut changes = MountChanges::default();
-        links.finish(&tree, &mut changes);
+        links.finish(&mut tree, &mut changes);
         assert!(tree.remove_subtree(node));
         links.begin_rebuild();
-        links.finish(&tree, &mut changes);
+        links.finish(&mut tree, &mut changes);
         assert!(
             tree.drain_removals(links.removals.as_mut().unwrap())
                 .unwrap()

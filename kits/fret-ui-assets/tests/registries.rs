@@ -3362,6 +3362,13 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
         ("copy", "position.copy"),
     ] {
         let button = keyed(&tester, node);
+        let bounds = tester.tree.visual_bounds(button).unwrap();
+        let point = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        tester.dispatch(PointerPhase::Move([8.0, 0.0]).at(PointerId::Mouse, point));
+        tester.pump(Duration::ZERO).unwrap();
         tester.click(&Finder::Key(node), true).unwrap();
         let output = tester.take_output();
         assert_trigger(&tester, &output.actions, button, action);
@@ -3430,7 +3437,8 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
 #[test]
 fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_id() {
     use fret_core::{
-        CommandDescriptor, behaviors::PlacementTarget, input::Modifiers, semantics::SemanticsFlags,
+        CommandDescriptor, PseudoState, behaviors::PlacementTarget, input::Modifiers,
+        semantics::SemanticsFlags,
     };
 
     let mut tester = mount_studio_component(
@@ -3574,8 +3582,16 @@ fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_i
         None,
         fret_core::ChangeSource::Keyboard
     ));
-    assert!(tester.tree.surface_layers(root).next().is_none());
+    assert!(
+        tester
+            .tree
+            .pseudo_state(panel)
+            .contains(PseudoState::EXITING)
+    );
     assert_eq!(tester.tree.focused(), Some(source));
+    assert!(tester.store.set(open, false.into()));
+    tester.pump(Duration::from_millis(150)).unwrap();
+    assert!(tester.tree.surface_layers(root).next().is_none());
 }
 
 #[test]

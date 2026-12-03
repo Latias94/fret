@@ -716,6 +716,43 @@ fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
 }
 
 #[test]
+fn candidate_confirmation_in_the_same_frame_does_not_submit_the_form() {
+    let source = LEDGER.replace("required=#true", "required=#false");
+    for (end, key) in [
+        (InputEvent::TextCommit("東京".into()), KeyCode::Enter),
+        (
+            InputEvent::ImePreedit {
+                text: "".into(),
+                selection_utf16: None,
+            },
+            KeyCode::Escape,
+        ),
+    ] {
+        let mut ui = Harness::new(&source, "LedgerPage");
+        ui.focus("origin-editor");
+        let device = ui.tree.active_input_device();
+        assert!(
+            ui.dispatch(InputEvent::ImePreedit {
+                text: "東京".into(),
+                selection_utf16: None,
+            })
+            .consumed
+        );
+        assert!(ui.dispatch(end).consumed);
+        let stroke = KeyStroke::logical(key, Default::default());
+        let response = ui.dispatch(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        assert!(response.ime_owned && response.consumed);
+        assert_eq!(ui.tree.active_input_device(), device);
+        assert!(ui.dispatch(InputEvent::KeyUp { stroke }).ime_owned);
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert_eq!(ui.tree.focused(), Some(ui.node("origin-editor")));
+    }
+}
+
+#[test]
 fn nested_write_rejection_displays_inline_without_retiring_draft_or_focus() {
     let mut ui = Harness::new(LEDGER, "LedgerPage");
     ui.focus("weight-editor");

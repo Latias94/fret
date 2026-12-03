@@ -69,6 +69,9 @@ impl UiTree {
                 self.invalidate_command_scope(root);
                 self.cancel_text_edits_in(root);
                 let keep = matches!(transition, Transition::NodeExiting(_)).then_some(root);
+                if keep.is_some() {
+                    self.mark_layer_retiring(root);
+                }
                 self.close_layers_in_except(root, keep);
                 self.recover_focus(root);
                 self.retire_node_input(root);

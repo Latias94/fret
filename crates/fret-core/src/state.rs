@@ -1,7 +1,7 @@
 use std::iter::successors;
 
 use bitflags::bitflags;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -67,6 +67,159 @@ pub struct AttrChannel(u32);
 impl AttrChannel {
     pub const DEFAULT: Self = Self(0);
     pub(crate) const PLACEMENT: Self = Self(1);
+    const VISUAL: Self = Self(2);
+}
+
+const VISUAL_STATES: [(P, &str); 8] = [
+    (P::HOVERED, "data-visual-hover"),
+    (P::FOCUS_WITHIN, "data-visual-focus-within"),
+    (P::FOCUS_VISIBLE_WITHIN, "data-visual-focus-visible-within"),
+    (P::SELECTED, "data-visual-selected"),
+    (P::OPEN, "data-visual-open"),
+    (P::INVALID, "data-visual-invalid"),
+    (P::DISABLED, "data-visual-disabled"),
+    (P::ACTIVE, "data-visual-active"),
+];
+
+#[derive(Debug, Default)]
+pub(crate) struct VisualLinks {
+    sources: FxHashMap<NodeId, SmallVec<[(NodeId, P); 1]>>,
+    targets: FxHashMap<NodeId, (NodeId, usize)>,
+    paused: FxHashMap<NodeId, FxHashSet<NodeId>>,
+}
+
+impl UiTree {
+    /// Copies selected source states to the target's `data-visual-*` selector attributes.
+    /// Each target has one source. Interaction and semantic state stay with the source.
+    pub fn bind_visual_state(&mut self, source: NodeId, target: NodeId, states: P) {
+        if source == target || !self.links.contains_key(source) || !self.links.contains_key(target)
+        {
+            return;
+        }
+        let states = states
+            & VISUAL_STATES
+                .into_iter()
+                .fold(P::empty(), |mask, (bit, _)| mask | bit);
+        if let Some(&(previous, index)) = self.visual_links.targets.get(&target)
+            && previous == source
+            && self.visual_links.sources[&source][index].1 == states
+        {
+            return;
+        }
+        self.unbind_visual_state(target);
+        if states.is_empty() {
+            return;
+        }
+        let targets = self.visual_links.sources.entry(source).or_default();
+        self.visual_links
+            .targets
+            .insert(target, (source, targets.len()));
+        targets.push((target, states));
+        self.project_visual_states(target, states, self.pseudo_state(source));
+    }
+
+    /// Releases the target's visual link and the attributes it owns.
+    pub fn unbind_visual_state(&mut self, target: NodeId) {
+        if self.detach_visual_state(target) {
+            self.refresh_visual_state(target);
+        }
+    }
+
+    fn detach_visual_state(&mut self, target: NodeId) -> bool {
+        let Some((source, index)) = self.visual_links.targets.remove(&target) else {
+            return false;
+        };
+        let targets = self
+            .visual_links
+            .sources
+            .get_mut(&source)
+            .expect("linked source");
+        targets.swap_remove(index);
+        if let Some(&(moved, _)) = targets.get(index) {
+            self.visual_links
+                .targets
+                .get_mut(&moved)
+                .expect("linked target")
+                .1 = index;
+        }
+        if targets.is_empty() {
+            self.visual_links.sources.remove(&source);
+        }
+        true
+    }
+
+    pub(crate) fn remove_visual_links(&mut self, id: NodeId) {
+        self.detach_visual_state(id);
+        self.visual_links.paused.remove(&id);
+        if let Some(targets) = self.visual_links.sources.remove(&id) {
+            for (target, _) in targets {
+                self.visual_links.targets.remove(&target);
+                self.refresh_visual_state(target);
+            }
+        }
+    }
+
+    pub(crate) fn resume_visual_subtree(&mut self, root: NodeId) {
+        if let Some(targets) = self.visual_links.paused.remove(&root) {
+            for target in targets {
+                self.refresh_visual_state(target);
+            }
+        }
+    }
+
+    fn defer_visual_state(&mut self, target: NodeId) -> bool {
+        if self.visual_links.paused.is_empty() {
+            return false;
+        }
+        let root = successors(Some(target), |&node| self.parent(node))
+            .find(|node| self.visual_links.paused.contains_key(node));
+        if let Some(pending) = root.and_then(|root| self.visual_links.paused.get_mut(&root)) {
+            pending.insert(target);
+            return true;
+        }
+        false
+    }
+
+    fn refresh_visual_state(&mut self, target: NodeId) {
+        if self.kind(target).is_none() || self.defer_visual_state(target) {
+            return;
+        }
+        self.clear_state_attr_channel(target, AttrChannel::VISUAL);
+        if let Some(&(source, index)) = self.visual_links.targets.get(&target) {
+            let (_, states) = self.visual_links.sources[&source][index];
+            self.project_visual_states(target, states, self.pseudo_state(source));
+        }
+    }
+
+    fn update_visual_targets(&mut self, source: NodeId, changed: P, state: P) {
+        let count = self
+            .visual_links
+            .sources
+            .get(&source)
+            .map_or(0, SmallVec::len);
+        for index in 0..count {
+            let (target, states) = self.visual_links.sources[&source][index];
+            if changed.intersects(states) {
+                self.project_visual_states(target, changed & states, state);
+            }
+        }
+    }
+
+    fn project_visual_states(&mut self, target: NodeId, mask: P, state: P) {
+        if self.defer_visual_state(target) {
+            return;
+        }
+        for (bit, name) in VISUAL_STATES {
+            if mask.contains(bit) {
+                self.set_state_attr(
+                    target,
+                    AttrChannel::VISUAL,
+                    name,
+                    state.contains(bit).then_some("true"),
+                );
+            }
+        }
+    }
 }
 
 pub(crate) type StateAttrs = SmallVec<[(AttrKeyId, AttrValId, AttrChannel); 4]>;
@@ -105,7 +258,7 @@ impl UiTree {
     pub fn intern_state_attr_channel(&mut self, name: &str) -> AttrChannel {
         let channels = &mut self.state_attr_names.channels;
         channels.get(name).copied().unwrap_or_else(|| {
-            let id = AttrChannel(channels.len() as u32 + 2);
+            let id = AttrChannel(channels.len() as u32 + 3);
             channels.insert(name.into(), id);
             id
         })
@@ -283,6 +436,12 @@ const FROM_SOURCES: P = INHERITED
 const SEMANTIC: P = FROM_SOURCES.union(P::FOCUSED).union(P::EXITING);
 
 impl UiTree {
+    /// Whether the node is retained inside a paint-only exit.
+    pub fn is_exiting_subtree(&self, id: NodeId) -> bool {
+        successors(Some(id), |&node| self.parent(node))
+            .any(|node| self.pseudo_state(node).contains(P::EXITING))
+    }
+
     /// Tracks changes to the state bits used by an authored selector on this node.
     pub fn watch_pseudo(&mut self, id: NodeId, states: PseudoState) {
         if states.is_empty() {
@@ -436,9 +595,17 @@ impl UiTree {
         } else {
             self.pseudo.insert(id, state);
         }
+        if changed.contains(P::EXITING) {
+            if state.contains(P::EXITING) {
+                self.visual_links.paused.entry(id).or_default();
+            } else {
+                self.resume_visual_subtree(id);
+            }
+        }
         if changed.intersects(P::ENDING | P::EXITING) && self.layers.contains(id) {
             self.project_layer_open(id);
         }
+        self.update_visual_targets(id, changed, state);
         self.pseudo_dirty.insert(id);
         let (source, seat) = self.cue_origin();
         if let Some(watch) = self.pseudo_watches.get_mut(id)

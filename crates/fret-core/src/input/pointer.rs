@@ -2,16 +2,42 @@ use crate::EventKind;
 
 use super::{
     ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, CueTrigger, GestureSlop,
-    HoverTracking, InputFilters, InputPath, InputResponse, PointerButton, PointerCapture,
-    PointerId, PointerInput, PointerLockCursor, PointerPhase, ScrollPhase, capture::TouchScroll,
-    take_by,
+    HoverTracking, InputEvent, InputFilters, InputOrigin, InputPath, InputResponse, PointerButton,
+    PointerCapture, PointerId, PointerInput, PointerLockCursor, PointerPhase, Press, ScrollPhase,
+    capture::TouchScroll, take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
-    behaviors::{DismissReason, FocusCause, Interaction, LayerKind},
+    behaviors::{DismissReason, FocusCause, Interaction, Layer, OutsidePressPolicy},
     layout::scroll::WheelRoute,
     tree::accessors,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OutsidePress {
+    pointer: PointerId,
+    button: PointerButton,
+    surface: NodeId,
+    root: NodeId,
+    generation: u64,
+    blocked: bool,
+    through: Option<(NodeId, u64, Press)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EmulatedPress {
+    key: (PointerId, PointerButton),
+    suppressed: bool,
+}
+
+fn emulated_motion_suppressed(held: &[EmulatedPress], id: PointerId, recent: bool) -> bool {
+    let mut matching = held.iter().filter(|press| press.key.0 == id).peekable();
+    if matching.peek().is_none() {
+        recent
+    } else {
+        matching.all(|press| press.suppressed)
+    }
+}
 
 fn wheel_delta(phase: PointerPhase) -> Option<[f32; 2]> {
     use PointerPhase::{TrackpadScroll, Wheel};
@@ -28,6 +54,92 @@ fn wheel_delta(phase: PointerPhase) -> Option<[f32; 2]> {
 }
 
 impl UiTree {
+    /// Reports whether pointer dispatch should handle an outside wheel dismissal
+    /// before a controller handles the wheel itself.
+    pub fn wheel_dismissal_pending(
+        &self,
+        root: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+        filter: Option<&super::HitFilter<'_>>,
+    ) -> bool {
+        if !self
+            .dismissal_layers(root)
+            .any(|layer| layer.dismiss_on_wheel)
+            || self.capture(pointer).is_some_and(|capture| {
+                capture.press.is_none()
+                    && !matches!(capture.touch_scroll, Some(TouchScroll::Pending { .. }))
+            })
+        {
+            return false;
+        }
+        let (hit, shield) = self.layer_hit::<false>(root, point, filter);
+        let hit =
+            hit.or_else(|| shield.and_then(|menu| self.hit_below_menu(root, menu, point, filter)));
+        self.outside_dismissal_layer(root, hit, point, true)
+            .is_some()
+    }
+
+    pub(super) fn clear_outside_press(
+        &mut self,
+        surface: NodeId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) {
+        self.input.outside_presses.retain(|press| {
+            (press.surface, press.pointer, press.button) != (surface, pointer, button)
+        });
+    }
+
+    pub(super) fn suppress_emulated_input(
+        &mut self,
+        event: &InputEvent,
+        origin: InputOrigin,
+    ) -> bool {
+        const TOUCH_COOLDOWN_SECONDS: f64 = 0.4;
+        let pointer = event.pointer();
+        let id = pointer.map(|sample| sample.id).or(match *event {
+            InputEvent::PointerCancel { id } | InputEvent::PointerLeave { id } => Some(id),
+            _ => None,
+        });
+        let Some(id) = id else {
+            return false;
+        };
+        let now = self.input_time();
+        if origin == InputOrigin::Real && matches!(id, PointerId::Touch(_)) {
+            self.input.last_real_touch = Some(now);
+        }
+        if origin != InputOrigin::TouchEmulated {
+            return false;
+        }
+        let recent = self
+            .input
+            .last_real_touch
+            .is_some_and(|last| now - last <= TOUCH_COOLDOWN_SECONDS);
+        let held = &mut self.input.emulated_buttons;
+        match pointer.map(|sample| sample.phase) {
+            Some(PointerPhase::Down(button)) => {
+                let key = (id, button);
+                if let Some(press) = held.iter().find(|press| press.key == key) {
+                    return press.suppressed;
+                }
+                held.push(EmulatedPress {
+                    key,
+                    suppressed: recent,
+                });
+                recent
+            }
+            Some(PointerPhase::Up(button)) => take_by(held, |press| press.key == (id, button))
+                .map_or(recent, |press| press.suppressed),
+            None if matches!(event, InputEvent::PointerCancel { .. }) => {
+                let suppressed = emulated_motion_suppressed(held, id, recent);
+                held.retain(|press| press.key.0 != id);
+                suppressed
+            }
+            _ => emulated_motion_suppressed(held, id, recent),
+        }
+    }
+
     /// Redirects primary pointer focus from `node` and its routed descendants to `owner`.
     /// Hit testing, capture, and activation retain their original targets. A delegated
     /// pointer press does not place a text caret in the owner. Pass `None` to clear it.
@@ -308,6 +420,9 @@ impl UiTree {
         }
     }
     pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
+        self.input
+            .outside_presses
+            .retain(|press| press.pointer != id);
         let drag = self.pointer_drag(id).is_some() && self.cancel_drag();
         let target = self.set_capture(id, None).map(|c| {
             self.retire_button(id, c.spec.button);
@@ -339,6 +454,9 @@ impl UiTree {
         released
     }
     pub(crate) fn clear_pointers(&mut self, root: NodeId, escape: bool) -> bool {
+        self.input
+            .outside_presses
+            .retain(|press| press.surface != root);
         let captures: smallvec::SmallVec<[_; 4]> = self
             .input
             .captures
@@ -493,7 +611,14 @@ impl UiTree {
         if matches!(phase, Down(button) if button != PointerButton::Primary) {
             self.break_click_sequence_in(root);
         }
-        if self.track_button(root, id, phase) {
+        let outside_press = match phase {
+            Down(button) | Up(button) => take_by(&mut self.input.outside_presses, |press| {
+                press.pointer == id && press.button == button
+            }),
+            _ => None,
+        };
+        let suppressed = self.track_button(root, id, phase);
+        if suppressed && outside_press.is_none() {
             return InputResponse::routed(None, true);
         }
         if matches!(phase, Down(PointerButton::Secondary))
@@ -592,66 +717,102 @@ impl UiTree {
             hit = Some(safe);
         }
         let wheel_event = matches!(phase, Wheel(..) | TrackpadScroll(..));
-        let modal = self.active_modal(root);
-        let modal_backdrop = hit.is_none() && modal.is_some_and(|layer| Some(layer.root) == shield);
-        let menu_shield = shield
-            .and_then(|id| self.layers.layer(id))
-            .filter(|layer| hit.is_none() && layer.kind == LayerKind::Menu);
-        if !modal_backdrop
-            && let Some(layer) = menu_shield
-                .or_else(|| self.top_dismissal_layer(root, DismissReason::Backdrop))
-                .filter(|layer| layer.dismiss_on_backdrop && layer.kind != LayerKind::Modal)
-            && (if layer.managed_dismissal {
-                matches!(phase, Down(PointerButton::Primary))
-            } else {
-                matches!(phase, Down(_)) || wheel_event && modal.is_none()
-            })
-            && capture.is_none()
-            && hit.is_none_or(|hit| {
-                !(self.layer_contains_hit(layer, hit)
-                    || layer.managed_dismissal
-                        && layer.kind == LayerKind::Popover
-                        && layer
-                            .anchor
-                            .is_some_and(|anchor| self.is_within(hit, anchor)))
-            })
+        let underlay = if hit.is_none()
+            && (outside_press.is_some()
+                || capture.is_none() && (wheel_event || matches!(phase, Down(_))))
         {
-            let was_shielded = shield.is_some();
-            self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
-            if layer.managed_dismissal
-                && let Down(button) = phase
+            shield.and_then(|menu| self.hit_below_menu(root, menu, point, filters.hit))
+        } else {
+            None
+        };
+        let dismissal_hit = hit.or(underlay);
+        let mut through_press = None;
+        if let Up(_) = phase
+            && let Some(press) = outside_press
+        {
+            if press.surface == root
+                && self.layer_open_generation(press.root) == Some(press.generation)
+                && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
+                && layer.root == press.root
+                && self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY)
             {
-                self.break_click_sequence_in(root);
-                self.suppress(id, button);
+                (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
+                through_press = press.through.and_then(|(target, identity, press)| {
+                    (self.semantics_id(target) == identity
+                        && self.can_interact_in(root, target, Interaction::Pointer))
+                    .then_some(press)
+                });
+            }
+            if press.blocked || suppressed {
                 return InputResponse::routed(None, true);
             }
-            (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
-            if let Down(button) = phase {
-                self.break_click_sequence_in(root);
-                if !layer.click_through_dismiss || modal.is_some() && hit.is_none() {
+        } else if let Down(button) = phase
+            && capture.is_none()
+            && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
+            && (button == PointerButton::Primary
+                || layer.kind != crate::behaviors::LayerKind::Modal
+                    && !layer.needs_dismiss_receipt())
+            && (!matches!(id, PointerId::Touch(_))
+                || !self.input.buttons.iter().any(|press| {
+                    press.surface == Some(root)
+                        && press.key.0 != id
+                        && matches!(press.key.0, PointerId::Touch(_))
+                }))
+        {
+            let intentional = layer.outside_press == OutsidePressPolicy::Intentional
+                && !matches!(id, PointerId::Touch(_));
+            self.break_click_sequence_in(root);
+            if intentional {
+                let blocked = Self::blocks_outside_press(layer, dismissal_hit, shield);
+                if let Some(generation) = self.layer_open_generation(layer.root) {
+                    let through = underlay
+                        .filter(|_| !blocked && button == PointerButton::Primary)
+                        .map(|target| {
+                            self.route(root, target, path);
+                            self.stop_pointer_bubble(path);
+                            let owner = self.activation_owner(path).unwrap_or(target);
+                            (
+                                target,
+                                self.semantics_id(target),
+                                self.new_press(root, id, owner, point),
+                            )
+                        });
+                    self.input.outside_presses.push(OutsidePress {
+                        pointer: id,
+                        button,
+                        surface: root,
+                        root: layer.root,
+                        generation,
+                        blocked,
+                        through,
+                    });
+                    if underlay.is_some() && !blocked {
+                        return InputResponse::routed(underlay, true);
+                    }
+                }
+                if blocked {
                     self.suppress(id, button);
                     return InputResponse::routed(None, true);
                 }
-            } else if was_shielded {
-                return InputResponse::routed(None, true);
+            } else {
+                self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
+                (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
+                if Self::blocks_outside_press(layer, hit, shield) {
+                    self.suppress(id, button);
+                    return InputResponse::routed(None, true);
+                }
             }
-        }
-        if capture.is_none()
-            && hit.is_none()
-            && let Some(shield) = shield
+        } else if wheel_event
+            && capture.is_none()
+            && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
         {
+            self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
+            (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
+        }
+        if capture.is_none() && hit.is_none() && shield.is_some() {
             if let Down(button) = phase {
                 self.break_click_sequence_in(root);
                 self.suppress(id, button);
-                if let Some(modal) = modal.filter(|layer| layer.root == shield)
-                    && button == PointerButton::Primary
-                    && modal.dismiss_on_backdrop
-                    && self
-                        .visual_bounds(modal.root)
-                        .is_none_or(|bounds| !bounds.contains(point[0], point[1]))
-                {
-                    self.dismiss_layer(modal, DismissReason::Backdrop, source, SeatId::PRIMARY);
-                }
             }
             return InputResponse::routed(None, true);
         }
@@ -668,7 +829,8 @@ impl UiTree {
         }
         let press = releases
             .then(|| self.set_capture(id, None).and_then(|capture| capture.press))
-            .flatten();
+            .flatten()
+            .or(through_press);
         let touch = matches!(id, PointerId::Touch(_));
         let accepted_candidate = filters.hover == HoverTracking::Candidate && response.consumed;
         if accepted_candidate && !track_position {
@@ -919,6 +1081,12 @@ impl UiTree {
         response
     }
 
+    fn blocks_outside_press(layer: Layer, hit: Option<NodeId>, shield: Option<NodeId>) -> bool {
+        layer.needs_dismiss_receipt()
+            || !layer.click_through_dismiss
+            || hit.is_none() && shield.is_some()
+    }
+
     fn route_wheel(
         &mut self,
         root: NodeId,
@@ -1041,6 +1209,7 @@ impl UiTree {
                     self.switch_device(SeatId::PRIMARY, id.device());
                 }
             }
+            Move(_) if matches!(id, PointerId::Touch(_)) => {}
             Move(delta)
                 if id.device() != self.active_input_device()
                     || delta

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use fret_core::{
     ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, UiAction, UiTree,
+    input::CompletionStamps,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -62,6 +63,13 @@ pub(crate) struct RegisteredEvents {
     pub mount: MountToken,
     program: Arc<CompiledModule>,
     handlers: Vec<(u64, Handler)>,
+    retired_epoch: Option<u64>,
+}
+
+impl RegisteredEvents {
+    pub(super) fn retain_for_completion(&mut self, epoch: u64) {
+        self.retired_epoch = Some(epoch);
+    }
 }
 
 type ActionInterceptor<'a> = dyn FnMut(&UiTree, &DataStore, &UiAction) -> bool + 'a;
@@ -108,6 +116,7 @@ impl DataStore {
                 mount,
                 program: program.clone(),
                 handlers,
+                retired_epoch: None,
             },
         );
     }
@@ -115,6 +124,25 @@ impl DataStore {
     pub(super) fn retire_node_events(&mut self, tree: &mut UiTree, node: NodeId) {
         if self.events.remove(&(tree.id(), node)).is_some() {
             tree.set_authored_event_handlers(node, &[], Default::default());
+        }
+    }
+
+    pub(super) fn retain_exit_handlers(
+        &mut self,
+        tree: &mut UiTree,
+        node: NodeId,
+        lifetime: &Arc<()>,
+    ) {
+        if let Some(routes) = self.events.get_mut(&(tree.id(), node)) {
+            routes
+                .handlers
+                .retain(|(_, handler)| is_exit_completion(&handler.event));
+            let ids: SmallVec<[_; 2]> = routes
+                .handlers
+                .iter()
+                .map(|(id, handler)| (handler.event.clone(), *id))
+                .collect();
+            tree.set_authored_event_handlers(node, &ids, Arc::downgrade(lifetime));
         }
     }
 
@@ -158,7 +186,7 @@ impl DataStore {
             self.reap_dropped_mounts();
         }
         let mut forwarded = Vec::new();
-        tree.resolve_action_queue(|tree, actions| {
+        tree.resolve_action_queue(|tree, actions, stamps| {
             let mut deliver = |store: &mut Self, action, before_event| {
                 if let Some(intercept) = &mut intercept {
                     if intercept(tree, store, &action) {
@@ -173,23 +201,46 @@ impl DataStore {
                     Some(action)
                 }
             };
-            let mut ordinary = actions.into_iter();
-            let mut output = Vec::with_capacity(ordinary.len());
-            let mut consumed = 0;
+            let mut output = Vec::with_capacity(actions.len());
+            let mut output_stamps = CompletionStamps::new();
+            let mut append = |action: UiAction, stamp| {
+                if let Some((node, epoch)) = stamp {
+                    output_stamps.push((output.len(), node, epoch));
+                }
+                output.push(action);
+            };
+            let mut stamps = stamps.into_iter().peekable();
+            let mut ordinary = actions.into_iter().enumerate().map(|(index, action)| {
+                let stamp = stamps.next_if(|(offset, _, _)| *offset == index)
+                    .map(|(_, node, epoch)| (node, epoch));
+                (index, action, stamp)
+            }).peekable();
+            let mut retired = SmallVec::<[_; 2]>::new();
             for (offset, event) in events {
-                for action in ordinary.by_ref().take(offset.saturating_sub(consumed)) {
-                    consumed += 1;
-                    output.extend(deliver(self, action, true));
+                while let Some((_, action, stamp)) = ordinary.next_if(|(index, _, _)| *index < offset) {
+                    if let Some(action) = deliver(self, action, true) {
+                        append(action, stamp);
+                    }
                 }
                 let key = (tree.id(), event.source);
-                if tree.kind(event.source).is_none() || tree.semantics_id(event.source) != event.entity { continue; }
                 let Some(routes) = self.events.remove(&key) else { continue; };
-                if let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
+                let live = tree.kind(event.source).is_some() && tree.semantics_id(event.source) == event.entity;
+                let current = match event.transition_epoch {
+                    Some(epoch) if routes.retired_epoch == Some(epoch) => {
+                        retired.push(key);
+                        true
+                    }
+                    Some(epoch) => live && tree.transition_epoch(event.source) == Some(epoch),
+                    None => live,
+                };
+                if current && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
                     for block in &handler.blocks {
                         let checkpoint = self.action_interner().checkpoint();
                         if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, block, &event, &mut confirm) {
                             self.publish_staged_writes(prepared.locals);
-                            output.extend(prepared.actions.into_iter().filter_map(|action| deliver(self, action, false)));
+                            for action in prepared.actions.into_iter().filter_map(|action| deliver(self, action, false)) {
+                                append(action, event.transition_epoch.map(|epoch| (event.source, epoch)));
+                            }
                         } else {
                             self.action_interner_mut().rollback(checkpoint);
                         }
@@ -197,14 +248,26 @@ impl DataStore {
                 }
                 self.events.insert(key, routes);
             }
-            output.extend(ordinary.filter_map(|action| deliver(self, action, false)));
-            if drain {
-                return std::mem::replace(&mut forwarded, output);
+            for (_, action, stamp) in ordinary {
+                if let Some(action) = deliver(self, action, false) {
+                    append(action, stamp);
+                }
             }
-            output
+            for key in retired {
+                self.events.remove(&key);
+            }
+            if drain {
+                forwarded = output;
+                return (Vec::new(), CompletionStamps::new());
+            }
+            (output, output_stamps)
         });
         forwarded
     }
+}
+
+pub(super) fn is_exit_completion(event: &EventKind) -> bool {
+    matches!(event, EventKind::AnimationEnd | EventKind::TransitionEnd)
 }
 
 struct Prepared {

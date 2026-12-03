@@ -54,7 +54,7 @@ use crate::{
 };
 
 mod edits;
-pub use edits::AuthoredEvent;
+pub use edits::{AuthoredEvent, CompletionStamps};
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
@@ -178,6 +178,10 @@ records! {
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
     pub enum PointerId { Mouse, Touch(u64), Pen(u64), Ray(u32), }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum InputOrigin { #[default] Real, TouchEmulated, Programmatic }
+    #[derive(Clone, PartialEq)]
+    pub struct InputSample { pub event: InputEvent, pub origin: InputOrigin }
     #[derive(Clone, PartialEq, Copy, Eq, Hash)]
     pub enum PointerButton { Primary, Secondary, Middle, Other(u16), }
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
@@ -193,6 +197,7 @@ records! {
         pub consumed: bool,
         /// A focused editor received the key and can accept its native text as a follow-up event.
         pub accepts_text: bool,
+        pub ime_owned: bool, pub suppressed: bool,
         pub target: Option<NodeId>, pub viewport_hit: Option<(NodeId, [f32; 2])>,
         pub pointer_lock: Option<bool>,
         /// An opted-in editor requested paste from the host's primary selection.
@@ -306,13 +311,11 @@ impl PointerId {
     accessors! {
         pub(crate) fn device(self) -> ActiveInputDevice = match self {
             Self::Mouse => ActiveInputDevice::Mouse,
-            Self::Touch(_) | Self::Pen(_) => ActiveInputDevice::Touch,
+            Self::Touch(_) => ActiveInputDevice::Touch,
+            Self::Pen(_) => ActiveInputDevice::Pen,
             Self::Ray(_) => ActiveInputDevice::Ray3D,
         };
-        pub fn source(self) -> ChangeSource = match self {
-            Self::Pen(_) => ChangeSource::Pen,
-            _ => self.device().source(),
-        };
+        pub fn source(self) -> ChangeSource = self.device().source();
     }
 }
 
@@ -416,6 +419,7 @@ macro_rules! devices {
 devices! {
     #[default] Mouse: "mouse",
     Touch: "touch",
+    Pen: "pen",
     Keyboard: "keyboard",
     Gamepad: "gamepad",
     Ray3D: "ray3d",
@@ -456,6 +460,13 @@ macro_rules! input_events {
             }
         }
         impl InputEvent {
+            pub fn pointer_id(&self) -> Option<PointerId> {
+                self.pointer().map(|pointer| pointer.id).or_else(|| match *self {
+                    Self::PointerLeave { id } | Self::PointerCancel { id } => Some(id),
+                    _ => None,
+                })
+            }
+
             fn pointer(&self) -> Option<PointerInput> {
                 Some(match *self {
                     $(Self::$event { id, point, $($arg),+ } => PointerInput { id, point, phase: PointerPhase::$phase($($arg),+) },)*
@@ -624,6 +635,7 @@ records! {
         gesture_slop: GestureSlop,
         gestures: gestures::GestureClock,
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
+        outside_presses: SmallVec<[pointer::OutsidePress; 2]>,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         control_pointer_focus: SparseSecondaryMap<NodeId, NodeId>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
@@ -640,6 +652,8 @@ records! {
         keyboard_platform: Option<ShortcutPlatform>,
         gamepads: gamepad::Gamepads,
         dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
+        ime: keyboard::ImeOwnership,
+        last_real_touch: Option<f64>, emulated_buttons: SmallVec<[pointer::EmulatedPress; 2]>,
         context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
@@ -652,6 +666,21 @@ struct ContextMenuOpening {
     identity: u64,
     point: [f32; 2],
     context: Option<Arc<CommandContext>>,
+}
+
+impl From<InputEvent> for InputSample {
+    fn from(event: InputEvent) -> Self {
+        event.with_origin(InputOrigin::Real)
+    }
+}
+
+impl InputEvent {
+    pub fn with_origin(self, origin: InputOrigin) -> InputSample {
+        InputSample {
+            event: self,
+            origin,
+        }
+    }
 }
 
 impl InputResponse {
@@ -755,10 +784,11 @@ impl UiTree {
         };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = {
             self.flush_drag_events();
+            self.clear_completion_stamps();
             self.input.actions.drain(..)
         };
-        pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () =
-            self.input.handlers.retain_actions(&mut self.input.actions, keep);
+        pub fn retain_actions(&mut self, mut keep: impl FnMut(&UiAction) -> bool) -> () =
+            self.input.handlers.retain_actions(&mut self.input.actions, |action, _| keep(action));
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
         pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.handlers.pending.is_empty()
             || !self.input.cues.is_empty() || self.has_dismiss_attempts() || self.has_pending_drag_events();
@@ -1076,7 +1106,7 @@ impl UiTree {
             self.input.activity = crate::tree::next_identity();
             self.input.mouse_drift = [0.0; 2];
         }
-        if self.set_seat_device(seat, device) && seat == SeatId::PRIMARY && device.focus_visible() {
+        if self.set_seat_device(seat, device) && seat == SeatId::PRIMARY {
             self.clear_pointer_hovers();
         }
     }
@@ -1129,13 +1159,30 @@ impl UiTree {
     pub fn dispatch(
         &mut self,
         root: NodeId,
-        event: InputEvent,
+        event: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        self.dispatch_input(root, event, options, HoverTracking::Surface)
+        self.dispatch_input(root, event.into(), options, HoverTracking::Surface)
+    }
+
+    pub(crate) fn end_input_frame(&mut self) {
+        self.input.ime.next_frame();
     }
 
     fn dispatch_input(
+        &mut self,
+        root: NodeId,
+        sample: InputSample,
+        options: DispatchOptions<'_>,
+        hover: HoverTracking,
+    ) -> InputResponse {
+        if self.suppress_emulated_input(&sample.event, sample.origin) {
+            return suppressed_input();
+        }
+        self.dispatch_classified_input(root, sample.event, options, hover)
+    }
+
+    fn dispatch_classified_input(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -1251,7 +1298,7 @@ impl UiTree {
         } else {
             self.reconcile_active_pointer_hover();
         }
-        if cancel_tooltip {
+        if cancel_tooltip && !response.ime_owned {
             let new_focus = self
                 .focused_for_seat(seat)
                 .filter(|&id| keyboard && Some(id) != previous_focus);
@@ -1266,6 +1313,14 @@ impl UiTree {
             response.pointer_lock = self.take_pointer_lock_request();
         }
         response
+    }
+}
+
+fn suppressed_input() -> InputResponse {
+    InputResponse {
+        consumed: true,
+        suppressed: true,
+        ..InputResponse::default()
     }
 }
 

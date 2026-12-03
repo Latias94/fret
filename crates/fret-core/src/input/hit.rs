@@ -20,6 +20,28 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, Option<NodeId>) {
+        self.layer_hit_with_menu_filter::<INSPECT>(root, point, filter, None)
+    }
+
+    pub(super) fn hit_below_menu(
+        &self,
+        root: NodeId,
+        shield: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+    ) -> Option<NodeId> {
+        let menu_group = self.layers().menu_group(shield)?;
+        self.layer_hit_with_menu_filter::<false>(root, point, filter, Some(menu_group))
+            .0
+    }
+
+    fn layer_hit_with_menu_filter<const INSPECT: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+        skipped_menu: Option<NodeId>,
+    ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
             || self.surface_mapping(root).is_some_and(|mapping| {
                 mapping.has_letterbox() && !mapping.contains_logical_point(point)
@@ -32,7 +54,11 @@ impl UiTree {
         let scope = if INSPECT {
             None
         } else {
-            self.pointer_scope(root)
+            self.pointer_scope(root).filter(|&scope| {
+                skipped_menu.is_none_or(|menu| {
+                    self.layers().menu_group(self.routed_root(scope)) != Some(menu)
+                })
+            })
         };
         let hit = |id| self.hit_branch_in::<INSPECT>(id, point, filter, scope);
         let modal = if INSPECT {
@@ -46,6 +72,8 @@ impl UiTree {
             if !INSPECT
                 && (!layer.occlude
                     || !self.eligibility(layer.root).is_focus_eligible()
+                    || skipped_menu
+                        .is_some_and(|menu| self.layers().menu_group(layer.root) == Some(menu))
                     || menu_group
                         .is_some_and(|group| self.layers().menu_group(layer.root) != Some(group)))
             {

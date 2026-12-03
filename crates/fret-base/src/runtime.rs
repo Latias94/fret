@@ -282,13 +282,34 @@ impl BaseRuntime {
         self.check_owner(tree, store)?;
         self.sync_tabs_mount(mount, store);
         loop {
-            let retired = match mount.flush(tree, store) {
-                Ok(_) => None,
-                Err(error) => Some(retire_missing_mount(tree, store, mount).ok_or(error)?),
-            };
+            let retired =
+                match mount.flush_with_presence(tree, store, |tree, store, mount, nodes| {
+                    for &node in nodes {
+                        let Some(id) = self.control(node) else {
+                            continue;
+                        };
+                        let control = &self.controls[id];
+                        if matches!(control.behavior, Behavior::Layers(_) | Behavior::Menus(_))
+                            && mount
+                                .active_prop(store, node, "open")
+                                .and_then(|value| value.as_bool())
+                                == Some(false)
+                            && control
+                                .part(registry::CONTENT)
+                                .is_some_and(|content| tree.layers().contains(content))
+                        {
+                            self.sync_port(tree, store, mount, id);
+                            self.project(tree, id);
+                        }
+                    }
+                }) {
+                    Ok(_) => None,
+                    Err(error) => Some(retire_missing_mount(tree, store, mount).ok_or(error)?),
+                };
             let was_retired = retired.is_some();
             let delta = retired.unwrap_or_else(|| mount.take_delta(store));
             self.reconcile(tree, store, mount, &delta);
+            self.settle_logical_focus(tree);
             if delta != MountDelta::default() {
                 receive(tree, store, mount, &delta);
             }
@@ -308,6 +329,27 @@ impl BaseRuntime {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn settle_logical_focus(&mut self, tree: &mut UiTree) {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return;
+        }
+        for request in tree.take_logical_focus_restores(|owner| {
+            self.control(owner).is_some() || self.part_owner(owner).is_some()
+        }) {
+            if !request.is_current(tree) {
+                continue;
+            }
+            let Some((id, _)) = self.target(tree, request.owner) else {
+                continue;
+            };
+            if self.tree_view(id).is_some() {
+                self.restore_tree_item(tree, id, request);
+            } else if self.collection(id).is_some() {
+                self.restore_collection_item(tree, id, request);
+            }
+        }
     }
 
     fn flush_tabs_mount(

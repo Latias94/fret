@@ -10,6 +10,7 @@ use fret_render::{Color, Rect};
 use super::super::{Coverage, Fixture};
 
 pub(crate) fn check(coverage: &mut Coverage) {
+    visual_parts(coverage);
     focus_scope(coverage);
     navigation(coverage);
     layers(coverage);
@@ -89,6 +90,24 @@ fn focus_scope(coverage: &mut Coverage) {
     assert_eq!(scene.tree.focused(), Some(opener), "return-focus");
 }
 
+fn visual_parts(coverage: &mut Coverage) {
+    coverage.general(&["visual-from"]);
+    let scene = Fixture::new(
+        r##"
+        template Main {
+            button id=source selected=#true
+            text "Decorative" id=target visual-from="#source selected"
+        }
+    "##,
+    );
+    assert_eq!(
+        scene
+            .tree
+            .state_attr(scene.find("target"), "data-visual-selected"),
+        Some("true")
+    );
+}
+
 fn navigation(coverage: &mut Coverage) {
     for (name, direction, (left, top)) in [
         ("nav-up", NavDirection::Up, (80, 120)),
@@ -157,6 +176,8 @@ fn layers(coverage: &mut Coverage) {
         "dismiss-on-escape": "#false" => dismiss_on_escape = false;
         "dismiss-on-backdrop": "#false" => dismiss_on_backdrop = false;
         "dismiss-on-blur": "#false" => dismiss_on_blur = false;
+        "dismiss-on-wheel": "#true" => dismiss_on_wheel = true;
+        "sloppy-outside-press": "#true" => outside_press = fret_core::behaviors::OutsidePressPolicy::Sloppy;
         "block-shortcuts": "#true" => block_shortcuts = true;
         "click-through-dismiss": "#true" => click_through_dismiss = true;
     );

@@ -281,8 +281,9 @@ impl Studio {
             .tree
             .surface_layers(ui.root)
             .rfind(|layer| {
-                successors(Some(layer.root), |&node| ui.tree.parent(node))
-                    .any(|node| node == self.menu_scope)
+                ui.tree.eligibility(layer.root).is_focus_eligible()
+                    && successors(Some(layer.root), |&node| ui.tree.parent(node))
+                        .any(|node| node == self.menu_scope)
             })
             .map(|layer| layer.root);
         let opening = panel

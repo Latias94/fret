@@ -5,8 +5,8 @@ use fret_base::{
     WriteOutcome,
 };
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
-    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -255,6 +255,39 @@ fn controlled_menus() -> Harness {
 }
 
 #[test]
+fn menu_store_close_freezes_payload_before_exit_motion() {
+    let source = SOURCE.replace(
+        "id=tools width",
+        "id=tools open=\"{tools_open}\" width",
+    ).replace(
+        "box id=tools_items part=content width=102 height=75 flex-direction=column {",
+        "box id=tools_items part=content width=102 height=75 flex-direction=column {\ntext id=title \"{caption}\"",
+    );
+    let mut ui = Harness::from_source(&source);
+    for (path, value) in [("tools_open", true.into()), ("caption", "Tools".into())] {
+        let key = ui.store.path(path);
+        assert!(ui.store.set(key, value));
+    }
+    ui.flush();
+    ui.layout();
+    let popup = ui.node("tools_items");
+    let title = ui.node("title");
+    assert!(ui.tree.layers().contains(popup));
+    ui.tree.set_exit_transition(popup, true);
+    for (path, value) in [("caption", "".into()), ("tools_open", false.into())] {
+        let key = ui.store.path(path);
+        assert!(ui.store.set(key, value));
+    }
+    ui.flush();
+    assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+    assert_eq!(
+        ui.tree.kind(title),
+        Some(&fret_core::NodeKind::Text("Tools".into()))
+    );
+    assert!(!ui.tree.eligibility(popup).is_focus_eligible());
+}
+
+#[test]
 fn bound_menu_radios_project_one_selection_per_group() {
     let source = SOURCE
         .replace(
@@ -376,6 +409,33 @@ fn controlled_menu_bar_completes_arrow_switches_after_the_close_receipt() {
             ui.tree.key(focused)
         );
     }
+}
+
+#[test]
+fn menu_bar_arrows_skip_exiting_popups() {
+    let mut ui = controlled_menus();
+    let root = ui.mount.root();
+    let tools = ui.node("tools_items");
+    let plants = ui.node("plants_items");
+    ui.tree.set_exit_transition(tools, true);
+    assert!(ui.activate("tools_tab"));
+    let opening = ui.open_request("tools", true);
+    ui.acknowledge(opening, true, 1);
+
+    let right = KeyCode::Arrow(NavDirection::Right);
+    assert!(ui.key(right.clone(), Modifiers::default()));
+    let closing = ui.open_request("tools", false);
+    ui.acknowledge(closing, false, 2);
+    assert_eq!(ui.tree.layer_surface(tools), Some(root));
+    assert!(ui.tree.pseudo_state(tools).contains(PseudoState::EXITING));
+    let opening = ui.open_request("plants", true);
+    ui.acknowledge(opening, true, 3);
+    assert_eq!(ui.tree.layer_surface(plants), Some(root));
+
+    assert!(ui.key(right, Modifiers::default()));
+    let closing = ui.open_request("plants", false);
+    ui.acknowledge(closing, false, 4);
+    ui.open_request("tools", true);
 }
 
 #[test]
@@ -907,6 +967,41 @@ fn sibling_menu_groups_switch_through_the_popup_shield() {
         id: PointerId::Mouse,
         point: [rect.x + 1.0, rect.y + rect.height / 2.0],
         delta: [100.0, 0.0],
+    });
+    assert_eq!(ui.value("tools"), &UiValue::Bool(false));
+    assert_eq!(ui.value("plants"), &UiValue::Bool(true));
+}
+
+#[test]
+fn menu_hover_switch_ignores_touch_slides_and_keyboard_jitter() {
+    let mut ui = Harness::new();
+    assert!(ui.activate("tools_tab"));
+    ui.layout();
+    let bounds = ui.tree.bounds(ui.node("plants_tab")).unwrap();
+    let point = [bounds.x + 10.0, bounds.y + bounds.height / 2.0];
+
+    ui.dispatch(InputEvent::PointerMove {
+        id: PointerId::Touch(1),
+        point,
+        delta: [80.0, 0.0],
+    });
+    assert_eq!(ui.value("tools"), &UiValue::Bool(true));
+    assert_eq!(ui.value("plants"), &UiValue::Bool(false));
+
+    ui.key(KeyCode::Arrow(NavDirection::Down), Modifiers::default());
+    assert_eq!(ui.tree.active_input_device(), ActiveInputDevice::Keyboard);
+    ui.dispatch(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point,
+        delta: [1.0, 0.0],
+    });
+    assert_eq!(ui.value("tools"), &UiValue::Bool(true));
+    assert_eq!(ui.value("plants"), &UiValue::Bool(false));
+
+    ui.dispatch(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point: [point[0] + 20.0, point[1]],
+        delta: [20.0, 0.0],
     });
     assert_eq!(ui.value("tools"), &UiValue::Bool(false));
     assert_eq!(ui.value("plants"), &UiValue::Bool(true));

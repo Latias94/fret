@@ -295,7 +295,7 @@ impl UiTree {
             position.hit = hit;
         }
         let target = hit.filter(|&hit| {
-            self.active_input_device() == id.device()
+            self.pointer_hover_eligible(id)
                 && (self.can_interact_in(root, hit, Interaction::Pointer)
                     || self.is_corridor_menu_anchor(root, id, hit))
         });
@@ -306,6 +306,20 @@ impl UiTree {
             self.stop_pointer_bubble(&mut path);
         }
         self.update_hover(id, path, point);
+    }
+
+    /// Returns whether this device may currently drive pointer hover and hover-driven controls.
+    pub fn pointer_hover_eligible(&self, id: PointerId) -> bool {
+        !matches!(id, PointerId::Touch(_)) && self.active_input_device() == id.device()
+    }
+
+    pub fn pointer_hovers(&self, id: PointerId, target: NodeId) -> bool {
+        self.pointer_hover_eligible(id)
+            && self
+                .input
+                .hovers
+                .iter()
+                .any(|(pointer, path)| *pointer == id && path.contains(&target))
     }
 
     pub(crate) fn hovered_trigger(
@@ -415,6 +429,7 @@ impl UiTree {
         let old = take_by(&mut self.input.hovers, |(pointer, _)| *pointer == id)
             .map_or_else(InputPath::new, |(_, path)| path);
         if old != path {
+            self.move_layer_activity(old.first().copied(), path.first().copied());
             self.tooltip_hover_changed();
             for &node in &old {
                 if !path.contains(&node)

@@ -237,6 +237,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
         self.advance(elapsed(input));
+        self.controls.settle_logical_focus(self.frame.tree);
         self.controls
             .sync_tree_view_layout(self.frame.tree, self.frame.store);
         let mut result = self.frame.finish(input, |input, tree, text| {

@@ -184,6 +184,7 @@ struct Entry {
 pub(crate) struct Deck {
     queue: VecDeque<Entry>,
     slots: SmallVec<[(NodeId, ToastId); 3]>,
+    exiting: SmallVec<[(NodeId, ToastId); 3]>,
     capacity: usize,
     visible_count: usize,
     peek_size: f32,
@@ -201,6 +202,7 @@ impl Default for Deck {
         Self {
             queue: VecDeque::new(),
             slots: SmallVec::new(),
+            exiting: SmallVec::new(),
             capacity: 32,
             visible_count: 3,
             peek_size: 8.0,
@@ -294,6 +296,28 @@ impl Deck {
     }
 
     fn sync_slots(&mut self, tree: &mut UiTree, root: NodeId, nodes: &[NodeId]) {
+        let mut recycled = SmallVec::<[NodeId; 3]>::new();
+        self.exiting.retain(|&mut (node, _)| {
+            if tree.animation_running(node) {
+                if nodes.contains(&node) {
+                    return true;
+                }
+                tree.cancel_exit(node);
+            } else {
+                tree.clear_completed_exit(node);
+            }
+            recycled.push(node);
+            false
+        });
+        for &(node, toast) in &self.slots {
+            if nodes.contains(&node)
+                && !self.queue.iter().any(|entry| entry.id == toast)
+                && tree.start_exit(node)
+            {
+                self.exiting.push((node, toast));
+                tree.set_touch_drag(node, false);
+            }
+        }
         let visible = self.visible_count.min(nodes.len());
         let assigned = |node| {
             self.queue
@@ -304,7 +328,7 @@ impl Deck {
         let mut available = nodes
             .iter()
             .copied()
-            .filter(|&node| !assigned(node))
+            .filter(|&node| !assigned(node) && !self.exiting.iter().any(|&(held, _)| held == node))
             .collect::<SmallVec<[_; 3]>>()
             .into_iter();
         for (index, entry) in self.queue.iter_mut().enumerate() {
@@ -320,12 +344,12 @@ impl Deck {
             .take(visible)
             .filter_map(|entry| Some((entry.node?, entry.id)))
             .collect();
-        let recycled: SmallVec<[_; 3]> = self
-            .slots
-            .iter()
-            .filter(|old| !next.contains(old))
-            .map(|&(node, _)| node)
-            .collect();
+        recycled.extend(
+            self.slots
+                .iter()
+                .filter(|old| !next.contains(old) && !self.exiting.contains(old))
+                .map(|&(node, _)| node),
+        );
         if !recycled.is_empty() {
             tree.reset_interactive_subtrees(recycled.iter().copied());
             for node in recycled {
@@ -406,6 +430,13 @@ impl Deck {
         }
         for binding in &control.parts {
             let node = binding.node;
+            if self
+                .exiting
+                .iter()
+                .any(|&(card, _)| within(tree, node, card))
+            {
+                continue;
+            }
             let part = binding.owner.part;
             let card = self.card(tree, node);
             let mut next = Projection::default();
@@ -483,14 +514,14 @@ impl Deck {
 
 #[derive(Debug)]
 pub(crate) enum Feedback {
-    Toast(Deck),
+    Toast(Box<Deck>),
     Meter(Meter),
 }
 
 impl Feedback {
     pub fn new(kind: ControlKind) -> Self {
         if kind == ControlKind::ToastViewport {
-            Self::Toast(Deck::default())
+            Self::Toast(Box::default())
         } else {
             Self::Meter(Meter::default())
         }
@@ -656,7 +687,7 @@ impl BaseRuntime {
         Some(id)
     }
 
-    /// Removes a queued or presented toast and promotes the next entry if a slot becomes free.
+    /// Removes a toast from the queue, retaining its painted slot until any exit completes.
     pub fn dismiss_toast(
         &mut self,
         tree: &mut UiTree,
@@ -720,6 +751,7 @@ impl BaseRuntime {
         let Feedback::Toast(deck) = feedback.as_mut() else {
             return;
         };
+        tree.set_outside_dismiss_exempt(root, true);
         let mut nodes: SmallVec<[_; 3]> = control
             .parts
             .iter()
@@ -729,7 +761,7 @@ impl BaseRuntime {
         nodes.sort_by_cached_key(|&node| authored_order(tree, root, node));
         deck.expanded = control.accepted == UiValue::Bool(true);
         deck.sync_slots(tree, root, &nodes);
-        if deck.queue.is_empty() {
+        if deck.queue.is_empty() && deck.exiting.is_empty() {
             self.timed.remove(&id);
         } else {
             self.timed.insert(id);
@@ -737,10 +769,14 @@ impl BaseRuntime {
     }
 
     pub(super) fn retire_feedback(&mut self, tree: &mut UiTree, id: ControlId) {
+        tree.set_outside_dismiss_exempt(self.controls[id].root, false);
         if let Some(deck) = self.toast_deck_mut(id) {
             cancel_swipe(tree, &mut deck.swipe);
             for &(node, _) in &deck.slots {
                 tree.set_touch_drag(node, false);
+            }
+            for &(node, _) in &deck.exiting {
+                tree.cancel_exit(node);
             }
         }
         self.timed.remove(&id);

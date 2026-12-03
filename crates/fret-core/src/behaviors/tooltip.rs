@@ -363,7 +363,7 @@ impl UiTree {
     }
 
     fn close_tooltip(&mut self, root: NodeId, shown: Shown) -> bool {
-        self.tooltip_is_open(root, shown) && self.close_layer(shown.content)
+        self.tooltip_is_open(root, shown) && self.retire_layer(shown.content)
     }
 
     fn tooltip_is_open(&self, root: NodeId, shown: Shown) -> bool {

@@ -1417,14 +1417,7 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
             )
             .consumed
         );
-        let attempt = tree.drain_dismiss_attempts().next().unwrap();
-        assert_eq!(
-            (attempt.root, attempt.reason),
-            (overlay, DismissReason::Backdrop)
-        );
-        assert!(tree.layers().contains(overlay));
-        assert_eq!(tree.focused(), before);
-        assert!(state.resolve_dismissal(&mut tree, attempt, true));
+        assert!(tree.drain_dismiss_attempts().next().is_none());
         let _ = tree.dispatch(
             root,
             InputEvent::PointerUp {
@@ -1434,6 +1427,14 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
             },
             Default::default(),
         );
+        let attempt = tree.drain_dismiss_attempts().next().unwrap();
+        assert_eq!(
+            (attempt.root, attempt.reason),
+            (overlay, DismissReason::Backdrop)
+        );
+        assert!(tree.layers().contains(overlay));
+        assert_eq!(tree.focused(), before);
+        assert!(state.resolve_dismissal(&mut tree, attempt, true));
         assert!(!state.requested_open && !state.presented && !tree.layers().contains(overlay));
         assert_eq!(tree.focused(), Some(anchor));
 

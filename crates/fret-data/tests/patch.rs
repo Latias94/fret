@@ -1839,6 +1839,12 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
             }
         };
         edit(&mut store, &mut tree, after_edit);
+        let confirm = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, Modifiers::default()),
+            repeat: false,
+        };
+        assert!(tree.dispatch(root, confirm, Default::default()).ime_owned);
+        assert!(store.drain_actions(&mut tree).is_empty());
         let _ = tree.dispatch(
             root,
             InputEvent::KeyDown {
@@ -2628,7 +2634,7 @@ fn input_and_motion_tokens_follow_activity_across_shared_trees() {
             hud.marked_range_utf16(input),
             Some(fret_core::Utf16Range::new(5, 7))
         );
-        assert_eq!(hud.children(root).len(), 2);
+        assert_eq!(hud.children(root).len(), 3);
     }
 }
 

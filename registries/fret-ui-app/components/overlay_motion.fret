@@ -42,5 +42,4 @@ layer "components" {
     export style ".app-overlay-motion:ending" { opacity 0; scale-x 0.97; scale-y 0.97; }
     // Base retains closed content. Its projected state supplies the next entrance's start values.
     export style ".app-overlay-motion[data-state='closed']" { opacity 0; scale-x 0.97; scale-y 0.97; }
-    export style ".app-overlay-motion-anchored" { origin-y 0; }
 }

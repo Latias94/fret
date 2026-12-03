@@ -481,6 +481,7 @@ tree_columns! {
         dirty: NodeMap<(Dirty, usize)>,
         dirty_queue: Vec<NodeId>,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
+        pub(crate) visual_links: crate::state::VisualLinks,
         pub(crate) layout: LayoutState,
         pub(crate) spatial: SpatialCache,
         paint_order_revision: u64,
@@ -863,11 +864,13 @@ impl UiTree {
     fn remove_detached_subtrees(&mut self, mut stack: SmallVec<[NodeId; 16]>) {
         let record_removals = self.removals.begin();
         while let Some(curr) = stack.pop() {
+            self.remove_visual_links(curr);
             self.retire_active_descendant(curr);
             self.a11y_changes.remove_node(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
             self.motion.remove(curr);
+            self.invalidate_exit(curr);
             self.stop_scroll_motion(curr);
             self.layout.remove(curr);
             self.spatial.remove(curr);

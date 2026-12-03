@@ -55,6 +55,61 @@ records! {
     #[derive(Default)]
     pub(crate) struct FocusState {
         seats: FocusSeats, candidates: FxHashSet<NodeId>, autofocus: FxHashSet<NodeId>, rules: FxHashMap<NodeId, FocusRules>,
+        logical_items: FxHashMap<NodeId, LogicalFocusItem>,
+        logical_cursors: FxHashMap<NodeId, LogicalFocusCursors>,
+        restores: SmallVec<[LogicalFocusRestore; 1]>,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogicalFocusItem {
+    owner: NodeId,
+    owner_identity: u64,
+    identity: u64,
+    row: LogicalFocusRow,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogicalFocusRow {
+    pub key: SmolStr,
+    pub index: usize,
+    pub parent: Option<SmolStr>,
+}
+
+#[derive(Debug, Default)]
+struct LogicalFocusCursors {
+    identity: u64,
+    fallback: Option<LogicalFocusRow>,
+    seats: SmallVec<[(SeatId, LogicalFocusRow); 1]>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FocusAddress {
+    pub(super) node: NodeId,
+    pub(super) identity: u64,
+    scopes: SmallVec<[(NodeId, u64); 2]>,
+    rect: Option<Rect>,
+    logical: Option<LogicalFocusItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogicalFocusRestore {
+    pub surface: NodeId,
+    pub seat: SeatId,
+    pub owner: NodeId,
+    pub key: SmolStr,
+    pub previous_index: usize,
+    pub previous_parent: Option<SmolStr>,
+    owner_identity: u64,
+}
+
+impl LogicalFocusRestore {
+    pub fn is_current(&self, tree: &UiTree) -> bool {
+        tree.kind(self.owner).is_some()
+            && tree.semantics_id(self.owner) == self.owner_identity
+            && tree.focused_for_seat(self.seat) == Some(self.owner)
+            && tree.focus_surface(self.seat) == Some(self.surface)
+            && tree.can_interact_for_seat(self.surface, self.seat, self.owner, Interaction::Restore)
     }
 }
 
@@ -97,6 +152,129 @@ impl RovingFocus {
 }
 
 impl UiTree {
+    /// Records a resident logical row for focus recovery if the row is later recycled.
+    pub fn set_logical_focus_item(
+        &mut self,
+        node: NodeId,
+        owner: NodeId,
+        key: SmolStr,
+        index: usize,
+    ) {
+        self.set_logical_focus_row(
+            node,
+            owner,
+            LogicalFocusRow {
+                key,
+                index,
+                parent: None,
+            },
+        );
+    }
+
+    pub fn set_logical_focus_row(&mut self, node: NodeId, owner: NodeId, row: LogicalFocusRow) {
+        if self.kind(node).is_some() && self.kind(owner).is_some() {
+            self.focus.logical_items.insert(
+                node,
+                LogicalFocusItem {
+                    owner,
+                    owner_identity: self.semantics_id(owner),
+                    identity: self.semantics_id(node),
+                    row,
+                },
+            );
+        }
+    }
+
+    pub fn clear_logical_focus_item(&mut self, node: NodeId) {
+        self.focus.logical_items.remove(&node);
+    }
+
+    pub fn set_logical_focus_cursors(
+        &mut self,
+        owner: NodeId,
+        fallback: Option<LogicalFocusRow>,
+        seats: impl IntoIterator<Item = (SeatId, LogicalFocusRow)>,
+    ) {
+        let identity = self.semantics_id(owner);
+        let cursors = self.focus.logical_cursors.entry(owner).or_default();
+        cursors.identity = identity;
+        cursors.fallback = fallback;
+        cursors.seats.clear();
+        cursors.seats.extend(seats);
+    }
+
+    pub fn clear_logical_focus_cursors(&mut self, owner: NodeId) {
+        self.focus.logical_cursors.remove(&owner);
+    }
+
+    pub fn take_logical_focus_restores(
+        &mut self,
+        mut owns: impl FnMut(NodeId) -> bool,
+    ) -> SmallVec<[LogicalFocusRestore; 1]> {
+        let mut taken = SmallVec::new();
+        self.focus.restores.retain(|request| {
+            if owns(request.owner) {
+                taken.push(request.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
+
+    pub(super) fn focus_address(&self, node: NodeId, seat: SeatId) -> FocusAddress {
+        let identity = self.semantics_id(node);
+        let logical =
+            if self.focus.logical_items.is_empty() && self.focus.logical_cursors.is_empty() {
+                None
+            } else {
+                self.ancestors(node)
+                    .find_map(|id| self.logical_focus_item(id))
+                    .cloned()
+                    .or_else(|| {
+                        let cursors = self.focus.logical_cursors.get(&node)?;
+                        if cursors.identity != identity {
+                            return None;
+                        }
+                        let row = cursors
+                            .seats
+                            .iter()
+                            .find_map(|(candidate, row)| (*candidate == seat).then_some(row))
+                            .or(cursors.fallback.as_ref())?;
+                        Some(LogicalFocusItem {
+                            owner: node,
+                            owner_identity: identity,
+                            identity,
+                            row: row.clone(),
+                        })
+                    })
+                    .or_else(|| {
+                        let active = self.control_semantics.get(node)?.active_descendant?;
+                        self.logical_focus_item(active).cloned()
+                    })
+            };
+        FocusAddress {
+            node,
+            identity,
+            scopes: self
+                .route_parent(node)
+                .into_iter()
+                .flat_map(|parent| self.scopes(parent))
+                .map(|(scope, _)| (scope, self.semantics_id(scope)))
+                .collect(),
+            rect: self.visual_bounds(node),
+            logical,
+        }
+    }
+
+    fn logical_focus_item(&self, node: NodeId) -> Option<&LogicalFocusItem> {
+        self.focus
+            .logical_items
+            .get(&node)
+            .filter(|item| item.identity == self.semantics_id(node))
+    }
+
     accessors! {
         pub(crate) fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> = successors(Some(node), |&id| self.route_parent(id));
         pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool = self.ancestors(node).any(|id| id == root);
@@ -421,12 +599,14 @@ impl UiTree {
         }
         if changed {
             focus.engaged = false;
+            self.focus.restores.retain(|request| request.seat != seat);
         }
         self.with_cue_origin((source, seat), |tree| {
             if was_visible != visible {
                 tree.move_visible_focus_within(old.filter(|_| was_visible), id.filter(|_| visible));
             }
             if changed {
+                tree.move_layer_activity(old, id);
                 tree.move_focus_within(old, id, was_visible && visible);
                 if let Some(old) = old {
                     tree.refresh_focus_pseudo(old);
@@ -710,31 +890,109 @@ impl UiTree {
         unavailable: NodeId,
         reset: impl Fn(&Self, NodeId) -> bool,
     ) {
-        let return_focus = self.scope_return_targets(old, unavailable).find(|&target| {
-            self.is_restorable_focus(root, seat, target, &|id| {
-                !reset(self, id) && !self.is_within(id, unavailable)
-            })
-        });
-        if let Some(target) = return_focus {
-            self.focus_in(root, seat, Some(target), FocusCause::Restored);
+        let allowed = |tree: &Self, id| !reset(tree, id) && !tree.is_within(id, unavailable);
+        let explicit = self
+            .scope_return_targets(old, unavailable)
+            .chain(self.focus.rules.get(&old).and_then(|rules| rules.recovery))
+            .find(|&target| self.is_restorable_focus(root, seat, target, &|id| allowed(self, id)));
+        let address = self.focus_address(old, seat);
+        if self.try_restore_focus_address(root, seat, explicit, &[&address], allowed) {
             return;
         }
+        self.restore_parent_focus(root, seat, &address, unavailable, reset);
+    }
+
+    pub(super) fn try_restore_focus_address(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        explicit: Option<NodeId>,
+        openers: &[&FocusAddress],
+        allowed: impl Fn(&Self, NodeId) -> bool,
+    ) -> bool {
+        let live = openers.iter().filter_map(|address| {
+            let node = address.node;
+            (self.kind(node).is_some()
+                && self.semantics_id(node) == address.identity
+                && address
+                    .logical
+                    .as_ref()
+                    .is_none_or(|item| item.owner != node))
+            .then_some(node)
+        });
+        let target = explicit
+            .into_iter()
+            .chain(live)
+            .find(|&id| self.is_restorable_focus(surface, seat, id, &|id| allowed(self, id)));
+        if let Some(id) = target
+            && self.focus_in(surface, seat, Some(id), FocusCause::Restored)
+        {
+            return true;
+        }
+        let logical = openers
+            .iter()
+            .filter_map(|address| address.logical.as_ref())
+            .find(|item| {
+                self.kind(item.owner).is_some()
+                    && self.semantics_id(item.owner) == item.owner_identity
+                    && allowed(self, item.owner)
+                    && self.accepts_focus_cause(item.owner, FocusCause::Restored)
+                    && self.can_interact_for_seat(surface, seat, item.owner, Interaction::Restore)
+            });
+        let Some(item) = logical else {
+            return false;
+        };
+        if !self.restore_focus_directly(surface, seat, item.owner) {
+            return false;
+        }
+        self.focus.restores.retain(|request| request.seat != seat);
+        self.focus.restores.push(LogicalFocusRestore {
+            surface,
+            seat,
+            owner: item.owner,
+            key: item.row.key.clone(),
+            previous_index: item.row.index,
+            previous_parent: item.row.parent.clone(),
+            owner_identity: item.owner_identity,
+        });
+        self.request_anim_frame(surface);
+        true
+    }
+
+    pub(super) fn restore_parent_focus(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        address: &FocusAddress,
+        unavailable: NodeId,
+        reset: impl Fn(&Self, NodeId) -> bool,
+    ) {
         let layer = self
             .layer_input_scope(root)
             .filter(|&id| !self.is_within(id, unavailable));
         let boundary = layer.unwrap_or(root);
-        let scopes = self
+        let old = address.node;
+        let current_scopes = self
             .route_parent(unavailable)
+            .filter(|_| unavailable != old)
             .into_iter()
-            .flat_map(|parent| self.scopes(parent))
-            .take_while(|&(scope, _)| {
+            .flat_map(|parent| self.scopes(parent));
+        let captured_scopes = address.scopes.iter().filter_map(|&(scope, identity)| {
+            let rule = self.focus_scope(scope)?;
+            (unavailable == old && self.semantics_id(scope) == identity).then_some((scope, rule))
+        });
+        let scopes = current_scopes
+            .chain(captured_scopes)
+            .filter(|&(scope, _)| {
                 self.is_within(scope, boundary)
                     || layer.is_none() && self.layers.surface(self.routed_root(scope)) == Some(root)
             })
             .map(|(scope, rule)| (scope, Some(rule)))
             .chain([(boundary, None)]);
-        let explicit = self.focus.rules.get(&old).and_then(|r| r.recovery);
-        let [x, y] = self.center(old);
+        let [x, y] = address.rect.map_or_else(
+            || self.center(old),
+            |rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5],
+        );
         let distance = |id| {
             let [cx, cy] = self.center(id);
             Some((false, (cx - x).powi(2) + (cy - y).powi(2)))
@@ -753,9 +1011,8 @@ impl UiTree {
                 rule.is_none_or(|rule| !rule.roving || rule.tab_order.contains(&id))
                     && self.is_restorable_focus(root, seat, id, &allowed)
             };
-            next = explicit
-                .filter(|&id| eligible(id))
-                .or_else(|| self.nearest_focus(eligible, distance))
+            next = self
+                .nearest_focus(eligible, distance)
                 .or_else(|| {
                     self.focus
                         .seats
@@ -787,6 +1044,12 @@ impl UiTree {
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
         self.layers.next_command_openers.remove(&id);
+        self.layers.outside_exempt.remove(&id);
+        self.clear_logical_focus_item(id);
+        self.clear_logical_focus_cursors(id);
+        self.focus
+            .restores
+            .retain(|request| request.owner != id && request.surface != id);
         self.focus.candidates.remove(&id);
         self.focus.autofocus.remove(&id);
         self.focus.rules.remove(&id);

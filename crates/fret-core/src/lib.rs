@@ -29,12 +29,12 @@ pub use input::{
     ContextKey, ContextLookup, ContextOrigin, ContextSlotValue, ContextTag, CueId, CueTrigger,
     CursorIcon, CursorResolver, DispatchOptions, DragEffect, DragPreview, DragPreviewContent,
     DropDestination, EditMode, EditPhase, EventKind, FallbackLayerId, GamepadAxis, GestureSlop,
-    HapticKind, HitFilter, InputEvent, InputResponse, KeyBinding, KeyChord, KeyCode,
-    KeyRoutePolicy, KeyStroke, Keymap, LockOwner, Modifiers, NavDirection, PendingKeyChord,
-    PhysicalKey, PointerButton, PointerId, Ray3, ScrollPhase, SeatId, ShortcutPlatform,
-    ShortcutStroke, SurfaceOrigin, TransactionId, UiAction, UiCue, UndoPolicy, ValueEdit,
-    WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad,
-    WriteBinding,
+    HapticKind, HitFilter, InputEvent, InputOrigin, InputResponse, InputSample, KeyBinding,
+    KeyChord, KeyCode, KeyRoutePolicy, KeyStroke, Keymap, LockOwner, Modifiers, NavDirection,
+    PendingKeyChord, PhysicalKey, PointerButton, PointerId, Ray3, ScrollPhase, SeatId,
+    ShortcutPlatform, ShortcutStroke, SurfaceOrigin, TransactionId, UiAction, UiCue, UndoPolicy,
+    ValueEdit, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
+    WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{ResourceStatus, TextureResolution, TextureResource};

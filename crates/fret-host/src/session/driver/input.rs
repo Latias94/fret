@@ -4,7 +4,10 @@ use std::time::Instant;
 
 use fret_core::input::{DragKindId, PointerPhase as Mouse, ScrollPhase};
 use fret_core::text::TextLayoutCache;
-use fret_core::{InputEvent, InputResponse, Modifiers, PointerButton, PointerId, UiTree};
+use fret_core::{
+    InputEvent, InputOrigin, InputResponse, InputSample, Modifiers, PointerButton, PointerId,
+    UiTree,
+};
 use winit::dpi::PhysicalPosition;
 use winit::event::{
     DeviceEvent, ElementState, Ime, Modifiers as NativeModifiers, MouseScrollDelta, TouchPhase,
@@ -15,7 +18,10 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
-use super::super::input::{cancel_intercepted_key_chord, mouse_button, surface_input};
+use super::super::input::{
+    cancel_intercepted_key_chord, mouse_button, native_ime_consumes_terminating_key,
+    surface_input_with_origin,
+};
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
 use super::super::{HostApp, HostEnvironment, HostError, HostedSurface, LockOwner, NativeKey};
@@ -804,7 +810,7 @@ impl<A: HostApp> Driver<A> {
                 &mut ui.tree,
                 &mut ui.store,
                 ui.root,
-                MOUSE_CANCEL,
+                MOUSE_CANCEL.with_origin(InputOrigin::Programmatic),
                 Default::default(),
             );
             commands.extend(drain_actions(
@@ -842,20 +848,23 @@ impl<A: HostApp> Driver<A> {
         &mut self,
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
-        event: InputEvent,
+        event: impl Into<InputSample>,
     ) -> InputResponse {
+        let InputSample { event, origin } = event.into();
         let now = Instant::now();
         self.advance_window_shortcut_clock(event_loop, id, now);
         let host = &mut self.session;
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
         };
-        if matches!(
-            event,
-            InputEvent::PointerCancel {
-                id: PointerId::Mouse
-            }
-        ) {
+        if origin != InputOrigin::TouchEmulated
+            && matches!(
+                event,
+                InputEvent::PointerCancel {
+                    id: PointerId::Mouse
+                }
+            )
+        {
             window.trackpad.reset();
             window.mouse_press = None;
         }
@@ -886,20 +895,23 @@ impl<A: HostApp> Driver<A> {
             }
             return InputResponse::default();
         }
-        let intercepted = self.app.intercept_input(surface, ui, &event);
+        let application_input =
+            origin != InputOrigin::TouchEmulated && !ui.tree.ime_owns_input(ui.root, &event);
+        let intercepted = application_input && self.app.intercept_input(surface, ui, &event);
         #[cfg(feature = "devtools")]
         let intercepted = intercepted
-            || ui
-                .inspector_input(
-                    surface,
-                    &mut self.app,
-                    window.options.visual_inspector,
-                    &event,
-                )
-                .unwrap_or_else(|error| {
-                    self.app.on_error(id, &error.to_string());
-                    true
-                });
+            || application_input
+                && ui
+                    .inspector_input(
+                        surface,
+                        &mut self.app,
+                        window.options.visual_inspector,
+                        &event,
+                    )
+                    .unwrap_or_else(|error| {
+                        self.app.on_error(id, &error.to_string());
+                        true
+                    });
         if intercepted {
             cancel_intercepted_key_chord(ui, &event);
             if let Some(lock) = ui.tree.take_pointer_lock_request() {
@@ -923,10 +935,13 @@ impl<A: HostApp> Driver<A> {
                 ..Default::default()
             };
         }
-        let response = surface_input(ui, &event, |write| match write {
+        let response = surface_input_with_origin(ui, &event, origin, |write| match write {
             Some(text) => host.clipboard.set_text(text).ok().map(|()| String::new()),
             None => host.clipboard.get_text().ok(),
         });
+        if response.suppressed {
+            return response;
+        }
         if let Some(editor) = response.primary_paste
             && let Ok(text) = host.clipboard.get_primary_text()
         {
@@ -1099,6 +1114,11 @@ impl<A: HostApp> Driver<A> {
         let Some(&id) = self.session.native.get(&native) else {
             return;
         };
+        if live_window(&mut self.session.windows, id).is_some_and(|window| {
+            window.touches.native_mouse_origin(&event, window.cursor) == InputOrigin::TouchEmulated
+        }) {
+            return;
+        }
         let retracts = matches!(&event, WindowEvent::CursorMoved { position, .. }
         if self.session.windows.get(&id).is_some_and(|window|
             self.session.mouse_motion.cursor_retracts(window.mouse_press, window.cursor, *position)
@@ -1244,9 +1264,18 @@ impl<A: HostApp> Driver<A> {
                 self.leave_drag_window(event_loop, id);
                 self.refresh_floating_hover();
             }
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            } => {
                 let input = mouse_button(button, state);
                 if matches!(input, Mouse::Down(_)) {
+                    if window.lock == LockOwner::None
+                        && let Some(position) = window.touches.observed_mouse_position(device_id)
+                    {
+                        window.cursor = Some(position);
+                    }
                     window.trackpad.reset();
                 }
                 match input {
@@ -1352,27 +1381,34 @@ impl<A: HostApp> Driver<A> {
             } => {
                 window.trackpad.reset();
                 let key = NativeKey::from_winit(&event, window.modifiers, is_synthetic);
-                if key.cancels_drag()
-                    && window
-                        .active_surface(&mut self.session.surfaces)
-                        .is_none_or(|(_, ui)| {
-                            ui.tree
-                                .focused()
-                                .and_then(|id| ui.tree.marked_range_utf16(id))
-                                .is_none()
-                        })
-                {
-                    self.cancel_drag(event_loop);
-                }
-                key.dispatch(|event| self.dispatch(event_loop, id, event));
+                let cancels_drag = key.cancels_drag();
+                key.dispatch(|event| {
+                    if cancels_drag
+                        && matches!(event, InputEvent::KeyDown { .. })
+                        && self
+                            .session
+                            .active_mut(id)
+                            .is_none_or(|(_, _, ui, _)| !ui.tree.ime_owns_input(ui.root, &event))
+                    {
+                        self.cancel_drag(event_loop);
+                    }
+                    self.dispatch(event_loop, id, event)
+                });
             }
             WindowEvent::Ime(ime) => {
-                let transferring = window
-                    .active
-                    .is_some_and(|surface| self.session.dock.transferring_from(id, surface));
+                let active = window.active;
+                let transferring =
+                    active.is_some_and(|surface| self.session.dock.transferring_from(id, surface));
+                let consumes_key = native_ime_consumes_terminating_key(std::env::consts::OS, &ime);
                 let enabled = matches!(ime, Ime::Enabled);
                 if let Some(event) = window.ime_event(ime, transferring) {
                     self.dispatch(event_loop, id, event);
+                    if consumes_key
+                        && let Some((ui, _)) =
+                            active.and_then(|surface| self.session.surfaces.get_mut(&surface))
+                    {
+                        ui.tree.finish_ime_key_sequence(ui.root);
+                    }
                 } else if enabled {
                     // Wayland can activate text input after the first cursor area was sent.
                     if let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {

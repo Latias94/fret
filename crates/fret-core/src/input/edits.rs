@@ -20,6 +20,7 @@ pub struct AuthoredEvent {
     pub point: Option<[f32; 2]>,
     pub command_context: Option<Arc<CommandContext>>,
     pub entity: u64,
+    pub transition_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,27 +49,35 @@ struct NodeHandlers {
     owner: Weak<()>,
 }
 
+pub type CompletionStamps = SmallVec<[(usize, NodeId, u64); 2]>;
+
 #[derive(Debug, Default)]
 pub(super) struct Handlers {
     nodes: SparseSecondaryMap<NodeId, NodeHandlers>,
     pub(super) pending: Vec<(usize, AuthoredEvent)>,
+    completions: CompletionStamps,
 }
 
 impl Handlers {
     pub(super) fn retain_actions(
         &mut self,
         actions: &mut Vec<UiAction>,
-        mut keep: impl FnMut(&UiAction) -> bool,
+        mut keep: impl FnMut(&UiAction, Option<(NodeId, u64)>) -> bool,
     ) {
         let mut events = self.pending.iter_mut().peekable();
+        let mut completions = std::mem::take(&mut self.completions).into_iter().peekable();
         let mut original = 0;
         let mut retained = 0;
         actions.retain(|action| {
             while let Some((offset, _)) = events.next_if(|(offset, _)| *offset <= original) {
                 *offset = retained;
             }
+            let completion = completions.next_if(|(offset, _, _)| *offset == original);
+            let keep = keep(action, completion.map(|(_, node, epoch)| (node, epoch)));
+            if keep && let Some((_, node, epoch)) = completion {
+                self.completions.push((retained, node, epoch));
+            }
             original += 1;
-            let keep = keep(action);
             retained += usize::from(keep);
             keep
         });
@@ -79,6 +88,67 @@ impl Handlers {
 }
 
 impl UiTree {
+    pub(crate) fn invalidate_transition_completions(&mut self, node: NodeId, epoch: u64) {
+        let handlers = &mut self.input.handlers;
+        handlers
+            .pending
+            .retain(|(_, event)| event.source != node || event.transition_epoch != Some(epoch));
+        if handlers
+            .completions
+            .iter()
+            .any(|&(_, id, serial)| id == node && serial == epoch)
+        {
+            handlers.retain_actions(&mut self.input.actions, |_, stamp| {
+                stamp != Some((node, epoch))
+            });
+        }
+    }
+
+    pub(crate) fn trigger_transition_completion(
+        &mut self,
+        node: NodeId,
+        event: &EventKind,
+        source: ChangeSource,
+        seat: SeatId,
+        epoch: u64,
+    ) {
+        let offset = self.input.actions.len();
+        let deferred = self.input.handlers.pending.len();
+        let _ = self.trigger_for_seat(node, event, source, seat);
+        if self.input.actions.len() > offset {
+            self.input.handlers.completions.push((offset, node, epoch));
+        }
+        if self.input.handlers.pending.len() > deferred {
+            self.input.handlers.pending[deferred].1.transition_epoch = Some(epoch);
+        }
+    }
+
+    pub(super) fn clear_completion_stamps(&mut self) {
+        self.input.handlers.completions.clear();
+    }
+
+    /// Returns the epoch for a naturally completed branch and releases its live stamp.
+    /// A branch's node identity cannot be reopened once its owner removes it.
+    pub fn finish_branch_exit(&mut self, node: NodeId) -> Option<u64> {
+        if self.layers.contains(node)
+            || !self
+                .pseudo_state(node)
+                .contains(crate::PseudoState::EXITING)
+            || self.animation_running(node)
+        {
+            return None;
+        }
+        self.motion.transition_epochs.remove(&node)
+    }
+
+    pub fn has_transition_completion(&self, node: NodeId, epoch: u64) -> bool {
+        self.input
+            .handlers
+            .pending
+            .iter()
+            .any(|(_, event)| event.source == node && event.transition_epoch == Some(epoch))
+    }
+
     pub(crate) fn retire_recycled_output(&mut self, nodes: &rustc_hash::FxHashSet<NodeId>) {
         self.input
             .handlers
@@ -356,6 +426,7 @@ impl UiTree {
                 point,
                 entity,
                 command_context,
+                transition_epoch: None,
             },
         ));
         true
@@ -369,10 +440,15 @@ impl UiTree {
     /// Replaces queued actions after their data owner has resolved the deferred event positions.
     pub fn resolve_action_queue(
         &mut self,
-        resolve: impl FnOnce(&Self, Vec<UiAction>) -> Vec<UiAction>,
+        resolve: impl FnOnce(
+            &Self,
+            Vec<UiAction>,
+            CompletionStamps,
+        ) -> (Vec<UiAction>, CompletionStamps),
     ) {
         let actions = std::mem::take(&mut self.input.actions);
-        self.input.actions = resolve(self, actions);
+        let stamps = std::mem::take(&mut self.input.handlers.completions);
+        (self.input.actions, self.input.handlers.completions) = resolve(self, actions, stamps);
     }
 
     pub(super) fn retire_authored_input(&mut self, node: NodeId) {

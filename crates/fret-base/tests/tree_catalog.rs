@@ -884,6 +884,219 @@ fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
 }
 
 #[test]
+fn modal_close_reveals_the_recycled_opener_key_or_its_nearest_neighbor() {
+    use fret_core::behaviors::{Layer, LayerKind};
+
+    for removed in [false, true] {
+        let mut scene = Scene::new();
+        let rows = || (0..16).map(|index| TreeRow::new(row_key(index), format!("Species {index}")));
+        scene.set_rows(rows());
+        scene.install_skin(4, None);
+        let surface = scene.mount.root();
+        let opener = row_key(1);
+        let seat = SeatId(2);
+        assert!(
+            scene
+                .runtime
+                .focus_tree_item(&mut scene.tree, surface, scene.id, &opener, seat)
+        );
+        scene.refresh();
+        let row = scene.view().row_node(&opener).unwrap();
+        let entity = scene.tree.semantics_id(row);
+        let modal = scene.tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(48.0);
+                style.height = Length::Px(24.0);
+                style.focus_mode = fret_core::FocusMode::All;
+            }),
+        );
+        scene
+            .tree
+            .open_layer(
+                surface,
+                Layer::new(modal, LayerKind::Modal).with(|layer| {
+                    layer.initial_focus = Some(modal);
+                }),
+            )
+            .unwrap();
+        assert_eq!(scene.tree.focused_for_seat(seat), Some(modal));
+        if removed {
+            scene.set_rows(rows().filter(|row| row.key != opener));
+        }
+        scene.scroll_row(10);
+        scene.layout();
+        assert!(scene.view().row_node(&opener).is_none());
+        assert_ne!(scene.tree.semantics_id(row), entity);
+        scene.tree.set_forward_focus(
+            scene.root,
+            Some(fret_core::behaviors::NavTarget::Node(scene.viewport)),
+        );
+        scene
+            .tree
+            .node_mut(scene.viewport)
+            .unwrap()
+            .edit_style(|style| {
+                style.focus_mode = fret_core::FocusMode::All;
+            })
+            .unwrap();
+        assert!(scene.tree.close_layer(modal));
+        scene.refresh();
+        let expected = if removed { row_key(2) } else { opener };
+        assert_eq!(scene.view().pending_focus_key(seat), Some(&expected));
+        scene.refresh();
+        scene.layout();
+        assert_eq!(scene.tree.focused_for_seat(seat), Some(scene.root));
+        assert!(scene.view().pending_focus_key(seat).is_none());
+        assert!(scene.view().row_node(&expected).is_some());
+        assert!(
+            scene
+                .dispatch(InputEvent::Confirm {
+                    device: fret_core::ActiveInputDevice::Gamepad,
+                    seat,
+                })
+                .consumed
+        );
+        assert_eq!(
+            scene
+                .runtime
+                .state(scene.id)
+                .unwrap()
+                .accepted_value()
+                .as_str(),
+            Some(expected.as_str()),
+        );
+    }
+}
+
+#[test]
+fn modal_close_restores_two_offscreen_tree_keys_for_different_seats() {
+    use fret_core::behaviors::{Layer, LayerKind};
+
+    let mut scene = Scene::new();
+    scene.set_rows((0..24).map(|index| TreeRow::new(row_key(index), format!("Species {index}"))));
+    scene.install_skin(4, None);
+    let surface = scene.mount.root();
+    let openers = [(SeatId::PRIMARY, row_key(1)), (SeatId(2), row_key(20))];
+    for (seat, key) in &openers {
+        assert!(
+            scene
+                .runtime
+                .focus_tree_item(&mut scene.tree, surface, scene.id, key, *seat)
+        );
+        scene.refresh();
+        scene.layout();
+        assert!(scene.view().pending_focus_key(*seat).is_none());
+    }
+    let modal = scene.tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.focus_mode = fret_core::FocusMode::All;
+        }),
+    );
+    scene
+        .tree
+        .open_layer(
+            surface,
+            Layer::new(modal, LayerKind::Modal).with(|layer| {
+                layer.initial_focus = Some(modal);
+            }),
+        )
+        .unwrap();
+    scene.scroll_row(9);
+    scene.layout();
+    for (seat, key) in &openers {
+        assert_eq!(scene.tree.focused_for_seat(*seat), Some(modal));
+        assert!(scene.view().row_node(key).is_none());
+    }
+    assert!(scene.tree.close_layer(modal));
+    scene.refresh();
+    for (seat, key) in &openers {
+        assert_eq!(scene.view().pending_focus_key(*seat), Some(key));
+    }
+    for _ in 0..3 {
+        scene.layout();
+        scene.refresh();
+    }
+    for (seat, key) in openers {
+        assert_eq!(scene.tree.focused_for_seat(seat), Some(scene.root));
+        assert!(scene.view().pending_focus_key(seat).is_none());
+        assert!(
+            scene
+                .dispatch(InputEvent::Confirm {
+                    device: fret_core::ActiveInputDevice::Gamepad,
+                    seat
+                })
+                .consumed
+        );
+        assert_eq!(
+            scene
+                .runtime
+                .state(scene.id)
+                .unwrap()
+                .accepted_value()
+                .as_str(),
+            Some(key.as_str())
+        );
+    }
+}
+
+#[test]
+fn modal_close_prefers_the_deleted_tree_openers_same_parent_sibling() {
+    use fret_core::behaviors::{Layer, LayerKind};
+
+    let mut scene = Scene::new();
+    let mut parent = TreeRow::new("parent", "Parent");
+    parent.expanded = true;
+    let mut sibling = TreeRow::new("sibling", "Sibling");
+    sibling.parent = Some("parent".into());
+    let mut opener = TreeRow::new("opener", "Opener");
+    opener.parent = Some("parent".into());
+    let other = TreeRow::new("unrelated", "Unrelated root");
+    scene.set_rows([parent.clone(), sibling.clone(), opener, other.clone()]);
+    scene.install_skin(4, None);
+    let surface = scene.mount.root();
+    let seat = SeatId::PRIMARY;
+    assert!(
+        scene
+            .runtime
+            .focus_tree_item(&mut scene.tree, surface, scene.id, "opener", seat)
+    );
+    scene.refresh();
+    let modal = scene.tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.focus_mode = fret_core::FocusMode::All;
+        }),
+    );
+    scene
+        .tree
+        .open_layer(
+            surface,
+            Layer::new(modal, LayerKind::Modal).with(|layer| {
+                layer.initial_focus = Some(modal);
+            }),
+        )
+        .unwrap();
+    scene.set_rows([parent, sibling, other]);
+    assert!(scene.tree.close_layer(modal));
+    scene.refresh();
+    assert_eq!(
+        scene.view().pending_focus_key(seat).map(|key| key.as_str()),
+        Some("sibling")
+    );
+    scene.refresh();
+    assert_eq!(
+        scene
+            .tree
+            .semantic_node(scene.root)
+            .unwrap()
+            .active_descendant,
+        scene.view().row_node("sibling")
+    );
+}
+
+#[test]
 fn ineligible_offscreen_tree_requests_do_not_activate_a_later_binding() {
     for change in ["delete", "filter", "disable", "surface"] {
         let mut scene = Scene::new();

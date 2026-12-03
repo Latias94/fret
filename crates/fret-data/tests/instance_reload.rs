@@ -4,6 +4,175 @@ use fret_data::{DataStore, PathPrivacy, UiBlueprint, UiValue, parse_blueprint};
 use fret_render::Color;
 
 #[test]
+fn visual_links_follow_keyed_rows_and_retarget_compatible_nodes_on_reload() {
+    let source = r##"
+        style "[data-visual-open]" { opacity 0.5; }
+        template Main {
+            for item=row in="{rows}" key=self {
+                box {
+                    box id=source
+                    box id=alternate
+                    box id=mark visual-from="#source open"
+                }
+            }
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    assert!(store.set(rows, vec![UiValue::I64(1), UiValue::I64(2)].into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let row = tree.children(mount.root())[0];
+    let [first, alternate, mark] = tree.children(row).try_into().unwrap();
+    let other_mark = tree.children(tree.children(mount.root())[1])[2];
+    tree.set_pseudo_state(first, fret_core::PseudoState::OPEN, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.state_attr(mark, "data-visual-open"), Some("true"));
+    assert_eq!(tree.style(mark).unwrap().opacity, 0.5);
+    assert_eq!(tree.state_attr(other_mark, "data-visual-open"), None);
+    assert!(
+        !tree
+            .pseudo_state(mark)
+            .contains(fret_core::PseudoState::OPEN)
+    );
+    assert_eq!(tree.focus_mode(mark), fret_core::FocusMode::None);
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&source.replace("#source open", "#alternate open")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(row)[2], mark);
+    assert_eq!(tree.state_attr(mark, "data-visual-open"), None);
+    tree.set_pseudo_state(first, fret_core::PseudoState::OPEN, false);
+    tree.set_pseudo_state(first, fret_core::PseudoState::OPEN, true);
+    assert_eq!(tree.state_attr(mark, "data-visual-open"), None);
+    tree.set_pseudo_state(alternate, fret_core::PseudoState::OPEN, true);
+    assert_eq!(tree.state_attr(mark, "data-visual-open"), Some("true"));
+    assert!(tree.remove_subtree(alternate));
+    assert_eq!(tree.state_attr(mark, "data-visual-open"), None);
+    mount.unmount(&mut tree, &mut store);
+    assert!(tree.kind(mark).is_none());
+}
+
+#[test]
+fn visual_from_rejects_stylesheets_and_bound_inline_values() {
+    let style = r##"
+        style "box" { visual-from "#source selected"; }
+        template Main { box; }
+    "##;
+    let error = parse_blueprint(style).unwrap().compile(&[]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("visual-from is an inline-only property")
+    );
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = store.path("source");
+    assert!(store.set(source, "#anchor selected".into()));
+    for value in ["{source}", "{'#anchor selected'}"] {
+        let authored = format!("template Main {{ box id=anchor; box visual-from={value:?}; }}");
+        let error = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&authored).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("visual-from expects a literal"));
+    }
+}
+
+#[test]
+fn projection_b3_selection_flush_layout_and_extraction_allocate_nothing_after_warmup() {
+    use fret_core::{
+        PseudoState,
+        layout::{LayoutPass, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+
+    const ROWS: i64 = 10_000;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    assert!(store.set(rows, (0..ROWS).map(UiValue::I64).collect::<Vec<_>>().into()));
+    let source = r##"
+        style "#fill" { bg "#224466"; }
+        style "#fill[data-visual-selected]" { bg "#446699"; }
+        template Main {
+            scroll_view width=960 height=768 flex-direction=column {
+                for item=row in="{rows}" key=self {
+                    box id=source height=20 flex-shrink=0 flex-direction=row {
+                        box id=fill flex-grow=1 visual-from="#source selected"
+                    }
+                }
+            }
+        }
+    "##;
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mounted.root();
+    let scroll = tree.children(root)[0];
+    assert_eq!(tree.children(scroll).len(), ROWS as usize);
+    let sources = [11, 12].map(|index| tree.children(scroll)[index]);
+    let fills = sources.map(|source| tree.children(source)[0]);
+    assert!(
+        mounted
+            .active_prop(&store, fills[0], "visual-from")
+            .is_none()
+    );
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = fret_render::DrawList::new();
+    let viewport = ViewportMetrics::new((960.0, 768.0).into());
+    let mut previous = 0;
+    tree.set_pseudo_state(sources[previous], PseudoState::SELECTED, true);
+    for frame in 0..20 {
+        let next = previous ^ 1;
+        let allocations = allocation_counter::measure(|| {
+            tree.set_pseudo_state(sources[previous], PseudoState::SELECTED, false);
+            tree.set_pseudo_state(sources[next], PseudoState::SELECTED, true);
+            mounted.flush(&mut tree, &mut store).unwrap();
+            tree.layout(LayoutPass::new(viewport));
+            extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+        });
+        assert_eq!(
+            tree.style(fills[previous]).unwrap().background,
+            Color::from_srgb8(34, 68, 102, 255)
+        );
+        assert_eq!(
+            tree.style(fills[next]).unwrap().background,
+            Color::from_srgb8(68, 102, 153, 255)
+        );
+        assert_eq!(list.commands().len(), 768_usize.div_ceil(20) + 2);
+        if frame >= 16 {
+            assert_eq!(allocations.count_total, 0);
+        }
+        tree.clear_dirty();
+        previous = next;
+    }
+}
+
+#[test]
 fn sibling_loops_keep_distinct_instances_when_spans_collide_and_sources_move() {
     let draft = r#"template Draft { state note: int = 0; text id=note "{note}"; }"#;
     let left = r#"for item=row in="{left}" key=self { use Draft id=draft; }"#;

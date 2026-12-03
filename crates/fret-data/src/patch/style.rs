@@ -413,6 +413,9 @@ impl Theme {
             .map(|node| {
                 let name = canonical_property(selector.tag(), &node.tag);
                 validate_authored_property(name, node.span, custom_tag)?;
+                if name == "visual-from" {
+                    return fail(node.span, "visual-from is an inline-only property");
+                }
                 let effect = Effect::style(node, source, keyframes)?;
                 if effect.is_none() {
                     if property_kind(selector.tag(), name, custom_tags).is_none() {
@@ -1084,6 +1087,7 @@ fn refresh_node_with_origin(
         style.direction = TextDirection::Inherit;
     });
     let editing = tree.is_text_editing(id);
+    let frozen = tree.is_exiting_subtree(id);
     let mut effects = Effects::default();
     let mut edges_resolved = FxHashMap::default();
     let mut edge_order = [[0; 4]; 4];
@@ -1153,11 +1157,30 @@ fn refresh_node_with_origin(
     let first_quad = usize::from(material.is_some()) + ordinary.len();
     let quad_count = quad_properties.len();
     let non_quad_count = first_quad + edges_resolved.len();
+    if frozen {
+        let active = store.mount_changes(mount).expect("active mount");
+        for (&name, (value, binding)) in &mut edges_resolved {
+            if binding.is_some()
+                && let Some(previous) = active.prop(id, name)
+            {
+                value.clone_from(previous);
+            }
+        }
+    }
     let resolved = material
         .into_iter()
         .chain(ordinary.into_iter().rev())
         .chain(quad_properties)
         .map(|(name, prop, seed)| {
+            if frozen
+                && name != "open"
+                && let PropertyValue::Bound(expr) = prop
+                && let Some(value) = store
+                    .mount_changes(mount)
+                    .and_then(|active| active.prop(id, name))
+            {
+                return (name, (value.clone(), Some(expr.clone())));
+            }
             let (mut value, expr) = prop.resolve(store, name == "value" && editing, seed, inputs);
             if expr.is_some() && !valid_compositing_binding(name, &value, tag == "render-slot") {
                 value = store
@@ -1311,7 +1334,13 @@ fn refresh_node_with_origin(
     if let Some(value) = proposed_part {
         changes.update_binding(id, "part", &value, false);
     }
-    store.replace_owned_bindings(tree, id, bindings, Some((mount, node.max_string_bytes)));
+    store.replace_owned_bindings(
+        tree,
+        id,
+        bindings,
+        Some((mount, node.max_string_bytes)),
+        frozen,
+    );
     if effects_changed {
         node.effects = (effects != empty).then(|| Box::new(effects));
     }

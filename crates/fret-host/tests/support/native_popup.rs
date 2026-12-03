@@ -374,10 +374,14 @@ fn unavailable_global_origin_opens_an_anchored_owner_layer_without_a_window() {
         stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
         repeat: false,
     };
-    let outside = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [300.0, 200.0]);
-    for (index, dismiss) in [escape, outside, InputEvent::WindowFocus(false)]
-        .into_iter()
-        .enumerate()
+    let outside = |phase: PointerPhase| phase.at(PointerId::Mouse, [300.0, 200.0]);
+    for (index, dismiss) in [
+        escape,
+        outside(PointerPhase::Up(PointerButton::Primary)),
+        InputEvent::WindowFocus(false),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let _ = state
             .0
@@ -412,6 +416,14 @@ fn unavailable_global_origin_opens_an_anchored_owner_layer_without_a_window() {
             );
         }
 
+        if matches!(dismiss, InputEvent::PointerUp { .. }) {
+            let _ = ui.tree.dispatch(
+                root,
+                outside(PointerPhase::Down(PointerButton::Primary)),
+                Default::default(),
+            );
+            assert!(popups.contains(ui, request.surface));
+        }
         let _ = ui.tree.dispatch(root, dismiss, Default::default());
         assert!(!popups.contains(ui, request.surface));
         assert_eq!(ui.tree.layer_surface(fallback_root), None);

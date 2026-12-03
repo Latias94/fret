@@ -180,6 +180,7 @@ records! {
     pub(crate) struct MotionState {
         reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId>,
         frame_epoch: Option<u64>,
+        pub(crate) transition_epochs: FxHashMap<NodeId, u64>,
         marker_after: Option<NodeId>, starting: BTreeSet<NodeId>,
         pub(crate) text_effect_time: Duration,
         pub(crate) flips: flip::LayoutTransitions,
@@ -680,7 +681,17 @@ impl Timeline {
         self.settled = reached_edge && (snap || !self.markers.pending());
         let changed = self.update_sample(tree.motion.reduced, exit, reached_edge);
         if self.settled && !reopening {
-            self.event(tree, id, EventKind::AnimationEnd);
+            if exit && let Some(epoch) = tree.transition_epoch(id) {
+                tree.trigger_transition_completion(
+                    id,
+                    &EventKind::AnimationEnd,
+                    self.origin.0,
+                    self.origin.1,
+                    epoch,
+                );
+            } else {
+                self.event(tree, id, EventKind::AnimationEnd);
+            }
         }
         changed || self.settled
     }
@@ -1683,8 +1694,18 @@ impl UiTree {
         self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
     }
 
+    pub fn transition_epoch(&self, id: NodeId) -> Option<u64> {
+        self.motion.transition_epochs.get(&id).copied()
+    }
+
+    pub(crate) fn invalidate_exit(&mut self, id: NodeId) {
+        if let Some(epoch) = self.motion.transition_epochs.remove(&id) {
+            self.invalidate_transition_completions(id, epoch);
+        }
+    }
+
     pub(super) fn close_exiting_layer_for_reopen(&mut self, id: NodeId) {
-        self.cancel_exit(id);
+        self.reverse_exit(id);
         self.with_node_motion(id, |tree, _| {
             tree.layers.open_layer_mut(id).unwrap().layer.hide_on_close = false;
             let _ = tree.close_layer(id);
@@ -1746,6 +1767,23 @@ impl UiTree {
         source_kind: ChangeSource,
         seat: SeatId,
     ) -> bool {
+        self.start_exit_with(id, source_kind, seat, false)
+    }
+
+    /// Starts a branch exit. Even synchronous completion stays stamped until the owner removes it.
+    #[must_use]
+    pub fn start_branch_exit(&mut self, id: NodeId) -> bool {
+        let (source, seat) = self.cue_origin();
+        self.start_exit_with(id, source, seat, true)
+    }
+
+    fn start_exit_with(
+        &mut self,
+        id: NodeId,
+        source_kind: ChangeSource,
+        seat: SeatId,
+        branch: bool,
+    ) -> bool {
         if self.pseudo_state(id).contains(PseudoState::EXITING) {
             return self.animation_running(id);
         }
@@ -1757,6 +1795,10 @@ impl UiTree {
         if node.exit.is_none() && !waits_for_styles {
             return false;
         }
+        self.invalidate_exit(id);
+        self.motion
+            .transition_epochs
+            .insert(id, crate::tree::next_identity());
         let flags = PseudoState::ENDING | PseudoState::EXITING;
         if self.motion.starting.remove(&id) {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
@@ -1799,13 +1841,41 @@ impl UiTree {
             node.update_player(tree, id);
             node.exit_phase.is_some()
         });
-        if !running {
+        if !running && !branch {
             self.set_pseudo_state(id, flags, false);
         }
         running
     }
 
     pub fn cancel_exit(&mut self, id: NodeId) {
+        if self.pseudo_state(id).contains(PseudoState::EXITING)
+            && let Some(surface) = self.layer_surface(id)
+            && let Some(layer) = self.layers.layer(id)
+        {
+            if self.open_layer(surface, layer).is_err() {
+                let _ = self.close_layer(id);
+            }
+        } else {
+            self.reverse_exit(id);
+        }
+    }
+
+    /// Clears a settled branch exit before an in-tree slot is recycled.
+    pub fn clear_completed_exit(&mut self, id: NodeId) {
+        if self.finish_branch_exit(id).is_none() {
+            return;
+        }
+        self.with_node_motion(id, |tree, node| {
+            if let Some(player) = &mut node.player {
+                player.exit = None;
+            }
+            node.update_player(tree, id);
+        });
+        self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
+    }
+
+    fn reverse_exit(&mut self, id: NodeId) {
+        self.invalidate_exit(id);
         if !self.pseudo_state(id).contains(PseudoState::EXITING) {
             return;
         }
@@ -1854,6 +1924,7 @@ impl UiTree {
     /// Advances motion and input, and reports ongoing work or frame changes.
     #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
+        self.end_input_frame();
         let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
         let mut busy = false;
         while let Some(id) = self.motion.starting.pop_first() {
@@ -1898,8 +1969,23 @@ impl UiTree {
                         {
                             remove_shadow[usize::from(shadow.inset)] = true;
                         }
-                        let _ =
-                            self.trigger(id, &EventKind::TransitionEnd, ChangeSource::Programmatic);
+                        if node.exit_phase.is_some()
+                            && let Some(epoch) = self.transition_epoch(id)
+                        {
+                            self.trigger_transition_completion(
+                                id,
+                                &EventKind::TransitionEnd,
+                                ChangeSource::Programmatic,
+                                self.event_seat(),
+                                epoch,
+                            );
+                        } else {
+                            let _ = self.trigger(
+                                id,
+                                &EventKind::TransitionEnd,
+                                ChangeSource::Programmatic,
+                            );
+                        }
                     }
                 }
                 if transition.running.is_none() && node.exit_phase.is_none() {
@@ -1990,7 +2076,7 @@ impl UiTree {
         self.motion.active = active;
         self.motion.marker_after = budget.rotate_after();
         for id in finished_layers {
-            let _ = self.close_layer(id);
+            let _ = self.finish_layer_exit(id);
             self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
             busy = true;
         }

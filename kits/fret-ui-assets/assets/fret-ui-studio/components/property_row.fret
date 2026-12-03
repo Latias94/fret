@@ -43,6 +43,11 @@ layer studio-property {
         transition bg "80ms" ease-out
     }
     style ".studio-property-actions" { width 36; flex-shrink 0; align-items center; }
+    style ".studio-property-action.row-action" { opacity 0; pointer-filter ignore-tree; }
+    style ".studio-property-action.row-action[data-visual-hover]" { opacity 1; pointer-filter pass; }
+    style ".studio-property-action.row-action[data-visual-focus-visible-within]" { opacity 1; pointer-filter pass; }
+    style ".studio-property-action.row-action[data-visual-selected]" { opacity 1; pointer-filter pass; }
+    style ".studio-property-action.row-action:focus-visible" { opacity 1; pointer-filter pass; }
     export style ".studio-property-action:hover" { bg $surface.hover; }
     export style ".studio-property-action:active" { bg $surface.pressed; transition bg "0ms" linear; }
     export style ".studio-property-action:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
@@ -311,7 +316,8 @@ export template "PropertyRow" {
         box id=trailing-actions class=studio-property-actions {
             box width=18 height=$density.input flex-shrink=0 align-items=center justify-content=center {
                 if "{overridden && on_reset != null}" id=reset-action {
-                    button id=reset part=reset class=studio-property-action disabled="{read_only}" \
+                    button id=reset part=reset class="studio-property-action row-action" disabled="{read_only}" \
+                        visual-from="#property hover focus-visible-within selected" \
                         aria-label="Reset {label} to inherited value" tooltip="Revert override" on-click="{on_reset}" arg="{action_arg}" {
                         icon "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7" stroke-width=2 width=13 height=13 color=$override.bar pointer-filter=ignore-tree
                     }
@@ -331,7 +337,8 @@ export template "PropertyRow" {
             }
             box width=18 height=$density.input flex-shrink=0 align-items=center justify-content=center {
                 if "{on_keyframe != null || keyframe_state == 'driven'}" id=keyframe-action {
-                    button id=keyframe part=keyframe class=studio-property-action disabled="{read_only || on_keyframe == null}" \
+                    button id=keyframe part=keyframe class="studio-property-action row-action" disabled="{read_only || on_keyframe == null}" \
+                        visual-from="#property hover focus-visible-within selected" \
                         aria-label="{keyframe_state == 'driven' ? 'Driven' : keyframe_state == 'keyed' ? 'Remove keyframe for' : 'Add keyframe for'} {label}" \
                         tooltip="{keyframe_state == 'driven' ? reason : keyframe_state == 'animated' ? 'Animated at another frame' : keyframe_state == 'keyed' ? 'Keyed at playhead' : 'Add keyframe'}" \
                         on-click="{on_keyframe}" arg="{action_arg}" {

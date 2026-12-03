@@ -83,6 +83,356 @@ fn records(rows: &[(&str, &str)]) -> UiValue {
     )
 }
 
+fn capture_projection(tester: &FretTester, name: &str) {
+    if let Some(dir) = std::env::var_os("FRET_REGISTRY_CAPTURE_DIR") {
+        fret_test::golden::CpuGoldenRenderer::default()
+            .capture(tester)
+            .unwrap()
+            .assert_golden(&std::path::Path::new(&dir).join(name))
+            .unwrap();
+    }
+}
+
+#[test]
+fn studio_property_projection_reveals_actions_without_retargeting_focus() {
+    let mut store = DataStore::new();
+    let selected = store.path("selected");
+    assert!(store.set(selected, false.into()));
+    let mut ui = mount(
+        "studio",
+        "light",
+        r#"
+        import "@fret-ui/studio/components/property_row.fret"
+        action select_exposure
+        action reset_exposure
+        action key_exposure
+        "#,
+        r#"
+        use PropertyRow label="Exposure" selected="{selected}" overridden=#true \
+            on_reset=reset_exposure on_keyframe=key_exposure action_arg=exposure on-click=select_exposure {
+            slot control { button "Edit" id=editor width=70 height=22; }
+        }
+        "#,
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let editor = keyed(&ui, "editor");
+    let reset = keyed(&ui, "reset");
+    let keyframe = keyed(&ui, "keyframe");
+    let opacity =
+        |ui: &FretTester| [reset, keyframe].map(|node| ui.tree.style(node).unwrap().opacity);
+    assert_eq!(opacity(&ui), [0.0; 2]);
+    let tap = |ui: &mut FretTester, node| {
+        let point = center(ui, node);
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            ui.dispatch(phase.at(PointerId::Touch(1), point));
+        }
+        let output = ui.take_output();
+        output
+            .actions
+            .into_iter()
+            .filter_map(|action| match action {
+                UiAction::Trigger { action, .. } => ui
+                    .store
+                    .action_interner()
+                    .resolve(action)
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tap(&mut ui, reset), ["select_exposure"]);
+    assert_eq!(tap(&mut ui, keyframe), ["select_exposure"]);
+    assert!(ui.store.set(selected, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(tap(&mut ui, reset), ["reset_exposure"]);
+    assert_eq!(tap(&mut ui, keyframe), ["key_exposure"]);
+    assert!(ui.store.set(selected, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    ui.tree.set_focus(Some(editor));
+    let point = center(&ui, keyed(&ui, "property"));
+    ui.dispatch(PointerPhase::Move([8.0, 0.0]).at(PointerId::Mouse, point));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(opacity(&ui), [1.0; 2]);
+    assert_eq!(ui.tree.focused(), Some(editor));
+    capture_projection(&ui, "studio-property-hover.png");
+    ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    assert!(ui.store.set(selected, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(opacity(&ui), [1.0; 2]);
+    assert!(ui.store.set(selected, false.into()));
+    key(&mut ui, KeyCode::Tab);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.focused(), Some(reset));
+    assert_eq!(opacity(&ui), [1.0; 2]);
+    assert_eq!(
+        ui.tree
+            .state_attr(reset, "data-visual-focus-visible-within"),
+        Some("true")
+    );
+    assert!(
+        !ui.tree
+            .semantic_flags(reset)
+            .intersects(SemanticsFlags::EXPANDED | SemanticsFlags::COLLAPSED)
+    );
+    key(&mut ui, KeyCode::Enter);
+    assert!(ui.take_output().actions.iter().any(|action| matches!(action,
+        UiAction::Trigger { source, action, payload: Some(payload), .. }
+        if *source == reset && ui.store.action_interner().resolve(*action) == Some("reset_exposure")
+            && payload.as_str() == Some("exposure")
+    )));
+}
+
+#[test]
+fn studio_dirty_dock_tab_projects_hover_and_focus_without_moving_focus() {
+    let mut store = DataStore::new();
+    let tabs = store.path("tabs");
+    let active = store.path("active");
+    assert!(
+        store.set(
+            tabs,
+            vec![record([
+                ("id", "shader".into()),
+                ("label", "Shader".into()),
+                ("dirty", true.into()),
+                ("closable", true.into()),
+            ])]
+            .into()
+        )
+    );
+    assert!(store.set(active, "shader".into()));
+    let mut ui = mount(
+        "studio",
+        "light",
+        r#"import "@fret-ui/studio/components/dock_tab_bar.fret""#,
+        r#"use DockTabBar tabs="{tabs}" active="{active}""#,
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let tab = keyed(&ui, "tab");
+    let dot = keyed(&ui, "dirty");
+    let close = keyed(&ui, "close");
+    assert_eq!(ui.tree.style(dot).unwrap().opacity, 1.0);
+    capture_projection(&ui, "studio-dock-dirty.png");
+    ui.hover(&Finder::Key("tab"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.state_attr(close, "data-visual-hover"), Some("true"));
+    assert_eq!(ui.tree.style(dot).unwrap().opacity, 0.0);
+    assert_ne!(ui.tree.focused(), Some(close));
+    capture_projection(&ui, "studio-dock-close.png");
+    ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    ui.tree.set_focus(Some(tab));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        ui.tree.state_attr(close, "data-visual-focus-within"),
+        Some("true")
+    );
+    assert_eq!(ui.tree.style(dot).unwrap().opacity, 0.0);
+    assert_eq!(ui.tree.focused(), Some(tab));
+    assert!(
+        !ui.tree
+            .semantic_flags(dot)
+            .intersects(SemanticsFlags::FOCUSABLE | SemanticsFlags::EXPANDED)
+    );
+}
+
+#[test]
+fn studio_dirty_nonclosable_tab_keeps_its_dot_on_hover_and_focus() {
+    let mut store = DataStore::new();
+    let tabs = store.path("tabs");
+    let active = store.path("active");
+    assert!(
+        store.set(
+            tabs,
+            vec![record([
+                ("id", "shader".into()),
+                ("label", "Shader".into()),
+                ("dirty", true.into()),
+                ("closable", false.into()),
+            ])]
+            .into()
+        )
+    );
+    assert!(store.set(active, "shader".into()));
+    let mut ui = mount(
+        "studio",
+        "light",
+        r#"import "@fret-ui/studio/components/dock_tab_bar.fret""#,
+        r#"use DockTabBar tabs="{tabs}" active="{active}""#,
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let tab = keyed(&ui, "tab");
+    let dot = keyed(&ui, "dirty");
+    assert!(Finder::Key("close").find(&ui.snapshot()).is_empty());
+    ui.hover(&Finder::Key("tab"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.style(dot).unwrap().opacity, 1.0);
+    capture_projection(&ui, "studio-dock-dirty-nonclosable-hover.png");
+    ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    ui.tree.set_focus(Some(tab));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.focused(), Some(tab));
+    assert_eq!(ui.tree.style(dot).unwrap().opacity, 1.0);
+    capture_projection(&ui, "studio-dock-dirty-nonclosable-focus.png");
+}
+
+#[test]
+fn app_accordion_and_field_project_controller_and_authored_state() {
+    let mut store = DataStore::new();
+    for (path, value) in [
+        (
+            "sections",
+            records(&[("north", "North"), ("south", "South")]),
+        ),
+        (
+            "expanded",
+            vec![UiValue::from("north"), UiValue::from("south")].into(),
+        ),
+        ("error", "Try again".into()),
+        ("disabled", false.into()),
+    ] {
+        let key = store.path(path);
+        assert!(store.set(key, value));
+    }
+    let mut ui = mount(
+        "app",
+        "light",
+        r#"
+        import "@fret-ui/app/components/accordion.fret"
+        import "@fret-ui/app/components/field.fret"
+        "#,
+        r#"
+        use Accordion items="{sections}" multiple=#true expanded="{expanded}"
+        use Field label="Name" description="Use a short name" error="{error}" disabled="{disabled}" {
+            text_input id=input width=140 height=24
+        }
+        "#,
+        store,
+    );
+    ui.pump(Duration::from_millis(200)).unwrap();
+    let marks = Finder::Key("accordion-mark").find(&ui.snapshot());
+    assert_eq!(marks.len(), 2);
+    for &mark in &marks {
+        assert_eq!(ui.tree.state_attr(mark, "data-visual-open"), Some("true"));
+        assert!((ui.tree.transform(mark).unwrap().rotation - std::f32::consts::PI).abs() < 0.001);
+        assert!(
+            !ui.tree
+                .semantic_flags(mark)
+                .intersects(SemanticsFlags::EXPANDED | SemanticsFlags::FOCUSABLE)
+        );
+    }
+    for part in [keyed(&ui, "field-label"), keyed(&ui, "field-hint")] {
+        assert_eq!(
+            ui.tree.state_attr(part, "data-visual-invalid"),
+            Some("true")
+        );
+        assert!(
+            !ui.tree
+                .semantic_flags(part)
+                .intersects(SemanticsFlags::INVALID | SemanticsFlags::FOCUSABLE)
+        );
+    }
+    capture_projection(&ui, "app-accordion-and-field.png");
+    let expanded = ui.store.find_path("expanded").unwrap();
+    for remaining in [vec![UiValue::from("south")], vec![]] {
+        let has_south = !remaining.is_empty();
+        assert!(ui.store.set(expanded, remaining.into()));
+        ui.pump(Duration::ZERO).unwrap();
+        ui.pump(Duration::from_millis(200)).unwrap();
+        for &mark in &marks {
+            let trigger = ui.tree.parent(mark).unwrap();
+            let title = ui.tree.find_by_key(trigger, "accordion-title").unwrap();
+            let open = has_south
+                && matches!(
+                    ui.tree.kind(title).and_then(NodeKind::text_content),
+                    Some(fret_core::text::TextContent::Plain("South"))
+                );
+            let rotation = ui
+                .tree
+                .transform(mark)
+                .map_or(0.0, |transform| transform.rotation);
+            assert_eq!(
+                ui.tree.state_attr(mark, "data-visual-open"),
+                open.then_some("true")
+            );
+            assert!((rotation - if open { std::f32::consts::PI } else { 0.0 }).abs() < 0.001);
+        }
+    }
+    assert!(
+        ui.store
+            .set(ui.store.find_path("error").unwrap(), "".into())
+    );
+    assert!(
+        ui.store
+            .set(ui.store.find_path("disabled").unwrap(), true.into())
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    for part in [keyed(&ui, "field-label"), keyed(&ui, "field-hint")] {
+        assert_eq!(ui.tree.state_attr(part, "data-visual-invalid"), None);
+        assert_eq!(
+            ui.tree.state_attr(part, "data-visual-disabled"),
+            Some("true")
+        );
+    }
+}
+
+#[test]
+fn app_flipped_popover_keeps_the_bottom_pivot_and_title_on_close() {
+    use fret_core::behaviors::PlacementSide;
+
+    let mut store = DataStore::new();
+    let open = store.path("open");
+    let title = store.path("title");
+    assert!(store.set(open, false.into()));
+    assert!(store.set(title, "Last title".into()));
+    let mut ui = mount(
+        "app",
+        "light",
+        r#"
+        import "@fret-ui/app/components/popover.fret"
+        "#,
+        r#"
+        use Popover open="{open}" title="{title}" position=absolute inset-top=385 {
+            slot body { text "Content"; }
+        }
+        "#,
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.store.set(open, true.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    ui.pump(Duration::from_millis(150)).unwrap();
+    let popup = keyed(&ui, "popover-panel");
+    let label = keyed(&ui, "popover-title");
+    let placement = ui.tree.layer_placement(popup).unwrap();
+    assert_eq!(placement.side, PlacementSide::Above);
+    assert!(ui.store.set(title, "".into()));
+    assert!(ui.store.set(open, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+    assert_eq!(
+        ui.tree.kind(label),
+        Some(&NodeKind::Text("Last title".into()))
+    );
+    ui.pump(Duration::from_millis(60)).unwrap();
+    let visible = ui.tree.visual_bounds(popup).unwrap();
+    assert!(visible.height < placement.bounds.height);
+    assert!(
+        (visible.y + visible.height - placement.bounds.y - placement.bounds.height).abs() < 0.01
+    );
+    capture_projection(&ui, "app-flipped-popover-exit.png");
+}
+
 #[test]
 fn inspector_disclosure_uses_local_state_or_a_writable_host_path() {
     let mut store = DataStore::new();

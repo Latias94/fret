@@ -256,10 +256,10 @@ general_properties! {
         "grid-column", "grid-row", "grid-auto-columns", "grid-auto-rows", "transform-origin"],
     Bool => [
         "aria-busy", "aria-expanded", "aria-hidden", "aria-invalid", "aria-required", "autofocus", "block-shortcuts", "checked", "click-through-dismiss",
-        "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape",
+        "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape", "dismiss-on-wheel",
         "draggable", "drop-allow-ui-descendant",
         "focusable", "hide-when-detached", "interactive-tooltip", "isolate-layer", "mirror-rtl", "open", "read-only", "safe-corridor",
-        "secret", "selected", "stop-propagation", "stop-scroll", "trap-pointer", "wrap", "when", "closable", "expanded",
+        "secret", "selected", "sloppy-outside-press", "stop-propagation", "stop-scroll", "trap-pointer", "wrap", "when", "closable", "expanded",
     ],
     Text => [
         "anchor", "aria-errormessage", "aria-keyshortcuts", "aria-label", "aria-valuetext", "box-shadow", "class", "clear-text", "clip-path", "described-by", "drag-preview", "fallback", "filter", "font-family",
@@ -268,7 +268,7 @@ general_properties! {
         "label", "labelled-by", "locale", "nav-down", "nav-left", "nav-right", "nav-up",
         "nav-up-left", "nav-up-right", "nav-down-left", "nav-down-right",
         "on-drag-start", "on-drag-end", "on-drag-cancel", "on-drop", "part",
-        "placement", "placement-size", "placeholder", "return-focus", "test-id", "text-decoration", "text-effect", "theme", "tooltip", "value",
+        "placement", "placement-size", "placeholder", "return-focus", "test-id", "text-decoration", "text-effect", "theme", "tooltip", "value", "visual-from",
     ],
     Color => [
         "background", "border-color", "caret-color", "gradient-end", "gradient-start", "inset-shadow-color",

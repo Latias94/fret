@@ -964,6 +964,174 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
 }
 
 #[test]
+fn if_exit_freezes_bound_text_when_starting_clears_before_the_same_flush() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let present = store.key::<bool>("present");
+    let message = store.path("message");
+    assert!(store.set_typed(present, true));
+    assert!(store.set(message, "Last visible text".into()));
+    let mut mounted = mount(
+        r#"
+        keyframes leave { at 0 { opacity 0.8; }; at 1 { opacity 0; }; }
+        style ".message" { exit leave "1s"; }
+        style ".message:starting" { opacity 0.8; }
+        template Main {
+            if "{present}" { text "{message}" id=message class=message; }
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let node = tree.children(mounted.root())[0];
+    assert!(tree.pseudo_state(node).contains(PseudoState::STARTING));
+    assert!(tree.tick_animations(0.0));
+    assert!(!tree.pseudo_state(node).contains(PseudoState::STARTING));
+    assert!(store.set_typed(present, false));
+    assert!(store.set(message, "".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.pseudo_state(node).contains(PseudoState::EXITING));
+    assert_eq!(
+        tree.kind(node),
+        Some(&NodeKind::Text("Last visible text".into()))
+    );
+}
+
+#[test]
+fn exiting_overlay_keeps_projected_attributes_across_unrelated_structural_updates() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let open = store.key::<bool>("open");
+    let show = store.key::<bool>("show");
+    assert!(store.set_typed(open, true));
+    assert!(store.set_typed(show, false));
+    let mut mounted = mount(
+        r##"
+        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+        style ".overlay" { exit leave "1s"; }
+        style "[data-visual-selected]" { opacity 0.5; }
+        template Main {
+            box id=source
+            box id=overlay layer=modal class=overlay open="{open}" {
+                box id=part visual-from="#source selected"
+            }
+            if "{show}" { box id=unrelated; }
+        }
+        "##,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let source = tree.find_by_key(root, "source").unwrap();
+    let overlay = tree.find_by_key(root, "overlay").unwrap();
+    let part = tree.find_by_key(overlay, "part").unwrap();
+    let attr = "data-visual-selected";
+    tree.set_pseudo_state(source, PseudoState::SELECTED, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.state_attr(part, attr), Some("true"));
+    assert_eq!(tree.style(part).unwrap().opacity, 0.5);
+
+    assert!(store.set_typed(open, false));
+    assert!(store.set_typed(show, true));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+    assert!(tree.find_by_key(root, "unrelated").is_some());
+    tree.set_pseudo_state(source, PseudoState::SELECTED, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.state_attr(part, attr), Some("true"));
+    assert_eq!(tree.style(part).unwrap().opacity, 0.5);
+
+    assert!(store.set_typed(open, true));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.state_attr(part, attr), None);
+    assert_eq!(tree.style(part).unwrap().opacity, 1.0);
+    tree.set_pseudo_state(source, PseudoState::SELECTED, true);
+    assert_eq!(tree.state_attr(part, attr), Some("true"));
+}
+
+#[test]
+fn synchronous_if_exit_delivers_each_authored_end_after_removal() {
+    use fret_core::UiAction;
+
+    for (delay, reduced) in [("0ms", true), ("-100ms", false)] {
+        for handler in [
+            "on-animation-end=ended",
+            "{ on animation-end { emit ended; } }",
+        ] {
+            let source = format!(
+                r#"
+                action ended
+                keyframes leave {{ at 0 {{ opacity 1; }}; at 1 {{ opacity 0; }}; }}
+                style ".leave" {{ exit leave "100ms" delay="{delay}"; }}
+                template Main {{ if "{{present}}" {{ box class=leave {handler}; }} }}
+                "#
+            );
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            tree.set_reduced_motion(reduced);
+            let present = store.key::<bool>("present");
+            assert!(store.set_typed(present, true));
+            let mut mounted = mount(&source, &mut tree, &mut store);
+            let branch = tree.children(mounted.root())[0];
+            assert!(store.set_typed(present, false));
+            mounted.flush(&mut tree, &mut store).unwrap();
+            assert!(tree.kind(branch).is_none());
+            assert!(matches!(
+                store.drain_actions(&mut tree).as_slice(),
+                [UiAction::Trigger { source, action, .. }]
+                    if *source == branch && store.action_interner().resolve(*action) == Some("ended")
+            ));
+            assert!(store.drain_actions(&mut tree).is_empty());
+        }
+    }
+}
+
+#[test]
+fn canceled_layer_exit_reconciles_the_current_open_port() {
+    for reopen in [false, true] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let open = store.key::<bool>("open");
+        assert!(store.set_typed(open, true));
+        let mut mounted = mount(
+            r#"
+            keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+            style ".overlay" { exit leave "1s" linear; }
+            template Main {
+                box id=overlay layer=modal class=overlay open="{open}" on-animation-end=ended
+            }
+            "#,
+            &mut tree,
+            &mut store,
+        );
+        let root = mounted.root();
+        let overlay = tree.find_by_key(root, "overlay").unwrap();
+        assert!(store.set_typed(open, false));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert!(tree.tick_animations(0.5));
+        assert_eq!(tree.style(overlay).unwrap().opacity, 0.5);
+
+        tree.cancel_exit(overlay);
+        if reopen {
+            assert!(store.set_typed(open, true));
+        }
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.layer_surface(overlay), reopen.then_some(root));
+        assert_eq!(
+            tree.state_attr(overlay, "data-popup-open"),
+            reopen.then_some("true")
+        );
+        assert!(!tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+        if reopen {
+            assert_eq!(tree.style(overlay).unwrap().opacity, 0.5);
+        }
+        let _ = tree.tick_animations(1.0);
+        assert_eq!(tree.style(overlay).unwrap().opacity, 1.0);
+        assert!(store.drain_actions(&mut tree).is_empty());
+    }
+}
+
+#[test]
 fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_handlers() {
     use fret_core::{ChangeSource, EventKind, NodeKind};
 
@@ -1080,6 +1248,7 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
 
     let source = r##"
         state open #false
+        state title "Last title"
         keyframes enter { at 0 { opacity 0; scale-x 0.96; }; at 1 { opacity 0.8; scale-x 1; }; }
         keyframes leave { at 0 { opacity 0.8; scale-x 1; }; at 1 { opacity 0; scale-x 0.96; }; }
         style ".modal" { animation enter "1s" linear; exit leave "1s" linear; }
@@ -1087,6 +1256,7 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
             button "Open" id=trigger width=80 height=20
             box id=dialog class=modal layer=modal anchor="#trigger" placement=below-start bind:open="{open}" opacity=0.8 width=80 height=40 {
                 button "OK" width=40 height=20
+                if "{title != ''}" { text id=title "{title}"; }
             }
         }
     "##;
@@ -1096,6 +1266,10 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
     let root = mounted.root();
     let [trigger, dialog]: [_; 2] = tree.children(root).try_into().unwrap();
     let accept = tree.children(dialog)[0];
+    let title = tree.children(dialog)[1];
+    let title_path = store
+        .find_path(&mounted.namespace().qualify("title"))
+        .unwrap();
     let open = store
         .find_path(&mounted.namespace().qualify("open"))
         .unwrap();
@@ -1115,9 +1289,14 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
     assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
     assert!(!tree.has_active_animations());
 
+    assert!(store.set(title_path, "".into()));
     assert!(store.set(open, false.into()));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+    assert_eq!(
+        tree.kind(title),
+        Some(&fret_core::NodeKind::Text("Last title".into()))
+    );
     assert_eq!(tree.focused(), Some(trigger));
     assert!(tree.tick_animations(0.5));
     assert_eq!(tree.style(dialog).unwrap().opacity, 0.4);
@@ -1130,6 +1309,8 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
     assert_eq!(tree.focused(), Some(accept));
     assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
     assert_eq!(tree.style(dialog).unwrap().opacity, 0.4);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.kind(title).is_none());
     assert!(tree.tick_animations(0.25));
     tree.set_reduced_motion(true);
     assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
@@ -1155,6 +1336,57 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.layer_surface(dialog), None);
     assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn reopen_invalidates_resolved_and_unresolved_exit_completions() {
+    for direct in [true, false] {
+        for resolve_first in [true, false] {
+            let handler = if direct {
+                "on-animation-end=completed"
+            } else {
+                "{ on animation-end { emit completed; } }"
+            };
+            let source = format!(
+                r#"
+            action completed
+            state open #true
+            keyframes leave {{ at 0 {{ opacity 1; }}; at 1 {{ opacity 0; }}; }}
+            style ".fade" {{ exit leave "100ms"; }}
+            template Main {{
+                box id=overlay layer=modal class=fade open="{{open}}" {handler}
+            }}
+            "#
+            );
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let mut mounted = mount(&source, &mut tree, &mut store);
+            let overlay = tree.children(mounted.root())[0];
+            let open = store
+                .find_path(&mounted.namespace().qualify("open"))
+                .unwrap();
+            let mut previous = 0;
+            for reopen in [true, false] {
+                assert!(store.set(open, false.into()));
+                mounted.flush(&mut tree, &mut store).unwrap();
+                let epoch = tree.transition_epoch(overlay).unwrap();
+                assert!(epoch > previous);
+                previous = epoch;
+                let _ = tree.tick_animations(0.2);
+                if resolve_first {
+                    store.resolve_authored_events(&mut tree, |_, _, _| false);
+                }
+                if reopen {
+                    assert!(store.set(open, true.into()));
+                    mounted.flush(&mut tree, &mut store).unwrap();
+                    assert!(tree.layers().contains(overlay));
+                    assert!(store.drain_actions(&mut tree).is_empty());
+                } else {
+                    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+                }
+            }
+        }
+    }
 }
 
 #[test]

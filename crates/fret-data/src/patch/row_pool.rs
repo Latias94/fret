@@ -377,6 +377,9 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             assignments.push((index, true));
         }
 
+        for &index in &retiring {
+            self.slots[index].mount.unbind_visuals(tree);
+        }
         tree.reset_interactive_subtrees(
             retiring.iter().map(|&index| self.slots[index].mount.root()),
         );
@@ -402,6 +405,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                 let slot = &mut self.slots[index];
                 slot.write(store, values);
                 set_visible(tree, slot.mount.root(), true)?;
+                slot.mount.bind_visuals(tree);
                 self.live.insert(key.clone(), index);
                 slot.current_key = Some(key);
             }
@@ -517,6 +521,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                 .collect::<Result<_, _>>()?;
             let root = mount.root();
             tree.set_root_sizing(root, RootSizing::IntrinsicCrossFill { axis: self.axis })?;
+            mount.unbind_visuals(tree);
             set_visible(tree, root, false)?;
             tree.append_child(container, root)?;
             Ok::<_, VirtualRowPoolError>((fields, defaults))

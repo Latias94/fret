@@ -1692,7 +1692,7 @@ impl DataStore {
         /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
         pub fn replace_bindings<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
             self.reap_dropped_mounts();
-            self.replace_owned_bindings(tree, node, bindings, None);
+            self.replace_owned_bindings(tree, node, bindings, None, false);
         };
         /// Adds missing property bindings while preserving existing subscriptions and queued work.
         pub fn bind_defaults<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
@@ -1808,6 +1808,7 @@ impl DataStore {
         node: NodeId,
         bindings: impl IntoIterator<Item = BindingInput<E>>,
         owner: Option<(MountToken, Option<usize>)>,
+        frozen: bool,
     ) {
         if tree.kind(node).is_none() {
             return;
@@ -1875,6 +1876,9 @@ impl DataStore {
             };
             if let Some(id) = id {
                 links.bindings.push(id);
+                if frozen && subs.bindings[id].prop != "open" {
+                    subs.bindings[id].enqueue(id, &mut subs.work, Forced);
+                }
             }
         }
         for id in previous {
@@ -1920,27 +1924,35 @@ impl DataStore {
             Ok(count)
         };
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> (FlushStats, bool) = {
+            self.flush_binding_phase(tree, derived_evaluated, owner, false)
+        };
+        pub(crate) fn flush_open_bindings(&mut self, tree: &mut UiTree, owner: MountToken) -> FlushStats = {
+            self.flush_binding_phase(tree, 0, Some(owner), true).0
+        };
+        fn flush_binding_phase(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>, open_only: bool) -> (FlushStats, bool) = {
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
             let Some(bindings) = self.trees.get_mut(&tree.id()) else { return (stats, false) };
             bindings.prune(tree);
             if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return (stats, false); }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
-            let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
             subs.settle_selection(self.state.value_slots());
-            subs.poll_layout(tree, nodes, owner);
-            for &id in finished
+            if !open_only {
+                subs.poll_layout(tree, nodes, owner);
+                let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
+                for &id in finished
                 .into_iter()
                 .filter_map(|node| nodes.get(node))
                 .flat_map(|links| &links.bindings)
-            {
-                let binding = &mut subs.bindings[id];
-                match (binding.prop.as_str(), binding.pending, &binding.previous) {
-                    ("value", None | Some(Unchanged), Some(value)) if binding_can_run(tree, binding, &self.mounts) => {
-                        let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property("value", value));
-                        stats.bindings_patched += usize::from(patched);
+                {
+                    let binding = &mut subs.bindings[id];
+                    match (binding.prop.as_str(), binding.pending, &binding.previous) {
+                        ("value", None | Some(Unchanged), Some(value)) if binding_can_run(tree, binding, &self.mounts) => {
+                            let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property("value", value));
+                            stats.bindings_patched += usize::from(patched);
+                        }
+                        ("value", ..) => binding.enqueue(id, &mut subs.work, Forced),
+                        _ => {}
                     }
-                    ("value", ..) => binding.enqueue(id, &mut subs.work, Forced),
-                    _ => {}
                 }
             }
             let mut promoted = SmallVec::<[_; 2]>::new();
@@ -1948,6 +1960,7 @@ impl DataStore {
             let mut apply = |work: &mut Vec<BindingId>| {
                 work.retain(|&id| {
                     let Some(binding) = subs.bindings.get_mut(id) else { return false };
+                    if open_only && binding.prop != "open" { return true; }
                     if matches!(binding.pending, None | Some(Unchanged)) {
                         binding.pending = None;
                         return false;

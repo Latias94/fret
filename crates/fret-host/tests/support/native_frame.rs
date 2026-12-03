@@ -537,7 +537,7 @@ fn native_host_decides_before_publishing_modal_dismissal() {
     let mut clipboard = ClipboardService::default();
     let point = [5.0, 5.0];
 
-    for allow in [false, true] {
+    for (index, allow) in [false, true].into_iter().enumerate() {
         app.allow = allow;
         let down = InputEvent::PointerDown {
             id: PointerId::Mouse,
@@ -558,6 +558,26 @@ fn native_host_decides_before_publishing_modal_dismissal() {
             )
             .is_empty()
         );
+        assert_eq!(app.observations.len(), index);
+        let up = InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        };
+        let mut response = ui.tree.dispatch(root, up.clone(), Default::default());
+        assert!(response.consumed);
+        assert!(
+            drain_actions(
+                &mut app,
+                &mut clipboard,
+                (crate::dock::HostWindowId::PRIMARY, SURFACE),
+                &mut ui,
+                Some(&up),
+                &mut response,
+                &mut text,
+            )
+            .is_empty()
+        );
         let (attempt, focus, observed_draft) = app.observations.last().unwrap();
         assert_eq!(
             (attempt.root, attempt.surface, attempt.reason),
@@ -565,12 +585,6 @@ fn native_host_decides_before_publishing_modal_dismissal() {
         );
         assert_eq!(*focus, Some(field));
         assert_eq!(observed_draft, &draft);
-        let up = InputEvent::PointerUp {
-            id: PointerId::Mouse,
-            button: PointerButton::Primary,
-            point,
-        };
-        assert!(ui.tree.dispatch(root, up, Default::default()).consumed);
         if !allow {
             assert_eq!(ui.tree.focused(), Some(field));
             assert_eq!(ui.tree.text_edit(field).unwrap().draft(), draft);

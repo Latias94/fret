@@ -57,6 +57,8 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("placement-margin", PropType::Scalar),
     PropSpec::new("dismiss-on-escape", PropType::Bool),
     PropSpec::new("dismiss-on-backdrop", PropType::Bool),
+    PropSpec::new("dismiss-on-wheel", PropType::Bool),
+    PropSpec::new("sloppy-outside-press", PropType::Bool),
     PropSpec::new("dismiss-on-blur", PropType::Bool),
     PropSpec::new("delay-ms", PropType::Scalar),
     PropSpec::new("warm-group", PropType::Text),
@@ -242,7 +244,7 @@ impl Hover {
         delay: Duration,
     ) {
         let (id, point) = match *input.event {
-            InputEvent::PointerMove { id, point, .. } if !matches!(id, PointerId::Touch(_)) => {
+            InputEvent::PointerMove { id, point, .. } if input.tree.pointer_hover_eligible(id) => {
                 (id, point)
             }
             InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id } => {
@@ -330,6 +332,8 @@ pub(crate) struct Layers {
     dismiss_escape: bool,
     dismiss_backdrop: bool,
     dismiss_blur: bool,
+    dismiss_wheel: bool,
+    sloppy_outside_press: bool,
     follow_cursor: bool,
     interactive: bool,
     delay: Duration,
@@ -357,6 +361,8 @@ impl Layers {
             dismiss_escape: true,
             dismiss_backdrop: false,
             dismiss_blur: false,
+            dismiss_wheel: false,
+            sloppy_outside_press: false,
             follow_cursor: false,
             interactive: false,
             delay: PATIENT_CLICK,
@@ -400,6 +406,9 @@ impl Layers {
         self.dismiss_backdrop = self.kind != ControlKind::AlertDialog
             && flag("dismiss-on-backdrop", !self.hover_kind());
         self.dismiss_blur = !self.modal() && flag("dismiss-on-blur", true);
+        self.dismiss_wheel =
+            self.kind != ControlKind::AlertDialog && flag("dismiss-on-wheel", false);
+        self.sloppy_outside_press = flag("sloppy-outside-press", false);
         self.interactive = self.kind != ControlKind::Tooltip || flag("interactive", false);
         self.follow_cursor = self.hover_kind() && flag("follow-cursor", false);
         self.delay = scalar(&prop("delay-ms"))
@@ -528,6 +537,10 @@ impl Layers {
             layer.dismiss_on_escape = self.dismiss_escape;
             layer.dismiss_on_backdrop = self.dismiss_backdrop;
             layer.dismiss_on_blur = self.dismiss_blur;
+            layer.dismiss_on_wheel = self.dismiss_wheel;
+            if self.sloppy_outside_press {
+                layer.outside_press = fret_core::behaviors::OutsidePressPolicy::Sloppy;
+            }
             if self.modal() {
                 layer.scrim_color = self.scrim;
                 layer.backdrop_blur = self.scrim_blur;
@@ -736,7 +749,7 @@ impl BaseRuntime {
                 }
             }
         } else {
-            let exiting = live && !requested && tree.start_exit(content);
+            let exiting = live && !requested && tree.retire_layer(content);
             if !exiting && (live || !tree.layers().is_layer_root(content)) {
                 let _ = tree.park_layer(content);
             }
@@ -1086,6 +1099,9 @@ impl BaseRuntime {
             }
             if let (Some(trigger), Some(content)) = (trigger, content) {
                 if !tree.window_has_focus(surface)
+                    || hover
+                        .pointer
+                        .is_some_and(|pointer| !tree.pointer_hover_eligible(pointer.id))
                     || !tree.can_interact_in(surface, trigger, Interaction::Pointer)
                 {
                     hover.pointer = None;
@@ -1116,7 +1132,10 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &control.behavior else {
             return;
         };
-        let interested = layers.hover.interested();
+        let interested = layers.hover.interested()
+            || control
+                .part(CONTENT)
+                .is_some_and(|content| tree.layers().active_descendant_lock(content));
         let warming = !layers.hover.warm.is_zero() || self.timed.iter().copied().any(|other| {
             let other = &self.controls[other];
             matches!(&other.behavior, Behavior::Layers(peer) if peer.hover_kind()

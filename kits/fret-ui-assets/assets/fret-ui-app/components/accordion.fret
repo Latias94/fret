@@ -43,7 +43,7 @@ style ".app-accordion-icon" {
     transition rotation "120ms" ease-in-out
 }
 style ".app-accordion-icon:disabled" { color $text.disabled; }
-style ".app-accordion-icon.expanded" { rotation 3.1415927; }
+style ".app-accordion-icon[data-visual-open]" { rotation 3.1415927; }
 style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
@@ -64,7 +64,7 @@ export template Accordion {
                         labelled-by="#accordion-title" disabled="{section.disabled == true}" \
                         on-click="{on_toggle}" arg="{section.id}" {
                         text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-filter=ignore-tree
-                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon class:expanded="{section.id == value}"
+                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon visual-from="#accordion-toggle open"
                     }
                     box id=accordion-body part=content item-key="{section.id}" class=app-accordion-body {
                         slot content id=slot-content section="{section}" {
@@ -87,7 +87,7 @@ export template Collapsible {
         slot trigger id=slot-trigger merge-props=#true part=trigger class=app-accordion-toggle aria-label="{label}" {
             box id=collapsible-toggle part=trigger class=app-accordion-toggle aria-label="{label}" {
                 text id=collapsible-title class=app-accordion-title value="{label}" pointer-filter=ignore-tree
-                icon "m6 9 6 6 6-6" id=collapsible-mark stroke-width=2 class=app-accordion-icon class:expanded="{open}"
+                icon "m6 9 6 6 6-6" id=collapsible-mark stroke-width=2 class=app-accordion-icon visual-from="#collapsible-toggle open"
             }
         }
         box id=collapsible-body part=content class=app-accordion-body {

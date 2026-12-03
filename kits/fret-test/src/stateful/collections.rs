@@ -5,7 +5,7 @@ use fret_base::{
     VirtualAxis,
 };
 use fret_core::{
-    InputEvent, KeyCode, NodeId, NodeKind, SeatId, UiAction,
+    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, SeatId, UiAction,
     behaviors::RowKey,
     layout::{Length, OverflowAnchor, Position},
 };
@@ -683,6 +683,16 @@ impl VirtualTree {
             ui.tree.marked_range_utf16(editor.node).is_none(),
             "committed IME mark survived"
         );
+        if editor.composing {
+            let stroke = KeyStroke::logical(KeyCode::Enter, Default::default());
+            let confirm = ui.dispatch(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            });
+            assert!(confirm.ime_owned && confirm.consumed);
+            assert_eq!(ui.tree.focused(), Some(editor.node));
+            assert!(ui.dispatch(InputEvent::KeyUp { stroke }).ime_owned);
+        }
         assert!(
             ui.dispatch(key(KeyCode::Enter)).consumed,
             "inline rename was not submitted"

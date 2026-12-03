@@ -276,6 +276,19 @@ fn modal_focus_and_escape_and_backdrop_are_independent() {
             Default::default(),
         );
         assert!(response.consumed);
+        assert!(tree.drain_dismiss_attempts().next().is_none());
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::PointerUp {
+                    id: PointerId::Mouse,
+                    button: PointerButton::Primary,
+                    point: [5.0, 5.0],
+                },
+                Default::default()
+            )
+            .consumed
+        );
         let attempt = tree.drain_dismiss_attempts().next();
         assert_eq!(attempt.is_some(), backdrop);
         if let Some(attempt) = attempt {

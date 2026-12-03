@@ -412,15 +412,17 @@ impl BaseRuntime {
             menu.layer = content;
         }
         if let Some(content) = content {
-            let was_open = tree.layer_surface(content).is_some();
+            let was_open = tree.layer_surface(content).is_some()
+                && !tree.pseudo_state(content).contains(P::EXITING);
             if !should_open {
                 if was_open {
-                    let _ = tree.close_layer(content);
+                    let _ = tree.retire_layer(content);
                 }
                 if !tree.layers().is_layer_root(content) {
                     let _ = tree.park_layer(content);
                 }
                 menu.open.set_requested_open(false);
+                menu.open.retire();
                 menu.opening = None;
             } else if !was_open {
                 menu.open.set_requested_open(true);
@@ -933,7 +935,9 @@ impl BaseRuntime {
         filter: Option<&HitFilter<'_>>,
     ) {
         let (pointer, point) = match *event {
-            InputEvent::PointerMove { id, point, .. } if tree.pointer_capture(id).is_none() => {
+            InputEvent::PointerMove { id, point, .. }
+                if tree.pointer_hover_eligible(id) && tree.pointer_capture(id).is_none() =>
+            {
                 (Some(id), Some(point))
             }
             InputEvent::PointerMove { id, .. }
@@ -988,10 +992,9 @@ impl BaseRuntime {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<(ControlId, MenuSwitch)> {
-        let top = tree
-            .layers()
-            .top_overlay(surface)
-            .filter(|layer| layer.kind == LayerKind::Menu)?;
+        let top = tree.surface_layers(surface).rfind(|layer| {
+            layer.kind == LayerKind::Menu && tree.eligibility(layer.root).is_focus_eligible()
+        })?;
         // Find the top-level popup even when one of its submenus is active.
         let mut active = top;
         while let Some(parent) = active.parent_layer.and_then(|parent| {
@@ -1273,11 +1276,13 @@ impl BaseRuntime {
             .parts
             .iter()
             .filter_map(|part| self.control(part.node))
-            .find(|&id| {
-                self.controls[id]
-                    .part(CONTENT)
-                    .is_some_and(|layer| tree.layer_surface(layer).is_some())
-            })
+            .find(|&id| self.open_menu_content(tree, id).is_some())
+    }
+
+    fn open_menu_content(&self, tree: &UiTree, id: ControlId) -> Option<NodeId> {
+        let layer = self.controls[id].part(CONTENT)?;
+        (tree.layers().contains(layer) && tree.eligibility(layer).is_focus_eligible())
+            .then_some(layer)
     }
 
     fn switch_bar_menu(
@@ -1313,9 +1318,9 @@ impl BaseRuntime {
         switch: MenuSwitch,
         pointer: Option<PointerId>,
     ) {
-        let target = self.controls[id]
-            .part(CONTENT)
-            .unwrap_or(self.controls[id].root);
+        let Some(target) = self.open_menu_content(tree, id) else {
+            return;
+        };
         self.write_menu(
             tree,
             store,

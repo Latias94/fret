@@ -213,6 +213,10 @@ struct Harness {
 
 impl Harness {
     fn new(skin: &Skin) -> Self {
+        Self::from_source(skin.source, skin.template)
+    }
+
+    fn from_source(source: &str, template: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         for (path, value) in [
@@ -227,8 +231,8 @@ impl Harness {
             .mount(
                 &mut tree,
                 &mut store,
-                parse_blueprint(skin.source).unwrap(),
-                skin.template,
+                parse_blueprint(source).unwrap(),
+                template,
                 Default::default(),
             )
             .unwrap();
@@ -667,6 +671,121 @@ fn rich_hover_layers_share_warmth_follow_cursor_and_preserve_a_safe_path() {
 }
 
 #[test]
+fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
+    let mut ui = Harness::from_source(
+        r#"
+        template Main {
+            box width=420 height=340 {
+                hover_card id=outer delay-ms=0 side=right placement-gap=16 {
+                    box part=trigger width=35 height=28
+                    box part=content width=65 height=54 {
+                        hover_card id=middle delay-ms=0 side=right placement-gap=16 {
+                            box part=trigger width=42 height=28
+                            box part=content width=65 height=54 {
+                                hover_card id=inner delay-ms=0 side=right placement-gap=16 {
+                                    box part=trigger width=42 height=28
+                                    box part=content width=85 height=64 {
+                                        scroll_view id=scroller scroll-axis=vertical width=80 height=60 {
+                                            box width=72 height=260 flex-shrink=0
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+        "Main",
+    );
+    let cards = ["outer", "middle", "inner"].map(|name| ui.control(name));
+    let contents = cards.map(|card| ui.part(card, "content"));
+    for card in cards {
+        ui.move_pointer(ui.point(ui.part(card, "trigger")));
+        ui.advance(20);
+        assert!(ui.open(card));
+    }
+    let scroller = ui
+        .mount
+        .live_nodes()
+        .find(|&node| ui.tree.key(node) == Some("scroller"))
+        .unwrap();
+    let point = ui.point(scroller);
+    ui.move_pointer(point);
+    assert!(ui.dispatch(InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point,
+        delta: [0.0, 48.0],
+        modifiers: Default::default(),
+    }));
+    assert_eq!(ui.tree.scroll_offset(scroller), [0.0, 48.0]);
+    ui.advance(1000);
+    assert!(cards.into_iter().all(|card| ui.open(card)));
+    assert!(
+        contents[..2]
+            .iter()
+            .all(|&content| ui.tree.layers().active_descendant_lock(content))
+    );
+
+    ui.move_pointer([400.0, 320.0]);
+    ui.advance(1000);
+    assert!(cards.into_iter().all(|card| !ui.open(card)));
+    assert!(
+        contents
+            .into_iter()
+            .all(|content| ui.tree.layer_surface(content).is_none())
+    );
+}
+
+#[test]
+fn outside_wheel_dismisses_layer_before_editing_drag_number() {
+    let mut ui = Harness::from_source(
+        r#"
+        template Main {
+            box width=420 height=340 flex-direction=column {
+                popover id=popover dismiss-on-wheel=#true {
+                    box part=trigger width=40 height=24
+                    box part=content width=60 height=30
+                }
+                drag_number id=number default-value=4 step=2 width=160 height=24 flex-direction=row {
+                    box part=handle width=80 height=24
+                    text_input part=input width=60 height=24
+                }
+            }
+        }
+        "#,
+        "Main",
+    );
+    let popover = ui.control("popover");
+    let number = ui.control("number");
+    ui.activate(ui.part(popover, "trigger"));
+    ui.layout();
+    let bounds = ui.tree.visual_bounds(ui.part(number, "input")).unwrap();
+    let wheel = InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point: [bounds.x + bounds.width - 3.0, bounds.y + 8.0],
+        delta: [0.0, -40.0],
+        modifiers: fret_core::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    };
+    assert!(ui.open(popover));
+    assert!(ui.dispatch(wheel.clone()));
+    assert!(!ui.open(popover));
+    assert_eq!(
+        ui.runtime.state(number).unwrap().accepted_value(),
+        &UiValue::I64(4)
+    );
+    assert!(ui.dispatch(wheel));
+    assert_ne!(
+        ui.runtime.state(number).unwrap().accepted_value(),
+        &UiValue::I64(4)
+    );
+}
+
+#[test]
 fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
     for skin in &SKINS {
         let mut ui = Harness::new(skin);
@@ -772,6 +891,72 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
         assert!(ui.release(end));
         assert!(!ui.runtime.dismiss_toast(&mut ui.tree, viewport, urgent));
         assert_eq!(ui.toast(viewport, actionable).node, Some(action_card));
+    }
+}
+
+#[test]
+fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
+    let source = r#"
+        keyframes fade { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+        style ".notice" { exit fade "100ms" linear; }
+        template Main {
+            toast_viewport id=deck width=160 {
+                box part=item width=140 height=28 class=notice {
+                    text "" part=message
+                    box part=toast-dismiss width=28 height=20 aria-label="Dismiss"
+                }
+            }
+        }
+    "#;
+    for expire in [false, true] {
+        let mut ui = Harness::from_source(source, "Main");
+        let viewport = ui.control("deck");
+        let departing = ui.push(
+            viewport,
+            Toast::new("Departing", expire.then_some(Duration::from_millis(50))),
+        );
+        let slot = ui.toast(viewport, departing).node.unwrap();
+        let message = ui.card_part(viewport, slot, "message");
+        let dismiss = ui.card_part(viewport, slot, "toast-dismiss");
+        let identity = ui.tree.semantics_id(dismiss);
+        let stale = SemanticActionRequest::new(&ui.tree, dismiss, SemanticsActions::ACTIVATE, None);
+        let replacement = ui.push(viewport, Toast::new("Next", None));
+        if expire {
+            ui.advance(50);
+        } else {
+            assert!(ui.runtime.dismiss_toast(&mut ui.tree, viewport, departing));
+        }
+        assert!(ui.toast(viewport, replacement).node.is_none());
+        assert!(ui.tree.pseudo_state(slot).contains(PseudoState::EXITING));
+        assert!(ui.tree.eligibility(slot).is_painted());
+        assert!(!ui.tree.eligibility(slot).is_pointer_hittable());
+        assert_eq!(ui.tree.semantics_id(dismiss), identity);
+        let root = ui.root();
+        assert!(
+            ui.runtime
+                .dispatch_semantic(&mut ui.tree, &mut ui.store, root, SeatId::PRIMARY, stale)
+                .is_none()
+        );
+        assert_eq!(
+            ui.tree.state_attr(slot, "data-toast-id"),
+            Some(departing.to_string().as_str())
+        );
+        assert!(
+            matches!(ui.tree.kind(message), Some(fret_core::NodeKind::Text(text)) if text == "Departing")
+        );
+
+        let _ = ui.tree.tick_animations(0.05);
+        ui.advance(50);
+        assert_eq!(ui.tree.semantics_id(dismiss), identity);
+        let _ = ui.tree.tick_animations(0.06);
+        ui.advance(60);
+        assert_eq!(ui.tree.node_for_semantics_id(stale.semantics_id), None);
+        assert!(!ui.tree.pseudo_state(slot).contains(PseudoState::EXITING));
+        assert_eq!(ui.toast(viewport, replacement).node, Some(slot));
+        assert!(
+            matches!(ui.tree.kind(message), Some(fret_core::NodeKind::Text(text)) if text == "Next")
+        );
+        assert_eq!(ui.tree.style(slot).unwrap().opacity, 1.0);
     }
 }
 

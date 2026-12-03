@@ -3,7 +3,7 @@ use std::{fmt, iter::successors, ops::Range, sync::Arc, time::Duration};
 use fret_core::{
     ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, NodeKind, NodeStyle,
     PointerFilter, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree,
-    behaviors::{Interaction, RowKey, SelectionMode, SelectionModel, SelectionOp},
+    behaviors::{Interaction, LogicalFocusRow, RowKey, SelectionMode, SelectionModel, SelectionOp},
     input::{
         ControlKeys, DragKindId, DragPayload, DragPreview, DropTarget, DropZone, DropZones,
         PointerButton,
@@ -376,6 +376,24 @@ impl Model {
         Some(entry.visible?.index)
     }
 
+    fn restore_index(&self, key: &str, previous: usize, parent: Option<&str>) -> Option<usize> {
+        self.focus_index(key).or_else(|| {
+            let siblings = if let Some(parent) = parent {
+                &self.get(parent)?.children
+            } else {
+                &self.roots
+            };
+            siblings
+                .iter()
+                .filter_map(|&index| {
+                    let entry = &self.entries[index];
+                    (!entry.row.disabled).then_some(entry.visible?.index)
+                })
+                .min_by_key(|&index| (index < previous, index.abs_diff(previous)))
+                .or_else(|| parent.and_then(|key| self.focus_index(key)))
+        })
+    }
+
     fn rebuild(&mut self) {
         let filtering = !self.query.is_empty();
         self.visible.clear();
@@ -624,7 +642,7 @@ pub struct TreeView {
     indentation: f32,
     drag_kind: Option<DragKindId>,
     active: FxHashMap<SeatId, RowKey>,
-    focus_request: Option<ItemFocusRequest>,
+    focus_requests: SmallVec<[ItemFocusRequest; 1]>,
     selection_anchor: FxHashMap<SeatId, RowKey>,
     multiple: bool,
     activate_on_click: bool,
@@ -644,7 +662,7 @@ impl TreeView {
             indentation: 0.0,
             drag_kind: None,
             active: FxHashMap::default(),
-            focus_request: None,
+            focus_requests: SmallVec::new(),
             selection_anchor: FxHashMap::default(),
             multiple: false,
             activate_on_click: false,
@@ -818,10 +836,17 @@ impl TreeView {
 
     /// Returns the logical key of a reveal request waiting for its row to bind.
     pub fn pending_focus_key(&self, seat: SeatId) -> Option<&RowKey> {
-        self.focus_request
-            .as_ref()
-            .filter(|request| request.seat == seat)
-            .map(|request| &request.key)
+        self.focus_request(seat).map(|request| &request.key)
+    }
+
+    fn focus_request(&self, seat: SeatId) -> Option<&ItemFocusRequest> {
+        self.focus_requests
+            .iter()
+            .find(|request| request.seat == seat)
+    }
+
+    fn cancel_focus_request(&mut self, seat: SeatId) {
+        self.focus_requests.retain(|request| request.seat != seat);
     }
 
     pub fn row_node(&self, key: &str) -> Option<NodeId> {
@@ -910,7 +935,12 @@ impl TreeView {
         self.active
             .get(&seat)
             .and_then(|key| self.model.visible_ancestor(key))
-            .or_else(|| selected_keys(value).find_map(|key| self.model.visible_ancestor(key)))
+            .or_else(|| self.default_active_entry(value))
+    }
+
+    fn default_active_entry(&self, value: &UiValue) -> Option<&Entry> {
+        selected_keys(value)
+            .find_map(|key| self.model.visible_ancestor(key))
             .or_else(|| {
                 self.model
                     .enabled
@@ -965,6 +995,21 @@ impl TreeView {
         let Some(rows) = &self.rows else {
             return;
         };
+        let cursor = |entry: &Entry| {
+            Some(LogicalFocusRow {
+                key: entry.row.key.clone(),
+                index: entry.visible?.index,
+                parent: entry.row.parent.clone(),
+            })
+        };
+        tree.set_logical_focus_cursors(
+            control.root,
+            self.default_active_entry(&control.accepted)
+                .and_then(cursor),
+            self.active.iter().filter_map(|(&seat, key)| {
+                Some((seat, cursor(self.model.visible_ancestor(key)?)?))
+            }),
+        );
         for (key, parts) in &rows.live {
             let Some(info) = self.row_info(key) else {
                 continue;
@@ -1609,12 +1654,46 @@ impl BaseRuntime {
         else {
             return false;
         };
-        if let Some((offset, origin)) = rows.reveal_offset(tree, &axis, view.row_height, index) {
+        if view
+            .focus_requests
+            .first()
+            .is_none_or(|pending| pending.seat == seat)
+            && let Some((offset, origin)) = rows.reveal_offset(tree, &axis, view.row_height, index)
+        {
             rows.scroll_to(tree, offset, origin);
         }
-        view.focus_request = Some(request);
+        if let Some(pending) = view
+            .focus_requests
+            .iter_mut()
+            .find(|pending| pending.seat == seat)
+        {
+            *pending = request;
+        } else {
+            view.focus_requests.push(request);
+        }
         tree.request_anim_frame(surface);
         true
+    }
+
+    pub(super) fn restore_tree_item(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        request: fret_core::behaviors::LogicalFocusRestore,
+    ) {
+        let Some(view) = self.tree_view(id) else {
+            return;
+        };
+        let model = &view.model;
+        let index = model.restore_index(
+            &request.key,
+            request.previous_index,
+            request.previous_parent.as_deref(),
+        );
+        if let Some(&index) = index.and_then(|index| model.visible.get(index)) {
+            let key = model.entries[index].row.key.clone();
+            self.focus_tree_item(tree, request.surface, id, &key, request.seat);
+        }
     }
 
     /// Enters the same inline editor as F2, for a row addressed by a host command.
@@ -1674,14 +1753,13 @@ impl BaseRuntime {
         let Behavior::TreeView(view) = &mut control.behavior else {
             return Err(TreeViewError::Unavailable);
         };
+        view.focus_requests.retain(|request| {
+            request.is_current(tree, root) && view.model.focus_index(&request.key).is_some()
+        });
         let reveal = view
-            .focus_request
-            .as_ref()
-            .filter(|request| request.is_current(tree, root))
+            .focus_requests
+            .first()
             .and_then(|request| view.model.focus_index(&request.key));
-        if reveal.is_none() {
-            view.focus_request = None;
-        }
         let axis = view.axis()?;
         if let Some(rows) = &mut view.rows {
             let previous_scroll = rows.pending_scroll;
@@ -1715,26 +1793,45 @@ impl BaseRuntime {
                 .into_iter()
                 .filter(|node| !rows.by_node.contains_key(node))
             {
+                tree.clear_logical_focus_item(node);
                 self.owners.remove(&node);
             }
-            for parts in rows.live.values() {
+            for (key, parts) in &rows.live {
+                if let Some(entry) = view.model.get(key)
+                    && let Some(visible) = entry.visible
+                {
+                    tree.set_logical_focus_row(
+                        parts.item,
+                        root,
+                        LogicalFocusRow {
+                            key: key.clone(),
+                            index: visible.index,
+                            parent: entry.row.parent.clone(),
+                        },
+                    );
+                }
                 self.owners.extend(
                     parts
                         .nodes()
                         .map(|(part, node)| (node, PartOwner { control: id, part })),
                 );
             }
-            if let Some(request) = view.focus_request.take_if(|request| {
-                request.is_current(tree, root) && rows.bound_parts(tree, &request.key).is_some()
-            }) {
-                view.active.insert(request.seat, request.key);
-            }
+            view.focus_requests.retain(|request| {
+                if request.is_current(tree, root) && rows.bound_parts(tree, &request.key).is_some()
+                {
+                    view.active.insert(request.seat, request.key.clone());
+                    false
+                } else {
+                    true
+                }
+            });
         }
         self.update_tree_hover(tree, id);
         self.project(tree, id);
         if let Some(rows) = self.tree_view_mut(id).and_then(|view| view.rows.as_mut()) {
             rows.pool.flush(tree, store)?;
         }
+        self.settle_logical_focus(tree);
         Ok(())
     }
 
@@ -1746,7 +1843,7 @@ impl BaseRuntime {
 
     fn tree_view_needs_layout(&self, tree: &UiTree, id: ControlId) -> bool {
         self.tree_view(id).is_some_and(|view| {
-            view.focus_request.is_some()
+            !view.focus_requests.is_empty()
                 || view.rename.as_ref().is_some_and(|rename| {
                     !view.rename_is_current(tree, self.controls[id].root, rename)
                 })
@@ -1840,10 +1937,11 @@ impl BaseRuntime {
         id: ControlId,
     ) {
         self.pooled_trees.remove(&id);
+        tree.clear_logical_focus_cursors(self.controls[id].root);
         self.cancel_tree_rename(tree, id, false);
         if let Some(view) = self.tree_view_mut(id) {
             view.pending_skin = None;
-            view.focus_request = None;
+            view.focus_requests.clear();
             view.hover = None;
             view.dwell = Duration::ZERO;
             if let Some(rows) = view.rows.take() {
@@ -1873,12 +1971,17 @@ impl BaseRuntime {
             return None;
         }
         let key = if target == control.root {
-            if view.focus_request.as_ref().is_some_and(|request| {
-                request.seat == seat && request.is_current(tree, control.root)
-            }) || matches!(
-                source,
-                ChangeSource::Mouse | ChangeSource::Touch | ChangeSource::Pen | ChangeSource::Ray3D
-            ) {
+            if view
+                .focus_request(seat)
+                .is_some_and(|request| request.is_current(tree, control.root))
+                || matches!(
+                    source,
+                    ChangeSource::Mouse
+                        | ChangeSource::Touch
+                        | ChangeSource::Pen
+                        | ChangeSource::Ray3D
+                )
+            {
                 return None;
             }
             view.active_entry(&control.accepted, seat)?.row.key.clone()
@@ -1912,7 +2015,7 @@ impl BaseRuntime {
                 let Behavior::TreeView(view) = &mut control.behavior else {
                     return None;
                 };
-                view.focus_request = None;
+                view.cancel_focus_request(seat);
                 view.active.insert(seat, key.clone());
                 let value = view.select_value(
                     &control.accepted,
@@ -2031,11 +2134,11 @@ impl BaseRuntime {
         let seat = input.event.seat();
         if let Some((id, before)) = input.before.and_then(|node| self.target(input.tree, node))
             && let Some(view) = self.tree_view_mut(id)
-            && view.focus_request.as_ref().is_some_and(|request| {
-                request.seat == seat && !request.is_current(input.tree, before)
-            })
+            && view
+                .focus_request(seat)
+                .is_some_and(|request| !request.is_current(input.tree, before))
         {
-            view.focus_request = None;
+            view.cancel_focus_request(seat);
         }
         if matches!(
             input.event,
@@ -2110,7 +2213,7 @@ impl BaseRuntime {
                 let root = self.controls[id].root;
                 let _ = input.tree.set_focus_for_seat(input.surface, seat, root);
                 if let Some(view) = self.tree_view_mut(id) {
-                    view.focus_request = None;
+                    view.cancel_focus_request(seat);
                     view.active.insert(seat, key);
                 }
                 self.arm_tree_drag(input.tree, id, node, pointer);
@@ -2176,9 +2279,8 @@ impl BaseRuntime {
         };
         let control = &self.controls[id];
         let entry = view
-            .focus_request
-            .as_ref()
-            .filter(|request| request.seat == seat && request.is_current(input.tree, control.root))
+            .focus_request(seat)
+            .filter(|request| request.is_current(input.tree, control.root))
             .and_then(|request| view.model.get(&request.key))
             .or_else(|| view.active_entry(&control.accepted, seat));
         let Some(entry) = entry else {
@@ -2259,9 +2361,8 @@ impl BaseRuntime {
             return false;
         };
         let key = view
-            .focus_request
-            .as_ref()
-            .filter(|request| request.seat == seat && request.is_current(tree, control.root))
+            .focus_request(seat)
+            .filter(|request| request.is_current(tree, control.root))
             .map(|request| &request.key)
             .or_else(|| {
                 view.active_entry(&control.accepted, seat)

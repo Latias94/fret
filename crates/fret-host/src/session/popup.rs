@@ -3,7 +3,7 @@ use std::iter::successors;
 use fret_core::behaviors::{Layer, LayerKind, Placement, compute_placement};
 use fret_core::layout::RootSizing;
 use fret_core::semantics::SemanticsFlags;
-use fret_core::{NodeId, TreeId};
+use fret_core::{NodeId, PseudoState, TreeId};
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -118,8 +118,14 @@ impl InTreePopup {
         self.tree == ui.tree.id() && ui.tree.layer_surface(self.root) == Some(ui.root)
     }
 
-    fn close(self, ui: &mut HostedSurface) -> bool {
-        self.is_presented(ui) && ui.tree.close_layer(self.root)
+    fn is_exiting(&self, ui: &HostedSurface) -> bool {
+        ui.tree
+            .pseudo_state(self.root)
+            .contains(PseudoState::EXITING)
+    }
+
+    fn retire(&self, ui: &mut HostedSurface) -> bool {
+        !self.is_exiting(ui) && ui.tree.retire_layer(self.root)
     }
 }
 
@@ -130,8 +136,9 @@ impl InTreePopups {
     fn open(&mut self, ui: &mut HostedSurface, request: NativePopup) -> Result<(), HostError> {
         self.prune(ui);
         let root = request.fallback_root;
+        let reopening = self.can_reopen(ui, request);
         if anchor_bounds(ui, request.anchor).is_none()
-            || ui.tree.layers().contains(root)
+            || !reopening && (self.contains(ui, request.surface) || ui.tree.layers().contains(root))
             || ui.tree.parent(root).is_some() && !ui.tree.layers().is_layer_root(root)
         {
             return Err(HostError::PopupUnavailable);
@@ -147,11 +154,13 @@ impl InTreePopups {
         ui.tree
             .open_layer(ui.root, layer)
             .map_err(|_| HostError::PopupUnavailable)?;
-        self.0.push(InTreePopup {
-            surface: request.surface,
-            tree: ui.tree.id(),
-            root,
-        });
+        if !reopening {
+            self.0.push(InTreePopup {
+                surface: request.surface,
+                tree: ui.tree.id(),
+                root,
+            });
+        }
         Ok(())
     }
 
@@ -161,12 +170,24 @@ impl InTreePopups {
             .any(|popup| popup.surface == surface && popup.is_presented(ui))
     }
 
+    fn can_reopen(&self, ui: &HostedSurface, request: NativePopup) -> bool {
+        self.0.iter().any(|popup| {
+            popup.surface == request.surface
+                && popup.root == request.fallback_root
+                && popup.is_presented(ui)
+                && popup.is_exiting(ui)
+        })
+    }
+
     fn close(&mut self, ui: &mut HostedSurface, surface: SurfaceId) -> bool {
         self.prune(ui);
-        self.0
+        let closed = self
+            .0
             .iter()
-            .position(|popup| popup.surface == surface)
-            .is_some_and(|index| self.0.remove(index).close(ui))
+            .find(|popup| popup.surface == surface)
+            .is_some_and(|popup| popup.retire(ui));
+        self.prune(ui);
+        closed
     }
 
     pub(super) fn close_all(&mut self, ui: Option<&mut HostedSurface>) -> bool {
@@ -176,7 +197,7 @@ impl InTreePopups {
         };
         let mut closed = false;
         for popup in self.0.drain(..).rev() {
-            closed |= popup.close(ui);
+            closed |= popup.is_presented(ui) && ui.tree.close_layer(popup.root);
         }
         closed
     }
@@ -192,9 +213,16 @@ impl InTreePopups {
         native_focus: Option<bool>,
     ) -> bool {
         match ui {
-            Some(ui) if available && native_focus != Some(false) => {
+            Some(ui) if available => {
                 self.prune(ui);
-                false
+                let mut closed = false;
+                if native_focus == Some(false) {
+                    for popup in self.0.iter().rev() {
+                        closed |= popup.is_presented(ui) && popup.retire(ui);
+                    }
+                    self.prune(ui);
+                }
+                closed
             }
             ui => self.close_all(ui),
         }
@@ -209,7 +237,7 @@ impl<A: HostApp> Driver<A> {
     ) -> Result<(), HostError> {
         let host = &self.session;
         if host.dock.window(request.surface).is_some()
-            || host.windows.values().any(|window| {
+            || host.windows.iter().any(|(&id, window)| {
                 window
                     .popup
                     .as_ref()
@@ -217,7 +245,11 @@ impl<A: HostApp> Driver<A> {
                     || window
                         .active
                         .and_then(|id| host.surfaces.get(&id))
-                        .is_some_and(|(ui, _)| window.in_tree_popups.contains(ui, request.surface))
+                        .is_some_and(|(ui, _)| {
+                            window.in_tree_popups.contains(ui, request.surface)
+                                && (id != request.owner
+                                    || !window.in_tree_popups.can_reopen(ui, request))
+                        })
             })
         {
             return Err(HostError::Dock);
@@ -228,6 +260,13 @@ impl<A: HostApp> Driver<A> {
             .filter(|owner| !owner.retiring && owner.window.is_minimized() != Some(true))
             .ok_or(HostError::PopupUnavailable)?;
         let owner_surface = owner.active.ok_or(HostError::PopupUnavailable)?;
+        if host
+            .surfaces
+            .get(&owner_surface)
+            .is_some_and(|(ui, _)| owner.in_tree_popups.can_reopen(ui, request))
+        {
+            return self.open_in_tree_popup(request);
+        }
         // Wayland reports an unavailable client origin for top-level windows.
         let origin = owner.window.inner_position().ok();
         present_popup(
@@ -611,8 +650,12 @@ fn sync_in_tree_popups(
     if window.in_tree_popups.0.is_empty() {
         return;
     }
-    let owner_available = !window.retiring && window.window.is_minimized() != Some(true);
-    let native_focus = dismiss_on_blur.then(|| window.window.has_focus());
+    let owner_available = !window.retiring;
+    let native_focus = if window.window.is_minimized() == Some(true) {
+        Some(false)
+    } else {
+        dismiss_on_blur.then(|| window.window.has_focus())
+    };
     let ui = window.active_surface(surfaces).map(|(_, ui)| ui);
     if window
         .in_tree_popups
@@ -881,3 +924,75 @@ fn working_area(_monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
 #[cfg(test)]
 #[path = "../../tests/support/native_popup.rs"]
 mod tests;
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    use fret_core::{NodeKind, NodeStyle, UiTree, layout::Length, text::TextLayoutCache};
+
+    #[test]
+    fn close_popup_retires_fallback_and_preserves_its_reopen_reservation() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let anchor = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(64.0);
+                    style.height = Length::Px(28.0);
+                }),
+            )
+            .unwrap();
+        let fallback_root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let request = NativePopup {
+            owner: HostWindowId::PRIMARY,
+            surface: SurfaceId(4),
+            anchor,
+            placement: Placement::default(),
+            working_area: None,
+            fallback_root,
+        };
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        let mut popups = InTreePopups::default();
+        let mut text = TextLayoutCache::new();
+        let screen = UiSurface::ScreenOverlay {
+            width: 320.0,
+            height: 240.0,
+            scale_factor: 1.0,
+        };
+        ui.step(
+            super::super::frame_input(root, screen, 0.0),
+            &mut text,
+            None,
+        )
+        .unwrap();
+
+        popups.open(&mut ui, request).unwrap();
+        ui.tree.set_exit_transition(fallback_root, true);
+        assert!(popups.close(&mut ui, request.surface));
+        assert!(popups.can_reopen(&ui, request));
+        assert!(popups.contains(&ui, request.surface));
+        let exit_epoch = ui.tree.transition_epoch(fallback_root).unwrap();
+        assert!(!popups.close(&mut ui, request.surface));
+        assert_eq!(ui.tree.transition_epoch(fallback_root), Some(exit_epoch));
+
+        ui.tree.finish_exit_transition(fallback_root);
+        popups.open(&mut ui, request).unwrap();
+        let _ = ui.tree.tick_animations(0.0);
+        assert_eq!(ui.tree.layer_surface(fallback_root), Some(root));
+        assert!(!popups.can_reopen(&ui, request));
+        assert_ne!(ui.tree.transition_epoch(fallback_root), Some(exit_epoch));
+        assert_eq!(popups.0.len(), 1);
+
+        assert!(popups.close(&mut ui, request.surface));
+        ui.tree.finish_exit_transition(fallback_root);
+        let _ = ui.tree.tick_animations(0.0);
+        assert!(!popups.contains(&ui, request.surface));
+        popups.open(&mut ui, request).unwrap();
+        assert!(popups.close(&mut ui, request.surface));
+        assert!(popups.sync_owner(Some(&mut ui), false, None));
+        assert_eq!(ui.tree.layer_surface(fallback_root), None);
+        assert!(popups.0.is_empty());
+    }
+}

@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
 use fret_base::fuzzy_match;
-use fret_core::{CommandAvailability, CommandDescriptor, SeatId, UiAction, UiValue};
+use fret_core::{
+    CommandAvailability, CommandDescriptor, NodeId, PseudoState, SeatId, UiAction, UiValue,
+};
 use fret_host::session::HostedSurface;
 
 use super::{find, get_str, set_label, set_value};
 
 const OPEN: &str = "editor.palette_open";
+
+fn is_open(ui: &HostedSurface, panel: NodeId) -> bool {
+    ui.tree.layers().contains(panel) && !ui.tree.pseudo_state(panel).contains(PseudoState::EXITING)
+}
 
 pub(super) fn register(ui: &mut HostedSurface) {
     let action = ui.store.action_interner_mut().intern(OPEN);
@@ -29,10 +35,14 @@ pub(super) fn refresh(ui: &mut HostedSurface) {
     let Ok(panel) = find(ui, "palette-panel") else {
         return;
     };
-    let Some(context) = ui
-        .tree
-        .layer_command_context(panel, SeatId::PRIMARY)
-        .cloned()
+    let open = is_open(ui, panel);
+    let Some(context) = open
+        .then(|| {
+            ui.tree
+                .layer_command_context(panel, SeatId::PRIMARY)
+                .cloned()
+        })
+        .flatten()
         .or_else(|| {
             ui.tree
                 .capture_command_context(ui.root, SeatId::PRIMARY, ui.tree.focused())
@@ -52,7 +62,7 @@ pub(super) fn refresh(ui: &mut HostedSurface) {
                 return None;
             }
             let matched = fuzzy_match(command.label.as_str(), query.trim())?;
-            let available = if ui.tree.layers().contains(panel) {
+            let available = if open {
                 ui.tree
                     .evaluate_overlay_command(panel, command.action, &context, None)
             } else {
@@ -107,7 +117,7 @@ pub(super) fn handle(ui: &mut HostedSurface, action: &UiAction) -> bool {
     };
     match name {
         OPEN => {
-            if !ui.tree.layers().contains(panel) {
+            if !is_open(ui, panel) {
                 if let Some(context) = command_context.clone().or_else(|| {
                     ui.tree
                         .capture_command_context(ui.root, *seat, ui.tree.focused())

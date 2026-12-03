@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeSource, CueId, CueTrigger, EditPhase, HapticKind, InputEvent, InputResponse, KeyCode,
-    NavDirection, NodeId, PointerButton, PointerId, PseudoState, UiTree,
+    KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState, UiTree,
     input::{PointerCapture, PointerPhase},
     semantics::{SemanticActionRequest, SemanticsActions as A, SemanticsNumeric},
 };
@@ -384,6 +384,10 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
     );
     assert_eq!(ui.tree.text_edit(field).unwrap().draft(), "２０");
     number_input(&mut ui, &mut number, InputEvent::TextCommit("20".into()));
+    assert!(number_input(&mut ui, &mut number, key(KeyCode::Enter)).ime_owned);
+    assert!(ui.take_output().actions.is_empty());
+    let stroke = KeyStroke::logical(KeyCode::Enter, Default::default());
+    assert!(number_input(&mut ui, &mut number, InputEvent::KeyUp { stroke }).ime_owned);
     number_input(&mut ui, &mut number, key(KeyCode::Enter));
     assert_eq!(
         number_edits(

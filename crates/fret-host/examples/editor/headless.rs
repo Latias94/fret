@@ -505,7 +505,7 @@ pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) ->
 mod tests {
     use super::super::{PRIMARY, docking, model, studio::STAGE};
     use super::*;
-    use fret_core::{NavDirection, layout::Direction};
+    use fret_core::{NavDirection, PseudoState, layout::Direction};
     use fret_data::{
         UiReflect,
         i18n::{L10nRequest, Localizer, PseudoLocalizer},
@@ -594,6 +594,7 @@ mod tests {
             ] {
                 let header = labelled(&scene, menu)?;
                 click(&mut editor, SCENE, &mut scene, header)?;
+                editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(150))?;
                 let entry = labelled(&scene, item)?;
                 let layer = scene
                     .tree
@@ -605,11 +606,19 @@ mod tests {
                         .any(|node| node == layer.root)
                 );
                 click(&mut editor, SCENE, &mut scene, entry)?;
-                assert!(scene.tree.layer_surface(layer.root).is_none());
                 assert_eq!(
                     editor.app.workspace.document.targets.objects[0].visible, expected_visibility,
                     "{item}"
                 );
+                assert!(
+                    scene
+                        .tree
+                        .pseudo_state(layer.root)
+                        .contains(PseudoState::EXITING),
+                    "{item}"
+                );
+                editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(150))?;
+                assert!(scene.tree.layer_surface(layer.root).is_none());
             }
             assert!(!editor.app.workspace.document.history.is_dirty());
             assert_eq!(editor.app.workspace.document.history.undo_len(), 1);
@@ -1131,6 +1140,29 @@ mod tests {
         scene: &mut HostedSurface,
         command: &str,
     ) -> Result<Vec<HostCommand>> {
+        open_palette(editor, scene)?;
+        let panel = find(scene, "palette-panel")?;
+        assert!(scene.tree.layers().contains(panel));
+        assert!(
+            !scene
+                .tree
+                .pseudo_state(panel)
+                .contains(PseudoState::EXITING)
+        );
+        editor.frame(SCENE, scene, SIZE, Duration::from_millis(150))?;
+        let search = find(scene, "palette-query")?;
+        assert_eq!(scene.tree.focused(), Some(search));
+        let commands = enter(editor, SCENE, scene, command)?;
+        assert!(
+            scene
+                .tree
+                .pseudo_state(panel)
+                .contains(PseudoState::EXITING)
+        );
+        Ok(commands)
+    }
+
+    fn open_palette(editor: &mut HeadlessEditor, scene: &mut HostedSurface) -> Result<()> {
         let mut modifiers = primary();
         modifiers.shift = true;
         key(
@@ -1140,12 +1172,135 @@ mod tests {
             KeyCode::Character("p".into()),
             modifiers,
         )?;
-        let panel = find(scene, "palette-panel")?;
-        assert!(scene.tree.layers().contains(panel));
-        editor.frame(SCENE, scene, SIZE, Duration::from_millis(150))?;
-        let search = find(scene, "palette-query")?;
-        assert_eq!(scene.tree.focused(), Some(search));
-        enter(editor, SCENE, scene, command)
+        Ok(())
+    }
+
+    #[test]
+    fn palette_reopen_reverses_exit_and_routes_only_to_the_new_target() -> Result<()> {
+        use fret_core::{ChangeSource, CommandDescriptor, EventKind, SeatId, UiAction, UiValue};
+
+        with_workbench_stack(|| {
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            let [first, second] =
+                [0, 1].map(|index| editor.app.workspace.hierarchy.row(index).unwrap());
+            let panel = find(&scene, "palette-panel")?;
+            let search = find(&scene, "palette-query")?;
+            let action = scene
+                .store
+                .action_interner_mut()
+                .intern("test.inspect_target");
+            scene.tree.commands_mut().register(
+                CommandDescriptor::new(action, "Check target").with_argument_resolver(
+                    move |_, context| match context.target() {
+                        target if target == first => Some(UiValue::I64(0)),
+                        target if target == second => Some(UiValue::I64(1)),
+                        _ => None,
+                    },
+                ),
+            );
+            assert!(scene.tree.set_focus_in(scene.root, first));
+            open_palette(&mut editor, &mut scene)?;
+            let first_context = scene
+                .tree
+                .layer_command_context(panel, SeatId::PRIMARY)
+                .unwrap()
+                .clone();
+            assert_eq!(first_context.target(), first);
+            editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(150))?;
+            let exit_end = scene
+                .store
+                .action_interner_mut()
+                .intern("test.palette_exit_end");
+            scene
+                .tree
+                .set_event_actions(panel, &[(EventKind::AnimationEnd, exit_end)]);
+            key(
+                &mut editor,
+                SCENE,
+                &mut scene,
+                KeyCode::Escape,
+                Modifiers::default(),
+            )?;
+            let exit_epoch = scene.tree.transition_epoch(panel).unwrap();
+            editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(45))?;
+            assert!(scene.tree.set_focus_in(scene.root, second));
+            let exiting_opacity = scene.tree.style(panel).unwrap().opacity;
+            assert!(exiting_opacity > 0.0 && exiting_opacity < 1.0);
+            assert!(
+                scene
+                    .tree
+                    .pseudo_state(panel)
+                    .contains(PseudoState::EXITING)
+            );
+
+            open_palette(&mut editor, &mut scene)?;
+            assert_eq!(
+                scene
+                    .tree
+                    .layer_command_context(panel, SeatId::PRIMARY)
+                    .unwrap()
+                    .target(),
+                second
+            );
+            assert!(!scene.tree.execute_overlay_command(
+                panel,
+                action,
+                &first_context,
+                None,
+                ChangeSource::Keyboard
+            ));
+            assert_eq!(scene.tree.focused(), Some(search));
+            assert!(
+                !scene
+                    .tree
+                    .pseudo_state(panel)
+                    .contains(PseudoState::EXITING)
+            );
+            assert_ne!(scene.tree.transition_epoch(panel), Some(exit_epoch));
+            assert!((scene.tree.style(panel).unwrap().opacity - exiting_opacity).abs() < 0.001);
+            editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(65))?;
+            assert_eq!(scene.tree.layer_surface(panel), Some(scene.root));
+            assert!(scene.tree.style(panel).unwrap().opacity > exiting_opacity);
+            assert!(!scene.tree.pending_actions().iter().any(|event| {
+                matches!(event, UiAction::Trigger { action, .. } if *action == exit_end)
+            }));
+
+            editor.dispatch(
+                SCENE,
+                &mut scene,
+                InputEvent::TextCommit("Check target".into()),
+            )?;
+            let submit = InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, Modifiers::default()),
+                repeat: false,
+            };
+            assert!(
+                scene
+                    .tree
+                    .dispatch(scene.root, submit, Default::default())
+                    .consumed
+            );
+            scene
+                .store
+                .resolve_authored_events(&mut scene.tree, |_, _, _| false);
+            let submitted: Vec<_> = scene.tree.drain_actions().collect();
+            let submit_id = scene
+                .store
+                .action_interner_mut()
+                .intern("editor.palette_submit");
+            let [submission] = submitted.iter().filter(|event| {
+                matches!(event, UiAction::Trigger { action, .. } if *action == submit_id)
+            }).collect::<Vec<_>>().try_into().unwrap();
+            assert!(super::super::palette::handle(&mut scene, submission));
+            let [invocation] = scene.tree.drain_actions().filter(|event| {
+                matches!(event, UiAction::Trigger { action: emitted, .. } if *emitted == action)
+            }).collect::<Vec<_>>().try_into().unwrap();
+            assert!(
+                matches!(invocation, UiAction::Trigger { source, payload: Some(UiValue::I64(1)), command_context: Some(context), .. }
+                if source == second && context.target() == second)
+            );
+            Ok(())
+        })
     }
 
     fn dock_workflow(
@@ -1328,6 +1483,137 @@ mod tests {
     #[test]
     fn workbench_pseudo_localization_and_accessibility() -> Result<()> {
         with_workbench_stack(check_localized_workbench)
+    }
+
+    #[test]
+    fn select_presence_replays_removal_into_live_accesskit_tree() -> Result<()> {
+        use accesskit::{NodeId as AccessId, TreeId};
+        use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+        use fret_a11y::{Accessibility, GraftTarget};
+        use fret_base::BaseRuntime;
+        use fret_core::{
+            SeatId, UiTree,
+            layout::{LayoutPass, ViewportMetrics},
+        };
+        use fret_data::{DataStore, parse_blueprint};
+
+        struct IgnoreChanges;
+        impl TreeChangeHandler for IgnoreChanges {
+            fn node_added(&mut self, _: &NodeRef<'_>) {}
+            fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
+            fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
+            fn node_removed(&mut self, _: &NodeRef<'_>) {}
+        }
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut controls = BaseRuntime::default();
+        let mut text = TextLayoutCache::new();
+        let mount = controls.mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"
+                template Picker {
+                    box width=320 height=240 {
+                        select id=picker width=180 {
+                            box id=opener part=trigger width=100 height=30 aria-label=Pick
+                            box id=popup part=content width=100 flex-direction=column {
+                                text "One" id=one part=option item-key=one height=24
+                                text "Two" id=two part=option item-key=two height=24
+                            }
+                        }
+                    }
+                }
+            "#,
+            )?,
+            "Picker",
+            Default::default(),
+        )?;
+        let root = mount.root();
+        let [picker, opener, popup, one, two] =
+            ["picker", "opener", "popup", "one", "two"].map(|key| {
+                mount
+                    .live_nodes()
+                    .find(|&node| tree.key(node) == Some(key))
+                    .unwrap()
+            });
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        let mut publish = |tree: &mut UiTree| {
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([320.0, 240.0])).with_text(&mut text, 1.0),
+            );
+            bridge.update(
+                tree,
+                root,
+                &mut text,
+                GraftTarget {
+                    tree_id: TreeId::ROOT,
+                    scale: 1.0,
+                },
+            )
+        };
+        let mut consumer = Tree::new(publish(&mut tree).pop().unwrap(), true);
+        assert!(tree.set_focus_in(root, opener));
+        let id = controls.control(picker).unwrap();
+        assert!(controls.open_collection(&mut tree, root, id, SeatId::PRIMARY));
+        tree.set_exit_transition(popup, true);
+        let [opener_id, popup_id, first_id, second_id] =
+            [opener, popup, one, two].map(|node| AccessId(tree.semantics_id(node)));
+        for update in publish(&mut tree) {
+            consumer.update_and_process_changes(update, &mut IgnoreChanges);
+        }
+        let node = |consumer: &Tree, id| {
+            consumer
+                .state()
+                .node_by_tree_local_id(id, TreeId::ROOT)
+                .is_some()
+        };
+        let active = |consumer: &Tree| {
+            consumer
+                .state()
+                .node_by_tree_local_id(opener_id, TreeId::ROOT)
+                .unwrap()
+                .data()
+                .active_descendant()
+        };
+        assert_eq!(active(&consumer), Some(first_id));
+        assert!(
+            [popup_id, first_id, second_id]
+                .into_iter()
+                .all(|id| node(&consumer, id))
+        );
+
+        let _ = controls.dispatch(
+            &mut tree,
+            &mut store,
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+                repeat: false,
+            },
+            Default::default(),
+        );
+        let attempt = tree.drain_dismiss_attempts().next().unwrap();
+        assert!(controls.resolve_collection_dismissal(&mut tree, &store, attempt, true));
+        for exit_complete in [false, true] {
+            if exit_complete {
+                tree.finish_exit_transition(popup);
+                let _ = tree.tick_animations(0.0);
+            }
+            for update in publish(&mut tree) {
+                consumer.update_and_process_changes(update, &mut IgnoreChanges);
+            }
+            assert_eq!(tree.layer_surface(popup).is_none(), exit_complete);
+            assert!(
+                [popup_id, first_id, second_id]
+                    .into_iter()
+                    .all(|id| !node(&consumer, id))
+            );
+            assert_eq!(active(&consumer), None);
+        }
+        Ok(())
     }
 
     fn check_localized_workbench() -> Result<()> {

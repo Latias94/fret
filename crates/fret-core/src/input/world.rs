@@ -2,8 +2,8 @@ use fret_render::UiSurface;
 use smallvec::SmallVec;
 
 use super::{
-    DispatchOptions, HoverTracking, InputEvent, InputResponse, Modifiers, PointerButton, PointerId,
-    PointerPhase, ScrollPhase,
+    DispatchOptions, HoverTracking, InputEvent, InputResponse, InputSample, Modifiers,
+    PointerButton, PointerId, PointerPhase, ScrollPhase,
 };
 use crate::{NodeId, SurfaceMapping, UiTree};
 
@@ -159,11 +159,15 @@ impl UiTree {
         &mut self,
         root: NodeId,
         mapping: SurfaceMapping,
-        event: InputEvent,
+        sample: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        let Some(pointer) = event.pointer() else {
-            return self.dispatch_surface_pointer(root, event, options);
+        let sample = sample.into();
+        if self.suppress_emulated_input(&sample.event, sample.origin) {
+            return super::suppressed_input();
+        }
+        let Some(pointer) = sample.event.pointer() else {
+            return self.dispatch_classified_surface_pointer(root, sample.event, options);
         };
         let owned = match pointer.phase {
             PointerPhase::Move(_) | PointerPhase::Up(_) => self
@@ -199,7 +203,7 @@ impl UiTree {
             }
             other => other,
         };
-        self.dispatch_surface_pointer(root, phase.at(pointer.id, point), options)
+        self.dispatch_classified_surface_pointer(root, phase.at(pointer.id, point), options)
     }
 
     /// Dispatch on one candidate surface during HUD/world/scene arbitration. A surface that
@@ -208,6 +212,19 @@ impl UiTree {
     /// non-primary buttons can visit several surfaces while hover follows the pointer route.
     #[must_use]
     pub fn dispatch_surface_pointer(
+        &mut self,
+        root: NodeId,
+        sample: impl Into<InputSample>,
+        options: DispatchOptions<'_>,
+    ) -> InputResponse {
+        let sample = sample.into();
+        if self.suppress_emulated_input(&sample.event, sample.origin) {
+            return super::suppressed_input();
+        }
+        self.dispatch_classified_surface_pointer(root, sample.event, options)
+    }
+
+    fn dispatch_classified_surface_pointer(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -222,7 +239,7 @@ impl UiTree {
             ) => HoverTracking::Candidate,
             _ => HoverTracking::Preserve,
         };
-        let response = self.dispatch_input(root, event, options, hover);
+        let response = self.dispatch_classified_input(root, event, options, hover);
         if !response.consumed
             && let Some(pointer) = pointer
         {
@@ -230,6 +247,7 @@ impl UiTree {
                 self.input.buttons.retain(|press| {
                     press.key != (pointer.id, button) || press.surface != Some(root)
                 });
+                self.clear_outside_press(root, pointer.id, button);
             }
             if matches!(
                 pointer.phase,

@@ -433,7 +433,7 @@ impl UiTree {
             let (surface, tx) = tree.trigger_origin(context.target);
             if let Some(overlay) = overlay {
                 let closing_root = tree.layers().menu_group(overlay).unwrap_or(overlay);
-                let _ = tree.close_layer(closing_root);
+                let _ = tree.retire_layer(closing_root);
             }
             if restore_focus
                 && context.route() != CommandRoute::Hover

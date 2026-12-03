@@ -210,6 +210,88 @@ fn snapshot_restores_mount_state_and_only_matching_live_instance_names() {
 }
 
 #[test]
+fn pooled_visual_links_follow_the_new_key_after_recycling() {
+    use fret_core::PseudoState;
+
+    let module = parse_blueprint(
+        r##"
+        template Row {
+            state selected #false
+            box id=source selected="{selected}" {
+                text id=decoration "Mark" visual-from="#source selected hover"
+            }
+        }
+    "##,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut pool = VirtualRowPool::new(module, "Row", 1, ["selected"]);
+    pool.reconcile(&mut tree, &mut store, root, [("old", &[true.into()][..])])
+        .unwrap();
+    pool.flush(&mut tree, &mut store).unwrap();
+    let source = tree.find_by_key(root, "source").unwrap();
+    let target = tree.find_by_key(root, "decoration").unwrap();
+    assert_eq!(
+        tree.state_attr(target, "data-visual-selected"),
+        Some("true")
+    );
+    pool.reconcile(&mut tree, &mut store, root, [("new", &[false.into()][..])])
+        .unwrap();
+    pool.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.find_by_key(root, "decoration"), Some(target));
+    assert_eq!(tree.state_attr(target, "data-visual-selected"), None);
+    tree.set_pseudo_state(source, PseudoState::HOVERED, true);
+    assert_eq!(tree.state_attr(target, "data-visual-hover"), Some("true"));
+    pool.reconcile(&mut tree, &mut store, root, std::iter::empty())
+        .unwrap();
+    tree.set_pseudo_state(source, PseudoState::HOVERED, true);
+    assert_eq!(tree.state_attr(target, "data-visual-hover"), None);
+}
+
+#[test]
+fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
+    use fret_core::{NodeKind, NodeStyle, PseudoState};
+    use fret_data::patch::{VirtualRowPool, VirtualRowPoolError};
+
+    let module = parse_blueprint(
+        r##"
+        template Row {
+            state selected: bool = #true
+            box id=source selected="{selected}" {
+                box id=decoration visual-from="#source selected"
+            }
+        }
+        "##,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut pool = VirtualRowPool::new(module, "Row", 1, ["selected"]);
+    assert!(matches!(
+        pool.reconcile(&mut tree, &mut store, root, [("bad", &["invalid".into()][..])]),
+        Err(VirtualRowPoolError::InvalidValue(field)) if field == "selected"
+    ));
+    let source = tree.find_by_key(root, "source").unwrap();
+    let target = tree.find_by_key(root, "decoration").unwrap();
+    let attr = "data-visual-selected";
+    assert_eq!(tree.state_attr(target, attr), None);
+    tree.set_pseudo_state(source, PseudoState::SELECTED, true);
+    assert_eq!(tree.state_attr(target, attr), None);
+
+    pool.reconcile(&mut tree, &mut store, root, [("valid", &[true.into()][..])])
+        .unwrap();
+    assert_eq!(tree.find_by_key(root, "decoration"), Some(target));
+    assert_eq!(tree.state_attr(target, attr), Some("true"));
+}
+
+#[test]
 fn recycled_row_sources_are_excluded_from_capture_and_hydration() {
     let module = parse_blueprint(r#"template Row { state title ""; text "{title}"; }"#)
         .unwrap()

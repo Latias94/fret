@@ -212,6 +212,178 @@ fn up(id: PointerId, x: f32, y: f32) -> InputEvent {
 }
 
 #[test]
+fn touch_cooldown_filters_only_explicitly_emulated_samples() {
+    use fret_core::{ActionId, ChangeSource, InputOrigin, UiAction};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 28.0, 28.0));
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 80.0, 80.0))
+        .unwrap();
+    tree.set_click_action(target, Some(ActionId(1)));
+    let touch = PointerId::Touch(1);
+    for event in [down(touch, 10.0, 10.0), up(touch, 10.0, 10.0)] {
+        assert!(tree.dispatch(root, event, Default::default()).consumed);
+    }
+    let _ = tree.drain_actions().count();
+    let pen = PointerId::Pen(4);
+    for (id, origin, expected) in [
+        (PointerId::Mouse, InputOrigin::TouchEmulated, None),
+        (
+            PointerId::Mouse,
+            InputOrigin::Real,
+            Some(ChangeSource::Mouse),
+        ),
+        (pen, InputOrigin::Real, Some(ChangeSource::Pen)),
+        (
+            PointerId::Mouse,
+            InputOrigin::Programmatic,
+            Some(ChangeSource::Mouse),
+        ),
+    ] {
+        for event in [down(id, 10.0, 10.0), up(id, 10.0, 10.0)] {
+            let response = tree.dispatch(root, event.with_origin(origin), Default::default());
+            assert_eq!(response.suppressed, expected.is_none());
+        }
+        let actual = tree.drain_actions().find_map(|action| match action {
+            UiAction::Trigger { source_kind, .. } => Some(source_kind),
+            _ => None,
+        });
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn admitted_emulated_press_keeps_its_release_or_cancel_after_a_touch() {
+    use fret_core::{InputOrigin, input::PointerPhase};
+
+    for cancel in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let target = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
+        tree.set_click_action(target, Some(ActionId(1)));
+        let mouse = PointerId::Mouse;
+        let dispatch = |tree: &mut UiTree, event: InputEvent| {
+            tree.dispatch(
+                root,
+                event.with_origin(InputOrigin::TouchEmulated),
+                Default::default(),
+            )
+        };
+        let pressed = dispatch(&mut tree, down(mouse, 5.0, 5.0));
+        assert_eq!(pressed.target, Some(target));
+        let _ = tree.dispatch(
+            root,
+            down(PointerId::Touch(1), 5.0, 5.0),
+            Default::default(),
+        );
+        let motion = PointerPhase::Move([1.0, 0.0]).at(mouse, [6.0, 5.0]);
+        assert!(!dispatch(&mut tree, motion).suppressed);
+        let terminal = if cancel {
+            InputEvent::PointerCancel { id: mouse }
+        } else {
+            up(mouse, 6.0, 5.0)
+        };
+        let response = dispatch(&mut tree, terminal);
+        assert!(response.consumed && !response.suppressed);
+        assert!(tree.pointer_capture(mouse).is_none());
+        assert_eq!(tree.drain_actions().count(), usize::from(!cancel));
+        assert!(dispatch(&mut tree, down(mouse, 5.0, 5.0)).suppressed);
+    }
+}
+
+#[test]
+fn suppressed_emulated_gesture_settles_even_when_released_in_a_letterbox_bar() {
+    use fret_core::{InputOrigin, UiScalePolicy, UiScaleSnap};
+
+    let mapping = UiScalePolicy::ContainAspect {
+        reference: [80.0, 40.0],
+    }
+    .resolve(
+        [80.0, 80.0],
+        1.0,
+        1.0,
+        UiScaleSnap::Continuous,
+        Default::default(),
+    );
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
+    tree.set_click_action(target, Some(ActionId(1)));
+    let mouse = PointerId::Mouse;
+    let dispatch = |tree: &mut UiTree, event: InputEvent| {
+        tree.dispatch_mapped_surface_pointer(
+            root,
+            mapping,
+            event.with_origin(InputOrigin::TouchEmulated),
+            Default::default(),
+        )
+    };
+    let _ = tree.dispatch_mapped_surface_pointer(
+        root,
+        mapping,
+        down(PointerId::Touch(1), 5.0, 25.0),
+        Default::default(),
+    );
+    assert!(dispatch(&mut tree, down(mouse, 5.0, 25.0)).suppressed);
+    let _ = tree.tick_caret(1.0);
+    assert!(dispatch(&mut tree, up(mouse, 5.0, 10.0)).suppressed);
+    let pressed = dispatch(&mut tree, down(mouse, 5.0, 25.0));
+    assert_eq!(pressed.target, Some(target));
+    let released = dispatch(&mut tree, up(mouse, 5.0, 10.0));
+    assert!(released.consumed && !released.suppressed);
+    assert!(tree.pointer_capture(mouse).is_none());
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn ime_confirmation_is_scoped_to_each_composition_even_with_an_older_key_held() {
+    for release_old_key_first in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Text("".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        );
+        tree.set_text_input(root, Some(Default::default()));
+        assert!(tree.set_focus_in(root, root));
+        let preedit = |text: &str| InputEvent::ImePreedit {
+            text: text.into(),
+            selection_utf16: None,
+        };
+        let dispatch = |tree: &mut UiTree, event| tree.dispatch(root, event, Default::default());
+        let escape = KeyStroke::logical(KeyCode::Escape, Default::default());
+        let enter = KeyStroke::logical(KeyCode::Enter, Default::default());
+        let key_down = |stroke, repeat| InputEvent::KeyDown { stroke, repeat };
+        assert!(dispatch(&mut tree, preedit("first")).consumed);
+        assert!(dispatch(&mut tree, key_down(escape.clone(), false)).ime_owned);
+        assert!(dispatch(&mut tree, preedit("second")).consumed);
+        assert!(dispatch(&mut tree, key_down(escape.clone(), true)).ime_owned);
+        assert!(tree.marked_range_utf16(root).is_some());
+        if release_old_key_first {
+            assert!(dispatch(&mut tree, preedit("")).consumed);
+        }
+        assert!(dispatch(&mut tree, InputEvent::TextCommit("次".into())).consumed);
+        let old_key = if release_old_key_first {
+            InputEvent::KeyUp { stroke: escape }
+        } else {
+            key_down(escape, true)
+        };
+        assert!(dispatch(&mut tree, old_key).ime_owned);
+        let confirm = key_down(enter.clone(), false);
+        assert!(tree.ime_owns_input(root, &confirm));
+        assert!(dispatch(&mut tree, confirm).ime_owned);
+        assert!(dispatch(&mut tree, key_down(enter.clone(), true)).ime_owned);
+        let release = InputEvent::KeyUp {
+            stroke: enter.clone(),
+        };
+        assert!(dispatch(&mut tree, release).ime_owned);
+        assert!(!dispatch(&mut tree, key_down(enter, false)).ime_owned);
+    }
+}
+
+#[test]
 fn capture_release_cancel_and_removal_never_leak_a_click() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
@@ -622,11 +794,12 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     let dismissed = tree.dispatch(root, down(PointerId::Mouse, 5.0, 5.0), Default::default());
     assert!(dismissed.consumed && dismissed.target.is_none());
     assert_eq!(tree.focused(), Some(b));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    let release = tree.dispatch(root, up(PointerId::Mouse, 5.0, 5.0), Default::default());
+    assert!(release.consumed && release.target.is_none());
     let attempt = tree.drain_dismiss_attempts().next().unwrap();
     assert!(tree.resolve_dismiss_attempt(attempt, true));
     assert_eq!(tree.focused(), Some(below));
-    let release = tree.dispatch(root, up(PointerId::Mouse, 5.0, 5.0), Default::default());
-    assert!(release.consumed && release.target.is_none());
     assert!(tree.drain_actions().next().is_none());
 }
 
@@ -1117,7 +1290,10 @@ fn releasing_a_capture_rehits_non_touch_hover_without_activating_either_node() {
             },
             Default::default(),
         );
-        assert!(tree.pseudo_state(first).contains(PseudoState::HOVERED));
+        assert_eq!(
+            tree.pseudo_state(first).contains(PseudoState::HOVERED),
+            !matches!(id, PointerId::Touch(_))
+        );
         assert_eq!(
             tree.dispatch(root, up(id, 25.0, 5.0), Default::default())
                 .target,
@@ -1139,9 +1315,9 @@ fn pointer_leave_clears_only_that_pointer_without_releasing_capture() {
     let first = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
     let second = child(&mut tree, root, Rect::new(20.0, 0.0, 20.0, 20.0));
     let pen = PointerId::Pen(1);
-    let touch = PointerId::Touch(2);
+    let other = PointerId::Pen(2);
     let _ = tree.dispatch(root, down(pen, 10.0, 5.0), Default::default());
-    for (id, x) in [(pen, 10.0), (touch, 30.0)] {
+    for (id, x) in [(pen, 10.0), (other, 30.0)] {
         let _ = tree.dispatch(
             root,
             InputEvent::PointerMove {
@@ -1176,7 +1352,7 @@ fn pointer_leave_clears_only_that_pointer_without_releasing_capture() {
     );
     let _ = tree.dispatch(
         root,
-        InputEvent::PointerLeave { id: touch },
+        InputEvent::PointerLeave { id: other },
         Default::default(),
     );
     assert!(!hovered(&tree, second));

@@ -10,7 +10,8 @@ pub use focus::{
     ControllerGlyphFamily, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,
     Interaction, NavNeighbors, NavTarget, NavTrap, RovingFocus, SpatialNav,
 };
-pub use layers::{DismissAttempt, DismissReason, Layer, LayerKind, LayerStack};
+pub use focus::{LogicalFocusRestore, LogicalFocusRow};
+pub use layers::{DismissAttempt, DismissReason, Layer, LayerKind, LayerStack, OutsidePressPolicy};
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
     KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty, SpringState,

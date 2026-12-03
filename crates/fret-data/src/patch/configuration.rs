@@ -1,8 +1,8 @@
 use std::sync::Weak;
 
 use fret_core::behaviors::{
-    FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap, Placement, PlacementAlign,
-    PlacementSide, PlacementSize, PlacementTarget,
+    FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap, OutsidePressPolicy, Placement,
+    PlacementAlign, PlacementSide, PlacementSize, PlacementTarget,
 };
 use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
@@ -481,6 +481,8 @@ pub(super) fn layer_property(name: &str) -> bool {
             | "dismiss-on-escape"
             | "dismiss-on-backdrop"
             | "dismiss-on-blur"
+            | "dismiss-on-wheel"
+            | "sloppy-outside-press"
             | "click-through-dismiss"
             | "safe-corridor"
             | "interactive-tooltip"
@@ -546,17 +548,6 @@ impl LayerRequest {
             kind,
             LayerKind::Popover | LayerKind::HoverCard | LayerKind::Menu
         );
-        let parent_layer = (kind == LayerKind::Menu)
-            .then(|| {
-                let anchor = anchor?;
-                std::iter::successors(tree.parent(anchor), |&node| tree.parent(node)).find(
-                    |&parent| {
-                        tree.surface_layers(surface)
-                            .any(|layer| layer.root == parent && layer.kind == LayerKind::Menu)
-                    },
-                )
-            })
-            .flatten();
         Some(Self::Open(
             surface,
             Layer::new(id, kind).with(|layer| {
@@ -565,7 +556,6 @@ impl LayerRequest {
                 if kind == LayerKind::Tooltip {
                     layer.occlude = flag("interactive-tooltip", false);
                 }
-                layer.parent_layer = parent_layer;
                 layer.placement_target = placement_target;
                 layer.placement = placement
                     .and_then(parse_placement)
@@ -587,6 +577,10 @@ impl LayerRequest {
                 layer.dismiss_on_backdrop =
                     flag("dismiss-on-backdrop", light || kind == LayerKind::Modal);
                 layer.dismiss_on_blur = flag("dismiss-on-blur", light);
+                layer.dismiss_on_wheel = flag("dismiss-on-wheel", false);
+                if flag("sloppy-outside-press", false) {
+                    layer.outside_press = OutsidePressPolicy::Sloppy;
+                }
                 layer.block_shortcuts = flag("block-shortcuts", false);
                 layer.click_through_dismiss = flag("click-through-dismiss", false);
             }),

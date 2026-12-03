@@ -62,6 +62,15 @@ fn changing_an_open_layers_scrim_and_placement_retains_the_session_and_dismissal
         )
         .consumed
     );
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert!(
+        tree.dispatch(
+            root,
+            PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [5.0, 10.0]),
+            Default::default()
+        )
+        .consumed
+    );
     let attempt = tree.drain_dismiss_attempts().next().unwrap();
     assert_eq!(
         (attempt.root, attempt.reason),

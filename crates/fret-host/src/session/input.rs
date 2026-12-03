@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 
 use fret_core::input::{PointerPhase as Mouse, ScrollPhase};
 use fret_core::layout::LayoutPass;
-use fret_core::{ClipboardIntent, CursorIcon, InputEvent, InputResponse, PointerButton, PointerId};
+use fret_core::{
+    ClipboardIntent, CursorIcon, InputEvent, InputOrigin, InputResponse, PointerButton, PointerId,
+};
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, Ime, MouseButton, Touch, TouchPhase};
+use winit::event::{DeviceId, ElementState, Ime, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::window::CursorIcon as WinitCursor;
 
 use super::{HostApp, HostError, HostedSurface, SurfaceCoordinates};
@@ -52,6 +54,10 @@ accessors! {
         Ime::Disabled => InputEvent::ImePreedit { text: Default::default(), selection_utf16: None },
         Ime::Enabled => return None,
     });
+}
+
+pub(super) fn native_ime_consumes_terminating_key(os: &str, change: &Ime) -> bool {
+    os == "macos" && matches!(change, Ime::Commit(_) | Ime::Disabled)
 }
 
 const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
@@ -228,9 +234,203 @@ impl TrackpadHandoff {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct TouchPositions(HashMap<u64, PhysicalPosition<f64>>);
+pub(super) struct TouchPositions {
+    positions: HashMap<u64, PhysicalPosition<f64>>,
+    mouse_echo: TouchMouseEcho,
+}
+
+#[derive(Debug, Default)]
+struct TouchMouseEcho {
+    contact: Option<TouchContact>,
+    promoted_touch: Option<u64>,
+    observed_cursor: Option<(DeviceId, PhysicalPosition<f64>)>,
+    primary: Option<(DeviceId, InputOrigin)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TouchContact {
+    id: u64,
+    device: DeviceId,
+    position: PhysicalPosition<f64>,
+    at: Instant,
+}
+
+impl TouchMouseEcho {
+    fn observed_position(&self, device_id: DeviceId) -> Option<PhysicalPosition<f64>> {
+        self.observed_cursor
+            .filter(|(device, _)| *device == device_id)
+            .map(|(_, position)| position)
+    }
+
+    fn note_touch(&mut self, touch: Touch, now: Instant) {
+        if touch.phase == TouchPhase::Started && self.promoted_touch == Some(touch.id) {
+            self.promoted_touch = None;
+        }
+        if self.promoted_touch == Some(touch.id) {
+            return;
+        }
+        if touch.phase == TouchPhase::Cancelled {
+            self.contact.take_if(|contact| contact.id == touch.id);
+        } else {
+            self.contact = Some(TouchContact {
+                id: touch.id,
+                device: touch.device_id,
+                position: touch.location,
+                at: now,
+            });
+        }
+    }
+
+    fn origin(
+        &mut self,
+        event: &WindowEvent,
+        cursor: Option<PhysicalPosition<f64>>,
+        now: Instant,
+    ) -> InputOrigin {
+        let matching_contact = |device, point: Option<PhysicalPosition<f64>>| {
+            self.contact.filter(|contact| {
+                contact.device == device
+                    && now.saturating_duration_since(contact.at) <= Duration::from_millis(80)
+                    && point.is_some_and(|point| {
+                        (point.x - contact.position.x).abs() <= 2.0
+                            && (point.y - contact.position.y).abs() <= 2.0
+                    })
+            })
+        };
+        match *event {
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            } => {
+                self.observed_cursor = Some((device_id, position));
+                if matching_contact(device_id, Some(position)).is_some()
+                    || self.primary == Some((device_id, InputOrigin::TouchEmulated))
+                {
+                    return InputOrigin::TouchEmulated;
+                }
+            }
+            WindowEvent::MouseInput {
+                device_id,
+                button: MouseButton::Left,
+                state: ElementState::Pressed,
+            } => {
+                let point = self.observed_position(device_id).or(cursor);
+                let contact = matching_contact(device_id, point);
+                let origin = if let Some(contact) = contact {
+                    self.promoted_touch = Some(contact.id);
+                    InputOrigin::TouchEmulated
+                } else {
+                    InputOrigin::Real
+                };
+                self.contact = None;
+                self.primary = Some((device_id, origin));
+                return origin;
+            }
+            WindowEvent::MouseInput {
+                device_id,
+                button: MouseButton::Left,
+                state: ElementState::Released,
+            } => {
+                let origin = match self.primary.take_if(|(device, _)| *device == device_id) {
+                    Some((_, origin)) => origin,
+                    None => {
+                        let point = self.observed_position(device_id).or(cursor);
+                        if let Some(contact) = matching_contact(device_id, point) {
+                            self.promoted_touch = Some(contact.id);
+                            InputOrigin::TouchEmulated
+                        } else {
+                            InputOrigin::Real
+                        }
+                    }
+                };
+                if origin == InputOrigin::TouchEmulated {
+                    self.contact = None;
+                }
+                return origin;
+            }
+            WindowEvent::CursorLeft { device_id } => {
+                self.observed_cursor
+                    .take_if(|(device, _)| *device == device_id);
+                if self.primary == Some((device_id, InputOrigin::TouchEmulated)) {
+                    return InputOrigin::TouchEmulated;
+                }
+            }
+            _ => {}
+        }
+        InputOrigin::Real
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn touch_mouse_echo_cannot_start_or_end_a_host_mouse_press() {
+    let at = Instant::now();
+    let device_id = DeviceId::dummy();
+    let touch = PhysicalPosition::new(30.0, 50.0);
+    let real = PhysicalPosition::new(10.0, 10.0);
+    let mut echo = TouchMouseEcho::default();
+    let contact = |id, phase| Touch {
+        device_id,
+        id,
+        phase,
+        location: touch,
+        force: None,
+    };
+    echo.note_touch(contact(1, TouchPhase::Started), at);
+    let button = |state| WindowEvent::MouseInput {
+        device_id,
+        state,
+        button: MouseButton::Left,
+    };
+    let movement = |position| WindowEvent::CursorMoved {
+        device_id,
+        position,
+    };
+    let down = button(ElementState::Pressed);
+    let up = button(ElementState::Released);
+
+    let origin = echo.origin(&movement(touch), Some(real), at);
+    assert_eq!(origin, InputOrigin::TouchEmulated);
+    let origin = echo.origin(&down, Some(real), at);
+    assert_eq!(origin, InputOrigin::TouchEmulated);
+    let later = at + Duration::from_secs(1);
+    let origin = echo.origin(&movement(touch), Some(real), later);
+    assert_eq!(origin, InputOrigin::TouchEmulated);
+    let origin = echo.origin(&up, Some(real), later);
+    assert_eq!(origin, InputOrigin::TouchEmulated);
+
+    echo.note_touch(contact(1, TouchPhase::Ended), later);
+    assert_eq!(echo.origin(&down, Some(real), later), InputOrigin::Real);
+    assert_eq!(echo.observed_position(device_id), Some(touch));
+    echo.note_touch(contact(2, TouchPhase::Started), later);
+    assert_eq!(echo.origin(&up, Some(touch), later), InputOrigin::Real);
+
+    let origin = echo.origin(&movement(real), Some(touch), later);
+    assert_eq!(origin, InputOrigin::Real);
+    assert_eq!(echo.origin(&down, Some(real), later), InputOrigin::Real);
+    assert_eq!(echo.origin(&up, Some(real), later), InputOrigin::Real);
+}
 
 impl TouchPositions {
+    pub(super) fn observed_mouse_position(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<PhysicalPosition<f64>> {
+        self.mouse_echo.observed_position(device_id)
+    }
+
+    pub(super) fn native_mouse_origin(
+        &mut self,
+        event: &WindowEvent,
+        cursor: Option<PhysicalPosition<f64>>,
+    ) -> InputOrigin {
+        if cfg!(target_os = "windows") {
+            self.mouse_echo.origin(event, cursor, Instant::now())
+        } else {
+            InputOrigin::Real
+        }
+    }
+
     pub(super) fn route(
         &mut self,
         coordinates: SurfaceCoordinates,
@@ -239,31 +439,36 @@ impl TouchPositions {
         let pointer = PointerId::Touch(touch.id);
         let point = coordinates.logical([touch.location.x, touch.location.y]);
         let button = PointerButton::Primary;
-        Some(match touch.phase {
+        let event = match touch.phase {
             TouchPhase::Started => {
-                self.0.insert(touch.id, touch.location);
+                self.positions.insert(touch.id, touch.location);
                 Mouse::Down(button).at(pointer, point)
             }
             TouchPhase::Moved => {
-                let previous = self.0.get_mut(&touch.id)?;
+                let previous = self.positions.get_mut(&touch.id)?;
                 let delta = coordinates
                     .logical_delta([touch.location.x - previous.x, touch.location.y - previous.y]);
                 *previous = touch.location;
                 Mouse::Move(delta).at(pointer, point)
             }
             TouchPhase::Ended => {
-                self.0.remove(&touch.id)?;
+                self.positions.remove(&touch.id)?;
                 Mouse::Up(button).at(pointer, point)
             }
             TouchPhase::Cancelled => {
-                self.0.remove(&touch.id)?;
+                self.positions.remove(&touch.id)?;
                 InputEvent::PointerCancel { id: pointer }
             }
-        })
+        };
+        if cfg!(target_os = "windows") {
+            self.mouse_echo.note_touch(touch, Instant::now());
+        }
+        Some(event)
     }
 
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.positions.clear();
+        self.mouse_echo = TouchMouseEcho::default();
     }
 }
 
@@ -350,16 +555,28 @@ impl HostedSurface {
     }
 }
 
+#[cfg(test)]
 pub(super) fn surface_input(
     ui: &mut HostedSurface,
     event: &InputEvent,
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> InputResponse {
-    match *event {
+    surface_input_with_origin(ui, event, InputOrigin::Real, clipboard)
+}
+
+pub(super) fn surface_input_with_origin(
+    ui: &mut HostedSurface,
+    event: &InputEvent,
+    origin: InputOrigin,
+    clipboard: impl FnOnce(Option<&str>) -> Option<String>,
+) -> InputResponse {
+    match (*event).clone() {
         InputEvent::PointerDown {
             id: id @ PointerId::Touch(_),
             ..
-        } if !ui.active_touches.contains(&id) => ui.active_touches.push(id),
+        } if origin == InputOrigin::Real && !ui.active_touches.contains(&id) => {
+            ui.active_touches.push(id)
+        }
         InputEvent::PointerUp {
             id: id @ PointerId::Touch(_),
             ..
@@ -373,17 +590,23 @@ pub(super) fn surface_input(
         _ => {}
     }
     let before = ui.controls.capture_input(&ui.tree, event);
-    if let Some(response) = ui.controls.pre_dispatch(
-        &mut ui.tree,
-        &mut ui.store,
-        ui.root,
-        event,
-        Default::default(),
-        before,
-    ) {
+    if origin != InputOrigin::TouchEmulated
+        && let Some(response) = ui.controls.pre_dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            event,
+            Default::default(),
+            before,
+        )
+    {
         return response;
     }
-    let mut response = ui.tree.dispatch(ui.root, event.clone(), Default::default());
+    let mut response = ui.tree.dispatch(
+        ui.root,
+        event.clone().with_origin(origin),
+        Default::default(),
+    );
     if let Some(request) = response.clipboard.take() {
         match request.intent() {
             ClipboardIntent::Paste => {
@@ -701,6 +924,63 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
         }
         assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "copy me");
         assert!(ui.tree.pending_actions().is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_ime_commit_uses_the_platform_confirm_forwarding_policy_before_redraw() {
+    use fret_core::{FocusMode, NodeKind, NodeStyle, UiTree};
+    use winit::keyboard::{Key, NamedKey};
+
+    for named in [NamedKey::Enter, NamedKey::Escape] {
+        for (os, forwards_confirm) in [("macos", false), ("windows", true)] {
+            let mut tree = UiTree::new();
+            let root = tree.spawn(
+                NodeKind::Text("".into()),
+                NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+            );
+            tree.set_text_input(root, Some(Default::default()));
+            assert!(tree.set_focus_in(root, root));
+            let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+            for ime in [
+                Ime::Preedit("に".into(), Some((3, 3))),
+                Ime::Preedit(String::new(), None),
+                Ime::Commit("日本".into()),
+            ] {
+                let consumes_key = native_ime_consumes_terminating_key(os, &ime);
+                assert!(surface_input(&mut ui, &ime_input(ime).unwrap(), |_| None).consumed);
+                if consumes_key {
+                    ui.tree.finish_ime_key_sequence(root);
+                }
+            }
+            assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "日本");
+            let dispatch_key = |ui: &mut HostedSurface, state| {
+                let mut owned = None;
+                super::NativeKey {
+                    key: &Key::Named(named),
+                    key_without_modifiers: None,
+                    physical_key: None,
+                    state,
+                    repeat: false,
+                    text: None,
+                    modifiers: Default::default(),
+                    right_alt: false,
+                    is_synthetic: false,
+                }
+                .dispatch(|event| {
+                    let response = surface_input(ui, &event, |_| None);
+                    owned = Some(response.ime_owned);
+                    response
+                });
+                owned.unwrap()
+            };
+            let pressed_owned = dispatch_key(&mut ui, ElementState::Pressed);
+            let released_owned = dispatch_key(&mut ui, ElementState::Released);
+            assert_eq!(pressed_owned, forwards_confirm);
+            assert_eq!(released_owned, forwards_confirm);
+            assert!(!dispatch_key(&mut ui, ElementState::Pressed));
+        }
     }
 }
 

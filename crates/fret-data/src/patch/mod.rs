@@ -112,6 +112,7 @@ data_records! {
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
         link_scope: usize, explicit_id: bool, has_links: bool,
+        visual: Option<semantics::VisualLink>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
     }
     [] struct MountedNode {

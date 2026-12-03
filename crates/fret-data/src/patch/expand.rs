@@ -10,7 +10,7 @@ use super::configuration::{EventConfig, configuration_link};
 use super::events::{self, Handler, Operation};
 use super::instances::{Definition, InstanceId, InstanceKey, Instances};
 use super::manifest::ManifestBody;
-use super::semantics::SemanticProperty;
+use super::semantics::{SemanticProperty, VisualLink};
 use super::style::{
     Rule, RuntimeAttrs, StyleRules, Theme, coerce_kind, layer_order, parse_literal, prop_name,
     selector_state, valid_authored_value, validate_authored_property, validate_render_slot_id,
@@ -2126,6 +2126,7 @@ impl Expansion<'_> {
         };
         let passes_parameters = !component.bound_parameters.is_empty() && forwards_rest(node);
         let mut child_values = SmallVec::<[_; 1]>::new();
+        let mut visual = None;
         for (prop, binding, entry, declaring_scope) in effective {
             if prop == "material"
                 && let Some(sandbox) = sandbox
@@ -2147,6 +2148,14 @@ impl Expansion<'_> {
                 || passes_parameters
                     && std::ptr::eq(scope, declaring_scope.scope)
                     && component.passes_binding(self.program, prop, entry);
+            if prop == "visual-from" {
+                let link = match &entry.value {
+                    Literal(UiValue::Str(text)) if !binding => VisualLink::parse(text),
+                    _ => None,
+                };
+                visual = Some(entry.need(link, "visual-from expects a literal '#id state ...'")?);
+                continue;
+            }
             let value = if !binding
                 && let Some(effect) = Effect::inline(&self.program.source, node, prop, entry)?
             {
@@ -2264,13 +2273,14 @@ impl Expansion<'_> {
         } else {
             Vec::new()
         };
-        let has_links = props.iter().chain(&rules.props).any(|Property(name, ..)| {
-            name == "anchor"
-                || configuration_link(name)
-                || SemanticProperty::RELATIONS
-                    .iter()
-                    .any(|field| name == field.name())
-        });
+        let has_links = visual.is_some()
+            || props.iter().chain(&rules.props).any(|Property(name, ..)| {
+                name == "anchor"
+                    || configuration_link(name)
+                    || SemanticProperty::RELATIONS
+                        .iter()
+                        .any(|field| name == field.name())
+            });
         self.has_links |= has_links;
         Ok(Desired {
             node: MountedNode {
@@ -2312,6 +2322,7 @@ impl Expansion<'_> {
             link_scope: scope.link_scope,
             explicit_id: node.authored_id().is_some_and(|id| !id.is_empty()),
             has_links,
+            visual,
         })
     }
 

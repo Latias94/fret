@@ -58,6 +58,10 @@ style ".studio-dock-trailing" { width 18; height $density.input; flex-shrink 0; 
 style ".studio-dock-dot" { width 6; height 6; radius $radius.pill; bg $dirty.indicator; pointer-filter ignore-tree; }
 style ".studio-dock-close" { color $text.secondary; font-size $font.size-md; text-box-trim "cap-alphabetic"; }
 style ".studio-dock-close.dirty" { color "{alpha($text.secondary, 0)}"; }
+style ".studio-dock-close.dirty[data-visual-hover]" { color $text.secondary; }
+style ".studio-dock-close.dirty[data-visual-focus-within]" { color $text.secondary; }
+style ".studio-dock-dot.closable[data-visual-hover]" { opacity 0; }
+style ".studio-dock-dot.closable[data-visual-focus-within]" { opacity 0; }
 style ".studio-dock-close:hover" { bg $surface.hover; color $text.primary; }
 style ".studio-dock-close:active" { bg $surface.pressed; color $text.primary; transition bg "0ms" linear; }
 style ".studio-dock-close:focus-visible" { bg $surface.control; color $text.primary; ring-width 2; ring-offset 0; ring-color $border.focus; }
@@ -78,11 +82,11 @@ export template "DockTabBar" {
                         text id=tab-label part=label class=studio-dock-label value="{tab.label}" pointer-filter=ignore-tree
                         box id=trailing class=studio-dock-trailing {
                             if "{tab.dirty == true}" id=dirty-indicator {
-                                box id=dirty class=studio-dock-dot position=absolute inset-start=6 inset-top=9
+                                box id=dirty class=studio-dock-dot class:closable="{tab.closable == true}" position=absolute inset-start=6 inset-top=9 visual-from="#tab hover focus-within"
                             }
                             if "{tab.closable == true}" id=close-control {
                                 button id=close part=close class=studio-dock-close class:dirty="{tab.dirty == true}" item-key="{tab.id}" \
-                                    label="×" aria-label="Close {tab.label}"
+                                    label="×" aria-label="Close {tab.label}" visual-from="#tab hover focus-within"
                             }
                         }
                     }

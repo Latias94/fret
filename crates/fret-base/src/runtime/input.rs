@@ -2,7 +2,8 @@ use fret_core::{
     ChangeSource, EditMode, InputEvent, NavDirection, NodeId, PointerId, SeatId, UiTree,
     behaviors::Interaction,
     input::{
-        DispatchOptions, InputResponse, KeyCode, PointerButton, PointerCapture, PointerLockCursor,
+        DispatchOptions, HitFilter, InputResponse, KeyCode, PointerButton, PointerCapture,
+        PointerLockCursor,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
@@ -69,9 +70,17 @@ impl RoutedInput<'_> {
     }
 
     pub fn source(&self) -> ChangeSource {
-        self.tree
-            .active_input_device_for_seat(self.event.seat())
-            .source()
+        input_source(self.tree, self.event)
+    }
+}
+
+fn input_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
+    match event {
+        InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. } => ChangeSource::Keyboard,
+        _ => event.pointer_id().map_or_else(
+            || tree.active_input_device_for_seat(event.seat()).source(),
+            PointerId::source,
+        ),
     }
 }
 
@@ -238,15 +247,28 @@ impl BaseRuntime {
         tree: &mut UiTree,
         store: &mut DataStore,
         surface: NodeId,
-        event: InputEvent,
+        event: impl Into<fret_core::input::InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        let snapshot = self.capture_input(tree, &event);
-        if let Some(response) = self.pre_dispatch(tree, store, surface, &event, options, snapshot) {
+        let sample = event.into();
+        let event = &sample.event;
+        let snapshot = self.capture_input(tree, event);
+        if sample.origin != fret_core::input::InputOrigin::TouchEmulated
+            && let Some(response) =
+                self.pre_dispatch(tree, store, surface, event, options, snapshot)
+        {
             return response;
         }
-        let mut response = tree.dispatch(surface, event.clone(), options);
-        self.route_input(tree, store, surface, &event, snapshot, &mut response);
+        let mut response = tree.dispatch(surface, sample.clone(), options);
+        self.route_input_with_hit_filter(
+            tree,
+            store,
+            surface,
+            event,
+            snapshot,
+            &mut response,
+            options.hit_filter,
+        );
         response
     }
 
@@ -264,7 +286,6 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return None;
         }
-        self.hover_switch_menu(tree, store, surface, event, options.hit_filter);
         if matches!(
             event,
             InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. }
@@ -309,9 +330,24 @@ impl BaseRuntime {
         snapshot: ControlInputSnapshot,
         response: &mut InputResponse,
     ) {
-        if !self.owns(tree, store) {
+        self.route_input_with_hit_filter(tree, store, surface, event, snapshot, response, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_input_with_hit_filter(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        snapshot: ControlInputSnapshot,
+        response: &mut InputResponse,
+        filter: Option<&HitFilter<'_>>,
+    ) {
+        if response.ime_owned || response.suppressed || !self.owns(tree, store) {
             return;
         }
+        self.hover_switch_menu(tree, store, surface, event, filter);
         let seat = event.seat();
         let ControlInputSnapshot {
             focus: before,
@@ -324,7 +360,7 @@ impl BaseRuntime {
             self.emit_tree_drop(tree, surface, seat, action_start);
         }
         let editor = before.and_then(|node| self.number_input(node));
-        let source = tree.active_input_device_for_seat(seat).source();
+        let source = input_source(tree, event);
         let confirm = matches!(event, InputEvent::KeyDown { stroke, repeat: false } if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
         let escape = matches!(event, InputEvent::Cancel { .. })
             || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
@@ -459,6 +495,7 @@ impl BaseRuntime {
         for attempt in attempts {
             response.consumed |= self.dismiss_attempt(tree, store, attempt);
         }
+        self.settle_logical_focus(tree);
     }
 
     /// Whether a layer dismissal must be routed through its Base value port.
@@ -872,6 +909,7 @@ impl BaseRuntime {
         if (tree.focused() != Some(input) && !(modifiers.shortcut() || modifiers.shift))
             || control.draft_phase().is_some()
             || !tree.can_interact_in(surface, target, Interaction::Pointer)
+            || tree.wheel_dismissal_pending(surface, pointer, point, options.hit_filter)
         {
             return None;
         }
