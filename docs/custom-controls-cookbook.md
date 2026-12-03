@@ -86,6 +86,50 @@ paint order, emit `DrawCmd::RenderSlot` and handle its ID in `render_screen_with
 `render_with_projection_and_slots`. A slot runs in the root pass and receives a physical scissor.
 [Renderer contracts](contracts.md) · [Slot recording example](../crates/fret-host/examples/phantom_hud/gpu.rs)
 
+### Batch animated graph wires
+
+Keep a `StrokeMesh`, `PathBuilder`, and upload byte buffer per canvas layer. Clear and reuse them
+as the wires move. In this example the wire controls and stroke width are in data units. Use
+`ViewPanner::visible_data_rect()` to cull. Pass a finite, positive `zoom × device_scale` so the
+feather width is `1 / scale` in data units, or one physical pixel. The canvas transform maps the
+data-space vertices into surface coordinates. Offscreen dash lengths advance the pattern phase
+without counting toward the dash subdivision limit. If an append reaches that limit,
+`mesh.dash_truncated()` reports it and the mesh retains the dashed prefix in path order.
+
+```rust,ignore
+let viewport = panner.visible_data_rect();
+let scale = panner.zoom() as f32 * device_scale;
+let tolerance = 0.25 / scale;
+mesh.clear();
+for &[start, first, second, end] in &wires {
+    path.clear().move_to(start).cubic_to(first, second, end);
+    mesh.append_path(path.as_path(), stroke, scale, tolerance, Some(viewport));
+}
+upload.clear();
+mesh.append_vertex_bytes(&mut upload);
+let base_index = u32::try_from(upload.len() / 4)?;
+mesh.append_index_bytes(&mut upload);
+mesh.emit_vertex_pulled_material(draw_list, wire_material, base_index, opacity);
+```
+
+Upload the bytes to a grow-only storage buffer in material group 1. Register a `TriangleList`
+pipeline with `PREMULTIPLIED_ALPHA_BLENDING` and `shader_clipped: true`. Read `item.payload[0u].x`
+as the starting word of the indices. Pull `indices[vertex_index]` from that offset and read the
+vertex at `6 * index` in the same buffer. Each vertex has six tightly packed `f32` words for XY
+and premultiplied linear RGBA. Build the position with `fret_vertex`, interpolate the color, and
+multiply it by `fret_clip_coverage` and `fret_material_opacity` before `fret_target_color`. Emit
+one draw inside the pane clip and data transform for each batch sharing that clip and transform.
+For multiple layers, call `mesh.finish_batch()` at each layer boundary without clearing the mesh.
+Upload the combined mesh once, then emit each `StrokeBatch` under its own clip and transform
+using the same `base_index` for the uploaded index stream.
+
+For picking, map the routed pointer through `panner.screen_to_data`, then pass the same cubic
+and tolerance to `hit_test_cubic`. Convert the pick radius from logical pixels by dividing by
+`panner.zoom()`. For transition arrows and labels, use `sample_cubic_at_arc_fraction` for the
+anchor and tangent. The mesh bypasses glyph atlas rasterization and its `MAX_MASK_EXTENT = 1022`
+mask downsampling. `Painter2D::emit_draw_list` remains available for small static and CPU shapes.
+[Vertex-pulling test](../crates/fret-wgpu/tests/support/feathered_wires.rs)
+
 ## Run the headless tests
 
 ```sh

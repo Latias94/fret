@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::{EditTransaction, begin_edit, commit_edit};
+use super::{EditTransaction, begin_edit, commit_edit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CurveKeyId(u64);

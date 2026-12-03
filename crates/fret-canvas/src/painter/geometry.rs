@@ -1,13 +1,8 @@
-use std::f64::consts::{FRAC_PI_2, TAU};
-
 use fret_render::{Affine2d, Color, DrawCmd, DrawList, Rect};
 
+use super::super::MAX_GRID_LINES;
 use super::{Point, Stroke, solid_quad};
-use crate::MAX_GRID_LINES;
 
-const DEFAULT_TOLERANCE: f64 = 0.25;
-const MAX_CUBIC_DEPTH: u8 = 12;
-const MAX_ARC_SEGMENTS: usize = 1024;
 const MAX_DASH_INTERVALS: usize = 8192;
 
 #[derive(Debug, Clone, Copy)]
@@ -123,130 +118,11 @@ pub(super) fn turn(first: Point, second: Point, third: Point) -> f64 {
     ax * by - ay * bx
 }
 
-fn tolerance_or_default(tolerance: f32) -> f64 {
-    if tolerance.is_finite() && tolerance > 0.0 {
-        f64::from(tolerance)
-    } else {
-        DEFAULT_TOLERANCE
-    }
-}
-
-/// Adaptive De Casteljau subdivision with a maximum of 4096 segments.
-/// Invalid control points return an empty path. Invalid tolerance uses 0.25 logical pixels.
-pub fn flatten_cubic(points: [Point; 4], tolerance: f32) -> Vec<Point> {
-    if !points.iter().flatten().all(|value| value.is_finite()) {
-        return Vec::new();
-    }
-    let mut path = vec![points[0]];
-    subdivide(
-        points.map(|point| point.map(f64::from)),
-        tolerance_or_default(tolerance).powi(2),
-        0,
-        &mut path,
-    );
-    path
-}
-
-fn subdivide(points: [[f64; 2]; 4], tolerance_squared: f64, depth: u8, path: &mut Vec<Point>) {
-    let [start, first, second, end] = points;
-    if depth == MAX_CUBIC_DEPTH
-        || [first, second]
-            .into_iter()
-            .all(|point| distance_squared(start, end, point) <= tolerance_squared)
-    {
-        let end = end.map(|value| value as f32);
-        if path.last() != Some(&end) {
-            path.push(end);
-        }
-        return;
-    }
-    let midpoint = |left: [f64; 2], right: [f64; 2]| {
-        std::array::from_fn(|axis| left[axis].midpoint(right[axis]))
-    };
-    let left = midpoint(start, first);
-    let middle = midpoint(first, second);
-    let right = midpoint(second, end);
-    let inner_left = midpoint(left, middle);
-    let inner_right = midpoint(middle, right);
-    let split = midpoint(inner_left, inner_right);
-    subdivide(
-        [start, left, inner_left, split],
-        tolerance_squared,
-        depth + 1,
-        path,
-    );
-    subdivide(
-        [split, inner_right, right, end],
-        tolerance_squared,
-        depth + 1,
-        path,
-    );
-}
-
-fn distance_squared(start: [f64; 2], end: [f64; 2], point: [f64; 2]) -> f64 {
-    let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
-    let [px, py] = [point[0] - start[0], point[1] - start[1]];
-    let length_squared = dx * dx + dy * dy;
-    let projection = if length_squared == 0.0 {
-        0.0
-    } else {
-        ((dx * px + dy * py) / length_squared).clamp(0.0, 1.0)
-    };
-    (px - dx * projection).powi(2) + (py - dy * projection).powi(2)
-}
-
-/// Approximates a circular arc with chord error controlled by `tolerance`, up to 1024 segments.
-/// Angles are radians, positive clockwise in surface space. Sweep is capped to one revolution.
-pub fn flatten_arc(
-    center: Point,
-    radius: f32,
-    start_angle: f32,
-    sweep_angle: f32,
-    tolerance: f32,
-) -> Vec<Point> {
-    if !center
-        .into_iter()
-        .chain([radius, start_angle, sweep_angle])
-        .all(f32::is_finite)
-        || radius <= 0.0
-        || sweep_angle == 0.0
-    {
-        return Vec::new();
-    }
-    let start = f64::from(start_angle).rem_euclid(TAU);
-    let sweep = f64::from(sweep_angle).clamp(-TAU, TAU);
-    let count = arc_steps(radius, sweep, tolerance);
-    let mut path = Vec::with_capacity(count + 1);
-    for index in 0..=count {
-        let angle = if index == count && sweep.abs() == TAU {
-            start
-        } else {
-            start + sweep * index as f64 / count as f64
-        };
-        let point = circle_point(center, radius, angle);
-        if !point.into_iter().all(f32::is_finite) {
-            return Vec::new();
-        }
-        if path.last() != Some(&point) {
-            path.push(point);
-        }
-    }
-    path
-}
-
 pub(super) fn circle_point(center: Point, radius: f32, angle: f64) -> Point {
     let (sin, cos) = angle.sin_cos();
     std::array::from_fn(|axis| {
         (f64::from(center[axis]) + f64::from(radius) * [cos, sin][axis]) as f32
     })
-}
-
-pub(super) fn arc_steps(radius: f32, sweep: f64, tolerance: f32) -> usize {
-    let half_sagitta = tolerance_or_default(tolerance) / (2.0 * f64::from(radius));
-    let step = (4.0 * half_sagitta.min(1.0).sqrt().asin()).min(FRAC_PI_2);
-    (sweep.abs() / step)
-        .ceil()
-        .clamp(1.0, MAX_ARC_SEGMENTS as f64) as usize
 }
 
 pub(super) fn dashed(

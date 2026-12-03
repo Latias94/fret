@@ -7,16 +7,20 @@ use fret_render::{
     MaterialId, QuadPaint, Rect,
 };
 
+use super::{
+    VectorPath,
+    geometry::{Point, tolerance_or_default},
+    path::arc_steps,
+};
+
 mod geometry;
 mod stroke;
+pub use super::path::{flatten_arc, flatten_cubic};
 use geometry::{
-    Segment, arc_steps, bounds, circle_point, dashed, grid_axis, point_bounds, polygon_outline,
+    Segment, bounds, circle_point, dashed, grid_axis, point_bounds, polygon_outline,
     polygon_triangles, turn, valid_rect,
 };
-pub use geometry::{flatten_arc, flatten_cubic};
 use stroke::joined_triangles;
-
-type Point = [f32; 2];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stroke {
@@ -43,6 +47,12 @@ pub enum CanvasCmd {
         p1: Point,
         p2: Point,
         p3: Point,
+        stroke_width: f32,
+        color: Color,
+    },
+    /// A shared path stroked with the stock painter's bevel joins and butt caps.
+    Path {
+        path: VectorPath,
         stroke_width: f32,
         color: Color,
     },
@@ -235,7 +245,12 @@ impl Painter2D {
                     if circle_bounds(center, outer).is_none() {
                         return;
                     }
-                    let count = arc_steps(outer, std::f64::consts::TAU, tolerance).max(3);
+                    let count = arc_steps(
+                        f64::from(outer),
+                        std::f64::consts::TAU,
+                        tolerance_or_default(tolerance),
+                    )
+                    .max(3);
                     let inner = stroke.map_or(outer, |stroke| (outer - stroke.width).max(0.0));
                     for index in 0..count {
                         let pair = [index, (index + 1) % count]
@@ -300,6 +315,19 @@ impl Painter2D {
                             false,
                             &mut visit,
                         );
+                    }
+                }
+                CanvasCmd::Path {
+                    path,
+                    stroke_width,
+                    color,
+                } => {
+                    let stroke = Stroke {
+                        width: *stroke_width,
+                        color: *color,
+                    };
+                    if stroke.visible() {
+                        stroke_path(path, tolerance, stroke, &mut visit);
                     }
                 }
                 CanvasCmd::Polygon {
@@ -418,6 +446,38 @@ impl Painter2D {
             }
         }
     }
+}
+
+fn stroke_path(
+    path: &VectorPath,
+    tolerance: f32,
+    stroke: Stroke,
+    visit: &mut impl FnMut(Shape<'_>),
+) {
+    let mut points = Vec::new();
+    let mut previous = 0;
+    path.flatten(tolerance, |edge| {
+        if edge.subpath_index != previous {
+            polyline(
+                &points,
+                stroke,
+                path.subpath_is_closed(previous).unwrap_or(false),
+                visit,
+            );
+            points.clear();
+            previous = edge.subpath_index;
+        }
+        if points.is_empty() {
+            points.push(edge.points[0]);
+        }
+        points.push(edge.points[1]);
+    });
+    polyline(
+        &points,
+        stroke,
+        path.subpath_is_closed(previous).unwrap_or(false),
+        visit,
+    );
 }
 
 fn visible(color: Color) -> bool {

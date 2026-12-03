@@ -2,7 +2,7 @@
 
 use fret_render::Color;
 
-use crate::{EditTransaction, begin_edit, commit_edit};
+use super::{EditTransaction, begin_edit, commit_edit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GradientStopId(u64);

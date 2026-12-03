@@ -3,6 +3,8 @@
 use fret_core::{KeyCode, PointerButton, PointerId};
 use fret_render::Rect;
 
+use super::geometry::{Wide, offset, rect_axis, sub};
+
 pub const MAX_GRID_LINES: usize = 512;
 const MAJOR_EVERY: f64 = 5.0;
 const MINOR_PIXELS: f64 = 24.0;
@@ -124,6 +126,35 @@ impl ViewPanner {
         std::array::from_fn(|axis| {
             (point[axis] - self.center[axis]) * self.zoom + pane_center[axis]
         })
+    }
+
+    /// The pane in data coordinates, rounded outward to `Rect` precision for culling.
+    /// An unrepresentable axis has an infinite extent and a clamped, finite origin.
+    pub fn visible_data_rect(&self) -> Rect {
+        let axis = |center: f64, size: f32| {
+            let half = (f64::from(size) * 0.5) / self.zoom;
+            let min = center - half;
+            rect_axis(min, center + half).unwrap_or_else(|| {
+                let mut start = min.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+                if f64::from(start) > min && start > f32::MIN {
+                    start = start.next_down();
+                }
+                (start, f32::INFINITY)
+            })
+        };
+        let (x, width) = axis(self.center[0], self.pane.width);
+        let (y, height) = axis(self.center[1], self.pane.height);
+        Rect::new(x, y, width, height)
+    }
+
+    /// Projects through an aspect-fit minimap. Points outside either rectangle extrapolate.
+    pub fn data_to_minimap(point: [f64; 2], data_bounds: Rect, minimap: Rect) -> Option<[f64; 2]> {
+        minimap_projection(point, data_bounds, minimap, false)
+    }
+
+    /// Inverse of [`Self::data_to_minimap`]. Letterbox coordinates also extrapolate.
+    pub fn minimap_to_data(point: [f64; 2], data_bounds: Rect, minimap: Rect) -> Option<[f64; 2]> {
+        minimap_projection(point, data_bounds, minimap, true)
     }
 
     /// True claims this press. Route only this pointer's motion and matching release to the pane
@@ -350,6 +381,27 @@ impl ViewPanner {
         self.zoom = zoom;
         true
     }
+}
+
+fn minimap_projection(point: Wide, data: Rect, minimap: Rect, inverse: bool) -> Option<Wide> {
+    if ![data, minimap]
+        .into_iter()
+        .all(|rect| valid_rect(rect) && rect.width > 0.0 && rect.height > 0.0)
+    {
+        return None;
+    }
+    let scale = (f64::from(minimap.width) / f64::from(data.width))
+        .min(f64::from(minimap.height) / f64::from(data.height));
+    let point = if inverse {
+        offset(
+            rect_center(data),
+            sub(point, rect_center(minimap)),
+            1.0 / scale,
+        )
+    } else {
+        offset(rect_center(minimap), sub(point, rect_center(data)), scale)
+    };
+    point.into_iter().all(f64::is_finite).then_some(point)
 }
 
 fn rect_edges(rect: Rect) -> ([f64; 2], [f64; 2]) {

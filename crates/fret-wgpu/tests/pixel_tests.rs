@@ -2,8 +2,12 @@
 
 #[path = "support/atlas_pages.rs"]
 mod atlas_pages;
+#[path = "../../fret-canvas/src/lib.rs"]
+pub mod canvas;
 #[path = "support/clipping.rs"]
 mod clipping;
+#[path = "support/feathered_wires.rs"]
+mod feathered_wires;
 #[path = "support/glyph_effects.rs"]
 mod glyph_effects;
 #[path = "support/glyph_weight.rs"]
