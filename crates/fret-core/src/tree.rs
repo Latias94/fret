@@ -571,6 +571,8 @@ impl UiTree {
         pub fn id(&self) -> TreeId = self.id;
         pub fn len(&self) -> usize = self.links.len();
         pub fn is_empty(&self) -> bool = self.links.is_empty();
+        /// Enumerates retained nodes, including detached roots and parked rows.
+        pub fn node_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.links.keys();
         pub fn children(&self, id: NodeId) -> &[NodeId] = self.child_lists.get(id).map_or(&[], SmallVec::as_slice);
         pub fn parent(&self, id: NodeId) -> Option<NodeId> = self.links.get(id).and_then(|l| l.parent);
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);

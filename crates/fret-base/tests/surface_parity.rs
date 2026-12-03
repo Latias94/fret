@@ -36,6 +36,9 @@ fn pooled_nodes_keep_keys_and_rotate_semantic_identity_on_rebind() {
     });
     assert_eq!(pool.get(&2), Some(stable));
     assert_eq!(binds, [(3, recycled, Some(1))]);
+    let mut slots: Vec<_> = pool.slots().map(|(&key, node)| (key, node)).collect();
+    slots.sort_unstable_by_key(|&(key, _)| key);
+    assert_eq!(slots, [(2, stable), (3, recycled)]);
     assert_ne!(tree.semantics_id(recycled), old_identity);
     assert_eq!(
         pool.set_item_semantics(&mut tree, &3, SemanticsRole::ListItem, Some((3, 10)), None),
@@ -46,14 +49,19 @@ fn pooled_nodes_keep_keys_and_rotate_semantic_identity_on_rebind() {
         Some(4)
     );
 
+    let stable_identity = tree.semantics_id(stable);
     assert!(tree.remove_subtree(recycled));
     let mut removed = false;
     pool.reconcile(&mut tree, [3], |_, change| {
         removed |= matches!(change, PoolChange::Remove { key: &3, node } if node == recycled);
     });
     assert!(removed);
-    assert_ne!(pool.get(&3), Some(recycled));
-    assert_eq!(pool.nodes().count(), 1);
+    assert_eq!(pool.slots().collect::<Vec<_>>(), [(&3, stable)]);
+    assert_ne!(tree.semantics_id(stable), stable_identity);
+
+    pool.reconcile(&mut tree, [], |_, _| {});
+    assert_eq!(pool.slots().count(), 0);
+    assert!(tree.kind(stable).is_none());
 }
 
 #[test]

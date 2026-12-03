@@ -811,6 +811,19 @@ impl TreeView {
         self.rows.as_ref()?.pool.row_mount(key)
     }
 
+    /// Iterates resident template mounts, including parked slots with no key.
+    pub fn row_slots(&self) -> impl Iterator<Item = (Option<&RowKey>, &MountedBlueprint)> + '_ {
+        self.rows.iter().flat_map(|rows| rows.pool.slots())
+    }
+
+    /// Returns the logical key of a reveal request waiting for its row to bind.
+    pub fn pending_focus_key(&self, seat: SeatId) -> Option<&RowKey> {
+        self.focus_request
+            .as_ref()
+            .filter(|request| request.seat == seat)
+            .map(|request| &request.key)
+    }
+
     pub fn row_node(&self, key: &str) -> Option<NodeId> {
         Some(self.rows.as_ref()?.live.get(key)?.item)
     }

@@ -31,11 +31,19 @@ use fret_data::{
 use fret_render::DrawList;
 use thiserror::Error;
 
-#[cfg(feature = "golden")]
+#[cfg(feature = "cpu-golden")]
 pub mod golden;
+#[cfg(feature = "surface-audit")]
+mod invariants;
 mod layout_anomalies;
 mod semantics;
+#[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+pub mod stateful;
 
+#[cfg(feature = "surface-audit")]
+pub use invariants::{
+    assert_mount_invariants, assert_retained_topology, assert_virtual_pool_bounds,
+};
 pub use layout_anomalies::{LayoutAnomaly, LayoutAnomalyKind};
 pub use semantics::{Finder, check_a11y_invariants};
 
@@ -121,6 +129,8 @@ pub struct FretTester {
     output: Output,
     force_extract: bool,
     framed_store_revision: u64,
+    #[cfg(feature = "surface-audit")]
+    surface_audit: Option<Box<invariants::SurfaceAudit>>,
 }
 
 #[derive(Debug)]
@@ -170,6 +180,8 @@ impl FretTester {
             output: Output::default(),
             force_extract: true,
             framed_store_revision,
+            #[cfg(feature = "surface-audit")]
+            surface_audit: None,
         }
     }
 

@@ -28,7 +28,7 @@ use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSlot};
 use fret_render::Color;
 use fret_table::{DATA_TABLE_TAG, Tables};
 #[cfg(feature = "registry-goldens")]
-use fret_test::golden::{GoldenRenderer, GoldenTolerance, match_golden};
+use fret_test::golden::{GoldenRenderer, GoldenTolerance};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 
 #[path = "registries/accessibility.rs"]
@@ -954,17 +954,17 @@ fn dual_registry_goldens_keep_both_palettes_in_the_same_surface() {
                 .all(|glyph| glyph.key.glyph_id != 0)
         );
         let capture = renderer.capture(&tester, DUAL_SIZE).unwrap();
-        match_golden(
-            &path(&format!(
-                "../fret-test/tests/goldens/dual-{color_scheme}.png"
-            )),
-            &capture.image,
-            GoldenTolerance {
-                max_channel_delta: 2,
-                max_differing_pixels: 32,
-            },
-        )
-        .unwrap();
+        capture
+            .assert_golden(
+                &path(&format!(
+                    "../fret-test/tests/goldens/dual-{color_scheme}.png"
+                )),
+                GoldenTolerance {
+                    max_channel_delta: 2,
+                    max_differing_pixels: 32,
+                },
+            )
+            .unwrap();
     }
 }
 
@@ -3943,15 +3943,15 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
         );
         let capture = renderer.capture(&tester, size).unwrap();
         assert!(capture.stats.draw_calls > 0 && capture.stats.glyph_instances > 0);
-        match_golden(
-            &path(&format!("../fret-test/tests/goldens/{kind}-{case}.png")),
-            &capture.image,
-            GoldenTolerance {
-                max_channel_delta: 2,
-                max_differing_pixels: 32,
-            },
-        )
-        .unwrap();
+        capture
+            .assert_golden(
+                &path(&format!("../fret-test/tests/goldens/{kind}-{case}.png")),
+                GoldenTolerance {
+                    max_channel_delta: 2,
+                    max_differing_pixels: 32,
+                },
+            )
+            .unwrap();
     }
 }
 

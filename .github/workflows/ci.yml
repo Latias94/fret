@@ -50,7 +50,7 @@ jobs:
           node --test editors/vscode/extension.test.cjs
           cargo test --locked --manifest-path kits/Cargo.toml -p fret-lsp --test stdio
 
-      - name: Clippy (core default, vello, complex-scripts & kits)
+      - name: Clippy (core default, vello, complex-scripts, kits & fuzz)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
@@ -58,6 +58,8 @@ jobs:
           cargo clippy -p fret-core --features complex-scripts -- -D warnings
           cargo clippy -p fret-host --features complex-scripts -- -D warnings
           cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+          cargo check --manifest-path fuzz/Cargo.toml --features fuzzing --bins --locked
           cargo check --manifest-path kits/Cargo.toml -p fret-cli --features gpu
           cargo check -p fret-host --no-default-features
 
@@ -100,26 +102,58 @@ jobs:
           cargo test -p fret-wgpu --lib
           cargo test --no-run -p fret-wgpu --features vello
 
-      - name: Run companion kits & CPU registry tests
-        run: |
-          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-lsp -p fret-tooling -p fret-ui-assets
-          cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
-          cargo check --manifest-path kits/Cargo.toml --no-default-features --features golden --tests -p fret-test
+      - name: Run companion kits and registry CPU goldens
+        env:
+          FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
+        run: cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-lsp -p fret-tooling -p fret-ui-assets
 
-      - name: Replay parser and sandbox fuzz corpus
+      - name: Run harness CPU goldens and stateful properties
+        env:
+          FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
+        run: cargo test --manifest-path kits/Cargo.toml -p fret-test
+
+      - name: Replay parser, sandbox & stateful fuzz corpus
         run: cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 
-      - name: Run the CurveEditor GPU test
-        if: runner.os == 'macOS'
-        run: cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test --test external_widget curve_shader_renders
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cpu-golden-diffs-${{ runner.os }}
+          path: ${{ runner.temp }}/fret-golden-artifacts
+          if-no-files-found: ignore
+
+  gpu-goldens:
+    name: GPU Goldens & CPU/GPU Parity (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kits -> kits/target
+
+      - name: Run GPU pixel tests and CPU/GPU parity
+        env:
+          FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
+        run: cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test pixel_goldens -- --nocapture
+
+      - name: Compare GPU goldens for the harness and registries
+        if: ${{ !cancelled() }}
+        env:
+          FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
+        run: |
+          cargo test --manifest-path kits/Cargo.toml -p fret-test --features golden --test golden --test external_widget -- --nocapture
+          cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries -- --nocapture
 
       - name: Run the Phantom GPU preview test
-        if: runner.os == 'macOS'
         run: cargo test --manifest-path kits/Cargo.toml -p fret-cli --features gpu --test preview phantom_renders_offscreen_around_the_unavailable_host_render_slot -- --ignored --exact
 
-      - name: Compare App and Studio registry goldens
-        if: runner.os == 'macOS'
-        run: cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: gpu-golden-diffs-macos
+          path: ${{ runner.temp }}/fret-golden-artifacts
+          if-no-files-found: ignore
 
   package:
     name: Package & License Archive Check

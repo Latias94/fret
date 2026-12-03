@@ -16,6 +16,8 @@ pub use motion::{
     KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty, SpringState,
     TransitionSpec,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use placement::LayerFit;
 pub(crate) use placement::PlacementConstraints;
 pub use placement::{
     PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide, PlacementSize,

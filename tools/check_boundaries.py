@@ -55,7 +55,7 @@ KIT_DEPS: dict[str, set[str]] = {
         "fret-inspector", "fret-table", "fret-tooling", "fret-ui-assets",
     },
     "fret-table": {"fret-base", "fret-core", "fret-data"},
-    "fret-test": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-wgpu"},
+    "fret-test": {"fret-a11y", "fret-base", "fret-core", "fret-cpu", "fret-data", "fret-render", "fret-wgpu"},
     "fret-tooling": {
         "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-table",
     },
@@ -185,7 +185,7 @@ def main() -> int:
     print("Fret Layering & Boundary Report:")
     check_workspace("Cargo.toml", ALLOWED_INTERNAL_DEPS, errors)
     check_workspace("kits/Cargo.toml", KIT_DEPS, errors)
-    check_workspace("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data"}}, errors)
+    check_workspace("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data", "fret-test"}}, errors)
 
     # Enforce built-in WGSL file cap in fret-wgpu
     wgsl_files = list((ROOT / "crates" / "fret-wgpu").rglob("*.wgsl"))

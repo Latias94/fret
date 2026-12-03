@@ -8,6 +8,7 @@ use fret_data::{
     expr::{CompiledExpr, ExprError},
     parse_blueprint,
 };
+use fret_test::stateful::{Observations, UiOp, decode_ops, run_ops};
 
 pub const MAX_INPUT_BYTES: usize = 4096;
 
@@ -73,4 +74,15 @@ pub fn patch_batch(input: &[u8]) -> Option<Result<(), Vec<ValidationIssue>>> {
         assert_eq!(store.snapshot(), store_before);
     }
     Some(result)
+}
+
+/// Replays a bounded operation stream and returns the decoded operations and observed transitions.
+pub fn stateful_ui(input: &[u8]) -> (Vec<UiOp>, Observations) {
+    let operations = decode_ops(input);
+    let observed = if operations.is_empty() {
+        Observations::default()
+    } else {
+        run_ops(&operations)
+    };
+    (operations, observed)
 }

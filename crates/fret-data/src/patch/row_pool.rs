@@ -135,6 +135,13 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         self.slots.len()
     }
 
+    /// Iterates resident mounts in physical slot order. Parked slots have no key.
+    pub fn slots(&self) -> impl Iterator<Item = (Option<&K>, &MountedBlueprint)> + '_ {
+        self.slots
+            .iter()
+            .map(|slot| (slot.current_key.as_ref(), &slot.mount))
+    }
+
     pub fn row_mount(&self, key: &K) -> Option<&MountedBlueprint> {
         Some(&self.slots[*self.live.get(key)?].mount)
     }

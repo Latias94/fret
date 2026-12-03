@@ -149,6 +149,8 @@ impl DragSession {
         pub fn pointer(&self) -> PointerId = self.pointer;
         pub fn payload(&self) -> &DragPayload = &self.payload;
         pub fn origin(&self) -> SurfaceOrigin = self.origin;
+        /// The source node in the origin tree's namespace.
+        pub fn source(&self) -> NodeId = self.source;
     }
 
     /// Applies an explicit modifier update while the host owns a detached drag.

@@ -18,13 +18,20 @@ pub use taffy::prelude::{
 };
 pub use taffy::style::{Direction, Overflow};
 
+use crate::semantics::A11yChanges;
 use crate::text::{
     FirstLine, ResolvedTextStyle, TextLayoutCache, TextPresentation, TextStyle, TextVerticalAlign,
 };
 use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
 use crate::{
     SurfaceMapping,
-    behaviors::{PlacementConstraints, PlacementSide},
+    behaviors::{LayerStack, PlacementConstraints, PlacementSide},
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::{
+    behaviors::{LayerFit, PlacementTarget},
+    spatial::TransformSpace,
+    tree::LayerProjection,
 };
 
 pub use calc::{CalcId, CalcLengths};
@@ -284,6 +291,133 @@ impl InlineEdgePrecedence {
 }
 
 impl UiTree {
+    /// Re-solves the surface in empty Taffy scratch storage for testing. Placed layers
+    /// derive their constraints from the scratch geometry. An open sized layer whose anchor
+    /// is unavailable can retain a historical fit, so that subtree has no fresh comparison.
+    /// Pass a separate text cache with the same fonts. This leaves the live layout untouched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clean_layout_rects(
+        &mut self,
+        root: Option<NodeId>,
+        metrics: ViewportMetrics,
+        text: &mut TextLayoutCache,
+        scale: f32,
+    ) -> Vec<(NodeId, Rect)> {
+        let metrics = metrics.normalized();
+        let mut scratch = LayoutState::default();
+        for node in self.node_ids() {
+            let parent = (!self.layers.separates_layout(node))
+                .then(|| self.parent(node))
+                .flatten();
+            scratch.spawn(node, parent);
+            scratch.invalidate(node, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+        }
+        for parent in self.node_ids() {
+            scratch.reorder_children(
+                parent,
+                self.children(parent)
+                    .iter()
+                    .copied()
+                    .filter(|node| scratch.nodes[*node].parent == Some(parent))
+                    .collect::<smallvec::SmallVec<[_; 4]>>(),
+            );
+        }
+        scratch.root_sizing = self.layout.root_sizing.clone();
+        let scope = LayoutScope::for_layout(&scratch, &self.layers, root);
+        let (mut styles, cold) = scratch.styles.checkout();
+        scratch.sync(
+            &self.styles,
+            &self.text_styles,
+            metrics,
+            &scope,
+            (SurfaceLayout::default(), self.root_direction),
+            (&mut styles, cold),
+        );
+        let mut changes = A11yChanges::default();
+        let scale = layout_scale(scale);
+        text.bind_tree(self, scale);
+        let mut measure = text_leaf_measure(text, self.id(), scale, |_, _, _, _, _| Size::ZERO);
+        let [width, height] = metrics.size;
+        let viewport = Rect::new(0.0, 0.0, width, height);
+        for candidate in std::mem::take(&mut scratch.roots) {
+            if scope.includes(&scratch.nodes, candidate) {
+                let placement = self
+                    .layers
+                    .placement(candidate)
+                    .map(|(_, rule)| PlacementConstraints::base(rule, viewport));
+                solve_layout_root(
+                    self,
+                    &mut styles,
+                    (candidate, placement),
+                    metrics,
+                    &mut measure,
+                    Some((&mut scratch, &mut changes)),
+                );
+            }
+        }
+        let mut projections = SecondaryMap::new();
+        let mut unavailable = smallvec::SmallVec::<[NodeId; 4]>::new();
+        for index in 0..self.layers.len() {
+            let (surface, layer) = self.layers.entry(index);
+            let root = layer.root;
+            let Some((target, rule)) = layer
+                .position()
+                .filter(|_| scope.includes(&scratch.nodes, root))
+            else {
+                continue;
+            };
+            let natural = scratch.rect(root);
+            let fit = LayerFit::resolve(
+                surface,
+                layer,
+                viewport,
+                [natural.width, natural.height],
+                |anchor| {
+                    if !self.anchor_presents_on(surface, anchor)
+                        || unavailable.contains(&scratch.root_of(anchor))
+                    {
+                        return None;
+                    }
+                    Some((
+                        scratch.visual_bounds(self, anchor, &projections)?,
+                        scratch.direction(anchor).is_rtl(),
+                    ))
+                },
+            );
+            let Some(fit) = fit else {
+                if matches!(target, PlacementTarget::Anchor(_)) && !layer.placement_size.is_empty()
+                {
+                    unavailable.push(root);
+                }
+                continue;
+            };
+            if fit.constraints != PlacementConstraints::base(rule, viewport) {
+                solve_layout_root(
+                    self,
+                    &mut styles,
+                    (root, Some(fit.constraints)),
+                    metrics,
+                    &mut measure,
+                    Some((&mut scratch, &mut changes)),
+                );
+            }
+            let bounds = scratch.rect(root);
+            projections.insert(
+                root,
+                fit.place([bounds.width, bounds.height]).projection(bounds),
+            );
+        }
+        scratch
+            .nodes
+            .keys()
+            .filter(|&node| {
+                scope.includes(&scratch.nodes, node)
+                    && (unavailable.is_empty() || !unavailable.contains(&scratch.root_of(node)))
+            })
+            .map(|node| (node, scratch.rect(node)))
+            .collect()
+    }
+
     pub(crate) fn resolve_hit_slop(&self, id: NodeId, slop: EdgeInsets, size: Rect) -> Edges<f32> {
         let direction = self.styles.layout[id]
             .direction
@@ -596,6 +730,16 @@ impl StyleColumns {
 type MeasureKey = (NodeId, [Option<u32>; 2], [u64; 2]);
 type LeafMeasurement = (Size<f32>, Option<FirstLine>);
 
+struct LeafMeasureInput<'a> {
+    id: NodeId,
+    kind: &'a NodeKind,
+    style: ResolvedTextStyle<'a>,
+    known: Size<Option<f32>>,
+    available: Size<AvailableSpace>,
+    presentation: TextPresentation,
+    placeholder: Option<&'a str>,
+}
+
 const WARM_SCRATCH_CAPACITY: usize = 64;
 
 #[derive(Debug, Default)]
@@ -649,19 +793,23 @@ struct LayoutScope {
 
 impl LayoutScope {
     fn new(tree: &UiTree, root: Option<NodeId>) -> Self {
-        let surface = root.map(|id| tree.layout.root_of(id));
+        Self::for_layout(&tree.layout, &tree.layers, root)
+    }
+
+    fn for_layout(layout: &LayoutState, layers: &LayerStack, root: Option<NodeId>) -> Self {
+        let surface = root.map(|id| layout.root_of(id));
         let mut roots = smallvec::SmallVec::new();
         if let Some(root) = surface {
             roots.push(root);
             roots.extend(
-                tree.layers
+                layers
                     .roots_on(root)
                     .iter()
                     .copied()
-                    .filter(|id| *id != root && tree.layout.roots.contains(id)),
+                    .filter(|id| *id != root && layout.roots.contains(id)),
             );
         }
-        let all_roots = surface.is_none() || roots.len() == tree.layout.roots.len();
+        let all_roots = surface.is_none() || roots.len() == layout.roots.len();
         Self {
             surface,
             roots,
@@ -972,6 +1120,50 @@ impl LayoutState {
             }
         }
         resize
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LayoutState {
+    fn rect(&self, node: NodeId) -> Rect {
+        layout_rect(self.nodes[node].measured)
+    }
+
+    fn bounds(&self, node: NodeId) -> Rect {
+        let origin = self.parent(node).map_or([0.0; 2], |parent| {
+            let parent = self.bounds(parent);
+            [parent.x, parent.y]
+        });
+        self.rect(node).translated(origin)
+    }
+
+    fn visual_bounds(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+        projections: &SecondaryMap<NodeId, LayerProjection>,
+    ) -> Option<Rect> {
+        let local = |node| {
+            let rect = self.rect(node);
+            Rect::new(0.0, 0.0, rect.width, rect.height)
+        };
+        let space = tree.world_space_with(node, |id, parent| {
+            let position = if parent == self.parent(id) {
+                self.rect(id)
+            } else {
+                let bounds = self.bounds(id);
+                parent.map_or(bounds, |parent| {
+                    let parent = self.bounds(parent);
+                    bounds.translated([-parent.x, -parent.y])
+                })
+            };
+            let placement = TransformSpace::Affine(fret_render::Affine2d::translation([
+                position.x, position.y,
+            ]));
+            let transform = tree.space_with_layer_projection(id, local(id), projections.get(id));
+            Some(placement.compose(transform.unwrap_or(TransformSpace::IDENTITY)))
+        })?;
+        space.bounds(local(node))
     }
 }
 
@@ -1314,8 +1506,17 @@ impl UiTree {
                 self,
                 metrics,
                 &scope,
-                |id, kind, style, known, available, _| {
-                    (measure(id, kind, style, known, available), None)
+                |input| {
+                    (
+                        measure(
+                            input.id,
+                            input.kind,
+                            input.style,
+                            input.known,
+                            input.available,
+                        ),
+                        None,
+                    )
                 },
                 |_, _| {},
             );
@@ -1349,7 +1550,7 @@ fn layout_with_text(
     scope: &LayoutScope,
     text: &mut TextLayoutCache,
     scale: f32,
-    mut measure: impl FnMut(
+    measure: impl FnMut(
         NodeId,
         &NodeKind,
         ResolvedTextStyle<'_>,
@@ -1360,38 +1561,12 @@ fn layout_with_text(
     let scale = layout_scale(scale);
     text.bind_tree(tree, scale);
     tree.set_layout_text_input(scope, Some((text.font_scope(), scale)));
-    let tree_id = tree.id();
     let mut editors = smallvec::SmallVec::<[NodeId; 8]>::new();
     layout_surface(
         tree,
         metrics,
         scope,
-        |id, kind, style, known, available, (presentation, placeholder)| {
-            if let (Some(width), Some(height)) = (known.width, known.height) {
-                return (Size { width, height }, None);
-            }
-            let (measured, first_line) = if let Some(content) = kind.text_content() {
-                // Taffy derives this content width from the known border box and its insets.
-                let ((width, height), first_line) = text.measure_leaf(
-                    (tree_id, id),
-                    content,
-                    style,
-                    (available.width, scale),
-                    presentation,
-                    placeholder,
-                );
-                (Size { width, height }, first_line)
-            } else {
-                (measure(id, kind, style, known, available), None)
-            };
-            (
-                Size {
-                    width: known.width.unwrap_or(measured.width),
-                    height: known.height.unwrap_or(measured.height),
-                },
-                first_line,
-            )
-        },
+        text_leaf_measure(text, tree.id(), scale, measure),
         |id, edit| {
             if edit {
                 editors.push(id);
@@ -1415,18 +1590,60 @@ fn layout_with_text(
     }
 }
 
-fn layout_surface(
-    tree: &mut UiTree,
-    metrics: ViewportMetrics,
-    scope: &LayoutScope,
+fn text_leaf_measure<'a>(
+    text: &'a mut TextLayoutCache,
+    tree_id: crate::TreeId,
+    scale: f32,
     mut measure: impl FnMut(
         NodeId,
         &NodeKind,
         ResolvedTextStyle<'_>,
         Size<Option<f32>>,
         Size<AvailableSpace>,
-        (TextPresentation, Option<&str>),
-    ) -> LeafMeasurement,
+    ) -> Size<f32>
+    + 'a,
+) -> impl FnMut(LeafMeasureInput<'_>) -> LeafMeasurement + 'a {
+    move |LeafMeasureInput {
+              id,
+              kind,
+              style,
+              known,
+              available,
+              presentation,
+              placeholder,
+          }| {
+        if let (Some(width), Some(height)) = (known.width, known.height) {
+            return (Size { width, height }, None);
+        }
+        let (measured, first_line) = if let Some(content) = kind.text_content() {
+            // Taffy derives this content width from the known border box and its insets.
+            let ((width, height), first_line) = text.measure_leaf(
+                (tree_id, id),
+                content,
+                style,
+                (available.width, scale),
+                presentation,
+                placeholder,
+            );
+            (Size { width, height }, first_line)
+        } else {
+            (measure(id, kind, style, known, available), None)
+        };
+        (
+            Size {
+                width: known.width.unwrap_or(measured.width),
+                height: known.height.unwrap_or(measured.height),
+            },
+            first_line,
+        )
+    }
+}
+
+fn layout_surface(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    scope: &LayoutScope,
+    mut measure: impl FnMut(LeafMeasureInput<'_>) -> LeafMeasurement,
     mut on_layout: impl FnMut(NodeId, bool),
 ) {
     let metrics = metrics.normalized();
@@ -1481,6 +1698,7 @@ fn layout_surface(
             (root, placement),
             metrics,
             &mut measure,
+            None,
         );
         if let Some(constraints) = placement {
             let size = tree.layout.nodes[root].measured.size;
@@ -1526,6 +1744,7 @@ fn layout_surface(
                 (root, Some(fit.constraints)),
                 metrics,
                 &mut measure,
+                None,
             );
             if publish_layout(tree, &mut on_layout) {
                 bounds_changed = true;
@@ -1560,18 +1779,13 @@ fn solve_layout_root(
     resolved: &mut ResolvedStyles,
     (root, placement): (NodeId, Option<PlacementConstraints>),
     metrics: ViewportMetrics,
-    measure: &mut impl FnMut(
-        NodeId,
-        &NodeKind,
-        ResolvedTextStyle<'_>,
-        Size<Option<f32>>,
-        Size<AvailableSpace>,
-        (TextPresentation, Option<&str>),
-    ) -> LeafMeasurement,
+    measure: &mut impl FnMut(LeafMeasureInput<'_>) -> LeafMeasurement,
+    scratch: Option<(&mut LayoutState, &mut A11yChanges)>,
 ) {
     let [width, height] = metrics.size;
     let viewport = Size { width, height };
     let (locale, font_size) = (tree.root_locale.as_ref(), metrics.root_font_size);
+    let (layout, a11y_changes) = scratch.unwrap_or((&mut tree.layout, &mut tree.a11y_changes));
     let LayoutState {
         nodes,
         children,
@@ -1581,7 +1795,7 @@ fn solve_layout_root(
         measures,
         reveal_natural_boxes,
         ..
-    } = &mut tree.layout;
+    } = layout;
     let parent = nodes[root].parent;
     let sizing = root_sizing.get(root).copied().unwrap_or_default();
     let capped = placement.map(|constraints| {
@@ -1620,8 +1834,15 @@ fn solve_layout_root(
                 } else {
                     TextPresentation::default()
                 };
-                let hint = TextPresentation::placeholder(edit, semantic);
-                measure(id, kind, style, known, space, (presentation, hint))
+                measure(LeafMeasureInput {
+                    id,
+                    kind,
+                    style,
+                    known,
+                    available: space,
+                    presentation,
+                    placeholder: TextPresentation::placeholder(edit, semantic),
+                })
             });
             first_line = line;
             size.map(|extent| extent.max(0.0))
@@ -1700,7 +1921,7 @@ fn solve_layout_root(
         caches,
         changed,
         measure: &mut leaf,
-        a11y_changes: &mut tree.a11y_changes,
+        a11y_changes,
     };
     if let Some(input) = contained.filter(|_| parent.is_some()) {
         solve.compute_contained(root, input);
@@ -1729,9 +1950,8 @@ fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool)) -
             continue;
         };
         entry.post = PostState::Clean;
-        let Point { x, y } = entry.measured.location;
-        let Size { width, height } = entry.measured.size;
-        bounds_changed |= tree.write_local_bounds(id, Rect::new(x, y, width, height));
+        let bounds = layout_rect(entry.measured);
+        bounds_changed |= tree.write_local_bounds(id, bounds);
         on_layout(id, tree.text_edits.get(id).is_some());
         if tree.scroll_offsets.contains_key(id) {
             tree.reclamp_scroll(id);
@@ -1740,6 +1960,12 @@ fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool)) -
     changed.shrink_to(WARM_SCRATCH_CAPACITY);
     tree.layout.changed = changed;
     bounds_changed
+}
+
+fn layout_rect(measured: taffy::Layout) -> Rect {
+    let Point { x, y } = measured.location;
+    let Size { width, height } = measured.size;
+    Rect::new(x, y, width, height)
 }
 
 accessors! {
@@ -1758,7 +1984,58 @@ accessors! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NodeStyle;
+    use crate::{
+        NodeStyle, Transform2d,
+        behaviors::{Layer, LayerKind, Placement, PlacementSize},
+    };
+
+    #[test]
+    fn clean_layout_measures_anchor_width_before_the_live_layout_catches_up() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let anchor = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(16.0);
+                    style.height = Length::Px(16.0);
+                }),
+            )
+            .unwrap();
+        tree.node_mut(anchor)
+            .unwrap()
+            .set_transform(Transform2d {
+                scale: [2.0, 1.0],
+                ..Default::default()
+            })
+            .unwrap();
+        let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.open_layer(
+            root,
+            Layer::new(popup, LayerKind::Popover).with(|layer| {
+                layer.anchor = Some(anchor);
+                layer.placement = Some(Placement::default());
+                layer.placement_size = PlacementSize::MATCH_ANCHOR_WIDTH;
+            }),
+        )
+        .unwrap();
+        let metrics = ViewportMetrics::new([160.0, 80.0]);
+        tree.layout(LayoutPass::new(metrics));
+        let previous = tree.local_bounds(popup).unwrap();
+        assert_eq!(previous.width, 32.0);
+
+        tree.style_mut(anchor, |style| style.width = Length::Px(40.0))
+            .unwrap();
+        let mut text = TextLayoutCache::new();
+        let clean = tree.clean_layout_rects(Some(root), metrics, &mut text, 1.0);
+        let expected = clean.into_iter().find(|(id, _)| *id == popup).unwrap().1;
+        assert_eq!(expected.width, 80.0);
+        assert_eq!(tree.local_bounds(popup), Some(previous));
+
+        tree.layout(LayoutPass::new(metrics));
+        assert_eq!(tree.local_bounds(popup), Some(expected));
+    }
 
     #[test]
     fn post_walk_skips_stable_branches_and_updates_descendants_of_moved_nodes() {
@@ -1795,7 +2072,7 @@ mod tests {
             &mut tree,
             metrics,
             &scope,
-            |_, _, _, _, _, _| (Size::ZERO, None),
+            |_| (Size::ZERO, None),
             |id, _| visited.push(id),
         );
         assert_eq!(
@@ -1811,7 +2088,7 @@ mod tests {
             &mut tree,
             metrics,
             &scope,
-            |_, _, _, _, _, _| (Size::ZERO, None),
+            |_| (Size::ZERO, None),
             |id, _| visited.push(id),
         );
         assert_eq!(visited, [descendant]);

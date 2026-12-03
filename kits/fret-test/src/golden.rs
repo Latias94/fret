@@ -8,23 +8,32 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
     process,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use fret_render::{Color, MaterialId, Rect};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use fret_cpu::{CpuFrameStats, CpuPixelFormat, CpuRenderError, CpuTarget, CpuUiRenderer};
+#[cfg(feature = "golden")]
+use fret_render::MaterialId;
+use fret_render::{Color, DamageRegion, Rect};
+#[cfg(feature = "golden")]
 use fret_wgpu::{
-    FrameStats, MaterialDesc, PassTargetKey, UiPassState, WgpuUiRenderer,
+    FrameStats, MaterialDesc, PassTargetKey, RenderSlotCall, UiPassState, WgpuUiRenderer,
     renderer::QUAD_SHADER_PRELUDE,
 };
+#[cfg(feature = "golden")]
+use std::{sync::mpsc, time::Duration};
 use thiserror::Error;
+#[cfg(feature = "golden")]
+pub use wgpu;
 
 use crate::FretTester;
 
 static ARTIFACT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "golden", test))]
+const SOLID_CHANNEL_DELTA: u8 = 2;
+const EDGE_GRADIENT: u8 = 4;
+#[cfg(feature = "golden")]
 const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
 
 /// The CC0 `sRGB-v4.icc` from <https://github.com/saucecontrol/Compact-ICC-Profiles>.
@@ -68,20 +77,29 @@ fn artifact_id() -> String {
 
 #[derive(Debug, Error)]
 pub enum GoldenError {
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     Adapter(#[from] wgpu::RequestAdapterError),
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     Device(#[from] wgpu::RequestDeviceError),
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     Prepare(#[from] fret_wgpu::RenderError),
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     Poll(#[from] wgpu::PollError),
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     Map(#[from] wgpu::BufferAsyncError),
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     Callback(#[from] mpsc::RecvTimeoutError),
+    #[cfg(feature = "golden")]
     #[error(transparent)]
     ReadPixels(#[from] wgpu::MapRangeError),
+    #[error(transparent)]
+    Cpu(#[from] CpuRenderError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -101,6 +119,13 @@ pub enum GoldenError {
     StalePaint,
     #[error("expected an 8-bit sRGB RGBA PNG fixture")]
     Format,
+    #[error("could not load fixture {fixture:?}: {source}. See {diagnostics:?}/report.html")]
+    Baseline {
+        fixture: PathBuf,
+        diagnostics: PathBuf,
+        #[source]
+        source: Box<GoldenError>,
+    },
     #[error(
         "fixture {fixture:?} differs from the capture ({expected:?} vs {actual:?}, {pixels} differing or missing pixels). See {diagnostics:?}"
     )]
@@ -120,6 +145,13 @@ pub struct GoldenTolerance {
     pub max_differing_pixels: usize,
 }
 
+#[derive(Clone, Copy)]
+enum PixelBudget {
+    Uniform(GoldenTolerance),
+    #[cfg(any(feature = "golden", test))]
+    Parity(GoldenTolerance),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RgbaImage {
     size: [u32; 2],
@@ -127,6 +159,14 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
+    /// Builds an expected image from RGBA8 sRGB bytes in top-to-bottom row order.
+    pub fn from_rgba8(size: [u32; 2], bytes: Vec<u8>) -> Result<Self, GoldenError> {
+        if image_len(size)? != bytes.len() {
+            return Err(GoldenError::Size(size));
+        }
+        Ok(Self { size, bytes })
+    }
+
     pub fn size(&self) -> [u32; 2] {
         self.size
     }
@@ -215,6 +255,85 @@ impl RgbaImage {
     }
 }
 
+fn image_len([width, height]: [u32; 2]) -> Result<usize, GoldenError> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&len| len > 0 && len <= isize::MAX as usize)
+        .ok_or(GoldenError::Size([width, height]))
+}
+
+fn capture_viewport(tester: &FretTester) -> Result<([f32; 2], [u32; 2]), GoldenError> {
+    if tester.needs_paint() {
+        return Err(GoldenError::StalePaint);
+    }
+    let logical = tester.viewport.size;
+    let scale = tester.scale_factor();
+    let pixels = logical.map(|extent| (f64::from(extent) * f64::from(scale)).round());
+    if !pixels
+        .into_iter()
+        .all(|extent| (1.0..=f64::from(u32::MAX)).contains(&extent))
+    {
+        return Err(GoldenError::ViewportSize { logical, scale });
+    }
+    Ok((logical, pixels.map(|extent| extent as u32)))
+}
+
+#[derive(Debug)]
+pub struct CpuCapture {
+    pub image: RgbaImage,
+    pub stats: CpuFrameStats,
+}
+
+impl CpuCapture {
+    /// Matches a fixture with zero tolerance on every channel of every pixel.
+    pub fn assert_golden(&self, path: &Path) -> Result<(), GoldenError> {
+        match_fixture(path, &self.image, GoldenTolerance::default(), "fret-cpu")
+    }
+}
+
+/// Single-threaded software capture. No adapter or system fonts are required.
+#[derive(Debug)]
+pub struct CpuGoldenRenderer(CpuUiRenderer);
+
+impl Default for CpuGoldenRenderer {
+    fn default() -> Self {
+        let mut renderer = CpuUiRenderer::new();
+        renderer.set_threads(1);
+        Self(renderer)
+    }
+}
+
+impl CpuGoldenRenderer {
+    /// Exposes texture registration and other software renderer settings for fixtures.
+    pub fn renderer_mut(&mut self) -> &mut CpuUiRenderer {
+        &mut self.0
+    }
+
+    /// Captures at the tester's logical viewport and DPI using a full redraw.
+    pub fn capture(&mut self, tester: &FretTester) -> Result<CpuCapture, GoldenError> {
+        let (_, size @ [width, height]) = capture_viewport(tester)?;
+        let mut bytes = vec![0; image_len(size)?];
+        let stats = self.0.render(
+            tester.draw_list(),
+            CpuTarget {
+                pixels: &mut bytes,
+                width,
+                height,
+                stride: width as usize * 4,
+                format: CpuPixelFormat::Rgba8Srgb,
+                scale_factor: tester.scale_factor(),
+            },
+            DamageRegion::FULL,
+            &tester.text,
+        )?;
+        Ok(CpuCapture {
+            image: RgbaImage { size, bytes },
+            stats,
+        })
+    }
+}
+
 /// WCAG 2.1 contrast between two sRGB colors. Sample pixels after compositing over
 /// their intended backgrounds. Alpha is ignored in the relative luminance calculation.
 pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
@@ -226,38 +345,128 @@ pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+#[cfg(feature = "golden")]
 #[derive(Debug)]
 pub struct Capture {
     pub image: RgbaImage,
     pub stats: FrameStats,
     logical_size: [f32; 2],
+    pub adapter: wgpu::AdapterInfo,
 }
 
+#[cfg(feature = "golden")]
 impl Capture {
+    pub fn assert_golden(
+        &self,
+        path: &Path,
+        tolerance: GoldenTolerance,
+    ) -> Result<(), GoldenError> {
+        match_fixture(path, &self.image, tolerance, &self.metadata())
+    }
+
+    /// Compares both renderers' sRGB bytes. Only edge pixels use the supplied outlier
+    /// budget. Flat pixels must all meet a channel delta of at most two bytes.
+    /// Use an opaque surface for shared alpha semantics.
+    pub fn assert_cpu_parity(
+        &self,
+        scene: &str,
+        cpu: &CpuCapture,
+        tolerance: GoldenTolerance,
+    ) -> Result<(), GoldenError> {
+        let metadata = self.metadata();
+        let flat_delta = tolerance.max_channel_delta.min(SOLID_CHANNEL_DELTA);
+        eprintln!("{scene} · {metadata} · edge {tolerance:?} · flat delta ≤ {flat_delta}");
+        compare_golden(
+            Path::new(scene),
+            &cpu.image,
+            &self.image,
+            PixelBudget::Parity(tolerance),
+            &metadata,
+            None,
+        )
+    }
+
+    /// Compares a generated GPU reference against the complete capture.
+    pub fn assert_pixels(
+        &self,
+        scene: &str,
+        expected: &RgbaImage,
+        tolerance: GoldenTolerance,
+    ) -> Result<(), GoldenError> {
+        let metadata = self.metadata();
+        eprintln!("{scene} · {metadata} · {tolerance:?}");
+        compare_golden(
+            Path::new(scene),
+            expected,
+            &self.image,
+            PixelBudget::Uniform(tolerance),
+            &metadata,
+            None,
+        )
+    }
+
+    /// Checks physical pixels against analytical references. The report overlays the
+    /// expected probe values on the full capture so surrounding geometry stays visible.
+    pub fn assert_probes(
+        &self,
+        scene: &str,
+        probes: &[([u32; 2], [u8; 4])],
+        tolerance: GoldenTolerance,
+    ) -> Result<(), GoldenError> {
+        let mut expected = RgbaImage {
+            size: self.image.size,
+            bytes: self.image.bytes.clone(),
+        };
+        for &([col, row], rgba) in probes {
+            self.image
+                .pixel(col, row)
+                .ok_or(GoldenError::Size(self.image.size))?;
+            let offset = (row as usize * expected.size[0] as usize + col as usize) * 4;
+            expected.bytes[offset..offset + 4].copy_from_slice(&rgba);
+        }
+        self.assert_pixels(scene, &expected, tolerance)
+    }
+
+    fn metadata(&self) -> String {
+        let adapter = &self.adapter;
+        format!(
+            "wgpu {:?} · {} ({:?})",
+            adapter.backend, adapter.name, adapter.device_type
+        )
+    }
+
     /// Reads the pixel containing a point inside the captured logical viewport.
     pub fn pixel_at_logical(&self, point: [f32; 2]) -> Option<[u8; 4]> {
-        let coordinate = |axis: usize| {
-            let extent = self.logical_size[axis];
-            let pixels = self.image.size[axis];
-            if pixels == 0 || !extent.is_finite() || !(0.0..extent).contains(&point[axis]) {
-                return None;
-            }
-            let scale = pixels as f32 / extent;
-            Some(((point[axis] * scale) as u32).min(pixels - 1))
-        };
-        self.image.pixel(coordinate(0)?, coordinate(1)?)
+        pixel_at_logical(&self.image, self.logical_size, point)
     }
 }
 
+#[cfg(any(feature = "golden", test))]
+fn pixel_at_logical(image: &RgbaImage, logical_size: [f32; 2], point: [f32; 2]) -> Option<[u8; 4]> {
+    let coordinate = |axis: usize| {
+        let extent = logical_size[axis];
+        let pixels = image.size[axis];
+        if pixels == 0 || !extent.is_finite() || !(0.0..extent).contains(&point[axis]) {
+            return None;
+        }
+        let scale = pixels as f32 / extent;
+        Some(((point[axis] * scale) as u32).min(pixels - 1))
+    };
+    image.pixel(coordinate(0)?, coordinate(1)?)
+}
+
 /// Reuses a device, renderer, and prepared pass state across fixture captures.
+#[cfg(feature = "golden")]
 #[derive(Debug)]
 pub struct GoldenRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: WgpuUiRenderer,
     state: UiPassState,
+    adapter: wgpu::AdapterInfo,
 }
 
+#[cfg(feature = "golden")]
 impl GoldenRenderer {
     pub fn new() -> Result<Self, GoldenError> {
         let instance = wgpu::Instance::default();
@@ -271,7 +480,12 @@ impl GoldenRenderer {
             queue,
             renderer,
             state,
+            adapter: adapter.get_info(),
         })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
     }
 
     /// Registers a shader-clipped quad with premultiplied alpha for offscreen capture.
@@ -335,6 +549,16 @@ impl GoldenRenderer {
 
     /// Captures the tester's presented surface at `round(logical viewport × scale)`.
     pub fn capture(&mut self, tester: &FretTester, size: [u32; 2]) -> Result<Capture, GoldenError> {
+        self.capture_with_slots(tester, size, |_, _| {})
+    }
+
+    /// Captures Fret and caller commands interleaved in the same render pass.
+    pub fn capture_with_slots(
+        &mut self,
+        tester: &FretTester,
+        size: [u32; 2],
+        slots: impl FnMut(RenderSlotCall, &mut wgpu::RenderPass<'_>),
+    ) -> Result<Capture, GoldenError> {
         let [width, height] = size;
         let limits = self.device.limits();
         if size
@@ -343,19 +567,7 @@ impl GoldenRenderer {
         {
             return Err(GoldenError::Size(size));
         }
-        if tester.needs_paint() {
-            return Err(GoldenError::StalePaint);
-        }
-        let logical = tester.viewport.size;
-        let scale = tester.scale_factor();
-        let pixels = logical.map(|extent| (f64::from(extent) * f64::from(scale)).round());
-        if !pixels
-            .into_iter()
-            .all(|extent| (1.0..=f64::from(u32::MAX)).contains(&extent))
-        {
-            return Err(GoldenError::ViewportSize { logical, scale });
-        }
-        let expected = pixels.map(|extent| extent as u32);
+        let (logical, expected) = capture_viewport(tester)?;
         if size != expected {
             return Err(GoldenError::SizeMismatch {
                 expected,
@@ -413,9 +625,10 @@ impl GoldenRenderer {
                 })],
                 ..Default::default()
             });
-            self.renderer.render_screen(
+            self.renderer.render_screen_with_slots(
                 &self.state,
                 &mut fret_wgpu::UiRenderPass::new(&mut pass, [width, height]),
+                slots,
             )?;
         }
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -459,6 +672,7 @@ impl GoldenRenderer {
             image: RgbaImage { size, bytes },
             stats,
             logical_size: logical,
+            adapter: self.adapter.clone(),
         })
     }
 }
@@ -469,11 +683,54 @@ pub fn match_golden(
     actual: &RgbaImage,
     tolerance: GoldenTolerance,
 ) -> Result<(), GoldenError> {
+    match_fixture(path, actual, tolerance, "RGBA8 sRGB")
+}
+
+fn match_fixture(
+    path: &Path,
+    actual: &RgbaImage,
+    tolerance: GoldenTolerance,
+    metadata: &str,
+) -> Result<(), GoldenError> {
+    eprintln!("{} · {metadata} · {tolerance:?}", path.display());
     if env::var_os("FRET_UPDATE_GOLDENS").as_deref() == Some(OsStr::new("1")) {
         replace_fixture(path, actual)
     } else {
-        compare_golden(path, &RgbaImage::read_png(path)?, actual, tolerance)
+        compare_fixture(path, actual, tolerance, metadata, None)
     }
+}
+
+fn compare_fixture(
+    path: &Path,
+    actual: &RgbaImage,
+    tolerance: GoldenTolerance,
+    metadata: &str,
+    artifact_root: Option<&Path>,
+) -> Result<(), GoldenError> {
+    let expected = match RgbaImage::read_png(path) {
+        Ok(expected) => expected,
+        Err(source) => {
+            let diagnostics = write_artifacts(
+                path,
+                &format!("{metadata} · Could not load baseline. {source}"),
+                &[("Actual", "actual.png", actual)],
+                artifact_root,
+            )?;
+            return Err(GoldenError::Baseline {
+                fixture: path.into(),
+                diagnostics,
+                source: Box::new(source),
+            });
+        }
+    };
+    compare_golden(
+        path,
+        &expected,
+        actual,
+        PixelBudget::Uniform(tolerance),
+        metadata,
+        artifact_root,
+    )
 }
 
 fn replace_fixture(path: &Path, image: &RgbaImage) -> Result<(), GoldenError> {
@@ -503,14 +760,25 @@ fn compare_golden(
     path: &Path,
     expected: &RgbaImage,
     actual: &RgbaImage,
-    tolerance: GoldenTolerance,
+    budget: PixelBudget,
+    metadata: &str,
+    artifact_root: Option<&Path>,
 ) -> Result<(), GoldenError> {
+    let (tolerance, solid_delta) = match budget {
+        PixelBudget::Uniform(tolerance) => (tolerance, None),
+        #[cfg(any(feature = "golden", test))]
+        PixelBudget::Parity(tolerance) => (
+            tolerance,
+            Some(tolerance.max_channel_delta.min(SOLID_CHANNEL_DELTA)),
+        ),
+    };
     let overlap = [
         expected.size[0].min(actual.size[0]),
         expected.size[1].min(actual.size[1]),
     ];
     let area = |[width, height]: [u32; 2]| width as usize * height as usize;
     let mut pixels = area(expected.size) - area(overlap) + (area(actual.size) - area(overlap));
+    let mut solid_outliers = 0;
     let expected_rows = expected
         .bytes
         .as_chunks::<4>()
@@ -521,24 +789,112 @@ fn compare_golden(
         .as_chunks::<4>()
         .0
         .chunks_exact(actual.size[0] as usize);
-    let pairs = expected_rows
-        .zip(actual_rows)
-        .flat_map(|(a, b)| a.iter().zip(b));
-    let deltas = pairs
-        .map(|(a, b)| std::array::from_fn::<_, 4, _>(|channel| a[channel].abs_diff(b[channel])));
-    pixels += deltas
-        .clone()
-        .filter(|delta| {
-            delta
-                .iter()
-                .any(|&channel| channel > tolerance.max_channel_delta)
-        })
-        .count();
-    if expected.size == actual.size && pixels <= tolerance.max_differing_pixels {
+    for (y, (a, b)) in expected_rows.zip(actual_rows).enumerate() {
+        for (x, (a, b)) in a.iter().zip(b).enumerate() {
+            let delta = channel_delta(a, b);
+            let point = [x as u32, y as u32];
+            if solid_delta.is_some_and(|limit| delta > limit)
+                && !has_local_gradient(expected, point, a)
+                && !has_local_gradient(actual, point, b)
+            {
+                solid_outliers += 1;
+                pixels += 1;
+            } else if delta > tolerance.max_channel_delta {
+                pixels += 1;
+            }
+        }
+    }
+    if expected.size == actual.size
+        && solid_outliers == 0
+        && pixels <= tolerance.max_differing_pixels
+    {
         return Ok(());
     }
+    let size = [
+        expected.size[0].max(actual.size[0]),
+        expected.size[1].max(actual.size[1]),
+    ];
+    let mut diff = RgbaImage {
+        size,
+        bytes: Vec::with_capacity(image_len(size)?),
+    };
+    for row in 0..size[1] {
+        for column in 0..size[0] {
+            let pixel = match (expected.pixel(column, row), actual.pixel(column, row)) {
+                (Some(expected), Some(actual)) => {
+                    let [red, green, blue, alpha] = std::array::from_fn(|channel| {
+                        expected[channel]
+                            .abs_diff(actual[channel])
+                            .saturating_mul(4)
+                    });
+                    [red.max(alpha), green.max(alpha), blue.max(alpha), 255]
+                }
+                (None, None) => [0, 0, 0, 255],
+                _ => [255, 0, 255, 255],
+            };
+            diff.bytes.extend(pixel);
+        }
+    }
+    let mut summary = format!(
+        "{metadata} · {pixels} differing or missing pixels · channel delta ≤ {} · pixel budget {}",
+        tolerance.max_channel_delta, tolerance.max_differing_pixels,
+    );
+    if let Some(limit) = solid_delta {
+        summary.push_str(&format!(
+            " (edges only) · {solid_outliers} solid interior outliers · solid channel delta ≤ {limit} · edge gradient > {EDGE_GRADIENT}"
+        ));
+    }
+    let diagnostics = write_artifacts(
+        path,
+        &summary,
+        &[
+            ("Expected", "expected.png", expected),
+            ("Actual", "actual.png", actual),
+            ("Diff (4×)", "diff.png", &diff),
+        ],
+        artifact_root,
+    )?;
+    Err(GoldenError::Difference {
+        fixture: path.into(),
+        expected: expected.size,
+        actual: actual.size,
+        pixels,
+        diagnostics,
+    })
+}
+
+fn channel_delta(a: &[u8; 4], b: &[u8; 4]) -> u8 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0)
+}
+
+fn has_local_gradient(image: &RgbaImage, [x, y]: [u32; 2], pixel: &[u8; 4]) -> bool {
+    [
+        (x.checked_sub(1), Some(y)),
+        (Some(x + 1), Some(y)),
+        (Some(x), y.checked_sub(1)),
+        (Some(x), Some(y + 1)),
+    ]
+    .into_iter()
+    .filter_map(|(x, y)| image.pixel(x?, y?))
+    .any(|neighbor| channel_delta(pixel, &neighbor) > EDGE_GRADIENT)
+}
+
+fn write_artifacts(
+    path: &Path,
+    summary: &str,
+    images: &[(&str, &str, &RgbaImage)],
+    artifact_root: Option<&Path>,
+) -> Result<PathBuf, GoldenError> {
+    let artifact_root = artifact_root.map(Path::to_path_buf).unwrap_or_else(|| {
+        env::var_os("FRET_GOLDEN_ARTIFACT_DIR").map_or_else(env::temp_dir, PathBuf::from)
+    });
+    fs::create_dir_all(&artifact_root)?;
     let diagnostics = loop {
-        let dir = env::temp_dir().join(format!("fret-test-{}", artifact_id()));
+        let dir = artifact_root.join(format!("fret-test-{}", artifact_id()));
         match fs::create_dir(&dir) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             result => {
@@ -547,25 +903,35 @@ fn compare_golden(
             }
         }
     };
-    expected.write_png(File::create(diagnostics.join("expected.png"))?)?;
-    actual.write_png(File::create(diagnostics.join("actual.png"))?)?;
-    if expected.size == actual.size {
-        let bytes = deltas
-            .flat_map(|[r, g, b, a]| [r.max(a), g.max(a), b.max(a), 255])
-            .collect();
-        RgbaImage {
-            size: actual.size,
-            bytes,
-        }
-        .write_png(File::create(diagnostics.join("diff.png"))?)?;
+    let mut report = BufWriter::new(File::create(diagnostics.join("report.html"))?);
+    writeln!(
+        report,
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Fret golden comparison</title><style>body{{font:1rem system-ui;background:#18181b;color:#fafafa}}main{{display:flex;overflow:auto}}img{{image-rendering:pixelated;background:#36363a}}</style><h1>{}</h1><p>{}</p><main>",
+        escape_html(&path.to_string_lossy()),
+        escape_html(summary),
+    )?;
+    for &(label, filename, image) in images {
+        let mut png = Vec::new();
+        image.write_png(&mut png)?;
+        fs::write(diagnostics.join(filename), &png)?;
+        writeln!(
+            report,
+            "<figure><figcaption>{label} · {}×{}</figcaption><img alt=\"{label}\" src=\"data:image/png;base64,{}\"></figure>",
+            image.size[0],
+            image.size[1],
+            STANDARD.encode(png)
+        )?;
     }
-    Err(GoldenError::Difference {
-        fixture: path.into(),
-        expected: expected.size,
-        actual: actual.size,
-        pixels,
-        diagnostics,
-    })
+    writeln!(report, "</main></html>")?;
+    report.flush()?;
+    Ok(diagnostics)
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(test)]
@@ -597,15 +963,11 @@ mod tests {
             image.ink_bounds(Rect::new(0.0, 0.0, 4.0, 3.0), background, 6),
             None
         );
-        let capture = Capture {
-            image,
-            stats: FrameStats::default(),
-            logical_size: [2.0, 1.5],
-        };
-        assert_eq!(capture.pixel_at_logical([0.75, 0.75]), Some(pixels[5]));
-        assert_eq!(capture.pixel_at_logical([-0.1, 0.0]), None);
-        assert_eq!(capture.pixel_at_logical([2.0, 0.0]), None);
-        assert_eq!(capture.pixel_at_logical([f32::NAN, 0.0]), None);
+        let pixel = |point| pixel_at_logical(&image, [2.0, 1.5], point);
+        assert_eq!(pixel([0.75, 0.75]), Some(pixels[5]));
+        assert_eq!(pixel([-0.1, 0.0]), None);
+        assert_eq!(pixel([2.0, 0.0]), None);
+        assert_eq!(pixel([f32::NAN, 0.0]), None);
     }
 
     #[test]
@@ -617,14 +979,11 @@ mod tests {
             .last_chunk_mut::<4>()
             .unwrap()
             .copy_from_slice(&last_pixel);
-        let capture = Capture {
-            image: RgbaImage { size, bytes },
-            stats: FrameStats::default(),
-            logical_size: [101.0, 102.0],
-        };
-        assert_eq!(capture.pixel_at_logical([100.9, 101.9]), Some(last_pixel));
-        assert_eq!(capture.pixel_at_logical([101.0, 101.9]), None);
-        assert_eq!(capture.pixel_at_logical([100.9, 102.0]), None);
+        let image = RgbaImage { size, bytes };
+        let pixel = |point| pixel_at_logical(&image, [101.0, 102.0], point);
+        assert_eq!(pixel([100.9, 101.9]), Some(last_pixel));
+        assert_eq!(pixel([101.0, 101.9]), None);
+        assert_eq!(pixel([100.9, 102.0]), None);
     }
 
     #[test]
@@ -661,10 +1020,117 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_include_alpha_and_count_missing_coordinates() {
-        let dir = env::temp_dir().join(format!("fret-test-fixture-{}", artifact_id()));
-        fs::create_dir(&dir).unwrap();
-        let fixture = dir.join("shape.png");
+    fn unavailable_baselines_keep_the_actual_image_and_error_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("baseline&.png");
+        let image = RgbaImage::from_rgba8([1, 1], vec![10, 20, 30, 255]).unwrap();
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&fixture, b"invalid PNG").unwrap();
+            }
+            let error = compare_fixture(
+                &fixture,
+                &image,
+                GoldenTolerance::default(),
+                "CPU test",
+                Some(dir.path()),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("report.html"));
+            let GoldenError::Baseline {
+                fixture: reported,
+                diagnostics,
+                source,
+            } = error
+            else {
+                panic!("expected a baseline error, got {error}");
+            };
+            assert_eq!(reported, fixture);
+            if corrupt {
+                assert!(matches!(*source, GoldenError::Decode(_)));
+            } else {
+                assert!(
+                    matches!(*source, GoldenError::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+                );
+            }
+            let actual = diagnostics.join("actual.png");
+            assert_eq!(RgbaImage::read_png(&actual).unwrap(), image);
+            let report = fs::read_to_string(diagnostics.join("report.html")).unwrap();
+            assert!(report.contains("baseline&amp;.png"));
+            assert!(report.contains("Could not load baseline"));
+            assert!(report.contains(&STANDARD.encode(fs::read(actual).unwrap())));
+            assert!(!diagnostics.join("diff.png").exists());
+        }
+    }
+
+    #[test]
+    fn parity_rejects_a_solid_wrong_color_block_within_the_edge_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let background = [80, 80, 80, 255];
+        let mut pixels = [background; 20 * 20];
+        let expected = RgbaImage::from_rgba8([20, 20], pixels.concat()).unwrap();
+        for row in &mut pixels.as_chunks_mut::<20>().0[5..15] {
+            row[5..15].fill([110, 80, 80, 255]);
+        }
+        let actual = RgbaImage::from_rgba8([20, 20], pixels.concat()).unwrap();
+        let GoldenError::Difference {
+            pixels,
+            diagnostics,
+            ..
+        } = compare_golden(
+            Path::new("solid-block"),
+            &expected,
+            &actual,
+            PixelBudget::Parity(GoldenTolerance {
+                max_channel_delta: 4,
+                max_differing_pixels: 140,
+            }),
+            "CPU/GPU parity",
+            Some(dir.path()),
+        )
+        .unwrap_err()
+        else {
+            panic!("expected a solid interior difference");
+        };
+        assert_eq!(pixels, 100);
+        let report = fs::read_to_string(diagnostics.join("report.html")).unwrap();
+        assert!(report.contains("64 solid interior outliers"));
+    }
+
+    #[test]
+    fn parity_spends_its_outlier_budget_only_at_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pixels = [[0, 0, 0, 255]; 5];
+        pixels[3..].fill([80, 80, 80, 255]);
+        let expected = RgbaImage::from_rgba8([5, 1], pixels.concat()).unwrap();
+        pixels[2][0] = 12;
+        let budget = PixelBudget::Parity(GoldenTolerance {
+            max_channel_delta: 4,
+            max_differing_pixels: 1,
+        });
+        let compare = |pixels: &[[u8; 4]]| {
+            let actual = RgbaImage::from_rgba8([5, 1], pixels.concat()).unwrap();
+            compare_golden(
+                Path::new("edge"),
+                &expected,
+                &actual,
+                budget,
+                "CPU/GPU parity",
+                Some(dir.path()),
+            )
+        };
+        compare(&pixels).unwrap();
+        pixels[0][0] = 3;
+        assert!(matches!(
+            compare(&pixels),
+            Err(GoldenError::Difference { pixels: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn mismatch_gallery_embeds_pngs_and_highlights_alpha_and_missing_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("shape.png");
         let mut image = RgbaImage {
             size: [2, 1],
             bytes: vec![10, 20, 30, 255, 50, 60, 70, 255],
@@ -679,7 +1145,15 @@ mod tests {
             pixels,
             diagnostics: alpha_dir,
             ..
-        } = compare_golden(&fixture, &expected, &image, Default::default()).unwrap_err()
+        } = compare_golden(
+            &fixture,
+            &expected,
+            &image,
+            PixelBudget::Uniform(GoldenTolerance::default()),
+            "CPU test",
+            Some(dir.path()),
+        )
+        .unwrap_err()
         else {
             panic!("expected alpha difference")
         };
@@ -687,6 +1161,19 @@ mod tests {
         let diff = RgbaImage::read_png(&alpha_dir.join("diff.png")).unwrap();
         assert_eq!(diff.pixel(0, 0), Some([255; 4]));
         assert_eq!(diff.pixel(1, 0), Some([0, 0, 0, 255]));
+        assert_eq!(
+            RgbaImage::read_png(&alpha_dir.join("expected.png")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            RgbaImage::read_png(&alpha_dir.join("actual.png")).unwrap(),
+            image
+        );
+        let report = fs::read_to_string(alpha_dir.join("report.html")).unwrap();
+        for name in ["expected.png", "actual.png", "diff.png"] {
+            let bytes = fs::read(alpha_dir.join(name)).unwrap();
+            assert!(report.contains(&format!("data:image/png;base64,{}", STANDARD.encode(bytes))));
+        }
 
         image.bytes[3] = 255;
         image.size = [1, 2];
@@ -696,14 +1183,22 @@ mod tests {
             actual,
             diagnostics: size_dir,
             ..
-        } = compare_golden(&fixture, &expected, &image, Default::default()).unwrap_err()
+        } = compare_golden(
+            &fixture,
+            &expected,
+            &image,
+            PixelBudget::Uniform(GoldenTolerance::default()),
+            "CPU test",
+            Some(dir.path()),
+        )
+        .unwrap_err()
         else {
             panic!("expected size difference")
         };
         assert_eq!((pixels, expected, actual), (2, [2, 1], [1, 2]));
         assert_ne!(alpha_dir, size_dir);
-        for dir in [dir, alpha_dir, size_dir] {
-            fs::remove_dir_all(dir).unwrap();
-        }
+        let diff = RgbaImage::read_png(&size_dir.join("diff.png")).unwrap();
+        assert_eq!(diff.pixel(0, 1), Some([255, 0, 255, 255]));
+        assert_eq!(diff.pixel(1, 0), Some([255, 0, 255, 255]));
     }
 }

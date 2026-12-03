@@ -26,11 +26,14 @@ fret-inspector = { version = "0.2.0", path = "../crates/fret-inspector" }
 fret-render = { version = "0.2.0", path = "../crates/fret-render" }
 fret-grid = { version = "0.2.0", path = "fret-grid" }
 fret-table = { version = "0.2.0", path = "fret-table" }
-fret-test = { version = "0.2.0", path = "fret-test", default-features = false }
+fret-test = { version = "0.2.0", path = "fret-test", default-features = false, features = ["cpu-golden"] }
 fret-tooling = { version = "0.2.0", path = "fret-tooling" }
 fret-ui-assets = { version = "0.2.0", path = "fret-ui-assets" }
 fret-wgpu = { version = "0.2.0", path = "../crates/fret-wgpu" }
 allocation-counter = "0.8"
+accesskit_consumer = "0.39.2"
+arbitrary = "1.5"
+base64 = "0.22"
 png = "0.18"
 pollster = "1"
 proc-macro2 = "1"
@@ -40,5 +43,6 @@ serde_json = "1"
 smol_str = "0.3"
 syn = "2"
 thiserror = "2"
+tempfile = "3"
 ttf-noto-sans = "0.1"
 wgpu = "30.0.2"

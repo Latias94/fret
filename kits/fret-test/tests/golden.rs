@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 use fret_data::parse_blueprint;
 use fret_test::{
     Budget, FretTester,
-    golden::{GoldenError, GoldenRenderer, GoldenTolerance, match_golden},
+    golden::{GoldenError, GoldenRenderer, GoldenTolerance},
 };
 
 #[test]
@@ -30,8 +30,6 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
         Err(GoldenError::Size([0, 32]))
     ));
     let capture = renderer.capture(&tester, [48, 32]).unwrap();
-    assert_eq!(capture.image.pixel(36, 20), Some([0x23, 0x51, 0x80, 255]));
-    assert_eq!(capture.image.pixel(3, 3), Some([0xff, 0xba, 0x49, 255]));
     Budget {
         draw_calls: Some(1),
         ..Budget::default()
@@ -43,15 +41,15 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
         capture.stats.instance_upload_bytes,
     )
     .unwrap();
-    match_golden(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/tile.png"),
-        &capture.image,
-        GoldenTolerance {
-            max_channel_delta: 1,
-            max_differing_pixels: 0,
-        },
-    )
-    .unwrap();
+    capture
+        .assert_golden(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/tile.png"),
+            GoldenTolerance {
+                max_channel_delta: 1,
+                max_differing_pixels: 0,
+            },
+        )
+        .unwrap();
 
     tester
         .tree
@@ -75,8 +73,16 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
         })
     ));
     let scaled = renderer.capture(&tester, [72, 48]).unwrap();
-    assert_eq!(scaled.image.pixel(15, 12), Some([0xff, 0xba, 0x49, 255]));
-    assert_eq!(scaled.image.pixel(54, 30), Some([0x23, 0x51, 0x80, 255]));
+    scaled
+        .assert_probes(
+            "tile-1.5x",
+            &[
+                ([15, 12], [0xff, 0xba, 0x49, 255]),
+                ([54, 30], [0x23, 0x51, 0x80, 255]),
+            ],
+            GoldenTolerance::default(),
+        )
+        .unwrap();
 }
 
 #[test]
@@ -101,21 +107,26 @@ fn screen_capture_blurs_the_backdrop_of_an_authored_popover() {
     );
     let mut renderer = GoldenRenderer::new().unwrap();
     let offscreen = renderer.capture(&tester, [64, 48]).unwrap();
-    // Since W1b, UiSurface::Offscreen blurs earlier paint just like ScreenOverlay.
-    let [r, g, b, a] = offscreen.image.pixel(32, 24).unwrap();
-    assert!(
-        (171..=181).contains(&r) && [g, b, a] == [r, r, 255],
-        "{r},{g},{b},{a}"
-    );
+    // The first dark-side pixel receives about 43% linear white, encoded to sRGB.
+    let seam = [([32, 24], [176, 176, 176, 255])];
+    let blur_tolerance = GoldenTolerance {
+        max_channel_delta: 5,
+        max_differing_pixels: 0,
+    };
+    offscreen
+        .assert_probes("popover-backdrop-offscreen", &seam, blur_tolerance)
+        .unwrap();
     tester.set_screen_overlay(true);
     tester.pump(Duration::ZERO).unwrap();
     let screen = renderer.capture(&tester, [64, 48]).unwrap();
-    assert_eq!(screen.image.pixel(31, 8), Some([255; 4]));
-    assert_eq!(screen.image.pixel(32, 8), Some([0, 0, 0, 255]));
-    // The first dark-side pixel receives about 43% linear white, encoded to sRGB.
-    let [r, g, b, a] = screen.image.pixel(32, 24).unwrap();
-    assert!(
-        (171..=181).contains(&r) && [g, b, a] == [r, r, 255],
-        "{r},{g},{b},{a}"
-    );
+    screen
+        .assert_probes("popover-backdrop-screen", &seam, blur_tolerance)
+        .unwrap();
+    screen
+        .assert_probes(
+            "sharp-edges-outside-backdrop",
+            &[([31, 8], [255; 4]), ([32, 8], [0, 0, 0, 255])],
+            GoldenTolerance::default(),
+        )
+        .unwrap();
 }

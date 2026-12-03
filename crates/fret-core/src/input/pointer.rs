@@ -44,6 +44,9 @@ impl UiTree {
     accessors! {
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
+        /// Reports retained captures with their owning surface, including ineligible captures.
+        pub fn pointer_captures(&self) -> impl Iterator<Item = (NodeId, PointerCapture)> + '_ =
+            self.input.captures.iter().map(|capture| (capture.surface, capture.spec));
         /// Iterates active captures whose targets remain eligible on their captured surfaces.
         pub fn eligible_pointer_captures(&self) -> impl Iterator<Item = PointerCapture> + '_ =
             self.input.captures.iter().copied().filter(|&capture| self.capture_available(capture)).map(|capture| capture.spec);

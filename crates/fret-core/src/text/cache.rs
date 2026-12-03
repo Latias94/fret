@@ -1469,6 +1469,8 @@ impl TextLayoutCache {
             self.shaper.invalidate_font_sources();
             &mut self.shaper.fonts.collection
         };
+        /// Borrows the font configuration without invalidating any cached layouts.
+        pub fn font_collection(&self) -> &Collection = &self.shaper.fonts.collection;
         /// Peeks at glyphs matching the current text, style, width, scale, and font revision.
         /// [`Self::shape_glyph_runs`] refreshes stale glyphs on demand.
         pub fn glyphs(

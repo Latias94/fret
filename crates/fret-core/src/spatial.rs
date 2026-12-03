@@ -240,6 +240,14 @@ impl UiTree {
 
     fn compute_world_space(&self, id: NodeId) -> Option<TransformSpace> {
         self.local_bounds(id)?;
+        self.world_space_with(id, |node, parent| self.parent_space(node, parent))
+    }
+
+    pub(crate) fn world_space_with(
+        &self,
+        id: NodeId,
+        to_parent: impl Fn(NodeId, Option<NodeId>) -> Option<TransformSpace>,
+    ) -> Option<TransformSpace> {
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
         let mut parent = None;
         let mut world = TransformSpace::IDENTITY;
@@ -247,7 +255,7 @@ impl UiTree {
             if let Some(parent) = parent {
                 world = self.child_space(parent, world);
             }
-            world = world.compose(self.parent_space(node, parent)?);
+            world = world.compose(to_parent(node, parent)?);
             parent = Some(node);
         }
         Some(world)
@@ -275,8 +283,16 @@ impl UiTree {
     }
 
     pub(crate) fn space_for_bounds(&self, id: NodeId, bounds: Rect) -> Option<TransformSpace> {
+        self.space_with_layer_projection(id, bounds, self.layer_projections.get(id))
+    }
+
+    pub(crate) fn space_with_layer_projection(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        projection: Option<&crate::tree::LayerProjection>,
+    ) -> Option<TransformSpace> {
         let sticky = self.sticky_offset(id);
-        let projection = self.layer_projections.get(id);
         let offset = projection.map_or([0.0; 2], |projection| projection.offset);
         let offset = [offset[0] + sticky[0], offset[1] + sticky[1]];
         let placement =

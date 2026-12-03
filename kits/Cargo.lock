@@ -49,6 +49,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -68,6 +74,12 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bit-set"
@@ -646,14 +658,20 @@ dependencies = [
 name = "fret-test"
 version = "0.2.0"
 dependencies = [
+ "accesskit_consumer",
  "allocation-counter",
+ "arbitrary",
+ "base64",
+ "fret-a11y",
  "fret-base",
  "fret-core",
+ "fret-cpu",
  "fret-data",
  "fret-render",
  "fret-wgpu",
  "png",
  "pollster",
+ "tempfile",
  "thiserror",
  "ttf-noto-sans",
  "wgpu",

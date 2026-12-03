@@ -20,6 +20,7 @@ workspace = true
 bundled-fonts = ["dep:ttf-noto-sans"]
 complex-scripts = ["parley/complex-scripts"]
 system-fonts = ["parley/system"]
+test-support = []
 
 [dependencies]
 bitflags = { workspace = true }

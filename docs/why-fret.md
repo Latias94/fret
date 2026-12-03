@@ -62,6 +62,15 @@ blueprint, theme, atlas, and instance color changes and measures shader recompil
 [Hot-reload ADR](adr/0003-fret-kdl-grammar-and-hot-reload.md) |
 [Live HUD reload checks](../examples/README.md#live-hud-and-visual-ui-inspector)
 
+Fret's stateful fuzzer and property tests share an operation model for host receipts, reloads,
+virtualized rows, and input. After each operation the harness compares retained layout against a
+clean-cache Taffy pass and replays emitted updates into an AccessKit consumer. CI compares exact
+CPU pixels across its OS matrix and runs GPU pixel and CPU/GPU parity checks on macOS with scene
+tolerances and adapter metadata. A pixel mismatch saves `expected.png`, `actual.png`, `diff.png`,
+and a side-by-side `report.html`. A missing or unreadable baseline saves `actual.png` and an
+HTML error report.
+[Stateful harness](../kits/fret-test/src/stateful.rs) | [Pixel scenes](../kits/fret-ui-assets/tests/pixel_goldens.rs)
+
 ### When to pick something else
 
 Architecture has no free lunch. Every core advantage above comes with a deliberate trade-off:

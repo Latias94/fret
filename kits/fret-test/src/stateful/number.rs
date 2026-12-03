@@ -1,0 +1,364 @@
+use fret_base::{
+    ControlEvent, ControlInput, ControlState, DraftPhase, EditKey, WriteIssue, WriteOutcome,
+    WriteRejection,
+};
+use fret_core::{
+    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, NodeKind, SeatId, UiAction,
+};
+use fret_data::{PathId, UiValue};
+
+use super::{FretTester, Observations, key, node};
+
+struct Draft {
+    value: u8,
+    text: String,
+    key: EditKey,
+    submitted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue {
+    Rejected,
+    Conflict(u8),
+}
+
+pub(super) struct NumberEditor {
+    path: PathId,
+    host: u8,
+    accepted: u8,
+    source: ChangeSource,
+    receipt_revision: Option<u64>,
+    draft: Option<Draft>,
+    retired: Option<EditKey>,
+    issue: Option<Issue>,
+}
+
+impl NumberEditor {
+    pub(super) fn new(path: PathId) -> Self {
+        Self {
+            path,
+            host: 10,
+            accepted: 10,
+            source: ChangeSource::Programmatic,
+            receipt_revision: None,
+            draft: None,
+            retired: None,
+            issue: None,
+        }
+    }
+
+    pub(super) fn edit(&mut self, ui: &mut FretTester, value: u8) {
+        let editor = node(ui, "editor");
+        if self.pending().is_some() || !ui.tree.set_focus_in(ui.root(), editor) {
+            return;
+        }
+        let previous = self.draft.as_ref().map(|draft| draft.key);
+        let text = format!("{value:04}");
+        let end = ui
+            .tree
+            .text_edit(editor)
+            .unwrap()
+            .draft()
+            .encode_utf16()
+            .count();
+        let _ = ui.tree.set_text_selection_utf16(editor, [0, end]);
+        assert!(
+            ui.dispatch(InputEvent::TextCommit(text.clone().into()))
+                .consumed,
+            "numeric draft input"
+        );
+        let edit = self.edit_key(ui).expect("numeric draft transaction");
+        if let Some(previous) = previous {
+            assert_eq!(edit, previous, "typing replaced the transaction");
+        }
+        assert_ne!(
+            Some(edit),
+            self.retired,
+            "numeric edit reused a retired receipt key"
+        );
+        self.draft = Some(Draft {
+            value,
+            text,
+            key: edit,
+            submitted: false,
+        });
+    }
+
+    pub(super) fn submit(&mut self, ui: &mut FretTester) {
+        let Some(draft) = self.draft.as_mut().filter(|draft| !draft.submitted) else {
+            return;
+        };
+        let editor = node(ui, "editor");
+        if !ui.tree.set_focus_in(ui.root(), editor) {
+            return;
+        }
+        assert!(
+            ui.dispatch(key(KeyCode::Enter)).consumed,
+            "numeric commit input"
+        );
+        let actions = ui.take_output().actions;
+        let commits: Vec<_> = actions.iter().filter(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, path, .. } if *path == self.path)).collect();
+        let [commit] = commits.as_slice() else {
+            panic!("expected one numeric commit, got {actions:?}")
+        };
+        assert!(
+            matches!(commit, UiAction::SetPath { mode: EditMode::Absolute(UiValue::F64(value)), source_kind: ChangeSource::Keyboard, .. } if *value == f64::from(draft.value))
+        );
+        assert_eq!(
+            ui.base.edit_key_for_action(commit),
+            Some(draft.key),
+            "commit receipt identity"
+        );
+        assert_eq!(state(ui).draft_phase(), Some(DraftPhase::Settling));
+        assert_eq!(
+            visible_text(ui),
+            draft.text,
+            "submission rebounded before frame"
+        );
+        draft.submitted = true;
+        self.issue = None;
+    }
+
+    pub(super) fn accept(
+        &mut self,
+        ui: &mut FretTester,
+        canonical: u8,
+        observed: &mut Observations,
+    ) {
+        let Some(key) = self.pending() else { return };
+        let phase = state(ui).draft_phase();
+        let revision = ui.store.revision(self.path).unwrap_or_default() + 1;
+        let outcome = WriteOutcome::Accepted {
+            canonical: value(canonical),
+            revision,
+        };
+        assert!(
+            ui.base
+                .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome),
+            "matching receipt was ignored"
+        );
+        assert_eq!(
+            visible_text(ui),
+            canonical.to_string(),
+            "receipt rebounded to pre-commit host value"
+        );
+        self.retired = Some(key);
+        self.accepted = canonical;
+        self.receipt_revision = Some(revision);
+        self.source = ChangeSource::Keyboard;
+        self.issue = None;
+        self.draft = None;
+        match phase {
+            Some(DraftPhase::Settling) => observed.immediate_receipts += 1,
+            Some(DraftPhase::AwaitingReceipt) => observed.delayed_receipts += 1,
+            _ => panic!("receipt accepted outside a submitted numeric edit: {phase:?}"),
+        }
+    }
+
+    pub(super) fn reject(
+        &mut self,
+        ui: &mut FretTester,
+        keep_draft: bool,
+        observed: &mut Observations,
+    ) {
+        let Some(key) = self.pending() else { return };
+        let outcome = WriteOutcome::Rejected(rejection());
+        assert!(
+            ui.base
+                .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome),
+            "matching rejection was ignored"
+        );
+        assert_eq!(
+            state(ui).issue(),
+            Some(&WriteIssue::Rejected(rejection())),
+            "rejection reason lost"
+        );
+        let draft = self.draft.as_mut().unwrap();
+        assert_eq!(
+            visible_text(ui),
+            draft.text,
+            "rejection failed to restore the draft"
+        );
+        draft.key = state(ui).edit_key().expect("reopened draft transaction");
+        assert_ne!(draft.key, key, "rejection reopened a settled receipt");
+        draft.submitted = false;
+        self.retired = Some(key);
+        self.issue = Some(Issue::Rejected);
+        // The host can ask Base to discard the reopened draft after receiving the reason.
+        if !keep_draft {
+            self.cancel(ui);
+            self.retired = Some(key);
+        }
+        observed.rejected_receipts += 1;
+    }
+
+    pub(super) fn cancel(&mut self, ui: &mut FretTester) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let surface = ui.root();
+        let target = node(ui, "editor");
+        assert_eq!(
+            ui.base.handle(
+                &mut ui.tree,
+                &mut ui.store,
+                surface,
+                ControlInput {
+                    target,
+                    source: ChangeSource::Keyboard,
+                    seat: SeatId::PRIMARY,
+                    event: ControlEvent::Cancel,
+                }
+            ),
+            Some(draft.key),
+            "cancelled the wrong draft"
+        );
+        self.retired = Some(draft.key);
+        self.issue = None;
+    }
+
+    pub(super) fn write(&mut self, ui: &mut FretTester, host: u8) {
+        let changed = host != self.host;
+        assert_eq!(
+            ui.store.set(self.path, value(host)),
+            changed,
+            "host path equality cutoff"
+        );
+        self.host = host;
+        // Host bindings settle only on a typed receipt, even if readback matches the proposal.
+        let matches_pending = self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitted && draft.value == host);
+        if changed && host != self.accepted && !matches_pending {
+            self.accepted = host;
+            self.source = ChangeSource::Programmatic;
+            self.receipt_revision = None;
+            if self.draft.is_some() {
+                self.issue = Some(Issue::Conflict(host));
+            }
+        }
+    }
+
+    pub(super) fn echo(&mut self, ui: &mut FretTester) {
+        self.write(ui, self.accepted);
+    }
+
+    pub(super) fn stale(&self, ui: &mut FretTester, observed: &mut Observations) {
+        if let Some(key) = self.retired {
+            let outcome = WriteOutcome::Accepted {
+                canonical: value(99),
+                revision: 10_000,
+            };
+            assert!(
+                !ui.base
+                    .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome),
+                "retired receipt mutated a new edit"
+            );
+            observed.stale_receipt_during_edit |= state(ui).edit_key().is_some();
+        }
+    }
+
+    pub(super) fn edit_key(&self, ui: &FretTester) -> Option<EditKey> {
+        state(ui).edit_key()
+    }
+
+    fn pending(&self) -> Option<EditKey> {
+        self.draft
+            .as_ref()
+            .filter(|draft| draft.submitted)
+            .map(|draft| draft.key)
+    }
+
+    pub(super) fn check(&self, ui: &FretTester, observed: &mut Observations) {
+        let state = state(ui);
+        assert_eq!(
+            state.accepted_value(),
+            &value(self.accepted),
+            "numeric accepted value"
+        );
+        assert_eq!(
+            state.change_source(),
+            self.source,
+            "write readback lost source attribution"
+        );
+        if let Some(revision) = self.receipt_revision {
+            assert_eq!(
+                state.revision(),
+                revision,
+                "echo changed the acknowledged revision"
+            );
+        }
+        let mut displayed = self.accepted;
+        let mut text = displayed.to_string();
+        if let Some(draft) = &self.draft {
+            let phase = if draft.submitted {
+                DraftPhase::AwaitingReceipt
+            } else {
+                displayed = draft.value;
+                text.clone_from(&draft.text);
+                DraftPhase::Editing
+            };
+            assert_eq!(state.draft_phase(), Some(phase), "numeric draft phase");
+            assert_eq!(state.edit_key(), Some(draft.key), "numeric draft key");
+            assert_eq!(
+                state.draft_value(),
+                Some(&value(draft.value)),
+                "numeric draft value"
+            );
+            assert_eq!(
+                state.draft_text(),
+                Some(draft.text.as_str()),
+                "numeric draft text"
+            );
+        } else {
+            assert_eq!(
+                state.edit_key(),
+                None,
+                "numeric session survived settlement"
+            );
+        }
+        let issue = state.issue().map(|issue| match issue {
+            WriteIssue::Rejected(reason) => {
+                assert_eq!(reason, &rejection(), "numeric rejection reason");
+                Issue::Rejected
+            }
+            WriteIssue::Conflict { current, .. } => {
+                assert_eq!(current, &value(self.accepted), "numeric conflict value");
+                Issue::Conflict(self.accepted)
+            }
+        });
+        assert_eq!(issue, self.issue, "numeric write issue");
+        assert_eq!(
+            state.displayed_value(),
+            &value(displayed),
+            "numeric projected value"
+        );
+        assert_eq!(visible_text(ui), text, "numeric editor display");
+        observed.awaiting_receipt |= state.draft_phase() == Some(DraftPhase::AwaitingReceipt);
+    }
+}
+
+fn state(ui: &FretTester) -> &ControlState {
+    ui.base
+        .state(ui.base.control(node(ui, "number")).unwrap())
+        .unwrap()
+}
+
+fn visible_text(ui: &FretTester) -> &str {
+    match ui.tree.kind(node(ui, "editor")) {
+        Some(NodeKind::Text(text)) => text,
+        _ => panic!("numeric editor is missing"),
+    }
+}
+
+fn value(number: u8) -> UiValue {
+    UiValue::F64(f64::from(number))
+}
+
+fn rejection() -> WriteRejection {
+    WriteRejection {
+        code: "locked".into(),
+        message: "The host rejected the write".into(),
+    }
+}

@@ -1,5 +1,5 @@
 use fret_data::{SandboxLimit, ValidationKind};
-use fret_fuzz::{MAX_INPUT_BYTES, asset_uri, blueprint, expression, patch_batch};
+use fret_fuzz::{MAX_INPUT_BYTES, asset_uri, blueprint, expression, patch_batch, stateful_ui};
 
 #[test]
 fn blueprint_corpus() {
@@ -75,4 +75,100 @@ fn input_bounds() {
         assert!(patch_batch(seed).is_none());
         assert!(asset_uri(seed).is_none());
     }
+}
+
+#[test]
+fn stateful_ime_rebind_replays_with_a_pending_host_write() {
+    use fret_test::stateful::UiOp::*;
+
+    let (ops, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/ime-rebind-receipt"));
+    assert_eq!(
+        ops,
+        [
+            TypeNumber(70),
+            SubmitNumber,
+            RenameRow(0),
+            ImePreedit,
+            TreeScroll(32),
+            OpenLayer {
+                hide_when_detached: true,
+                autofocus: false
+            },
+            DeleteAnchor,
+            Patch {
+                width: 78,
+                reject: true
+            },
+            LayoutStyle(78),
+            WriteNumber(19),
+            Frame,
+            AckNumber(42),
+            EchoNumber,
+            ImeCommit,
+        ]
+    );
+    assert!(observed.awaiting_receipt, "{observed:?}");
+    assert_eq!(observed.delayed_receipts, 1);
+    assert!(
+        observed.ime_preedit && observed.ime_row_reuse && observed.ime_committed,
+        "{observed:?}"
+    );
+    assert_eq!(observed.overlay_anchor_retirements, 1);
+    assert_eq!(observed.rejected_patches, 1);
+    assert!(observed.rejected_patch_with_preedit, "{observed:?}");
+}
+
+#[test]
+fn virtual_rows_preserve_anchors_pins_and_focus_requests() {
+    let (_, observed) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/virtual-anchors-and-cancel"
+    ));
+    assert_eq!(observed.preserved_list_anchors, 3);
+    assert!(observed.offscreen_list_pin, "{observed:?}");
+    assert_eq!(observed.pending_offscreen_focus, 2);
+    assert_eq!(observed.cancelled_offscreen_focus, 1);
+    assert_eq!(observed.revealed_offscreen_focus, 1);
+
+    let (_, observed) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/virtual-cancel-default"
+    ));
+    assert_eq!(observed.pending_offscreen_focus, 1);
+    assert_eq!(observed.cancelled_offscreen_focus, 1);
+}
+
+#[test]
+fn ime_cancellation_clears_a_live_preedit() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/ime-cancel"));
+    assert!(
+        observed.ime_preedit && observed.ime_cancelled,
+        "{observed:?}"
+    );
+}
+
+#[test]
+fn controlled_receipts_settle_pending_numeric_edits() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/controlled-receipts"));
+    assert!(observed.awaiting_receipt, "{observed:?}");
+    assert_eq!(observed.immediate_receipts, 1);
+    assert_eq!(observed.delayed_receipts, 1);
+    assert_eq!(observed.rejected_receipts, 2);
+    assert!(observed.stale_receipt_during_edit, "{observed:?}");
+    assert_eq!(observed.rejected_patches, 1);
+}
+
+#[test]
+fn overlay_anchor_policies_survive_retirement_and_removal_storms() {
+    let (_, observed) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/overlay-policies-and-churn"
+    ));
+    assert_eq!(observed.clipped_anchors, 2);
+    assert_eq!(observed.detached_anchors, 2);
+    assert_eq!(observed.overlay_anchor_retirements, 2);
+    assert!(observed.removal_storm, "{observed:?}");
+}
+
+#[test]
+fn anchor_matched_overlay_reflows_with_its_anchor() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/overlay-anchor-width"));
+    assert_eq!(observed.overlay_anchor_width_resizes, 2);
 }

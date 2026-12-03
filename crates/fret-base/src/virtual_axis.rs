@@ -559,7 +559,12 @@ impl<K: Eq + Hash> NodePool<K> {
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.live.values().map(|slot| slot.node)
+        self.slots().map(|(_, node)| node)
+    }
+
+    /// Iterates all settled slot bindings. Reconciliation removes unused nodes.
+    pub fn slots(&self) -> impl Iterator<Item = (&K, NodeId)> + '_ {
+        self.live.iter().map(|(key, slot)| (key, slot.node))
     }
 
     /// Capture this with the logical key when scheduling dwell, edits, or a deferred drop.

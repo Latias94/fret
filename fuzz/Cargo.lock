@@ -3,6 +3,25 @@
 version = 4
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3da8f27636015191b2264ee1df681503170a632cafd832fdc1edfdd4e3a2fd3"
+dependencies = [
+ "accesskit",
+ "hashbrown",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -121,6 +140,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-a11y"
+version = "0.2.0"
+dependencies = [
+ "accesskit",
+ "fret-core",
+ "fret-render",
+]
+
+[[package]]
+name = "fret-base"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "rustc-hash",
+ "slotmap",
+ "smallvec",
+ "smol_str",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "fret-core"
 version = "0.2.0"
 dependencies = [
@@ -159,6 +201,7 @@ version = "0.0.0"
 dependencies = [
  "fret-core",
  "fret-data",
+ "fret-test",
  "libfuzzer-sys",
  "serde_json",
 ]
@@ -170,6 +213,21 @@ dependencies = [
  "bytemuck",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "fret-test"
+version = "0.2.0"
+dependencies = [
+ "accesskit_consumer",
+ "arbitrary",
+ "fret-a11y",
+ "fret-base",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "thiserror",
+ "ttf-noto-sans",
 ]
 
 [[package]]
@@ -704,6 +762,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttf-noto-sans"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e0c7dd9e451dd3a033abddb7fccd79a31eac26ebc97f638132a42dc56cc5cc9"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,6 +793,12 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 
 [[package]]
 name = "version_check"

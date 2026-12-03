@@ -11,14 +11,22 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
-default = []
+default = ["cpu-golden", "surface-audit"]
 allocations = ["dep:allocation-counter"]
-golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:wgpu"]
+cpu-golden = ["dep:base64", "dep:fret-cpu", "dep:png"]
+golden = ["cpu-golden", "dep:fret-wgpu", "dep:pollster", "dep:wgpu"]
+surface-audit = ["dep:accesskit_consumer", "dep:fret-a11y", "fret-core/test-support"]
+stateful = ["surface-audit", "dep:arbitrary"]
 
 [dependencies]
 allocation-counter = { workspace = true, optional = true }
+accesskit_consumer = { workspace = true, optional = true }
+arbitrary = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+fret-a11y = { workspace = true, optional = true }
 fret-base = { workspace = true }
 fret-core.workspace = true
+fret-cpu = { workspace = true, optional = true }
 fret-data.workspace = true
 fret-render.workspace = true
 fret-wgpu = { workspace = true, optional = true }
@@ -27,3 +35,7 @@ pollster = { workspace = true, optional = true }
 thiserror.workspace = true
 ttf-noto-sans.workspace = true
 wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+arbitrary.workspace = true
+tempfile.workspace = true
