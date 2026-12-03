@@ -15,6 +15,8 @@ use fret_render::{
     NineSliceInsets, QuadDecoration, QuadPaintId, Rect, TextureId, UvRect,
 };
 
+#[path = "paint/damage.rs"]
+mod damage;
 #[path = "paint/isolation.rs"]
 mod isolation;
 

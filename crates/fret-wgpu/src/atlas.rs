@@ -2,7 +2,6 @@
 
 mod icon;
 mod page;
-mod svg;
 
 use std::{
     fmt,
@@ -13,21 +12,27 @@ use std::{
 };
 
 use etagere::{Allocation, Size, size2};
-use fret_render::{FontScope, FontSource, GlyphKey, IconId, PositionedGlyph, Rect};
+pub(crate) use fret_render::raster::{GlyphRaster, MAX_GLYPH_Q4};
+use fret_render::{
+    FontScope, FontSource, GlyphKey, IconId, PositionedGlyph, Rect,
+    raster::{
+        GlyphVariant, IconRasterizer, MAX_MASK_EXTENT, fit_image, glyph_image_bounds, glyph_render,
+        premultiply_color_image,
+    },
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use swash::FontRef;
 use swash::scale::{
-    Render, ScaleContext, Scaler, Source, StrikeWith,
+    ScaleContext, Scaler,
     image::{Content, Image},
 };
-use swash::zeno::{Angle, Cap, Join, Stroke, Style, Transform, Vector};
+use swash::zeno::{Angle, Transform, Vector};
 
 use crate::renderer::RenderError;
 use page::{Page, bytes_per_texel};
 
-const PAGE_SIZE: u32 = 1024;
+const PAGE_SIZE: u32 = MAX_MASK_EXTENT + 2 * PADDING;
 const PADDING: u32 = 1;
-pub(crate) const MAX_GLYPH_Q4: u16 = (PAGE_SIZE as u16 / 2 - 2) * 16;
 const MAX_EMPTY_GLYPHS: usize = 256;
 
 /// Limits on resident glyph atlas textures, including pages leased by recorded passes.
@@ -53,10 +58,7 @@ impl Default for GlyphAtlasBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {
     font_scope: FontScope,
-    glyph: GlyphKey,
-    stroke_q4: u16,
-    subpixel_x: u8,
-    hint_mode: bool,
+    raster: GlyphVariant,
 }
 
 /// Encoded in the final word of `GlyphInstance`. The values match `glyph.wgsl`.
@@ -81,14 +83,6 @@ pub(crate) struct Tile {
     pub mask_kind: GlyphMaskKind,
     pub texels: [u32; 2],
     pub bounds: Rect,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GlyphRaster {
-    pub scale: f32,
-    pub zoom: f32,
-    pub offset: [f32; 2],
-    pub snap: bool,
 }
 
 /// Prepared states and recorded passes independently retain their tiles.
@@ -125,7 +119,7 @@ impl Drop for GlyphPins {
 pub(crate) struct GlyphAtlas {
     entries: FxHashMap<Variant, Tile>,
     icons: FxHashMap<(IconId, u32), Tile>,
-    icon_rasterizer: icon::IconRasterizer,
+    icon_rasterizer: IconRasterizer,
     empty: FxHashSet<Variant>,
     pages: Vec<Option<Page>>,
     retired_pages: Vec<(Weak<()>, u64)>,
@@ -158,7 +152,7 @@ impl GlyphAtlas {
         Self {
             entries: FxHashMap::default(),
             icons: FxHashMap::default(),
-            icon_rasterizer: icon::IconRasterizer::default(),
+            icon_rasterizer: IconRasterizer::default(),
             empty: FxHashSet::default(),
             pages: Vec::new(),
             retired_pages: Vec::new(),
@@ -302,46 +296,15 @@ impl GlyphAtlas {
         pins: &mut Vec<Arc<()>>,
         mut visible: impl FnMut(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
-        let mut key = glyph.key;
-        if key.size_px_q4 == 0 || !glyph.x.is_finite() || !glyph.y.is_finite() {
+        let Some(placement) = raster.placement(glyph, stroke_width) else {
             return Ok(None);
-        }
-        let mut scale = raster.scale;
-        let resampled = raster.zoom != 1.0 || key.size_px_q4 > MAX_GLYPH_Q4;
-        if resampled {
-            let base = f32::from(key.size_px_q4);
-            key.size_px_q4 = (base * raster.zoom)
-                .round()
-                .clamp(1.0, f32::from(MAX_GLYPH_Q4)) as u16;
-            scale *= f32::from(key.size_px_q4) / base;
-        }
-        let snap = raster.snap && !resampled;
-        let [dx, dy] = if snap { raster.offset } else { [0.0; 2] };
-        let (x, y) = (glyph.x * scale + dx, glyph.y * scale + dy);
-        let (x, y, subpixel_x) = if snap {
-            let (x, bin) = subpixel(x);
-            (x, y.round(), bin)
-        } else {
-            (x, y, 0)
         };
         let variant = Variant {
             font_scope,
-            glyph: key,
-            stroke_q4: quantize_stroke(stroke_width, scale),
-            subpixel_x,
-            // The physical size in `GlyphKey` can be shared across different surface scales.
-            hint_mode: raster.scale < 2.0,
-        };
-        let place = |r: Rect| {
-            Rect::new(
-                (x + r.x - dx) / scale,
-                (y + r.y - dy) / scale,
-                r.width / scale,
-                r.height / scale,
-            )
+            raster: placement.variant,
         };
         if let Some(tile) = self.entries.get(&variant).copied() {
-            let bounds = place(tile.bounds);
+            let bounds = placement.bounds(tile.bounds);
             return Ok(visible(bounds).then(|| {
                 self.pin(tile, pins);
                 Tile { bounds, ..tile }
@@ -350,11 +313,12 @@ impl GlyphAtlas {
         if self.empty.contains(&variant) {
             return Ok(None);
         }
-        let mut visible = |bounds| visible(place(bounds));
+        let mut visible = |bounds| visible(placement.bounds(bounds));
+        let key = variant.raster.glyph;
         let Some(source) = fonts(key.font_id) else {
             // With no face to query, keep a generous margin around a potentially visible pen.
             let margin =
-                f32::from(key.size_px_q4) / 4.0 + f32::from(variant.stroke_q4) / 32.0 + 2.0;
+                f32::from(key.size_px_q4) / 4.0 + f32::from(variant.raster.stroke_q4) / 32.0 + 2.0;
             return if visible(Rect::new(-margin, -margin, 2.0 * margin, 2.0 * margin)) {
                 Err(RenderError::MissingFont(key.font_id))
             } else {
@@ -367,7 +331,7 @@ impl GlyphAtlas {
         };
         self.pin(tile, pins);
         self.entries.insert(variant, tile);
-        tile.bounds = place(tile.bounds);
+        tile.bounds = placement.bounds(tile.bounds);
         Ok(Some(tile))
     }
 
@@ -386,11 +350,17 @@ impl GlyphAtlas {
         pen_clipped: bool,
         mut visible: impl FnMut(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
-        let GlyphKey {
-            font_id,
-            glyph_id,
-            size_px_q4,
-        } = variant.glyph;
+        let GlyphVariant {
+            glyph:
+                GlyphKey {
+                    font_id,
+                    glyph_id,
+                    size_px_q4,
+                },
+            stroke_q4,
+            subpixel_x,
+            hint_mode,
+        } = variant.raster;
         let face = FontRef::from_index(source.data, source.index as usize)
             .ok_or(RenderError::InvalidFont(font_id))?;
         // Each prepare has one font scope. Its serial gives Swash a distinct key on a scope switch.
@@ -410,14 +380,14 @@ impl GlyphAtlas {
         let requested = f32::from(size_px_q4) / 16.0;
         let size = requested.min(usable as f32);
         let restore_scale = requested / size;
-        let stroke = f32::from(variant.stroke_q4) / (16.0 * restore_scale);
+        let stroke = f32::from(stroke_q4) / (16.0 * restore_scale);
         let mut render = glyph_render(stroke);
         render.transform(skew);
         let mut scaler = self
             .scaler
             .builder_with_id(face, scaler_id)
             .size(size)
-            .hint(variant.hint_mode)
+            .hint(hint_mode)
             .normalized_coords(source.normalized_coords.iter())
             .build();
         let bold = if source.embolden { size / 32.0 } else { 0.0 };
@@ -434,7 +404,7 @@ impl GlyphAtlas {
         {
             return Ok(None);
         }
-        let x = f32::from(variant.subpixel_x) * 0.25 / restore_scale;
+        let x = f32::from(subpixel_x) * 0.25 / restore_scale;
         self.scratch.clear();
         self.rasterizations += 1;
         let rendered = render
@@ -449,16 +419,7 @@ impl GlyphAtlas {
             self.empty.insert(variant);
             return Ok(None);
         }
-        let dx = match self.scratch.source {
-            Source::Bitmap(_) | Source::ColorBitmap(_) => x,
-            _ => 0.0,
-        };
-        let bounds = Rect::new(
-            (p.left as f32 + dx) * restore_scale,
-            -(p.top as f32) * restore_scale,
-            p.width as f32 * restore_scale,
-            p.height as f32 * restore_scale,
-        );
+        let bounds = glyph_image_bounds(&self.scratch, x, restore_scale);
         if !visible(bounds) {
             return Ok(None);
         }
@@ -475,21 +436,7 @@ impl GlyphAtlas {
         };
         fit_image(&mut self.scratch, usable);
         if mask_kind.is_color() {
-            // The sRGB view decodes to premultiplied linear color before filtering.
-            let premultiplied = matches!(self.scratch.source, Source::ColorOutline(_));
-            for rgba in self.scratch.data.as_chunks_mut::<4>().0 {
-                let alpha = f32::from(rgba[3]) / 255.0;
-                for channel in &mut rgba[..3] {
-                    let srgb = f32::from(*channel) / 255.0;
-                    let straight = if premultiplied && alpha > 0.0 {
-                        srgb / alpha
-                    } else {
-                        srgb
-                    };
-                    let linear = fret_render::Color::from_srgb(straight, 0.0, 0.0, 1.0).r;
-                    *channel = (255.0 * encode_srgb(alpha * linear.min(1.0))).round() as u8;
-                }
-            }
+            premultiply_color_image(&mut self.scratch);
         }
         self.store_image(device, extent, mask_kind, bounds)
             .map(Some)
@@ -617,62 +564,10 @@ impl GlyphAtlas {
     }
 }
 
-fn quantize_stroke(width: f32, scale: f32) -> u16 {
-    if width.is_finite() && width > 0.0 {
-        (width * scale * 16.0)
-            .round()
-            .clamp(1.0, f32::from(MAX_GLYPH_Q4)) as u16
-    } else {
-        0
-    }
-}
-
-fn glyph_render(stroke: f32) -> Render<'static> {
-    if stroke > 0.0 {
-        let mut render = Render::new(&[Source::Outline]);
-        let mut outline = Stroke::new(stroke);
-        outline.join(Join::Round).cap(Cap::Round);
-        render.style(Style::Stroke(outline));
-        render
-    } else {
-        Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-            Source::Bitmap(StrikeWith::BestFit),
-        ])
-    }
-}
-
 fn extent_for_bytes(bytes: u64, color: bool) -> u32 {
     (bytes / u64::from(bytes_per_texel(color)))
         .isqrt()
         .min(u64::from(PAGE_SIZE)) as u32
-}
-
-// Intrinsically large bitmap strikes and wide outlines retain their original logical bounds.
-fn fit_image(image: &mut Image, limit: u32) {
-    let old = image.placement;
-    let longest = old.width.max(old.height);
-    if longest <= limit {
-        return;
-    }
-    let reduce = |size| ((u64::from(size) * u64::from(limit)) / u64::from(longest)).max(1) as usize;
-    let [width, height] = [reduce(old.width), reduce(old.height)];
-    let stride = old.width as usize;
-    let bpp = if image.content == Content::Mask { 1 } else { 4 };
-    for y in 0..height {
-        let source_y = (y as u64 * u64::from(old.height) / height as u64) as usize;
-        for x in 0..width {
-            let source_x = (x as u64 * u64::from(old.width) / width as u64) as usize;
-            let source = (source_y * stride + source_x) * bpp;
-            let target = (y * width + x) * bpp;
-            image.data.copy_within(source..source + bpp, target);
-        }
-    }
-    image.data.truncate(width * height * bpp);
-    image.placement.width = width as u32;
-    image.placement.height = height as u32;
 }
 
 fn ink_may_reach_clip(
@@ -718,23 +613,10 @@ fn ink_may_reach_clip(
     })
 }
 
-fn encode_srgb(linear: f32) -> f32 {
-    if linear <= 0.003_130_8 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn subpixel(position: f32) -> (f32, u8) {
-    let quarter = (position * 4.0).round() * 0.25;
-    let pixel = quarter.floor();
-    (pixel, ((quarter - pixel) * 4.0) as u8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swash::scale::Source;
 
     #[test]
     fn stroked_glyph_uses_a_wider_monochrome_mask_with_a_hollow_center() {
@@ -742,13 +624,8 @@ mod tests {
         let glyph = font.charmap().map('A');
         let mut context = ScaleContext::new();
         let mut scaler = context.builder(font).size(28.0).build();
-        let stroke_q4 = quantize_stroke(3.0, 2.0);
-        assert_eq!(stroke_q4, 96);
-        assert_eq!(quantize_stroke(0.0, 2.0), 0);
         let fill = glyph_render(0.0).render(&mut scaler, glyph).unwrap();
-        let stroke = glyph_render(f32::from(stroke_q4) / 16.0)
-            .render(&mut scaler, glyph)
-            .unwrap();
+        let stroke = glyph_render(6.0).render(&mut scaler, glyph).unwrap();
         let center = |image: &Image| {
             let width = image.placement.width as usize;
             image.data[image.placement.height as usize / 2 * width + width / 2]
@@ -760,44 +637,5 @@ mod tests {
         assert_eq!(center(&fill), 255);
         assert_eq!(center(&stroke), 0);
         assert!(stroke.data.contains(&255));
-    }
-
-    #[test]
-    fn oversized_color_strike_fits_a_page_with_its_channels_and_placement_intact() {
-        let mut image = Image::new();
-        image.content = Content::Color;
-        image.placement.width = 12;
-        image.placement.height = 6;
-        image.placement.top = 9;
-        image.placement.left = -2;
-        for row in 0..6 {
-            for column in 0..12 {
-                image.data.extend([column, row, 43, 128]);
-            }
-        }
-        fit_image(&mut image, 4);
-        assert_eq!((image.placement.width, image.placement.height), (4, 2));
-        assert_eq!((image.placement.left, image.placement.top), (-2, 9));
-        assert_eq!(
-            image.data.as_chunks::<4>().0,
-            [
-                [0, 0, 43, 128],
-                [3, 0, 43, 128],
-                [6, 0, 43, 128],
-                [9, 0, 43, 128],
-                [0, 3, 43, 128],
-                [3, 3, 43, 128],
-                [6, 3, 43, 128],
-                [9, 3, 43, 128],
-            ]
-        );
-    }
-
-    #[test]
-    fn quarter_pixel_binning_carries_across_the_integer_origin() {
-        assert_eq!(subpixel(1.89), (2.0, 0));
-        assert_eq!(subpixel(-0.26), (-1.0, 3));
-        assert_eq!(subpixel(0.52), (0.0, 2));
-        assert_eq!(subpixel(2.25), (2.0, 1));
     }
 }

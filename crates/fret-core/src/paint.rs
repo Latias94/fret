@@ -4,8 +4,8 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, ClipBox, ClipShape, DrawCmd, DrawList, Icon, Isolation,
-    PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
+    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, DamageRegion, DrawCmd,
+    DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 
@@ -15,7 +15,9 @@ use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, SurfaceMapping, UiTree};
 
+mod damage;
 mod isolation;
+use damage::{PaintDamage, PaintKey};
 use isolation::Footprints;
 
 #[derive(Debug)]
@@ -36,11 +38,28 @@ pub struct PaintCache {
     stack: Vec<Visit>,
     scopes: Vec<PaintScope>,
     footprints: Footprints,
+    damage: Option<Box<PaintDamage>>,
 }
 
 impl PaintCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables damage tracking for subsequent extractions. Each tree and root starts with
+    /// [`DamageRegion::FULL`] on its first extraction.
+    pub fn enable_damage_tracking(&mut self) {
+        self.damage.get_or_insert_with(Box::default);
+    }
+
+    /// Returns the last extraction's damage in the draw list's surface-local logical pixels.
+    /// Returns [`DamageRegion::FULL`] until an extraction is tracked. Callers that reuse a draw
+    /// list between extractions use [`DamageRegion::EMPTY`] for that frame. Callers account for
+    /// target recreation and changes outside the list, such as new pixels under a texture ID.
+    pub fn damage_region(&self) -> DamageRegion {
+        self.damage
+            .as_ref()
+            .map_or(DamageRegion::FULL, |state| state.region())
     }
 }
 
@@ -184,6 +203,21 @@ pub fn extract_draw_list(
     tree.observe_frame(out);
 }
 
+/// Enables tracking, extracts and observes the frame, and returns its logical damage.
+/// Reuse `paint_cache` with the target to compare subsequent frames.
+pub fn extract_draw_list_with_damage(
+    tree: &UiTree,
+    root: NodeId,
+    text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
+    scale_factor: f32,
+    out: &mut DrawList,
+) -> DamageRegion {
+    paint_cache.enable_damage_tracking();
+    extract_draw_list(tree, root, text_cache, paint_cache, scale_factor, out);
+    paint_cache.damage_region()
+}
+
 /// Extracts the same commands as [`extract_draw_list`] without observing the frame or
 /// draining pending frame statistics.
 pub fn extract_draw_list_unobserved(
@@ -240,10 +274,14 @@ fn extract(
         stack,
         scopes,
         footprints,
+        damage,
     } = paint_cache;
     let key = (tree.id(), root);
     if tree.kind(root).is_none() {
         orders.remove(&key);
+        if let Some(damage) = damage.as_mut() {
+            damage.remove_surface(key);
+        }
         return;
     }
     let order = orders.entry(key).or_default();
@@ -324,6 +362,9 @@ fn extract(
                         .filter_map(|(cmd, pop)| pop.then_some(cmd)),
                 );
                 overlay.paint(tree, context, out);
+                if let Some(damage) = damage.as_mut() {
+                    damage.mark(PaintKey::Overlay(context.node), out);
+                }
             }
             out.extend_commands(pops.filter_map(|(cmd, pop)| pop.then_some(cmd)));
         }
@@ -373,6 +414,9 @@ fn extract(
                     paint: None,
                     opacity: 1.0,
                 });
+            }
+            if let Some(damage) = damage.as_mut() {
+                damage.mark(PaintKey::Scrim(id), out);
             }
         }
         let flags = styles.flags[id];
@@ -457,6 +501,9 @@ fn extract(
                     );
                 }
             }
+            if let Some(damage) = damage.as_mut() {
+                damage.mark(PaintKey::node(id, preview_root.is_some()), out);
+            }
             continue;
         }
         let mut polygon = path.and_then(|path| path.resolve(bounds));
@@ -536,6 +583,9 @@ fn extract(
                 if local.is_some() {
                     out.push(PopTransform);
                 }
+                if let Some(damage) = damage.as_mut() {
+                    damage.mark(PaintKey::node(id, preview_root.is_some()), out);
+                }
                 index = end;
                 continue;
             }
@@ -604,6 +654,9 @@ fn extract(
                 out,
             );
         }
+        if let Some(damage) = damage.as_mut() {
+            damage.mark(PaintKey::node(id, preview_root.is_some()), out);
+        }
         if let Some(child_clip) = child_clip {
             out.push(PushClip(ClipShape::Box(child_clip)));
         }
@@ -642,6 +695,9 @@ fn extract(
     }
     if mapped_clip.is_some() {
         out.extend_commands([PopClip, PopTransform]);
+    }
+    if let Some(damage) = damage {
+        damage.finish(key, out, text_cache, scale_factor);
     }
 }
 
@@ -695,6 +751,15 @@ fn quad_outset(style: &PaintStyle<'_>) -> f32 {
     let Some(decoration) = style.decoration else {
         return 0.0;
     };
+    let (shadow, ring) = quad_outsets(
+        [decoration.ring_width, decoration.ring_offset],
+        decoration.ring_color.a,
+        &decoration.shadows,
+    );
+    shadow.max(ring)
+}
+
+fn quad_outsets(ring: [f32; 2], ring_alpha: f32, shadows: &[BoxShadow]) -> (f32, f32) {
     let finite = |value: f32| {
         if (12.0 * value).is_finite() {
             value.max(0.0)
@@ -702,17 +767,17 @@ fn quad_outset(style: &PaintStyle<'_>) -> f32 {
             0.0
         }
     };
-    let ring_width = finite(decoration.ring_width);
-    let ring = if decoration.ring_color.a > 0.0 && ring_width > 0.0 {
-        finite(decoration.ring_offset) + ring_width
+    let [width, offset] = ring.map(finite);
+    let ring = if ring_alpha > 0.0 && width > 0.0 {
+        offset + width
     } else {
         0.0
     };
-    decoration
-        .shadows
+    let shadow = shadows
         .iter()
         .take(fret_render::MAX_BOX_SHADOWS)
-        .fold(ring, |outset, shadow| outset.max(shadow.outer_outset()))
+        .fold(0.0_f32, |outset, shadow| outset.max(shadow.outer_outset()));
+    (shadow, ring)
 }
 
 #[inline]

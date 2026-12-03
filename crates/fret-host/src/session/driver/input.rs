@@ -1152,6 +1152,10 @@ impl<A: HostApp> Driver<A> {
             WindowEvent::Occluded(occluded) => {
                 window.occluded = occluded && window.revealed;
                 if window.occluded {
+                    #[cfg(feature = "backend-cpu")]
+                    if let Some(cpu) = &mut window.cpu {
+                        cpu.invalidate();
+                    }
                     self.cancel_presentation(event_loop, id);
                 } else if !occluded {
                     window.window.request_redraw();

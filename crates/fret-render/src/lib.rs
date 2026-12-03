@@ -6,11 +6,14 @@
 mod batching;
 mod clip;
 mod color_matrix;
+pub mod damage;
 pub mod draw_list;
 mod font;
 mod homography;
 mod icon;
 mod quad_shader;
+#[cfg(feature = "raster")]
+pub mod raster;
 mod sprite;
 pub mod surface;
 pub mod types;
@@ -21,6 +24,7 @@ pub use clip::{
     ClipBox, ClipContour, ClipPolygon, ClipShape, MAX_CLIP_POLYGON_VERTICES, PixelSnap,
 };
 pub use color_matrix::ColorMatrix;
+pub use damage::{DamageHistory, DamageRegion};
 pub use draw_list::{
     ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource,
     MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint, TexturePaintId,

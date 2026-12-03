@@ -1,7 +1,9 @@
-//! Native windows, a shared GPU, and per-window input and presentation state.
+//! Native windows, shared renderer resources, and per-window input and presentation state.
 
 mod clipboard;
 mod commands;
+#[cfg(feature = "backend-cpu")]
+mod cpu;
 mod driver;
 mod environment;
 mod files;
@@ -13,10 +15,16 @@ mod key;
 #[cfg(test)]
 #[path = "../../tests/support/mount_delta.rs"]
 mod mount_delta_tests;
+#[cfg(test)]
+#[path = "../../tests/support/native_backend.rs"]
+mod native_backend_tests;
 mod popup;
 mod window;
 
+pub use crate::HostBackend;
 pub use clipboard::{ClipboardError, ClipboardImage, ClipboardService};
+#[cfg(feature = "backend-cpu")]
+pub use cpu::SharedCpuContext;
 pub use environment::HostEnvironment;
 pub use fret_core::input::LockOwner;
 pub use fret_widgets::UiSurfaceRuntime;
@@ -81,8 +89,11 @@ records! {
         pub max_size: Option<[u32; 2]>,
         pub resizable: bool,
         pub decorations: bool,
+        /// Requests a transparent native window with WGPU. Software windows are opaque.
         pub transparent: bool,
-        /// Unsupported explicit modes fall back to automatic vsync.
+        /// Selects the renderer for all windows. Used when starting the session.
+        pub backend: HostBackend,
+        /// WGPU presentation mode. Unsupported explicit modes fall back to automatic vsync.
         pub present_mode: wgpu::PresentMode,
         /// `None` follows the system theme.
         pub theme: Option<winit::window::Theme>,
@@ -106,6 +117,7 @@ impl HostConfig {
             resizable: true,
             decorations: true,
             transparent: false,
+            backend: HostBackend::default(),
             present_mode: wgpu::PresentMode::AutoVsync,
             theme: None,
             visual_inspector: false,
@@ -133,6 +145,16 @@ records! {
         Gpu(String),
         #[error(transparent)]
         Render(#[from] fret_wgpu::RenderError),
+        #[cfg(feature = "backend-cpu")]
+        #[error(transparent)]
+        Cpu(#[from] crate::CpuPresentError),
+        #[cfg(feature = "backend-cpu")]
+        #[error("GPU startup failed ({gpu}), and software fallback failed ({cpu})")]
+        BackendStartup { gpu: String, #[source] cpu: Box<HostError> },
+        #[error("the CPU backend requires the backend-cpu feature")]
+        CpuBackendDisabled,
+        #[error("a shared GPU requires the Auto or Wgpu backend")]
+        CpuWithSharedGpu,
         #[error(transparent)]
         Blueprint(#[from] fret_data::BlueprintError),
         #[cfg(feature = "devtools")]
@@ -160,6 +182,8 @@ records! {
         shortcut_epoch: Instant,
     }
 }
+
+type SurfacePaintIdentity = (SurfaceId, fret_core::TreeId, NodeId);
 
 impl HostedSurface {
     accessors! {
@@ -239,6 +263,10 @@ impl HostedSurface {
 
     pub fn draw_list(&self) -> &DrawList {
         &self.list
+    }
+
+    fn paint_identity(&self, surface: SurfaceId) -> SurfacePaintIdentity {
+        (surface, self.tree.id(), self.root)
     }
 
     /// Resolves mounts and shares their drained deltas with built-in and external controllers.
@@ -561,9 +589,16 @@ pub trait HostApp {
         /// Claims a validated accessibility request before the built-in widget controller.
         /// For a relative numeric action, the proposed value uses current surface state.
         fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;
+        /// Prepares application resources before a WGPU frame.
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
             _encoder: &mut wgpu::CommandEncoder, _input: SurfaceFrameInput, _text: &mut TextLayoutCache,
+        ) -> FrameRequests = FrameRequests::default();
+        #[cfg(feature = "backend-cpu")]
+        /// Prepares application resources and requests redraws before a software frame.
+        fn before_cpu_frame(
+            &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _cpu: &mut SharedCpuContext,
+            _input: SurfaceFrameInput, _text: &mut TextLayoutCache,
         ) -> FrameRequests = FrameRequests::default();
         /// Supplies platform preferences that are managed by the embedding application.
         fn environment(&mut self, _id: SurfaceId, _preferences: &mut HostEnvironment) -> () = ();
@@ -589,7 +624,12 @@ pub trait HostApp {
         /// Optionally collects a snapshot of renderer batch boundaries for this frame.
         fn wants_batch_trace(&self, _id: SurfaceId) -> bool = false;
         fn batch_trace(&mut self, _id: SurfaceId, _trace: &mut dyn Iterator<Item = fret_wgpu::BatchBreak>) -> () = ();
+        /// Receives a successfully presented WGPU frame.
         fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
+            -> Vec<HostCommand> = Vec::new();
+        #[cfg(feature = "backend-cpu")]
+        /// Receives a successfully presented software frame and its capability counters.
+        fn cpu_presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: fret_cpu::CpuFrameStats)
             -> Vec<HostCommand> = Vec::new();
         fn on_close(&mut self, _plan: &ClosePlan, _reason: CloseReason) -> CloseDecision = CloseDecision::Allow;
         /// Receives the committed ordered layout after docking or resizing a split.
@@ -621,6 +661,8 @@ records! {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         cursor_window: Option<HostWindowId>,
         instance: Option<wgpu::Instance>, gpu: Option<SharedGpuContext>, gpu_ownership: GpuOwnership,
+        #[cfg(feature = "backend-cpu")]
+        cpu: Option<SharedCpuContext>,
         recovery_observer: Option<Arc<DeviceErrorState>>,
         #[cfg(feature = "vello")]
         vectors: Option<fret_wgpu::VelloLayerRenderer>,
@@ -715,10 +757,13 @@ impl HostSession {
         /// Starts the window host on an application-owned GPU. Recovery takes its replacement from
         /// [`HostApp::recover_shared_gpu`] and requires the original device features and limits.
         pub fn with_gpu(config: HostConfig, primary: HostedSurface, gpu: SharedGpuConfig) -> Result<Self, HostError> = {
+            if config.backend == HostBackend::Cpu {
+                return Err(HostError::CpuWithSharedGpu);
+            }
             Ok(Self::with_ownership(config, primary, GpuOwnership::external(gpu)?))
         };
         fn with_ownership(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership) -> Self = {
-            let instance = Some(gpu_ownership.initial_instance());
+            let instance = (config.backend != HostBackend::Cpu).then(|| gpu_ownership.initial_instance());
             Self::with_instance(config, primary, gpu_ownership, instance)
         };
         fn with_instance(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership,
@@ -734,6 +779,8 @@ impl HostSession {
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
             instance, gpu_ownership, gpu: None, proxy: None,
+            #[cfg(feature = "backend-cpu")]
+            cpu: None,
             recovery_observer: None,
             #[cfg(feature = "vello")]
             vectors: None,
@@ -755,6 +802,9 @@ impl HostSession {
     }
 
     pub fn run(mut self, mut app: impl HostApp + 'static) -> Result<(), HostError> {
+        if self.config.backend == HostBackend::Cpu && !cfg!(feature = "backend-cpu") {
+            return Err(HostError::CpuBackendDisabled);
+        }
         let events = EventLoop::<HostEvent>::with_user_event().build()?;
         let proxy = events.create_proxy();
         self.proxy = Some(proxy.clone());

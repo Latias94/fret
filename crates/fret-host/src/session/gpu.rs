@@ -10,7 +10,7 @@ use fret_wgpu::{GammaParams, WgpuUiRenderer};
 use winit::event_loop::EventLoopProxy;
 
 use super::window::WindowGpu;
-use super::{HostApp, HostError, HostEvent, HostSession};
+use super::{HostApp, HostBackend, HostError, HostEvent, HostSession};
 use crate::dock::records;
 
 #[derive(Debug, Default)]
@@ -220,12 +220,21 @@ impl SharedGpuContext {
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         requirements: &GpuRequirements,
+        prefer_hardware: bool,
     ) -> Result<Self, HostError> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: surface,
+            power_preference: if prefer_hardware {
+                wgpu::PowerPreference::LowPower
+            } else {
+                wgpu::PowerPreference::default()
+            },
             ..Default::default()
         }))
         .map_err(gpu_error)?;
+        if prefer_hardware && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            return Err(gpu_error("no compatible hardware adapter"));
+        }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&requirements.descriptor()))
                 .map_err(gpu_error)?;
@@ -337,6 +346,12 @@ impl GpuRecovery {
 }
 
 impl HostSession {
+    pub(super) fn prefers_hardware_gpu(&self) -> bool {
+        cfg!(feature = "backend-cpu")
+            && self.config.backend == HostBackend::Auto
+            && matches!(&self.gpu_ownership, GpuOwnership::Owned(_))
+    }
+
     /// Evicts a host-owned vector layer and its texture registration. Remove UI references
     /// to this ID before preparing that surface again.
     #[cfg(feature = "vello")]
@@ -365,9 +380,10 @@ impl HostSession {
         if self.gpu.is_some() || self.lost_gpu().is_some() {
             return Ok(());
         }
+        let prefer_hardware = self.prefers_hardware_gpu();
         let gpu = match &mut self.gpu_ownership {
             GpuOwnership::Owned(requirements) => {
-                SharedGpuContext::request(instance, surface, requirements)?
+                SharedGpuContext::request(instance, surface, requirements, prefer_hardware)?
             }
             GpuOwnership::External { startup, .. } => {
                 let config = startup
@@ -454,6 +470,7 @@ impl HostSession {
                 &instance,
                 surfaces.first().map(|(_, _, surface, _)| surface),
                 requirements,
+                false,
             )?,
             (GpuOwnership::External { .. }, config) => config
                 .as_ref()

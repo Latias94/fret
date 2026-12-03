@@ -648,165 +648,192 @@ impl DrawList {
         let mut hash = DefaultHasher::new();
         self.commands.len().hash(&mut hash);
         for command in &self.commands {
-            std::mem::discriminant(command).hash(&mut hash);
-            match command {
-                DrawCmd::SdfQuad {
-                    bounds,
-                    fill,
-                    border_width,
-                    paint,
-                    opacity,
-                } => {
-                    hash.write(bytemuck::bytes_of(bounds));
-                    hash.write(bytemuck::bytes_of(fill));
-                    hash.write(bytemuck::bytes_of(border_width));
-                    opacity.to_bits().hash(&mut hash);
-                    paint.is_some().hash(&mut hash);
-                    if let Some(paint) = paint.and_then(|id| self.quad_paint(id)) {
-                        hash.write(bytemuck::bytes_of(&paint.border_color));
-                        hash.write(bytemuck::bytes_of(&paint.corners));
-                        paint.decoration.is_some().hash(&mut hash);
-                        if let Some(decoration) =
-                            paint.decoration.and_then(|id| self.decoration(id))
-                        {
-                            hash_decoration(&mut hash, decoration);
-                        }
-                    }
-                }
-                DrawCmd::Sprite {
-                    bounds,
-                    texture,
-                    uv,
-                    tint,
-                    paint,
-                }
-                | DrawCmd::ExternalTexture {
-                    bounds,
-                    texture,
-                    uv,
-                    tint,
-                    paint,
-                } => {
-                    hash_texture(&mut hash, bounds, *texture, uv, tint);
-                    paint.is_some().hash(&mut hash);
-                    paint
-                        .and_then(|id| self.texture_fit(id))
-                        .unwrap_or_default()
-                        .hash(&mut hash);
-                    if let Some(paint) = paint.and_then(|id| self.texture_paint(id)) {
-                        hash.write(bytemuck::bytes_of(&paint.corners));
-                        paint.nine_slice.is_some().hash(&mut hash);
-                        if let Some(insets) = paint.nine_slice {
-                            hash.write(bytemuck::bytes_of(&insets));
-                        }
-                        paint.nine_slice_style.hash(&mut hash);
-                        paint.radial_fill.is_some().hash(&mut hash);
-                        if let Some(fill) = paint.radial_fill {
-                            fill.amount.to_bits().hash(&mut hash);
-                            fill.start_angle.to_bits().hash(&mut hash);
-                            fill.clockwise.hash(&mut hash);
-                        }
-                    }
-                }
-                DrawCmd::GlyphRun {
-                    source,
-                    color,
-                    offset,
-                    stroke_width,
-                    tint_color_glyphs,
-                } => {
-                    std::mem::discriminant(source).hash(&mut hash);
-                    match source {
-                        GlyphRunSource::Text { start, count } => {
-                            start.hash(&mut hash);
-                            count.hash(&mut hash);
-                        }
-                        GlyphRunSource::Icon { index, bounds } => {
-                            index.hash(&mut hash);
-                            hash.write(bytemuck::bytes_of(bounds));
-                        }
-                    }
-                    hash.write(bytemuck::bytes_of(color));
-                    hash.write(bytemuck::bytes_of(offset));
-                    stroke_width.to_bits().hash(&mut hash);
-                    tint_color_glyphs.hash(&mut hash);
-                }
-                DrawCmd::CustomMaterial {
-                    bounds,
-                    material,
-                    payload,
-                    opacity,
-                    vertex_count,
-                } => {
-                    hash.write(bytemuck::bytes_of(bounds));
-                    material.hash(&mut hash);
-                    self.material_payload(*payload).hash(&mut hash);
-                    opacity.to_bits().hash(&mut hash);
-                    vertex_count.hash(&mut hash);
-                }
-                DrawCmd::PushClip(shape) => {
-                    std::mem::discriminant(shape).hash(&mut hash);
-                    match *shape {
-                        ClipShape::Box(clip) => clip.fingerprint(&mut hash),
-                        ClipShape::Polygon(id) => {
-                            let polygon = self.clip_polygon(id);
-                            polygon.is_some().hash(&mut hash);
-                            if let Some(polygon) = polygon {
-                                polygon.fingerprint(&mut hash);
-                            }
-                        }
-                    }
-                }
-                DrawCmd::PushTransform(id) => {
-                    if let Some(matrix) = self.transform(*id) {
-                        hash.write(bytemuck::bytes_of(matrix));
-                    }
-                }
-                DrawCmd::BackdropBlur {
-                    bounds,
-                    corners,
-                    radius,
-                    opacity,
-                    saturation,
-                } => {
-                    hash.write(bytemuck::bytes_of(bounds));
-                    hash.write(bytemuck::bytes_of(corners));
-                    radius.to_bits().hash(&mut hash);
-                    opacity.to_bits().hash(&mut hash);
-                    saturation.to_bits().hash(&mut hash);
-                }
-                DrawCmd::PushLayer {
-                    opacity,
-                    blend_mode,
-                    bounds,
-                    color_matrix,
-                } => {
-                    opacity.to_bits().hash(&mut hash);
-                    blend_mode.hash(&mut hash);
-                    hash.write(bytemuck::bytes_of(bounds));
-                    color_matrix.is_some().hash(&mut hash);
-                    if let Some(matrix) = color_matrix.and_then(|id| self.color_matrix(id)) {
-                        hash.write(bytemuck::bytes_of(&matrix.rows));
-                    }
-                }
-                DrawCmd::RenderSlot { id, bounds } => {
-                    id.hash(&mut hash);
-                    hash.write(bytemuck::bytes_of(bounds));
-                }
-                DrawCmd::PopClip | DrawCmd::PopTransform | DrawCmd::PopLayer => {}
-            }
+            self.hash_command_impl(command, &mut hash, false);
         }
         self.glyphs.len().hash(&mut hash);
         for glyph in &self.glyphs {
-            glyph.key.hash(&mut hash);
-            glyph.x.to_bits().hash(&mut hash);
-            glyph.y.to_bits().hash(&mut hash);
+            hash_glyph(&mut hash, glyph);
         }
         self.icons.len().hash(&mut hash);
         for icon in &self.icons {
             icon.fingerprint().hash(&mut hash);
         }
         hash.finish()
+    }
+
+    /// Hashes a command and its referenced payloads from this list without allocating.
+    /// A command retains its hash when its side-table records move to different indices.
+    pub fn hash_command(&self, command: &DrawCmd, hash: &mut impl Hasher) {
+        self.hash_command_impl(command, hash, true);
+    }
+
+    fn hash_command_impl(&self, command: &DrawCmd, hash: &mut impl Hasher, resolve_glyphs: bool) {
+        std::mem::discriminant(command).hash(hash);
+        match command {
+            DrawCmd::SdfQuad {
+                bounds,
+                fill,
+                border_width,
+                paint,
+                opacity,
+            } => {
+                hash.write(bytemuck::bytes_of(bounds));
+                hash.write(bytemuck::bytes_of(fill));
+                hash.write(bytemuck::bytes_of(border_width));
+                opacity.to_bits().hash(hash);
+                paint.is_some().hash(hash);
+                if let Some(paint) = paint.and_then(|id| self.quad_paint(id)) {
+                    hash.write(bytemuck::bytes_of(&paint.border_color));
+                    hash.write(bytemuck::bytes_of(&paint.corners));
+                    paint.decoration.is_some().hash(hash);
+                    if let Some(decoration) = paint.decoration.and_then(|id| self.decoration(id)) {
+                        hash_decoration(hash, decoration);
+                    }
+                }
+            }
+            DrawCmd::Sprite {
+                bounds,
+                texture,
+                uv,
+                tint,
+                paint,
+            }
+            | DrawCmd::ExternalTexture {
+                bounds,
+                texture,
+                uv,
+                tint,
+                paint,
+            } => {
+                hash_texture(hash, bounds, *texture, uv, tint);
+                paint.is_some().hash(hash);
+                paint
+                    .and_then(|id| self.texture_fit(id))
+                    .unwrap_or_default()
+                    .hash(hash);
+                if let Some(paint) = paint.and_then(|id| self.texture_paint(id)) {
+                    hash.write(bytemuck::bytes_of(&paint.corners));
+                    paint.nine_slice.is_some().hash(hash);
+                    if let Some(insets) = paint.nine_slice {
+                        hash.write(bytemuck::bytes_of(&insets));
+                    }
+                    paint.nine_slice_style.hash(hash);
+                    paint.radial_fill.is_some().hash(hash);
+                    if let Some(fill) = paint.radial_fill {
+                        fill.amount.to_bits().hash(hash);
+                        fill.start_angle.to_bits().hash(hash);
+                        fill.clockwise.hash(hash);
+                    }
+                }
+            }
+            DrawCmd::GlyphRun {
+                source,
+                color,
+                offset,
+                stroke_width,
+                tint_color_glyphs,
+            } => {
+                std::mem::discriminant(source).hash(hash);
+                match source {
+                    GlyphRunSource::Text { start, count } => {
+                        if !resolve_glyphs {
+                            start.hash(hash);
+                        }
+                        count.hash(hash);
+                        if resolve_glyphs {
+                            self.font_scope.hash(hash);
+                            let start = *start as usize;
+                            if let Some(glyphs) = self
+                                .glyphs
+                                .get(start..start.saturating_add(*count as usize))
+                            {
+                                for glyph in glyphs {
+                                    hash_glyph(hash, glyph);
+                                }
+                            }
+                        }
+                    }
+                    GlyphRunSource::Icon { index, bounds } => {
+                        if resolve_glyphs {
+                            self.icons
+                                .get(*index as usize)
+                                .map(Icon::fingerprint)
+                                .hash(hash);
+                        } else {
+                            index.hash(hash);
+                        }
+                        hash.write(bytemuck::bytes_of(bounds));
+                    }
+                }
+                hash.write(bytemuck::bytes_of(color));
+                hash.write(bytemuck::bytes_of(offset));
+                stroke_width.to_bits().hash(hash);
+                tint_color_glyphs.hash(hash);
+            }
+            DrawCmd::CustomMaterial {
+                bounds,
+                material,
+                payload,
+                opacity,
+                vertex_count,
+            } => {
+                hash.write(bytemuck::bytes_of(bounds));
+                material.hash(hash);
+                self.material_payload(*payload).hash(hash);
+                opacity.to_bits().hash(hash);
+                vertex_count.hash(hash);
+            }
+            DrawCmd::PushClip(shape) => {
+                std::mem::discriminant(shape).hash(hash);
+                match *shape {
+                    ClipShape::Box(clip) => clip.fingerprint(hash),
+                    ClipShape::Polygon(id) => {
+                        let polygon = self.clip_polygon(id);
+                        polygon.is_some().hash(hash);
+                        if let Some(polygon) = polygon {
+                            polygon.fingerprint(hash);
+                        }
+                    }
+                }
+            }
+            DrawCmd::PushTransform(id) => {
+                if let Some(matrix) = self.transform(*id) {
+                    hash.write(bytemuck::bytes_of(matrix));
+                }
+            }
+            DrawCmd::BackdropBlur {
+                bounds,
+                corners,
+                radius,
+                opacity,
+                saturation,
+            } => {
+                hash.write(bytemuck::bytes_of(bounds));
+                hash.write(bytemuck::bytes_of(corners));
+                radius.to_bits().hash(hash);
+                opacity.to_bits().hash(hash);
+                saturation.to_bits().hash(hash);
+            }
+            DrawCmd::PushLayer {
+                opacity,
+                blend_mode,
+                bounds,
+                color_matrix,
+            } => {
+                opacity.to_bits().hash(hash);
+                blend_mode.hash(hash);
+                hash.write(bytemuck::bytes_of(bounds));
+                color_matrix.is_some().hash(hash);
+                if let Some(matrix) = color_matrix.and_then(|id| self.color_matrix(id)) {
+                    hash.write(bytemuck::bytes_of(&matrix.rows));
+                }
+            }
+            DrawCmd::RenderSlot { id, bounds } => {
+                id.hash(hash);
+                hash.write(bytemuck::bytes_of(bounds));
+            }
+            DrawCmd::PopClip | DrawCmd::PopTransform | DrawCmd::PopLayer => {}
+        }
     }
 
     #[inline]
@@ -922,7 +949,13 @@ impl DrawList {
     }
 }
 
-fn hash_decoration(hash: &mut DefaultHasher, decoration: QuadDecorationView<'_>) {
+fn hash_glyph(hash: &mut impl Hasher, glyph: &PositionedGlyph) {
+    glyph.key.hash(hash);
+    glyph.x.to_bits().hash(hash);
+    glyph.y.to_bits().hash(hash);
+}
+
+fn hash_decoration(hash: &mut impl Hasher, decoration: QuadDecorationView<'_>) {
     hash.write(bytemuck::bytes_of(&decoration.ring_color));
     decoration.ring_width.to_bits().hash(hash);
     decoration.ring_offset.to_bits().hash(hash);
@@ -964,7 +997,7 @@ fn hash_decoration(hash: &mut DefaultHasher, decoration: QuadDecorationView<'_>)
 }
 
 fn hash_texture(
-    hash: &mut DefaultHasher,
+    hash: &mut impl Hasher,
     bounds: &Rect,
     texture: TextureId,
     uv: &UvRect,
@@ -980,6 +1013,37 @@ fn hash_texture(
 mod tests {
     use super::*;
     use crate::{Gradient, GradientColorSpace, types::GlyphKey};
+
+    #[test]
+    fn command_hash_tracks_glyph_contents_and_scope_across_side_table_relocation() {
+        let glyph = PositionedGlyph {
+            key: GlyphKey {
+                font_id: 0,
+                glyph_id: 42,
+                size_px_q4: 256,
+            },
+            x: 8.0,
+            y: 16.0,
+        };
+        let mut original = DrawList::new();
+        original.push_glyph_run(&[glyph], Color::WHITE);
+        let mut relocated = DrawList::new();
+        relocated.set_font_scope(original.font_scope());
+        relocated.push_glyph_run(&[glyph, glyph], Color::BLACK);
+        relocated.push_glyph_run(&[glyph], Color::WHITE);
+        let hash = |list: &DrawList| {
+            let mut hash = DefaultHasher::new();
+            list.hash_command(list.commands().last().unwrap(), &mut hash);
+            hash.finish()
+        };
+        assert_eq!(hash(&original), hash(&relocated));
+
+        relocated.glyphs_mut()[2].x += 1.0;
+        assert_ne!(hash(&original), hash(&relocated));
+        relocated.glyphs_mut()[2] = glyph;
+        relocated.set_font_scope(FontScope::new(original.font_scope().namespace, 1));
+        assert_ne!(hash(&original), hash(&relocated));
+    }
 
     #[test]
     fn polygon_clips_resolve_cloned_and_clear_reuses_their_table() {

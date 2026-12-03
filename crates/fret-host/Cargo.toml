@@ -18,6 +18,7 @@ workspace = true
 
 [features]
 default = ["system-fonts", "hot-reload", "devtools"]
+backend-cpu = ["dep:fret-cpu", "dep:softbuffer", "dep:wasm-bindgen", "dep:web-sys", "dep:wgpu"]
 bundled-fonts = ["fret-core/bundled-fonts"]
 complex-scripts = ["fret-widgets/complex-scripts"]
 devtools = ["fret-widgets/devtools"]
@@ -35,24 +36,31 @@ required-features = ["hot-reload"]
 
 [dependencies]
 fret-a11y = { workspace = true }
+fret-cpu = { workspace = true, optional = true }
 fret-data = { workspace = true, features = ["atlas"] }
 fret-dock = { workspace = true }
+fret-render = { workspace = true }
+thiserror = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 accesskit = { workspace = true }
 accesskit_winit = "0.34.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 fret-core = { workspace = true }
-fret-render = { workspace = true }
 fret-wgpu = { workspace = true }
 fret-widgets = { version = "0.2.0", path = "../fret-widgets", default-features = false }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 pollster = { workspace = true }
+softbuffer = { version = "0.4", default-features = false, optional = true, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 sys-locale = "0.3"
-thiserror = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 wgpu = { workspace = true }
 winit = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -71,6 +79,9 @@ winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
 
 [dev-dependencies]
 serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-futures = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 accesskit_consumer = "0.39.2"

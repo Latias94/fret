@@ -123,6 +123,29 @@ impl Rect {
         Some(Self::new(x, y, width, height))
     }
 
+    /// Bounds both rectangles with outward rounding. Returns `None` if the
+    /// result cannot be represented as a finite rectangle.
+    #[must_use]
+    pub fn bounding_union(self, other: Self) -> Option<Self> {
+        let edges = |rect: Self| {
+            let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+            ([x, y], [x + width, y + height])
+        };
+        let (a_min, a_max) = edges(self);
+        let (b_min, b_max) = edges(other);
+        if ![a_min, a_max, b_min, b_max]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite)
+        {
+            return None;
+        }
+        Self::enclosing(
+            std::array::from_fn(|axis| a_min[axis].min(b_min[axis])),
+            std::array::from_fn(|axis| a_max[axis].max(b_max[axis])),
+        )
+    }
+
     #[inline]
     #[must_use]
     pub fn contains(&self, px: f32, py: f32) -> bool {

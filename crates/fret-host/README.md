@@ -8,6 +8,26 @@
 
 If you already own the event loop and render passes, use `fret-core`, `fret-widgets`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for that route.
 
+## Software rendering
+
+Enable `fret-host`'s `backend-cpu` feature and set `HostConfig::backend` to
+`HostBackend::Cpu` for software rendering, or `HostBackend::Auto` to prefer a hardware
+WGPU adapter and fall back at startup. `HostBackend::Wgpu` is the default.
+`HostSession::with_gpu` uses the application's GPU and existing device recovery hooks.
+
+Use `HostApp::before_cpu_frame` to update software resources through
+`SharedCpuContext::renderer_mut()`, and `HostApp::cpu_presented` to read software
+frame statistics. Mutating the shared renderer refreshes each window on its next frame.
+Include affected surfaces in `FrameRequests::siblings` to schedule those frames.
+
+Desktop software windows use softbuffer and present opaque RGB. Translucent pixels are
+composited over black. In the browser, await `BrowserPresenter::new(canvas, HostBackend::Auto)`
+before acquiring a rendering context for the canvas. It returns a WebGPU surface, adapter,
+device and queue when initialization succeeds, or a Canvas2D `CpuPresenter`. Select `HostBackend::Cpu`
+to start directly in Canvas2D. The application drives the frame loop and configures the WebGPU
+surface or calls `CpuPresenter::present` with a `DrawList`, its font resolver, and logical damage.
+The canvas backing dimensions are physical pixels, and the Canvas2D output retains alpha.
+
 ## Text layout
 
 `HostSession` owns one `TextLayoutCache` and font namespace for all its surfaces. Use

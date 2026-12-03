@@ -16,7 +16,11 @@ exclude = ["/tests/"]
 [lints]
 workspace = true
 
+[features]
+raster = ["dep:swash"]
+
 [dependencies]
 bytemuck = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
+swash = { workspace = true, optional = true, features = ["render"] }

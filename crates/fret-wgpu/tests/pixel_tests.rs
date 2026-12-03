@@ -267,6 +267,154 @@ fn at(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
     pixels[(x + y * SIDE) as usize]
 }
 
+#[test]
+fn cpu_matches_hardware_srgb_on_decorated_cards_and_text() {
+    use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
+    use fret_render::{BorderWidths, ClipPolygon, DamageRegion, QuadPaint};
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::PRIMARY
+    };
+    let instance = wgpu::Instance::new(descriptor);
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("Skipping software-renderer parity: no hardware GPU adapter");
+        return;
+    };
+    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        eprintln!("Skipping software-renderer parity: no hardware GPU adapter");
+        return;
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut gpu = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = gpu.create_pass_state();
+    let mut list = DrawList::new();
+    list.push(quad(
+        Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32),
+        Color::from_srgb8(33, 43, 55, 255),
+    ));
+    let shadow = list.push_decoration(&QuadDecoration {
+        shadows: [
+            BoxShadow {
+                offset: [1.0, 3.0],
+                blur: 2.0,
+                spread: 1.0,
+                color: Color::BLACK.modulate_alpha(0.5),
+                inset: false,
+            },
+            BoxShadow {
+                offset: [0.0, 2.0],
+                color: Color::BLACK.modulate_alpha(0.22),
+                inset: true,
+                ..Default::default()
+            },
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+    list.push_quad(
+        Rect::new(10.0, 12.0, 107.0, 88.0),
+        Color::from_srgb8(218, 226, 233, 255),
+        BorderWidths::all(2.0),
+        1.0,
+        QuadPaint {
+            border_color: Color::from_srgb8(145, 174, 196, 255),
+            corners: Corners::all(9.0),
+            decoration: Some(shadow),
+        },
+    );
+    list.push_clip_polygon(
+        ClipPolygon::new(&[[16.0, 61.0], [109.0, 61.0], [109.0, 91.0], [28.0, 91.0]]).unwrap(),
+    );
+    list.push_quad(
+        Rect::new(16.0, 62.0, 92.0, 30.0),
+        Color::from_srgb8(92, 152, 200, 255),
+        BorderWidths::all(1.0),
+        0.85,
+        QuadPaint {
+            border_color: Color::from_srgb8(66, 103, 150, 255),
+            corners: Corners::all(5.0),
+            decoration: None,
+        },
+    );
+    list.push(DrawCmd::PopClip);
+    let font = ttf_noto_sans::REGULAR;
+    let face = swash::FontRef::from_index(font, 0).unwrap();
+    let chars = face.charmap();
+    let glyphs = std::array::from_fn::<_, 4, _>(|i| PositionedGlyph {
+        key: GlyphKey {
+            font_id: 1,
+            glyph_id: chars.map(['F', 'r', 'e', 't'][i]),
+            size_px_q4: 19 * 16,
+        },
+        x: [23.25, 35.25, 43.5, 55.0][i],
+        y: 49.0,
+    });
+    let fonts = font_resolver(|_| {
+        Some(FontSource {
+            data: font,
+            index: 0,
+            normalized_coords: &[],
+            embolden: false,
+            skew_degrees: None,
+        })
+    });
+    list.push_glyph_run(&glyphs, Color::from_srgb8(38, 68, 99, 255));
+    gpu.prepare_with_resolver(&mut state, &queue, &list, key, SURFACE, &fonts)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    gpu.prepare_layers(
+        &mut state,
+        &mut encoder,
+        [SIDE; 2],
+        fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+    )
+    .unwrap();
+    let readback = record_pixels(&device, &mut encoder, key, None, |pass| {
+        gpu.render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
+    });
+    let gpu_pixels: Vec<u8> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+
+    let mut cpus = vec![0; gpu_pixels.len()];
+    let cpu = CpuUiRenderer::new()
+        .render(
+            &list,
+            CpuTarget {
+                pixels: &mut cpus,
+                width: SIDE,
+                height: SIDE,
+                stride: (SIDE * 4) as usize,
+                format: CpuPixelFormat::Rgba8Srgb,
+                scale_factor: 1.0,
+            },
+            DamageRegion::FULL,
+            &fonts,
+        )
+        .unwrap();
+    assert_eq!(cpu.pixels_touched, (SIDE * SIDE) as usize);
+    let mut max = 0;
+    let mut outside = 0;
+    for (a, b) in cpus
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(gpu_pixels.as_chunks::<4>().0)
+    {
+        let delta = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        max = max.max(delta);
+        outside += usize::from(delta > 3);
+    }
+    assert!(
+        max <= 8 && outside <= (SIDE * SIDE / 200) as usize,
+        "largest sRGB error {max}, pixels with error above 3: {outside}"
+    );
+}
+
 fn spawn_bounded_child(
     tree: &mut UiTree,
     parent: NodeId,

@@ -19,6 +19,129 @@ const SURFACE: SurfaceId = SurfaceId::ROOT;
 const CONTENT: MaterialId = MaterialId(1);
 const OVERLAY: MaterialId = MaterialId(2);
 
+#[cfg(feature = "backend-cpu")]
+#[test]
+fn cpu_damage_uses_only_the_current_retained_frame() {
+    use fret_render::Color;
+
+    struct App;
+    impl HostApp for App {}
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let tile = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(20.0);
+                style.height = Length::Px(16.0);
+                style.background = Color::WHITE;
+            }),
+        )
+        .unwrap();
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([800.0, 600.0]), 1.0, 0.0);
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut text = TextLayoutCache::new();
+    ui.paint_cache.enable_damage_tracking();
+    let step = |ui: &mut HostedSurface, text: &mut TextLayoutCache| {
+        ui.step_with_app(SURFACE, input, text, &mut App).unwrap()
+    };
+
+    let first = step(&mut ui, &mut text);
+    assert!(super::cpu_frame_damage(&ui, first, false).is_full());
+    let idle = step(&mut ui, &mut text);
+    assert!(!idle.repainted);
+    assert!(super::cpu_frame_damage(&ui, idle, false).is_empty());
+    assert!(super::cpu_frame_damage(&ui, idle, true).is_full());
+
+    ui.tree
+        .node_mut(tile)
+        .unwrap()
+        .set_background(Color::BLACK)
+        .unwrap();
+    let changed = step(&mut ui, &mut text);
+    let damage = super::cpu_frame_damage(&ui, changed, false);
+    assert!(!damage.is_empty());
+    assert!(damage.area() < 4_800.0);
+    let idle = step(&mut ui, &mut text);
+    assert!(super::cpu_frame_damage(&ui, idle, false).is_empty());
+}
+
+#[cfg(feature = "backend-cpu")]
+#[test]
+fn cpu_presenter_repaints_an_unchanged_root_when_returning_to_it() {
+    use crate::cpu::{HeadlessCpuPresenter, PresentFrame};
+    use fret_render::Color;
+
+    struct App;
+    impl HostApp for App {}
+
+    let size = [16, 8];
+    let mut tree = UiTree::new();
+    let [root_a, root_b] = [Color::WHITE, Color::BLACK].map(|background| {
+        tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(size[0] as f32);
+                style.height = Length::Px(size[1] as f32);
+                style.background = background;
+            }),
+        )
+    });
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root_a);
+    let mut text = TextLayoutCache::new();
+    let mut extracted = None;
+    let mut presenter = HeadlessCpuPresenter::default();
+    ui.paint_cache.enable_damage_tracking();
+
+    for (index, (root, expected)) in [
+        (root_a, [255; 4]),
+        (root_b, [0, 0, 0, 255]),
+        (root_a, [255; 4]),
+        (root_a, [255; 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.root = root;
+        let mut input =
+            SurfaceFrameInput::new(root, ViewportMetrics::new(size.map(|n| n as f32)), 1.0, 0.0);
+        let result = super::step_surface_frame(
+            &mut extracted,
+            SURFACE,
+            &mut ui,
+            &mut App,
+            &mut text,
+            &mut input,
+        )
+        .unwrap();
+        if index == 2 {
+            assert!(result.repainted);
+            assert!(ui.paint_cache.damage_region().is_empty());
+        }
+        let stats = presenter.present(PresentFrame {
+            list: ui.draw_list(),
+            size,
+            scale_factor: 1.0,
+            damage: super::cpu_frame_damage(&ui, result, input.force_extract),
+            fonts: &text,
+        });
+        assert_eq!(
+            stats.pixels_touched,
+            if index < 3 {
+                (size[0] * size[1]) as usize
+            } else {
+                0
+            },
+            "frame {index}"
+        );
+        for (pixel_index, &pixel) in presenter.pixels().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(pixel, expected, "frame {index}, pixel {pixel_index}");
+        }
+    }
+}
+
 struct ExternalWidget {
     id: NodeId,
     payload: u8,

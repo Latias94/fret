@@ -20,14 +20,18 @@ use winit::window::{
     CursorGrabMode, Fullscreen, ImePurpose as WinitIme, Theme, Window, WindowAttributes,
 };
 
+#[cfg(feature = "backend-cpu")]
+use super::cpu::WindowCpu;
 use super::files::FileDrag;
 use super::gpu::gpu_error;
 use super::input::{TouchPositions, TrackpadHandoff, cursor_icon, ime_input};
 use super::key::input_modifiers;
 use super::popup::PopupWindow;
+#[cfg(feature = "backend-cpu")]
+use super::{HostBackend, SharedCpuContext};
 use super::{
     HostConfig, HostEnvironment, HostError, HostEvent, HostSession, HostedSurface,
-    SharedGpuContext, Surfaces, frame_input,
+    SharedGpuContext, SurfacePaintIdentity, Surfaces, frame_input,
 };
 use crate::a11y::{Accessibility, GraftTarget};
 use crate::dock::{
@@ -99,7 +103,7 @@ fn clamped_pixels(size: PhysicalSize<u32>, limit: u32) -> [u32; 2] {
 
 #[derive(Clone, Copy)]
 pub(super) struct WindowOptions {
-    clear_color: Color,
+    pub(super) clear_color: Color,
     present_mode: wgpu::PresentMode,
     transparent: bool,
     pub(super) theme: Option<Theme>,
@@ -371,6 +375,8 @@ impl ImeCache {
 records! {
     pub(super) struct NativeWindow {
         pub(super) window: Arc<Window>, pub(super) gpu: Option<WindowGpu>, inner_size: PhysicalSize<u32>,
+        #[cfg(feature = "backend-cpu")]
+        pub(super) cpu: Option<WindowCpu>,
         surface_dirty: bool,
         pub(super) options: WindowOptions,
         pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
@@ -390,7 +396,7 @@ records! {
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
-        pub(super) extracted: Option<SurfaceId>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
+        pub(super) extracted: Option<SurfacePaintIdentity>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
         pub(super) pending: Option<(SurfaceId, Option<PresentationTicket>)>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         pub(super) focused_at: Option<Instant>,
@@ -413,6 +419,8 @@ impl NativeWindow {
                 root_font_size: fret_core::layout::ViewportMetrics::new([0.0; 2]).root_font_size,
                 revealed: false, occluded: false,
                 window, gpu: None, inner_size, surface_dirty: false, coordinates, accesskit,
+                #[cfg(feature = "backend-cpu")]
+                cpu: None,
                 a11y: Accessibility::default(),
                 semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
@@ -526,6 +534,10 @@ impl NativeWindow {
             self.coordinates.pixels = pixels;
             self.extracted = None;
             self.surface_dirty = true;
+            #[cfg(feature = "backend-cpu")]
+            if let Some(cpu) = &mut self.cpu {
+                cpu.invalidate();
+            }
         }
         if !pixels.contains(&0) {
             self.window.request_redraw();
@@ -637,6 +649,15 @@ impl NativeWindow {
         self.window
             .set_cursor_visible(self.lock_cursor_visible && icon != CursorIcon::None);
         true
+    }
+
+    pub(super) fn reveal_on_present(&mut self) {
+        if !self.revealed {
+            self.revealed = true;
+            if self.window.is_visible() != Some(true) {
+                self.window.set_visible(true);
+            }
+        }
     }
 
     pub(super) fn pointer_lock(&mut self, request: bool, hide_cursor: bool) -> bool {
@@ -1085,35 +1106,111 @@ pub(super) fn workspace_x11_work_area(event_loop: &ActiveEventLoop) -> Option<[i
 }
 
 impl HostSession {
-    records! {
-        pub(super) fn open(
-            &mut self, event_loop: &ActiveEventLoop, id: HostWindowId, attributes: WindowAttributes,
-            mut options: WindowOptions,
-        ) -> Result<(), HostError> {
-            options.transparent = attributes.transparent;
-            let window = Arc::new(event_loop.create_window(attributes.with_theme(options.theme))?);
-            if options.theme.is_some() {
-                window.set_theme(options.theme);
-            }
-            let proxy = self.proxy.as_ref().expect("running host").clone();
-            let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
-            let mut window = NativeWindow::new(window, accesskit, options);
-            if let Some(instance) = &self.instance && self.lost_gpu().is_none() {
-                let surface = instance.create_surface(Arc::clone(&window.window)).map_err(gpu_error)?;
-                self.ensure_gpu(Some(&surface))?;
-                let size = window.inner_size;
-                if let Some(gpu) = &self.gpu && let Some(graphics) = WindowGpu::new(surface, gpu, size, options)? {
-                    window.install_gpu(graphics, size);
-                }
-            }
-            if !DEFER_WINDOW_REVEAL {
-                window.window.set_visible(true);
-            }
-            self.native.insert(window.window.id(), id);
-            self.windows.insert(id, window);
-            Ok(())
+    pub(super) fn open(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        attributes: WindowAttributes,
+        options: WindowOptions,
+    ) -> Result<(), HostError> {
+        #[cfg(feature = "backend-cpu")]
+        let window = self.open_with_backend(event_loop, attributes, options)?;
+        #[cfg(not(feature = "backend-cpu"))]
+        let window = {
+            let mut window = self.create_native_window(event_loop, attributes, options)?;
+            self.open_gpu_window(&mut window)?;
+            window
+        };
+        if !DEFER_WINDOW_REVEAL {
+            window.window.set_visible(true);
         }
+        self.native.insert(window.window.id(), id);
+        self.windows.insert(id, window);
+        Ok(())
+    }
 
+    fn create_native_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        mut options: WindowOptions,
+    ) -> Result<NativeWindow, HostError> {
+        options.transparent = attributes.transparent;
+        let window = Arc::new(event_loop.create_window(attributes.with_theme(options.theme))?);
+        if options.theme.is_some() {
+            window.set_theme(options.theme);
+        }
+        let proxy = self.proxy.as_ref().expect("running host").clone();
+        let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
+        Ok(NativeWindow::new(window, accesskit, options))
+    }
+
+    fn open_gpu_window(&mut self, window: &mut NativeWindow) -> Result<(), HostError> {
+        if let Some(instance) = &self.instance
+            && self.lost_gpu().is_none()
+        {
+            let surface = instance
+                .create_surface(Arc::clone(&window.window))
+                .map_err(gpu_error)?;
+            self.ensure_gpu(Some(&surface))?;
+            let size = window.inner_size;
+            if let Some(gpu) = &self.gpu
+                && let Some(graphics) = WindowGpu::new(surface, gpu, size, window.options)?
+            {
+                window.install_gpu(graphics, size);
+            }
+            if self.windows.is_empty() && self.prefers_hardware_gpu() && self.lost_gpu().is_some() {
+                return Err(gpu_error("device lost during startup"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "backend-cpu")]
+    fn open_with_backend(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        options: WindowOptions,
+    ) -> Result<NativeWindow, HostError> {
+        if self.config.backend == HostBackend::Cpu || self.cpu.is_some() {
+            return self.open_cpu_window(event_loop, attributes, options);
+        }
+        let mut window = self.create_native_window(event_loop, attributes.clone(), options)?;
+        match self.open_gpu_window(&mut window) {
+            Err(error) if self.windows.is_empty() && self.prefers_hardware_gpu() => {
+                // Release the GPU's window surface before initializing software presentation.
+                drop(window);
+                self.gpu = None;
+                self.instance = None;
+                self.open_cpu_window(event_loop, attributes, options)
+                    .map_err(|cpu| HostError::BackendStartup {
+                        gpu: error.to_string(),
+                        cpu: Box::new(cpu),
+                    })
+            }
+            result => result.map(|()| window),
+        }
+    }
+
+    #[cfg(feature = "backend-cpu")]
+    fn open_cpu_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        options: WindowOptions,
+    ) -> Result<NativeWindow, HostError> {
+        let mut window =
+            self.create_native_window(event_loop, attributes.with_transparent(false), options)?;
+        let cpu = match &mut self.cpu {
+            Some(cpu) => cpu,
+            slot => slot.insert(SharedCpuContext::new(event_loop.owned_display_handle())?),
+        };
+        window.cpu = Some(cpu.create_window(Arc::clone(&window.window))?);
+        Ok(window)
+    }
+
+    records! {
         pub(super) fn retire(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             self.clear_drag(event_loop, Some(id));
             let Some(window) = live_window(&mut self.windows, id) else { return; };

@@ -298,8 +298,16 @@ impl<A: HostApp> Driver<A> {
                 && (window.extracted.is_none()
                     || window
                         .active
-                        .and_then(|surface| self.session.surfaces.get(&surface))
-                        .is_some_and(|(ui, _)| ui.tree.has_dirty_visuals()))
+                        .and_then(|surface| {
+                            self.session
+                                .surfaces
+                                .get(&surface)
+                                .map(|(ui, _)| (surface, ui))
+                        })
+                        .is_some_and(|(surface, ui)| {
+                            window.extracted != Some(ui.paint_identity(surface))
+                                || ui.tree.has_dirty_visuals()
+                        }))
             {
                 window.window.request_redraw();
             }

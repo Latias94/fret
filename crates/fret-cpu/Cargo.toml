@@ -1,0 +1,30 @@
+[package]
+name = "fret-cpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/fret-cpu"
+keywords = ["ui", "software-rendering", "headless", "wasm"]
+categories = ["gui", "rendering"]
+description = "Hostless CPU rasterizer for Fret draw lists and caller-owned pixel buffers."
+exclude = ["/tests/"]
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-render = { workspace = true, features = ["raster"] }
+rustc-hash = { workspace = true }
+swash = { workspace = true, features = ["render"] }
+
+[dev-dependencies]
+font-test-data = { workspace = true }
+fret-core = { workspace = true }
+ttf-noto-sans = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+allocation-counter = "0.8"

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": set(),
     "fret-core": {"fret-render"},
+    "fret-cpu": {"fret-render"},
     "fret-data": {"fret-core", "fret-render"},
     "fret-dock": set(),
     "fret-base": {"fret-core", "fret-data", "fret-render"},
@@ -31,6 +32,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-host": {
         "fret-a11y",
         "fret-core",
+        "fret-cpu",
         "fret-data",
         "fret-dock",
         "fret-render",
@@ -57,17 +59,18 @@ PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}
 HOST_DEPS = {
     "winit", "wgpu", "accesskit", "accesskit_winit", "notify", "arboard", "zbus",
     "x11rb", "objc2", "objc2-app-kit", "windows", "windows-sys", "windows-registry",
-    "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys",
+    "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys", "softbuffer",
 }
 
 HOSTLESS = {
-    "fret-render", "fret-core", "fret-data", "fret-dock", "fret-base", "fret-canvas",
+    "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dock", "fret-base", "fret-canvas",
     "fret-widgets", "fret-fluent", "fret-grid", "fret-table", "fret-ui-assets",
 }
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-core": {"wgpu", "winit", "accesskit", "kdl"} | PROC_MACRO_DEPS,
+    "fret-cpu": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-data": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-dock": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-base": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
@@ -85,6 +88,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str", "unicode-segmentation"},
     "fret-bindgen": {"syn", "quote", "thiserror"},
     "fret-canvas": set(),
+    "fret-cpu": {"rustc-hash", "smallvec", "swash"},
     "fret-dock": {"serde", "thiserror"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }
