@@ -49,7 +49,7 @@ New focused crates can be added to the workspace whenever a subsystem warrants i
 
 1. **Trunk-based development**: Work directly on `main`. Do not create feature branches or worktrees unless explicitly requested.
 2. Implement **one plan unit or roadmap track at a time** from the [implementation plan index](docs/plans/README.md) or the [roadmap](docs/roadmap.md).
-3. Read the owning ADR(s) and keep edits cohesive, cleanly layered, and free of legacy compatibility shims (pre-1.0).
+3. Read the owning ADR(s) and keep edits cohesive, cleanly layered, and free of legacy compatibility shims.
 4. Write focused unit/integration tests verifying every acceptance criterion in that unit.
 5. Enforce unidirectional hostless layering in `tools/check_boundaries.py` along with formatting, clippy, and Rust safety lints.
 6. Run all 4 required checks before finishing:

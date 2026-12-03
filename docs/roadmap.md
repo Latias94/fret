@@ -6,7 +6,7 @@ dependencies, and delivery status.
 
 Every roadmap item MUST preserve Fret's non-negotiable core invariants ([`AGENTS.md`](../AGENTS.md), [`docs/architecture.md`](./architecture.md), [`docs/contracts.md`](./contracts.md)) and aligns with the living capability & layer-boundary matrix in [`docs/ui-semantics-matrix.md`](./ui-semantics-matrix.md):
 - **Engine-First, Asset-Driven, Hostless Forever**: Unidirectional hostless crate layering (the UI kernel, `fret-base`, and the workbench crates are independent of graphics, windowing, and game engine SDKs). There is no artificial crate-count cap or per-crate LOC ceiling — split out focused new crates freely whenever a subsystem justifies clean isolation and register its boundaries in `tools/check_boundaries.py`.
-- **Safe & Compact**: `unsafe_code = "forbid"`, zero core proc-macros, explicit allowlisted built-in `.wgsl` manifest (zero permutation explosion), zero legacy compatibility shims (pre-1.0), and compact SoA arenas (`authored_tree_heap <= 8.35 MB`).
+- **Safe & Compact**: `unsafe_code = "forbid"`, zero core proc-macros, explicit allowlisted built-in `.wgsl` manifest (zero permutation explosion), zero legacy compatibility shims, and compact SoA arenas (`authored_tree_heap <= 8.35 MB`).
 - **Anti-HTML/CSS Firewall**: Single-node selectors only, zero CSS cascade or combinator creep, and styled themes/kits live in external `.fret` assets or modular companion crates.
 
 Status legend: `[DONE]` | `[IN PROGRESS]` | `[NEXT]` | `[PLANNED]` | `[EXPLORATORY]`
@@ -58,7 +58,7 @@ Distilled from real downstream 3D engine integration audits and Bevy/wgpu embedd
 - **`[PLANNED]` Optional Tier-1 `fret-bevy` Bridge Crate & Adjacent `wgpu` Compatibility Policy**
   - Place the Bevy bridge in a separate repository or standalone workspace. Share Bevy's
     device, queue, and HDR/MSAA targets without readback, and bridge asset reload and reflection.
-  - Publish a post-1.0 compatibility matrix for adjacent `wgpu` versions that makes explicit
+  - Publish a compatibility matrix for adjacent `wgpu` versions that makes explicit
     which pairings share an actual device and queue.
 
 ---
@@ -81,7 +81,7 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
   - Exercise titlebar drag, tear-out and dock-back at 100%, 125%, 150%, and 200% where available
     on macOS, Windows, and Wayland. Check the IME candidate rect, focus, and first frame after
     each move, plus persistent workspace migration. Plan 12 owns Wayland popup fallback.
-- **`[PLANNED]` Post-1.0 · Keyed Table Scroll Anchors**
+- **`[PLANNED]` Keyed Table Scroll Anchors**
   - Add an explicit `TableRowKey` anchor policy to `fret-table` that preserves the first visible
     row and its intra-row offset across prepend, sort, and grouping changes. Define and test a
     deterministic fallback when that key disappears.
@@ -106,18 +106,16 @@ Addressing the real-world "last 10%" runtime gaps highlighted by Unity UI Toolki
   - Compare small Windows 100% DPI glyphs against DirectWrite/ClearType on light, dark, and
     translucent surfaces before adjusting grayscale gamma or contrast.
   - Track upstream `parley` vertical-writing (`writing-mode: vertical-rl`) support for CJK diegetic banners and visual-novel layouts without forking text shaping.
-- **`[PLANNED]` Post-1.0 · Controller and Click-Through HUD Recipes**
-  - Ship controller focus highlight, click-through, tooltip, and drag-and-drop recipes for
-    HUD inventory slots and hotbars. Provide a ready-to-wire alpha-threshold helper and verify
-    transparent edges pass rays to the 3D scene.
-- **`[PLANNED]` Post-1.0 · Resource Producers and Incremental Asset Bundles**
+- **`[PLANNED]` Controller and Click-Through HUD Recipes**
+  - Owned by [Plan 14](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md) (`14a`/`14b`): ship copyable wireframe recipes (`Hotbar`, `RadialWheel`, `DialogBox`, `QuestTracker`, `InventoryGrid`) plus an alpha-threshold click-through helper verifying transparent edges pass rays to the 3D scene.
+- **`[PLANNED]` Resource Producers and Incremental Asset Bundles**
   - Supply example producers for `asset://` compressed textures, `rt://` or `scene://` resolved
     render targets, `ninepatch://`, and optional async banners. Build verifiable incremental
     LiveOps distribution for `.fret`, Fluent messages, and sprite atlases on the hashed manifest.
 - **`[PLANNED]` Declarative Inline Sprite Authoring**
   - Expose `.fret` authoring for existing Parley inline boxes, for example gamepad icons in
     wrapped mixed CJK/Latin text.
-- **`[PLANNED]` Post-1.0 · Mobile Keyboard Occlusion and Rotation**
+- **`[PLANNED]` Mobile Keyboard Occlusion and Rotation**
   - Provide a mobile host recipe that injects keyboard occlusion in the surface coordinate
     mapping. Test keyboard show/hide and rotation during IME preedit, including reflow and
     scrolling the focused editor into view.
@@ -138,7 +136,7 @@ Expanding visual expressiveness while preserving zero shader permutation explosi
 - **`[PLANNED]` Vector Backend Evolution (`vello_gpu` Sparse Strips / `vello_cpu` / `velato`)**
   - Measure the existing sparse-strip `vello_gpu` path across devices. Evaluate `vello_cpu` for
     deterministic software CI, `velato` for Lottie playback, and `glifo` for glyph extraction.
-- **`[PLANNED]` Post-1.0 · Offscreen VRAM and Tile Bandwidth**
+- **`[PLANNED]` Offscreen VRAM and Tile Bandwidth**
   - Extend `FrameStats` with backdrop copy bytes, peak offscreen attachment bytes, and filter
     pass counts. Compare inline draws, external textures, and backdrop glass on Apple Silicon
     and a mobile tile-based deferred renderer (TBDR). Use the comparison to set budgets and
@@ -157,23 +155,18 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
     DevTools supports F12 picking, pseudo-state preview, and writable public Store edits.
     The App, Studio, and Icons registries support embedded import, filesystem overlay, and
     direct source copy. [Editor support](../editors/README.md) · [Registry guide](../registries/README.md)
-- **`[IN PROGRESS]` Local Authoring Loop**
-  - [Plan 11](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md) owns `fret-lsp`, shared
-    CLI/MCP diagnostics and preview, transactional source writeback, and open `fret add` for
-    third-party installation. Follow the [execution index](plans/README.md#active-sub-tracks)
-    for sub-track status.
-- **`[PLANNED]` Post-1.0 · Offscreen Driver and Layout Diagnostics (`fret drive` / `.fret-test`)**
+- **`[DONE]` Local Authoring Loop**
+  - Completed in [Plan 11](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md): `fret-lsp`, shared CLI/MCP diagnostics and preview, transactional source writeback, and open `fret add`.
+- **`[PLANNED]` Offscreen Driver and Layout Diagnostics (`fret drive` / `.fret-test`)**
   - Single CLI and scriptable scenario interface over `kits/fret-test` with zero runtime overhead in core.
   - Structured input-routing telemetry (`blockedBy`, `moved_target`, `clipped_target`) and motion settlement reports (`settled`, `reasons`).
   - Extend preview diagnostics to scriptable scenarios and deterministic work-count budgets
     for layout, text shaping, and atlas rasterization.
-- **`[PLANNED]` Post-1.0 · Interactive Preview and DevTools Integration**
-  - Reuse CLI preview in editor side panes and a zero-install WebGPU playground. Add a DevTools
-    preview-only data layer for long strings, RTL, and error states. Route any inspector source
-    writeback through the Plan 11 patch transaction.
+- **`[PLANNED]` Interactive Catalog, Browser Playground, Theme DX & Transactional `fret upgrade`**
+  - Owned by [Plan 14](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md) (`14a`/`14b`/`14d`): single-source standalone `.fret` stories powering native Gallery, WebGPU/Canvas2D Browser Playground, `fret theme init`, `fret tokens check`, `fret skin check --suite l1-l2`, and `fret diff`/`fret upgrade`.
   - Expand the reproducible cross-framework benchmark matrix to include `egui` with and without
     AccessKit and `bevy_ui`.
-- **`[PLANNED]` Post-1.0 · Optional Named Action Payload Schemas**
+- **`[PLANNED]` Optional Named Action Payload Schemas**
   - Let applications declare a static payload schema for named `Action`s. Use the manifest to
     validate statically known `arg` shapes and generate typed decoders while retaining the
     `UiValue` ABI. Keep dynamic payload validation at the host boundary.
@@ -186,7 +179,7 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
   - Complete human line-by-line audit across all core crates (zero `unsafe`) and retire legacy crate naming on crates.io.
 - **`[PLANNED]` Grammar, ABI & Core API Freeze**
   - Stabilize `.fret` KDL v2 syntax, `DrawList` POD ABI, and core crate APIs for long-term compatibility.
-- **`[PLANNED]` Post-1.0 · Public Downstream Trial and Upgrade Receipt**
+- **`[PLANNED]` Public Downstream Trial and Upgrade Receipt**
   - Work with a volunteer public downstream project and a generic host. Publish a reproducible
     account of first integration, first asset hot reload, and one version upgrade, including
     what failed and what changed.

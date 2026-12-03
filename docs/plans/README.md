@@ -22,6 +22,7 @@ flowchart TD
   P10 --> P12["12 State-Machine Hardening, Stateful Oracle Fuzzing & Cookbook<br/>(Parallel alongside 11)"]
   P11 --> P13["13 Kernel Projection & Presence, fret-base Exemplar & 6-Family Audits<br/>(Gate 13a -> 13b -> 6 Parallel Family Tracks)"]
   P12 --> P13
+  P13 --> P14["14 Component Library Expansion, Vertical Studio Suites, Catalog & Skin DX<br/>(14a -> Parallel 14b | 14c | 14d)"]
 ```
 
 ## Plan Index (By Priority)
@@ -41,6 +42,7 @@ flowchart TD
 | **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | Done | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013, ADR-0016 |
 | **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Done | ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
 | **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | In Progress | ADR-0002, ADR-0003, ADR-0006, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014 |
+| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| `14d`) | Ready | ADR-0001, ADR-0004, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0016, ADR-0017 |
 
 ### Active sub-tracks
 
@@ -49,6 +51,7 @@ flowchart TD
 - **Plan 12 (Done).** `12a` Kernel, GPU, and host hardening plus the cookbook (Done) → `12b` Stateful
   oracle fuzzer and dual-tier goldens (Done).
 - **Plan 13 (In Progress).** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (In Progress) → `13b` `fret-base` canonical exemplar & public authoring seam → `13c` 6 parallel family reference audits & official skin convergence.
+- **Plan 14 (Ready).** `14a` Studio pillars hardening, quick-win registry additions, HUD recipes & single-source gallery → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground & transactional `fret diff`/`fret upgrade`).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 
