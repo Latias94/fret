@@ -34,9 +34,10 @@ Before freezing the `.fret` grammar, audit high-frequency CSS/UI enum spellings 
    - Deterministic, comment-preserving KDL v2 formatter for `.fret` files (`--check` mode for CI), eliminating style churn in human and AI edits.
 5. **On-Demand Symbol Lookup (`fret docs <symbol>`)**:
    - Queries the live compiler schema (`PropSpec`, `CustomTagSpec`, parts, ports, projections, enum values, built-in expressions, and standard tokens) and prints compact, machine-friendly definitions for any tag, property, expression op, or registry template.
-6. **Zero-Rebuild `fret-bindgen` (`write_if_changed` & Typed Projection Helpers)**:
+6. **Zero-Rebuild `fret-bindgen` (`write_if_changed` & Modular `ModuleAction` Discipline)**:
    - Add content-identical skip-write (`Generated::write_if_changed(path) -> io::Result<bool>`) in `kits/fret-bindgen` and use it in `fret bindgen --out` so style/layout/animation-only `.fret` edits NEVER touch the generated `.rs` `mtime` or trigger spurious `cargo` rebuilds (preserving 0ms hot-reload!).
-   - Extend `fret-bindgen` beyond `PathKey<T>` + `pub enum Action` (`Actions::decode`) with a zero-overhead typed single-source-of-truth projection helper (plus a `build.rs` recipe and CI test asserting style-only `.fret` edits preserve output `mtime`).
+   - Extend `fret-bindgen` beyond `PathKey<T>` + exhaustive `pub enum Action` (`Actions::decode` — intentionally WITHOUT `#[non_exhaustive]` on project-local generated enums so Rust `match` catches added/removed `.fret` actions at compile time!) with a zero-overhead typed single-source-of-truth projection helper and a `build.rs` + CLI sync recipe.
+   - Codify **modular per-feature `ModuleAction` discipline** in `fret-bindgen` docs and `llms.txt`: generate scoped action enums per `.fret` feature module via `--entry` and keep low-level interaction noise (hover, popup open state, edit drafts) inside `fret-base` instead of flooding a giant flat host enum.
 
 ## 3. Dual-Track Offscreen Verification (`fret preview --check`) (`kits/fret-cli`, `fret-cpu`, `fret-test`)
 - Single CLI command compiling & mounting any `.fret` entry (with optional `--theme light|dark|high-contrast`, `--size WxH`, `--scale 2`, `--rtl`, `--pseudo-l10n`, `--data mock.json`, `--backend cpu|gpu`, `--out preview.png`):
