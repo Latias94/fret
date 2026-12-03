@@ -62,12 +62,15 @@ Before freezing the `.fret` grammar, audit high-frequency CSS/UI enum spellings 
   - Built-in official registries (`@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`, future `@fret-ui/hud`), AND
   - Any third-party community or private registry (local path, Git repository, or HTTPS manifest URL) with explicit source-copy mode (shadcn-style direct ownership) or package-import mode (`@org/pkg/...`) plus transitive dependency resolution and checksum/sandbox verification.
 
-## 6. CI-Pinned `llms.txt`, Agent Skill & Optional `fret-mcp` Bridge
-- **`llms.txt` (repo root, `< 300` lines)** & reusable **Fret Agent Skill (`docs/ai/fret-skill.md`)**:
-  - High-density KDL v2 & Fret pitfall card + exact canonical syntax + 3 minimal runnable starter templates (Game HUD, Studio Inspector Panel, App Settings Form).
+## 6. Transactional `fret patch --sandbox`, CI-Pinned `llms.txt`, `SKILL.md`/`AGENTS.md` Kit & Ultra-Thin Local `fret mcp`
+- **Transactional Sandbox Patch Loop (`fret patch --sandbox` / `--commit`)**:
+  - Overcomes the empirical low-resource DSL blind-generation cliff (`DSL-Bench` ~11.6% semantic pass rate on raw low-resource DSLs) by exposing Fret's existing sandboxed `PatchOp` engine as a deterministic CLI pipeline: accept typed JSON `PatchOp`s, apply them transactionally to an in-memory `.fret` blueprint, emit the layout-geometry + semantic-tree JSON diff plus anomaly/a11y checks (and optional `fret-cpu` PNG), and on `--commit` deterministically serialize back to canonical formatted KDL v2 (or roll back atomically on failure).
+- **Explicit Agent Routing (`SKILL.md` + `AGENTS.md` Templates) & CI-Pinned `llms.txt`**:
+  - Ship repo-root `llms.txt` (`< 300` lines) paired with drop-in **`SKILL.md` & `AGENTS.md` routing templates** (`docs/ai/fret-skill.md`, `docs/ai/AGENTS-snippet.md`) for Claude Code, Codex CLI, Cursor, and Gemini CLI so agents explicitly route to `llms.txt` + CLI tools rather than letting `llms.txt` sit unread.
+  - Include a high-density KDL v2 & Fret pitfall card + exact canonical syntax + O(1) cross-level styling patterns + 3 minimal runnable starter templates (Game HUD, Studio Inspector Panel, App Settings Form).
   - **Zero-Drift CI Enforcement**: automated tests in `kits/fret-cli/tests/` extract and run `fret check --deny-warnings` + `fret preview --check` on EVERY fenced `.fret` template in `llms.txt`, and verify the embedded enum/property reference matches `fret check --schema-json` (CI fails immediately if compiler and `llms.txt` diverge!).
-- **Thin `fret mcp` Subcommand (Stdio MCP Server)**:
-  - Thin JSON-RPC wrapper over the exact same internal functions powering `fret check --format=compact`, `fret docs`, `fret preview --check`, and `fret add` — zero duplicate logic.
+- **Ultra-Thin, Security-Hardened Local `fret mcp` Bridge**:
+  - Keep local high-frequency agent inner loops on **CLI + progressive-disclosure `SKILL.md`** (fast, low-token), and expose an ultra-thin stdio/local (`127.0.0.1`) `fret mcp` server with strictly **5 core primitives** (`check`, `docs`, `patch_sandbox`, `preview_check`, `add`) sharing the exact same internal functions — enforcing a strict canonical workspace path allowlist (blocking path traversal / arbitrary file writes) and an atomic rollback stack.
 
 ## 7. Sharp External Positioning (`README.md`, `docs/why-fret.md`) — Done
 - Lead with Fret's sharpest uncontested wedge: **Pure-Rust, hostless Game HUD & 3D/GPU Studio UI engine** (showcasing `Phantom // Rift` 11–19 µs 0-alloc 3D-interleaved HUD and `@fret-ui/studio` + `editor` 4.3 ms p95 120Hz workbench with live `fret-dock`/`fret-inspector`/`fret-canvas`).
@@ -75,9 +78,10 @@ Before freezing the `.fret` grammar, audit high-frequency CSS/UI enum spellings 
 - Include an explicit, honest **"When to pick something else"** section in `docs/why-fret.md` (ad-hoc debug panels -> `egui`; web-ecosystem SaaS apps -> existing web/desktop stacks; pure-Rust single-language refactoring -> pure-Rust code-driven UI) so engine teams immediately see Fret's exact sweet spot and trade-offs.
 
 ## Mandatory Acceptance Criteria
-- `fret check --format=compact`, `fret check --fix`, `fret fmt --check`, `fret docs <symbol>`, and `fret preview --check --backend cpu` all have deterministic integration tests in `kits/fret-cli/tests/`.
+- `fret check --format=compact`, `fret check --fix`, `fret fmt --check`, `fret docs <symbol>`, `fret patch --sandbox` (with `--commit` and rollback), and `fret preview --check --backend cpu` all have deterministic integration tests in `kits/fret-cli/tests/`.
+- `fret mcp` enforces strict workspace root allowlisting (rejecting path traversal) and exposes strictly the 5 thin core primitives with zero duplicated logic.
 - `fret-bindgen` `write_if_changed` + `fret bindgen --out` have a deterministic test proving style/layout-only `.fret` edits do not rewrite the output `.rs` file or touch its `mtime`.
-- `llms.txt` is `< 300` lines (including the canonical O(1) cross-level styling patterns) and CI verifies all its embedded `.fret` snippets + schema tables pass zero-warning checks and anomaly-free offscreen preview.
+- `llms.txt` is `< 300` lines (including the canonical O(1) cross-level styling patterns), paired with `docs/ai/fret-skill.md`, and CI verifies all its embedded `.fret` snippets + schema tables pass zero-warning checks and anomaly-free offscreen preview.
 - `fret-lsp` has deterministic in-process LSP protocol tests (diagnostics, quick-fix code actions, completion, hover, go-to-definition, references, rename, formatting) and passes `tools/check_boundaries.py`.
 - `fret add` supports both built-in `@fret-ui/*` and an external local/custom test registry manifest with transitive dependencies.
 - All 4 mandatory workspace checks + `kits` + `fuzz` + `wasm32` + packaging smoke pass 100%.

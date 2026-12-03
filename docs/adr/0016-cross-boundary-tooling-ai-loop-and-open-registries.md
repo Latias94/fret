@@ -23,11 +23,13 @@ Separating declarative `.fret` (KDL v2) assets from Rust host logic is structura
 - `--format=compact` emits token-lean zero-ANSI single-line diagnostics (`path:line:col [CODE] message | fix: ...`) and `--format=json` emits machine-applicable span edits. `--fix` applies **only** 100% unambiguous mechanical fixes (e.g. KDL v1 bare `true`/`false`/`null` -> `#true`/`#false`/`#null`, unquoted hex colors, single edit-distance-1 enum typos).
 - `kits/fret-lsp` remains strictly hostless (zero `wgpu`/`winit`/`accesskit`), exposing diagnostics, quick-fix code actions, completion, hover, go-to-definition, references, rename, and formatting.
 
-### 3. Dual-Track Offscreen Verification (`fret preview --check`) & CI-Pinned `llms.txt`
-- `fret preview --check` pairs two complementary verification channels in one deterministic headless command:
+### 3. Transactional `PatchOp` Sandbox, Dual-Track `fret preview --check`, Routed `llms.txt` & Ultra-Thin `fret mcp`
+- **Transactional `fret patch --sandbox` / `--commit`**: Because LLMs struggle with zero-shot low-resource DSL syntax, agents can submit typed JSON `PatchOp` batches into an in-memory `.fret` sandbox, inspect structured layout/semantic-tree diffs and offscreen captures, and either roll back atomically or `--commit` deterministic formatted KDL v2 back to source.
+- **`fret preview --check`** pairs two complementary verification channels in one deterministic headless command:
   1. **Structured text report** (microscopic precision): `fret check`, `FretTester::check_layout_anomalies()`, and `check_a11y_invariants()`.
   2. **Deterministic offscreen PNG** (macroscopic visual inspection): rasterized via `fret-cpu` by default (zero GPU dependency in CI or remote sandboxes) with optional `--backend gpu`.
-- Repo-root `llms.txt` (`< 300` lines) and `docs/ai/fret-skill.md` are **CI-pinned**: automated tests extract every fenced `.fret` starter template from `llms.txt`, run `fret check --deny-warnings` + `fret preview --check`, and verify schema tables against live compiler metadata so AI guidance can never drift from compiler reality.
+- **Explicit routing & CI-pinned `llms.txt`**: Repo-root `llms.txt` (`< 300` lines) ships alongside drop-in `SKILL.md` / `AGENTS.md` routing templates so agents discover it reliably; automated CI tests extract every fenced `.fret` starter template from `llms.txt`, run `fret check --deny-warnings` + `fret preview --check`, and verify schema tables against live compiler metadata.
+- **CLI-first inner loop + ultra-thin local `fret mcp`**: High-frequency local editing stays on CLI + progressive-disclosure skills; `fret mcp` exposes strictly 5 thin core primitives (`check`, `docs`, `patch_sandbox`, `preview_check`, `add`) with strict workspace path allowlisting and atomic rollback.
 
 ### 4. Open, Vendor-Neutral `fret add` Registry Protocol
 - `fret add` resolves components from a vendor-neutral manifest format supporting both official built-in registries (`@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`) and third-party local, Git, or HTTPS registries, in either source-copy mode (direct project ownership) or package-import mode, with transitive dependency resolution and sandbox/checksum validation.
