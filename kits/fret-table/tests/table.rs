@@ -32,6 +32,86 @@ fn a_resized_row_above_the_view_preserves_its_start_anchor() {
 }
 
 #[test]
+fn reading_anchor_survives_prepend_sort_and_filtering_a_variable_row() {
+    let mut table = Table::default();
+    assert!(table.set_row_height(20.0));
+    let dataset = |keys: &[&str]| {
+        keys.iter()
+            .map(|&key| record(key, &[("name", text(key))]))
+            .collect()
+    };
+    table.set_rows(dataset(&["b", "d", "e", "f", "g"])).unwrap();
+    assert!(table.resize_row("d", Some(32.0)));
+    let request = WindowRequest {
+        viewport: [100.0, 15.0],
+        scroll: [0.0, 26.0],
+        ..Default::default()
+    };
+    let initial = table.window(request);
+    assert_eq!(initial.rows[0].row.key, TableRowKey::Data("d".into()));
+    assert_eq!(initial.rows[0].y, -6.0);
+    table
+        .set_rows(dataset(&["c", "b", "d", "e", "f", "g"]))
+        .unwrap();
+    let prepended = table.window(WindowRequest {
+        scroll: initial.scroll,
+        ..request
+    });
+    assert_eq!(prepended.scroll[1], 46.0);
+    table.set_sort(vec![SortColumn {
+        column: "name".into(),
+        direction: SortDirection::Descending,
+    }]);
+    let _ = table.row_order();
+    let sorted = table.window(WindowRequest {
+        scroll: prepended.scroll,
+        ..request
+    });
+    assert_eq!(sorted.scroll[1], 66.0);
+    assert_eq!(sorted.rows[0].row.key, TableRowKey::Data("d".into()));
+    table.set_filters(vec![Filter::Contains {
+        column: "name".into(),
+        text: "c".into(),
+    }]);
+    let filtered = table.window(WindowRequest {
+        scroll: sorted.scroll,
+        ..request
+    });
+    assert_eq!(filtered.rows[0].row.key, TableRowKey::Data("c".into()));
+    assert_eq!(filtered.scroll[1], 5.0);
+}
+
+#[test]
+fn expansion_overrides_survive_filtering_but_not_removal_and_reinsertion() {
+    let mut table = Table::default();
+    let records = || {
+        let parent = record("parent", &[("group", text("set"))]);
+        let mut child = Row::new("child");
+        child.parent = Some("parent".into());
+        vec![parent, child]
+    };
+    table.set_rows(records()).unwrap();
+    table.set_group_by(Some("group".into()));
+    assert!(table.set_expanded(group("set"), false));
+    assert!(table.set_expanded(TableRowKey::Data("parent".into()), true));
+    table.set_filters(vec![Filter::Contains {
+        column: "group".into(),
+        text: "hidden".into(),
+    }]);
+    table.set_rows(records()).unwrap();
+    assert!(table.row_order().is_empty());
+    table.set_filters(Vec::new());
+    assert!(!table.row_order()[0].expanded);
+    assert!(table.set_expanded(group("set"), true));
+    assert!(table.row_order()[1].expanded);
+    assert!(table.set_expanded(group("set"), false));
+    table.set_rows(Vec::new()).unwrap();
+    table.set_rows(records()).unwrap();
+    assert!(table.row_order()[0].expanded);
+    assert!(!table.row_order()[1].expanded);
+}
+
+#[test]
 fn column_state_round_trips_without_replacing_application_bounds() {
     let mut table =
         Table::new(["a", "b", "c"].map(|key| ColumnDef::new(key, 40.0)).into()).unwrap();

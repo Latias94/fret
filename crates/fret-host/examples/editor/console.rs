@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, iter::successors, ops::Range, sync::Arc};
 
-use fret_base::{BandInsert, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
+use fret_base::{BandInsert, ReadingAnchor, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
+use fret_core::behaviors::Interaction;
 use fret_core::layout::{Length, OverflowAnchor, Position};
 use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PathId, UiTree, UiValue};
 use fret_data::{
@@ -56,6 +57,7 @@ impl Console {
             axis,
             pool: VirtualRowPool::new(module, template, ROW_CAPACITY, ROW_FIELDS),
             window: 0..0,
+            pinned: Vec::new(),
             canvas: None,
             native_offset: 0.0,
             viewport_height: 0.0,
@@ -110,9 +112,10 @@ impl Console {
                     BandInsert::Uniform(1)
                 })
                 .expect("valid log row geometry");
-        } else if self.view.visible_raw != old_visible_raw {
-            // A collapsed row kept its key and gained another occurrence.
-            self.rows.dirty |= self.rows.window.end == self.view.entries.len();
+        } else if self.view.visible_raw != old_visible_raw
+            && let Some(row) = self.view.entries.last()
+        {
+            self.rows.dirty |= self.rows.pool.row_mount(&row.first).is_some();
         }
         if follow {
             self.latest();
@@ -146,7 +149,9 @@ impl Console {
     }
 
     pub fn sync(&mut self, ui: &mut HostedSurface) -> Result<()> {
-        self.rows.read_native_offset(&ui.tree);
+        if self.rows.pinned.is_empty() {
+            self.rows.read_native_offset(&ui.tree);
+        }
         let row_height = self.paths.row_height(&ui.store);
         let filter = self.paths.filter(&ui.store);
         if filter != self.filter {
@@ -202,17 +207,12 @@ pub(super) struct ConsoleRows {
     pub pool: VirtualRowPool<usize>,
     pub offset: f64,
     pub window: Range<usize>,
+    pinned: Vec<usize>,
     canvas: Option<NodeId>,
     native_offset: f32,
     viewport_height: f64,
     row_height: f64,
     dirty: bool,
-}
-
-#[derive(Clone, Copy)]
-enum ReadingAnchor {
-    End,
-    Entry { key: usize, within: f64 },
 }
 
 impl ConsoleRows {
@@ -224,29 +224,47 @@ impl ConsoleRows {
         self.offset >= self.limit()
     }
 
-    fn anchor(&self, entries: &[LogRow]) -> ReadingAnchor {
-        if self.at_end() {
-            return ReadingAnchor::End;
-        }
+    fn anchor(&self, entries: &[LogRow]) -> Option<ReadingAnchor<usize>> {
         let band = self.axis.lookup(self.offset);
-        ReadingAnchor::Entry {
-            key: entries[band].first,
-            within: self.offset - self.axis.prefix(band),
-        }
+        Some(ReadingAnchor::capture(
+            &self.axis,
+            self.offset,
+            self.viewport_height,
+            ScrollAnchor::End,
+            band,
+            entries.get(band)?.first,
+        ))
     }
 
-    fn replace_axis(&mut self, view: &LogView, variable: bool, anchor: ReadingAnchor) {
+    fn replace_axis(
+        &mut self,
+        view: &LogView,
+        variable: bool,
+        anchor: Option<ReadingAnchor<usize>>,
+    ) {
         self.axis = view.axis(self.row_height, variable);
-        self.offset = match anchor {
-            ReadingAnchor::End => self.limit(),
-            ReadingAnchor::Entry { key, within } => {
-                let band = view.entries.partition_point(|row| row.end() <= key);
-                let band = band.min(view.entries.len().saturating_sub(1));
-                let start = self.axis.prefix(band);
-                let height = self.axis.prefix(band + 1) - start;
-                (start + within.clamp(0.0, (height - 1.0).max(0.0))).min(self.limit())
-            }
-        };
+        self.offset = anchor.map_or_else(
+            || self.limit(),
+            |anchor| {
+                let band = view.entries.partition_point(|row| row.end() <= anchor.key);
+                let resolved = match (
+                    band.checked_sub(1)
+                        .and_then(|index| view.entries.get(index)),
+                    view.entries.get(band),
+                ) {
+                    (Some(previous), Some(next))
+                        if anchor.key.saturating_sub(previous.end().saturating_sub(1))
+                            < next.first.saturating_sub(anchor.key) =>
+                    {
+                        Some(band - 1)
+                    }
+                    (_, Some(_)) => Some(band),
+                    (Some(_), None) => Some(band - 1),
+                    _ => None,
+                };
+                anchor.restore(&self.axis, self.viewport_height, resolved)
+            },
+        );
         self.dirty = true;
     }
 
@@ -293,7 +311,11 @@ impl ConsoleRows {
         let frame = self
             .axis
             .begin_frame(self.offset, self.viewport_height, ScrollAnchor::End);
-        let plan = self.axis.plan(&frame, 3, &[], &[]);
+        let pins = self.selection_pins(ui, entries);
+        let plan = self
+            .axis
+            .plan_budgeted(&frame, 3, &[], &pins, ROW_CAPACITY)
+            .map_err(|required| format!("Log viewport requires {required} row slots"))?;
         self.offset = plan.scroll_offset;
 
         let extent = Length::Px(self.axis.total_size() as f32);
@@ -330,15 +352,23 @@ impl ConsoleRows {
         // The native scroll limit may still describe the previous layout after an extent change.
         let adjustment = f64::from(self.native_offset) - self.offset;
 
-        let projected = &entries[plan.window.clone()];
-        if self.dirty || self.window != plan.window {
-            self.bind_rows(ui, canvas, projected, variable)?;
+        let mut bands: Vec<_> = plan.indices().collect();
+        bands.sort_unstable();
+        if self.dirty || self.window != plan.window || self.pinned != plan.pinned_indices {
+            self.bind_rows(
+                ui,
+                canvas,
+                bands.iter().map(|&band| &entries[band]),
+                variable,
+            )?;
             self.window = plan.window;
+            self.pinned = plan.pinned_indices;
             self.dirty = false;
         } else {
             self.pool.flush(&mut ui.tree, &mut ui.store)?;
         }
-        for (band, row) in self.window.clone().zip(projected) {
+        for band in bands {
+            let row = &entries[band];
             let mount = self
                 .pool
                 .row_mount(&row.first)
@@ -366,33 +396,60 @@ impl ConsoleRows {
         Ok(())
     }
 
-    fn bind_rows(
+    fn selection_pins(&self, ui: &HostedSurface, entries: &[LogRow]) -> Vec<usize> {
+        let tree = &ui.tree;
+        let Some(canvas) = self.canvas.filter(|_| tree.window_has_focus(ui.root)) else {
+            return Vec::new();
+        };
+        let captured = tree.eligible_pointer_captures().filter_map(|capture| {
+            tree.is_text_selectable(capture.target)
+                .then_some(capture.target)
+        });
+        let focused = tree.focused_seats().filter_map(|(seat, node)| {
+            (tree.is_text_selectable(node)
+                && tree.can_interact_for_seat(ui.root, seat, node, Interaction::Read)
+                && tree
+                    .text_edit(node)
+                    .is_some_and(|edit| !edit.selection().is_empty()))
+            .then_some(node)
+        });
+        let roots: Vec<_> = captured
+            .chain(focused)
+            .filter_map(|node| {
+                successors(Some(node), |&node| tree.parent(node))
+                    .find(|&node| tree.parent(node) == Some(canvas))
+            })
+            .collect();
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        self.pool
+            .slots()
+            .filter_map(|(key, mount)| Some((*key?, mount.root())))
+            .filter(|(_, root)| roots.contains(root))
+            .filter_map(|(key, _)| entries.binary_search_by_key(&key, |row| row.first).ok())
+            .collect()
+    }
+
+    fn bind_rows<'row>(
         &mut self,
         ui: &mut HostedSurface,
         canvas: NodeId,
-        rows: &[LogRow],
+        rows: impl Iterator<Item = &'row LogRow>,
         variable: bool,
     ) -> Result<()> {
-        let values: Vec<_> = rows.iter().map(|row| row.values(variable)).collect();
+        let values: Vec<_> = rows.map(|row| (row.first, row.values(variable))).collect();
         self.pool.reconcile(
             &mut ui.tree,
             &mut ui.store,
             canvas,
-            rows.iter()
-                .zip(&values)
-                .map(|(row, values)| (row.first, values.as_slice())),
+            values.iter().map(|(key, values)| (*key, values.as_slice())),
         )?;
         // A surviving row keeps its local state when collapse or row detail changes.
-        for (row, values) in rows.iter().zip(values) {
-            let token = self
-                .pool
-                .slot_token(&row.first)
-                .ok_or("visible log row token")?;
+        for (key, values) in values {
+            let token = self.pool.slot_token(&key).ok_or("visible log row token")?;
             for (field, value) in ROW_FIELDS.into_iter().zip(values) {
-                let path = self
-                    .pool
-                    .row_path(&row.first, field)
-                    .ok_or("log row field")?;
+                let path = self.pool.row_path(&key, field).ok_or("log row field")?;
                 if ui.store.get(path) != Some(&value) {
                     let _ = self.pool.set_guarded(&mut ui.store, token, path, value);
                 }
@@ -814,7 +871,11 @@ mod tests {
         fixture.sync()?;
         assert!(matches!(
             fixture.console.rows.anchor(&fixture.console.view.entries),
-            ReadingAnchor::Entry { key: 7, within } if within == 3.5,
+            Some(ReadingAnchor {
+                key: 7,
+                within_row_offset: 3.5,
+                ..
+            }),
         ));
         assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(2));
 
@@ -871,6 +932,94 @@ mod tests {
         let tester = FretTester::new(tree, store, root, (640.0, 120.0));
         let anomalies = tester.check_layout_anomalies();
         assert!(anomalies.is_empty(), "{anomalies:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn log_pins_selected_text_until_focus_leaves_the_row() -> Result<()> {
+        let mut fixture = Fixture::new(48)?;
+        let rows = &fixture.console.rows;
+        let band = rows.axis.lookup(rows.offset);
+        let key = fixture.console.view.entries[band].first;
+        let root = rows.pool.row_mount(&key).unwrap().root();
+        let message = fixture.ui.tree.find_by_key(root, "message").unwrap();
+        assert!(fixture.ui.tree.set_focus_in(fixture.ui.root, message));
+        assert!(fixture.ui.tree.set_text_selection_utf16(message, [0, 3]));
+        let selected = fixture
+            .ui
+            .tree
+            .copy_selection(fixture.ui.root)
+            .unwrap()
+            .to_owned();
+        assert!(fixture.wheel(PointerPhase::Wheel([0.0, -10_000.0], Default::default())));
+        fixture.sync()?;
+        assert!(!fixture.console.rows.window.contains(&band));
+        assert_eq!(
+            fixture.console.rows.pool.row_mount(&key).unwrap().root(),
+            root
+        );
+        assert_eq!(
+            fixture.ui.tree.copy_selection(fixture.ui.root),
+            Some(selected.as_str())
+        );
+
+        fixture.ui.tree.set_focus(None);
+        fixture.sync()?;
+        let rows = &fixture.console.rows;
+        assert!(
+            rows.pool.row_mount(&key).is_none(),
+            "band {band}, window {:?}, pins {:?}, focus {:?}",
+            rows.window,
+            rows.pinned,
+            fixture.ui.tree.focused()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_log_refreshes_a_selected_offscreen_tail_row() -> Result<()> {
+        let mut fixture = Fixture::new(50)?;
+        assert!(
+            fixture
+                .ui
+                .store
+                .set(fixture.console.paths.collapse, true.into())
+        );
+        fixture.sync()?;
+        let band = fixture.console.view.entries.len() - 1;
+        let tail = fixture.console.view.entries[band].first;
+        let repeats = fixture.console.view.entries[band].repeats;
+        let node = fixture.console.rows.pool.row_mount(&tail).unwrap().root();
+        let message = fixture.ui.tree.find_by_key(node, "message").unwrap();
+        assert!(fixture.ui.tree.set_focus_in(fixture.ui.root, message));
+        assert!(fixture.ui.tree.set_text_selection_utf16(message, [0, 3]));
+        fixture.sync()?;
+        let _ = fixture
+            .ui
+            .tree
+            .set_scroll_offset(fixture.console.rows.panel, [0.0, 0.0]);
+        fixture.console.rows.offset = 0.0;
+        fixture.console.rows.native_offset = 0.0;
+        fixture.sync()?;
+        assert!(
+            !fixture.console.rows.window.contains(&band),
+            "band {band} window {:?} offset {} limit {}",
+            fixture.console.rows.window,
+            fixture.console.rows.offset,
+            fixture.console.rows.limit()
+        );
+        assert!(fixture.console.rows.pinned.contains(&band));
+        fixture.console.append(&mut fixture.ui);
+        fixture.sync()?;
+        assert_eq!(
+            fixture.console.rows.pool.row_mount(&tail).unwrap().root(),
+            node
+        );
+        let badge = fixture.ui.tree.find_by_key(node, "repeats").unwrap();
+        assert!(
+            matches!(fixture.ui.tree.kind(badge), Some(NodeKind::Text(text)) if text.as_str() == format!("×{}", repeats + 1))
+        );
+        assert_eq!(fixture.ui.tree.copy_selection(fixture.ui.root), Some("Ren"));
         Ok(())
     }
 }

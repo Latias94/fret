@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use fret_base::{ReadingAnchor, SizeModel, VirtualAxis};
 use fret_core::{
     DirtyFlags, InputEvent, InputResponse, Modifiers, NodeId, PointerButton, PointerId, UiTree,
     UiValue,
@@ -8,7 +9,7 @@ use fret_core::{
     paint::{PaintOverlay, PaintOverlayContext},
 };
 use fret_data::DataStore;
-use fret_grid::{Grid, GridItem, GridLayout, GridSection, GridSlot, RowKey};
+use fret_grid::{Cell, Grid, GridItem, GridLayout, GridSection, GridSlot, RowKey};
 use fret_host::session::HostedSurface;
 use fret_render::{BorderWidths, Color, DrawList, QuadPaint, Rect};
 
@@ -60,24 +61,60 @@ impl AssetBrowser {
         );
     }
 
-    fn scroll_anchor(&self) -> Option<(RowKey, f64)> {
-        let plan = self.grid.plan(&[]);
-        plan.tiles.into_iter().find_map(|tile| match tile.slot {
-            GridSlot::Item(key) if tile.cell.row == plan.visible_rows.start => {
-                Some((key, tile.rect.y))
-            }
-            _ => None,
-        })
+    fn row_axis(&self) -> VirtualAxis {
+        VirtualAxis::new(
+            self.grid.row_count(),
+            1,
+            SizeModel::Uniform(tile_height(self.zoom)),
+        )
+        .expect("valid asset row geometry")
     }
 
-    fn restore_anchor(&mut self, anchor: Option<(RowKey, f64)>) {
-        if let Some((key, offset)) = anchor
-            && let Some(cell) = self.grid.cell_of(&key)
-        {
-            self.grid
-                .scroll_to([0.0, cell.row as f64 * tile_height(self.zoom) - offset]);
-            self.scroll_request = Some(self.grid.scroll_offset());
-        }
+    fn scroll_anchor(&self) -> Option<ReadingAnchor<RowKey>> {
+        let axis = self.row_axis();
+        let offset = self.grid.scroll_offset()[1];
+        let band = axis.lookup(offset);
+        let key = self.grid.item_at(Cell::new(band, 0))?.key.clone();
+        Some(ReadingAnchor::capture(
+            &axis,
+            offset,
+            self.viewport[1],
+            self.grid.options().anchors[1],
+            band,
+            key,
+        ))
+    }
+
+    fn restore_anchor(&mut self, anchor: Option<ReadingAnchor<RowKey>>, previous: &[UiValue]) {
+        let Some(anchor) = anchor else { return };
+        let band = self.grid.cell_of(&anchor.key).or_else(|| {
+            let index = previous
+                .iter()
+                .position(|item| asset_key(item) == Some(anchor.key.as_str()))?;
+            let mut before = previous[..index].iter().rev();
+            let mut after = previous[index + 1..].iter();
+            loop {
+                let (next, previous) = (after.next(), before.next());
+                if next.is_none() && previous.is_none() {
+                    return None;
+                }
+                if let Some(cell) = next
+                    .into_iter()
+                    .chain(previous)
+                    .filter_map(asset_key)
+                    .find_map(|key| self.grid.cell_of(key))
+                {
+                    return Some(cell);
+                }
+            }
+        });
+        let offset = anchor.restore(
+            &self.row_axis(),
+            self.viewport[1],
+            band.map(|cell| cell.row),
+        );
+        self.grid.scroll_to([0.0, offset]);
+        self.scroll_request = Some(self.grid.scroll_offset());
     }
 
     pub fn zoom_by(&mut self, steps: i32) -> Result<()> {
@@ -89,7 +126,7 @@ impl AssetBrowser {
             let anchor = self.scroll_anchor();
             self.grid.set_layout(layout(zoom))?;
             self.zoom = zoom;
-            self.restore_anchor(anchor);
+            self.restore_anchor(anchor, &[]);
         }
         Ok(())
     }
@@ -105,36 +142,33 @@ impl AssetBrowser {
         let inventory = store
             .find_path("editor.asset_tiles")
             .and_then(|path| store.get(path));
-        if let Some(UiValue::List(rows)) = inventory
-            && self
-                .inventory
-                .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, rows))
-        {
-            self.grid.set_sections(vec![GridSection {
-                category: None,
-                items: rows
-                    .iter()
-                    .filter_map(|row| {
-                        Some(GridItem {
-                            key: row.as_object()?.get("id")?.as_str()?.into(),
-                            value: row.clone(),
-                        })
-                    })
-                    .collect(),
-            }])?;
-            self.inventory = Some(Arc::clone(rows));
-        }
+        let replacement = match inventory {
+            Some(UiValue::List(rows))
+                if self
+                    .inventory
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, rows)) =>
+            {
+                Some(rows)
+            }
+            _ => None,
+        };
         if self.scroll_request.is_none() {
             self.grid
                 .scroll_to(tree.scroll_offset(self.view).map(f64::from));
         }
         let viewport = [bounds.width, bounds.height].map(f64::from);
-        if viewport != self.viewport {
+        if replacement.is_some() || viewport != self.viewport {
             let anchor = self.scroll_anchor();
-            self.grid.set_viewport(viewport)?;
-            self.viewport = viewport;
-            self.restore_anchor(anchor);
+            if viewport != self.viewport {
+                self.grid.set_viewport(viewport)?;
+                self.viewport = viewport;
+            }
+            if let Some(rows) = replacement {
+                self.replace_inventory(rows, anchor)?;
+            } else {
+                self.restore_anchor(anchor, &[]);
+            }
         }
         if let Some(target) = self.scroll_request {
             let _ = tree.set_scroll_offset(self.view, target.map(|value| value as f32));
@@ -182,6 +216,28 @@ impl AssetBrowser {
             })
             .collect();
         set_value(store, "editor.grid_tiles", UiValue::List(tiles));
+        Ok(())
+    }
+
+    fn replace_inventory(
+        &mut self,
+        rows: &Arc<[UiValue]>,
+        anchor: Option<ReadingAnchor<RowKey>>,
+    ) -> Result<()> {
+        self.grid.set_sections(vec![GridSection {
+            category: None,
+            items: rows
+                .iter()
+                .filter_map(|row| {
+                    Some(GridItem {
+                        key: asset_key(row)?.into(),
+                        value: row.clone(),
+                    })
+                })
+                .collect(),
+        }])?;
+        let previous = self.inventory.replace(Arc::clone(rows));
+        self.restore_anchor(anchor, previous.as_deref().unwrap_or_default());
         Ok(())
     }
 
@@ -311,4 +367,37 @@ fn layout(zoom: u32) -> GridLayout {
 
 fn tile_height(zoom: u32) -> f64 {
     (f64::from(zoom) * 0.72).round() + GAP
+}
+
+fn asset_key(row: &UiValue) -> Option<&str> {
+    row.as_object()?.get("id")?.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inventory(keys: impl IntoIterator<Item = usize>) -> Arc<[UiValue]> {
+        keys.into_iter()
+            .map(|key| UiValue::Object(Arc::new([("id".into(), key.to_string().into())].into())))
+            .collect()
+    }
+
+    #[test]
+    fn asset_inventory_keeps_the_reading_key_or_its_nearest_old_neighbor() -> Result<()> {
+        let mut browser = AssetBrowser::new(NodeId::default())?;
+        browser.viewport = [99.0, 100.0];
+        browser.grid.set_viewport(browser.viewport)?;
+        browser.replace_inventory(&inventory(0..20), None)?;
+        let row = tile_height(browser.zoom);
+        browser.grid.scroll_to([0.0, row * 6.0 + 10.0]);
+        let anchor = browser.scroll_anchor();
+        browser.replace_inventory(&inventory([20, 21].into_iter().chain(0..20)), anchor)?;
+        assert_eq!(browser.grid.scroll_offset()[1], row * 8.0 + 10.0);
+
+        let anchor = browser.scroll_anchor();
+        browser.replace_inventory(&inventory([21, 20, 7].into_iter().chain(8..20)), anchor)?;
+        assert_eq!(browser.grid.scroll_offset()[1], row * 2.0 + 10.0);
+        Ok(())
+    }
 }

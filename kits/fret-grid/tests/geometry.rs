@@ -84,7 +84,8 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
         .unwrap();
     assert_eq!(grid.node(&key), Some(stable));
     assert_eq!(tree.focused(), Some(stable));
-    assert_eq!(tree.children(root).len(), 3);
+    assert_eq!(grid.scroll_offset(), [0.0, 60.0]);
+    assert_eq!(tree.children(root).len(), 2);
 
     grid.set_viewport([10.0, 40.0]).unwrap();
     assert_eq!(grid.lanes(), 1);
@@ -182,19 +183,30 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
         let sem = tree.semantic_node(pinned).unwrap();
         assert_eq!(
             (sem.role, sem.position_in_set, sem.size_of_set),
-            (SemanticsRole::Option, Some(20_000_000), None)
+            (SemanticsRole::GridCell, Some(200), None)
         );
+        let row = tree.parent(pinned).unwrap();
+        assert_eq!(tree.parent(row), Some(root));
+        let semantic_row = tree.semantic_node(row).unwrap();
+        assert_eq!(semantic_row.role, SemanticsRole::Row);
+        assert_eq!(semantic_row.position_in_set, Some(100_000));
         let first = grid.node(&plan.tiles[0].slot).unwrap();
         let sem = tree.semantic_node(first).unwrap();
-        assert_eq!(sem.role, SemanticsRole::Option);
+        assert_eq!(sem.role, SemanticsRole::GridCell);
         if scroll == [804.0, 500_015.0] {
-            assert_eq!(sem.position_in_set, Some(10_000_101));
+            assert_eq!(sem.position_in_set, Some(101));
         }
+        assert!(
+            tree.children(root)
+                .iter()
+                .map(|&row| tree.semantic_node(row).unwrap().position_in_set)
+                .is_sorted()
+        );
     }
     let sem = tree.semantic_node(root).unwrap();
     assert_eq!(
         (sem.role, sem.size_of_set),
-        (SemanticsRole::ListBox, Some(20_000_000))
+        (SemanticsRole::Grid, Some(100_000))
     );
 }
 
@@ -312,6 +324,7 @@ fn marquee_uses_half_open_intersection_and_keeps_keys_offscreen() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
     let focused = grid.node(&GridSlot::Item("1".into())).unwrap();
+    tree.set_control_focus_mode(focused, Some(fret_core::FocusMode::Accessibility));
     assert!(!tree.pseudo_state(focused).contains(PseudoState::SELECTED));
     tree.set_focus(Some(focused));
     grid.scroll_to([10.0, 0.0]);
@@ -320,6 +333,35 @@ fn marquee_uses_half_open_intersection_and_keeps_keys_offscreen() {
     assert_eq!(node, focused);
     assert_eq!(tree.focused(), None);
     assert!(tree.pseudo_state(node).contains(PseudoState::SELECTED));
+}
+
+#[test]
+fn vertical_navigation_recovers_the_desired_column_on_short_rows() {
+    let mut grid = responsive();
+    grid.set_sections(vec![section(10, [1, 2, 3, 4]), section(20, [5, 6, 7])])
+        .unwrap();
+    grid.set_viewport([120.0, 20.0]).unwrap();
+    assert!(grid.select_item("3", Default::default()));
+    assert_eq!(
+        grid.move_selection(NavDirection::Down, Default::default())
+            .map(RowKey::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        grid.move_selection(NavDirection::Down, Default::default())
+            .map(RowKey::as_str),
+        Some("7")
+    );
+    assert_eq!(
+        grid.move_selection(NavDirection::Up, Default::default())
+            .map(RowKey::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        grid.move_selection(NavDirection::Up, Default::default())
+            .map(RowKey::as_str),
+        Some("3")
+    );
 }
 
 fn assert_selected(grid: &Grid, keys: &[&str]) {

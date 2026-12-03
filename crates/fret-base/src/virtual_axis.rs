@@ -1,8 +1,14 @@
 //! Geometry for virtualized lists, grids, and trees.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::HashMap, hash::Hash, ops::Range};
 
-use fret_core::{NodeId, NodeKind, NodeStyle, TreeId, UiTree, semantics::SemanticsRole};
+use fret_core::{
+    NodeId, NodeKind, NodeStyle, SeatId, TreeId, UiTree, behaviors::Interaction,
+    semantics::SemanticsRole,
+};
+use smallvec::SmallVec;
 
 /// A prefix-sum tree of positive finite band sizes. Updates recompute sums
 /// from children, preserving small bands when a large band shrinks.
@@ -87,6 +93,10 @@ impl SegmentTree {
         if !valid_size(size) {
             return None;
         }
+        self.write_leaf(band, size).then_some(size - old)
+    }
+
+    fn write_leaf(&mut self, band: usize, size: f64) -> bool {
         let leaf = self.leaves + band;
         let mut staged = [0.0; usize::BITS as usize];
         let mut height = 0;
@@ -98,12 +108,48 @@ impl SegmentTree {
             node /= 2;
         }
         if !staged[height].is_finite() {
-            return None;
+            return false;
         }
         for (level, &sum) in staged[..=height].iter().enumerate() {
             self.sums[leaf >> level] = sum;
         }
-        Some(size - old)
+        true
+    }
+
+    fn append(&mut self, sizes: &[f64]) -> Result<(), VirtualAxisError> {
+        use VirtualAxisError::{InvalidSize, Overflow};
+        if !sizes.iter().copied().all(valid_size) {
+            return Err(InvalidSize);
+        }
+        let end = self.len.checked_add(sizes.len()).ok_or(Overflow)?;
+        if end > self.leaves {
+            let leaves = end.checked_next_power_of_two().ok_or(Overflow)?;
+            let scale = leaves / self.leaves;
+            let mut sums = vec![0.0; leaves.checked_mul(2).ok_or(Overflow)?];
+            let mut level = 1;
+            while level <= self.leaves {
+                let start = level * scale;
+                sums[start..start + level].copy_from_slice(&self.sums[level..level * 2]);
+                level *= 2;
+            }
+            let mut ancestor = scale / 2;
+            while ancestor != 0 {
+                sums[ancestor] = self.total();
+                ancestor /= 2;
+            }
+            self.sums = sums;
+            self.leaves = leaves;
+        }
+        for (band, &size) in (self.len..end).zip(sizes) {
+            if !self.write_leaf(band, size) {
+                for band in (self.len..band).rev() {
+                    self.write_leaf(band, 0.0);
+                }
+                return Err(Overflow);
+            }
+        }
+        self.len = end;
+        Ok(())
     }
 
     fn sizes(&self) -> &[f64] {
@@ -169,6 +215,258 @@ impl VirtualPlan {
         self.window
             .clone()
             .chain(self.pinned_indices.iter().copied())
+    }
+
+    /// Reserves visible items and pins (including sticky) before spending slots on overscan.
+    /// On failure the plan is unchanged; the error carries the required slot count.
+    fn fit(&mut self, capacity: usize) -> Result<(), usize> {
+        let required = self.visible.len() + self.pinned_indices.len();
+        if required > capacity {
+            return Err(required);
+        }
+        let mut window = self.visible.clone();
+        let mut remaining = capacity - required;
+        while window != self.window {
+            let before = window
+                .start
+                .checked_sub(1)
+                .filter(|&index| index >= self.window.start);
+            let after = (window.end < self.window.end).then_some(window.end);
+            let mut progressed = false;
+            for index in before.into_iter().chain(after) {
+                let pinned = self.pinned_indices.binary_search(&index).is_ok();
+                if remaining == 0 && !pinned {
+                    continue;
+                }
+                remaining -= usize::from(!pinned);
+                window.start = window.start.min(index);
+                window.end = window.end.max(index + 1);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        self.pinned_indices.retain(|index| !window.contains(index));
+        self.window = window;
+        Ok(())
+    }
+}
+
+/// The reading position of a logical key before the bands are reordered or replaced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadingAnchor<K> {
+    pub key: K,
+    pub index: usize,
+    pub within_row_offset: f64,
+    pub at_tail: bool,
+}
+
+impl<K> ReadingAnchor<K> {
+    pub fn capture(
+        axis: &VirtualAxis,
+        offset: f64,
+        viewport: f64,
+        anchor: ScrollAnchor,
+        index: usize,
+        key: K,
+    ) -> Self {
+        let frame = axis.begin_frame(offset, viewport, anchor);
+        let offset = frame.original.clamp(0.0, axis.scroll_limit(viewport));
+        Self {
+            key,
+            index,
+            within_row_offset: (offset - axis.prefix(index)).max(0.0),
+            at_tail: frame.follow_end,
+        }
+    }
+
+    /// The resolved band is the same key or the caller's nearest surviving old neighbor.
+    pub fn restore(&self, axis: &VirtualAxis, viewport: f64, resolved_index: Option<usize>) -> f64 {
+        let limit = axis.scroll_limit(viewport);
+        if self.at_tail {
+            return limit;
+        }
+        let Some(last) = axis.band_count().checked_sub(1) else {
+            return 0.0;
+        };
+        let index = resolved_index.unwrap_or(self.index).min(last);
+        let start = axis.prefix(index);
+        let last_offset = axis.prefix(index + 1).next_down().max(start);
+        (start + self.within_row_offset)
+            .clamp(start, last_offset)
+            .min(limit)
+    }
+}
+
+#[derive(Debug)]
+pub struct VirtualFocusRequest<K> {
+    pub key: K,
+    pub surface: NodeId,
+    pub seat: SeatId,
+    pub sequence: u64,
+    tree: TreeId,
+    owner: NodeId,
+    identity: u64,
+    presenting: NodeId,
+    surface_identity: u64,
+    ownership_generation: u64,
+    presentation_generation: u64,
+}
+
+impl<K> VirtualFocusRequest<K> {
+    pub fn is_current(&self, tree: &UiTree, owner: NodeId) -> bool {
+        self.tree == tree.id()
+            && self.owner == owner
+            && self.ownership_generation == self.sequence
+            && self.presentation_generation == self.sequence
+            && tree.focused_for_seat(self.seat) == Some(owner)
+            && tree.focus_surface(self.seat) == Some(self.surface)
+            && self.identity == tree.semantics_id(owner)
+            && self.presenting == presenting_root(tree, owner)
+            && self.surface_identity == tree.semantics_id(self.surface)
+            && tree.window_has_focus(self.surface)
+            && tree.can_interact_for_seat(self.surface, self.seat, owner, Interaction::Activate)
+    }
+
+    pub fn resolve_slot(
+        &self,
+        tree: &UiTree,
+        owner: NodeId,
+        pool: &NodePool<K>,
+        token: NodeSlotToken,
+    ) -> Option<NodeId>
+    where
+        K: Eq + Hash,
+    {
+        self.is_current(tree, owner).then_some(())?;
+        let node = pool.resolve_slot(tree, &self.key, token)?;
+        (presenting_root(tree, node) == self.presenting
+            && tree.can_interact_for_seat(self.surface, self.seat, node, Interaction::Activate))
+        .then_some(node)
+    }
+}
+
+/// Reveal on request, then validate ownership and slot occupancy before publishing focus.
+#[derive(Debug)]
+pub struct VirtualFocus<K> {
+    pending: SmallVec<[VirtualFocusRequest<K>; 1]>,
+    sequence: u64,
+}
+
+impl<K> Default for VirtualFocus<K> {
+    fn default() -> Self {
+        Self {
+            pending: SmallVec::new(),
+            sequence: 0,
+        }
+    }
+}
+
+impl<K> VirtualFocus<K> {
+    pub fn request(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        owner: NodeId,
+        seat: SeatId,
+        key: K,
+    ) -> bool {
+        if !tree.window_has_focus(surface)
+            || !tree.can_interact_for_seat(surface, seat, owner, Interaction::Activate)
+        {
+            return false;
+        }
+        if tree.focused_for_seat(seat) != Some(owner) || tree.focus_surface(seat) != Some(surface) {
+            let _ = tree.set_focus_for_seat(surface, seat, owner);
+        }
+        let request = VirtualFocusRequest {
+            key,
+            surface,
+            seat,
+            sequence: self.sequence.wrapping_add(1),
+            tree: tree.id(),
+            owner,
+            identity: tree.semantics_id(owner),
+            presenting: presenting_root(tree, owner),
+            surface_identity: tree.semantics_id(surface),
+            ownership_generation: self.sequence.wrapping_add(1),
+            presentation_generation: self.sequence.wrapping_add(1),
+        };
+        if !request.is_current(tree, owner) {
+            return false;
+        }
+        self.sequence = request.sequence;
+        if let Some(previous) = self
+            .pending
+            .iter_mut()
+            .find(|previous| previous.seat == seat)
+        {
+            *previous = request;
+        } else {
+            self.pending.push(request);
+        }
+        true
+    }
+
+    pub fn get(&self, seat: SeatId) -> Option<&VirtualFocusRequest<K>> {
+        self.pending.iter().find(|request| request.seat == seat)
+    }
+
+    pub fn first(&self) -> Option<&VirtualFocusRequest<K>> {
+        self.pending.first()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &VirtualFocusRequest<K>> {
+        self.pending.iter()
+    }
+
+    /// Report each external seat focus transition, including transitions between reconciles.
+    pub fn note_focus_ownership_changed(&mut self, seat: SeatId) {
+        self.sequence = self.sequence.wrapping_add(1);
+        for request in self
+            .pending
+            .iter_mut()
+            .filter(|request| request.seat == seat)
+        {
+            request.ownership_generation = self.sequence;
+        }
+    }
+
+    /// Report each presentation transition of an origin surface.
+    pub fn note_surface_presentation_changed(&mut self, surface: NodeId) {
+        self.sequence = self.sequence.wrapping_add(1);
+        for request in self
+            .pending
+            .iter_mut()
+            .filter(|request| request.surface == surface)
+        {
+            request.presentation_generation = self.sequence;
+        }
+    }
+
+    pub fn cancel(&mut self, seat: SeatId) {
+        self.retain(|request| request.seat != seat);
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&VirtualFocusRequest<K>) -> bool) {
+        self.pending.retain(|request| keep(request));
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+fn presenting_root(tree: &UiTree, mut node: NodeId) -> NodeId {
+    loop {
+        if let Some(surface) = tree.layer_surface(node) {
+            return surface;
+        }
+        let Some(parent) = tree.parent(node) else {
+            return node;
+        };
+        node = parent;
     }
 }
 
@@ -401,7 +699,9 @@ impl VirtualAxis {
                 if !sizes.iter().copied().all(valid_size) {
                     return Err(InvalidSize);
                 }
-                if !range.is_empty() || !sizes.is_empty() {
+                if range.is_empty() && range.end == tree.len() {
+                    tree.append(sizes)?;
+                } else if !range.is_empty() || !sizes.is_empty() {
                     let updated = tree.sizes()[..range.start]
                         .iter()
                         .chain(sizes)
@@ -418,6 +718,19 @@ impl VirtualAxis {
     /// Plans a half-open visible range, an overscanned range, and extra resident
     /// items. Overscan counts bands. Sticky header item indices must be sorted.
     pub fn plan(
+        &self,
+        frame: &ScrollFrame,
+        overscan: usize,
+        sticky_headers: &[usize],
+        pinned_indices: &[usize],
+    ) -> VirtualPlan {
+        let mut plan = self.plan_with_pins(frame, overscan, sticky_headers, pinned_indices);
+        plan.pinned_indices
+            .retain(|index| !plan.window.contains(index));
+        plan
+    }
+
+    fn plan_with_pins(
         &self,
         frame: &ScrollFrame,
         overscan: usize,
@@ -454,7 +767,7 @@ impl VirtualAxis {
             .iter()
             .copied()
             .chain(sticky.map(|header| header.index))
-            .filter(|index| *index < self.items && !window.contains(index))
+            .filter(|index| *index < self.items && !visible.contains(index))
             .collect();
         pinned_indices.sort_unstable();
         pinned_indices.dedup();
@@ -466,6 +779,20 @@ impl VirtualAxis {
             scroll_offset: scroll,
             scroll_delta: scroll - frame.original,
         }
+    }
+
+    /// Plans the window without letting overscan compete with active pins.
+    pub fn plan_budgeted(
+        &self,
+        frame: &ScrollFrame,
+        overscan: usize,
+        sticky_headers: &[usize],
+        pinned_indices: &[usize],
+        capacity: usize,
+    ) -> Result<VirtualPlan, usize> {
+        let mut plan = self.plan_with_pins(frame, overscan, sticky_headers, pinned_indices);
+        plan.fit(capacity)?;
+        Ok(plan)
     }
 
     fn sticky(&self, headers: &[usize], first: usize, scroll: f64) -> Option<StickyHeader> {
@@ -531,6 +858,7 @@ pub struct NodePool<K> {
     ordered: Vec<Option<K>>,
     spare: Vec<(K, NodeSlot)>,
     tree: Option<TreeId>,
+    revision: Option<u64>,
 }
 
 impl<K> Default for NodePool<K> {
@@ -541,6 +869,7 @@ impl<K> Default for NodePool<K> {
             ordered: Vec::new(),
             spare: Vec::new(),
             tree: None,
+            revision: None,
         }
     }
 }
@@ -633,7 +962,23 @@ impl<K: Eq + Hash> NodePool<K> {
         if !self.use_tree(tree) {
             return;
         }
-        self.reconcile_slots(tree, keys, change);
+        self.reconcile_slots(tree, keys, false, change);
+    }
+
+    /// A changed revision refreshes surviving keys with `previous == Some(key)`,
+    /// without retiring their slot, input session, or accessibility identity.
+    pub fn reconcile_revision(
+        &mut self,
+        tree: &mut UiTree,
+        keys: impl IntoIterator<Item = K>,
+        revision: u64,
+        change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
+    ) {
+        if !self.use_tree(tree) {
+            return;
+        }
+        let refresh = self.revision.replace(revision) != Some(revision);
+        self.reconcile_slots(tree, keys, refresh, change);
     }
 
     fn use_tree(&mut self, tree: &UiTree) -> bool {
@@ -644,6 +989,7 @@ impl<K: Eq + Hash> NodePool<K> {
         &mut self,
         tree: &mut UiTree,
         keys: impl IntoIterator<Item = K>,
+        refresh: bool,
         mut change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
     ) {
         for key in keys {
@@ -657,6 +1003,18 @@ impl<K: Eq + Hash> NodePool<K> {
             tree.kind(slot.node).is_none() || self.incoming.remove(key).is_none()
         });
         self.spare.extend(leaving);
+        if refresh {
+            for (key, slot) in &self.live {
+                change(
+                    tree,
+                    PoolChange::Bind {
+                        key,
+                        node: slot.node,
+                        previous: Some(key),
+                    },
+                );
+            }
+        }
         self.spare.retain(|(key, slot)| {
             let node = slot.node;
             let exists = tree.kind(node).is_some();

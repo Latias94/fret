@@ -13,8 +13,8 @@ use std::{
     ops::Range,
 };
 
-use fret_base::{ScrollAlign, SizeModel, VirtualAxis};
-use fret_core::behaviors::SelectionModel;
+use fret_base::{ReadingAnchor, ScrollAlign, SizeModel, VirtualAxis};
+use fret_core::{behaviors::SelectionModel, input::DropZone};
 use thiserror::Error;
 
 pub use fret_base::{PoolChange, ScrollAnchor};
@@ -48,6 +48,14 @@ pub enum TableError {
 pub struct CellKey {
     pub row: RowKey,
     pub column: ColumnKey,
+}
+
+/// A logical, sibling-relative move. Both endpoints are revalidated when applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRowMove {
+    pub source: RowKey,
+    pub target: RowKey,
+    pub zone: DropZone,
 }
 
 /// Viewport geometry in logical pixels, in `[horizontal, vertical]` order.
@@ -90,6 +98,16 @@ pub struct TableWindow {
 }
 
 impl TableWindow {
+    /// Total projected body rows, including group rows but excluding the skin's header.
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Total visible columns, including columns outside the horizontal window.
+    pub fn column_count(&self) -> usize {
+        self.column_count
+    }
+
     /// The horizontal viewport interval available to this pin region.
     pub fn column_clip(&self, pin: ColumnPin) -> Range<f64> {
         match pin {
@@ -111,16 +129,19 @@ pub struct Table {
     toggled: HashSet<TableRowKey>,
     projection: Option<RowProjection>,
     order: RowOrder,
+    previous_order: Option<RowOrder>,
     rows_dirty: bool,
     row_height: f32,
     row_axis: Option<VirtualAxis>,
     rebuild_axis: bool,
-    axis_order_changed: bool,
+    row_scroll: Option<f64>,
     variable_rows: bool,
     row_sizes: HashMap<RowKey, f32>,
     pending_row_sizes: HashSet<RowKey>,
     selected_rows: SelectionModel,
     selected_cells: SelectionModel<CellKey>,
+    binding_revision: u64,
+    focus_revision: u64,
 }
 
 impl Default for Table {
@@ -134,16 +155,19 @@ impl Default for Table {
             toggled: HashSet::new(),
             projection: None,
             order: RowOrder::default(),
+            previous_order: None,
             rows_dirty: false,
             row_height: DEFAULT_ROW_HEIGHT,
             row_axis: None,
             rebuild_axis: true,
-            axis_order_changed: false,
+            row_scroll: None,
             variable_rows: false,
             row_sizes: HashMap::new(),
             pending_row_sizes: HashSet::new(),
             selected_rows: SelectionModel::default(),
             selected_cells: SelectionModel::default(),
+            binding_revision: 0,
+            focus_revision: 0,
         }
     }
 }
@@ -161,16 +185,28 @@ impl Table {
     pub fn set_rows(&mut self, rows: Vec<Row>) -> Result<(), TableError> {
         self.raw = RawRows::new(rows)?;
         let raw = &self.raw;
+        raw.retain_expansion_keys(&mut self.toggled);
         self.row_sizes.retain(|key, _| raw.get(key).is_some());
         self.selected_rows.retain(|key| raw.get(key).is_some());
         self.selected_cells
             .retain(|key| raw.get(&key.row).is_some());
+        self.refresh_bindings();
+        self.invalidate_focus_requests();
         self.invalidate_projection();
         Ok(())
     }
 
     pub fn row(&self, key: &str) -> Option<&Row> {
         self.raw.get(key)
+    }
+
+    /// Requests an in-place bind refresh, for example after changing the skin palette.
+    pub fn refresh_bindings(&mut self) {
+        self.binding_revision = self.binding_revision.wrapping_add(1);
+    }
+
+    fn invalidate_focus_requests(&mut self) {
+        self.focus_revision = self.focus_revision.wrapping_add(1);
     }
 
     /// Replaces columns and removes selections for deleted columns.
@@ -281,6 +317,7 @@ impl Table {
     pub fn set_filters(&mut self, filters: Vec<Filter>) {
         if self.filters != filters {
             self.filters = filters;
+            self.invalidate_focus_requests();
             self.invalidate_projection();
         }
     }
@@ -297,6 +334,7 @@ impl Table {
     pub fn set_group_by(&mut self, column: Option<ColumnKey>) {
         if self.group_by != column {
             self.group_by = column;
+            self.invalidate_focus_requests();
             self.invalidate_projection();
         }
     }
@@ -310,6 +348,9 @@ impl Table {
             self.toggled.insert(key)
         };
         self.rows_dirty |= changed;
+        if changed && !expanded {
+            self.invalidate_focus_requests();
+        }
         changed
     }
 
@@ -329,10 +370,49 @@ impl Table {
                 self.raw
                     .project(&self.filters, &self.sort, self.group_by.as_ref())
             });
-            self.order = self.raw.flatten(projection, &self.toggled);
+            let order = self.raw.flatten(projection, &self.toggled);
+            let previous = std::mem::replace(&mut self.order, order);
+            if self.row_axis.is_some() && self.previous_order.is_none() {
+                self.previous_order = Some(previous);
+            }
             self.rebuild_axis = true;
-            self.axis_order_changed = true;
         }
+    }
+
+    /// Reorders projected siblings in source order. A configured sort, a cross-group move,
+    /// or a move into another row is not a manual reorder.
+    pub fn can_move_row(&mut self, movement: &TableRowMove) -> bool {
+        self.prepare_rows();
+        let (Some(source), Some(target)) = (self.row(&movement.source), self.row(&movement.target))
+        else {
+            return false;
+        };
+        self.sort.is_empty()
+            && source.key != target.key
+            && source.parent == target.parent
+            && matches!(movement.zone, DropZone::Before | DropZone::After)
+            && self.order.positions.contains_key(&source.key)
+            && self.order.positions.contains_key(&target.key)
+            && (source.parent.is_some()
+                || self.group_by.as_ref().is_none_or(|column| {
+                    GroupValue::of(source.cell(column).unwrap_or(&fret_core::UiValue::Null))
+                        == GroupValue::of(target.cell(column).unwrap_or(&fret_core::UiValue::Null))
+                }))
+    }
+
+    /// Applies the same rule used to prepare keyboard, gamepad, or pointer drop intents.
+    pub fn apply_row_move(&mut self, movement: &TableRowMove) -> bool {
+        if !self.can_move_row(movement)
+            || !self.raw.move_relative(
+                &movement.source,
+                &movement.target,
+                movement.zone == DropZone::After,
+            )
+        {
+            return false;
+        }
+        self.invalidate_projection();
+        true
     }
 
     pub fn set_selection_mode(&mut self, rows: SelectionMode, cells: SelectionMode) {
@@ -346,6 +426,23 @@ impl Table {
 
     pub fn row_selection(&self) -> &SelectionModel {
         &self.selected_rows
+    }
+
+    pub fn select_all_rows(&mut self) -> bool {
+        self.prepare_rows();
+        if self.selected_rows.mode != SelectionMode::Multiple {
+            return false;
+        }
+        let Some(first) = self.order.selectable.first() else {
+            return false;
+        };
+        if self.selected_rows.anchor().is_none() {
+            self.selected_rows
+                .select(first.clone(), &[], SelectionOp::Replace);
+        }
+        self.selected_rows
+            .extend_to(first.clone(), self.order.selectable.iter().cloned());
+        true
     }
 
     /// Selects a projected data row, using the current presentation order for a range.
@@ -425,13 +522,22 @@ impl Table {
         self.selected_cells.clear();
     }
 
-    fn reveal_row(&self, index: usize, window: &TableWindow) -> Option<f64> {
-        self.row_axis.as_ref()?.scroll_to_index(
-            index,
-            ScrollAlign::Nearest,
-            window.scroll[1],
-            window.viewport[1],
-        )
+    fn reveal_row(&self, index: usize, offset: f64, viewport: f64) -> Option<f64> {
+        self.row_axis
+            .as_ref()?
+            .scroll_to_index(index, ScrollAlign::Nearest, offset, viewport)
+    }
+
+    fn page_row(&self, index: usize, viewport: f64, forward: bool) -> Option<usize> {
+        let axis = self.row_axis.as_ref()?;
+        let offset = axis.prefix(index);
+        let next = if forward {
+            axis.lookup(offset + viewport).max(index.saturating_add(1))
+        } else {
+            axis.lookup((offset - viewport).max(0.0))
+                .min(index.saturating_sub(1))
+        };
+        Some(next.min(axis.band_count().saturating_sub(1)))
     }
 
     /// Plans both axes and computes sticky positions. Feed the resolved scroll back on the next frame.
@@ -443,11 +549,28 @@ impl Table {
         let default_height = self.row_height;
         let size =
             |key: &str| f64::from(self.row_sizes.get(key).copied().unwrap_or(default_height));
-        let order_changed = std::mem::take(&mut self.axis_order_changed);
+        let previous_order = self.previous_order.take();
+        let anchor = previous_order.as_ref().and_then(|previous| {
+            let axis = self.row_axis.as_ref()?;
+            self.row_scroll.filter(|&last| {
+                (last - scroll[1]).abs() <= last.abs().max(1.0) * f64::from(f32::EPSILON)
+            })?;
+            let index = axis
+                .lookup(scroll[1].clamp(0.0, axis.scroll_limit(viewport[1])))
+                .min(previous.rows.len().checked_sub(1)?);
+            Some(ReadingAnchor::capture(
+                axis,
+                scroll[1],
+                viewport[1],
+                request.row_anchor,
+                index,
+                previous.rows[index].key.clone(),
+            ))
+        });
         let old_frame = self
             .row_axis
             .as_ref()
-            .filter(|_| request.row_anchor == ScrollAnchor::End || !order_changed)
+            .filter(|_| previous_order.is_none())
             .map(|axis| axis.begin_frame(scroll[1], viewport[1], request.row_anchor));
         if std::mem::take(&mut self.rebuild_axis)
             || self.row_axis.is_none()
@@ -472,13 +595,32 @@ impl Table {
             self.pending_row_sizes.clear();
         }
         let axis = self.row_axis.as_mut().expect("initialized row axis");
-        let frame = old_frame
-            .unwrap_or_else(|| axis.begin_frame(scroll[1], viewport[1], request.row_anchor));
         for key in self.pending_row_sizes.drain() {
             if let Some(&(index, _)) = self.order.positions.get(&key) {
                 axis.resize(index, size(&key));
             }
         }
+        let frame = old_frame.unwrap_or_else(|| {
+            let y = anchor.as_ref().map_or(scroll[1], |anchor| {
+                let previous = previous_order
+                    .as_ref()
+                    .expect("captured from previous order");
+                let index = self.order.index(&anchor.key).or_else(|| {
+                    (1..previous.rows.len()).find_map(|distance| {
+                        previous
+                            .rows
+                            .get(anchor.index.saturating_add(distance))
+                            .and_then(|row| self.order.index(&row.key))
+                            .or_else(|| {
+                                let index = anchor.index.checked_sub(distance)?;
+                                self.order.index(&previous.rows[index].key)
+                            })
+                    })
+                });
+                anchor.restore(axis, viewport[1], index)
+            });
+            axis.begin_frame(y, viewport[1], request.row_anchor)
+        });
         let pinned: Vec<_> = request
             .pinned_rows
             .iter()
@@ -490,7 +632,8 @@ impl Table {
             &[]
         };
         let row_plan = axis.plan(&frame, request.overscan[1], sticky_headers, &pinned);
-        let rows = row_plan
+        self.row_scroll = Some(row_plan.scroll_offset);
+        let mut rows: Vec<_> = row_plan
             .indices()
             .map(|index| {
                 let sticky = row_plan.sticky.filter(|header| header.index == index);
@@ -505,6 +648,9 @@ impl Table {
                 }
             })
             .collect();
+        if !row_plan.pinned_indices.is_empty() {
+            rows.sort_unstable_by_key(|row| row.index);
+        }
         let columns = self
             .columns
             .window(viewport[0], scroll[0], request.overscan[0]);
@@ -514,11 +660,26 @@ impl Table {
             viewport,
             content_size: [columns.total, axis.total_size()],
             scroll: [columns.scroll, row_plan.scroll_offset],
-            scroll_delta: [columns.scroll - scroll[0], row_plan.scroll_delta],
+            scroll_delta: [
+                columns.scroll - scroll[0],
+                row_plan.scroll_offset - scroll[1],
+            ],
             center_clip: columns.clip,
             row_count: count,
             column_count: columns.count,
         }
+    }
+
+    fn offscreen_row(&self, index: usize, window: &TableWindow) -> Option<VisibleRow> {
+        let axis = self.row_axis.as_ref()?;
+        Some(VisibleRow {
+            row: self.order.rows.get(index)?.clone(),
+            index,
+            y: axis.prefix(index) - window.scroll[1],
+            height: axis.prefix(index + 1) - axis.prefix(index),
+            sticky: false,
+            visible: false,
+        })
     }
 }
 

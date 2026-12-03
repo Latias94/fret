@@ -16,8 +16,9 @@ layer studio-outliner {
     style ".outline-row[data-drop-zone='before']" { border-top-width 1; border-color $border.focus; }
     style ".outline-row[data-drop-zone='after']" { border-bottom-width 1; border-color $border.focus; }
     style ".outline-disclosure" { width 16; height $density.row; flex-shrink 0; align-items center; justify-content center; }
-    style ".outline-disclosure-glyph:rtl" { rotation 3.141593; }
-    style ".outline-disclosure-glyph[data-expanded='true']" { rotation 1.570796; }
+    style ".outline-disclosure-trigger" { width 16; height 16; align-items center; justify-content center; }
+    style ".outline-disclosure-trigger:rtl" { rotation 3.141593; }
+    style ".outline-disclosure-trigger:open" { rotation 1.570796; }
     style ".outline-label" { width 0; flex-grow 1; min-width 0; color $text.primary; font-family $font.ui; font-size $font.size-sm; wrap #false; text-overflow ellipsis; text-box-trim "cap-alphabetic"; vertical-align center; }
     style ".outline-search" { height $density.input; flex-shrink 0; margin $space.sm; }
     style ".outline-input" { min-width 0; bg $surface.input; color $text.primary; border-width 1; border-color $border.control; radius $radius.xs; padding-x $space.sm; font-size $font.size-sm; text-box-trim "cap-alphabetic"; vertical-align center; }
@@ -26,14 +27,20 @@ layer studio-outliner {
     style ".outline-command:hover" { color $text.primary; bg $surface.hover; }
     style ".outline-command:checked" { color $accent.primary; bg $accent.subtle; }
     style ".outline-command:focus-visible" { ring-width 1; ring-color $border.focus; }
-    style ".outline-sticky" { position absolute; inset-start 0; inset-top 0; width "100%"; bg $surface.section; z-index 1; border-bottom-width 1; border-color $border.subtle; pointer-filter ignore-tree; }
+    style ".outline-sticky" { position absolute; inset-start 0; inset-top 0; width "100%"; bg $surface.section; z-index 1; opacity 0; border-bottom-width 1; border-color $border.subtle; pointer-filter ignore-tree; }
 }
 
 export template WorkbenchOutliner {
     param query
     param on_rename
+    param on_delete "editor.delete"
+    param on_drop "editor.outliner_drop"
 
-    tree_view id=outline class=outline-frame row-height=$density.row aria-label="Outliner" on-rename="{on_rename}" ...rest {
+    state selection #null type=any
+
+    tree_view id=outline class=outline-frame row-height=$density.row row-template=WorkbenchOutlinerRow \
+        row-capacity=160 row-overscan=2 indentation=12 drag-kind=1179796820 selection-mode=multiple \
+        bind:value="{selection}" aria-label="Outliner" on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" ...rest {
         box class=studio-panel-header {
             text "Outliner" class=studio-panel-title
         }
@@ -54,8 +61,11 @@ export template WorkbenchOutlinerRow {
     state label ""
 
     box id=outline-row part=item class=outline-row {
-        box id=outline-fold part=trigger class=outline-disclosure aria-label="Expand or collapse" {
-            use "icons::Icon" path=$icons::icon.chevron-right id=outline-disclosure-glyph class=outline-disclosure-glyph size=12 color=$text.secondary pointer-filter=ignore-tree
+        box id=outline-indent part=indent height=$density.row flex-shrink=0 pointer-filter=ignore-tree
+        box id=outline-fold class=outline-disclosure {
+            box part=trigger class=outline-disclosure-trigger aria-label="Expand or collapse" {
+                use "icons::Icon" path=$icons::icon.chevron-right id=outline-disclosure-glyph size=12 color=$text.secondary pointer-filter=ignore-tree
+            }
         }
         text id=outline-label class=outline-label value="{label}" pointer-filter=ignore-tree
         text_input id=outline-rename part=input class="outline-label outline-input" height=$density.input aria-label="Object name"

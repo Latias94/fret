@@ -11,7 +11,7 @@ use fret_core::{
     input::{DragKindId, DropZone, InputResponse},
     layout::{LayoutPass, Length, ViewportMetrics},
     paint::PaintCache,
-    semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole},
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{
@@ -163,6 +163,118 @@ fn row_key(index: usize) -> RowKey {
     format!("specimen-{index}").into()
 }
 
+#[test]
+fn measured_rows_keep_the_reading_anchor_through_prepend_and_resize() {
+    let mut scene = Scene::new();
+    let rows = || (0..12).map(|index| TreeRow::new(row_key(index), "Specimen"));
+    scene.set_rows(rows());
+    scene.install_skin(8, None);
+    let first = row_key(0);
+    let _ = scene.tree.set_scroll_offset(scene.viewport, [0.0, 47.0]);
+    scene.refresh();
+    scene
+        .runtime
+        .set_tree_row_height(
+            &mut scene.tree,
+            &mut scene.store,
+            scene.id,
+            &first,
+            Some(34.0),
+        )
+        .unwrap();
+    assert_eq!(scene.tree.scroll_offset(scene.viewport)[1], 61.0);
+
+    scene.set_rows([TreeRow::new("prepended", "New")].into_iter().chain(rows()));
+    scene.layout();
+    scene.refresh();
+    scene.layout();
+    assert_eq!(scene.tree.scroll_offset(scene.viewport)[1], 81.0);
+    let key = row_key(2);
+    let root = scene.view().row_mount(&key).unwrap().root();
+    assert_eq!(scene.tree.local_bounds(root).unwrap().y, 74.0);
+}
+
+#[test]
+fn only_branches_expose_expansion_semantics() {
+    let mut scene = Scene::new();
+    let branch = TreeRow::new("branch", "Branch");
+    let mut child = TreeRow::new("child", "Child");
+    child.parent = Some(branch.key.clone());
+    scene.set_rows([branch, child, TreeRow::new("leaf", "Leaf")]);
+    scene.install_skin(4, None);
+    let flags = |key| {
+        scene
+            .tree
+            .semantic_node(scene.view().row_node(key).unwrap())
+            .unwrap()
+            .flags
+    };
+    assert!(flags("branch").contains(SemanticsFlags::COLLAPSED));
+    assert!(!flags("leaf").intersects(SemanticsFlags::EXPANDED | SemanticsFlags::COLLAPSED));
+}
+
+#[test]
+fn rejected_model_replacement_keeps_the_previous_rows_and_slot_tokens() {
+    let mut scene = Scene::new();
+    scene.set_rows((0..3).map(|index| TreeRow::new(row_key(index), "Original")));
+    scene.install_skin(3, None);
+    let token = scene.view().slot_token(&row_key(0)).unwrap();
+    let node = scene.view().row_node(&row_key(0)).unwrap();
+    let result = scene.runtime.set_tree_view_rows(
+        &mut scene.tree,
+        &mut scene.store,
+        scene.id,
+        (10..20).map(|index| TreeRow::new(row_key(index), "Replacement")),
+    );
+    assert!(matches!(
+        result,
+        Err(TreeViewError::Pool(
+            fret_data::VirtualRowPoolError::Capacity(3)
+        ))
+    ));
+    assert_eq!(
+        scene.view().visible_keys().cloned().collect::<Vec<_>>(),
+        (0..3).map(row_key).collect::<Vec<_>>()
+    );
+    assert_eq!(scene.view().row_node(&row_key(0)), Some(node));
+    assert!(scene.view().accepts_slot_token(token));
+}
+
+#[test]
+fn rename_blur_commits_once_without_returning_focus_to_the_tree() {
+    let source = SCENE
+        .replace("template SeedLedger {", "template SeedLedger {\n    box flex-direction=column {\n        button id=other text=Other")
+        .replacen("\n}\n", "\n    }\n}\n", 1);
+    let mut scene = Scene::from_source(&source);
+    scene.set_rows([TreeRow::new("target", "Original")]);
+    scene.install_skin(4, None);
+    let other = scene.tree.find_by_key(scene.mount.root(), "other").unwrap();
+    assert!(scene.tree.set_focus_in(scene.mount.root(), scene.root));
+    assert!(scene.key(KeyCode::Function(2)).consumed);
+    scene.dispatch(InputEvent::ImePreedit {
+        text: "Changed".into(),
+        selection_utf16: None,
+    });
+    scene.dispatch(InputEvent::TextCommit("New label".into()));
+    assert!(scene.tree.set_focus_in(scene.mount.root(), other));
+    scene.refresh();
+    scene.refresh();
+    assert_eq!(scene.tree.focused(), Some(other));
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(
+                |action| matches!(action, UiAction::Trigger { action, payload: Some(value), .. }
+        if scene.store.action_interner().resolve(*action) == Some("inscribe")
+            && value.as_object().and_then(|value| value["label"].as_str()) == Some("New label"))
+            )
+            .count(),
+        1,
+        "{actions:?}"
+    );
+}
+
 fn bind_selection(scene: &mut Scene, keys: &[&str]) {
     let path = scene.store.path("selection");
     assert!(scene.store.set(
@@ -263,7 +375,7 @@ fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_
 }
 
 #[test]
-fn delete_filters_removed_selection_and_falls_back_to_the_live_active_row() {
+fn delete_never_falls_back_from_an_explicit_ineligible_selection() {
     let source = SCENE.replace("action inscribe", "action inscribe\naction remove_rows").replace(
         "row-height=20", "row-height=20 selection-mode=multiple bind:value=\"{selection}\" on-delete=remove_rows",
     );
@@ -285,11 +397,18 @@ fn delete_filters_removed_selection_and_falls_back_to_the_live_active_row() {
         id: PointerId::Mouse,
     });
     bind_selection(&mut scene, &["gone", "live"]);
+    let mut disabled = TreeRow::new("disabled", "Disabled");
+    disabled.disabled = true;
     scene.set_rows([
         TreeRow::new("live", "Live"),
         TreeRow::new("active", "Active"),
+        disabled,
     ]);
-    for expected in ["live", "active"] {
+    for (selected, expected) in [
+        (&["gone", "live", "disabled"][..], "live"),
+        (&[][..], "active"),
+    ] {
+        bind_selection(&mut scene, selected);
         assert!(scene.key(KeyCode::Delete).consumed);
         let actions = scene.store.drain_actions(&mut scene.tree);
         assert!(
@@ -297,10 +416,10 @@ fn delete_filters_removed_selection_and_falls_back_to_the_live_active_row() {
             if scene.store.action_interner().resolve(*action) == Some("remove_rows") && value.as_list() == Some(&[UiValue::from(expected)])),
             "{actions:?}"
         );
-        if expected == "live" {
-            bind_selection(&mut scene, &["gone"]);
-        }
     }
+    bind_selection(&mut scene, &["gone", "disabled"]);
+    scene.key(KeyCode::Delete);
+    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
     scene.set_rows([]);
     scene.key(KeyCode::Delete);
     assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
@@ -763,6 +882,8 @@ fn logical_keyboard_navigation_and_ime_rename_keep_the_editors_slot() {
         Some(target)
     );
     assert!(scene.key(KeyCode::End).consumed);
+    scene.layout();
+    scene.refresh();
     let target = scene.view().row_node(&row_key(11)).unwrap();
     assert_eq!(
         scene
@@ -785,6 +906,8 @@ fn logical_keyboard_navigation_and_ime_rename_keep_the_editors_slot() {
     );
 
     assert!(scene.key(KeyCode::Home).consumed);
+    scene.layout();
+    scene.refresh();
     let key = row_key(0);
     let token = scene.view().slot_token(&key).unwrap();
     assert!(scene.key(KeyCode::Function(2)).consumed);
@@ -859,6 +982,7 @@ fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
 
     scene.refresh();
     scene.layout();
+    scene.refresh();
     let row = scene.view().row_node(&key).unwrap();
     assert_eq!(scene.tree.focused(), Some(scene.root));
     assert_eq!(
@@ -881,6 +1005,111 @@ fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
             .active_descendant,
         Some(row)
     );
+}
+
+#[test]
+fn delete_during_offscreen_reveal_does_not_target_the_old_active_row() {
+    let source = SCENE
+        .replace("action inscribe", "action inscribe\naction remove_rows")
+        .replace("row-height=20", "row-height=20 on-delete=remove_rows");
+    let mut scene = Scene::from_source(&source);
+    scene.set_rows((0..16).map(|index| TreeRow::new(row_key(index), format!("Species {index}"))));
+    scene.install_skin(5, None);
+    assert!(scene.runtime.focus_tree_item(
+        &mut scene.tree,
+        scene.mount.root(),
+        scene.id,
+        &row_key(15),
+        SeatId::PRIMARY
+    ));
+    let _ = scene.key(KeyCode::Delete);
+    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    scene.refresh();
+    scene.layout();
+    scene.refresh();
+    assert!(scene.key(KeyCode::Delete).consumed);
+    assert!(
+        matches!(scene.store.drain_actions(&mut scene.tree).as_slice(), [UiAction::Trigger { payload: Some(UiValue::List(keys)), .. }] if keys.as_ref() == [UiValue::from(row_key(15).as_str())])
+    );
+}
+
+#[test]
+fn tabbing_away_and_back_cancels_an_unsettled_tree_reveal() {
+    let mut scene = Scene::new();
+    scene.set_rows((0..16).map(|index| TreeRow::new(row_key(index), "Specimen")));
+    scene.install_skin(5, None);
+    let surface = scene.mount.root();
+    let outside = scene
+        .tree
+        .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    scene
+        .tree
+        .set_control_focus_mode(outside, Some(fret_core::FocusMode::All));
+    scene.layout();
+
+    let seat = SeatId::PRIMARY;
+    let target = row_key(15);
+    assert!(
+        scene
+            .runtime
+            .focus_tree_item(&mut scene.tree, surface, scene.id, &target, seat)
+    );
+    assert_eq!(scene.view().pending_focus_key(seat), Some(&target));
+    let _ = scene.key(KeyCode::Tab);
+    assert_eq!(scene.tree.focused(), Some(outside));
+    let _ = scene.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Tab,
+            modifiers: fret_core::input::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            physical_key: None,
+        },
+        repeat: false,
+    });
+    assert_eq!(scene.tree.focused(), Some(scene.root));
+    assert!(scene.view().pending_focus_key(seat).is_none());
+    scene.scroll_row(12);
+    scene.layout();
+    scene.refresh();
+    let target_node = scene.view().row_node(&target).unwrap();
+    assert_ne!(
+        scene
+            .tree
+            .semantic_node(scene.root)
+            .unwrap()
+            .active_descendant,
+        Some(target_node),
+    );
+}
+
+#[test]
+fn blurring_another_surface_does_not_cancel_inline_rename() {
+    let mut scene = Scene::new();
+    scene.set_rows([TreeRow::new("moss", "Moss")]);
+    scene.install_skin(5, None);
+    assert!(scene.tree.set_focus_in(scene.mount.root(), scene.root));
+    assert!(scene.key(KeyCode::Function(2)).consumed);
+    let editor = scene.tree.focused().unwrap();
+    let other = scene.tree.spawn(NodeKind::Box, NodeStyle::default());
+    let event = InputEvent::WindowFocus(false);
+    let snapshot = scene.runtime.capture_input(&scene.tree, &event);
+    let mut response = scene
+        .tree
+        .dispatch(other, event.clone(), Default::default());
+    scene.runtime.route_input(
+        &mut scene.tree,
+        &mut scene.store,
+        other,
+        &event,
+        snapshot,
+        &mut response,
+    );
+    assert_eq!(scene.tree.focused(), Some(editor));
+    assert!(scene.tree.is_text_editing(editor));
+    assert!(scene.key(KeyCode::Escape).consumed);
 }
 
 #[test]
@@ -946,6 +1175,7 @@ fn modal_close_reveals_the_recycled_opener_key_or_its_nearest_neighbor() {
         assert_eq!(scene.view().pending_focus_key(seat), Some(&expected));
         scene.refresh();
         scene.layout();
+        scene.refresh();
         assert_eq!(scene.tree.focused_for_seat(seat), Some(scene.root));
         assert!(scene.view().pending_focus_key(seat).is_none());
         assert!(scene.view().row_node(&expected).is_some());
@@ -986,6 +1216,7 @@ fn modal_close_restores_two_offscreen_tree_keys_for_different_seats() {
         );
         scene.refresh();
         scene.layout();
+        scene.refresh();
         assert!(scene.view().pending_focus_key(*seat).is_none());
     }
     let modal = scene.tree.spawn(
@@ -1014,7 +1245,7 @@ fn modal_close_restores_two_offscreen_tree_keys_for_different_seats() {
     for (seat, key) in &openers {
         assert_eq!(scene.view().pending_focus_key(*seat), Some(key));
     }
-    for _ in 0..3 {
+    for _ in 0..4 {
         scene.layout();
         scene.refresh();
     }

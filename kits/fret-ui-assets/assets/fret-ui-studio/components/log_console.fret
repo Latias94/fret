@@ -94,6 +94,13 @@ layer "studio-components" {
         padding-x $space.lg
     }
     style ".studio-console-entry:hover" { bg $surface.hover; }
+    style ".studio-console-empty" {
+        width "100%"
+        padding $space.lg
+        color $text.secondary
+        font-family $font.ui
+        font-size $font.size-sm
+    }
     style ".studio-console-line" {
         display grid
         grid-template-columns "64px 58px minmax(0, 1fr) 58px"
@@ -187,6 +194,8 @@ export template "LogConsole" {
     param severity_counts #null
     param new_count 0
     param on_latest #null
+    param empty #false
+    param empty_label "No entries"
 
     state search: string = ""
     state info: bool = #true
@@ -251,6 +260,11 @@ export template "LogConsole" {
                         }
                     }
                 }
+            }
+        }
+        if "{empty || (rows != null && len(rows) == 0 && !has_slot('viewport') && !has_slot('body') && !has_slot('default'))}" id=console-is-empty {
+            slot empty id=slot-empty {
+                text id=console-empty part=empty class=studio-console-empty value="{empty_label}"
             }
         }
     }

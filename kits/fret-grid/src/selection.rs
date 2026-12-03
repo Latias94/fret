@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, Modifiers, NavDirection, PointerButton, UiTree,
+    InputEvent, InputResponse, KeyCode, Modifiers, NavDirection, PointerButton, SeatId, UiTree,
     behaviors::SelectionOp,
 };
 
@@ -21,6 +21,8 @@ impl Grid {
     pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.selection_cursor = None;
+        self.seat_cursors.clear();
+        self.desired_columns.clear();
     }
 
     /// Routes a click or arrow after core dispatch. Make the grid root focusable to receive
@@ -49,18 +51,62 @@ impl Grid {
                 if !self.select_item(&key, tree.input_modifiers()) {
                     return false;
                 }
+                self.cancel_focus(SeatId::PRIMARY);
             }
-            InputEvent::KeyDown { stroke, .. } if response.target == Some(parent) => {
-                let KeyCode::Arrow(direction) = stroke.key else {
-                    return false;
+            InputEvent::KeyDown { stroke, .. }
+                if !response.consumed
+                    && matches!(stroke.key, KeyCode::GamepadL1 | KeyCode::GamepadR1)
+                    && tree.focused_for_seat(SeatId::PRIMARY).is_some_and(|node| {
+                        node == parent || self.resident_item(tree, node).is_some()
+                    }) =>
+            {
+                let direction = if stroke.key == KeyCode::GamepadL1 {
+                    NavDirection::Up
+                } else {
+                    NavDirection::Down
                 };
-                let modifiers = stroke.modifiers;
-                if tree.input_control_key() != Some(parent)
-                    && (response.consumed || modifiers.alt || !(modifiers.ctrl || modifiers.meta))
-                {
-                    return false;
+                self.cancel_focus(SeatId::PRIMARY);
+                let _ = self.reorder_selection(SeatId::PRIMARY, direction);
+            }
+            InputEvent::KeyDown { stroke, .. }
+                if tree.input_control_key() == Some(parent)
+                    || (response.target == Some(parent)
+                        && !response.consumed
+                        && !stroke.modifiers.alt
+                        && (stroke.modifiers.ctrl || stroke.modifiers.meta)) =>
+            {
+                let seat = SeatId::PRIMARY;
+                self.cancel_focus(seat);
+                match stroke.key {
+                    KeyCode::Arrow(direction) if stroke.modifiers.alt => {
+                        let _ = self.reorder_selection(seat, direction);
+                    }
+                    KeyCode::Arrow(direction) => {
+                        self.move_for_seat(seat, direction, stroke.modifiers);
+                    }
+                    _ if stroke.primary_letter_for(tree.shortcut_platform(), b'a') => {
+                        let cursor = self
+                            .selection_cursor
+                            .clone()
+                            .or_else(|| self.first_item().map(|item| item.key.clone()));
+                        if let Some(cursor) = cursor {
+                            self.selected
+                                .select(cursor.clone(), &[], SelectionOp::Replace);
+                            self.selected
+                                .extend_to(cursor, self.locations.keys().cloned());
+                        }
+                    }
+                    _ => return self.handle_typeahead(tree, event, response, parent),
                 }
-                self.move_selection(direction, modifiers);
+            }
+            InputEvent::Navigate {
+                direction, seat, ..
+            } if tree.input_control_key() == Some(parent) => {
+                self.cancel_focus(*seat);
+                self.move_for_seat(*seat, *direction, Default::default());
+            }
+            InputEvent::TextCommit(_) => {
+                return self.handle_typeahead(tree, event, response, parent);
             }
             _ => return false,
         }
@@ -70,6 +116,10 @@ impl Grid {
 
     /// Selects an item by key. Shift extends in row-major order; Ctrl or Command toggles.
     pub fn select_item(&mut self, key: &str, modifiers: Modifiers) -> bool {
+        self.select_for_seat(SeatId::PRIMARY, key, modifiers)
+    }
+
+    fn select_for_seat(&mut self, seat: SeatId, key: &str, modifiers: Modifiers) -> bool {
         let Some((key, &place)) = self.locations.get_key_value(key) else {
             return false;
         };
@@ -90,8 +140,27 @@ impl Grid {
             };
             self.selected.select(key.clone(), &[], op);
         }
-        self.selection_cursor = Some(key);
+        self.set_cursor_for_seat(seat, key);
         true
+    }
+
+    pub(super) fn set_cursor_for_seat(&mut self, seat: SeatId, key: RowKey) {
+        if let Some(cell) = self.cell_of(&key) {
+            self.desired_columns.insert(seat, cell.column);
+        }
+        if seat == SeatId::PRIMARY {
+            self.selection_cursor = Some(key);
+        } else {
+            self.seat_cursors.insert(seat, key);
+        }
+    }
+
+    pub(super) fn cursor_for_seat(&self, seat: SeatId) -> Option<&RowKey> {
+        if seat == SeatId::PRIMARY {
+            self.selection_cursor()
+        } else {
+            self.seat_cursors.get(&seat)
+        }
     }
 
     /// Moves to an occupied item in the given direction and scrolls it into view.
@@ -101,38 +170,69 @@ impl Grid {
         direction: NavDirection,
         modifiers: Modifiers,
     ) -> Option<&RowKey> {
-        let next = match self.selection_cursor.as_ref() {
-            Some(current) => match (&self.data, *self.locations.get(current)?) {
-                (Data::Flow { sections, .. }, Place::Flow { section, index }) => {
-                    flow_neighbor(sections, self.lanes(), section, index, direction)
-                }
-                (Data::Matrix(cells), Place::Matrix(cell)) => {
-                    matrix_neighbor(cells, cell, direction)
-                }
-                _ => None,
-            },
-            None => match &self.data {
-                Data::Flow { sections, .. } => {
-                    sections.iter().find_map(|section| section.items.first())
-                }
-                Data::Matrix(cells) => cells.first_key_value().map(|(_, item)| item),
-            },
+        self.move_for_seat(SeatId::PRIMARY, direction, modifiers)
+    }
+
+    fn move_for_seat(
+        &mut self,
+        seat: SeatId,
+        direction: NavDirection,
+        modifiers: Modifiers,
+    ) -> Option<&RowKey> {
+        let desired = self.desired_columns.get(&seat).copied();
+        let next = match self.cursor_for_seat(seat) {
+            Some(current) => self.neighbor(current, direction, desired),
+            None => self.first_item(),
         }?;
         let key = next.key.clone();
         let cell = self.cell_of(&key)?;
         if !modifiers.shift && (modifiers.ctrl || modifiers.meta) {
-            self.selection_cursor = Some(key);
+            self.set_cursor_for_seat(seat, key);
         } else {
             if modifiers.shift
                 && self.selected.anchor().is_none()
-                && let Some(current) = &self.selection_cursor
+                && let Some(current) = self.cursor_for_seat(seat).cloned()
             {
-                self.selected
-                    .select(current.clone(), &[], SelectionOp::Replace);
+                self.selected.select(current, &[], SelectionOp::Replace);
             }
-            self.select_item(&key, modifiers);
+            self.select_for_seat(seat, &key, modifiers);
         }
+        if matches!(direction, NavDirection::Up | NavDirection::Down)
+            && let Some(column) = desired
+        {
+            self.desired_columns.insert(seat, column);
+        }
+        self.reveal_cell(cell);
+        self.cursor_for_seat(seat)
+    }
 
+    fn first_item(&self) -> Option<&GridItem> {
+        match &self.data {
+            Data::Flow { sections, .. } => {
+                sections.iter().find_map(|section| section.items.first())
+            }
+            Data::Matrix(cells) => cells.first_key_value().map(|(_, item)| item),
+        }
+    }
+
+    pub(super) fn neighbor(
+        &self,
+        key: &RowKey,
+        direction: NavDirection,
+        desired: Option<usize>,
+    ) -> Option<&GridItem> {
+        match (&self.data, *self.locations.get(key)?) {
+            (Data::Flow { sections, .. }, Place::Flow { section, index }) => {
+                flow_neighbor(sections, self.lanes(), section, index, direction, desired)
+            }
+            (Data::Matrix(cells), Place::Matrix(cell)) => {
+                matrix_neighbor(cells, cell, direction, desired)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn reveal_cell(&mut self, cell: Cell) {
         let [width, height] = self.viewport;
         let inset = self
             .geometry
@@ -144,10 +244,70 @@ impl Grid {
             })
             .map_or(0.0, |rows| rows.header_height);
         let [columns, rows] = &self.geometry.axes;
-        let left = columns.reveal(cell.column, self.scroll[0], width)?;
-        let top = rows.reveal(cell.row, self.scroll[1] + inset, height - inset)? - inset;
-        self.scroll_to([left, top]);
-        self.selection_cursor()
+        if let (Some(left), Some(top)) = (
+            columns.reveal(cell.column, self.scroll[0], width),
+            rows.reveal(cell.row, self.scroll[1] + inset, height - inset),
+        ) {
+            self.scroll_to([left, top - inset]);
+        }
+    }
+
+    fn handle_typeahead(
+        &mut self,
+        tree: &UiTree,
+        event: &InputEvent,
+        response: &mut InputResponse,
+        parent: fret_core::NodeId,
+    ) -> bool {
+        if tree.input_control_key() != Some(parent)
+            && (response.target != Some(parent) || response.consumed)
+        {
+            return false;
+        }
+        let Some(text) = fret_base::Typeahead::input_text(event, false) else {
+            return false;
+        };
+        let now = std::time::Duration::try_from_secs_f64(tree.input_time())
+            .unwrap_or(std::time::Duration::MAX);
+        if !self.typeahead.push(now, text) {
+            return false;
+        }
+        let mut ordered: Vec<_> = self.locations.iter().collect();
+        ordered.sort_unstable_by_key(|(_, place)| **place);
+        let current = ordered
+            .iter()
+            .position(|(key, _)| Some(*key) == self.selection_cursor());
+        let next = self
+            .typeahead
+            .find(ordered.len(), current, |index| {
+                let key = ordered[index].0;
+                if self
+                    .node(&crate::GridSlot::Item(key.clone()))
+                    .is_some_and(|node| {
+                        tree.semantic_flags(node).intersects(
+                            fret_core::semantics::SemanticsFlags::DISABLED
+                                | fret_core::semantics::SemanticsFlags::HIDDEN,
+                        )
+                    })
+                {
+                    return None;
+                }
+                Some(
+                    self.item(key)
+                        .and_then(|item| item.value.as_str())
+                        .unwrap_or(key.as_str()),
+                )
+            })
+            .map(|index| ordered[index].0.clone());
+        if let Some(key) = next
+            && let Some(cell) = self.cell_of(&key)
+        {
+            self.cancel_focus(SeatId::PRIMARY);
+            self.select_item(&key, Default::default());
+            self.reveal_cell(cell);
+        }
+        response.consumed = true;
+        true
     }
 
     /// Selects items intersecting the rectangle between two content-space points.
@@ -187,7 +347,7 @@ impl Grid {
                 .for_each(|(_, item)| add(item)),
         }
         if let Some(key) = last {
-            self.selection_cursor = Some(key);
+            self.set_cursor_for_seat(SeatId::PRIMARY, key);
         }
     }
 
@@ -199,7 +359,16 @@ impl Grid {
             .is_some_and(|key| !self.locations.contains_key(key))
         {
             self.selection_cursor = None;
+            self.desired_columns.remove(&SeatId::PRIMARY);
         }
+        self.seat_cursors.retain(|seat, key| {
+            let exists = self.locations.contains_key(key);
+            if !exists {
+                self.desired_columns.remove(seat);
+            }
+            exists
+        });
+        self.prune_focus();
     }
 }
 
@@ -260,14 +429,16 @@ fn flow_neighbor(
     section: usize,
     index: usize,
     direction: NavDirection,
+    desired: Option<usize>,
 ) -> Option<&GridItem> {
     let items = &sections[section].items;
     let column = index % lanes;
     let row_start = index - column;
+    let desired = desired.unwrap_or(column).min(lanes - 1);
     match direction {
         NavDirection::Left => (column > 0).then(|| &items[index - 1]),
         NavDirection::Right => (column + 1 < lanes).then(|| items.get(index + 1)).flatten(),
-        NavDirection::Up if row_start >= lanes => items.get(index - lanes),
+        NavDirection::Up if row_start >= lanes => items.get(row_start - lanes + desired),
         NavDirection::Up => {
             let items = sections[..section]
                 .iter()
@@ -276,18 +447,18 @@ fn flow_neighbor(
                 .items
                 .as_slice();
             let start = (items.len() - 1) / lanes * lanes;
-            items.get(start + column.min(items.len() - start - 1))
+            items.get(start + desired.min(items.len() - start - 1))
         }
         NavDirection::Down => {
             let next = row_start.saturating_add(lanes);
             if next < items.len() {
-                return items.get(next + column.min(items.len() - next - 1));
+                return items.get(next + desired.min(items.len() - next - 1));
             }
             let items = &sections[section + 1..]
                 .iter()
                 .find(|section| !section.items.is_empty())?
                 .items;
-            items.get(column.min(items.len() - 1))
+            items.get(desired.min(items.len().min(lanes) - 1))
         }
         _ => None,
     }
@@ -297,6 +468,7 @@ fn matrix_neighbor(
     cells: &BTreeMap<Cell, GridItem>,
     cell: Cell,
     direction: NavDirection,
+    desired: Option<usize>,
 ) -> Option<&GridItem> {
     let start = Cell::new(cell.row, 0);
     let end = Cell::new(cell.row + 1, 0);
@@ -315,13 +487,14 @@ fn matrix_neighbor(
         _ => return None,
     };
     let start = Cell::new(row, 0);
-    let middle = Cell::new(row, cell.column);
+    let desired = desired.unwrap_or(cell.column);
+    let middle = Cell::new(row, desired);
     let end = Cell::new(row + 1, 0);
     cells
         .range(start..middle)
         .next_back()
         .into_iter()
         .chain(cells.range(middle..end).next())
-        .min_by_key(|(candidate, _)| candidate.column.abs_diff(cell.column))
+        .min_by_key(|(candidate, _)| candidate.column.abs_diff(desired))
         .map(|(_, item)| item)
 }

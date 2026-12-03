@@ -71,7 +71,7 @@ pub enum GroupValue {
 }
 
 impl GroupValue {
-    fn of(value: &UiValue) -> Self {
+    pub(crate) fn of(value: &UiValue) -> Self {
         match ValueKey::try_from(value) {
             Ok(key) => Self::Key(key),
             Err(_) => match value {
@@ -155,6 +155,37 @@ impl RawRows {
 
     pub fn get(&self, key: &str) -> Option<&Row> {
         self.keys.get(key).map(|&index| &self.rows[index])
+    }
+
+    pub fn retain_expansion_keys(&self, toggled: &mut HashSet<TableRowKey>) {
+        let mut groups = HashMap::<_, HashSet<_>>::new();
+        toggled.retain(|key| match key {
+            TableRowKey::Data(key) => self.keys.contains_key(key),
+            TableRowKey::Group { column, value } => groups
+                .entry(column.clone())
+                .or_insert_with(|| {
+                    self.rows
+                        .iter()
+                        .filter(|row| row.parent.is_none())
+                        .map(|row| GroupValue::of(row.cell(column).unwrap_or(&UiValue::Null)))
+                        .collect()
+                })
+                .contains(value),
+        });
+    }
+
+    pub fn move_relative(&mut self, source: &str, target: &str, after: bool) -> bool {
+        let (Some(&source), Some(&target)) = (self.keys.get(source), self.keys.get(target)) else {
+            return false;
+        };
+        let index = target + usize::from(after) - usize::from(source < target);
+        if source == index {
+            return false;
+        }
+        let row = self.rows.remove(source);
+        self.rows.insert(index, row);
+        *self = Self::new(std::mem::take(&mut self.rows)).expect("source order preserves ancestry");
+        true
     }
 
     pub fn project(
@@ -281,6 +312,19 @@ pub(crate) struct RowOrder {
     pub selectable: Vec<RowKey>,
     // Projection index followed by the data-only selection index.
     pub positions: HashMap<RowKey, (usize, usize)>,
+}
+
+impl RowOrder {
+    pub fn index(&self, key: &TableRowKey) -> Option<usize> {
+        match key {
+            TableRowKey::Data(key) => self.positions.get(key).map(|&(index, _)| index),
+            TableRowKey::Group { .. } => self
+                .groups
+                .iter()
+                .copied()
+                .find(|&index| &self.rows[index].key == key),
+        }
+    }
 }
 
 fn compare_rows(a: &Row, b: &Row, sort: &[SortColumn]) -> Ordering {

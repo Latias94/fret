@@ -58,7 +58,7 @@ impl GridMounts {
         self.entries.get_mut(&node).map(|entry| &mut entry.grid)
     }
 
-    /// Applies a drop between grid roots in this mount. Pass the same root for a local reorder.
+    /// Applies a source `DragEnd` between grid roots. Pass the same root for a local reorder.
     pub fn apply_drop(
         &mut self,
         tree: &UiTree,
@@ -110,6 +110,11 @@ impl GridMounts {
                 .filter_map(|&node| self.get(node))
                 .flat_map(Grid::slot_nodes),
         );
+        for &node in &delta.sessions_reset {
+            if let Some(grid) = self.get_mut(node) {
+                grid.reset_sessions();
+            }
+        }
         let mut errors = Vec::new();
         let Some(mounted) = mounted else {
             return errors;
@@ -193,6 +198,7 @@ impl GridMounts {
             }
             entry.authored_layout = layout;
             entry.authored_options = options;
+            entry.grid.invalidate_content();
             entry.grid.publish_collection_semantics(tree, node);
         } else {
             let mut grid = Grid::new(layout.clone())?;

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use fret_core::{
-    CommitPolicy, InputEvent, InputResponse, NodeId, NodeKind, PointerButton, PointerId, UiTree,
-    UiValue, WriteBinding,
+    ActiveInputDevice, CommitPolicy, InputEvent, InputResponse, NodeId, NodeKind, PointerButton,
+    PointerId, SeatId, UiTree, UiValue, WriteBinding,
     input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, NavDirection, PointerPhase},
     layout::{LayoutPass, Size, ViewportMetrics},
-    semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole},
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
 };
 use fret_data::{
     DataStore,
@@ -14,8 +14,9 @@ use fret_data::{
     patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_table::{
-    CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, DEFAULT_ROW_HEIGHT, PoolChange, Row,
-    TableNodeChange, TableRowKey, Tables, WindowRequest,
+    CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, DEFAULT_ROW_HEIGHT, Filter, MountedTable,
+    PoolChange, Row, SelectionMode, SortColumn, SortDirection, TableNodeChange, TableRowKey,
+    Tables, WindowRequest,
 };
 
 const SOURCE: &str = r#"
@@ -25,6 +26,43 @@ const SOURCE: &str = r#"
         }
     }
 "#;
+
+#[test]
+fn cancelled_seat_scroll_request_falls_back_to_the_remaining_reveal() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let outside = ui
+        .tree
+        .spawn_child(surface, NodeKind::Box, Default::default())
+        .unwrap();
+    ui.tree
+        .set_control_focus_mode(outside, Some(fret_core::FocusMode::All));
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["first", "second", "third", "last"].map(Row::new).into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [120.0, 20.0],
+        ..Default::default()
+    };
+    let window = table.table.window(request);
+    let primary = SeatId::PRIMARY;
+    let other = SeatId(7);
+    let row = |key: &str| TableRowKey::Data(key.into());
+    assert!(table.focus_item(&mut ui.tree, surface, primary, row("third"), &window));
+    let primary_offset = table.take_scroll_request_in(&ui.tree).unwrap();
+    assert!(table.focus_item(&mut ui.tree, surface, other, row("last"), &window));
+    assert!(table.table.resize_row("first", Some(20.5)));
+    let _ = table.table.window(request);
+    assert!(ui.tree.set_focus_for_seat(surface, other, outside));
+    assert_eq!(
+        table.take_scroll_request_in(&ui.tree),
+        Some(primary_offset + 10.0)
+    );
+    assert!(ui.tree.set_focus_for_seat(surface, primary, outside));
+    assert_eq!(table.take_scroll_request_in(&ui.tree), None);
+}
 
 struct Fixture {
     tree: UiTree,
@@ -261,6 +299,11 @@ fn cell(row: &str, column: &str) -> CellKey {
     }
 }
 
+fn layout_and_settle(tree: &mut UiTree, table: &mut MountedTable) {
+    tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 120.0])));
+    table.settle_focus(tree);
+}
+
 fn through_clip(tree: &UiTree, node: NodeId) -> Option<NodeId> {
     let clip = tree.parent(node)?;
     assert!(tree.style(clip).unwrap().clip_children);
@@ -368,8 +411,249 @@ fn accessible_actions_expand_rows_and_keyboard_reveals_unrealized_rows() {
     table
         .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
         .unwrap();
+    assert_ne!(ui.tree.focused(), table.row_node(&row("child")));
+    layout_and_settle(&mut ui.tree, table);
     assert_eq!(ui.tree.focused(), table.row_node(&row("child")));
     assert!(table.table.row_selection().contains("child"));
+}
+
+#[test]
+fn focus_requests_are_independent_by_seat_and_revoke_on_filter_aba() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["a", "b", "c", "d"].map(Row::new).into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [120.0, 21.0],
+        ..Default::default()
+    };
+    let initial = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &initial, |_, _| {})
+        .unwrap();
+    let start = table.row_node(&row("a")).unwrap();
+    let secondary = SeatId(1);
+    assert!(ui.tree.set_focus_for_seat(surface, SeatId::PRIMARY, start));
+    assert!(ui.tree.set_focus_for_seat(surface, secondary, start));
+    assert!(table.focus_item(&mut ui.tree, surface, SeatId::PRIMARY, row("c"), &initial));
+    assert!(table.focus_item(&mut ui.tree, surface, secondary, row("d"), &initial));
+    assert!(ui.tree.set_focus_for_seat(surface, SeatId::PRIMARY, start));
+    let reveal = table.take_scroll_request().unwrap();
+    let last_page = table.table.window(WindowRequest {
+        scroll: [0.0, reveal],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &last_page, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert_ne!(ui.tree.focused(), table.row_node(&row("c")));
+    assert_eq!(
+        ui.tree.focused_for_seat(secondary),
+        table.row_node(&row("d"))
+    );
+
+    assert!(table.focus_item(&mut ui.tree, surface, secondary, row("a"), &last_page));
+    table.table.set_filters(vec![Filter::Equals {
+        column: "missing".into(),
+        value: UiValue::Bool(true),
+    }]);
+    table.table.set_filters(Vec::new());
+    let restored = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &restored, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert_ne!(
+        ui.tree.focused_for_seat(secondary),
+        table.row_node(&row("a"))
+    );
+    assert!(table.take_scroll_request().is_none());
+}
+
+#[test]
+fn fixed_header_selection_and_pool_traversal_follow_the_current_table_order() {
+    let mut ui = Fixture::from_source(
+        r#"
+        template Main {
+            box role=table {
+                data_table role=box
+                box role=row {
+                    text role=columnheader value=Name
+                    text role=columnheader value=Rank
+                }
+            }
+        }
+    "#,
+    );
+    let viewport = ui.divider;
+    let header = ui.tree.children(ui.id)[1];
+    let table = ui.tables.get_mut(viewport).unwrap();
+    table
+        .table
+        .set_columns(vec![
+            ColumnDef::new("name", 40.0),
+            ColumnDef::new("rank", 40.0),
+        ])
+        .unwrap();
+    let ranked = |key, rank| {
+        let mut record = Row::new(key);
+        record.cells.insert("rank".into(), UiValue::I64(rank));
+        record
+    };
+    table
+        .table
+        .set_rows(vec![ranked("one", 1), ranked("two", 2)])
+        .unwrap();
+    assert!(table.table.select_cell("two", "rank", false, false));
+    let request = WindowRequest {
+        viewport: [80.0, 48.0],
+        ..Default::default()
+    };
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    assert_eq!(ui.tree.children(ui.id), [header, viewport]);
+    let position = |tree: &UiTree, node| tree.semantic_node(node).unwrap().position_in_set;
+    assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(3));
+    assert_eq!(window.column_count(), 2);
+    assert_eq!(position(&ui.tree, header), Some(1));
+    assert_eq!(position(&ui.tree, ui.tree.children(header)[1]), Some(2));
+    let first = table.row_node(&row("one")).unwrap();
+    let second = table.row_node(&row("two")).unwrap();
+    let selected = table.cell_node(&cell("two", "rank")).unwrap();
+    let name = table.cell_node(&cell("two", "name")).unwrap();
+    assert_eq!(position(&ui.tree, first), Some(2));
+    assert!(
+        ui.tree
+            .semantic_node(selected)
+            .unwrap()
+            .flags
+            .contains(SemanticsFlags::SELECTED)
+    );
+
+    table.table.set_sort(vec![SortColumn {
+        column: "rank".into(),
+        direction: SortDirection::Descending,
+    }]);
+    assert!(table.table.move_column("rank", 0));
+    let sorted = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &sorted, |_, _| {})
+        .unwrap();
+    assert_eq!(
+        ui.tree.children(ui.tree.parent(first).unwrap()),
+        [second, first]
+    );
+    assert_eq!(
+        ui.tree.children(ui.tree.parent(selected).unwrap()),
+        [selected, name]
+    );
+    assert_eq!(position(&ui.tree, second), Some(2));
+    assert_eq!(position(&ui.tree, selected), Some(1));
+}
+
+#[test]
+fn paging_select_all_typeahead_and_reorder_share_the_projected_rows() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_selection_mode(SelectionMode::Multiple, SelectionMode::Single);
+    table
+        .table
+        .set_rows(["alpha", "bravo", "charlie", "delta"].map(Row::new).into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [120.0, 21.0],
+        ..Default::default()
+    };
+    let first = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &first, |_, _| {})
+        .unwrap();
+    ui.tree.set_focus(table.row_node(&row("alpha")));
+    let key = |key, modifiers| InputEvent::KeyDown {
+        stroke: KeyStroke::logical(key, modifiers),
+        repeat: false,
+    };
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &first,
+        &key(KeyCode::PageDown, Modifiers::default())
+    ));
+    let offset = table.take_scroll_request().unwrap();
+    let page = table.table.window(WindowRequest {
+        scroll: [0.0, offset],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &page, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert_eq!(ui.tree.focused(), table.row_node(&row("charlie")));
+    let primary = ui.tree.shortcut_platform().primary_modifiers();
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &page,
+        &key(KeyCode::Character("a".into()), primary)
+    ));
+    assert_eq!(table.table.row_selection().len(), 4);
+    assert!(table.handle_row_key(&mut ui.tree, &page, &InputEvent::TextCommit("de".into())));
+    let offset = table.take_scroll_request().unwrap();
+    let end = table.table.window(WindowRequest {
+        scroll: [0.0, offset],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &end, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    let delta = table.row_node(&row("delta")).unwrap();
+    assert_eq!(ui.tree.focused(), Some(delta));
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &end,
+        &key(KeyCode::GamepadL1, Modifiers::default())
+    ));
+    assert_eq!(table.table.row_order()[2].key, row("delta"));
+    let offset = table.take_scroll_request().unwrap();
+    let reordered = table.table.window(WindowRequest {
+        scroll: [0.0, offset],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &reordered, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    assert_eq!(ui.tree.focused(), table.row_node(&row("delta")));
+    assert!(table.handle_row_key(
+        &mut ui.tree,
+        &reordered,
+        &key(
+            KeyCode::Arrow(NavDirection::Up),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            }
+        )
+    ));
+    assert_eq!(table.table.row_order()[1].key, row("delta"));
+    assert!(ui.tree.set_focus_in(surface, ui.id));
+    assert!(!table.handle_row_key(
+        &mut ui.tree,
+        &reordered,
+        &InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId(1)
+        }
+    ));
 }
 
 #[test]
@@ -590,6 +874,7 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     assert_eq!(ui.tree.len(), live_count);
     assert!(table.cell_node(&cell("two", "name")).is_none());
     let current = table.cell_node(&cell("two", "value")).unwrap();
+    let identity = ui.tree.semantics_id(current);
     assert_eq!(through_clip(&ui.tree, current), Some(stable_row));
     assert_eq!(
         position(&ui.tree, current, SemanticsRole::Cell),
@@ -605,13 +890,23 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
         scroll: [0.0, 21.0],
         ..request
     });
+    let mut refreshed = 0;
     table
-        .reconcile_nodes(&mut ui.tree, &changed, |_, _| {
-            panic!("the window's keys survived")
+        .reconcile_nodes(&mut ui.tree, &changed, |_, event| match event {
+            TableNodeChange::Row(PoolChange::Bind { key, previous, .. }) => {
+                assert_eq!(previous, Some(key))
+            }
+            TableNodeChange::Cell(PoolChange::Bind { key, previous, .. }) => {
+                assert_eq!(previous, Some(key));
+                refreshed += 1;
+            }
+            _ => panic!("the window's keys survived"),
         })
         .unwrap();
+    assert_eq!(refreshed, 2);
     assert_eq!(table.row_node(&row("two")), Some(stable_row));
     assert_eq!(table.cell_node(&cell("two", "value")), Some(current));
+    assert_eq!(ui.tree.semantics_id(current), identity);
     assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(4));
     assert_eq!(
         position(&ui.tree, stable_row, SemanticsRole::Row),
@@ -786,12 +1081,15 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
 }
 
 #[test]
-fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
+fn active_edit_pins_exact_cell_across_both_axes_until_it_becomes_ineligible() {
     let mut ui = Fixture::new();
     let name = ui.store.path("name");
     let value = ui.store.path("value");
     let table = ui.tables.get_mut(ui.id).unwrap();
-    table.table.set_rows(vec![Row::new("one")]).unwrap();
+    table
+        .table
+        .set_rows(vec![Row::new("one"), Row::new("two")])
+        .unwrap();
     table
         .table
         .set_columns(vec![
@@ -833,15 +1131,15 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
             tree.set_text_input(node, Some(Default::default()));
         }
     };
-    let pinned_rows = ["one".into()];
     let request = WindowRequest {
-        viewport: [40.0, 21.0],
-        pinned_rows: &pinned_rows,
+        viewport: [40.0, 10.5],
         ..WindowRequest::default()
     };
     let first = table.table.window(request);
     table.reconcile_nodes(&mut ui.tree, &first, bind).unwrap();
     let node = table.cell_node(&cell("one", "name")).unwrap();
+    let row_node = table.row_node(&row("one")).unwrap();
+    let identity = ui.tree.semantics_id(node);
     let root = ui.mounted.root();
     ui.tree.set_focus(Some(node));
     let _ = ui.tree.dispatch(
@@ -854,14 +1152,26 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "First draft");
 
     let second = table.table.window(WindowRequest {
-        scroll: [40.0, 0.0],
+        scroll: [40.0, 10.5],
         ..request
     });
     table.reconcile_nodes(&mut ui.tree, &second, bind).unwrap();
-    assert_eq!(table.cell_node(&cell("one", "value")), Some(node));
-    assert_eq!(ui.tree.focused(), table.row_node(&row("one")));
+    assert_eq!(table.row_node(&row("one")), Some(row_node));
+    assert_eq!(table.cell_node(&cell("one", "name")), Some(node));
+    assert_eq!(ui.tree.semantics_id(node), identity);
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "First draft");
+    assert!(table.cell_node(&cell("one", "value")).is_none());
+    assert!(table.cell_node(&cell("two", "name")).is_none());
+    assert!(table.cell_node(&cell("two", "value")).is_some());
+    assert!(table.table.set_column_visible("name", false));
+    let hidden = table.table.window(WindowRequest {
+        scroll: second.scroll,
+        ..request
+    });
+    table.reconcile_nodes(&mut ui.tree, &hidden, bind).unwrap();
+    assert!(table.cell_node(&cell("one", "name")).is_none());
+    assert_ne!(ui.tree.focused(), Some(node));
     assert!(!ui.tree.is_text_editing(node));
-    assert_eq!(ui.tree.kind(node), Some(&NodeKind::Text("Second".into())));
     let _ = ui.tree.dispatch(
         root,
         InputEvent::KeyDown {

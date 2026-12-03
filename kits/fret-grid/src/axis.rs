@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-use fret_base::{ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis};
+use fret_base::{
+    ReadingAnchor, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis,
+};
 
 use crate::GridError;
 
@@ -48,11 +50,53 @@ impl Axis {
         }
     }
 
-    fn lookup(&self, offset: f64) -> usize {
+    pub(crate) fn lookup(&self, offset: f64) -> usize {
         match self {
             Self::Direct(axis) => axis.lookup(offset),
             Self::Sectioned(rows) => rows.lookup(offset),
         }
+    }
+
+    pub fn capture<Key>(
+        &self,
+        offset: f64,
+        viewport: f64,
+        mode: ScrollAnchor,
+        band: usize,
+        key: Key,
+    ) -> ReadingAnchor<Key> {
+        if let Self::Direct(axis) = self {
+            return ReadingAnchor::capture(axis, offset, viewport, mode, band, key);
+        }
+        let limit = (self.total() - viewport).max(0.0);
+        ReadingAnchor {
+            key,
+            index: band,
+            within_row_offset: (offset - self.prefix(band)).max(0.0),
+            at_tail: mode == ScrollAnchor::End && limit - offset <= 1e-3,
+        }
+    }
+
+    pub fn restore<Key>(
+        &self,
+        anchor: &ReadingAnchor<Key>,
+        viewport: f64,
+        band: Option<usize>,
+    ) -> f64 {
+        if let Self::Direct(axis) = self {
+            return anchor.restore(axis, viewport, band);
+        }
+        let limit = (self.total() - viewport).max(0.0);
+        if anchor.at_tail {
+            return limit;
+        }
+        let Some(last) = self.len().checked_sub(1) else {
+            return 0.0;
+        };
+        let band = band.unwrap_or(anchor.index).min(last);
+        (self.prefix(band) + anchor.within_row_offset)
+            .min(self.prefix(band + 1))
+            .min(limit)
     }
 
     pub fn overlapping(&self, start: f64, end: f64) -> Range<usize> {

@@ -1,14 +1,21 @@
-use std::{collections::HashMap, iter::successors, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    iter::successors,
+    sync::Arc,
+    time::Duration,
+};
 
-use fret_base::{BaseRuntime, ControlId, ControlInputSnapshot, TreeRow, TreeView, TreeViewSkin};
+use fret_base::{
+    BaseRuntime, ControlEvent, ControlId, ControlInput, ControlInputSnapshot, TreeRow, TreeView,
+};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, Modifiers, NodeId, NodeKind, PointerButton, PseudoState,
-    SeatId, UiAction, UiTree,
-    behaviors::{RowKey, SelectionMode, SelectionModel, SelectionOp},
-    input::{DragKindId, DropZone},
+    ChangeSource, InputEvent, InputResponse, KeyCode, NodeId, NodeKind, PseudoState, SeatId,
+    UiAction, UiTree,
+    behaviors::RowKey,
+    input::DropZone,
     layout::{LayoutDirection, Length},
     paint::{PaintOverlay, PaintOverlayContext},
-    semantics::{ControlSemantics, SemanticActionRequest, SemanticsActions, SemanticsRole},
+    semantics::SemanticActionRequest,
     text::{FontWeight, RichText, TextSpan},
 };
 use fret_data::{
@@ -21,9 +28,8 @@ use fret_render::{Color, DrawList, Rect};
 use super::model::{GROUP_SIZE, SceneObject};
 use super::{Result, token_color};
 
-const ROW_CAPACITY: usize = 160;
 const INDENT: f32 = 12.0;
-const TREE_DRAG: DragKindId = DragKindId(1_179_796_820);
+const DROP_ACTION: &str = "editor.outliner_drop";
 const PARENTS: [Option<usize>; GROUP_SIZE] = [
     None,
     Some(0),
@@ -43,14 +49,13 @@ pub(super) struct Hierarchy {
     pub panel: NodeId,
     sticky: NodeId,
     query: PathId,
+    selection_path: PathId,
     control: ControlId,
     base: BaseRuntime,
     model: TreeModel,
-    selection: SelectionModel<RowKey>,
     layers: HashMap<RowKey, u8>,
-    locks: std::collections::HashSet<RowKey>,
+    locks: HashSet<RowKey>,
     input: Option<ControlInputSnapshot>,
-    pending_selection: Option<(RowKey, SelectionOp)>,
     tick: u64,
     view_geometry: Option<(Option<Rect>, [f32; 2])>,
     pub paint: GuidePaint,
@@ -87,19 +92,14 @@ impl Hierarchy {
                 .ok_or("Outliner skin part missing")
         };
         let (outline, panel, sticky) = (find("outline")?, find("rows")?, find("outline-sticky")?);
+        let selection_path = mount
+            .instance(outline)
+            .and_then(|instance| mount.local_path(instance, "selection"))
+            .ok_or("Outliner selection binding missing")?;
         ui.tree.append_child(parent, mount.root())?;
         let mut base = BaseRuntime::default();
         base.attach(&mut ui.tree, &mut ui.store, &mount)?;
         let control = base.control(outline).ok_or("Outliner controller missing")?;
-        base.set_tree_view_skin(
-            &mut ui.tree,
-            &mut ui.store,
-            &mount,
-            control,
-            TreeViewSkin::new(module, "studio::WorkbenchOutlinerRow", ROW_CAPACITY)
-                .with_overscan(2)
-                .with_drag_kind(TREE_DRAG),
-        )?;
         let model = TreeModel::new(objects.iter().map(|object| {
             let slot = object.id % GROUP_SIZE;
             let mut row = TreeRow::new(object.id.to_string(), object.name.as_str());
@@ -107,28 +107,31 @@ impl Hierarchy {
             row.expanded = PARENTS.contains(&Some(slot));
             row
         }));
-        let mut selection = SelectionModel::new(SelectionMode::Multiple);
-        selection.select("0".into(), &[], SelectionOp::Replace);
         let mut hierarchy = Self {
             mount,
             outline,
             panel,
             sticky,
             query,
+            selection_path,
             control,
             base,
             model,
-            selection,
             layers: HashMap::new(),
             locks: Default::default(),
             input: None,
-            pending_selection: None,
             tick: 0,
             view_geometry: None,
             paint: GuidePaint::default(),
         };
         ui.tree.set_control_hidden(sticky, true);
         hierarchy.replace_rows(&mut ui.tree, &mut ui.store)?;
+        let selection = hierarchy.model.row("0").map(|_| UiValue::from("0"));
+        let _ = ui.store.set(
+            selection_path,
+            UiValue::List(selection.into_iter().collect()),
+        );
+        hierarchy.flush(&mut ui.tree, &mut ui.store)?;
         Ok(hierarchy)
     }
 
@@ -211,17 +214,6 @@ impl Hierarchy {
 
     pub fn before_input(&mut self, ui: &mut HostedSurface, event: &InputEvent) {
         self.input = Some(self.base.capture_input(&ui.tree, event));
-        self.pending_selection = None;
-        if let InputEvent::PointerDown {
-            button: PointerButton::Primary,
-            point,
-            ..
-        } = *event
-            && let Some(hit) = ui.tree.hit_test(ui.root, point)
-            && let Some(key) = self.main_row_key(&ui.tree, hit).cloned()
-        {
-            self.pending_selection = Some((key, selection_op(ui.tree.input_modifiers())));
-        }
     }
 
     /// Lets base controls see the native dispatch result, including focus and IME changes.
@@ -233,83 +225,50 @@ impl Hierarchy {
     ) -> Option<Vec<usize>> {
         let state = self.input.take()?;
         let previous = self.active_key(&ui.tree).cloned();
-        if !matches!((event, response.target), (InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. }, Some(target)) if accessory(&ui.tree, target))
-        {
+        let selection = self.base.state(self.control)?.accepted_value().clone();
+        let accessory_click = matches!((event, response.target),
+            (InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. }, Some(target))
+                if accessory(&ui.tree, target));
+        let drop_release = matches!(event, InputEvent::PointerUp { .. })
+            && ui.tree.pending_actions().iter().any(|action| {
+                matches!(action, UiAction::DragDrop { target, .. } if self.view().row_key(*target).is_some())
+            });
+        if !accessory_click || drop_release {
             self.base
                 .route_input(&mut ui.tree, &mut ui.store, ui.root, event, state, response);
         }
-        let modifiers = ui.tree.input_modifiers();
-        let selection = match event {
-            InputEvent::PointerDown { .. } => self.pending_selection.take(),
-            InputEvent::KeyDown { stroke, .. } if ui.tree.focused() == Some(self.outline) => {
-                let current = self.active_key(&ui.tree)?;
-                match stroke.key {
-                    KeyCode::Home | KeyCode::End | KeyCode::Arrow(_)
-                        if Some(current) != previous.as_ref() =>
-                    {
-                        Some((current.clone(), selection_op(modifiers)))
-                    }
-                    KeyCode::Enter | KeyCode::Space
-                        if ui.tree.input_activation() == Some(self.outline) =>
-                    {
-                        Some((current.clone(), selection_op(modifiers)))
-                    }
-                    KeyCode::Delete if !modifiers.shortcut() && !self.selection.is_empty() => {
-                        let action = ui.store.action_interner_mut().intern("editor.delete");
-                        ui.tree.emit_action(UiAction::Trigger {
-                            source: self.outline,
-                            action,
-                            payload: Some(UiValue::List(
-                                self.selection
-                                    .iter()
-                                    .map(|key| key.as_str().into())
-                                    .collect(),
-                            )),
-                            source_kind: fret_core::ChangeSource::Keyboard,
-                            seat: event.seat(),
-                            surface: ui.surface_origin(),
-                            tx: fret_core::TransactionId::allocate(),
-                            point: None,
-                            command_context: None,
-                        });
-                        response.consumed = true;
-                        None
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        selection.map(|(key, op)| self.select(key, op))
+        if matches!(event, InputEvent::KeyDown { stroke, .. }
+            if !stroke.modifiers.alt && !stroke.modifiers.shortcut()
+                && matches!(stroke.key, KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Arrow(_)))
+            && ui.tree.focused_for_seat(event.seat()) == Some(self.outline)
+            && self.base.state(self.control)?.accepted_value() == &selection
+            && let Some(current) = self.active_key(&ui.tree)
+            && Some(current) != previous.as_ref()
+            && let Some(target) = self.view().row_node(current)
+        {
+            self.base.handle(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                ControlInput {
+                    target,
+                    source: ChangeSource::Keyboard,
+                    seat: event.seat(),
+                    event: ControlEvent::Activate,
+                },
+            );
+        }
+        let accepted = self.base.state(self.control)?.accepted_value();
+        (accepted != &selection || self.active_key(&ui.tree) != previous.as_ref())
+            .then(|| Self::selection_ids(accepted))
     }
 
-    fn select(&mut self, key: RowKey, op: SelectionOp) -> Vec<usize> {
-        let range = if op == SelectionOp::Extend {
-            self.selection.anchor().and_then(|anchor| {
-                let (a, b) = (
-                    self.view().row_info(anchor)?.index,
-                    self.view().row_info(&key)?.index,
-                );
-                Some(
-                    self.view()
-                        .visible_keys()
-                        .skip(a.min(b))
-                        .take(a.abs_diff(b) + 1)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            })
-        } else {
-            None
-        };
-        if let Some(range) = range {
-            self.selection.extend_to(key, range);
-        } else {
-            self.selection.select(key, &[], op);
-        }
-        let mut ids: Vec<_> = self
-            .selection
+    fn selection_ids(selection: &UiValue) -> Vec<usize> {
+        let mut ids: Vec<_> = selection
+            .as_list()
+            .unwrap_or_default()
             .iter()
+            .filter_map(UiValue::as_str)
             .filter_map(|key| key.parse().ok())
             .collect();
         ids.sort_unstable();
@@ -321,7 +280,6 @@ impl Hierarchy {
         ui: &mut HostedSurface,
         request: SemanticActionRequest,
     ) -> Option<Vec<usize>> {
-        let key = self.view().row_key(request.target).cloned();
         self.base.dispatch_semantic(
             &mut ui.tree,
             &mut ui.store,
@@ -329,16 +287,9 @@ impl Hierarchy {
             SeatId::PRIMARY,
             request,
         )?;
-        Some(
-            if let Some(key) = key.filter(|_| request.action == SemanticsActions::ACTIVATE) {
-                self.select(key, SelectionOp::Replace)
-            } else {
-                self.selection
-                    .iter()
-                    .filter_map(|key| key.parse().ok())
-                    .collect()
-            },
-        )
+        Some(Self::selection_ids(
+            self.base.state(self.control)?.accepted_value(),
+        ))
     }
 
     pub fn set_query(&mut self, ui: &mut HostedSurface, path: PathId) -> Result<()> {
@@ -358,16 +309,6 @@ impl Hierarchy {
     pub fn active_key<'a>(&'a self, tree: &UiTree) -> Option<&'a RowKey> {
         self.view()
             .row_key(tree.semantic_node(self.outline)?.active_descendant?)
-    }
-
-    fn main_row_key<'a>(&'a self, tree: &UiTree, hit: NodeId) -> Option<&'a RowKey> {
-        if accessory(tree, hit)
-            || tree.key(hit) == Some("outline-fold")
-            || tree.key(hit) == Some("outline-rename")
-        {
-            return None;
-        }
-        successors(Some(hit), |node| tree.parent(*node)).find_map(|node| self.view().row_key(node))
     }
 
     pub fn start_rename(&mut self, ui: &mut HostedSurface, key: &str) {
@@ -393,8 +334,11 @@ impl Hierarchy {
         let removed = self
             .model
             .remove_many(keys.iter().filter_map(UiValue::as_str));
-        self.selection.clear();
         self.replace_rows(&mut ui.tree, &mut ui.store)?;
+        let _ = ui
+            .store
+            .set(self.selection_path, UiValue::List(Default::default()));
+        self.flush(&mut ui.tree, &mut ui.store)?;
         Ok(removed)
     }
 
@@ -403,34 +347,52 @@ impl Hierarchy {
         ui: &mut HostedSurface,
         action: &UiAction,
     ) -> Result<Option<TreeReparent>> {
-        let UiAction::DragDrop {
-            source: Some(source),
-            target,
-            payload,
-            zone,
+        let UiAction::Trigger {
+            source,
+            action,
+            payload: Some(payload),
+            surface,
             ..
         } = action
         else {
             return Ok(None);
         };
-        if payload.kind != TREE_DRAG
-            || !self
-                .base
-                .tree_view_allows_drop(&ui.tree, Some(*source), *target, payload, *zone)
+        if *source != self.outline
+            || *surface != ui.surface_origin()
+            || ui.store.action_interner().resolve(*action) != Some(DROP_ACTION)
         {
             return Ok(None);
         }
-        let view = self.base.tree_view(self.control).expect("mounted Outliner");
-        let (Some(from), Some(to)) = (view.row_key(*source), view.row_key(*target)) else {
+        let Some(payload) = payload.as_object() else {
             return Ok(None);
         };
-        if self.locks.contains(from) || self.locks.contains(to) {
-            return Ok(None);
-        }
-        let Some(edit) = self.model.reparent(from, to, *zone) else {
+        let (Some(sources), Some(target), Some(zone)) = (
+            payload.get("sources").and_then(UiValue::as_list),
+            payload.get("target").and_then(UiValue::as_str),
+            payload.get("zone").and_then(UiValue::as_str),
+        ) else {
             return Ok(None);
         };
-        self.replace_rows(&mut ui.tree, &mut ui.store)?;
+        let zone = match zone {
+            "before" => DropZone::Before,
+            "after" => DropZone::After,
+            "inside" => DropZone::Inside,
+            _ => return Ok(None),
+        };
+        let Some(sources) = sources
+            .iter()
+            .map(UiValue::as_str)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let Some(edit) = self
+            .model
+            .plan_reparent(&sources, target, zone, &self.locks)
+        else {
+            return Ok(None);
+        };
+        self.replay(ui, &edit, true)?;
         Ok(Some(edit))
     }
 
@@ -441,7 +403,11 @@ impl Hierarchy {
         redo: bool,
     ) -> Result<()> {
         self.model.replay(edit, redo)?;
-        self.replace_rows(&mut ui.tree, &mut ui.store)
+        if let Err(error) = self.replace_rows(&mut ui.tree, &mut ui.store) {
+            self.model.replay(edit, !redo)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn toggle_lock(&mut self, key: &str) {
@@ -464,7 +430,6 @@ impl Hierarchy {
     ) -> Result<()> {
         let ink = token_color(store, &self.mount, "$studio::accent.primary")?;
         let guide_ink = token_color(store, &self.mount, "$studio::border.subtle")?;
-        let focus = tree.focused();
         let rtl = tree
             .style(self.outline)
             .is_some_and(|style| style.direction == LayoutDirection::Rtl);
@@ -476,43 +441,6 @@ impl Hierarchy {
             let Some(object) = key.parse::<usize>().ok().and_then(|id| objects.get(id)) else {
                 continue;
             };
-            if let Some(glyph) = tree.find_by_key(item, "outline-disclosure-glyph") {
-                let channel = tree.intern_state_attr_channel("editor.outliner");
-                let expanded = tree
-                    .find_by_key(item, "outline-fold")
-                    .is_some_and(|fold| tree.state_attr(fold, "data-state") == Some("expanded"));
-                tree.set_state_attr(glyph, channel, "data-expanded", expanded.then_some("true"));
-            }
-            let padding = Length::Px(4.0 + INDENT * info.depth.min(8) as f32);
-            if tree
-                .style(item)
-                .is_some_and(|style| style.padding.start != padding)
-            {
-                tree.node_mut(item)?
-                    .edit_style(|style| style.padding.start = padding)?;
-            }
-            let selected = self.selection.contains(key);
-            // Keep the controller's expansion and activation semantics when projecting app selection.
-            let owned = PseudoState::SELECTED | PseudoState::OPEN | PseudoState::DISABLED;
-            let mut state = tree.pseudo_state(item) & owned;
-            state.set(PseudoState::SELECTED, selected);
-            let actions = tree
-                .semantic_node(item)
-                .map_or(SemanticsActions::empty(), |entry| entry.actions);
-            tree.set_control_semantics(
-                item,
-                Some(ControlSemantics {
-                    role: SemanticsRole::TreeItem,
-                    owned,
-                    state,
-                    actions,
-                    label: Some(info.row.label.clone()),
-                    level: Some(info.depth),
-                    size_of_set: Some(info.size_of_set),
-                    position_in_set: Some(info.position_in_set),
-                    ..Default::default()
-                }),
-            );
             let bits = [
                 !object.visible,
                 self.locks.contains(key),
@@ -527,7 +455,7 @@ impl Hierarchy {
                 }
             }
             if let Some(node) = tree.find_by_key(item, "outline-label") {
-                let editing = tree.find_by_key(item, "outline-rename") == focus;
+                let editing = tree.state_attr(item, "data-editing") == Some("true");
                 tree.set_control_hidden(node, editing);
                 if let Some(matched) = info.matched {
                     let rich = RichText {
@@ -566,14 +494,14 @@ impl Hierarchy {
             tree.node_mut(self.sticky)?
                 .set_text(sticky.label.as_str())?;
             let top = Length::Px(sticky.offset as f32);
-            let start = Length::Px(6.0 + INDENT * sticky.depth.min(8) as f32);
-            if tree
-                .style(self.sticky)
-                .is_some_and(|style| style.inset.top != top || style.padding.start != start)
-            {
+            let start = Length::Px(6.0 + INDENT * sticky.depth as f32);
+            if tree.style(self.sticky).is_some_and(|style| {
+                style.inset.top != top || style.padding.start != start || style.opacity != 1.0
+            }) {
                 tree.node_mut(self.sticky)?.edit_style(|style| {
                     style.inset.top = top;
                     style.padding.start = start;
+                    style.opacity = 1.0;
                 })?;
             }
             tree.set_control_hidden(self.sticky, false);
@@ -595,16 +523,6 @@ fn accessory(tree: &UiTree, node: NodeId) -> bool {
         })
 }
 
-fn selection_op(modifiers: Modifiers) -> SelectionOp {
-    if modifiers.shift {
-        SelectionOp::Extend
-    } else if modifiers.ctrl || modifiers.meta {
-        SelectionOp::Toggle
-    } else {
-        SelectionOp::Replace
-    }
-}
-
 #[derive(Default)]
 pub(super) struct GuidePaint {
     lines: HashMap<NodeId, fret_base::IndentGuides>,
@@ -622,7 +540,7 @@ impl PaintOverlay for GuidePaint {
 
     fn paint(&mut self, _tree: &UiTree, context: PaintOverlayContext, out: &mut DrawList) {
         for guide in &self.lines[&context.node].spans {
-            let from_start = 12.0 + INDENT * guide.depth.min(7) as f32;
+            let from_start = 12.0 + INDENT * guide.depth as f32;
             let b = context.bounds;
             let x = if self.rtl {
                 b.x + b.width - from_start - 1.0
@@ -652,10 +570,15 @@ struct Placement {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TreeReparent {
+struct RowMove {
     key: RowKey,
     from: Placement,
     to: Placement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TreeReparent {
+    moves: Vec<RowMove>,
 }
 
 struct TreeModel {
@@ -733,69 +656,194 @@ impl TreeModel {
         Some(Placement { parent, index })
     }
 
-    fn reparent(&mut self, key: &RowKey, target: &RowKey, zone: DropZone) -> Option<TreeReparent> {
-        if key == target {
+    fn ancestors<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        successors(
+            self.row(key).and_then(|row| row.parent.as_deref()),
+            |&parent| self.row(parent).and_then(|row| row.parent.as_deref()),
+        )
+    }
+
+    fn plan_reparent(
+        &self,
+        sources: &[&str],
+        target: &str,
+        zone: DropZone,
+        locks: &HashSet<RowKey>,
+    ) -> Option<TreeReparent> {
+        let sources: HashSet<_> = sources.iter().copied().collect();
+        if sources.contains(target)
+            || locks.contains(target)
+            || self.row(target)?.disabled
+            || self
+                .ancestors(target)
+                .any(|parent| sources.contains(parent))
+        {
             return None;
         }
-        let from = self.placement(key)?;
         let mut to = match zone {
             DropZone::Inside => Placement {
-                parent: Some(target.clone()),
+                parent: Some(target.into()),
                 index: self.children(Some(target)).map_or(0, <[RowKey]>::len),
             },
-            DropZone::Before => self.placement(target)?,
-            DropZone::After => {
-                let mut placement = self.placement(target)?;
-                placement.index += 1;
-                placement
-            }
+            DropZone::Before | DropZone::After => self.placement(target)?,
         };
-        if from.parent == to.parent && from.index < to.index {
-            to.index -= 1;
-        }
-        if from == to {
+        to.index += usize::from(zone == DropZone::After);
+        if to.parent.as_ref().is_some_and(|key| locks.contains(key)) {
             return None;
         }
-        let edit = TreeReparent {
-            key: key.clone(),
-            from,
-            to,
-        };
-        self.replay(&edit, true).ok()?;
-        Some(edit)
+        let mut roots = Vec::new();
+        for &key in &sources {
+            if self.row(key)?.disabled || locks.contains(key) {
+                return None;
+            }
+            if !self.ancestors(key).any(|parent| sources.contains(parent)) {
+                let from = self.placement(key)?;
+                let mut order = vec![from.index];
+                for parent in self.ancestors(key) {
+                    order.push(self.placement(parent)?.index);
+                }
+                order.reverse();
+                roots.push((order, RowKey::from(key), from));
+            }
+        }
+        roots.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        to.index -= roots
+            .iter()
+            .filter(|(_, _, from)| from.parent == to.parent && from.index < to.index)
+            .count();
+        let moves: Vec<_> = roots
+            .into_iter()
+            .enumerate()
+            .map(|(offset, (_, key, from))| RowMove {
+                key,
+                from,
+                to: Placement {
+                    parent: to.parent.clone(),
+                    index: to.index + offset,
+                },
+            })
+            .collect();
+        moves
+            .iter()
+            .any(|entry| entry.from != entry.to)
+            .then_some(TreeReparent { moves })
     }
 
     fn replay(&mut self, edit: &TreeReparent, redo: bool) -> Result<()> {
-        let (from, to) = if redo {
-            (&edit.from, &edit.to)
-        } else {
-            (&edit.to, &edit.from)
-        };
-        let ancestor = |key: &RowKey| self.row(key).and_then(|row| row.parent.clone());
-        let len = self.children.get(&to.parent).map_or(0, Vec::len);
-        if self.placement(&edit.key).as_ref() != Some(from)
-            || to
-                .parent
-                .as_ref()
-                .is_some_and(|parent| !self.rows.contains_key(parent))
-            || successors(to.parent.clone(), ancestor).any(|parent| parent == edit.key)
-            || to.index > len - usize::from(from.parent == to.parent)
-        {
-            return Err("Scene hierarchy changed since the move".into());
+        const CHANGED: &str = "Scene hierarchy changed since the move";
+        let keys: HashSet<_> = edit.moves.iter().map(|entry| entry.key.as_str()).collect();
+        let mut children = HashMap::new();
+        let mut placements = Vec::with_capacity(edit.moves.len());
+        for entry in &edit.moves {
+            let (from, to) = if redo {
+                (&entry.from, &entry.to)
+            } else {
+                (&entry.to, &entry.from)
+            };
+            if self.placement(&entry.key).as_ref() != Some(from)
+                || to.parent.as_ref().is_some_and(|parent| {
+                    self.row(parent).is_none()
+                        || keys.contains(parent.as_str())
+                        || self
+                            .ancestors(parent)
+                            .any(|ancestor| keys.contains(ancestor))
+                })
+            {
+                return Err(CHANGED.into());
+            }
+            for parent in [&from.parent, &to.parent] {
+                children
+                    .entry(parent.clone())
+                    .or_insert_with(|| self.children.get(parent).cloned().unwrap_or_default());
+            }
+            placements.push((&entry.key, to));
         }
-        self.children
-            .get_mut(&from.parent)
-            .unwrap()
-            .remove(from.index);
-        self.children
-            .entry(to.parent.clone())
-            .or_default()
-            .insert(to.index, edit.key.clone());
-        self.rows
-            .get_mut(&edit.key)
-            .unwrap()
-            .parent
-            .clone_from(&to.parent);
+        for siblings in children.values_mut() {
+            siblings.retain(|key| !keys.contains(key.as_str()));
+        }
+        placements.sort_unstable_by_key(|(_, to)| to.index);
+        for (key, to) in &placements {
+            let siblings = children.get_mut(&to.parent).expect("staged siblings");
+            if to.index > siblings.len() {
+                return Err(CHANGED.into());
+            }
+            siblings.insert(to.index, (*key).clone());
+        }
+        self.children.extend(children);
+        for (key, to) in placements {
+            self.rows
+                .get_mut(key)
+                .expect("validated row")
+                .parent
+                .clone_from(&to.parent);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outliner_reparents_top_level_sources_in_tree_order_and_replays_as_one_edit() -> Result<()> {
+        let mut model = TreeModel::new(
+            [
+                ("root", None),
+                ("a", Some("root")),
+                ("a-child", Some("a")),
+                ("b", Some("root")),
+                ("destination", None),
+                ("existing", Some("destination")),
+            ]
+            .map(|(key, parent)| {
+                let mut row = TreeRow::new(key, key);
+                row.parent = parent.map(RowKey::from);
+                row
+            }),
+        );
+        let sources = ["b", "a-child", "a"];
+        let locks = HashSet::new();
+        for zone in [DropZone::Before, DropZone::Inside, DropZone::After] {
+            assert!(
+                model
+                    .plan_reparent(&["a", "b"], "a-child", zone, &locks)
+                    .is_none()
+            );
+        }
+        assert!(
+            model
+                .plan_reparent(
+                    &sources,
+                    "destination",
+                    DropZone::Inside,
+                    &HashSet::from(["b".into()])
+                )
+                .is_none()
+        );
+        let edit = model
+            .plan_reparent(&sources, "destination", DropZone::Inside, &locks)
+            .ok_or("Batch move rejected")?;
+        model.replay(&edit, true)?;
+        assert_eq!(
+            model.children(Some("destination")),
+            Some(["existing".into(), "a".into(), "b".into()].as_slice())
+        );
+        assert_eq!(model.row("a-child").unwrap().parent.as_deref(), Some("a"));
+        assert!(
+            model
+                .plan_reparent(&sources, "existing", DropZone::After, &locks)
+                .is_none()
+        );
+        model.replay(&edit, false)?;
+        assert_eq!(
+            model.children(Some("root")),
+            Some(["a".into(), "b".into()].as_slice())
+        );
+
+        model.remove_many(["b"]);
+        assert!(model.replay(&edit, true).is_err());
+        assert_eq!(model.row("a").unwrap().parent.as_deref(), Some("root"));
         Ok(())
     }
 }

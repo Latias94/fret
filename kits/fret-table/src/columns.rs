@@ -291,6 +291,22 @@ impl Columns {
         }
     }
 
+    pub fn offscreen_column(&self, key: &str, left: f64, scroll: f64) -> Option<VisibleColumn> {
+        let index = self.rank(key)?;
+        let band = index.checked_sub(self.left_count)?;
+        let column = self
+            .get(key)
+            .filter(|column| column.pin == ColumnPin::None)?;
+        Some(VisibleColumn {
+            key: column.key.clone(),
+            index,
+            pin: column.pin,
+            x: left + self.center.prefix(band) - scroll,
+            width: f64::from(column.size),
+            visible: false,
+        })
+    }
+
     fn pinned(
         &self,
         out: &mut Vec<VisibleColumn>,

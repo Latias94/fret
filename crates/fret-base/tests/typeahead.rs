@@ -349,16 +349,22 @@ fn treeview_reveals_a_logical_match_and_activates_it_after_timeout() {
     assert_eq!(scene.active_label(outline), "Other");
     assert!(scene.key(KeyCode::Space).consumed);
     assert_eq!(scene.selected(id), Some("other"));
-    scene.type_key("p");
-    assert_eq!(scene.active_label(outline), "Pine");
-    scene.type_key("p");
-    assert_eq!(scene.active_label(outline), "Pine Grove");
-    scene.type_key("p");
-    assert_eq!(scene.active_label(outline), "Plum");
-    scene.type_key("p");
-    assert_eq!(scene.active_label(outline), "Pine");
+    for label in ["Pine", "Pine Grove", "Plum", "Pine"] {
+        scene.type_key("p");
+        scene.layout();
+        scene
+            .runtime
+            .refresh_tree_view(&mut scene.tree, &mut scene.store, id)
+            .unwrap();
+        assert_eq!(scene.active_label(outline), label);
+    }
     scene.commit("ine");
     assert!(scene.key(KeyCode::Space).consumed);
+    scene.layout();
+    scene
+        .runtime
+        .refresh_tree_view(&mut scene.tree, &mut scene.store, id)
+        .unwrap();
     assert_eq!(scene.active_label(outline), "Pine Grove");
     assert_eq!(scene.selected(id), Some("other"));
     assert_eq!(scene.tree.focused(), Some(outline));

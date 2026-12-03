@@ -11,7 +11,8 @@ use std::{
     ops::Range,
 };
 
-use fret_core::{UiValue, behaviors::SelectionMode};
+use fret_base::{ReadingAnchor, Typeahead};
+use fret_core::{SeatId, UiValue, behaviors::SelectionMode};
 use thiserror::Error;
 
 use crate::{
@@ -153,13 +154,17 @@ pub struct Grid {
     locations: HashMap<RowKey, Place>,
     selected: SelectionModel,
     selection_cursor: Option<RowKey>,
+    seat_cursors: HashMap<SeatId, RowKey>,
+    desired_columns: HashMap<SeatId, usize>,
+    typeahead: Typeahead,
+    content_revision: u64,
     options: GridOptions,
     viewport: [f64; 2],
     scroll: [f64; 2],
     slots: Slots,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Flow { section: usize, index: usize },
     Matrix(Cell),
@@ -204,6 +209,10 @@ impl Grid {
             locations: HashMap::new(),
             selected: SelectionModel::new(SelectionMode::Multiple),
             selection_cursor: None,
+            seat_cursors: HashMap::new(),
+            desired_columns: HashMap::new(),
+            typeahead: Typeahead::default(),
+            content_revision: 0,
             options: GridOptions::default(),
             viewport: [0.0; 2],
             scroll: [0.0; 2],
@@ -233,7 +242,12 @@ impl Grid {
             return Err(GridError::OutOfBounds);
         }
         if let Some(data) = data {
+            self.change_drop_occupancies(|_| true);
             self.data = data;
+        } else if !responsive {
+            self.change_drop_occupancies(
+                |slot| matches!(slot, Some(GridSlot::Empty(cell)) if !geometry.contains(*cell)),
+            );
         }
         self.replace_geometry(geometry);
         Ok(())
@@ -279,6 +293,7 @@ impl Grid {
         {
             return Err(GridError::OutOfBounds);
         }
+        self.change_drop_occupancies(|slot| matches!(slot, Some(GridSlot::Empty(cell)) if cell.column >= columns || cell.row >= rows));
         let previous_limits = self.scroll_limits();
         for (axis, replacement) in self.geometry.axes.iter_mut().zip(changed) {
             if let Some(replacement) = replacement {
@@ -295,6 +310,11 @@ impl Grid {
 
     pub fn options(&self) -> GridOptions {
         self.options
+    }
+
+    /// Refreshes skin content for resident slots at the next synchronization without rebinding.
+    pub fn invalidate_content(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     /// Fits whole tiles across the viewport in responsive mode, with at least one column.
@@ -350,6 +370,18 @@ impl Grid {
             self.viewport[0],
             section_sizes(&sections),
         )?;
+        let reading = self.capture_reading_anchor(|slot| match slot {
+            GridSlot::Item(key) => locations.contains_key(key),
+            GridSlot::Header(key) => categories.contains_key(key),
+            GridSlot::Empty(_) => false,
+        });
+        let empty_changed = self.locations.is_empty() != locations.is_empty();
+        self.change_drop_occupancies(|slot| match slot {
+            None => empty_changed,
+            Some(GridSlot::Item(key)) => !locations.contains_key(key),
+            Some(GridSlot::Header(key)) => !categories.contains_key(key),
+            Some(GridSlot::Empty(_)) => false,
+        });
         self.locations = locations;
         self.prune_selection();
         self.data = Data::Flow {
@@ -357,6 +389,8 @@ impl Grid {
             categories,
         };
         self.replace_geometry(geometry);
+        self.restore_reading_anchor(reading);
+        self.invalidate_content();
         Ok(())
     }
 
@@ -376,6 +410,9 @@ impl Grid {
         }
         self.locations.insert(item.key.clone(), Place::Matrix(cell));
         cells.insert(cell, item);
+        self.change_drop_occupancies(
+            |slot| matches!(slot, Some(GridSlot::Empty(target)) if *target == cell),
+        );
         Ok(())
     }
 
@@ -429,9 +466,11 @@ impl Grid {
             return Err(GridError::InvalidViewport);
         }
         let previous = self.scroll_limits();
+        let mut reading = None;
         if let Some(flow) = self.geometry.flow()
             && lanes(viewport[0], flow.tile[0]) != self.lanes()
         {
+            reading = self.capture_reading_anchor(|_| true);
             self.geometry = Geometry::new_flow(
                 flow.tile,
                 flow.header_height,
@@ -441,6 +480,7 @@ impl Grid {
         }
         self.viewport = viewport;
         self.restore_scroll(previous);
+        self.restore_reading_anchor(reading);
         Ok(())
     }
 
@@ -504,6 +544,61 @@ impl Grid {
         let previous = self.scroll_limits();
         self.geometry = geometry;
         self.restore_scroll(previous);
+    }
+
+    fn capture_reading_anchor(
+        &self,
+        survives: impl Fn(&GridSlot) -> bool,
+    ) -> Option<ReadingAnchor<GridSlot>> {
+        let rows = &self.geometry.axes[1];
+        let original = rows.lookup(self.scroll[1]).min(rows.len().checked_sub(1)?);
+        let sections = self.sections()?;
+        let resolve = |index| match self.geometry.band(sections, index)? {
+            Band::Header(category) => {
+                let slot = GridSlot::Header(category.key.clone());
+                survives(&slot).then_some(slot)
+            }
+            Band::Items(items) => items.iter().find_map(|item| {
+                let slot = GridSlot::Item(item.key.clone());
+                survives(&slot).then_some(slot)
+            }),
+        };
+        let key = resolve(original).or_else(|| {
+            (1..rows.len()).find_map(|distance| {
+                original
+                    .checked_add(distance)
+                    .and_then(resolve)
+                    .or_else(|| original.checked_sub(distance).and_then(resolve))
+            })
+        })?;
+        Some(rows.capture(
+            self.scroll[1],
+            self.viewport[1],
+            self.options.anchors[1],
+            original,
+            key,
+        ))
+    }
+
+    fn restore_reading_anchor(&mut self, anchor: Option<ReadingAnchor<GridSlot>>) {
+        let Some(anchor) = anchor else {
+            return;
+        };
+        let band = match &anchor.key {
+            GridSlot::Item(key) => self.cell_of(key).map(|cell| cell.row),
+            GridSlot::Header(key) => match &self.data {
+                Data::Flow { categories, .. } => categories.get(key).and_then(|&section| {
+                    self.geometry
+                        .flow()?
+                        .starts
+                        .get(section)
+                        .map(|start| start.row)
+                }),
+                Data::Matrix(_) => None,
+            },
+            GridSlot::Empty(cell) => Some(cell.row),
+        };
+        self.scroll[1] = self.geometry.axes[1].restore(&anchor, self.viewport[1], band);
     }
 
     /// Computes the product of the visible band windows plus explicit pinned cells.

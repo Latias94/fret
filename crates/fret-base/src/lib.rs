@@ -43,7 +43,8 @@ pub use step::{ControlReadView, EditOrigin, EditProposal, EffectOp, StepOutput};
 pub use surface::UiSurfaceRuntime;
 pub use typeahead::Typeahead;
 pub use virtual_axis::{
-    BandInsert, NodePool, NodeSlotToken, PoolChange, ScrollAlign, ScrollAnchor, ScrollFrame,
-    SegmentTree, SizeModel, StickyHeader, VirtualAxis, VirtualAxisError, VirtualPlan,
+    BandInsert, NodePool, NodeSlotToken, PoolChange, ReadingAnchor, ScrollAlign, ScrollAnchor,
+    ScrollFrame, SegmentTree, SizeModel, StickyHeader, VirtualAxis, VirtualAxisError, VirtualFocus,
+    VirtualFocusRequest, VirtualPlan,
 };
 pub use write::{DraftPhase, EditKey, WriteIssue, WriteOutcome, WriteRejection};

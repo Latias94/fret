@@ -1,6 +1,7 @@
 // `row_height` is a positive pixel Length. `viewport_height` sizes the clipped viewport.
-// Slots: header (caption), columns (column cells), row, cell. Supply `columns`
+// Slots: header (caption), columns (column cells), row, cell, empty. Supply `columns`
 // [{ id, label }] for equal-width headings, or project sized cells with role=columnheader.
+// Virtual table heading ids match their ColumnDef keys.
 // The preview takes rows [{ id, cells [{ id, label }] }] and a `selected` row id.
 // The cell slot receives `row` in each preview row.
 // Project the row slot instead to customize the whole row collection.
@@ -21,7 +22,7 @@ style ".app-data-table" {
 }
 style ".app-data-table.card" { border-width 0; radius $radius.md; }
 
-style ".app-data-table-columns" {
+export style ".app-data-table-columns" {
     width "100%"
     align-items center
     border-bottom-width 1
@@ -49,6 +50,7 @@ export style ".app-data-table-row" {
 }
 
 export style ".app-data-table-row:hover" { bg $surface.elevated; }
+export style ".app-data-table-row:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
 export style ".app-data-table-row:selected" { bg $accent.subtle; }
 export style ".app-data-table-row:selected:hover" { bg $accent.subtle; }
 export style ".app-data-table-row.last-row" { border-bottom-width 0; }
@@ -75,6 +77,17 @@ export style ".app-data-table-cell.app-data-table-column" {
     font-weight 600
 }
 
+export style ".app-data-table-cell:selected" { bg $accent.subtle; }
+export style ".app-data-table-cell:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
+
+style ".app-data-table-empty" {
+    width "100%"
+    padding $space.md
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
 export template DataTable {
     param label "Data table"
     param variant "default"
@@ -83,6 +96,8 @@ export template DataTable {
     param columns #null
     param rows #null
     param selected #null
+    param empty #false
+    param empty_label "No rows"
     box id=data-table part=root class=app-data-table class:card="{variant == 'card'}" role=table aria-label="{label}" ...rest {
         if "{has_slot('header')}" id=data-table-has-header {
             box id=data-table-header part=header align-items=center padding=$space.sm padding-start=$space.md padding-end=$space.md \
@@ -93,14 +108,26 @@ export template DataTable {
         if "{has_slot('columns') || len(columns) > 0}" id=data-table-has-columns {
             box id=data-table-columns part=columns class=app-data-table-columns role=row {
                 slot columns id=slot-columns {
-                    for item=column in="{columns}" key=id id=columns {
-                        text id=data-table-column part=column class="app-data-table-cell app-data-table-column" role=columnheader value="{column.label}"
+                    if "{rows == null}" id=virtual-columns {
+                        for item=column in="{columns}" key=id id=columns {
+                            text part=column class="app-data-table-cell app-data-table-column" role=columnheader value="{column.label}"
+                        }
+                    }
+                    else id=preview-columns {
+                        for item=column in="{columns}" key=id id=columns {
+                            text id=data-table-column part=column class="app-data-table-cell app-data-table-column" role=columnheader value="{column.label}"
+                        }
                     }
                 }
             }
         }
         data_table id=data-table-viewport part=viewport class=app-data-table-viewport role=box \
             row-height="{row_height}" height="{viewport_height}" {
+            if "{empty || (rows != null && len(rows) == 0 && !has_slot('row'))}" id=data-table-is-empty {
+                slot empty id=slot-empty {
+                    text id=data-table-empty part=empty class=app-data-table-empty value="{empty_label}"
+                }
+            }
             slot row id=slot-row {
                 for item=row in="{rows}" key=id id=rows {
                     box id=data-table-row part=row class=app-data-table-row role=row height="{row_height}" \

@@ -19,7 +19,12 @@ style ".studio-outliner-row:hover" { bg $surface.hover; }
 style ".studio-outliner-row:selected" { bg $accent.subtle; border-color $accent.primary; }
 style ".studio-outliner-row:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
 style ".studio-outliner-row:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-outliner-row[data-active='true']" { ring-width 1; ring-offset -1; ring-color $border.focus; }
+style ".studio-outliner-row[data-drop-zone='inside']" { ring-width 2; ring-offset -2; ring-color $border.focus; }
+style ".studio-outliner-row[data-drop-zone='before']" { border-top-width 1; border-color $border.focus; }
+style ".studio-outliner-row[data-drop-zone='after']" { border-bottom-width 1; border-color $border.focus; }
 style ".studio-outliner-toggle" { width "100%"; height "100%"; align-items center; justify-content center; }
+style ".studio-outliner-toggle:rtl" { rotation 3.141593; }
 style ".studio-outliner-toggle:open" { rotation 1.570796; }
 style ".studio-outliner-fold" { width $density.row; height $density.row; flex-shrink 0; align-items center; justify-content center; }
 style ".studio-outliner-label" {
@@ -37,8 +42,8 @@ style ".studio-outliner-label" {
 }
 style ".studio-outliner-rename" {
     position absolute
-    inset-start "{$space.sm + $density.row + $space.sm}"
-    inset-end $space.lg
+    inset-start 0
+    inset-end 0
     inset-top $space.xs
     inset-bottom $space.xs
     padding-x $space.xs
@@ -52,6 +57,7 @@ style ".studio-outliner-rename" {
     text-box-trim "cap-alphabetic"
     vertical-align center
 }
+style ".studio-outliner-empty" { padding $space.md; color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
 
 export template "TreeOutliner" {
     param label "Outliner"
@@ -67,6 +73,8 @@ export template "TreeOutliner" {
     param on_rename #null
     param on_delete #null
     param on_drop #null
+    param empty #false
+    param empty_label "No items"
 
     box id=outliner part=outliner class=studio-outliner \
         height="{fill ? px(0) : null}" flex-grow="{fill ? 1 : 0}" ...rest {
@@ -81,6 +89,11 @@ export template "TreeOutliner" {
             on-select="{on_select}" on-expand="{on_expand}" on-activate="{on_activate}" \
             on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" {
             scroll_view id=rows part=viewport class=studio-outline-scroll height="100%" focusable=#false {
+                if "{empty}" id=outline-is-empty {
+                    slot empty id=slot-empty {
+                        text id=outline-empty part=empty class=studio-outliner-empty value="{empty_label}"
+                    }
+                }
                 host_slot id=outliner-content part=content width="100%" flex-direction=column
             }
         }
@@ -102,9 +115,11 @@ export template TreeOutlinerRow {
                     }
                 }
             }
-            text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree
-            text_input id=rename part=input class=studio-outliner-rename \
-                aria-label="{t('fret-ui-studio-tree-outliner-rename', fallback='Object name')}"
+            box width=0 height="100%" flex-grow=1 min-width=0 align-items=center pointer-filter=ignore-self {
+                text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree
+                text_input id=rename part=input class=studio-outliner-rename \
+                    aria-label="{t('fret-ui-studio-tree-outliner-rename', fallback='Object name')}"
+            }
         }
     }
 }
