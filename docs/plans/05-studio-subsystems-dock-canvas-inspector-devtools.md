@@ -1,7 +1,7 @@
 # Plan 05: Specialized Hostless Studio Subsystems (`fret-dock`, `fret-canvas`, `fret-inspector`, `fret-devtools`)
 
 - **Priority**: P1 (Parallelizable into 3 Independent Tracks after Plan `04a`)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0014](../adr/0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md)
 - **Crates**: `crates/fret-dock`, `crates/fret-canvas`, `crates/fret-inspector`, `crates/fret-devtools` (all hostless, WASM-ready, zero `wgpu`/`winit`/`accesskit`, zero skin hardcoding; registered in `tools/check_boundaries.py`)
 
