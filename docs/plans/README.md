@@ -23,6 +23,13 @@ flowchart TD
   P11 --> P13["13 Kernel Projection & Presence, fret-base Exemplar & 6-Family Audits<br/>(Gate 13a -> 13b -> 6 Parallel Family Tracks)"]
   P12 --> P13
   P13 --> P14["14 Component Library Expansion, Vertical Studio Suites, Catalog & Skin DX<br/>(14a -> Parallel 14b | 14c | 14d)"]
+  P14 --> P15["15 Embedded 3D Engine & Game Runtime Production Depth<br/>(Parallel 15a | 15b | 15c)"]
+  P14 --> P16["16 Deterministic Driver (fret drive), Pro Input & Cross-OS Benchmarks<br/>(Parallel 16a | 16b | 16c)"]
+  P14 --> P17["17 fret-host Modularity, Native OS Multiview & Mobile Ergonomics<br/>(17a -> 17b | 17c)"]
+  P15 --> P18["18 Full-Stack Adversarial Cross-Audit, Blind Spots & Fearless Refactor Gate<br/>(Parallel 18a | 18b -> 18c)"]
+  P16 --> P18
+  P17 --> P18
+  P18 --> P19["19 Public API Hardening, Typed Action Schemas & Downstream Bridges<br/>(Parallel 19a | 19b -> 19c)"]
 ```
 
 ## Plan Index (By Priority)
@@ -43,6 +50,11 @@ flowchart TD
 | **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Done | ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
 | **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | In Progress | ADR-0002, ADR-0003, ADR-0006, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014 |
 | **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| `14d`) | Ready | ADR-0001, ADR-0004, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0016, ADR-0017 |
+| **15** | [15-embedded-3d-engine-and-game-runtime-production-depth.md](./15-embedded-3d-engine-and-game-runtime-production-depth.md) | P1 | Parallel (`15a` \| `15b` \| `15c`) | Planned | ADR-0001, ADR-0004, ADR-0005, ADR-0007, ADR-0008, ADR-0009 |
+| **16** | [16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md](./16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) | P1 | Parallel (`16a` \| `16b` \| `16c`) | Planned | ADR-0005, ADR-0007, ADR-0009, ADR-0010, ADR-0016, ADR-0017 |
+| **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` → (`17b` \| `17c`) | Planned | ADR-0001, ADR-0007, ADR-0013, ADR-0015 |
+| **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | Planned | All ADRs |
+| **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | Planned | ADR-0001, ADR-0003, ADR-0004, ADR-0009, ADR-0016 |
 
 ### Active sub-tracks
 

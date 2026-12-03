@@ -157,10 +157,8 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
 - **`[DONE]` Local Authoring Loop**
   - Completed in [Plan 11](plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md): `fret-lsp`, shared CLI/MCP diagnostics and preview, transactional source writeback, and open `fret add`.
 - **`[PLANNED]` Offscreen Driver and Layout Diagnostics (`fret drive` / `.fret-test`)**
-  - Single CLI and scriptable scenario interface over `kits/fret-test` with zero runtime overhead in core.
-  - Structured input-routing telemetry (`blockedBy`, `moved_target`, `clipped_target`) and motion settlement reports (`settled`, `reasons`).
-  - Extend preview diagnostics to scriptable scenarios and deterministic work-count budgets
-    for layout, text shaping, and atlas rasterization.
+  - Owned by [Plan 16](plans/16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) (`16a`): unified hostless observation/action driver informed by `cua-driver` (`get_surface_state` bundling semantic tree + `element_token` + pixels + single-use `capture_id`, verifiable Action Ladder, startup-locked capability manifests) shared across `fret drive`, `.fret-test`, `kits/fret-test`, and `fret mcp` with zero runtime overhead in core.
+  - Structured input-routing telemetry (`blockedBy`, `moved_target`, `clipped_target`), motion settlement reports (`settled`, `reasons`), and deterministic work-count budgets for layout, text shaping, and atlas rasterization.
 - **`[PLANNED]` Interactive Catalog, Browser Playground, Theme DX & Transactional `fret upgrade`**
   - Owned by [Plan 14](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md) (`14a`/`14b`/`14d`): single-source standalone `.fret` stories powering native Gallery, WebGPU/Canvas2D Browser Playground, `fret theme init`, `fret tokens check`, `fret skin check --suite l1-l2`, and `fret diff`/`fret upgrade`.
   - Expand the reproducible cross-framework benchmark matrix to include `egui` with and without
@@ -172,15 +170,11 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
 
 ---
 
-## Track 6 — Ecosystem Stability & Adjacent GPU Verticals
+## Track 6 — Adversarial Quality Gate, Ecosystem Stability & Adjacent GPU Verticals
 
-- **`[PLANNED]` Public Line-by-Line Core Audit Sign-Off**
-  - Complete human line-by-line audit across all core crates (zero `unsafe`) and retire legacy crate naming on crates.io.
-- **`[PLANNED]` Grammar, ABI & Core API Freeze**
-  - Stabilize `.fret` KDL v2 syntax, `DrawList` POD ABI, and core crate APIs for long-term compatibility.
-- **`[PLANNED]` Public Downstream Trial and Upgrade Receipt**
-  - Work with a volunteer public downstream project and a generic host. Publish a reproducible
-    account of first integration, first asset hot reload, and one version upgrade, including
-    what failed and what changed.
+- **`[PLANNED]` Full-Stack Adversarial Cross-Audit & Fearless Refactoring Gate**
+  - Owned by [Plan 18](plans/18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md): mandatory pre-freeze second-pass cross-audit of `fret-base`, all official skins, all `kits/*`, and core architectural blind spots / negative findings from ecosystem research, with root-cause fearless refactoring and expanded stateful oracle fuzzing before Plan 19.
+- **`[PLANNED]` Public Line-by-Line Core Audit Sign-Off, API Hardening & Downstream Bridges**
+  - Owned by [Plan 19](plans/19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md): public API surface audit + `compile_fail` boundary guards, human line-by-line zero-`unsafe` audit, `.fret` KDL v2 & `DrawList` ABI freeze, optional typed Action Payload Schemas in `fret-bindgen`, separate-repo `fret-bevy` bridge, and a reproducible public downstream integration/upgrade receipt.
 - **`[EXPLORATORY]` Adjacent Hostless GPU Verticals**
   - Audio plugin UIs (`nih-plug` / `baseview` alternative with rock-solid HiDPI & drag handling), CAD / robotics / scientific 3D visualization workbenches, and evaluating Linebender `subduction` OS compositor integration.
