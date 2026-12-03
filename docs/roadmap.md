@@ -78,8 +78,8 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
   - Unified keymap collision catalog merging built-in editing/navigation shortcuts with application command bindings, plus platform-native chord rendering in `Kbd`.
   - Automated WCAG contrast guardrails for custom accent tokens in `fret tokens`.
 - **`[PLANNED]` Native OS Multi-Viewport Plumbing & Multi-Monitor HiDPI Polish (`fret-host` + `dockspace`)**
-  - Plan 14a retires `crates/fret-dock` in favor of `dockspace` directly + hostless `kits/fret-dockspace` on stock upstream `winit` (failing closed via `PointerClearance::Unknown` / contained-floating fallback where stock `winit` lacks native windowing seams).
-  - Deeper OS-level native multiview plumbing — cross-window z-order occlusion proofs, reliable pointer passthrough, live outer-window drag moves, global cursor tracking across 100%/125%/150%/200% mixed DPI on macOS/Windows/X11/Wayland, Wayland post-map fractional-scale sync, IME candidate rect verification after moves, and aligning with upstream `winit` / `dockspace_winit` native seams without carrying a `winit` fork inside core Fret — lives here as a dedicated host track.
+  - Plan 14a retires `crates/fret-dock` in favor of `dockspace` directly + hostless `kits/fret-dockspace` on stock upstream `winit` first so Studio single-window, contained-floating, and standard multi-window flows land cleanly without blocking on OS windowing work.
+  - Full native OS multiview plumbing — cross-window z-order occlusion proofs, reliable pointer passthrough, live outer-window drag moves, global cursor tracking across 100%/125%/150%/200% mixed DPI on macOS/Windows/X11/Wayland, Wayland post-map fractional-scale sync, IME candidate rect verification after moves, and integrating a dedicated `winit` fork / `dockspace_winit` native-host seam when prioritized — lives here as a dedicated later host track.
 - **`[PLANNED]` Keyed Table Scroll Anchors**
   - Add an explicit `TableRowKey` anchor policy to `fret-table` that preserves the first visible
     row and its intra-row offset across prepend, sort, and grouping changes. Define and test a
