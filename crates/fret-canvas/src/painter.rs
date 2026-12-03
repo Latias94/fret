@@ -1,0 +1,499 @@
+//! Vector recording in surface-local logical pixels, with positive Y down.
+
+use std::fmt::Write as _;
+
+use fret_render::{
+    BorderWidths, ClipPolygon, Color, Corners, DrawCmd, DrawList, Icon, IconPath, IconStyle,
+    MaterialId, QuadPaint, Rect,
+};
+
+mod geometry;
+mod stroke;
+use geometry::{
+    Segment, arc_steps, bounds, circle_point, dashed, grid_axis, point_bounds, polygon_outline,
+    polygon_triangles, turn, valid_rect,
+};
+pub use geometry::{flatten_arc, flatten_cubic};
+use stroke::joined_triangles;
+
+type Point = [f32; 2];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    pub width: f32,
+    pub color: Color,
+}
+
+impl Stroke {
+    fn visible(self) -> bool {
+        self.width.is_finite() && self.width > 0.0 && visible(self.color)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasCmd {
+    Polyline {
+        points: Vec<Point>,
+        stroke_width: f32,
+        color: Color,
+        closed: bool,
+    },
+    CubicBezier {
+        p0: Point,
+        p1: Point,
+        p2: Point,
+        p3: Point,
+        stroke_width: f32,
+        color: Color,
+    },
+    /// A simple polygon in either winding, optionally with a centered outline.
+    Polygon {
+        points: Vec<Point>,
+        fill_color: Color,
+        stroke: Option<Stroke>,
+    },
+    Grid {
+        rect: Rect,
+        spacing_x: f32,
+        spacing_y: f32,
+        origin: Point,
+        /// A major line every N steps, anchored at `origin`. Zero disables major lines.
+        major_every: u32,
+        minor_color: Color,
+        major_color: Color,
+        line_width: f32,
+    },
+    DashedStroke {
+        points: Vec<Point>,
+        dash_len: f32,
+        gap_len: f32,
+        /// Distance already traversed in the pattern at the first point.
+        phase: f32,
+        stroke_width: f32,
+        color: Color,
+    },
+    Arc {
+        center: Point,
+        radius: f32,
+        start_angle: f32,
+        /// Radians, clockwise when positive. Sweep is clamped to one revolution.
+        sweep_angle: f32,
+        stroke_width: f32,
+        color: Color,
+    },
+    Circle {
+        center: Point,
+        radius: f32,
+        fill_color: Color,
+        stroke: Option<Stroke>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasTriangle {
+    pub points: [Point; 3],
+    pub color: Color,
+}
+
+impl CanvasTriangle {
+    /// Ten little-endian `f32`s. Six surface-local XY coordinates followed by straight linear RGBA.
+    pub fn material_payload(self) -> [u8; 40] {
+        let mut bytes = [0; 40];
+        for (dest, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(
+            self.points
+                .into_iter()
+                .flatten()
+                .chain(self.color.to_array()),
+        ) {
+            *dest = value.to_le_bytes();
+        }
+        bytes
+    }
+}
+
+/// A reusable command recorder. Commands and their output are in paint order.
+#[derive(Debug, Default)]
+pub struct Painter2D {
+    commands: Vec<CanvasCmd>,
+}
+
+enum Shape<'points> {
+    Line(Segment),
+    Polygon(&'points [Point], Color),
+    JoinedStroke(Vec<[Point; 3]>, Color),
+    Circle(Point, f32, Color, Option<Stroke>),
+}
+
+impl Painter2D {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, command: CanvasCmd) {
+        self.commands.push(command);
+    }
+
+    pub fn commands(&self) -> &[CanvasCmd] {
+        &self.commands
+    }
+
+    pub fn clear(&mut self) {
+        self.commands.clear();
+    }
+
+    /// Appends nondegenerate clockwise triangles to caller-owned storage.
+    /// Polylines have bevel joins and butt caps. Tolerance is measured in logical pixels.
+    pub fn tessellate(&self, tolerance: f32, out: &mut Vec<CanvasTriangle>) {
+        self.visit_triangles(tolerance, |triangle, _| out.push(triangle));
+    }
+
+    /// Emits one three-vertex `CustomMaterial` draw per triangle. The caller's vertex-pulling
+    /// pipeline reads `CanvasTriangle::material_payload` and applies the Fret frame and clip ABI.
+    pub fn emit_material(&self, out: &mut DrawList, material: MaterialId, tolerance: f32) {
+        self.visit_triangles(tolerance, |triangle, bounds| {
+            out.push_material(bounds, material, &triangle.material_payload(), 1.0, 3);
+        });
+    }
+
+    /// Emits stock SDF quads, polygon clips, and single-coverage path masks. Wrap the call in a
+    /// pane clip if the strokes must stay within the viewport.
+    pub fn emit_draw_list(&self, out: &mut DrawList, tolerance: f32) {
+        self.walk(tolerance, |shape| match shape {
+            Shape::Line(segment) => segment.emit(out),
+            Shape::Polygon(points, color) => {
+                if let Some(clip) = ClipPolygon::new(points) {
+                    clipped_fill(out, clip, color);
+                } else {
+                    let outline = polygon_outline(points);
+                    if let Some(clip) = ClipPolygon::new(&outline) {
+                        clipped_fill(out, clip, color);
+                    } else if outline.len() >= 3 {
+                        path_mask(out, std::iter::once(outline.as_slice()), color);
+                    }
+                }
+            }
+            Shape::JoinedStroke(triangles, color) => {
+                path_mask(
+                    out,
+                    triangles.iter().map(|triangle| triangle.as_slice()),
+                    color,
+                );
+            }
+            Shape::Circle(center, radius, color, stroke) => {
+                let outer = radius + stroke.map_or(0.0, |stroke| stroke.width * 0.5);
+                let Some(bounds) = circle_bounds(center, outer) else {
+                    return;
+                };
+                let width = stroke.map_or(0.0, |stroke| stroke.width.min(outer));
+                out.push_quad(
+                    bounds,
+                    color,
+                    BorderWidths::all(width),
+                    1.0,
+                    QuadPaint {
+                        border_color: stroke.map_or(Color::TRANSPARENT, |stroke| stroke.color),
+                        corners: Corners::all(outer),
+                        decoration: None,
+                    },
+                );
+            }
+        });
+    }
+
+    fn visit_triangles(&self, tolerance: f32, mut visit: impl FnMut(CanvasTriangle, Rect)) {
+        self.walk(tolerance, |shape| {
+            let mut emit = |mut points: [Point; 3], color| {
+                let winding = turn(points[0], points[1], points[2]);
+                if winding == 0.0 {
+                    return;
+                }
+                if winding < 0.0 {
+                    points.swap(1, 2);
+                }
+                if let Some(bounds) = bounds(&points) {
+                    visit(CanvasTriangle { points, color }, bounds);
+                }
+            };
+            match shape {
+                Shape::Line(segment) => {
+                    let [first, second, third, fourth] = segment.corners;
+                    emit([first, second, third], segment.color);
+                    emit([first, third, fourth], segment.color);
+                }
+                Shape::Polygon(points, color) => {
+                    for triangle in polygon_triangles(points) {
+                        emit(triangle, color);
+                    }
+                }
+                Shape::JoinedStroke(triangles, color) => {
+                    for triangle in triangles {
+                        emit(triangle, color);
+                    }
+                }
+                Shape::Circle(center, radius, fill, stroke) => {
+                    let outer = radius + stroke.map_or(0.0, |stroke| stroke.width * 0.5);
+                    if circle_bounds(center, outer).is_none() {
+                        return;
+                    }
+                    let count = arc_steps(outer, std::f64::consts::TAU, tolerance).max(3);
+                    let inner = stroke.map_or(outer, |stroke| (outer - stroke.width).max(0.0));
+                    for index in 0..count {
+                        let pair = [index, (index + 1) % count]
+                            .map(|index| std::f64::consts::TAU * index as f64 / count as f64);
+                        let [outer_a, outer_b] =
+                            pair.map(|angle| circle_point(center, outer, angle));
+                        if visible(fill) {
+                            emit([center, outer_a, outer_b], fill);
+                        }
+                        if let Some(stroke) = stroke {
+                            let [inner_a, inner_b] =
+                                pair.map(|angle| circle_point(center, inner, angle));
+                            emit([inner_a, outer_a, outer_b], stroke.color);
+                            emit([inner_a, outer_b, inner_b], stroke.color);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn walk(&self, tolerance: f32, mut visit: impl FnMut(Shape<'_>)) {
+        for command in self.commands() {
+            let mut line = |start, end, stroke| {
+                if let Some(segment) = Segment::new(start, end, stroke) {
+                    visit(Shape::Line(segment));
+                }
+            };
+            match command {
+                CanvasCmd::Polyline {
+                    points,
+                    stroke_width,
+                    color,
+                    closed,
+                } => {
+                    polyline(
+                        points,
+                        Stroke {
+                            width: *stroke_width,
+                            color: *color,
+                        },
+                        *closed,
+                        &mut visit,
+                    );
+                }
+                CanvasCmd::CubicBezier {
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    stroke_width,
+                    color,
+                } => {
+                    let stroke = Stroke {
+                        width: *stroke_width,
+                        color: *color,
+                    };
+                    if stroke.visible() {
+                        polyline(
+                            &flatten_cubic([*p0, *p1, *p2, *p3], tolerance),
+                            stroke,
+                            false,
+                            &mut visit,
+                        );
+                    }
+                }
+                CanvasCmd::Polygon {
+                    points,
+                    fill_color,
+                    stroke,
+                } => {
+                    if visible(*fill_color) {
+                        visit(Shape::Polygon(points, *fill_color));
+                    }
+                    if let Some(stroke) = stroke {
+                        polyline(points, *stroke, true, &mut visit);
+                    }
+                }
+                CanvasCmd::Grid {
+                    rect,
+                    spacing_x,
+                    spacing_y,
+                    origin,
+                    major_every,
+                    minor_color,
+                    major_color,
+                    line_width,
+                } => {
+                    if !valid_rect(*rect) {
+                        continue;
+                    }
+                    let right = rect.x + rect.width;
+                    let bottom = rect.y + rect.height;
+                    for (axis, (min, max, spacing)) in
+                        [(rect.x, right, *spacing_x), (rect.y, bottom, *spacing_y)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        grid_axis(
+                            min,
+                            max,
+                            origin[axis],
+                            spacing,
+                            *major_every,
+                            |tick, major| {
+                                let color = if major { *major_color } else { *minor_color };
+                                let (start, end) = if axis == 0 {
+                                    ([tick, rect.y], [tick, bottom])
+                                } else {
+                                    ([rect.x, tick], [right, tick])
+                                };
+                                line(
+                                    start,
+                                    end,
+                                    Stroke {
+                                        width: *line_width,
+                                        color,
+                                    },
+                                );
+                            },
+                        );
+                    }
+                }
+                CanvasCmd::DashedStroke {
+                    points,
+                    dash_len,
+                    gap_len,
+                    phase,
+                    stroke_width,
+                    color,
+                } => {
+                    let stroke = Stroke {
+                        width: *stroke_width,
+                        color: *color,
+                    };
+                    if stroke.visible() {
+                        dashed(points, *dash_len, *gap_len, *phase, |start, end| {
+                            line(start, end, stroke)
+                        });
+                    }
+                }
+                CanvasCmd::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep_angle,
+                    stroke_width,
+                    color,
+                } => {
+                    let stroke = Stroke {
+                        width: *stroke_width,
+                        color: *color,
+                    };
+                    if stroke.visible() {
+                        let path =
+                            flatten_arc(*center, *radius, *start_angle, *sweep_angle, tolerance);
+                        let closed = path.len() > 2 && path.first() == path.last();
+                        polyline(&path, stroke, closed, &mut visit);
+                    }
+                }
+                CanvasCmd::Circle {
+                    center,
+                    radius,
+                    fill_color,
+                    stroke,
+                } => {
+                    let stroke = stroke.filter(|stroke| stroke.visible());
+                    if radius.is_finite()
+                        && *radius > 0.0
+                        && (visible(*fill_color) || stroke.is_some())
+                    {
+                        let fill = if visible(*fill_color) {
+                            *fill_color
+                        } else {
+                            Color::TRANSPARENT
+                        };
+                        visit(Shape::Circle(*center, *radius, fill, stroke));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn visible(color: Color) -> bool {
+    color.a > 0.0 && color.to_array().into_iter().all(f32::is_finite)
+}
+
+fn polyline(points: &[Point], stroke: Stroke, closed: bool, visit: &mut impl FnMut(Shape<'_>)) {
+    if !stroke.visible() {
+        return;
+    }
+    for run in points.split(|point| !point.iter().all(|coord| coord.is_finite())) {
+        let mut path = run.to_vec();
+        path.dedup();
+        let closed = closed && run.len() == points.len();
+        if closed && path.len() > 2 && path.first() == path.last() {
+            path.pop();
+        }
+        match path.as_slice() {
+            [start, end] => {
+                if let Some(segment) = Segment::new(*start, *end, stroke) {
+                    visit(Shape::Line(segment));
+                }
+            }
+            [_, _, _, ..] => {
+                visit(Shape::JoinedStroke(
+                    joined_triangles(&path, stroke, closed),
+                    stroke.color,
+                ));
+            }
+            _ => (),
+        }
+    }
+}
+
+/// A single nonzero fill accumulates geometric coverage before applying the tint. Shared mesh
+/// edges cancel within the compound path, including where multiple triangles meet one edge.
+fn path_mask<'points>(
+    out: &mut DrawList,
+    contours: impl Iterator<Item = &'points [Point]> + Clone,
+    color: Color,
+) {
+    let Some(bounds) = point_bounds(contours.clone().flatten().copied()) else {
+        return;
+    };
+    let mut data = String::new();
+    for contour in contours {
+        if let Some(([x, y], rest)) = contour.split_first() {
+            let _ = write!(data, "M {x} {y} ");
+            for [x, y] in rest {
+                let _ = write!(data, "L {x} {y} ");
+            }
+            data.push_str("Z ");
+        }
+    }
+    let icon = Icon::new([IconPath::new(data, IconStyle::Fill)]).with_view_box(bounds);
+    out.push_icon(&icon, bounds, color);
+}
+
+fn clipped_fill(out: &mut DrawList, clip: ClipPolygon, color: Color) {
+    let bounds = clip.bounds();
+    out.push_clip_polygon(clip);
+    solid_quad(out, bounds, color);
+    out.push(DrawCmd::PopClip);
+}
+
+fn solid_quad(out: &mut DrawList, bounds: Rect, color: Color) {
+    out.push_quad(
+        bounds,
+        color,
+        BorderWidths::default(),
+        1.0,
+        QuadPaint::default(),
+    );
+}
+
+fn circle_bounds(center: Point, radius: f32) -> Option<Rect> {
+    let [x, y] = center;
+    bounds(&[[x - radius, y - radius], [x + radius, y + radius]])
+}

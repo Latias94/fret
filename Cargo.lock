@@ -1152,6 +1152,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-canvas"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-render",
+ "swash",
+]
+
+[[package]]
 name = "fret-core"
 version = "0.2.0"
 dependencies = [

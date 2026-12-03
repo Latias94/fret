@@ -2,6 +2,7 @@
 members = [
     "crates/fret-a11y",
     "crates/fret-base",
+    "crates/fret-canvas",
     "crates/fret-core",
     "crates/fret-data",
     "crates/fret-dock",
