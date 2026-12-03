@@ -59,7 +59,7 @@ segment after `://`.
 ## 3. Built-In Tags, Flow Directives & Custom Tags
 
 ### Core Visual & Interactive Tags
-- **Containers** include `box` and `host_slot id="..."`. Set `scroll-axis` on a box to create a scrolling region.
+- **Containers** include `box` and `host_slot id="..."`. Use `scroll_view` (also `scroll-view`) for a built-in scrolling region. It defaults to `scroll-axis=vertical` and also accepts `horizontal` and `both`.
 - **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container.
   - `icon` takes SVG `d` data through one or more positional strings or a `path=` value. `view-box="0 0 24 24"` sets the coordinate rectangle and is the default. A positive `stroke-width` draws a stroke in view-box units. Choose `stroke-linecap` (`round`, `butt`, `square`) and `stroke-linejoin` (`round`, `bevel`, `miter`) to control the stroke. With no stroke width, `fill-rule` selects `nonzero` or `evenodd` fill.
   - `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
@@ -69,8 +69,9 @@ segment after `://`.
   - Enter inserts a newline in multiline mode. Set `primary-enter-submit=#true` on the editor to submit with Command+Enter on macOS or Control+Enter on other platforms. With `bind:value` and `commit="enter"`, this shortcut commits the draft.
   - Both options take KDL boolean literals on the element.
   - `select-all-on-focus=#true` selects the draft once when the editor gains focus. `deselect-on-focus-loss=#false` keeps the highlight on blur. `max-length` limits typed, pasted, and IME-committed text by Unicode scalar count. `caret-blink-ms` sets the half-period in milliseconds, defaults to `530`, and accepts `0` or `#null` for a solid caret. `middle-mouse-paste=#true` requests paste from the host's primary selection. `ime-purpose` accepts `normal`, `password`, `number`, `decimal`, `email`, `url`, `phone`, or `search`.
-- **Authored Controls**: Register `fret_widgets::WIDGET_TAGS` at compile time and mount with `MountOptions::track_changes`. `UiSurfaceRuntime` or `HostedSurface` attaches controllers before layout; the template owns the nodes and styles.
+- **Authored controls** use `fret_base::CONTROL_TAGS` at compile time. Mount with `MountOptions::track_changes` and attach with `BaseRuntime::attach`, or use `BaseRuntime::mount` to compile, mount, and attach in one step. The template supplies the nodes and styles.
 - **Media & Engine Seams**:
+  - `viewport` can display a `texture`. Set `interactive=#true` to route surface-local pointer coordinates even when the texture is absent.
   - `sprite` and `nine_slice` sample `texture` at the supplied `uv`. `fit` defaults to `fill`. `contain` centers the entire region, and `cover` crops the centered region to the destination. `nine-slice` supplies left, right, top, and bottom insets in source texels. `inset-scale` sets the number of source texels per logical pixel and defaults to `1`.
   - `nine-slice-x` and `nine-slice-y` control the middle slice on each axis with `stretch`, `tile`, or `tile-fit`. `tile-fit` sizes the tiles to fit the nearest whole count. `omit-center=#true` skips the middle cell. `radial-fill` reveals a fraction of a turn from `0` to `1`. `radial-start-angle` uses radians or a string such as `"90deg"`, measured clockwise from the top. `radial-clockwise=#false` reverses the sweep.
   - `viewport` shows a zero-copy external texture. It accepts `texture`, `uv`, `interactive`, and `fit` (`contain` by default, or `cover` and `fill`). The host supplies the sampled region's size for aspect fitting and hit mapping.
@@ -121,26 +122,25 @@ template Main {
 ```
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
-External crates register `TagSpec` descriptors with `PropSpec` and `PartSpec` entries for custom tags. Static checks and candidate mounts use the same widget descriptors as the controller. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
+External crates register `TagSpec` descriptors with `PropSpec` and `PartSpec` entries for custom tags. Static checks and candidate mounts use the same tag descriptors as the controller. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
 
-### Widget Parts
+### Control Parts
 
 | Tag | Controller Parts and State |
 | --- | --- |
 | `slider` | `track`, `thumb`, optional `fill`; `bind:value`, `min`, `max`, `step`, `orientation` |
-| `drag_number` | `input`, optional `handle`, `decrease`, `increase`, `feedback`; `bind:value`, `min`, `max`, `step`, `precision`, `unit`, `drag-speed` |
-| `dropdown` / `menu` | `trigger`, `popup`, `option`, `check`, `separator`, `submenu`; an option uses `item-key` or `value` as its stable key and a check uses `bind:checked`. A dropdown popup can put options in a `scroll_bar part=options-scroll` with a `viewport` part. A submenu contains its own `popup`. Adjacent top-level menus with the same `menu-group` switch on hover while open. |
-| `tabs` | `strip`, `tab`, `panel`, optional `close`; parts share an `item-key` or `id`, and `bind:value` holds the selected key. `on-close` requests closure rather than removing the tab. |
-| `tree_view` | `row`, optional `row-group`, `children`, `fold`, `label`; rows use stable keys and `bind:selection` / `bind:expanded` hold lists of keys. Wrap hidden virtual row style samples in `part=style-prototype display=none` to keep their bindings current. |
-| `split_pane` | Two `pane` parts and a `divider`; `bind:value` is the primary pane's fraction. |
-| `scroll_view` / `scroll-view` | Defaults to `scroll-axis=vertical` and also supports `horizontal` and `both`. |
+| `drag_number` | `input`, optional `handle`, `decrease`, `increase`, `fill`, and `feedback`. Bind the number with `bind:value`. Configure the numeric range and presentation with `min`, `max`, `step`, `precision`, `unit`, and `drag-speed`. |
+| `select` | `trigger` and `content`, with keyed `option` parts and optional `value-label`, `option-label`, and `group` parts. Use `bind:value` for the selected key. Place long option lists in a `scroll_view`. |
+| `menu` | `content`, optional `trigger`, and `item` or `entry` parts. Use `bind:open` for open state and `menu_item_checkbox` or `menu_item_radio` for selectable entries. Use `menu_bar` for keyboard navigation and share `menu-group` across menus that switch on hover. |
+| `tabs` | One or more `tab` parts, with optional `strip`, `panel`, `close`, and `indicator` parts. Tabs and panels share an `item-key` or `id`, and `bind:value` holds the selected key. `on-close` requests closure. |
+| `tree_view` | `content` plus row `item` parts and optional `trigger`, `indent`, and `input` parts. Use stable row keys and `bind:value` for selection. Mount reusable authored rows with `TreeViewSkin`. |
+| `split_pane` | `first`, `second`, and `handle`. `bind:value` is the first pane’s fraction. |
 | `scroll_bar` | `track`, `thumb`; optional `viewport` part, or virtual `content-size` / `viewport-size` and a bound offset in `bind:value`. With a `scroll_view part=viewport`, the track overlays the viewport without taking layout space. `visibility` accepts `scrolling`, `hover`, or `always`. |
-| `viewport` | An optional `texture` supplies paint. Set `interactive=#true` to route surface-local pointer coordinates even without a texture. |
-| `toggle` / `text_input` | `bind:checked` / `bind:value`; `#null` exposes `:indeterminate`. |
-| `modal` | `trigger`, `popup`, optional `close`; `bind:open` shares open state with the model and core dismiss actions. |
+| `toggle` | `trigger`. Use `bind:value` for checked state. |
+| `dialog` | `content`, optional `trigger`, and optional `close` parts. Use `bind:open` for open state. |
 
 Give interactive parts explicit IDs for session-preserving hot reload. Keep the underlying value
-in `DataStore`; apply host-owned `UiAction::SetPath` edits there, then flush the widget runtime.
+in `DataStore`; apply host-owned `UiAction::SetPath` edits there, then flush `BaseRuntime`.
 The runtime updates the presentation for engine edits and Undo without replacing an active draft.
 
 ### Accessibility

@@ -1,8 +1,9 @@
 # Embedding Fret in a wgpu engine
 
 This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
-`fret-data`, `fret-widgets`, and `fret-wgpu` directly. `fret-host` supplies an optional native
-`winit` shell with docking and AccessKit. [Examples](../examples/README.md) · [Contracts](contracts.md)
+`fret-data`, `fret-base`, and `fret-wgpu` directly. For workbenches, compose `fret-dock`,
+`fret-canvas`, `fret-inspector`, and `fret-devtools` on the same hostless UI. `fret-host` supplies
+an optional native `winit` shell with docking and AccessKit. [Examples](../examples/README.md) · [Contracts](contracts.md)
 
 ## Lifetime and frame ownership
 
@@ -10,7 +11,7 @@ This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, 
 | --- | --- | --- |
 | Engine | `wgpu::Device`, `Queue`, attachments, error callbacks, scheduling | Shared GPU context |
 | Fret renderer | `WgpuUiRenderer`, glyph and image atlases, material registry | One per device |
-| UI surface | `UiTree`, `DataStore`, mounted blueprint, `Widgets`, `TextLayoutCache`, `DrawList` | Logical surface |
+| UI surface | `UiTree`, `DataStore`, mounted blueprint, `BaseRuntime`, `TextLayoutCache`, `DrawList` | Logical surface |
 | Render target | `UiPassState` | Per window, offscreen target, or independently prepared view |
 
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
@@ -21,6 +22,10 @@ attachment formats. The renderer validates 1×, 2×, 4×, or 8× sampling agains
 and depth format capabilities. The depth comparison defaults to `LessEqual`. For Reverse-Z world
 panels, chain `.with_depth_compare(wgpu::CompareFunction::GreaterEqual)` after setting the depth format.
 [Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
+
+Mount controls with `BaseRuntime::mount` or compile with `fret_base::CONTROL_TAGS`, opt in to
+`MountOptions::track_changes`, and attach the mount with `BaseRuntime::attach`. Use the built-in
+`scroll_view` for scroll regions and register the `scroll_area` control for authored scroll bars.
 
 ## The four-stage frame loop
 
@@ -117,10 +122,10 @@ snapshot on `Cancel`. `DataStore` forwards host edits and applies the same relat
 single UI-local numeric path. A newer store write supersedes an open UI-local relative session.
 
 Use `UiValue::Null` with `DragNumber` to display a mixed host selection. Typed numbers emit a
-single absolute commit after validation. `Widgets::set_value` imports an external host update
-while preserving an active draft. When a conflict is visible, Enter applies a valid draft and
-Escape displays the latest host value. `Widgets::set_number_feedback_label` connects error and
-conflict messages to a caller-owned inline text node.
+single absolute commit after validation. Publish external changes through `DataStore` and flush
+`BaseRuntime` to update the accepted value while preserving an active draft. Escape discards the
+draft and displays the latest accepted value. An authored text node with `part=feedback` displays
+a rejected write's message.
 
 Opt in with `UiTree::set_cue_capacity` and drain `UiTree::drain_cues()` independently. Resolve
 `CueId` in the engine's sound bank and map `HapticKind` to the active input device. Keep game
@@ -329,7 +334,7 @@ durable state in `DataStore` or a row or graph model keyed by stable identity. K
 keyed by live `NodeId`.
 
 When driving `UiSurfaceRuntime` yourself, use `flush_with_mount_deltas` to pass each delta to
-table and grid `apply_delta` calls without draining the mount separately from `Widgets`.
+table and grid `apply_delta` calls alongside `BaseRuntime` from the same drain.
 
 The official external registry namespaces are `@fret-ui/app` for general applications,
 `@fret-ui/studio` for dense editor surfaces, and `@fret-ui/icons` for unified `1.5px` vector icons — packaged for zero-I/O consumption in `kits/fret-ui-assets` (`BuiltinAssetProvider`) or mountable from disk via `FsAssetProvider::mount_package`. Package-root resolution uses one shared non-overlapping package table across `@org/pkg` and legacy `@kit/path` URIs.

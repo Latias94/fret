@@ -15,7 +15,7 @@ import check_boundaries
 class BoundaryReportTests(unittest.TestCase):
     def test_only_violating_crates_report_failed(self):
         dependencies = {
-            "fret-core": ["fret-widgets"],
+            "fret-core": ["fret-base"],
             "fret-data": ["winit"],
         }
         workspaces = {
@@ -66,5 +66,5 @@ class BoundaryReportTests(unittest.TestCase):
                 for name in packages
             },
         )
-        self.assertIn("disallowed internal dependencies ['fret-widgets']", stderr.getvalue())
+        self.assertIn("disallowed internal dependencies ['fret-base']", stderr.getvalue())
         self.assertIn("forbidden external dependencies ['winit']", stderr.getvalue())

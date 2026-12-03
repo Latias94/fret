@@ -56,13 +56,13 @@ impl BaseRuntime {
                 }
             };
             self.delta.ports.push(delta);
-            self.cancel(tree, store, id, true);
+            self.cancel(tree, id, true);
         }
         let revision = next.revision(store);
         let secret = next.is_secret(store);
         if secret && !self.controls[id].secret {
             if !changed || initial {
-                self.cancel(tree, store, id, true);
+                self.cancel(tree, id, true);
             }
             if let Some(input) = self.controls[id].part(INPUT) {
                 let _ = tree.cancel_text_editing(input);
@@ -196,7 +196,7 @@ impl BaseRuntime {
             phase: DraftPhase::Editing,
             text: None,
             scrub: None,
-            host_begun: false,
+            host_target: None,
         };
         control.draft = Some(draft);
         self.active_edits.insert(id);
@@ -220,17 +220,19 @@ impl BaseRuntime {
         let Some(draft) = &mut control.draft else {
             return;
         };
-        if !draft.host_begun {
-            draft.host_begun = true;
+        if draft.host_target.is_none() {
+            let target = store
+                .vector_projection(write.path)
+                .map_or((write.path, None), |(path, channel)| (path, Some(channel)));
+            draft.host_target = Some(target);
             let mode = if relative {
                 EditMode::RelativeDelta(0.0)
             } else {
                 EditMode::Absolute(control.accepted.clone())
             };
             tree.emit_action(path_action(
-                store,
                 control.root,
-                write.path,
+                target,
                 draft,
                 mode,
                 EditPhase::Begin,
@@ -285,10 +287,9 @@ impl BaseRuntime {
                 let control = &mut self.controls[id];
                 let draft = control.draft.as_mut()?;
                 let action = match control.port {
-                    ValuePort::TwoWay { write, .. } if draft.host_begun => path_action(
-                        store,
+                    ValuePort::TwoWay { .. } => path_action(
                         control.root,
-                        write.path,
+                        draft.host_target?,
                         draft,
                         draft.mode.clone(),
                         EditPhase::Commit,
@@ -433,7 +434,7 @@ impl BaseRuntime {
             self.in_flight_writes.retain(|write| write.key != key);
             draft.key.tx = TransactionId::allocate().0;
             draft.phase = DraftPhase::Editing;
-            draft.host_begun = false;
+            draft.host_target = None;
             self.finish_menu_write(tree, key, false);
         }
     }
@@ -544,13 +545,7 @@ impl BaseRuntime {
         true
     }
 
-    pub(super) fn cancel(
-        &mut self,
-        tree: &mut UiTree,
-        store: &DataStore,
-        id: ControlId,
-        invalidate: bool,
-    ) {
+    pub(super) fn cancel(&mut self, tree: &mut UiTree, id: ControlId, invalidate: bool) {
         self.cancel_range_drag(tree, id);
         let Some(control) = self.controls.get_mut(id) else {
             return;
@@ -574,17 +569,14 @@ impl BaseRuntime {
         if let Some(input) = control.part(INPUT) {
             let _ = tree.cancel_text_editing(input);
         }
-        if let ValuePort::TwoWay { write, .. } = control.port
-            && draft.host_begun
-        {
+        if let Some(target) = draft.host_target {
             let mode = match draft.mode {
                 EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
                 _ => EditMode::Absolute(UiValue::Null),
             };
             tree.emit_action(path_action(
-                store,
                 control.root,
-                write.path,
+                target,
                 &draft,
                 mode,
                 EditPhase::Cancel,
@@ -595,16 +587,12 @@ impl BaseRuntime {
 }
 
 fn path_action(
-    store: &DataStore,
     source: NodeId,
-    path: fret_data::PathId,
+    (path, channel): (PathId, Option<fret_data::expr::VectorChannel>),
     draft: &Draft,
     mode: EditMode,
     phase: EditPhase,
 ) -> UiAction {
-    let (path, channel) = store
-        .vector_projection(path)
-        .map_or((path, None), |(base, channel)| (base, Some(channel)));
     UiAction::SetPath {
         source,
         path,

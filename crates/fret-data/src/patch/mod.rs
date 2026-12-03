@@ -135,6 +135,17 @@ data_records! {
     }
 }
 
+impl MountDelta {
+    fn clear(&mut self) {
+        self.spawned.clear();
+        self.props_changed.clear();
+        self.removed.clear();
+        self.sessions_reset.clear();
+        self.parts_changed.clear();
+        self.reordered.clear();
+    }
+}
+
 /// Chooses the presenting root whose environment the mount reads.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum EnvironmentScope {

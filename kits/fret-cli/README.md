@@ -11,7 +11,7 @@ fret bindgen ui/hud.fret --root assets --package '@kit=vendor/kit' \
 
 `fret bindgen` writes Rust source to stdout unless given `-o`. `--entry` selects a canonical template and its reachable bindings. Omit it to describe the whole document. `--module` wraps the output in a public Rust module. For handle generation from `build.rs`, use the library. [fret-bindgen](../fret-bindgen/README.md)
 
-Run `fret check <file-or-directory>` to validate an import graph or recursively check a project. `--deny-warnings` treats unused private styles as errors. `--schema-json` writes the project schema to stdout or to the supplied file. `--base-controls` selects `fret_base::CONTROL_TAGS` for `check` and `bindgen`.
+Run `fret check <file-or-directory>` to validate an import graph or recursively check a project. `--deny-warnings` treats unused private styles as errors. `--schema-json` writes the project schema to stdout or to the supplied file. `check` and `bindgen` use `fret_base::CONTROL_TAGS` and the standard kit descriptors.
 
 `fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` convert between W3C DTCG 2025.10 JSON and a `.fret` token layer. Use `--theme` to select a named layer.
 

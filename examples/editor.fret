@@ -138,7 +138,7 @@ template "EditorConsole" {
                 button id=latest class=button label="Latest" on-click="editor.latest"
                 button id=append class=button label="Append entry" on-click="editor.append"
             }
-            slot viewport { scroll_view id=console_list }
+            slot viewport { host_slot id=console_list }
         }
     }
 }

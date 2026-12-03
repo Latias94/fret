@@ -1028,7 +1028,7 @@ fn attach_consumes_the_baseline_before_immediate_unmount() {
             },
         )
         .unwrap();
-    runtime.attach(&mut tree, &mut store, &mut mount).unwrap();
+    runtime.attach(&mut tree, &mut store, &mount).unwrap();
     let node = |key| {
         mount
             .live_nodes()

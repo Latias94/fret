@@ -14,10 +14,10 @@ Start here before editing code:
 
 ## Non-Negotiable Architecture Laws
 
-1. **Hostless core**: `fret-render`, `fret-core`, `fret-data`, and `fret-widgets` MUST NEVER depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine (`nara`, `bevy_*`).
+1. **Hostless core**: Keep `fret-render`, `fret-core`, `fret-data`, `fret-base`, `fret-dock`, `fret-canvas`, `fret-inspector`, and `fret-devtools` independent of GPU, OS windowing, accessibility adapter, and game engine SDKs.
 2. **Pure renderer boundary**: `fret-wgpu` depends ONLY on `fret-render` and `wgpu` (plus small atlas/buffer helpers and optional `vello_gpu` behind `--features vello`). It never creates windows or owns an event loop; callers supply `wgpu::Device`, `wgpu::Queue`, and `wgpu::RenderPass`.
 3. **Data-first, zero generic explosion**: Keep retained UI state in compact SoA arenas (`slotmap`) + interned `PathId(u32)` bindings + static-DAG `CompiledExpr` + serializable `UiAction` queues. Never introduce closure-heavy generic builder trees, `Entity<V>` dual models, `unsafe` code (`unsafe_code = "forbid"`), or binary hot-patching (`Subsecond`).
-4. **No component-library bloat**: Do not hardcode `shadcn`, `Material 3`, or web marketing component suites in Rust. Keep `fret-widgets` focused on orthogonal headless primitives, virtualization, and reflection-driven editor helpers; styled themes live in external `.fret` assets.
+4. **Headless controls** use `fret_base::CONTROL_TAGS` as the canonical catalog and `BaseRuntime` as the shared attachment runtime. Use the built-in `scroll_view` for native scrolling. Keep themes and styled components in external `.fret` assets.
 5. **Modular crate layering & shader discipline**: Obey all unidirectional dependency boundaries, zero-proc-macro core rules, and built-in WGSL caps enforced mechanically by `tools/check_boundaries.py`. There is NO fixed crate count cap or arbitrary per-crate line-count ceiling — create focused new workspace crates whenever a subsystem justifies clean isolation, and register their dependency boundaries in `tools/check_boundaries.py`.
 6. **Hostless accessibility**: `fret-a11y` depends only on `fret-core`, `fret-render`, and `accesskit`. The application owns the native adapter and chooses which surface to project.
 
@@ -39,9 +39,14 @@ Never introduce any of the following regressions:
 | `fret-core` | `fret-render` | Hostless retained UI tree, layout, text, input, semantics |
 | `fret-data` | `fret-core`, `fret-render` | `.fret` parser/compiler, reactive store, themes, i18n, reflection |
 | `fret-wgpu` | `fret-render` | Pure `wgpu` renderer (hard cap ≤ 5 built-in `.wgsl`) |
-| `fret-widgets` | `fret-core`, `fret-data`, `fret-render` | Headless widget primitives, virtualization, inspector, devtools |
+| `fret-cpu` | `fret-render` | Software rendering into caller-owned buffers |
+| `fret-base` | `fret-core`, `fret-data`, `fret-render` | Shared headless controls and virtualization |
+| `fret-dock` | none | Docking graph and presentation protocol |
+| `fret-canvas` | `fret-core`, `fret-render` | Vector painting and canvas interaction |
+| `fret-inspector` | `fret-base`, `fret-canvas`, `fret-core`, `fret-data`, `fret-render` | Reflection-driven editing and document transactions |
+| `fret-devtools` | `fret-base`, `fret-canvas`, `fret-core`, `fret-data`, `fret-render` | On-demand runtime inspection |
 | `fret-a11y` | `fret-core`, `fret-render` | Hostless AccessKit projection |
-| `fret-host` | `fret-a11y`, `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` | Optional desktop/multi-window shell |
+| `fret-host` | `fret-a11y`, `fret-base`, `fret-core`, `fret-cpu`, `fret-data`, `fret-devtools`, `fret-dock`, `fret-render`, `fret-wgpu` | Optional desktop/multi-window shell |
 
 New focused crates can be added to the workspace whenever a subsystem warrants isolation; declare each new crate's allowed/forbidden dependency rules in `tools/check_boundaries.py`.
 

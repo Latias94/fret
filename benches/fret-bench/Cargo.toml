@@ -19,7 +19,7 @@ all = "warn"
 strip = "symbols"
 
 [features]
-fret = ["dep:fret-core", "dep:fret-data", "dep:fret-render", "dep:fret-wgpu", "dep:fret-widgets", "dep:font-test-data", "dep:pollster", "dep:wgpu"]
+fret = ["dep:fret-base", "dep:fret-core", "dep:fret-data", "dep:fret-render", "dep:fret-wgpu", "dep:font-test-data", "dep:pollster", "dep:wgpu"]
 egui = ["dep:egui"]
 slint = ["dep:slint", "dep:slint-interpreter", "dep:font-test-data", "dep:pollster"]
 gpui = ["dep:gpui"]
@@ -30,11 +30,11 @@ memory-stats = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 font-test-data = { version = "0.10", optional = true }
+fret-base = { version = "0.2.0", path = "../../crates/fret-base", optional = true }
 fret-core = { version = "0.2.0", path = "../../crates/fret-core", optional = true }
 fret-data = { version = "0.2.0", path = "../../crates/fret-data", optional = true }
 fret-render = { version = "0.2.0", path = "../../crates/fret-render", optional = true }
 fret-wgpu = { version = "0.2.0", path = "../../crates/fret-wgpu", optional = true }
-fret-widgets = { version = "0.2.0", path = "../../crates/fret-widgets", optional = true }
 pollster = { version = "1", optional = true }
 wgpu = { version = "=30.0.2", optional = true }
 egui = { version = "=0.37.0", features = ["default_fonts"], optional = true }

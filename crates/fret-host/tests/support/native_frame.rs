@@ -624,7 +624,7 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     let mut text = TextLayoutCache::new();
     ui.controls
-        .attach(&mut ui.tree, &mut ui.store, &mut mount)
+        .attach(&mut ui.tree, &mut ui.store, &mount)
         .unwrap();
     let mut app = ExternalWidget {
         id: root,

@@ -36,7 +36,9 @@ jobs:
           cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 
       - name: Check crate boundaries and budgets
-        run: python3 tools/check_boundaries.py
+        run: |
+          python3 tools/check_boundaries.py
+          python3 -m unittest tools/test_check_boundaries.py
 
       - name: Clippy (core default, vello, complex-scripts & kits)
         run: |
@@ -50,7 +52,7 @@ jobs:
 
       - name: Check WASM / WebGPU targets
         run: |
-          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets -p fret-a11y -p fret-dock -p fret-canvas -p fret-base
+          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-dock -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent -p fret-ui-assets
@@ -79,7 +81,7 @@ jobs:
 
       - name: Run core CPU tests (default + complex-scripts)
         run: |
-          cargo test -p fret-render -p fret-core -p fret-data -p fret-widgets -p fret-a11y -p fret-host
+          cargo test -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-dock -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host
           cargo test -p fret-core --features complex-scripts
 
       - name: Run fret-wgpu lib tests & compile GPU integration tests
@@ -96,7 +98,7 @@ jobs:
       - name: Replay parser and sandbox fuzz corpus
         run: cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 
-      - name: Run the widget-free CurveEditor GPU test
+      - name: Run the CurveEditor GPU test
         if: runner.os == 'macOS'
         run: cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test --test external_widget curve_shader_renders
 
@@ -125,7 +127,6 @@ jobs:
             --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
             --config 'patch.crates-io.fret-inspector.path="crates/fret-inspector"' \
             --config 'patch.crates-io.fret-render.path="crates/fret-render"' \
-            --config 'patch.crates-io.fret-widgets.path="crates/fret-widgets"' \
             --config 'patch.crates-io.fret-wgpu.path="crates/fret-wgpu"'
 
       - name: Verify workspace archive contents

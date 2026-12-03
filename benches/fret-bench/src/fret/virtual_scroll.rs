@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use fret_base::{NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use fret_bench::{B4_X_STEP, B4_Y_STEP, Report, measure, sample, scroll_offset};
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
@@ -8,9 +9,6 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_render::{Color, DrawList};
-use fret_widgets::virtual_list::{
-    NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
-};
 
 use super::gpu::ScrollTarget;
 

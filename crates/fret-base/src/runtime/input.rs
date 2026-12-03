@@ -115,7 +115,7 @@ impl BaseRuntime {
         let control = &self.controls[id];
         if matches!(input.event, ControlEvent::Cancel) {
             let key = control.edit_key().filter(|key| key.seat == input.seat)?;
-            self.cancel(tree, store, id, false);
+            self.cancel(tree, id, false);
             self.project(tree, id);
             return Some(key);
         }
@@ -334,7 +334,7 @@ impl BaseRuntime {
                     .edit_key()
                     .is_some_and(|key| key.seat == seat)
             {
-                self.cancel(tree, store, id, false);
+                self.cancel(tree, id, false);
                 self.project(tree, id);
                 response.consumed = true;
             } else if !composing && confirm && seat == SeatId::PRIMARY {
@@ -911,7 +911,7 @@ impl BaseRuntime {
         if submit && !self.controls[id].port.is_secret(store) {
             self.submit(tree, store, id);
         } else {
-            self.cancel(tree, store, id, false);
+            self.cancel(tree, id, false);
             self.project(tree, id);
         }
         true

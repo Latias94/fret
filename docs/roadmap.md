@@ -3,7 +3,7 @@
 This document is Fret's living, **version-agnostic engineering roadmap**. Items are grouped by strategic track rather than locked to rigid release numbers so any high-leverage capability can be picked up, scoped, and implemented independently as real engine and product demands emerge.
 
 Every roadmap item MUST preserve Fret's non-negotiable core invariants ([`AGENTS.md`](../AGENTS.md), [`docs/architecture.md`](./architecture.md), [`docs/contracts.md`](./contracts.md)) and aligns with the living capability & layer-boundary matrix in [`docs/ui-semantics-matrix.md`](./ui-semantics-matrix.md):
-- **Engine-First, Asset-Driven, Hostless Forever**: Unidirectional hostless crate layering (core UI/data/widget crates never depend on `wgpu`, `winit`, OS windowing SDKs, or game engines). There is no artificial crate-count cap or per-crate LOC ceiling — split out focused new crates freely whenever a subsystem justifies clean isolation and register its boundaries in `tools/check_boundaries.py`.
+- **Engine-First, Asset-Driven, Hostless Forever**: Unidirectional hostless crate layering (the UI kernel, `fret-base`, and the workbench crates are independent of graphics, windowing, and game engine SDKs). There is no artificial crate-count cap or per-crate LOC ceiling — split out focused new crates freely whenever a subsystem justifies clean isolation and register its boundaries in `tools/check_boundaries.py`.
 - **Safe & Compact**: `unsafe_code = "forbid"`, zero core proc-macros, `<= 5` built-in `.wgsl` files, zero legacy compatibility shims (pre-1.0), and compact SoA arenas (`authored_tree_heap <= 8.35 MB`).
 - **Anti-HTML/CSS Firewall**: Single-node selectors only, zero CSS cascade or combinator creep, and styled themes/kits live in external `.fret` assets or modular companion crates.
 
@@ -25,7 +25,7 @@ Driven directly by live interactive desktop testing of `gallery` and `editor`:
   - Fix macOS Retina double-scaling on locked `DeviceEvent::MouseMotion` while honoring custom `SurfaceMapping::scale()`.
   - Coalesce `surface.configure()` during live window drag-resize into `redraw()` and drain post-flush pointer-lock unlocks immediately.
   - Request redraw on `editor` 3D camera orbit/zoom (`scene_dirty -> HostCommand::Redraw(SCENE)`).
-- **`[DONE]` `BuiltInspector` Full Skinning & `DragNumber` Range Fill (`fret-widgets`, `@fret-ui/studio`)**
+- **`[DONE]` Reflection Inspector Skinning and `DragNumber` Range Fill (`fret-inspector`, `fret-base`, `@fret-ui/studio`)**
   - Skin every reflected `FieldKind` (`Bool` instant checkbox, `Int`, `Float`, `String`, `Enum`, `Vec2/3/4`, `Color` 4-channel + swatch, `Asset`, read-only) with real Studio components, smart default precision (`2` for floats), hard clipping, and Blender/ImGui-style inline range fill bars on bounded `ScrubNumber` controls (`fill` updates in place without orphaning locked cursor captures).
   - Replace the floating Inspector divider stub with an integrated draggable `PROPERTY | VALUE` header divider clamped to the 44% layout cap and clean section headers.
 - **`[DONE]` `@fret-ui/app` & `@fret-ui/studio` Visual & Interaction Perfection**
@@ -38,11 +38,10 @@ Driven directly by live interactive desktop testing of `gallery` and `editor`:
 
 Distilled from real downstream 3D engine integration audits (including Nara M15B) and Bevy/wgpu embedding patterns:
 
-- **`[NEXT]` Pluggable Inspector Undo Sink (`fret-widgets`)**
-  - Decouple `BuiltInspector::drain_target_actions` from mandatory `&mut EditHistory<T>` by providing a sink/action-return path so host engines with a unified scene Undo stack (combining Gizmo transforms, Hierarchy reparents, and Inspector edits) never run split-brain dual Undo histories, while preserving `Begin`/`Live`/`Cancel` zero-Undo live preview.
-- **`[NEXT]` Structured Rejection Reasons & Draft-Preserving Inline Feedback (`fret-data`, `fret-widgets`)**
-  - Extend `UiReflect` write results and `InspectorReplayError::Rejected` with optional `reason: Option<SmolStr>`.
-  - When the host rejects a reflected write (e.g., prefab-locked entity or domain constraint), keep the user's input draft intact and push the host's rejection reason automatically into the field's inline feedback slot rather than silently swallowing it.
+- **`[DONE]` Pluggable Inspector Undo Sink (`fret-inspector`)**
+  - `InspectorController` submits document edits through `TransactionSink`, so the host can record reflected field edits alongside gizmo transforms and hierarchy changes in one Undo history.
+- **`[DONE]` Structured Rejection Reasons & Draft-Preserving Inline Feedback (`fret-data`, `fret-base`, `fret-inspector`)**
+  - Reflected writes report structured errors to the inspector skin. A rejected field edit retains the user's draft and exposes the reason for inline feedback.
 - **`[NEXT]` Explicit Single-Surface Window & Multi-Viewport Contracts (`docs/contracts.md`, `fret-host`)**
   - Document and enforce that each OS window in `fret-host` presents one active `HostedSurface` (in-window splits belong to the retained `UiTree` or an external `dockspace` driving that root surface, while `fret-host` owns OS windows, tear-out floating windows, `NativePopup`, GPU device recovery, and AccessKit).
   - Document that one `UiTree` owns a single `LayoutState`; projecting the same HUD simultaneously into two differently sized viewports must use two `MountedBlueprint`/`UiTree` instances sharing a projected `DataStore`.
@@ -131,8 +130,8 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
   - `UiSnapshot` layout diagnostics (`zeroSize`, `overflow`, `truncated`, `clipped`), on-demand schema lookup (`fret docs <symbol>`), deterministic work-count `perf` budgets (re-layouts, Parley reshapes, atlas rasterizations), and reverse property-effectiveness contract tests in `schema.rs`.
 - **`[PLANNED]` Semantic `fret-lsp` & Editor Extensions (VS Code / Zed)**
   - Language server backed directly by `fret check` / `fret-data`: Design Token & component completion, invalid class/token/binding diagnostics, go-to-definition, and live side-pane preview.
-- **`[PLANNED]` Visual Inspector Live Data Mocking & `PatchOp` Writeback**
-  - Live mock `DataStore` editor inside the self-hosted F12 Visual Inspector to test long strings, RTL mirroring, and error states without recompiling, plus optional `PatchOp` writeback to `.fret` files.
+- **`[PLANNED]` DevTools Live Data Mocking & `PatchOp` Writeback**
+  - Add a mock `DataStore` editor to the F12 DevTools panel for testing long strings, RTL mirroring, and error states during a live session. Offer optional `PatchOp` writeback to `.fret` files.
 - **`[PLANNED]` `fret-mcp` AI-Native UI Verification Loop**
   - Expose `.fret` schema, DTCG tokens, registry recipes, and live `PatchOp` sandboxing over MCP so coding agents iterate in a verified loop: `PatchOp` -> `fret check` -> `AccessKit` semantic assertion -> offscreen visual screenshot check.
 - **`[PLANNED]` `fret add <recipe>` Registry Distribution & WebGPU Playground**

@@ -2037,13 +2037,13 @@ impl BaseRuntime {
         };
         if !submit || self.controls[id].port.is_secret(input.store) {
             self.cancel_range_drag(input.tree, id);
-            self.cancel(input.tree, input.store, id, false);
+            self.cancel(input.tree, id, false);
         } else {
             self.take_range_drag(input.tree, id);
             if self.controls[id].draft.is_some()
                 && self.submit(input.tree, input.store, id).is_none()
             {
-                self.cancel(input.tree, input.store, id, false);
+                self.cancel(input.tree, id, false);
             }
         }
         self.project(input.tree, id);

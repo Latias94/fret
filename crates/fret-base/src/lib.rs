@@ -18,9 +18,7 @@ pub use fuzzy::{FuzzyMatch, fuzzy_match};
 pub use overlay::{DismissAttempt, DismissReason, OverlayOpenState};
 pub use port::{LocalSlotId, PortDelta, PortMode, ReadPort, ValuePort};
 pub use projector::ControlProjector;
-pub use registry::{
-    CONTROL_SPECS, CONTROL_TAGS, ControlId, PartBinding, PartDelta, PartOwner, control_tags_with,
-};
+pub use registry::{CONTROL_SPECS, CONTROL_TAGS, ControlId, PartBinding, PartDelta, PartOwner};
 pub use runtime::collection::{Collection, CollectionItem, CommandMatch};
 pub use runtime::toasts::{Toast, ToastId, ToastPresentation, ToastTimer};
 pub use runtime::tree_view::{

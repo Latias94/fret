@@ -21,7 +21,7 @@ Start here before implementing any stage:
 | P1 | [07-app-and-studio-design-systems.md](./plans/07-app-and-studio-design-systems.md) | Parallel (2 tracks: App + Studio) | Done |
 | P2 | [08-stylized-3d-hud-showcase.md](./plans/08-stylized-3d-hud-showcase.md) | Parallel (after `03`) | Done |
 | P2 | [09-cpu-software-renderer-backend.md](./plans/09-cpu-software-renderer-backend.md) | Parallel (alongside `07`) | Done |
-| P0 | [10-retire-fret-widgets-and-unify-base.md](./plans/10-retire-fret-widgets-and-unify-base.md) | Serial gate, then Parallel migration | Ready |
+| P0 | [10 · Shared control runtime](./plans/README.md#plan-index-by-priority) | Serial gate, then parallel caller migration | Done |
 | P1 | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md) | Parallel tracks (CLI/LSP/AI/Docs) | Ready |
 
 ## Historical Archives

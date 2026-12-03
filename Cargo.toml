@@ -12,7 +12,6 @@ members = [
     "crates/fret-inspector",
     "crates/fret-render",
     "crates/fret-wgpu",
-    "crates/fret-widgets",
 ]
 exclude = ["benches/fret-bench", "fuzz", "kits"]
 resolver = "2"
@@ -63,7 +62,6 @@ fret-canvas = { version = "0.2.0", path = "crates/fret-canvas" }
 fret-inspector = { version = "0.2.0", path = "crates/fret-inspector" }
 fret-devtools = { version = "0.2.0", path = "crates/fret-devtools" }
 fret-wgpu = { version = "0.2.0", path = "crates/fret-wgpu" }
-fret-widgets = { version = "0.2.0", path = "crates/fret-widgets" }
 fret-a11y = { version = "0.2.0", path = "crates/fret-a11y" }
 
 [profile.dev.package.taffy]

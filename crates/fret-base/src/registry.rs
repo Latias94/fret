@@ -192,25 +192,10 @@ const DRAG_NUMBER: ControlSpec = ControlSpec {
 };
 
 macro_rules! catalog {
-    ($($spec:path $(=> $alias:literal)?),+ $(,)?) => {
+    ($($spec:path),+ $(,)?) => {
         pub const CONTROL_SPECS: &[ControlSpec] = &[$($spec),+];
-        pub const CONTROL_TAGS: &[CustomTagSpec] = &[
-            $($spec.to_custom_tag_spec(), $(aliased_tag(&$spec, $alias),)?)+
-        ];
-
-        fn control_spec(tag: &str) -> Option<&'static ControlSpec> {
-            match tag {
-                $($($alias => Some(&$spec),)?)+
-                _ => CONTROL_SPECS.iter().find(|spec| spec.tag == tag),
-            }
-        }
+        pub const CONTROL_TAGS: &[CustomTagSpec] = &[$($spec.to_custom_tag_spec()),+];
     };
-}
-
-const fn aliased_tag(spec: &ControlSpec, alias: &'static str) -> CustomTagSpec {
-    let mut tag = spec.to_custom_tag_spec();
-    tag.tag = alias;
-    tag
 }
 
 use crate::runtime::{
@@ -220,7 +205,7 @@ use crate::runtime::{
 catalog![
     choices::BUTTON,
     choices::HOLD_BUTTON,
-    TOGGLE => "base_toggle",
+    TOGGLE,
     choices::TOGGLE_GROUP,
     choices::CHECKBOX,
     choices::CHECKBOX_GROUP,
@@ -230,8 +215,8 @@ catalog![
     form::FIELD,
     form::FIELDSET,
     form::FORM,
-    DRAG_NUMBER => "base_drag_number",
-    range::SLIDER => "base_slider",
+    DRAG_NUMBER,
+    range::SLIDER,
     range::SPLIT_PANE,
     range::SCROLL_BAR,
     range::SCROLL_AREA,
@@ -242,8 +227,8 @@ catalog![
     collection::COMMAND_PALETTE,
     disclosure::COLLAPSIBLE,
     disclosure::ACCORDION,
-    TABS => "base_tabs",
-    menus::MENU => "base_menu",
+    TABS,
+    menus::MENU,
     menus::MENU_BAR,
     menus::CONTEXT_MENU,
     menus::MENU_ITEM,
@@ -267,24 +252,13 @@ pub(crate) fn mounted_spec(mount: &MountedBlueprint, node: NodeId) -> Option<&'s
         .is_live_node(node)
         .then(|| mount.tag(node))
         .flatten()?;
-    let spec = control_spec(tag)?;
+    let spec = CONTROL_SPECS.iter().find(|spec| spec.tag == tag)?;
     mount
         .module()
         .custom_tags()
         .iter()
         .any(|descriptor| descriptor.tag == tag && descriptor.parts() == spec.schema_parts)
         .then_some(spec)
-}
-
-/// Adds the Base descriptors that are not already provided by the caller.
-/// The `base_*` names disambiguate descriptors with the same tag in a shared document.
-pub fn control_tags_with(other: &[CustomTagSpec]) -> impl Iterator<Item = CustomTagSpec> + '_ {
-    other.iter().copied().chain(
-        CONTROL_TAGS
-            .iter()
-            .copied()
-            .filter(|base| !other.iter().any(|tag| tag.tag == base.tag)),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

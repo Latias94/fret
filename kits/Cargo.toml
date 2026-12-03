@@ -27,7 +27,6 @@ fret-table = { version = "0.2.0", path = "fret-table" }
 fret-test = { version = "0.2.0", path = "fret-test", default-features = false }
 fret-ui-assets = { version = "0.2.0", path = "fret-ui-assets" }
 fret-wgpu = { version = "0.2.0", path = "../crates/fret-wgpu" }
-fret-widgets = { version = "0.2.0", path = "../crates/fret-widgets" }
 allocation-counter = "0.8"
 png = "0.18"
 pollster = "1"

@@ -463,7 +463,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     assert!(store.set(disabled, UiValue::Bool(false)));
     let amount = store.path("amount");
     assert!(store.set(amount, UiValue::from(20.0)));
-    let mut mount = parse_blueprint(
+    let mount = parse_blueprint(
         r#"
         template Scrubber {
             box width=120 height=32 {
@@ -492,7 +492,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     let root = mount.root();
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     ui.controls
-        .attach(&mut ui.tree, &mut ui.store, &mut mount)
+        .attach(&mut ui.tree, &mut ui.store, &mount)
         .unwrap();
     let mut app = DisableOnAction { disabled, mount };
     let mut text = TextLayoutCache::new();

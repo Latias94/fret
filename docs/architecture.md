@@ -42,9 +42,9 @@ warmed Phantom HUD test measures zero heap allocations during update and extract
 | Accessibility | [`fret-a11y`](../crates/fret-a11y) | Incremental AccessKit projection and semantic action routing. The host supplies the native adapter. |
 | Optional shell | [`fret-host`](../crates/fret-host) | Native `winit` event loop, window and docking integration, accessibility, clipboard, and file watching. |
 
-The workspace still includes `fret-widgets` for existing callers. Plan 10 migrates those callers
-to `fret-base` and the specialized crates, then retires `fret-widgets`.
-[Plan 10](plans/10-retire-fret-widgets-and-unify-base.md) |
+Each surface attaches authored controls through `BaseRuntime`. `fret_base::CONTROL_TAGS` defines
+one canonical tag and its associated parts, ports, and state projections for each control. Native
+scrolling is part of `UiTree` and available through the built-in `.fret` tag `scroll_view`.
 [Workspace manifest](../Cargo.toml)
 
 App, Studio and icon registries supply `.fret` templates and themes. Rust controllers define the

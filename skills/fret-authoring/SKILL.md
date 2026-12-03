@@ -38,7 +38,7 @@ Follow these exact rules whenever creating or editing `.fret` UI assets. Full no
   - `space.{xs, sm, md, lg, xl}`
   - `radius.{sm, md, lg, pill}`
   - `font.{ui, mono, size-sm, size-md, size-lg}`
-- **Valid built-in tags**: `box`, `host_slot`, `scroll_view` (`scroll-view`), `text`, `button`, `text_input` (`text-input`), `toggle`, `dropdown`, `drag_number`, `sprite`, `nine_slice`, `icon`, `viewport`, `custom`. Register `WIDGET_TAGS` for authored `slider`, `tabs`, `tree_view`, `menu`, `split_pane`, and `scroll_bar` controllers.
+- **Built-in tags** include `box`, `host_slot`, `scroll_view` (`scroll-view`), `text`, `button`, `text_input` (`text-input`), `sprite`, `nine_slice`, `icon`, `viewport`, and `custom`. Register `fret_base::CONTROL_TAGS` for authored controls such as `toggle`, `select`, `drag_number`, `slider`, `tabs`, `tree_view`, `menu`, `split_pane`, and `scroll_bar`.
 - **Flow directives**: `if "{cond}"`, `for item="row" in="{list}" key="id"`, `use "<Template>"`, `slot "<name>"`.
 - **Do NOT invent non-existent props**:
   - `nine_slice` / `sprite` use `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (NOT `sprite="..."`).

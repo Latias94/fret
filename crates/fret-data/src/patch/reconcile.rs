@@ -502,8 +502,16 @@ impl MountedBlueprint {
         /// Drains the coalesced changes recorded with [`MountOptions::track_changes`].
         /// Returns an empty delta when tracking is disabled or the mount is not active in `store`.
         pub fn take_delta(&self, store: &mut DataStore) -> MountDelta = {
-            if self.check_store(store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
-            store.mount_changes_mut(self.token).take_delta()
+            let mut delta = MountDelta::default();
+            self.take_delta_into(store, &mut delta);
+            delta
+        };
+        /// Drains the mount changes into reusable buffers, replacing their previous contents.
+        pub fn take_delta_into(&self, store: &mut DataStore, delta: &mut MountDelta) -> () = {
+            delta.clear();
+            if self.check_store(store).is_ok() && store.mount_changes(self.token).is_some() {
+                store.mount_changes_mut(self.token).drain_delta(delta);
+            }
         };
     }
 }
@@ -511,6 +519,11 @@ impl MountedBlueprint {
 impl MountChanges {
     fn take_delta(&mut self) -> MountDelta {
         let mut delta = MountDelta::default();
+        self.drain_delta(&mut delta);
+        delta
+    }
+
+    fn drain_delta(&mut self, delta: &mut MountDelta) {
         delta.sessions_reset.extend(self.sessions_reset.drain());
         delta.parts_changed.extend(self.parts_changed.drain());
         delta.reordered.extend(self.reordered.drain());
@@ -532,7 +545,6 @@ impl MountChanges {
         ] {
             ids.sort_unstable();
         }
-        delta
     }
 }
 

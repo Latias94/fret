@@ -19,9 +19,9 @@ Factor cross-cutting interaction mechanisms into compact, closure-free Rust data
 - **`KeepLifecycle`**: Explicit `Keep | Release | Destroy` states so hidden tabs and off-screen panels suspend listeners while preserving internal state.
 
 ### 2. Orthogonal Headless Primitives & Admission Discipline
-- Universal unstyled interaction state machines (toggles, selection/combobox, numeric scrubbers, ranges, disclosures, tabs, menus, toolbars, overlays, toast queues, trees, splitters) live in hostless behavioral crates decoupled from design-system themes ([ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)).
+- Universal unstyled interaction state machines (toggles, selection/combobox, numeric scrubbers, ranges, disclosures, tabs, menus, toolbars, overlays, toast queues, trees, splitters) live in `fret-base` ([ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)).
 - A primitive belongs in the shared headless layer only when deleting it would force multiple product verticals (App, Studio, Game HUD) to re-implement stateful keyboard, pointer, focus, transaction, or accessibility policy; pure visual composition belongs strictly in `.fret` templates.
-- Controllers bind to `.fret` trees via shared static tag/part/port descriptors and synchronize committed state from `DataStore` while owning transient interaction drafts and captures.
+- `CONTROL_TAGS` defines the canonical tag, parts, and ports for each control. `BaseRuntime` attaches controllers to authored `.fret` trees and synchronizes committed state from `DataStore` while owning transient drafts and captures. The built-in `scroll_view` delegates scrolling to `UiTree`.
 
 ### 3. Persistent Pooled Virtualization & Row Identity Retirement
 - **`VirtualAxis` & Row Pooling**: Factor virtualization into pure-math `VirtualAxis` (`SizeModel::Uniform` `O(1)` and non-subtractive monotonic `SizeModel::Variable(SegmentTree<f64>)` `O(log N)`, lanes, sticky headers, pinned indices, end-anchor compensation) paired with persistent keyed row pools.
@@ -32,7 +32,7 @@ Factor cross-cutting interaction mechanisms into compact, closure-free Rust data
 
 ### 4. Reflection-Driven Property Inspection (`UiReflect`)
 - `UiReflect` exposes recursive schemas (`Optional`, `List`, `Map`, `Record`), leaf/channel paths, field metadata, and structured write rejection without forcing full-object clones per frame.
-- Multi-selection inspection computes per-field and per-axis consensus (`Same`, `Mixed`, `Unavailable`), supports relative-delta drags vs absolute text entry, preserves drafts on rejection, and routes committed edits through caller-owned document history / transaction sinks by stable target ID rather than current selection.
+- `fret-inspector` computes per-field and per-axis consensus (`Same`, `Mixed`, `Unavailable`), supports relative-delta drags vs absolute text entry, preserves drafts on rejection, and routes committed edits through caller-owned document history / transaction sinks by stable target ID rather than current selection.
 
 ## Consequences
 

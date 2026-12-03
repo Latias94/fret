@@ -1150,7 +1150,6 @@ dependencies = [
  "fret-core",
  "fret-data",
  "fret-render",
- "fret-widgets",
  "ttf-noto-sans",
 ]
 
@@ -1158,6 +1157,7 @@ dependencies = [
 name = "fret-base"
 version = "0.2.0"
 dependencies = [
+ "allocation-counter",
  "fret-core",
  "fret-data",
  "fret-render",
@@ -1165,6 +1165,7 @@ dependencies = [
  "slotmap",
  "smallvec",
  "smol_str 0.3.7",
+ "ttf-noto-sans",
  "unicode-segmentation",
 ]
 
@@ -1255,10 +1256,10 @@ dependencies = [
 name = "fret-grid"
 version = "0.2.0"
 dependencies = [
+ "fret-base",
  "fret-core",
  "fret-data",
  "fret-render",
- "fret-widgets",
  "thiserror 2.0.21",
 ]
 
@@ -1288,7 +1289,6 @@ dependencies = [
  "fret-test",
  "fret-ui-assets",
  "fret-wgpu",
- "fret-widgets",
  "gilrs",
  "notify",
  "objc2 0.6.5",
@@ -1342,9 +1342,9 @@ dependencies = [
 name = "fret-table"
 version = "0.2.0"
 dependencies = [
+ "fret-base",
  "fret-core",
  "fret-data",
- "fret-widgets",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -1353,10 +1353,10 @@ dependencies = [
 name = "fret-test"
 version = "0.2.0"
 dependencies = [
+ "fret-base",
  "fret-core",
  "fret-data",
  "fret-render",
- "fret-widgets",
  "thiserror 2.0.21",
  "ttf-noto-sans",
 ]
@@ -1396,19 +1396,6 @@ dependencies = [
  "web-sys",
  "wgpu",
  "winit",
-]
-
-[[package]]
-name = "fret-widgets"
-version = "0.2.0"
-dependencies = [
- "allocation-counter",
- "fret-core",
- "fret-data",
- "fret-render",
- "smol_str 0.3.7",
- "thiserror 2.0.21",
- "ttf-noto-sans",
 ]
 
 [[package]]

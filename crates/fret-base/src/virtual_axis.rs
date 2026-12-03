@@ -326,7 +326,9 @@ impl VirtualAxis {
             viewport,
             band,
             within: (offset - self.prefix(band.unwrap_or(0))).max(0.0),
-            follow_end: anchor == ScrollAnchor::End && offset == limit,
+            // A viewport reports its offset in f32 even when the axis sums are f64.
+            follow_end: anchor == ScrollAnchor::End
+                && (offset == limit || offset == f64::from(limit as f32)),
         }
     }
 

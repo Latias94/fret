@@ -51,7 +51,7 @@ impl VirtualTree {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut controls = BaseRuntime::default();
-        let mut mount = parse_blueprint(&source)
+        let mount = parse_blueprint(&source)
             .unwrap()
             .compile(CONTROL_TAGS)
             .unwrap()
@@ -65,7 +65,7 @@ impl VirtualTree {
                 },
             )
             .unwrap();
-        controls.attach(&mut tree, &mut store, &mut mount).unwrap();
+        controls.attach(&mut tree, &mut store, &mount).unwrap();
         let root = mount.root();
         let outline = tree.find_by_key(root, "outline").unwrap();
         let viewport = mount.host_slot("viewport").unwrap();

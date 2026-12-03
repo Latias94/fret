@@ -1,5 +1,5 @@
 use fret_core::{ChangeSource, EditMode, SeatId, SurfaceOrigin};
-use fret_data::UiValue;
+use fret_data::{PathId, UiValue, expr::VectorChannel};
 use smol_str::SmolStr;
 
 use crate::ControlId;
@@ -49,7 +49,7 @@ pub(crate) struct Draft {
     pub phase: DraftPhase,
     pub text: Option<SmolStr>,
     pub scrub: Option<Scrub>,
-    pub host_begun: bool,
+    pub host_target: Option<(PathId, Option<VectorChannel>)>,
 }
 
 #[derive(Debug)]

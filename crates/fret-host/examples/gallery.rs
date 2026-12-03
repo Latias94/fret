@@ -28,7 +28,7 @@ use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
     asset::{
         AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, LoadOutcome,
-        load_blueprint,
+        MemoryAssetProvider, load_blueprint,
     },
     frame::SurfaceFrameInput,
     patch::{CustomTagSpec, MountOptions, MountedBlueprint},
@@ -48,8 +48,6 @@ use winit::window::Theme;
 
 #[path = "gallery/collections.rs"]
 mod collections;
-#[path = "support/registry.rs"]
-mod registry;
 #[path = "gallery/settings.rs"]
 mod settings;
 #[path = "gallery/verification.rs"]
@@ -1233,7 +1231,7 @@ impl HostApp for GalleryApp {
 }
 
 fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
-    let (mut shells, builtin) = registry::sources();
+    let mut shells = MemoryAssetProvider::default();
     for (uri, source) in [
         ("gallery_chrome.fret", include_str!("gallery/chrome.fret")),
         ("app_showcase.fret", APP_SHELL_FRET),
@@ -1242,7 +1240,7 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
     ] {
         shells.insert(uri, AssetBytes::Static(source.as_bytes()))?;
     }
-    let mut assets = CompositeAssetProvider::new(shells, builtin)?;
+    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
     let tags = custom_tags();
     let (mut app_ui, mut app_mount) = mount_showcase(
         APP_SURFACE,
@@ -2042,7 +2040,7 @@ mod tests {
     fn headless_click_lays_out_a_moved_target_before_picking() -> Result<()> {
         let (mut gallery, _) = HeadlessGallery::new()?;
         let id = DUAL_SURFACE;
-        let (mut ui, mut mount) = mount_showcase(
+        let (mut ui, mount) = mount_showcase(
             id,
             fret_data::parse_blueprint(
                 r#"
@@ -2056,8 +2054,7 @@ mod tests {
             )?,
             &[],
         )?;
-        ui.controls
-            .attach(&mut ui.tree, &mut ui.store, &mut mount)?;
+        ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
         gallery.app.mounts.insert(id, mount);
         let x = ui.store.path("test.button_x");
         assert!(ui.store.set(x, 10_i64.into()));
@@ -2323,7 +2320,7 @@ mod tests {
         use fret_a11y::{Accessibility, GraftTarget};
 
         const SENTINEL: &str = "ExampleDraftOnly9";
-        let (mut shell, builtin) = registry::sources();
+        let mut shell = MemoryAssetProvider::default();
         shell.insert(
             "password.fret",
             AssetBytes::Static(
@@ -2336,7 +2333,7 @@ mod tests {
         "#,
             ),
         )?;
-        let mut provider = CompositeAssetProvider::new(shell, builtin)?;
+        let mut provider = CompositeAssetProvider::new(shell, BuiltinAssetProvider::new())?;
         let (mut ui, mut mount) = mount_showcase(
             APP_SURFACE,
             blueprint(&mut provider, "password.fret")?,

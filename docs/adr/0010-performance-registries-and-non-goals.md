@@ -30,9 +30,9 @@ Two long-term architectural risks threaten retained Rust UI engines as they matu
 
 ### 2. Three-Layer Official `.fret` Component Registries
 Official styled UI packs live outside core runtime crates and follow a three-layer structure:
-1. **Layer 1 — Unstyled Hostless Core & Headless SDK**: `fret-core`, `fret-data`, and skin-agnostic headless behavior crates provide orthogonal interaction, accessibility, and virtualization contracts ([ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)).
+1. **Layer 1 — Unstyled Hostless Core & Headless SDK.** `fret-core` and `fret-data` provide native layout, input, and the built-in `scroll_view`. `fret-base` provides authored controls and virtualization through the shared `BaseRuntime` and `CONTROL_TAGS` ([ADR-0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)).
 2. **Layer 2 — Official Pure-`.fret` Component Registries**: Declarative templates and themes implementing the 36 canonical semantic tokens ([ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)) plus scenario-specific extensions. Consumers may import packages (`@fret-ui/...`) or copy templates into their project for direct ownership, keeping compiler-free hot-reload in both paths.
-3. **Layer 3 — Headless Data Engines & Specialized Kits**: Pure-logic external crates (`fret-table`, `fret-grid`, and optional external official ecosystem repositories such as calendar, plotting, node-graph, and timeline engines) rendering into any Layer-2 `.fret` skin without owning visual styles.
+3. **Layer 3 — Headless Data Engines & Specialized Kits**: `fret-dock`, `fret-canvas`, `fret-inspector`, and `fret-devtools` supply focused workbench capabilities. The companion `fret-table` and `fret-grid` crates and external domain engines use the same `.fret` skin contracts.
 - **Scenario-orthogonal registry naming**: Official registries are named strictly by product vertical — **`fret-ui-app`** (modern desktop/tool apps), **`fret-ui-studio`** (high-density 3D/DCC editors), and **`fret-ui-hud`** (stylized game/gamepad HUDs) — never carrying third-party brand names.
 
 ### 3. Accepted Trade-Offs & Explicit Non-Goals

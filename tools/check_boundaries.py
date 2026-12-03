@@ -27,7 +27,6 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-inspector": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-devtools": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-wgpu": {"fret-render"},
-    "fret-widgets": {"fret-core", "fret-data", "fret-render"},
     "fret-a11y": {"fret-core", "fret-render"},
     "fret-host": {
         "fret-a11y",
@@ -39,7 +38,6 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "fret-dock",
         "fret-render",
         "fret-wgpu",
-        "fret-widgets",
     },
 }
 
@@ -47,13 +45,13 @@ KIT_DEPS: dict[str, set[str]] = {
     "fret-bindgen": {"fret-data"},
     "fret-cli": {
         "fret-base", "fret-bindgen", "fret-data", "fret-devtools", "fret-grid",
-        "fret-inspector", "fret-table", "fret-ui-assets", "fret-widgets",
+        "fret-inspector", "fret-table", "fret-ui-assets",
     },
     "fret-derive": set(),
     "fret-fluent": {"fret-core", "fret-data"},
-    "fret-grid": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-widgets"},
-    "fret-table": {"fret-base", "fret-core", "fret-data", "fret-widgets"},
-    "fret-test": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-wgpu", "fret-widgets"},
+    "fret-grid": {"fret-base", "fret-core", "fret-data", "fret-render"},
+    "fret-table": {"fret-base", "fret-core", "fret-data"},
+    "fret-test": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-wgpu"},
     "fret-ui-assets": {"fret-data"},
 }
 
@@ -66,7 +64,7 @@ HOST_DEPS = {
 
 HOSTLESS = {
     "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dock", "fret-base", "fret-canvas",
-    "fret-widgets", "fret-fluent", "fret-grid", "fret-table", "fret-ui-assets",
+    "fret-inspector", "fret-devtools", "fret-fluent", "fret-grid", "fret-table", "fret-ui-assets",
 }
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
@@ -80,7 +78,6 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-inspector": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-devtools": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
-    "fret-widgets": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-a11y": {"wgpu", "winit", "notify", "dockspace", "kdl", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-host": set(PROC_MACRO_DEPS),
 }

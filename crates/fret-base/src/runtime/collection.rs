@@ -1272,7 +1272,7 @@ impl BaseRuntime {
         }
         if accept && !collection.open.requested_open {
             collection.reset_search();
-            self.cancel(tree, store, owner.control, false);
+            self.cancel(tree, owner.control, false);
             self.project(tree, owner.control);
         }
         true
@@ -1324,7 +1324,7 @@ impl BaseRuntime {
                 || !matches!(source, ChangeSource::Keyboard | ChangeSource::Gamepad));
         if dismiss || opener && !collection.open.presented {
             if dismiss {
-                self.cancel(tree, store, id, false);
+                self.cancel(tree, id, false);
                 self.collection_mut(id)?.close(tree);
                 self.project(tree, id);
             } else if !self.open_collection(tree, surface, id, seat) {

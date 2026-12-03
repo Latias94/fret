@@ -23,3 +23,6 @@ smallvec = { workspace = true }
 smol_str = { workspace = true }
 unicode-segmentation = "1"
 
+[dev-dependencies]
+allocation-counter = "0.8"
+ttf-noto-sans.workspace = true

@@ -2374,17 +2374,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-base"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "rustc-hash 2.1.3",
+ "slotmap",
+ "smallvec",
+ "smol_str 0.3.7",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "fret-bench"
 version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "egui",
  "font-test-data",
+ "fret-base",
  "fret-core",
  "fret-data",
  "fret-render",
  "fret-wgpu",
- "fret-widgets",
  "gpui",
  "memory-stats",
  "pollster 1.0.3",
@@ -2421,6 +2435,7 @@ dependencies = [
  "fret-core",
  "fret-render",
  "rustc-hash 2.1.3",
+ "serde",
  "slotmap",
  "smallvec",
  "smol_str 0.3.7",
@@ -2434,6 +2449,7 @@ dependencies = [
  "bytemuck",
  "serde",
  "smallvec",
+ "swash",
 ]
 
 [[package]]
@@ -2447,17 +2463,6 @@ dependencies = [
  "swash",
  "thiserror 2.0.21",
  "wgpu",
-]
-
-[[package]]
-name = "fret-widgets"
-version = "0.2.0"
-dependencies = [
- "fret-core",
- "fret-data",
- "fret-render",
- "smol_str 0.3.7",
- "thiserror 2.0.21",
 ]
 
 [[package]]

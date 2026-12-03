@@ -69,7 +69,7 @@ impl WorkbenchInspector {
         document: &Document,
         selected: &[TargetId],
     ) -> Result<Self> {
-        let mut mount = compile_skin(skin)?.mount(
+        let mount = compile_skin(skin)?.mount(
             &mut ui.tree,
             &mut ui.store,
             "studio::PropertyInspector",
@@ -98,7 +98,7 @@ impl WorkbenchInspector {
         let parts = InspectorParts::attach(&ui.tree, &ui.store, &mount, root)?;
         let mut base = BaseRuntime::default();
         base.set_transactional_row_source(parts.rows);
-        base.attach(&mut ui.tree, &mut ui.store, &mut mount)?;
+        base.attach(&mut ui.tree, &mut ui.store, &mount)?;
         let mut controller = InspectorController::default();
         controller.folds = document.inspector_folds.clone();
         let mut inspector = Self {

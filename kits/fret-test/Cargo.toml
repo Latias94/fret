@@ -14,8 +14,6 @@ workspace = true
 default = []
 allocations = ["dep:allocation-counter"]
 golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:wgpu"]
-widgets = []
-base-controls = []
 
 [dependencies]
 allocation-counter = { workspace = true, optional = true }

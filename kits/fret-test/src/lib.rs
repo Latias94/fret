@@ -217,13 +217,13 @@ impl FretTester {
         }
         let track_changes = options.track_changes;
         options.track_changes = true;
-        let mut mounted = blueprint
+        let mounted = blueprint
             .compile(tags)?
             .mount(&mut tree, &mut store, template, options)?;
         let mut tester = Self::from_parts(tree, store, mounted.root(), viewport);
         tester
             .base
-            .attach(&mut tester.tree, &mut tester.store, &mut mounted)?;
+            .attach(&mut tester.tree, &mut tester.store, &mounted)?;
         // Base has seen the initial nodes. Start tracking their subsequent changes separately.
         let initial_delta = mounted.take_delta(&mut tester.store);
         tester.mounted = Some(mounted);

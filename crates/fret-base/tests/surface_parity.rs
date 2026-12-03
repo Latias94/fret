@@ -155,7 +155,7 @@ fn attaching_an_undrained_mount_retires_controls_when_its_root_is_removed() {
                 },
             )
             .unwrap();
-        controls.attach(&mut tree, &mut store, &mut mount).unwrap();
+        controls.attach(&mut tree, &mut store, &mount).unwrap();
         let toggle = tree.find_by_key(mount.root(), "toggle").unwrap();
         let trigger = tree.find_by_key(mount.root(), "trigger").unwrap();
         let id = controls.control(toggle).unwrap();

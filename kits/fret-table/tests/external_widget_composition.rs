@@ -95,7 +95,7 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     let mut tree = UiTree::new();
     let mut controls = BaseRuntime::default();
     let tags = [CONTROL_TAGS, &[DRAG_NUMBER_TAG, DATA_TABLE_TAG]].concat();
-    let mut mount = parse_blueprint(source)
+    let mount = parse_blueprint(source)
         .unwrap()
         .compile(&tags)
         .unwrap()
@@ -110,7 +110,7 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
         )
         .unwrap();
     let root = mount.root();
-    controls.attach(&mut tree, &mut store, &mut mount).unwrap();
+    controls.attach(&mut tree, &mut store, &mount).unwrap();
     let delta = mount.take_delta(&mut store);
     number.sync_mount(&mut tree, &store, &mount, &delta);
     tables.apply_delta(&mut tree, &store, Some(&mount), &delta, |_, _| {});

@@ -85,7 +85,7 @@ impl Cabinet {
             SKIN.to_owned()
         };
         let module = parse_blueprint(&source).unwrap().compile(&tags).unwrap();
-        let mut mount = module
+        let mount = module
             .mount(
                 &mut tree,
                 &mut store,
@@ -96,7 +96,7 @@ impl Cabinet {
                 },
             )
             .unwrap();
-        runtime.attach(&mut tree, &mut store, &mut mount).unwrap();
+        runtime.attach(&mut tree, &mut store, &mount).unwrap();
         let root = tree.find_by_key(mount.root(), "cabinet").unwrap();
         let picker = AssetPicker::attach(
             &mut tree,

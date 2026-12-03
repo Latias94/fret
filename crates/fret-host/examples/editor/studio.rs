@@ -666,7 +666,7 @@ impl Preview {
         }
         let fields = find(&ui, "preview_fields")?;
         let module = compile_skin(skin)?;
-        let mut skin = module.mount(
+        let skin = module.mount(
             &mut ui.tree,
             &mut ui.store,
             "studio::PreviewInspector",
@@ -679,7 +679,7 @@ impl Preview {
         ui.tree.append_child(fields, skin.root())?;
         let root = find(&ui, "preview-inspector")?;
         let mut base = BaseRuntime::default();
-        base.attach(&mut ui.tree, &mut ui.store, &mut skin)?;
+        base.attach(&mut ui.tree, &mut ui.store, &skin)?;
         let picker = AssetPicker::attach(
             &mut ui.tree,
             &mut ui.store,

@@ -7,8 +7,6 @@ mod inspector;
 mod lists;
 mod model;
 mod palette;
-#[path = "../support/registry.rs"]
-mod registry;
 mod scene;
 mod studio;
 mod vector;
@@ -33,7 +31,9 @@ use fret_core::{
     EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, UiAction, UiCue,
     UiTree, UiValue,
 };
-use fret_data::asset::{AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, load_blueprint};
+use fret_data::asset::{
+    AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint,
+};
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CompiledModule, MountOptions, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore, UiBlueprint};
@@ -45,6 +45,7 @@ use fret_host::session::{
 use fret_inspector::MergeMode;
 use fret_inspector::TargetId;
 use fret_render::{Color, DrawList, Rect, UiSurface};
+use fret_ui_assets::BuiltinAssetProvider;
 use fret_wgpu::{BatchBreak, FrameStats, WgpuUiRenderer};
 use winit::event_loop::EventLoopProxy;
 
@@ -1294,18 +1295,14 @@ fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprin
     let path = dir.join("editor.fret");
     let source = std::fs::read_to_string(&path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    let source = source.replace(
-        "slot viewport { scroll_view id=console_list }",
-        "slot viewport { host_slot id=console_list }",
-    );
-    let (mut sources, builtin) = registry::sources();
+    let mut sources = MemoryAssetProvider::default();
     sources.insert(
         "editor.fret",
         AssetBytes::Shared(source.into_bytes().into()),
     )?;
     sources.insert("outliner.fret", AssetBytes::Static(OUTLINER))?;
     sources.insert("inspector.fret", AssetBytes::Static(INSPECTOR))?;
-    let mut assets = CompositeAssetProvider::new(sources, builtin)?;
+    let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
     let mut load = |path| -> Result<UiBlueprint> {
         match load_blueprint(&mut assets, &AssetUri::new(path)?)? {
             LoadOutcome::Ready(blueprint) => Ok(blueprint),
@@ -1353,8 +1350,7 @@ fn mount_surface(
         },
     )?;
     let mut ui = HostedSurface::new(tree, store, Default::default(), mount.root());
-    ui.controls
-        .attach(&mut ui.tree, &mut ui.store, &mut mount)?;
+    ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
     ui.flush_with_mount_deltas(text, [&mut mount], |_, _, _, _| {})?;
     Ok((ui, mount))
 }

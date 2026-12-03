@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use fret_base::{BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState};
+use fret_base::{BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState, PartId};
 use fret_core::{
     EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
     PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, UiAction, UiTree,
@@ -8,7 +8,10 @@ use fret_core::{
     semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue, parse_blueprint,
+    patch::{MountOptions, MountedBlueprint},
+};
 
 const SLIDER: &str = r#"
 template Orrery {
@@ -881,4 +884,115 @@ fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
     ui.focus("peg-a");
     assert!(ui.key(KeyCode::Arrow(NavDirection::Up), Modifiers::default()));
     near(ui.state("beam").accepted_value().as_f64().unwrap(), 80.0);
+}
+
+#[test]
+fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
+    let source = r#"
+        template Track {
+            box part=track width=100 height=24 { slot thumb; }
+        }
+        template Main {
+            slider id=volume width=100 height=24 bind:value="{volume}" {
+                use Track {
+                    slot thumb { box id=grip part="{thumb_part}" width=12 height=24; }
+                }
+                slider id=nested display=none { box part=track; box part=thumb; }
+            }
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let value = store.path("volume");
+    let valid_part = store.path("thumb_part");
+    let invalid_part = store.path("replacement_part");
+    assert!(store.set(value, UiValue::F64(0.25)));
+    assert!(store.set(valid_part, "thumb".into()));
+    assert!(store.set(invalid_part, "handle".into()));
+    let mut mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = mounted.root();
+    let slider = tree.find_by_key(root, "volume").unwrap();
+    let grip = tree.find_by_key(slider, "grip").unwrap();
+    let mut controls = BaseRuntime::default();
+    controls.attach(&mut tree, &mut store, &mounted).unwrap();
+    let _ = mounted.take_delta(&mut store);
+    let id = controls.control(slider).unwrap();
+    assert_eq!(
+        controls.state(id).unwrap().part(PartId("thumb")),
+        Some(grip)
+    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 240.0])));
+    controls.sync_range_layout(&mut tree);
+    let bounds = tree.visual_bounds(grip).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    assert!(
+        controls
+            .dispatch(
+                &mut tree,
+                &mut store,
+                root,
+                InputEvent::PointerDown {
+                    id: PointerId::Mouse,
+                    button: PointerButton::Primary,
+                    point,
+                },
+                Default::default(),
+            )
+            .consumed
+    );
+    let candidate = source.replace("{thumb_part}", "{replacement_part}");
+    let candidate = parse_blueprint(&format!("state discarded: int = 1\n{candidate}")).unwrap();
+    let error = controls
+        .reload(&mut tree, &mut store, &mut mounted, candidate)
+        .unwrap_err();
+    assert!(error.message.contains("requires part `thumb`"), "{error}");
+    assert_eq!(tree.find_by_key(slider, "grip"), Some(grip));
+    assert_eq!(mounted.part(grip), Some("thumb"));
+    assert!(
+        store
+            .find_path(&mounted.namespace().qualify("discarded"))
+            .is_none()
+    );
+    assert!(mounted.take_delta(&mut store).sessions_reset.is_empty());
+
+    let end = [point[0] + 35.0, point[1]];
+    for event in [
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: end,
+            delta: [35.0, 0.0],
+        },
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: end,
+        },
+    ] {
+        assert!(
+            controls
+                .dispatch(&mut tree, &mut store, root, event, Default::default())
+                .consumed
+        );
+    }
+    assert!(tree.drain_actions().any(|action| matches!(
+        action,
+        UiAction::SetPath { source, path, phase: EditPhase::Commit, .. }
+            if source == slider && path == value
+    )));
 }

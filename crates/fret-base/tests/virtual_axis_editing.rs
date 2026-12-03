@@ -1,8 +1,8 @@
-use fret_core::{ChangeSource, EditMode, EditPhase, NodeKind, NodeStyle, UiTree};
-use fret_data::{DataStore, UiValue, VirtualRowPool, VirtualRowPoolError, parse_blueprint};
-use fret_widgets::virtual_list::{
+use fret_base::{
     BandInsert, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis, VirtualAxisError,
 };
+use fret_core::{ChangeSource, EditMode, EditPhase, NodeKind, NodeStyle, UiTree};
+use fret_data::{DataStore, UiValue, VirtualRowPool, VirtualRowPoolError, parse_blueprint};
 
 #[test]
 fn scrolls_to_bands_with_item_alignment_and_clamps_page_offsets() {
@@ -49,7 +49,7 @@ fn splice_preserves_anchors_and_is_atomic_on_bad_ranges_or_sizes() {
     let sizes = SegmentTree::new(vec![10.0, 20.0, 30.0, 40.0]).unwrap();
     let mut axis = VirtualAxis::new(7, 2, SizeModel::Variable(sizes)).unwrap();
     let mut frame = axis.begin_frame(35.0, 10.0, ScrollAnchor::Start);
-    axis.insert_bands(1, BandInsert::Variable(&[7.0, 8.0]), &mut frame)
+    axis.splice(1..1, BandInsert::Variable(&[7.0, 8.0]), &mut frame)
         .unwrap();
     assert_eq!(axis.item_count(), 11);
     assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, 50.0);
@@ -83,10 +83,12 @@ fn splice_preserves_anchors_and_is_atomic_on_bad_ranges_or_sizes() {
     assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, 25.0);
     assert_eq!(axis.item_count(), 9);
     let mut end = axis.begin_frame(68.0, 10.0, ScrollAnchor::End);
-    axis.remove_bands(4..5, &mut end).unwrap();
+    axis.splice(4..5, BandInsert::Variable(&[]), &mut end)
+        .unwrap();
     assert_eq!(axis.item_count(), 8);
     assert_eq!(axis.plan(&end, 0, &[], &[]).scroll_offset, 28.0);
-    axis.remove_bands(0..4, &mut end).unwrap();
+    axis.splice(0..4, BandInsert::Variable(&[]), &mut end)
+        .unwrap();
     assert_eq!(axis.item_count(), 0);
     assert_eq!(axis.plan(&end, 0, &[], &[]).scroll_offset, 0.0);
 }
@@ -95,7 +97,8 @@ fn splice_preserves_anchors_and_is_atomic_on_bad_ranges_or_sizes() {
 fn deleting_the_reading_band_at_the_tail_anchors_to_the_last_survivor() {
     let mut axis = VirtualAxis::new(7, 2, SizeModel::Uniform(20.0)).unwrap();
     let mut frame = axis.begin_frame(65.0, 6.0, ScrollAnchor::Start);
-    axis.remove_bands(3..4, &mut frame).unwrap();
+    axis.splice(3..4, BandInsert::Uniform(0), &mut frame)
+        .unwrap();
     assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, 40.0);
 
     axis.append(BandInsert::Uniform(1)).unwrap();

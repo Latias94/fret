@@ -1,21 +1,32 @@
 use fret_core::{
-    ContextTag, EditPhase, EventKind, InputEvent, PointerButton, PointerId, SeatId, UiAction,
-    UiTree, UiValue,
-    layout::{LayoutPass, ViewportMetrics},
+    ContextTag, EventKind, PointerButton, PointerId, SeatId, UiTree, UiValue, input::PointerCapture,
 };
 use fret_data::{
     BlueprintError, DataStore, ValueKind,
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
     parse_blueprint,
     patch::{CustomPropSpec, CustomTagSpec, MountOptions, patch_blueprint},
-    schema::{BUILTIN_TAGS, PropSpec, PropType, property_kind},
+    schema::{BUILTIN_TAGS, PartPlacement, PartSpec, PropSpec, PropType, property_kind},
 };
-use fret_widgets::{WIDGET_TAGS, Widgets};
+
+const TEST_TAGS: &[CustomTagSpec] = &[
+    CustomTagSpec::new("slider", &[])
+        .with_properties(&[PropSpec::new("value", PropType::Scalar)])
+        .with_parts(&[
+            PartSpec::required("track").with_placement(PartPlacement::DirectChild),
+            PartSpec::required("thumb")
+                .with_placement(PartPlacement::DirectChildOrChildOf("track")),
+        ]),
+    CustomTagSpec::new("split_pane", &[]).with_parts(&[
+        PartSpec::at_least("pane", 2).with_placement(PartPlacement::DirectChild),
+        PartSpec::required("divider").with_placement(PartPlacement::DirectChild),
+    ]),
+];
 
 fn compile_error(source: &str, message: &str, at: &str) -> BlueprintError {
     let error = parse_blueprint(source)
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap_err();
     assert!(error.message.contains(message), "{error}");
     let location = &source[error.span.start..error.span.start + error.span.len];
@@ -39,7 +50,7 @@ fn validates_arguments_in_hidden_branches_and_named_slots() {
     compile_error(source, "unknown argument `lable`", "lable=");
     parse_blueprint(&source.replace("lable=\"Typo\"", "label=\"Save\" width=42"))
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap();
 }
 
@@ -145,7 +156,7 @@ fn checks_the_signature_of_an_imported_template() {
     let LoadOutcome::Ready(source) = load_blueprint(&mut provider, &uri).unwrap() else {
         panic!("expected imported source");
     };
-    let error = source.compile(WIDGET_TAGS).unwrap_err();
+    let error = source.compile(TEST_TAGS).unwrap_err();
     assert!(error.message.contains("argument `checked` requires `bool`"));
     assert!(main[error.span.start..error.span.start + error.span.len].contains("checked=\"yes\""));
 }
@@ -191,7 +202,7 @@ fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
         else {
             panic!("expected imported source");
         };
-        let result = source.compile(WIDGET_TAGS);
+        let result = source.compile(TEST_TAGS);
         if accepts {
             let mut tree = UiTree::new();
             let mounted = result
@@ -232,7 +243,7 @@ fn forwards_key_context_to_a_component_root() {
     let mut store = DataStore::new();
     let mounted = parse_blueprint(source)
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap()
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
@@ -264,7 +275,7 @@ fn keeps_implicit_arguments_and_resolves_typed_slot_arguments_in_caller_scope() 
     let mut store = DataStore::new();
     let mounted = parse_blueprint(source)
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap()
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
@@ -297,7 +308,7 @@ fn checks_default_slot_content_in_the_projected_scope() {
     let mut store = DataStore::new();
     let mounted = parse_blueprint(source)
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap()
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
@@ -329,10 +340,7 @@ fn checks_types_of_slot_exports_in_the_callers_content() {
             }
         }
     "#;
-    parse_blueprint(source)
-        .unwrap()
-        .compile(WIDGET_TAGS)
-        .unwrap();
+    parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     compile_error(
         &source.replace("param offset 2", "param offset 2.5"),
         "argument `amount` requires `int`, got `float`",
@@ -367,7 +375,7 @@ fn checks_types_of_reprojected_slot_exports() {
     );
     parse_blueprint(&source.replace("\"host.offset\" float", "\"host.offset\" int"))
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap();
 }
 
@@ -402,10 +410,7 @@ fn descriptors_cover_builtin_and_registered_properties() {
         Some(PropType::Value(ValueKind::I64))
     );
     assert_eq!(property_kind("box", "level", &tags), None);
-    let slider = WIDGET_TAGS
-        .iter()
-        .find(|spec| spec.tag == "slider")
-        .unwrap();
+    let slider = TEST_TAGS.iter().find(|spec| spec.tag == "slider").unwrap();
     assert!(
         slider
             .parts()
@@ -485,7 +490,7 @@ fn static_widget_parts_substitute_slot_content_and_fallback() {
     ] {
         parse_blueprint(&source)
             .unwrap()
-            .compile(WIDGET_TAGS)
+            .compile(TEST_TAGS)
             .unwrap();
     }
     for source in [
@@ -508,10 +513,7 @@ fn static_widget_parts_follow_merge_props_through_a_wrapper() {
         }
         template Main { use SliderFrame { use Thumb; }; }
     "#;
-    parse_blueprint(source)
-        .unwrap()
-        .compile(WIDGET_TAGS)
-        .unwrap();
+    parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     let invalid = source.replace(
         "template Thumb { box; }",
         "template Thumb { box part=fill; }",
@@ -535,10 +537,7 @@ fn static_widget_parts_follow_reprojected_slots_and_resolved_slot_guards() {
         }
         template Main { use SliderFrame { slot thumb { box id=grip part=thumb; }; } }
     "#;
-    parse_blueprint(source)
-        .unwrap()
-        .compile(WIDGET_TAGS)
-        .unwrap();
+    parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     compile_error(
         &source.replace("id=grip part=thumb", "id=grip part=handle"),
         "requires part `thumb`",
@@ -547,7 +546,7 @@ fn static_widget_parts_follow_reprojected_slots_and_resolved_slot_guards() {
 }
 
 #[test]
-fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
+fn a_failed_dynamic_part_reload_preserves_the_active_capture() {
     let source = r#"
         template Track {
             box part=track width=100 height=24 { slot thumb; }
@@ -573,7 +572,7 @@ fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
     assert!(store.set(invalid_parent, "decoration".into()));
     let mut mounted = parse_blueprint(source)
         .unwrap()
-        .compile(WIDGET_TAGS)
+        .compile(TEST_TAGS)
         .unwrap()
         .mount(
             &mut tree,
@@ -588,31 +587,14 @@ fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
     let root = mounted.root();
     let slider = tree.find_by_key(root, "volume").unwrap();
     let grip = tree.find_by_key(slider, "grip").unwrap();
-    let mut widgets = Widgets::default();
-    let delta = mounted.take_delta(&mut store);
-    widgets.sync_mount(&mut tree, &store, &mounted, &delta);
-    assert_eq!(widgets.part(slider, "thumb"), Some(grip));
-    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 240.0])));
-    widgets.sync_layout(&mut tree);
-    let bounds = tree.bounds(grip).unwrap();
-    let point = [
-        bounds.x + bounds.width / 2.0,
-        bounds.y + bounds.height / 2.0,
-    ];
-    assert!(
-        widgets
-            .dispatch(
-                &mut tree,
-                root,
-                InputEvent::PointerDown {
-                    id: PointerId::Mouse,
-                    button: PointerButton::Primary,
-                    point,
-                },
-                Default::default(),
-            )
-            .consumed
-    );
+    let _ = mounted.take_delta(&mut store);
+    assert!(tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: grip,
+        cancel_on_escape: true,
+        pointer_lock: false,
+    }));
     for (candidate, message) in [
         (
             source.replace("{thumb_part}", "{replacement_part}"),
@@ -631,32 +613,8 @@ fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
         assert!(error.message.contains(message), "{error}");
         assert_eq!(tree.find_by_key(slider, "grip"), Some(grip));
         assert_eq!(mounted.part(grip), Some("thumb"));
+        assert_eq!(tree.pointer_capture(PointerId::Mouse).unwrap().target, grip);
         assert!(store.find_path(&mounted.namespace().qualify("discarded")).is_none());
         assert!(mounted.take_delta(&mut store).sessions_reset.is_empty());
     }
-
-    let end = [point[0] + 35.0, point[1]];
-    for event in [
-        InputEvent::PointerMove {
-            id: PointerId::Mouse,
-            point: end,
-            delta: [35.0, 0.0],
-        },
-        InputEvent::PointerUp {
-            id: PointerId::Mouse,
-            button: PointerButton::Primary,
-            point: end,
-        },
-    ] {
-        assert!(
-            widgets
-                .dispatch(&mut tree, root, event, Default::default())
-                .consumed
-        );
-    }
-    assert!(tree.drain_actions().any(|action| matches!(
-        action,
-        UiAction::SetPath { source, path, phase: EditPhase::Commit, .. }
-            if source == slider && path == value
-    )));
 }

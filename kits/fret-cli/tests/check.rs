@@ -30,7 +30,7 @@ fn success(output: &Output) -> &str {
 #[test]
 fn base_control_descriptors_drive_validation_generation_and_schema() {
     let fixture = "base_controls.fret";
-    let checked = run(&["check", fixture, "--base-controls", "--schema-json"]);
+    let checked = run(&["check", fixture, "--schema-json"]);
     let schema: Value = serde_json::from_str(success(&checked)).unwrap();
     let toggle = schema["tags"]
         .as_array()
@@ -95,7 +95,7 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
         );
     }
 
-    let generated = run(&["bindgen", fixture, "--base-controls"]);
+    let generated = run(&["bindgen", fixture]);
     assert!(success(&generated).contains("pub const RELAY"));
     assert!(success(&generated).contains("pub const REQUEST_RELAY"));
 

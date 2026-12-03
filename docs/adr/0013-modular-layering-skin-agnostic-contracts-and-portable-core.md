@@ -11,7 +11,7 @@ Headless primitives, reflection inspectors, docking engines, 2D vector canvases,
 ## Decision
 
 ### 1. Skin-Agnostic Controller Contracts
-Controllers declare the semantic parts, actions, and data bindings required for interaction. They never hardcode design-system registry names, template names, CSS class prefixes, skin-namespaced action IDs, or palette hex colors.
+Controllers declare the semantic parts, actions, and data bindings required for interaction. `fret_base::CONTROL_TAGS` binds one canonical tag per control to these descriptors, and `BaseRuntime` attaches the controllers to mounted surfaces. Templates and caller configuration supply the registry names, classes, actions, and colors.
 - **Static part & port descriptors**: Every authored controller declares its required and optional semantic `part` names, cardinality (`0..=1`, `1`, `0..N`), value/action ports, and state projections in a shared descriptor table consumed by the `.fret` compiler, static validator, handle generator, and runtime attachment.
 - **Validation & remount lifetime**: Missing required parts or illegal duplicate parts produce explicit structured diagnostics and reject invalid candidate mounts while keeping the previous valid attachment intact. Remounting or changing binding targets retires stale controller sessions cleanly before attaching new parts.
 - **Caller-supplied mapping**: Default skins supply templates, classes, token mappings, and action bindings through external `.fret` assets or explicit caller configuration structs (such as theme-path/action-ID injection), never through Rust string assumptions about a particular registry.
@@ -22,10 +22,10 @@ Capabilities are placed strictly by responsibility rather than by component coun
 
 | Responsibility | Placement | Examples |
 | --- | --- | --- |
-| **Tree, layout, text, hit, paint, clip, layer, motion, input & semantics invariants** | Hostless kernel (`fret-render`, `fret-core`, `fret-data`) | `UiTree`, `DataStore`, `CompiledExpr`, `TextEditState`, `LayerStack`, `SpatialNav`, `CommandContext` |
+| **Tree, layout, text, hit, paint, clip, layer, motion, input & semantics invariants** | Hostless kernel (`fret-render`, `fret-core`, `fret-data`) | `UiTree`, `DataStore`, `CompiledExpr`, `TextEditState`, `LayerStack`, `SpatialNav`, `CommandContext`, built-in `scroll_view` |
 | **Pure declarative visuals & layout composition** | `.fret` registries (`@fret-ui/app`, `@fret-ui/studio`, user skins) | Colors, density ladders, typography, shadows, cards, frames, alerts, badges, visual icons |
-| **Universal unstyled interaction & collection state machines** | Shared headless SDK crate(s) | Toggle/choice groups, `DragNumber`, multi-thumb `Slider`, `Form`/`Field`, `Select`/`Combobox`, `Tabs`, `Accordion`, `Menu`/`MenuBar`/`Toolbar`, `ToastViewport`, virtual `TreeView`, `SplitPane` |
-| **Specialized hostless engines (single-vertical or domain-specific)** | Focused workspace crates or external official ecosystem repositories | Workspace crates for core platform workflows (docking graph, reflection inspector, 2D vector canvas/panner, runtime devtools, data table/grid); external ecosystem repositories when pulling heavy domain dependencies or independent lifecycles (calendars/timezones, plotting/charts, node graphs, sequencers, LSP/MCP, scripting bridges) |
+| **Universal unstyled interaction & collection state machines** | `fret-base` | Toggle/choice groups, `DragNumber`, multi-thumb `Slider`, `Form`/`Field`, `Select`/`Combobox`, `Tabs`, `Accordion`, `Menu`/`MenuBar`/`Toolbar`, `ToastViewport`, virtual `TreeView`, `SplitPane` |
+| **Specialized hostless engines (single-vertical or domain-specific)** | Focused workspace crates or external official ecosystem repositories | `fret-dock` for docking, `fret-canvas` for vector painting, `fret-inspector` for reflection editing, and `fret-devtools` for runtime diagnostics. Companion kits supply tables and grids. External repositories provide capabilities with heavy domain dependencies or independent lifecycles. |
 | **GPU rendering, accessibility bridge & OS windowing** | Dedicated backend/shell crates (`fret-wgpu`, `fret-a11y`, `fret-host`) | `wgpu` pipelines (`<= 5` WGSL), AccessKit projection, native `winit` shell & OS adapters |
 | **Application & engine domain logic** | Host application / game engine | ECS/scene documents, undo policy, file/asset I/O, thumbnails, eyedropper pixel readback, 3D gizmos, gameplay rules, rich document/code editors |
 

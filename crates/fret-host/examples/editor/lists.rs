@@ -65,7 +65,7 @@ impl Hierarchy {
     ) -> Result<Self> {
         let query = ui.store.path("editor.outliner_query");
         let _ = ui.store.set(query, "".into());
-        let mut mount = module.mount(
+        let mount = module.mount(
             &mut ui.tree,
             &mut ui.store,
             "EditorOutliner",
@@ -89,7 +89,7 @@ impl Hierarchy {
         let (outline, panel, sticky) = (find("outline")?, find("rows")?, find("outline-sticky")?);
         ui.tree.append_child(parent, mount.root())?;
         let mut base = BaseRuntime::default();
-        base.attach(&mut ui.tree, &mut ui.store, &mut mount)?;
+        base.attach(&mut ui.tree, &mut ui.store, &mount)?;
         let control = base.control(outline).ok_or("Outliner controller missing")?;
         base.set_tree_view_skin(
             &mut ui.tree,

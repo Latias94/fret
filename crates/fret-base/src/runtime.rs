@@ -188,7 +188,7 @@ impl BaseRuntime {
         let mut mounted = blueprint
             .compile(CONTROL_TAGS)?
             .mount(tree, store, template, options)?;
-        if let Err(error) = self.attach(tree, store, &mut mounted) {
+        if let Err(error) = self.attach(tree, store, &mounted) {
             mounted.unmount(tree, store);
             return Err(error);
         }
@@ -206,7 +206,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        mount: &mut MountedBlueprint,
+        mount: &MountedBlueprint,
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
         if mount.tree_id() != tree.id()
@@ -337,6 +337,15 @@ impl BaseRuntime {
         std::mem::take(&mut self.delta)
     }
 
+    /// Drains the controller changes into reusable buffers, replacing their previous contents.
+    pub fn take_delta_into(&mut self, delta: &mut BaseDelta) {
+        std::mem::swap(&mut self.delta, delta);
+        self.delta.parts.clear();
+        self.delta.ports.clear();
+        self.delta.cancelled.clear();
+        self.delta.part_nodes_visited = 0;
+    }
+
     /// Applies an initial or incremental mount delta. Only structural candidates visit ancestry.
     pub fn reconcile(
         &mut self,
@@ -354,7 +363,7 @@ impl BaseRuntime {
             .chain(&delta.parts_changed)
             .copied()
             .collect();
-        let mut affected = FxHashSet::default();
+        let mut affected = SmallVec::<[ControlId; 8]>::new();
         let mut parts_dirty = FxHashSet::default();
         let mut removed = SmallVec::<[PartBinding; 8]>::new();
         let mut added = SmallVec::<[PartBinding; 8]>::new();
@@ -401,7 +410,7 @@ impl BaseRuntime {
             {
                 let id = self.ensure_control(node, spec);
                 self.mount_controls.entry(instance).or_default().insert(id);
-                affected.insert(id);
+                affected.push(id);
             }
         }
         for node in delta.removed.iter().copied().chain(candidates) {
@@ -422,7 +431,7 @@ impl BaseRuntime {
                 continue;
             }
             if let Some(owner) = previous {
-                self.detach_part(tree, store, node, owner);
+                self.detach_part(tree, node, owner);
                 parts_dirty.insert(owner.control);
                 removed.push(PartBinding { node, owner });
             }
@@ -451,10 +460,10 @@ impl BaseRuntime {
         }
         for &node in &delta.props_changed {
             if let Some(id) = self.control(node) {
-                affected.insert(id);
+                affected.push(id);
             }
             if let Some(owner) = self.part_owner(node) {
-                affected.insert(owner.control);
+                affected.push(owner.control);
                 if self.sync_part_key(tree, store, mount, node, owner) {
                     parts_dirty.insert(owner.control);
                 }
@@ -466,8 +475,8 @@ impl BaseRuntime {
                 .filter(|owner| owner.part == INPUT)
                 .map(|owner| owner.control);
             for id in [self.control(node), owner].into_iter().flatten() {
-                self.cancel(tree, store, id, true);
-                affected.insert(id);
+                self.cancel(tree, id, true);
+                affected.push(id);
             }
         }
         affected.extend(self.in_flight_writes.iter().filter_map(|write| {
@@ -478,8 +487,8 @@ impl BaseRuntime {
             .then_some(write.key.control)
         }));
         affected.extend(parts_dirty.iter().copied());
-        let mut affected: SmallVec<[_; 8]> = affected.into_iter().collect();
         affected.sort_unstable();
+        affected.dedup();
         for id in affected {
             let Some(control) = self.controls.get_mut(id) else {
                 continue;
@@ -565,19 +574,13 @@ impl BaseRuntime {
         })
     }
 
-    fn detach_part(
-        &mut self,
-        tree: &mut UiTree,
-        store: &DataStore,
-        node: NodeId,
-        owner: PartOwner,
-    ) {
+    fn detach_part(&mut self, tree: &mut UiTree, node: NodeId, owner: PartOwner) {
         if self.controls[owner.control]
             .draft
             .as_ref()
             .is_some_and(|draft| draft.target == node)
         {
-            self.cancel(tree, store, owner.control, false);
+            self.cancel(tree, owner.control, false);
         }
         if owner.part == INPUT {
             let _ = tree.cancel_text_editing(node);
@@ -602,7 +605,7 @@ impl BaseRuntime {
         id: ControlId,
         removed: &mut SmallVec<[PartBinding; 8]>,
     ) {
-        self.cancel(tree, store, id, true);
+        self.cancel(tree, id, true);
         match self.controls[id].behavior {
             Behavior::Form(_) => self.retire_form(tree, id),
             Behavior::Menus(_) => self.retire_menus(tree, id),
