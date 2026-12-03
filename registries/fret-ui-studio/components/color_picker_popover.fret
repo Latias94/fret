@@ -1,74 +1,74 @@
 import "scrub_number.fret"
 
-style ".studio-color-panel" {
-    width 265
-    padding $space.xl
-    flex-direction column
-    align-items start
-    gap $space.lg
-    bg $surface.overlay
-    border-width 1
-    border-color $border.default
-    inset-shadow-offset-y 1
-    inset-shadow-color $rim.highlight
-    radius $radius.lg
-    shadow-color $shadow.overlay
-    shadow-blur 12
-    shadow-offset-y 5
+layer studio-color-picker {
+    style ".studio-color-panel" {
+        width 265
+        padding $space.xl
+        flex-direction column
+        align-items start
+        gap $space.lg
+        bg $surface.overlay
+        border-width 1
+        border-color $border.control
+        radius $radius.lg
+        shadow-color $shadow.overlay
+        shadow-blur 12
+        shadow-offset-y 5
+    }
+    style ".studio-color-plane" { width 161; height 161; align-self center; flex-shrink 0; radius $radius.sm; clip-children #true; bg $surface.input; }
+    style ".studio-color-plane:disabled" { cursor not-allowed; }
+    style ".studio-color-cursor" {
+        width 12
+        height 12
+        radius $radius.pill
+        border-width 2
+        border-color $text.primary
+        ring-width 1
+        ring-color $surface.base
+        translate-x -6
+        translate-y -6
+    }
+    // The 234 px track places the 30-degree sample at a pixel center at 1x.
+    style ".studio-color-hue-track" { width 234; height 8; flex-shrink 0; radius $radius.pill; clip-children #true; bg $surface.input; }
+    style ".studio-color-hue-thumb" {
+        width 14
+        height 14
+        radius $radius.pill
+        bg $surface.elevated
+        border-width 1
+        border-color $border.strong
+        transition bg "80ms" ease-out
+        transition border-color "80ms" ease-out
+    }
+    style ".studio-color-hue-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+    style ".studio-color-hue-thumb:hover" { border-color $accent.primary; }
+    style ".studio-color-hue-thumb:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
+    style ".studio-color-hue-thumb:disabled" { border-color $border.subtle; }
+    style ".studio-color-label" { font-family $font.ui; font-size $font.size-sm; color $text.secondary; text-box-trim "cap-alphabetic"; }
+    style ".studio-color-hex" {
+        width 0
+        min-width 0
+        flex-grow 1
+        height $density.input
+        padding-start $space.md
+        padding-end $space.md
+        bg $surface.input
+        border-width 1
+        border-color $border.control
+        radius $radius.sm
+        font-family $font.mono
+        font-size $font.size-sm
+        font-variant-numeric tabular
+        text-direction ltr
+        vertical-align center
+        color $text.primary
+    }
+    style ".studio-color-hex:invalid" { border-color $status.danger; }
+    style ".studio-color-hex:hover:not(:invalid)" { border-color $border.strong; }
+    style ".studio-color-hex:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+    style ".studio-color-hex:disabled" { color $text.disabled; }
+    style ".studio-color-error" { font-family $font.ui; font-size $font.size-sm; color $status.danger; }
 }
-style ".studio-color-plane" { width 161; height 161; align-self center; flex-shrink 0; radius $radius.sm; clip-children #true; bg $surface.input; }
-style ".studio-color-plane:disabled" { cursor not-allowed; }
-style ".studio-color-cursor" {
-    width 12
-    height 12
-    radius $radius.pill
-    border-width 2
-    border-color $text.primary
-    ring-width 1
-    ring-color $surface.base
-    translate-x -6
-    translate-y -6
-}
-// The 234 px track places the 30-degree sample at a pixel center at 1x.
-style ".studio-color-hue-track" { width 234; height 8; flex-shrink 0; radius $radius.pill; clip-children #true; bg $surface.input; }
-style ".studio-color-hue-thumb" {
-    width 14
-    height 14
-    radius $radius.pill
-    bg $surface.elevated
-    border-width 1
-    border-color $border.strong
-    transition bg "80ms" ease-out
-    transition border-color "80ms" ease-out
-}
-style ".studio-color-hue-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".studio-color-hue-thumb:hover" { border-color $accent.primary; }
-style ".studio-color-hue-thumb:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
-style ".studio-color-hue-thumb:disabled" { border-color $border.subtle; }
-style ".studio-color-label" { font-family $font.ui; font-size $font.size-sm; color $text.secondary; }
-style ".studio-color-hex" {
-    width 0
-    min-width 0
-    flex-grow 1
-    height 24
-    padding-start $space.md
-    padding-end $space.md
-    bg $surface.input
-    border-width 1
-    border-color $border.default
-    radius $radius.sm
-    font-family $font.mono
-    font-size $font.size-sm
-    font-variant-numeric tabular
-    text-direction ltr
-    vertical-align center
-    color $text.primary
-}
-style ".studio-color-hex:invalid" { border-color $status.danger; }
-style ".studio-color-hex:hover:not(:invalid)" { border-color $border.strong; }
-style ".studio-color-hex:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".studio-color-hex:disabled" { color $text.disabled; }
-style ".studio-color-error" { font-family $font.ui; font-size $font.size-sm; color $status.danger; }
 
 // Attach ColorPickerController to part=sv. The material receives hue at byte 0 and mode at byte 4.
 export template ColorPickerPopover {

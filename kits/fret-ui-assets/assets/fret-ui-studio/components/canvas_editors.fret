@@ -1,0 +1,62 @@
+layer "studio-components" {
+    style ".studio-canvas-editors" {
+        width "100%"
+        min-width 0
+        flex-shrink 0
+        align-items stretch
+        gap $space.md
+        padding-x $space.md
+        padding-bottom $space.md
+        bg $surface.panel
+        border-top-width 1
+        border-color $border.hairline
+    }
+    style ".studio-canvas-section" {
+        width 0
+        min-width 0
+        flex-grow 1
+        flex-direction column
+    }
+    style ".studio-canvas-title" {
+        width "100%"
+        height $density.section
+        min-width 0
+        align-items center
+        color $text.secondary
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        text-overflow ellipsis
+        wrap #false
+    }
+    style ".studio-canvas-plot" {
+        width "100%"
+        height 92
+        min-width 0
+        flex-shrink 0
+        bg $surface.input
+        color $accent.primary
+        border-width 1
+        border-color $border.default
+        cursor crosshair
+    }
+    style ".studio-canvas-plot:focus-visible" {
+        ring-width 2
+        ring-offset 1
+        ring-color $border.focus
+    }
+    style ".studio-gradient-ramp" { color $text.primary; cursor ew-resize; }
+}
+
+export template CanvasEditors {
+    box id=canvas-editors class=studio-canvas-editors ...rest {
+        box class=studio-canvas-section {
+            text id=curve-title class=studio-canvas-title "Curve"
+            viewport id=curve-plot class=studio-canvas-plot interactive=#true focusable=#true labelled-by="#curve-title"
+        }
+        box class=studio-canvas-section {
+            text id=gradient-title class=studio-canvas-title "Gradient"
+            viewport id=gradient-ramp class="studio-canvas-plot studio-gradient-ramp" interactive=#true focusable=#true labelled-by="#gradient-title"
+        }
+    }
+}

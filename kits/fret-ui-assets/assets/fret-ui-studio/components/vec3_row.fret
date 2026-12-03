@@ -1,26 +1,28 @@
 import "property_row.fret"
 import "scrub_number.fret"
 
-style ".studio-vec3-row" { width "100%"; min-width 0; }
-style ".studio-vec3-axes" {
-    width "100%"
-    min-width 0
-    align-items center
-    flex-wrap wrap
-    gap "{$space.xs / 2}"
-    bg $border.default
-    border-width 1
-    border-color $border.default
-    radius $radius.sm
-    clip-children #true
-    transition border-color "80ms" ease-out
+layer studio-vectors {
+    style ".studio-vec3-row" { width "100%"; min-width 0; }
+    style ".studio-vec3-axes" {
+        width "100%"
+        min-width 0
+        align-items center
+        flex-wrap wrap
+        gap "{$space.xs / 2}"
+        bg $border.control
+        border-width 1
+        border-color $border.control
+        radius $radius.sm
+        clip-children #true
+        transition border-color "80ms" ease-out
+    }
+    style ".studio-vec3-axes:hover" { border-color $border.strong; }
+    style ".studio-vec3-axes:active" { border-color $border.strong; transition border-color "0ms" linear; }
+    style ".studio-vec3-axes:focus-within" { border-color $border.focus; }
+    style ".studio-vec3-axes:focus-within:hover" { border-color $border.focus; }
+    style ".studio-vec3-axes:focus-within:active" { border-color $border.focus; }
+    style ".studio-vec3-axes:focus-visible-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 }
-style ".studio-vec3-axes:hover" { border-color $border.strong; }
-style ".studio-vec3-axes:active" { border-color $border.strong; transition border-color "0ms" linear; }
-style ".studio-vec3-axes:focus-within" { border-color $border.focus; }
-style ".studio-vec3-axes:focus-within:hover" { border-color $border.focus; }
-style ".studio-vec3-axes:focus-within:active" { border-color $border.focus; }
-style ".studio-vec3-axes:focus-visible-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
 export template "Vec3Row" {
     param label "Position"
@@ -51,11 +53,11 @@ export template "Vec3Row" {
             on_copy="{on_copy}" action_arg="{action_arg}" {
             slot control {
                 box id=axes part=axes class=studio-vec3-axes {
-                    use "ScrubNumber" id=scrub-x label="X" axis=x width=50 flex-grow=1 compact=#true joined=#true \
+                    use "ScrubNumber" id=scrub-x label="X" axis=x indicator=$axis.x.base width=50 flex-grow=1 compact=#true joined=#true \
                         accessible_name="{label} X" target="{x}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
-                    use "ScrubNumber" id=scrub-y label="Y" axis=y width=50 flex-grow=1 compact=#true joined=#true \
+                    use "ScrubNumber" id=scrub-y label="Y" axis=y indicator=$axis.y.base width=50 flex-grow=1 compact=#true joined=#true \
                         accessible_name="{label} Y" target="{y}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
-                    use "ScrubNumber" id=scrub-z label="Z" axis=z width=50 flex-grow=1 compact=#true joined=#true \
+                    use "ScrubNumber" id=scrub-z label="Z" axis=z indicator=$axis.z.base width=50 flex-grow=1 compact=#true joined=#true \
                         accessible_name="{label} Z" target="{z}" step="{step}" precision="{precision}" drag_speed="{drag_speed}" feedback=#false
                 }
             }

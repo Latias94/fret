@@ -325,15 +325,18 @@ fn floating_drag_preview_and_release_share_dock_guides_and_recheck_clearance() {
             )
             .unwrap()
         };
-        hit(&dock, [200.0, 300.0]).hover(&mut dock);
+        let first_preview = hit(&dock, [200.0, 300.0]).hover(&mut dock).unwrap();
         let first = *dock.drag_session().unwrap().ghost();
-        assert_eq!(first.target, Some(DropTarget::CenterTab));
+        assert_eq!(first_preview.target, DropTarget::CenterTab);
         assert!(first.visible);
         let mut hit = hit(&dock, point);
-        hit.hover(&mut dock);
+        let preview = hit.hover(&mut dock).unwrap();
         let ghost = dock.drag_session().unwrap().ghost();
         assert_eq!(ghost.generation, first.generation);
         assert_eq!(ghost.target, Some(expected));
+        assert_eq!(preview.target, expected);
+        assert_eq!(Some(preview.bounds), ghost.bounds);
+        assert_eq!(preview.pane, hit.viewport.pane);
         assert_eq!(dock.window(ORIGIN), Some(CHILD));
         if obstructed {
             hit.clearance = PointerClearance::Obstructed;

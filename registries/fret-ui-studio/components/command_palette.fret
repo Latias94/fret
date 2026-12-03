@@ -1,0 +1,66 @@
+import "inspector_section.fret"
+
+keyframes studio-palette-in {
+    at 0 { opacity 0; translate-y -4; }
+    at 1 { opacity 1; translate-y 0; }
+}
+keyframes studio-palette-out {
+    at 0 { opacity 1; }
+    at 1 { opacity 0; }
+}
+layer studio-palette {
+    style ".studio-palette-panel" {
+        width 356; max-width "94vw"; flex-direction column; padding $space.md; gap $space.sm;
+        bg $surface.overlay; radius $radius.lg; border-width 1; border-color $border.control;
+        shadow-color $shadow.overlay; shadow-blur 16; shadow-offset-y 6;
+        animation studio-palette-in "150ms" ease-out;
+        exit studio-palette-out "100ms" ease-in;
+    }
+    style ".studio-palette-search" {
+        height $density.section; width "100%"; min-width 0; flex-shrink 0; padding-x $space.md;
+        bg $surface.input; border-width 1; border-color $border.control; radius $radius.sm;
+        color $text.primary; font-size $font.size-md; text-box-trim "cap-alphabetic";
+    }
+    style ".studio-palette-search:focus-visible" { ring-width 2; ring-color $border.focus; }
+    style ".studio-palette-option" {
+        height $density.row; width "100%"; min-width 0; flex-shrink 0; align-items center;
+        padding-x $space.md; color $text.primary; font-size $font.size-sm; text-align start;
+        text-box-trim "cap-alphabetic"; wrap #false; text-overflow ellipsis; radius $radius.xs;
+    }
+    style ".studio-palette-option:hover" { bg $surface.hover; }
+    style ".studio-palette-option:active" { bg $surface.pressed; }
+    style ".studio-palette-option:focus-visible" { ring-width 1; ring-color $border.focus; }
+    style ".studio-palette-option:disabled" { color $text.disabled; }
+}
+
+export template CommandPalette {
+    param open
+    param query
+    param commands
+    param on_open
+    param on_close
+    param on_select
+    param on_submit
+
+    box id=command-palette ...rest {
+        box id=palette-trigger {
+            slot trigger merge-props=#true on-click="{on_open}" aria-expanded="{open}" {
+                button id=palette-open class=studio-palette-option label="Commands" aria-label="Command palette"
+            }
+        }
+        box id=palette-panel class=studio-palette-panel layer=modal anchor="#palette-trigger" placement=viewport-top placement-inset=56 \
+            role=dialog aria-label="Command palette" bind:open="{open}" on-dismiss="{on_close}" scrim-color=$scrim.modal {
+            text_input id=palette-query class=studio-palette-search bind:value="{query}" commit=change autofocus=#true \
+                placeholder="Type a command…" aria-label="Search commands" on-submit="{on_submit}"
+            scroll_view id=palette-results width="100%" max-height=176 flex-direction=column scroll-axis=vertical focusable=#false {
+                for id=palette-items item=command in="{commands}" key=id {
+                    button id=palette-result class=studio-palette-option label="{command.label}" disabled="{command.disabled}" \
+                        on-click="{on_select}" arg="{command.id}"
+                }
+                if "{len(commands) == 0}" id=palette-empty {
+                    text "No matching commands" class=studio-palette-option color=$text.secondary
+                }
+            }
+        }
+    }
+}

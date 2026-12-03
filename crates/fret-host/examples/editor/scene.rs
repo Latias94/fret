@@ -2,9 +2,9 @@ use std::{f32::consts::TAU, mem::size_of};
 
 use fret_core::input::{CursorIcon, PointerCapture};
 use fret_core::{InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiTree};
+use fret_inspector::TargetId;
 use fret_render::{AlphaMode, ColorTransfer, MaterialId, QUAD_SHADER_PRELUDE, TextureId};
 use fret_wgpu::{ExternalTextureDesc, MaterialDesc, PassTargetKey, WgpuUiRenderer};
-use fret_widgets::TargetId;
 
 use super::model::{GROUP_SIZE, SceneObject};
 

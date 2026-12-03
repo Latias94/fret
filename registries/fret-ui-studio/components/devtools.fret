@@ -1,0 +1,315 @@
+layer "studio-components" {
+    style ".studio-devtools" {
+        width "100%"
+        min-width 0
+        height 320
+        flex-shrink 0
+        flex-direction column
+        border-top-width 1
+        border-color $border.hairline
+        bg $surface.panel
+    }
+    style ".studio-devtools-tabs" {
+        min-width 0
+        flex-shrink 0
+        flex-wrap wrap
+        align-items center
+        min-height $density.chrome
+        gap $space.xs
+        padding-x $space.sm
+        bg $surface.section
+        border-bottom-width 1
+        border-color $border.subtle
+    }
+    style ".studio-devtools-tools" {
+        width "100%"
+        min-width 0
+        flex-shrink 0
+        flex-wrap wrap
+        align-items center
+        gap $space.xs
+        padding $space.sm
+    }
+    style ".studio-devtools-button" {
+        min-width 0
+        max-width "100%"
+        height $density.row
+        align-items center
+        justify-content center
+        padding-x $space.sm
+        radius $radius.xs
+        color $text.secondary
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        text-overflow ellipsis
+        wrap #false
+        cursor pointer
+    }
+    style ".studio-devtools-tab" {
+        height $density.chrome
+        border-bottom-width 2
+        radius 0
+    }
+    style ".studio-devtools-button:hover" { bg $surface.hover; color $text.primary; }
+    style ".studio-devtools-button:active" { bg $surface.pressed; }
+    style ".studio-devtools-button:selected" { bg $accent.subtle; color $text.primary; }
+    style ".studio-devtools-tab:selected" { border-color $border.focus; }
+    style ".studio-devtools-button:disabled" { color $text.disabled; cursor auto; }
+    style ".studio-devtools-button:focus-visible" { ring-color $border.focus; ring-width 2; }
+    style ".studio-devtools-input" {
+        width 0
+        min-width 88
+        max-width "100%"
+        flex-grow 1
+        height $density.input
+        padding-x $space.sm
+        bg $surface.input
+        color $text.primary
+        border-width 1
+        border-color $border.control
+        radius $radius.xs
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+    }
+    style ".studio-devtools-input:focus-visible" { ring-color $border.focus; ring-width 2; }
+    style ".studio-devtools-input:disabled" { color $text.disabled; border-color $border.default; }
+    style ".studio-devtools-fill" { width 0; min-width 0; flex-grow 1; }
+    style ".studio-devtools-view" { width "100%"; min-width 0; height 0; min-height 0; flex-grow 1; flex-direction column; }
+    style ".studio-devtools-scroll" {
+        width "100%"
+        min-width 0
+        height 0
+        min-height 0
+        flex-grow 1
+        flex-direction column
+        bg $surface.input
+        overscroll-behavior contain
+    }
+    style ".studio-devtools-row" {
+        width "100%"
+        min-width 0
+        min-height $density.row
+        flex-shrink 0
+        gap $space.sm
+        padding-x $space.md
+        align-items center
+    }
+    style ".studio-devtools-row:selected" { bg $accent.subtle; }
+    style ".studio-devtools-caption" {
+        min-width 0
+        max-width "100%"
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        text-overflow ellipsis
+        wrap #false
+    }
+    style ".studio-devtools-note" { color $text.secondary; }
+    style ".studio-devtools-mono" {
+        font-family $font.mono
+        font-variant-numeric tabular
+        text-direction ltr
+    }
+    style ".studio-devtools-tree-label" { justify-content start; }
+    style ".studio-devtools-branch" { width $density.row; flex-shrink 0; }
+    style ".studio-devtools-group" { width "100%"; min-width 0; flex-shrink 0; flex-direction column; padding-y $space.xs; }
+    style ".studio-devtools-heading" { min-height $density.section; bg $surface.section; }
+    style ".studio-devtools-winner" { color $status.success; }
+    style ".studio-devtools-error" { color $status.danger; }
+    style ".studio-devtools-plot" {
+        width "100%"
+        height 60
+        flex-shrink 0
+        bg $surface.track
+        color $status.info
+        border-color $status.success
+    }
+}
+
+export template DevTools {
+    state view "elements"
+    state elements #null type=any
+    state element_query ""
+    state cascade #null type=any
+    state store_model #null type=any
+    state store_query ""
+    state store_draft ""
+    state events #null type=any
+    state perf #null type=any
+
+    devtools_panel id=devtools-panel class=studio-devtools \
+        margin-color="{with_alpha($status.warning, 0.8)}" box-border-color=$border.strong \
+        padding-color=$status.success content-color=$status.info clip-color=$border.focus \
+        dirty-color=$status.danger batch-color=$status.warning cpu-color=$status.info gpu-color=$status.success {
+        box class=studio-devtools-tabs role=tablist aria-label="DevTools" {
+            button id=devtools-tab-elements class="studio-devtools-button studio-devtools-tab" role=tab \
+                label="Elements" selected="{view == 'elements'}" on-click=fret.devtools.view arg=elements
+            button id=devtools-tab-cascade class="studio-devtools-button studio-devtools-tab" role=tab \
+                label="Cascade" selected="{view == 'cascade'}" on-click=fret.devtools.view arg=cascade
+            button id=devtools-tab-store class="studio-devtools-button studio-devtools-tab" role=tab \
+                label="Store" selected="{view == 'store'}" on-click=fret.devtools.view arg=store
+            button id=devtools-tab-events class="studio-devtools-button studio-devtools-tab" role=tab \
+                label="Events" selected="{view == 'events'}" on-click=fret.devtools.view arg=events
+            button id=devtools-tab-perf class="studio-devtools-button studio-devtools-tab" role=tab \
+                label="Perf" selected="{view == 'perf'}" on-click=fret.devtools.view arg=perf
+            box class=studio-devtools-fill
+            button id=devtools-close class=studio-devtools-button label="×" aria-label="Close DevTools" on-click=fret.devtools.close
+        }
+        box part=elements class=studio-devtools-view role=tabpanel aria-label="Elements" {
+            box class=studio-devtools-tools {
+                text_input id=devtools-find-node class=studio-devtools-input bind:value="{element_query}" commit=change \
+                    aria-label="Find nodes" placeholder="Find nodes" ime-purpose=search
+                text class="studio-devtools-caption studio-devtools-note studio-devtools-mono" "{elements.count ?? 0} nodes"
+            }
+            box class=studio-devtools-tools role=toolbar aria-label="Inspection overlays" {
+                button id=devtools-box-model class=studio-devtools-button label="Box model" selected="{elements.box_model ?? false}" on-click=fret.devtools.toggle-overlay arg=box-model
+                button id=devtools-clips class=studio-devtools-button label="Clips" selected="{elements.clips ?? false}" on-click=fret.devtools.toggle-overlay arg=clips
+                button id=devtools-dirty class=studio-devtools-button label="Dirty" selected="{elements.dirty ?? false}" on-click=fret.devtools.toggle-overlay arg=dirty
+                button id=devtools-batches class=studio-devtools-button label="Batches" selected="{elements.batches ?? false}" on-click=fret.devtools.toggle-overlay arg=batches
+            }
+            box class=studio-devtools-tools role=toolbar aria-label="Preview pseudo-states" {
+                button id=devtools-force-hover class=studio-devtools-button label="Hover" selected="{elements.hover ?? false}" disabled="{elements.selected == null}" on-click=fret.devtools.toggle-pseudo arg=hover
+                button id=devtools-force-focus class=studio-devtools-button label="Focus ring" selected="{elements.focus_visible ?? false}" disabled="{elements.selected == null}" on-click=fret.devtools.toggle-pseudo arg=focus-visible
+                button id=devtools-force-active class=studio-devtools-button label="Pressed" selected="{elements.active ?? false}" disabled="{elements.selected == null}" on-click=fret.devtools.toggle-pseudo arg=active
+                button id=devtools-force-disabled class=studio-devtools-button label="Disabled" selected="{elements.disabled ?? false}" disabled="{elements.selected == null}" on-click=fret.devtools.toggle-pseudo arg=disabled
+            }
+            host_slot id=devtools-element-rows part=element-rows class=studio-devtools-scroll scroll-axis=vertical role=tree aria-label="UI tree"
+        }
+        box part=cascade class=studio-devtools-view role=tabpanel aria-label="Cascade" {
+            scroll_view id=devtools-cascade-list class=studio-devtools-scroll {
+                if "{!cascade.available}" id=cascade-empty {
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-note" "Select an authored node in Elements."
+                }
+                for id=cascade-properties item=property in="{cascade.properties}" key=property {
+                    box class=studio-devtools-group {
+                        text class="studio-devtools-row studio-devtools-heading studio-devtools-caption studio-devtools-mono" "{property.property}"
+                        for id=cascade-declarations item=rule in="{property.declarations}" key=id {
+                            box class=studio-devtools-group padding-start=$space.md {
+                                text class="studio-devtools-row studio-devtools-caption" class:studio-devtools-winner="{rule.winner}" \
+                                    "{rule.winner ? 'Winner' : rule.matches ? 'Overridden' : 'Unmatched'} · {rule.selector ?? 'Inline'}"
+                                text class="studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono" \
+                                    "{rule.layer ?? 'Unlayered'}  {rule.specificity[0]}/{rule.specificity[1]}/{rule.specificity[2]}  {rule.source.file_id ?? ''} {rule.source.start ?? ''}+{rule.source.length ?? ''}"
+                                for id=cascade-tokens item=token in="{rule.tokens}" key=id {
+                                    text class="studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono" \
+                                        "{token.redacted ? 'Redacted token' : token.name ?? token.id}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        box part=store class=studio-devtools-view role=tabpanel aria-label="Store and dependencies" {
+            box class=studio-devtools-tools {
+                text_input id=devtools-find-path class=studio-devtools-input bind:value="{store_query}" commit=change \
+                    aria-label="Find store paths" placeholder="Find paths" ime-purpose=search
+                button id=devtools-prev-page class=studio-devtools-button label="‹" aria-label="Previous page" \
+                    disabled="{!store_model.has_previous}" on-click=fret.devtools.store-page arg=previous
+                text class="studio-devtools-caption studio-devtools-note studio-devtools-mono" "{store_model.page ?? 1} · {store_model.count ?? 0} paths"
+                button id=devtools-next-page class=studio-devtools-button label="›" aria-label="Next page" \
+                    disabled="{!store_model.has_next}" on-click=fret.devtools.store-page arg=next
+            }
+            scroll_view id=devtools-store-paths class=studio-devtools-scroll min-height=44 {
+                for id=store-paths item=path in="{store_model.rows}" key=id {
+                    button id=devtools-select-path class="studio-devtools-row studio-devtools-button studio-devtools-mono studio-devtools-tree-label" \
+                        label="{path.name ?? 'Redacted path'}" selected="{path.selected}" on-click=fret.devtools.select-path arg="{path.id}"
+                }
+            }
+            if "{store_model.selected != null}" id=details {
+                box class=studio-devtools-tools {
+                    text_input id=devtools-store-draft class=studio-devtools-input bind:value="{store_draft}" commit=change \
+                        disabled="{!store_model.selected.text_editable}" aria-label="Proposed value" placeholder="Proposed value" on-submit=fret.devtools.apply-draft
+                    button id=devtools-apply-draft class=studio-devtools-button label="Apply" disabled="{!store_model.selected.text_editable}" on-click=fret.devtools.apply-draft
+                }
+                scroll_view id=devtools-dependencies class=studio-devtools-scroll min-height=44 {
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" "{store_model.selected.name ?? 'Redacted path'}"
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono" \
+                        "{store_model.selected.kind ?? '?'} · {store_model.selected.origin} · {store_model.selected.status}"
+                    if "{store_model.selected.status == 'public'}" id=store-value {
+                        text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" "{store_model.selected.value}"
+                    }
+                    if "{store_model.issue != null}" id=store-error {
+                        text class="studio-devtools-row studio-devtools-caption studio-devtools-error" "{store_model.issue.message}"
+                    }
+                    for id=store-dependencies item=edge in="{store_model.selected.dependencies}" key=id {
+                        text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" "Uses {edge.name ?? 'redacted path'}"
+                    }
+                    for id=store-dependents item=edge in="{store_model.selected.dependents}" key=id {
+                        text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" "Used by {edge.name ?? 'redacted path'}"
+                    }
+                    if "{len(store_model.selected.subscribers) > 0}" id=store-subscribers {
+                        text class="studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono" \
+                            "{len(store_model.selected.subscribers)} subscribers"
+                        text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" \
+                            "{store_model.selected.subscribers[0].node} · {store_model.selected.subscribers[0].property}  {store_model.selected.subscribers[0].last_invalidation.cause ?? ''}"
+                    }
+                }
+            }
+        }
+        box part=events class=studio-devtools-view role=tabpanel aria-label="Events" {
+            box class=studio-devtools-tools role=toolbar aria-label="Event trace filters" {
+                button id=devtools-pause class=studio-devtools-button label="{events.paused ? 'Resume' : 'Pause'}" \
+                    selected="{events.paused ?? false}" on-click=fret.devtools.pause-events
+                button id=devtools-filter-all class=studio-devtools-button label="All" selected="{events.filter == 'all'}" on-click=fret.devtools.filter-events arg=all
+                button id=devtools-filter-input class=studio-devtools-button label="Input" selected="{events.filter == 'input'}" on-click=fret.devtools.filter-events arg=input
+                button id=devtools-filter-routing class=studio-devtools-button label="Routing" selected="{events.filter == 'routing'}" on-click=fret.devtools.filter-events arg=routing
+                button id=devtools-filter-action class=studio-devtools-button label="Actions" selected="{events.filter == 'action'}" on-click=fret.devtools.filter-events arg=action
+                button id=devtools-filter-edit class=studio-devtools-button label="Edits" selected="{events.filter == 'edit'}" on-click=fret.devtools.filter-events arg=edit
+                button id=devtools-filter-cue class=studio-devtools-button label="Cues" selected="{events.filter == 'cue'}" on-click=fret.devtools.filter-events arg=cue
+            }
+            text id=devtools-event-count class="studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono" \
+                "{len(events.rows) ?? 0} events · {events.dropped ?? 0} dropped"
+            scroll_view id=devtools-event-list class=studio-devtools-scroll {
+                for id=event-rows item=event in="{events.rows}" key=id {
+                    box class=studio-devtools-row {
+                        text class="studio-devtools-caption studio-devtools-note studio-devtools-mono" width=36 flex-shrink=0 "{event.id}"
+                        text class="studio-devtools-caption studio-devtools-mono" flex-shrink=0 "{event.kind}"
+                        text class="studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-fill" \
+                            "{event.detail.phase ?? event.category}  {event.detail.redacted ? 'redacted' : event.detail.action_id ?? event.detail.path ?? event.detail.target ?? event.detail.source ?? ''}"
+                    }
+                }
+            }
+        }
+        box part=perf class=studio-devtools-view role=tabpanel aria-label="Performance" {
+            text id=devtools-perf-status class="studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono" \
+                "{perf.available ? perf.frames : 'No'} timing samples"
+            box id=devtools-perf-plot part=perf-plot class=studio-devtools-plot
+            scroll_view id=devtools-perf-details class=studio-devtools-scroll {
+                for id=perf-series item=series in="{perf.series}" key=id {
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" \
+                        "{series.device} · {series.stage}  {series.latest_ms:.2} ms"
+                }
+                if "{perf.counters != null}" id=perf-counters {
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" \
+                        "{perf.counters.live_nodes} nodes · {perf.counters.layout_passes} layouts"
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" \
+                        "{perf.counters.draw_commands} draws · {perf.counters.glyphs} glyphs"
+                    text class="studio-devtools-row studio-devtools-caption studio-devtools-mono" \
+                        "{perf.counters.invalidations} invalidations · {perf.counters.input_events} inputs"
+                }
+            }
+        }
+    }
+}
+
+export template DevToolsElement {
+    state label ""
+    state depth 0
+    state branch #false
+    state expanded #false
+    state selected #false
+
+    devtools_element height=22 width="100%" min-width=0 flex-shrink=0 {
+        box part=item class=studio-devtools-row height=22 min-height=22 selected="{selected}" {
+            box width="{min(depth, 12) * 8}" flex-shrink=0
+            button id=toggle-branch class="studio-devtools-button studio-devtools-branch" height=22 \
+                label="{branch ? (expanded ? '▾' : '▸') : ''}" aria-label="Toggle children of {label}" \
+                aria-expanded="{expanded}" disabled="{!branch}" on-click=fret.devtools.toggle-branch
+            button id=inspect-node class="studio-devtools-button studio-devtools-tree-label studio-devtools-fill studio-devtools-mono" \
+                height=22 label="{label}" selected="{selected}" on-click=fret.devtools.select-element
+        }
+    }
+}

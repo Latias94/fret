@@ -1,0 +1,876 @@
+use std::{collections::BTreeMap, iter::successors, ops::Range, sync::Arc};
+
+use fret_base::{BandInsert, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
+use fret_core::layout::{Length, OverflowAnchor, Position};
+use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PathId, UiTree, UiValue};
+use fret_data::{
+    DataStore, VirtualRowPool,
+    patch::{CompiledModule, MountedBlueprint},
+};
+use fret_host::session::HostedSurface;
+
+use super::{Result, set_label, set_value};
+
+pub(super) const LOG_COUNT: usize = 100_000;
+const ROW_HEIGHT: f64 = 22.0;
+const DETAIL_HEIGHT: f64 = 16.0;
+const ROW_CAPACITY: usize = 512;
+const ROW_FIELDS: [&str; 5] = ["time", "level", "message", "repeats", "detail"];
+const LEVEL_NAMES: [&str; 4] = ["info", "warning", "error", "success"];
+const COUNT_PATH: &str = "editor.log_count";
+const SEVERITY_COUNTS_PATH: &str = "editor.log_severity_counts";
+const NEW_COUNT_PATH: &str = "editor.log_new_count";
+
+pub(super) struct Console {
+    pub rows: ConsoleRows,
+    pub count: usize,
+    pub variable: bool,
+    paths: FilterPaths,
+    filter: LogFilter,
+    view: LogView,
+    seen: usize,
+    new_count: usize,
+    counts_dirty: bool,
+}
+
+impl Console {
+    pub fn new(
+        ui: &HostedSurface,
+        mount: &MountedBlueprint,
+        panel: NodeId,
+        module: Arc<CompiledModule>,
+        template: &str,
+    ) -> Result<Self> {
+        if !mount.is_host_container(panel) || !ui.tree.scroll_axes(panel)[1] {
+            return Err("LogConsole requires a vertically scrolling host slot".into());
+        }
+        let paths = FilterPaths::new(&ui.tree, mount, panel)?;
+        let row_height = paths.row_height(&ui.store);
+        let filter = paths.filter(&ui.store);
+        let view = LogView::new(LOG_COUNT, &filter);
+        let variable = true;
+        let axis = view.axis(row_height, variable);
+        let rows = ConsoleRows {
+            panel,
+            offset: axis.total_size(),
+            axis,
+            pool: VirtualRowPool::new(module, template, ROW_CAPACITY, ROW_FIELDS),
+            window: 0..0,
+            canvas: None,
+            native_offset: 0.0,
+            viewport_height: 0.0,
+            row_height,
+            dirty: true,
+        };
+        Ok(Self {
+            rows,
+            count: LOG_COUNT,
+            variable,
+            paths,
+            filter,
+            view,
+            seen: LOG_COUNT,
+            new_count: 0,
+            counts_dirty: true,
+        })
+    }
+
+    pub fn input(
+        &mut self,
+        ui: &HostedSurface,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) {
+        self.rows.scroll(&ui.tree, event, response);
+        if response.consumed && self.rows.at_end() {
+            self.latest();
+        }
+    }
+
+    pub fn latest(&mut self) {
+        self.rows.offset = self.rows.limit();
+        self.seen = self.count;
+        self.new_count = 0;
+    }
+
+    pub fn append(&mut self, ui: &mut HostedSurface) {
+        let index = self.count;
+        let follow = self.rows.at_end();
+        let old_visible_raw = self.view.visible_raw;
+        let new_row = self.view.push(index, &self.filter);
+        self.count += 1;
+        if new_row {
+            let row = self.view.entries.last().expect("appended log row");
+            let size = [row.height(self.rows.row_height, self.variable)];
+            self.rows
+                .axis
+                .append(if self.variable {
+                    BandInsert::Variable(&size)
+                } else {
+                    BandInsert::Uniform(1)
+                })
+                .expect("valid log row geometry");
+        } else if self.view.visible_raw != old_visible_raw {
+            // A collapsed row kept its key and gained another occurrence.
+            self.rows.dirty |= self.rows.window.end == self.view.entries.len();
+        }
+        if follow {
+            self.latest();
+        } else {
+            self.new_count += self.view.visible_raw - old_visible_raw;
+        }
+        self.counts_dirty = true;
+        self.publish(ui);
+    }
+
+    pub fn clear(&mut self, ui: &mut HostedSurface) {
+        self.count = 0;
+        self.rebuild(self.filter.clone(), self.rows.row_height);
+        self.latest();
+        self.publish(ui);
+    }
+
+    pub fn toggle_mode(&mut self, ui: &mut HostedSurface) {
+        let anchor = self.rows.anchor(&self.view.entries);
+        self.variable = !self.variable;
+        self.rows.replace_axis(&self.view, self.variable, anchor);
+        set_label(
+            &mut ui.store,
+            "editor.row_mode",
+            if self.variable {
+                "Uniform rows"
+            } else {
+                "Variable rows"
+            },
+        );
+    }
+
+    pub fn sync(&mut self, ui: &mut HostedSurface) -> Result<()> {
+        self.rows.read_native_offset(&ui.tree);
+        let row_height = self.paths.row_height(&ui.store);
+        let filter = self.paths.filter(&ui.store);
+        if filter != self.filter {
+            self.rebuild(filter, row_height);
+        } else if row_height != self.rows.row_height {
+            let anchor = self.rows.anchor(&self.view.entries);
+            self.rows.row_height = row_height;
+            self.rows.replace_axis(&self.view, self.variable, anchor);
+        }
+        self.rows.sync(ui, &self.view.entries, self.variable)?;
+        if self.rows.at_end() {
+            self.latest();
+        }
+        self.publish(ui);
+        Ok(())
+    }
+
+    fn rebuild(&mut self, filter: LogFilter, row_height: f64) {
+        let anchor = self.rows.anchor(&self.view.entries);
+        self.view = LogView::new(self.count, &filter);
+        self.filter = filter;
+        self.rows.row_height = row_height;
+        self.rows.replace_axis(&self.view, self.variable, anchor);
+        self.new_count = self.view.newer_than(self.seen);
+        self.counts_dirty = true;
+    }
+
+    fn publish(&mut self, ui: &mut HostedSurface) {
+        if self.counts_dirty {
+            set_label(
+                &mut ui.store,
+                COUNT_PATH,
+                format!("{} entries", self.view.visible_raw),
+            );
+            set_value(
+                &mut ui.store,
+                SEVERITY_COUNTS_PATH,
+                self.view.severity_counts(),
+            );
+            self.counts_dirty = false;
+        }
+        set_value(
+            &mut ui.store,
+            NEW_COUNT_PATH,
+            (self.new_count as i64).into(),
+        );
+    }
+}
+
+pub(super) struct ConsoleRows {
+    pub panel: NodeId,
+    pub axis: VirtualAxis,
+    pub pool: VirtualRowPool<usize>,
+    pub offset: f64,
+    pub window: Range<usize>,
+    canvas: Option<NodeId>,
+    native_offset: f32,
+    viewport_height: f64,
+    row_height: f64,
+    dirty: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ReadingAnchor {
+    End,
+    Entry { key: usize, within: f64 },
+}
+
+impl ConsoleRows {
+    pub fn limit(&self) -> f64 {
+        self.axis.scroll_limit(self.viewport_height)
+    }
+
+    fn at_end(&self) -> bool {
+        self.offset >= self.limit()
+    }
+
+    fn anchor(&self, entries: &[LogRow]) -> ReadingAnchor {
+        if self.at_end() {
+            return ReadingAnchor::End;
+        }
+        let band = self.axis.lookup(self.offset);
+        ReadingAnchor::Entry {
+            key: entries[band].first,
+            within: self.offset - self.axis.prefix(band),
+        }
+    }
+
+    fn replace_axis(&mut self, view: &LogView, variable: bool, anchor: ReadingAnchor) {
+        self.axis = view.axis(self.row_height, variable);
+        self.offset = match anchor {
+            ReadingAnchor::End => self.limit(),
+            ReadingAnchor::Entry { key, within } => {
+                let band = view.entries.partition_point(|row| row.end() <= key);
+                let band = band.min(view.entries.len().saturating_sub(1));
+                let start = self.axis.prefix(band);
+                let height = self.axis.prefix(band + 1) - start;
+                (start + within.clamp(0.0, (height - 1.0).max(0.0))).min(self.limit())
+            }
+        };
+        self.dirty = true;
+    }
+
+    fn scroll(&mut self, tree: &UiTree, event: Option<&InputEvent>, response: &mut InputResponse) {
+        if let (Some([_, dy]), Some(target)) =
+            (event.and_then(InputEvent::scroll_delta), response.target)
+            && dy.is_finite()
+            && dy != 0.0
+            && successors(Some(target), |&node| tree.parent(node)).any(|node| node == self.panel)
+        {
+            self.offset = (self.offset + f64::from(dy)).clamp(0.0, self.limit());
+            // The input has already reached the native viewport. Count the wheel delta once.
+            self.native_offset = tree.scroll_offset(self.panel)[1];
+            response.consumed = true;
+        } else {
+            self.read_native_offset(tree);
+        }
+    }
+
+    fn read_native_offset(&mut self, tree: &UiTree) {
+        let native = tree.scroll_offset(self.panel)[1];
+        let native_limit = tree.scroll_limit(self.panel)[1];
+        let previous = self.native_offset.min(native_limit);
+        if native != previous {
+            let limit = self.limit();
+            self.offset = if native == native_limit && native_limit == limit as f32 {
+                limit
+            } else {
+                (self.offset + f64::from(native) - f64::from(previous)).clamp(0.0, limit)
+            };
+        }
+        self.native_offset = native;
+    }
+
+    fn sync(&mut self, ui: &mut HostedSurface, entries: &[LogRow], variable: bool) -> Result<()> {
+        let follow = self.at_end();
+        self.viewport_height = ui
+            .tree
+            .scroll_viewport_rect(self.panel)
+            .map_or(0.0, |rect| f64::from(rect.height));
+        if follow {
+            self.offset = self.limit();
+        }
+        let frame = self
+            .axis
+            .begin_frame(self.offset, self.viewport_height, ScrollAnchor::End);
+        let plan = self.axis.plan(&frame, 3, &[], &[]);
+        self.offset = plan.scroll_offset;
+
+        let extent = Length::Px(self.axis.total_size() as f32);
+        let canvas = if let Some(canvas) = self.canvas {
+            if ui
+                .tree
+                .style(canvas)
+                .is_some_and(|style| style.height != extent)
+            {
+                ui.tree
+                    .node_mut(canvas)?
+                    .edit_style(|style| style.height = extent)?;
+            }
+            canvas
+        } else {
+            let canvas = ui.tree.spawn_child(
+                self.panel,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Percent(100.0);
+                    style.height = extent;
+                    style.flex_shrink = 0.0;
+                    style.overflow_anchor = OverflowAnchor::None;
+                }),
+            )?;
+            self.canvas = Some(canvas);
+            canvas
+        };
+        let requested = self.offset as f32;
+        if ui.tree.scroll_offset(self.panel)[1] != requested {
+            let _ = ui.tree.set_scroll_offset(self.panel, [0.0, requested]);
+        }
+        self.native_offset = ui.tree.scroll_offset(self.panel)[1];
+        // The native scroll limit may still describe the previous layout after an extent change.
+        let adjustment = f64::from(self.native_offset) - self.offset;
+
+        let projected = &entries[plan.window.clone()];
+        if self.dirty || self.window != plan.window {
+            self.bind_rows(ui, canvas, projected, variable)?;
+            self.window = plan.window;
+            self.dirty = false;
+        } else {
+            self.pool.flush(&mut ui.tree, &mut ui.store)?;
+        }
+        for (band, row) in self.window.clone().zip(projected) {
+            let mount = self
+                .pool
+                .row_mount(&row.first)
+                .ok_or("visible log row mount")?;
+            let root = mount.root();
+            let _ = mount.take_delta(&mut ui.store);
+            let start = self.axis.prefix(band);
+            let top = Length::Px((start + adjustment) as f32);
+            let height = Length::Px((self.axis.prefix(band + 1) - start) as f32);
+            if ui.tree.style(root).is_some_and(|style| {
+                style.position != Position::Absolute
+                    || style.inset.top != top
+                    || style.height != height
+            }) {
+                ui.tree.node_mut(root)?.edit_style(|style| {
+                    style.position = Position::Absolute;
+                    style.width = Length::Percent(100.0);
+                    style.height = height;
+                    style.inset.top = top;
+                    style.inset.start = Length::Px(0.0);
+                    style.overflow_anchor = OverflowAnchor::None;
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_rows(
+        &mut self,
+        ui: &mut HostedSurface,
+        canvas: NodeId,
+        rows: &[LogRow],
+        variable: bool,
+    ) -> Result<()> {
+        let values: Vec<_> = rows.iter().map(|row| row.values(variable)).collect();
+        self.pool.reconcile(
+            &mut ui.tree,
+            &mut ui.store,
+            canvas,
+            rows.iter()
+                .zip(&values)
+                .map(|(row, values)| (row.first, values.as_slice())),
+        )?;
+        // A surviving row keeps its local state when collapse or row detail changes.
+        for (row, values) in rows.iter().zip(values) {
+            let token = self
+                .pool
+                .slot_token(&row.first)
+                .ok_or("visible log row token")?;
+            for (field, value) in ROW_FIELDS.into_iter().zip(values) {
+                let path = self
+                    .pool
+                    .row_path(&row.first, field)
+                    .ok_or("log row field")?;
+                if ui.store.get(path) != Some(&value) {
+                    let _ = self.pool.set_guarded(&mut ui.store, token, path, value);
+                }
+            }
+        }
+        self.pool.flush(&mut ui.tree, &mut ui.store)?;
+        Ok(())
+    }
+}
+
+struct FilterPaths {
+    search: PathId,
+    levels: [PathId; 4],
+    collapse: PathId,
+    row_height: PathId,
+}
+
+impl FilterPaths {
+    fn new(tree: &UiTree, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
+        let instance = successors(tree.parent(panel), |&node| tree.parent(node))
+            .filter_map(|node| mount.instance(node))
+            .find(|&instance| mount.local_path(instance, "row_height").is_some())
+            .ok_or("LogConsole stateful instance")?;
+        let path = |name| {
+            mount
+                .local_path(instance, name)
+                .ok_or("LogConsole local binding")
+        };
+        let [info, warning, error, success] = LEVEL_NAMES.map(path);
+        Ok(Self {
+            search: path("search")?,
+            levels: [info?, warning?, error?, success?],
+            collapse: path("collapse")?,
+            row_height: path("row_height")?,
+        })
+    }
+
+    fn row_height(&self, store: &DataStore) -> f64 {
+        match store.get(self.row_height).and_then(UiValue::length) {
+            Some(Length::Px(height)) if height > 0.0 => f64::from(height),
+            _ => ROW_HEIGHT,
+        }
+    }
+
+    fn filter(&self, store: &DataStore) -> LogFilter {
+        LogFilter {
+            query: store
+                .get(self.search)
+                .and_then(UiValue::as_str)
+                .unwrap_or_default()
+                .trim()
+                .into(),
+            levels: self
+                .levels
+                .map(|path| store.get(path).and_then(UiValue::as_bool).unwrap_or(true)),
+            collapse: store
+                .get(self.collapse)
+                .and_then(UiValue::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LogFilter {
+    query: Arc<str>,
+    levels: [bool; 4],
+    collapse: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LogRow {
+    first: usize,
+    repeats: usize,
+}
+
+impl LogRow {
+    fn end(self) -> usize {
+        self.first + self.repeats
+    }
+
+    fn height(self, row_height: f64, variable: bool) -> f64 {
+        let (_, detail) = LOG_MESSAGES[log_level(self.first)];
+        if variable && !detail.is_empty() {
+            row_height + DETAIL_HEIGHT
+        } else {
+            row_height
+        }
+    }
+
+    fn values(self, variable: bool) -> [UiValue; ROW_FIELDS.len()] {
+        let level = log_level(self.first);
+        let (message, detail) = LOG_MESSAGES[level];
+        [
+            format!("{:06}", self.first + 1).as_str().into(),
+            LEVEL_NAMES[level].into(),
+            message.into(),
+            (self.repeats as i64).into(),
+            if variable { detail } else { "" }.into(),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct SeverityCount {
+    raw: usize,
+    groups: usize,
+}
+
+struct LogView {
+    entries: Vec<LogRow>,
+    counts: [SeverityCount; 4],
+    query_matches: [bool; 4],
+    visible_raw: usize,
+}
+
+impl LogView {
+    fn new(count: usize, filter: &LogFilter) -> Self {
+        let query = filter.query.to_lowercase();
+        let mut view = Self {
+            entries: Vec::new(),
+            counts: [SeverityCount::default(); 4],
+            query_matches: std::array::from_fn(|level| {
+                let (message, detail) = LOG_MESSAGES[level];
+                let searchable =
+                    format!("{} {message} {detail}", LEVEL_NAMES[level]).to_lowercase();
+                query
+                    .split_whitespace()
+                    .all(|word| searchable.contains(word))
+            }),
+            visible_raw: 0,
+        };
+        for index in 0..count {
+            view.push(index, filter);
+        }
+        view
+    }
+
+    fn push(&mut self, index: usize, filter: &LogFilter) -> bool {
+        let level = log_level(index);
+        if !self.query_matches[level] {
+            return false;
+        }
+        let repeat = index > 0 && log_level(index - 1) == level;
+        let count = &mut self.counts[level];
+        count.raw += 1;
+        count.groups += usize::from(!repeat);
+        if !filter.levels[level] {
+            return false;
+        }
+        self.visible_raw += 1;
+        if filter.collapse && repeat {
+            self.entries
+                .last_mut()
+                .expect("previous matching occurrence")
+                .repeats += 1;
+            return false;
+        }
+        self.entries.push(LogRow {
+            first: index,
+            repeats: 1,
+        });
+        true
+    }
+
+    fn newer_than(&self, seen: usize) -> usize {
+        let first = self.entries.partition_point(|row| row.end() <= seen);
+        self.entries[first..]
+            .iter()
+            .map(|row| row.end() - row.first.max(seen))
+            .sum()
+    }
+
+    fn axis(&self, row_height: f64, variable: bool) -> VirtualAxis {
+        let sizes = if variable {
+            let sizes = self
+                .entries
+                .iter()
+                .map(|row| row.height(row_height, true))
+                .collect();
+            SizeModel::Variable(SegmentTree::new(sizes).expect("valid log row heights"))
+        } else {
+            SizeModel::Uniform(row_height)
+        };
+        VirtualAxis::new(self.entries.len(), 1, sizes).expect("valid log axis")
+    }
+
+    fn severity_counts(&self) -> UiValue {
+        UiValue::Object(Arc::new(
+            LEVEL_NAMES
+                .into_iter()
+                .zip(self.counts)
+                .map(|(level, count)| {
+                    let counts = BTreeMap::from([
+                        ("raw".into(), (count.raw as i64).into()),
+                        ("groups".into(), (count.groups as i64).into()),
+                    ]);
+                    (level.into(), UiValue::Object(Arc::new(counts)))
+                })
+                .collect(),
+        ))
+    }
+}
+
+const LOG_MESSAGES: [(&str, &str); 4] = [
+    ("Render submission completed", ""),
+    ("Asset upload retried", "Recovered from the staging cache"),
+    ("Texture missing", ""),
+    ("Scene chunk ready", ""),
+];
+
+fn log_level(index: usize) -> usize {
+    if index.is_multiple_of(13) {
+        1
+    } else if index.is_multiple_of(11) {
+        2
+    } else if index.is_multiple_of(3) {
+        3
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fret_core::{
+        PointerId,
+        input::{PointerPhase, ScrollPhase},
+        layout::Direction,
+        text::TextLayoutCache,
+    };
+    use fret_data::{
+        asset::{
+            AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
+            load_blueprint,
+        },
+        i18n::PseudoLocalizer,
+    };
+    use fret_test::FretTester;
+    use fret_ui_assets::BuiltinAssetProvider;
+
+    use super::super::{editor_fonts, find, mount_surface, screen};
+    use super::*;
+
+    const SOURCE: &[u8] = br#"
+        import "@fret-ui/studio/components/log_console.fret" as=studio
+        import "@fret-ui/studio/themes/dark.fret" as=studio
+
+        template Fixture {
+            box width="100vw" height="100vh" flex-direction=column {
+                use "studio::LogConsole" height=0 flex-grow=1 collapsible=#true label="{editor.log_title}" count="{editor.log_count}" \
+                    severity_counts="{editor.log_severity_counts}" new_count="{editor.log_new_count}" \
+                    on_latest="editor.latest" {
+                    slot viewport { host_slot id=console_list; }
+                }
+            }
+        }
+    "#;
+
+    struct Fixture {
+        console: Console,
+        ui: HostedSurface,
+        mount: MountedBlueprint,
+        text: TextLayoutCache,
+    }
+
+    impl Fixture {
+        fn new(count: usize) -> Result<Self> {
+            let mut sources = MemoryAssetProvider::default();
+            sources.insert("console.fret", AssetBytes::Static(SOURCE))?;
+            let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
+            let LoadOutcome::Ready(blueprint) =
+                load_blueprint(&mut assets, &AssetUri::new("console.fret")?)?
+            else {
+                return Err("log fixture assets pending".into());
+            };
+            let mut text = editor_fonts(false);
+            let mut store = DataStore::new();
+            set_label(&mut store, "editor.log_title", "Log Console");
+            let (mut ui, mount) = mount_surface(blueprint, "Fixture", store, &mut text)?;
+            let mut console = Console::new(
+                &ui,
+                &mount,
+                find(&ui, "console_list")?,
+                mount.module().clone(),
+                "studio::LogRow",
+            )?;
+            console.clear(&mut ui);
+            for _ in 0..count {
+                console.append(&mut ui);
+            }
+            let mut fixture = Self {
+                console,
+                ui,
+                mount,
+                text,
+            };
+            fixture.sync()?;
+            Ok(fixture)
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            self.mount.flush(&mut self.ui.tree, &mut self.ui.store)?;
+            self.ui.layout(screen([640, 120]), &mut self.text);
+            self.console.sync(&mut self.ui)?;
+            self.mount.flush(&mut self.ui.tree, &mut self.ui.store)?;
+            self.ui.layout(screen([640, 120]), &mut self.text);
+            Ok(())
+        }
+
+        fn read(&self, name: &str) -> &UiValue {
+            self.ui
+                .store
+                .get(self.ui.store.find_path(name).unwrap())
+                .unwrap()
+        }
+
+        fn severity(&self, level: &str) -> [i64; 2] {
+            let counts = self.read(SEVERITY_COUNTS_PATH).as_object().unwrap();
+            let level = counts[level].as_object().unwrap();
+            [
+                level["raw"].as_i64().unwrap(),
+                level["groups"].as_i64().unwrap(),
+            ]
+        }
+
+        fn wheel(&mut self, phase: PointerPhase) -> bool {
+            let panel = self.console.rows.panel;
+            let bounds = self.ui.tree.bounds(panel).unwrap();
+            let event = phase.at(PointerId::Mouse, [bounds.x + 20.0, bounds.y + 20.0]);
+            let mut response =
+                self.ui
+                    .tree
+                    .dispatch(self.ui.root, event.clone(), Default::default());
+            self.console.input(&self.ui, Some(&event), &mut response);
+            response.consumed
+        }
+    }
+
+    #[test]
+    fn collapsed_log_updates_the_same_row_and_preserves_raw_counts() -> Result<()> {
+        let mut fixture = Fixture::new(2)?;
+        assert!(
+            fixture
+                .ui
+                .store
+                .set(fixture.console.paths.collapse, true.into())
+        );
+        fixture.sync()?;
+        let root = fixture.console.rows.pool.row_mount(&1).unwrap().root();
+
+        fixture.console.append(&mut fixture.ui);
+        fixture.sync()?;
+        assert_eq!(fixture.console.rows.axis.item_count(), 2);
+        assert_eq!(
+            fixture.console.rows.pool.row_mount(&1).unwrap().root(),
+            root
+        );
+        let repeat = fixture.ui.tree.find_by_key(root, "repeats").unwrap();
+        assert!(matches!(fixture.ui.tree.kind(repeat), Some(NodeKind::Text(text)) if text == "×2"));
+        assert_eq!(fixture.read(COUNT_PATH).as_str(), Some("3 entries"));
+        assert_eq!(fixture.severity("info"), [2, 1]);
+        assert_eq!(fixture.severity("warning"), [1, 1]);
+
+        assert!(
+            fixture
+                .ui
+                .store
+                .set(fixture.console.paths.search, "STAGING cache".into())
+        );
+        fixture.sync()?;
+        assert_eq!(fixture.console.rows.axis.item_count(), 1);
+        assert_eq!(fixture.severity("info"), [0, 0]);
+        assert_eq!(fixture.severity("warning"), [1, 1]);
+        assert!(
+            fixture
+                .ui
+                .store
+                .set(fixture.console.paths.levels[1], false.into())
+        );
+        fixture.sync()?;
+        assert!(fixture.console.rows.window.is_empty());
+        assert_eq!(fixture.read(COUNT_PATH).as_str(), Some("0 entries"));
+        assert_eq!(fixture.severity("warning"), [1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn log_preserves_the_reading_anchor_and_acknowledges_new_entries_at_the_end() -> Result<()> {
+        let mut fixture = Fixture::new(18)?;
+        let rows = &fixture.console.rows;
+        let target = rows.axis.prefix(7);
+        let delta = (target - rows.limit()) as f32;
+        assert!(fixture.wheel(PointerPhase::Wheel([0.0, delta], Default::default())));
+        assert!(fixture.wheel(PointerPhase::TrackpadScroll(
+            [0.0, 3.5],
+            Default::default(),
+            ScrollPhase::Moved,
+        )));
+        fixture.sync()?;
+        let reading = fixture.console.rows.offset;
+        assert_eq!(reading, target + 3.5);
+
+        fixture.console.append(&mut fixture.ui);
+        fixture.console.append(&mut fixture.ui);
+        fixture.sync()?;
+        assert_eq!(fixture.console.rows.offset, reading);
+        assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(2));
+        assert!(find(&fixture.ui, "new-entries").is_ok());
+
+        assert!(
+            fixture
+                .ui
+                .store
+                .set(fixture.console.paths.collapse, true.into())
+        );
+        fixture.sync()?;
+        fixture.console.toggle_mode(&mut fixture.ui);
+        fixture.sync()?;
+        assert!(matches!(
+            fixture.console.rows.anchor(&fixture.console.view.entries),
+            ReadingAnchor::Entry { key: 7, within } if within == 3.5,
+        ));
+        assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(2));
+
+        fixture.console.latest();
+        fixture.sync()?;
+        assert!(fixture.console.rows.at_end());
+        assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(0));
+        assert!(find(&fixture.ui, "new-entries").is_err());
+        fixture.console.append(&mut fixture.ui);
+        fixture.sync()?;
+        assert!(fixture.console.rows.at_end());
+        assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn log_scroll_clips_only_the_viewport_in_rtl() -> Result<()> {
+        let mut fixture = Fixture::new(18)?;
+        let rtl = Direction::Rtl;
+        fixture.ui.store.set_system_locale(Some("ar-XB"), rtl);
+        fixture.ui.tree.set_root_language(rtl, Some("ar-XB".into()));
+        set_label(
+            &mut fixture.ui.store,
+            "editor.log_title",
+            PseudoLocalizer::transform("Log Console", rtl),
+        );
+        assert!(fixture.wheel(PointerPhase::Wheel([0.0, -45.5], Default::default())));
+        fixture.sync()?;
+        let row = &fixture.console.view.entries[fixture
+            .console
+            .rows
+            .axis
+            .lookup(fixture.console.rows.offset)];
+        let path = fixture
+            .console
+            .rows
+            .pool
+            .row_path(&row.first, "message")
+            .unwrap();
+        let token = fixture.console.rows.pool.slot_token(&row.first).unwrap();
+        let message =
+            PseudoLocalizer::transform(fixture.ui.store.get(path).unwrap().as_str().unwrap(), rtl);
+        assert!(fixture.console.rows.pool.set_guarded(
+            &mut fixture.ui.store,
+            token,
+            path,
+            message.as_str().into()
+        ));
+        fixture.sync()?;
+        let HostedSurface {
+            tree, store, root, ..
+        } = fixture.ui;
+        assert_eq!(tree.root_direction(), rtl);
+        let tester = FretTester::new(tree, store, root, (640.0, 120.0));
+        let anomalies = tester.check_layout_anomalies();
+        assert!(anomalies.is_empty(), "{anomalies:?}");
+        Ok(())
+    }
+}

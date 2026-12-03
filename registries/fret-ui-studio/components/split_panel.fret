@@ -1,11 +1,14 @@
-style ".studio-split-panel" { width "100%"; height "100%"; min-width 0; min-height 0; }
-style ".studio-split-pane" { min-width 0; min-height 0; flex-direction column; }
-style ".studio-split-divider" { bg $border.default; flex-shrink 0; hit-slop 4; }
-style ".studio-split-divider.horizontal" { width 1; }
-style ".studio-split-divider.vertical" { height 1; }
-style ".studio-split-divider:hover" { bg $accent.primary; }
-style ".studio-split-divider:active" { bg $accent.active; }
-style ".studio-split-divider:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+layer "studio-components" {
+    style ".studio-split-panel" { width "100%"; height "100%"; min-width 0; min-height 0; }
+    style ".studio-split-pane" { min-width 0; min-height 0; flex-direction column; }
+    style ".studio-split-divider" { bg $border.default; flex-shrink 0; hit-slop 3.5; }
+    style ".studio-split-divider.horizontal" { width 1; }
+    style ".studio-split-divider.vertical" { height 1; }
+    // A step at the end holds the resting color until the divider has been hovered for 150ms.
+    style ".studio-split-divider:hover:not(:active, :disabled)" { bg $accent.primary; transition bg "150ms" steps 1 end; }
+    style ".studio-split-divider:active" { bg $accent.active; }
+    style ".studio-split-divider:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+}
 
 export template "SplitPanel" {
     param ratio 0.5

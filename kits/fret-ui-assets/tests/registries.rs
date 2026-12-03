@@ -42,6 +42,8 @@ mod app_live;
 mod component_behavior;
 #[path = "registries/selection.rs"]
 mod selection;
+#[path = "registries/studio_tokens.rs"]
+mod studio_tokens;
 #[path = "registries/style_scope.rs"]
 mod style_scope;
 #[path = "registries/visual_qa.rs"]
@@ -137,9 +139,6 @@ const TOKENS: [&str; 36] = [
 const EXTRA_TOKENS: &[&str] = &[
     "accent.brand",
     "alert.ink",
-    "axis.x",
-    "axis.y",
-    "axis.z",
     "border.disabled",
     "control.disabled-fill-mix",
     "control.height",
@@ -245,7 +244,7 @@ const APP_FILES: &[&str] = &[
     "toggle",
     "toolbar",
 ];
-const STUDIO_FILES: [&str; 18] = [
+const STUDIO_FILES: [&str; 20] = [
     "inspector_section",
     "property_row",
     "scrub_number",
@@ -264,6 +263,15 @@ const STUDIO_FILES: [&str; 18] = [
     "toggle_button",
     "color_picker_popover",
     "asset_picker_popover",
+    "canvas_editors",
+    "command_palette",
+];
+const STUDIO_WORKBENCH_FILES: [&str; 5] = [
+    "devtools",
+    "workbench_color_picker",
+    "workbench_inspector",
+    "workbench_outliner",
+    "workbench_preview",
 ];
 
 fn path(name: &str) -> PathBuf {
@@ -668,9 +676,9 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             .unwrap();
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [34, 34, 34], [21, 24, 30]),
-        ("light", [255, 255, 255], [232, 235, 240]),
-        ("dark", [34, 34, 34], [21, 24, 30]),
+        ("dark", [34, 34, 34], [26, 27, 29]),
+        ("light", [255, 255, 255], [220, 222, 226]),
+        ("dark", [34, 34, 34], [26, 27, 29]),
     ] {
         let _ = tester.store.set(scheme, text(color_scheme));
         tester.tree.set_focus(Some(project));
@@ -685,7 +693,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             color(studio_rgb)
         );
         assert_eq!(tester.tree.bounds(frame).unwrap().height, 32.0);
-        assert!((26.0..=28.0).contains(&tester.tree.bounds(studio_row).unwrap().height));
+        assert_eq!(tester.tree.bounds(studio_row).unwrap().height, 22.0);
         assert_eq!(tester.tree.focused(), Some(project));
         check_a11y_invariants(&tester.snapshot()).unwrap();
     }
@@ -772,7 +780,10 @@ fn is_hex_color(value: &str) -> bool {
 fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
     let token = |value: &str| {
         value.strip_prefix('$').is_some_and(|name| {
-            name.starts_with(group) && (TOKENS.contains(&name) || EXTRA_TOKENS.contains(&name))
+            name.starts_with(group)
+                && (TOKENS.contains(&name)
+                    || EXTRA_TOKENS.contains(&name)
+                    || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name))
         })
     };
     match value {
@@ -861,6 +872,7 @@ fn check_references<'a>(
                 assert!(
                     TOKENS.contains(&name)
                         || EXTRA_TOKENS.contains(&name)
+                        || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name)
                         || name.starts_with("icons::icon."),
                     "unknown visual token {name} at {:?}",
                     entry.span
@@ -904,7 +916,12 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
         ),
     ] {
         let mut pack = Pack::read(kind);
-        assert_eq!(pack.assets.len(), 2 + files.len() + themes.len());
+        let extras = if kind == "studio" {
+            STUDIO_WORKBENCH_FILES.len() + 1
+        } else {
+            0
+        };
+        assert_eq!(pack.assets.len(), 2 + files.len() + themes.len() + extras);
         let mut studio_tokens = None;
         for (file, (bytes, _)) in &pack.assets {
             let source = std::str::from_utf8(bytes).unwrap();
@@ -914,7 +931,15 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
             );
             let blueprint =
                 parse_blueprint(source).unwrap_or_else(|error| panic!("{kind}/{file}: {error}"));
-            if file.starts_with("themes/") {
+            if file == "themes/density.fret" {
+                assert_eq!(blueprint.declarations.len(), 2);
+                assert!(
+                    blueprint
+                        .declarations
+                        .iter()
+                        .all(|node| node.tag == "theme")
+                );
+            } else if file.starts_with("themes/") {
                 let [decl] = blueprint.declarations.as_slice() else {
                     panic!("one tokens block in {file}")
                 };
@@ -943,7 +968,11 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                     let expected = studio_tokens.get_or_insert_with(|| names.clone());
                     assert_eq!(&names, expected, "Studio palette keys differ in {file}");
                 }
-            } else {
+            } else if kind != "studio"
+                || !STUDIO_WORKBENCH_FILES
+                    .iter()
+                    .any(|name| file == &format!("components/{name}.fret"))
+            {
                 let mut used = BTreeSet::new();
                 let file_path = format!("registries/fret-ui-{kind}/{file}");
                 for node in &blueprint.declarations {
@@ -987,6 +1016,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                                 | "env.reduced-motion"
                                 | "env.reduced-transparency"
                         )
+                        || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&token)
                         || token.starts_with("icons::icon."),
                     "unknown token {token} in an expression"
                 );
@@ -3334,7 +3364,7 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     );
     for node in [reset, snap] {
         let bounds = tester.tree.bounds(node).unwrap();
-        assert_eq!([bounds.width, bounds.height], [28.0, 28.0]);
+        assert_eq!([bounds.width, bounds.height], [22.0, 22.0]);
     }
     tester.click(&Finder::Label("Reset camera"), true).unwrap();
     let output = tester.take_output();
@@ -3421,9 +3451,10 @@ fn studio_high_contrast_theme_matches_the_surface_preference_and_contrast_target
             "$text.secondary",
             "$text.muted",
             "$text.disabled",
-            "$axis.x",
-            "$axis.y",
-            "$axis.z",
+            "$axis.x.ink",
+            "$axis.y.ink",
+            "$axis.z.ink",
+            "$axis.w.ink",
         ] {
             assert!(contrast(text, surface) >= 7.0, "{text} over {surface}");
         }

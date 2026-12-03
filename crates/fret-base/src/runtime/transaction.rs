@@ -2,7 +2,7 @@ use fret_core::{
     ChangeSource, EditMode, EditPhase, NodeId, SeatId, TransactionId, UiAction, UiTree,
     input::CueTrigger,
 };
-use fret_data::{DataStore, PathOrigin, UiValue, patch::MountedBlueprint};
+use fret_data::{DataStore, PathId, PathOrigin, UiValue, patch::MountedBlueprint};
 
 use super::BaseRuntime;
 use crate::{
@@ -12,6 +12,16 @@ use crate::{
 };
 
 impl BaseRuntime {
+    fn transactional_path(&self, store: &DataStore, path: PathId) -> bool {
+        store.origin(path) == Some(PathOrigin::Host)
+            || self.transactional_row_source.is_some_and(|source| {
+                let path = store.vector_projection(path).map_or(path, |(base, _)| base);
+                store
+                    .row_projection(path)
+                    .is_some_and(|(list, ..)| list == source)
+            })
+    }
+
     pub(super) fn sync_port(
         &mut self,
         tree: &mut UiTree,
@@ -199,14 +209,17 @@ impl BaseRuntime {
         id: ControlId,
         relative: bool,
     ) {
-        let control = &mut self.controls[id];
-        let ValuePort::TwoWay { write, .. } = control.port else {
+        let ValuePort::TwoWay { write, .. } = self.controls[id].port else {
             return;
         };
+        if !self.transactional_path(store, write.path) {
+            return;
+        }
+        let control = &mut self.controls[id];
         let Some(draft) = &mut control.draft else {
             return;
         };
-        if !draft.host_begun && store.origin(write.path) == Some(PathOrigin::Host) {
+        if !draft.host_begun {
             draft.host_begun = true;
             let mode = if relative {
                 EditMode::RelativeDelta(0.0)
@@ -230,7 +243,10 @@ impl BaseRuntime {
         store: &mut DataStore,
         id: ControlId,
     ) -> Option<EditKey> {
-        let control = self.controls.get_mut(id)?;
+        let port = &self.controls.get(id)?.port;
+        let writes_locally = matches!(port, ValuePort::TwoWay { write, .. }
+            if port.writes_locally(store) && !self.transactional_path(store, write.path));
+        let control = &mut self.controls[id];
         let draft = control.draft.as_mut()?;
         if draft.phase != DraftPhase::Editing
             || control.port.is_secret(store)
@@ -252,7 +268,7 @@ impl BaseRuntime {
                 let revision = control.revision.wrapping_add(1);
                 self.accept(tree, store, key, value, revision, source);
             }
-            ValuePort::TwoWay { write, .. } if control.port.writes_locally(store) => {
+            ValuePort::TwoWay { write, .. } if writes_locally => {
                 if let Some(revision) = store.commit_local_value(write.path, value.clone()) {
                     self.accept_with_readback(tree, store, key, value, revision, source);
                 } else {

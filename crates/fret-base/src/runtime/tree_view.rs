@@ -582,6 +582,11 @@ impl TreeView {
             .map(|&index| &self.model.entries[index].row.key)
     }
 
+    /// Reads the logical row, including rows hidden by a collapsed branch or a filter.
+    pub fn row(&self, key: &str) -> Option<&TreeRow> {
+        Some(&self.model.get(key)?.row)
+    }
+
     pub fn row_info(&self, key: &str) -> Option<TreeRowInfo<'_>> {
         let entry = self.model.get(key)?;
         let visible = entry.visible?;
@@ -628,6 +633,13 @@ impl TreeView {
 
     pub fn row_node(&self, key: &str) -> Option<NodeId> {
         Some(self.rows.as_ref()?.live.get(key)?.item)
+    }
+
+    /// Returns each mounted row's key and semantic `item` node, in unspecified order.
+    pub fn mounted_rows(&self) -> impl Iterator<Item = (&RowKey, NodeId)> + '_ {
+        self.rows
+            .iter()
+            .flat_map(|rows| rows.live.iter().map(|(key, parts)| (key, parts.item)))
     }
 
     pub fn row_key(&self, part: NodeId) -> Option<&RowKey> {
@@ -1228,6 +1240,29 @@ impl BaseRuntime {
             self.refresh_tree_view(tree, store, id)?;
         }
         Ok(changed)
+    }
+
+    /// Enters the same inline editor as F2, for a row addressed by a host command.
+    pub fn rename_tree_row(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        id: ControlId,
+        key: &str,
+        seat: SeatId,
+    ) -> bool {
+        if !self.owns(tree, store) {
+            return false;
+        }
+        let Some(info) = self.tree_view(id).and_then(|view| view.row_info(key)) else {
+            return false;
+        };
+        if info.row.disabled {
+            return false;
+        }
+        self.set_tree_active(tree, store, id, seat, info.index);
+        self.begin_tree_rename(tree, store, surface, id, seat)
     }
 
     /// Updates the resident rows after layout, resize, scrolling, or an external value update.

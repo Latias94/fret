@@ -51,6 +51,7 @@ style ".studio-asset-type" {
     color $text.muted
     wrap #false
     text-overflow ellipsis
+    text-box-trim "cap-alphabetic"
 }
 style ".studio-asset-caption" {
     width "100%"
@@ -65,6 +66,7 @@ style ".studio-asset-caption" {
     color $text.primary
     wrap #false
     text-overflow ellipsis
+    text-box-trim "cap-alphabetic"
 }
 
 export template "AssetGrid" {
@@ -73,16 +75,28 @@ export template "AssetGrid" {
     param tile_height 64
     param view_height 144
     param sticky_headers #true
+    param virtual #false
+    param content_height 0
 
     box id=asset-browser part=asset-browser class=studio-asset-grid ...rest {
         box id=header part=header class=studio-panel-header {
             text id=title part=title class=studio-panel-title value="{label}"
             slot tools id=slot-tools
         }
-        data_grid id=grid part=grid class=studio-asset-viewport height="{view_height}" \
-            tile-width="{tile_width}" tile-height="{tile_height}" header-height=24 \
-            sticky-headers="{sticky_headers}" labelled-by="#title" {
-            slot default id=slot-default
+        if "{virtual}" id=virtual-assets {
+            scroll_view id=assets-scroll part=grid role=listbox aria-label="Project assets" scroll-axis=vertical \
+                width="100%" height="{view_height}" bg=$surface.track border-color=$border.focus overscroll-behavior=contain {
+                box id=assets-content width="100%" height="{content_height}" flex-shrink=0 {
+                    slot default id=slot-default
+                }
+            }
+        }
+        else {
+            data_grid id=grid part=grid class=studio-asset-viewport height="{view_height}" \
+                tile-width="{tile_width}" tile-height="{tile_height}" header-height=24 \
+                sticky-headers="{sticky_headers}" labelled-by="#title" {
+                slot default id=slot-default
+            }
         }
     }
 }

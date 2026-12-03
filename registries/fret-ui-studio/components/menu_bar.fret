@@ -1,24 +1,27 @@
 import "context_menu.fret"
 
-style ".studio-menu-bar" {
-    min-height $control.height
-    align-items center
-    flex-shrink 0
-    gap $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    bg $surface.elevated
-    border-bottom-width 1
-    border-color $border.subtle
-}
-style ".studio-menu-bar-label" {
-    font-family $font.ui
-    font-size $font.size-md
-    font-weight 500
-    line-height 20
-    color $text.primary
-    wrap #false
-    pointer-filter ignore-tree
+layer "studio-components" {
+    style ".studio-menu-bar" {
+        height $density.chrome
+        align-items center
+        flex-shrink 0
+        gap $space.xs
+        padding-start $space.sm
+        padding-end $space.sm
+        bg $surface.frame
+        border-bottom-width 1
+        border-color $border.subtle
+    }
+    style ".studio-menu-bar-label" {
+        font-family $font.ui
+        font-size $font.size-md
+        font-weight 500
+        color $text.primary
+        text-box-trim "cap-alphabetic"
+        wrap #false
+        pointer-filter ignore-tree
+    }
+    style ".studio-menu-bar-label:disabled" { color $text.disabled; }
 }
 
 export template "MenuBar" {

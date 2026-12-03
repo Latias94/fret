@@ -1275,13 +1275,17 @@ dependencies = [
  "clipboard-win",
  "fret-a11y",
  "fret-base",
+ "fret-canvas",
  "fret-core",
  "fret-cpu",
  "fret-data",
+ "fret-devtools",
  "fret-dock",
  "fret-grid",
+ "fret-inspector",
  "fret-render",
  "fret-table",
+ "fret-test",
  "fret-ui-assets",
  "fret-wgpu",
  "fret-widgets",
@@ -1343,6 +1347,18 @@ dependencies = [
  "fret-widgets",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fret-test"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "fret-widgets",
+ "thiserror 2.0.21",
+ "ttf-noto-sans",
 ]
 
 [[package]]

@@ -1,67 +1,73 @@
 import "property_row.fret"
 
-style ".studio-asset-picker-panel" {
-    width 288
-    flex-direction column
-    gap $space.sm
-    padding $space.sm
-    bg $surface.elevated
-    border-width 1
-    border-color $border.default
-    inset-shadow-offset-y 1
-    inset-shadow-color $rim.highlight
-    radius $radius.lg
-    shadow-color $shadow.overlay
-    shadow-blur 12
-    shadow-offset-y 5
+layer studio-asset-picker {
+    style ".studio-asset-picker-panel" {
+        width 288
+        flex-direction column
+        gap $space.sm
+        padding $space.sm
+        bg $surface.overlay
+        border-width 1
+        border-color $border.control
+        radius $radius.lg
+        shadow-color $shadow.overlay
+        shadow-blur 12
+        shadow-offset-y 5
+    }
+    style ".studio-asset-picker-search" {
+        width 0
+        flex-grow 1
+        height $density.input
+        padding-start $space.sm
+        padding-end $space.sm
+        bg $surface.input
+        border-width 1
+        border-color $border.control
+        radius $radius.sm
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        vertical-align center
+        color $text.primary
+    }
+    style ".studio-asset-picker-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+    style ".studio-asset-picker-clear" {
+        width 24
+        height $density.row
+        flex-shrink 0
+        align-items center
+        justify-content center
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        vertical-align center
+        color $text.secondary
+        radius $radius.sm
+    }
+    style ".studio-asset-picker-clear:hover" { bg $surface.hover; color $text.primary; }
+    style ".studio-asset-picker-clear:active" { bg $surface.pressed; }
+    style ".studio-asset-picker-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+    style ".studio-asset-picker-clear:disabled" { color $text.disabled; }
+    style ".studio-asset-picker-label" {
+        width 0
+        flex-grow 1
+        font-family $font.ui
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        vertical-align center
+        color $text.primary
+        wrap #false
+        text-overflow ellipsis
+    }
+    style ".studio-asset-picker-empty" {
+        padding $space.sm
+        font-family $font.ui
+        font-size $font.size-sm
+        color $text.secondary
+    }
+    style ".studio-asset-picker-row" { align-items center; padding-start $space.sm; padding-end $space.sm; }
+    style ".studio-asset-picker-row[part='selected-row']" { bg $accent.subtle; }
 }
-style ".studio-asset-picker-search" {
-    width 0
-    flex-grow 1
-    height 26
-    padding-start $space.sm
-    padding-end $space.sm
-    bg $surface.input
-    border-width 1
-    border-color $border.default
-    radius $radius.sm
-    font-family $font.ui
-    font-size $font.size-md
-    color $text.primary
-}
-style ".studio-asset-picker-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".studio-asset-picker-clear" {
-    width 24
-    height 24
-    flex-shrink 0
-    align-items center
-    justify-content center
-    font-family $font.ui
-    font-size $font.size-md
-    color $text.secondary
-    radius $radius.sm
-}
-style ".studio-asset-picker-clear:hover" { bg $surface.hover; color $text.primary; }
-style ".studio-asset-picker-clear:active" { bg $surface.pressed; }
-style ".studio-asset-picker-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".studio-asset-picker-clear:disabled" { color $text.disabled; }
-style ".studio-asset-picker-label" {
-    width 0
-    flex-grow 1
-    font-family $font.ui
-    font-size $font.size-md
-    color $text.primary
-    wrap #false
-    text-overflow ellipsis
-}
-style ".studio-asset-picker-empty" {
-    padding $space.sm
-    font-family $font.ui
-    font-size $font.size-sm
-    color $text.secondary
-}
-style ".studio-asset-picker-row" { align-items center; padding-start $space.sm; padding-end $space.sm; }
-style ".studio-asset-picker-row[part='selected-row']" { bg $accent.subtle; }
 
 export template AssetPickerPopover {
     param open

@@ -1142,6 +1142,7 @@ dependencies = [
  "bytemuck",
  "serde",
  "smallvec",
+ "swash",
 ]
 
 [[package]]

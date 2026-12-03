@@ -483,7 +483,14 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             .join("\n");
         let mut ui = mount(registry, theme, &body, store);
         settle(&mut ui);
-        let border = token(&ui, "$border.default");
+        let border = token(
+            &ui,
+            if registry == "studio" {
+                "$border.control"
+            } else {
+                "$border.default"
+            },
+        );
         let strong = token(&ui, "$border.strong");
         let focus = token(&ui, "$border.focus");
         let input = token(&ui, "$surface.input");
@@ -491,10 +498,11 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let base = token(&ui, "$surface.base");
         let high_contrast = theme == "high-contrast";
         let app = registry == "app";
-        let resting_minimum = match (high_contrast, app) {
-            (true, _) => 3.0,
-            (false, true) => 1.15,
-            (false, false) => 1.35,
+        let check_surrounding_contrast = registry == "studio" || high_contrast;
+        let resting_minimum = if check_surrounding_contrast {
+            3.0
+        } else {
+            1.15
         };
         assert!(
             linear_contrast(composite_over(border, input), input) >= resting_minimum,
@@ -540,7 +548,10 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             assert_eq!(fill, input, "{registry}/{theme}/{surface} control fill");
             assert_eq!(widths, BorderWidths::all(1.0));
             let paint = paint.unwrap();
-            assert_eq!(paint.border_color, border);
+            assert_eq!(
+                paint.border_color, border,
+                "{registry}/{theme}/{surface} resting border"
+            );
             let decoration = paint
                 .decoration
                 .and_then(|id| ui.draw_list().decoration(id));
@@ -567,7 +578,7 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                     }
                 }
             }
-            if high_contrast {
+            if check_surrounding_contrast {
                 assert!(
                     linear_contrast(composite_over(border, ground), ground) >= 3.0,
                     "{registry}/{theme}/{surface}"
@@ -597,7 +608,7 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                         composite_over(fill, pixels::linear(outside))
                     };
                     pixels::assert_color(edge, pixels::srgb(composite_over(border, under)));
-                    let reference = if high_contrast {
+                    let reference = if check_surrounding_contrast {
                         outside
                     } else {
                         pixels::srgb(input)
@@ -1756,7 +1767,14 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             if value.is_empty() {
                 continue;
             }
-            let cell = content(&ui, node);
+            let mut cell = content(&ui, node);
+            if ui.tree.key(node) == Some("property-label") {
+                // Cap trimming measures the line to the baseline. The label column
+                // supplies the vertical space for overshoot and descenders.
+                let column = content(&ui, ui.tree.parent(node).unwrap());
+                cell.y = column.y;
+                cell.height = column.height;
+            }
             assert!(contains_ink(panel, cell), "{theme}/{value}: cell {cell:?}");
             let marker = Color::from_srgb8((cells.len() + 1).try_into().unwrap(), 71, 237, 255);
             cells.push((node, value.clone(), cell, marker));

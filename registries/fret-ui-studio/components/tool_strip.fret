@@ -1,56 +1,59 @@
-style ".studio-tool-strip" {
-    width "100%"
-    height 32
-    flex-shrink 0
-    align-items center
-    gap $space.lg
-    padding-start $space.sm
-    padding-end $space.lg
-    border-bottom-width 1
-    border-color $border.subtle
-    bg $surface.elevated
+layer "studio-components" {
+    style ".studio-tool-strip" {
+        width "100%"
+        height $density.chrome
+        flex-shrink 0
+        align-items center
+        gap $space.lg
+        padding-start $space.sm
+        padding-end $space.lg
+        border-bottom-width 1
+        border-color $border.subtle
+        bg $surface.frame
+    }
+    style ".studio-tool-list" {
+        width 0
+        height "100%"
+        min-width 0
+        flex-grow 1
+        align-items center
+        gap $space.xs
+        padding-start $space.xs
+        padding-end $space.xs
+    }
+    style ".studio-tool-button" {
+        height $density.row
+        flex-shrink 0
+        align-items center
+        gap $space.sm
+        padding-start $space.md
+        padding-end $space.md
+        radius $radius.sm
+        border-width 1
+        border-color "{alpha($border.strong, 0)}"
+        cursor pointer
+        transition bg "80ms" ease-out
+        transition border-color "80ms" ease-out
+    }
+    style ".studio-tool-button:hover" { bg $surface.hover; border-color $border.strong; }
+    style ".studio-tool-button:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
+    style ".studio-tool-button:selected" { bg $accent.subtle; border-color $accent.primary; }
+    style ".studio-tool-button:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
+    style ".studio-tool-button:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
+    style ".studio-tool-button:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+    style ".studio-tool-button:disabled" { bg $surface.frame; border-color "{alpha($border.strong, 0)}"; cursor auto; }
+    style ".studio-tool-button:selected:disabled" { bg $surface.panel; border-color $border.default; }
+    style ".studio-tool-label" {
+        font-family $font.ui
+        font-size $font.size-sm
+        font-weight 500
+        text-box-trim "cap-alphabetic"
+        wrap #false
+    }
+    style ".studio-tool-ink" { color $text.secondary; }
+    style ".studio-tool-ink.studio-tool-current" { color $text.primary; }
+    style ".studio-tool-ink:disabled" { color $text.disabled; }
 }
-style ".studio-tool-list" {
-    width 0
-    height "100%"
-    min-width 0
-    flex-grow 1
-    align-items center
-    gap $space.xs
-    padding-start $space.xs
-    padding-end $space.xs
-}
-style ".studio-tool-button" {
-    height 24
-    flex-shrink 0
-    align-items center
-    gap $space.sm
-    padding-start $space.md
-    padding-end $space.md
-    radius $radius.sm
-    border-width 1
-    border-color "{alpha($border.strong, 0)}"
-    cursor pointer
-    transition bg "80ms" ease-out
-    transition border-color "80ms" ease-out
-}
-style ".studio-tool-button:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-tool-button:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
-style ".studio-tool-button:selected" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-tool-button:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
-style ".studio-tool-button:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
-style ".studio-tool-button:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-style ".studio-tool-button:disabled" { bg $surface.elevated; border-color "{alpha($border.strong, 0)}"; cursor auto; }
-style ".studio-tool-button:selected:disabled" { bg $surface.raised; border-color $border.default; }
-style ".studio-tool-label" {
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    wrap #false
-}
-style ".studio-tool-ink" { color $text.secondary; }
-style ".studio-tool-ink.studio-tool-current" { color $text.primary; }
-style ".studio-tool-ink:disabled" { color $text.disabled; }
 
 export template "ToolStrip" {
     param label "Viewport tools"
@@ -64,7 +67,7 @@ export template "ToolStrip" {
                 button id=activate part=tool class=studio-tool-button aria-label="{tool.label}" \
                     selected="{tool.id == active_key}" disabled="{tool.disabled == true}" on-click="{on_activate}" arg="{tool.id}" {
                     if "{tool.icon != null}" id=has-icon {
-                        icon id=tool-icon path="{tool.icon}" width=16 height=16 class=studio-tool-ink \
+                        icon id=tool-icon path="{tool.icon}" width=16 height=16 flex-shrink=0 class=studio-tool-ink \
                             class:studio-tool-current="{tool.id == active_key}" pointer-filter=ignore-tree
                     }
                     text id=label part=label class="studio-tool-label studio-tool-ink" value="{tool.label}" \

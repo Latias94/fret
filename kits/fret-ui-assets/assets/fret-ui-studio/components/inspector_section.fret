@@ -1,53 +1,57 @@
 import "@fret-ui/icons/index.fret" as=icons
 
-style ".studio-inspector-section" {
-    width "100%"
-    flex-direction "column"
-    bg $surface.raised
+layer "studio-components" {
+    style ".studio-inspector-section" {
+        width "100%"
+        flex-direction "column"
+        bg $surface.panel
+    }
+    export style ".studio-panel-header" {
+        height $density.section
+        flex-shrink 0
+        align-items center
+        gap $space.lg
+        padding-start $space.lg
+        padding-end $space.lg
+        border-bottom-width 1
+        border-color $border.default
+        bg $surface.section
+    }
+    export style ".studio-panel-title" {
+        width 0
+        min-width 0
+        flex-grow 1
+        font-family $font.ui
+        font-size $font.size-md
+        font-weight 600
+        color $text.primary
+        text-box-trim "cap-alphabetic"
+        wrap #false
+        text-overflow ellipsis
+    }
+    style ".studio-inspector-disclosure" {
+        width 0
+        min-width 0
+        height "100%"
+        flex-grow 1
+        align-items center
+        gap $space.sm
+        radius $radius.sm
+        cursor pointer
+        transition bg "80ms" ease-out
+    }
+    style ".studio-inspector-disclosure:hover" { bg $surface.hover; }
+    style ".studio-inspector-disclosure:active" { bg $surface.pressed; transition bg "0ms" linear; }
+    style ".studio-inspector-disclosure:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+    style ".studio-inspector-disclosure:disabled" { bg $surface.section; cursor auto; }
+    style ".studio-inspector-chevron" {
+        color $text.secondary
+        // A 50ms undamped period settles the full quarter-turn in about 120ms.
+        transition rotation "120ms" spring 0.05 1
+    }
+    style ".studio-inspector-chevron:disabled" { color $text.disabled; }
+    style ".studio-inspector-label:disabled" { color $text.disabled; }
 }
-export style ".studio-panel-header" {
-    height $control.height
-    flex-shrink 0
-    align-items center
-    gap $space.lg
-    padding-start $space.lg
-    padding-end $space.lg
-    border-bottom-width 1
-    border-color $border.subtle
-    bg $surface.elevated
-}
-export style ".studio-panel-title" {
-    width 0
-    flex-grow 1
-    font-family $font.ui
-    font-size $font.size-md
-    font-weight 600
-    line-height 20
-    color $text.primary
-    wrap #false
-    text-overflow ellipsis
-}
-style ".studio-inspector-disclosure" {
-    width 0
-    height "100%"
-    flex-grow 1
-    align-items center
-    gap $space.sm
-    radius $radius.sm
-    cursor pointer
-    transition bg "80ms" ease-out
-}
-style ".studio-inspector-disclosure:hover" { bg $surface.hover; }
-style ".studio-inspector-disclosure:active" { bg $surface.pressed; }
-style ".studio-inspector-disclosure:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-style ".studio-inspector-disclosure:disabled" { bg $surface.elevated; cursor auto; }
-style ".studio-inspector-chevron" {
-    color $text.secondary
-    // A 50ms undamped period settles the full quarter-turn in about 120ms.
-    transition rotation "120ms" spring 0.05 1
-}
-style ".studio-inspector-chevron:disabled" { color $text.disabled; }
-style ".studio-inspector-label:disabled" { color $text.disabled; }
 
 template "StudioInspectorDisclosure" {
     param label

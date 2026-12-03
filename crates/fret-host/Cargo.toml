@@ -29,6 +29,7 @@ vello = ["fret-wgpu/vello"]
 [[example]]
 name = "editor"
 required-features = ["devtools"]
+test = true
 
 [[example]]
 name = "live_hud"
@@ -88,8 +89,12 @@ accesskit_consumer = "0.39.2"
 allocation-counter = "0.8"
 bytemuck = { workspace = true }
 fret-base = { workspace = true }
+fret-canvas = { workspace = true }
+fret-devtools = { path = "../fret-devtools" }
 fret-grid = { path = "../../kits/fret-grid" }
+fret-inspector = { path = "../fret-inspector" }
 fret-table = { path = "../../kits/fret-table" }
+fret-test = { path = "../../kits/fret-test", features = ["widgets"] }
 fret-ui-assets = { path = "../../kits/fret-ui-assets" }
 png = { workspace = true }
 tempfile = "3"

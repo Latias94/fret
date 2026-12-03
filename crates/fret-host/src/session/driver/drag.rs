@@ -10,7 +10,7 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::super::{HostApp, HostSession, HostedSurface, LockOwner, Surfaces};
+use super::super::{HostApp, HostSession, HostedSurface, LockOwner, NativeDockPreview, Surfaces};
 use super::super::{key::input_modifiers, window::native_drop_target};
 use super::Driver;
 use crate::dock::{
@@ -33,6 +33,7 @@ records! {
     pub(in crate::session) struct MouseDrag {
         pub(super) active: Option<ActiveDrag>, pub(super) released: bool,
         docking: HashMap<PresentationTicket, (DragSession, DropReceipt)>,
+        preview_destination: Option<(HostWindowId, SurfaceId)>,
     }
 }
 
@@ -67,8 +68,14 @@ impl FloatingDropHit {
         })
     }
 
-    fn hover(&self, dock: &mut Dockspace) {
-        dock.hover_drag(self.point, self.viewport, self.clearance);
+    fn hover(&self, dock: &mut Dockspace) -> Option<NativeDockPreview> {
+        let ghost = dock.hover_drag(self.point, self.viewport, self.clearance)?;
+        Some(NativeDockPreview {
+            container: self.viewport.container,
+            pane: self.viewport.pane,
+            target: ghost.target?,
+            bounds: ghost.bounds?,
+        })
     }
 }
 
@@ -411,11 +418,15 @@ impl<A: HostApp> Driver<A> {
         }) = self.session.drag.active
         {
             let hit = native_drop_target(&self.session, source);
-            if let Some(hit) = self.floating_drop_hit(source, hit) {
-                hit.hover(&mut self.session.dock);
+            let preview = if let Some(hit) = self.floating_drop_hit(source, hit) {
+                hit.hover(&mut self.session.dock)
+                    .zip(hit.active)
+                    .map(|(preview, active)| ((hit.viewport.window, active), preview))
             } else {
                 self.session.dock.clear_drag_hover();
-            }
+                None
+            };
+            self.session.update_dock_preview(preview);
         }
     }
 
@@ -496,6 +507,7 @@ impl<A: HostApp> Driver<A> {
         let ticket =
             host.drag
                 .stage_floating_drop(&mut host.dock, &mut host.surfaces, source, surface, hit);
+        host.update_dock_preview(None);
         host.passthrough(source, false);
         if let Some(ticket) = ticket {
             let window = host.windows.get_mut(&id).expect("validated drop window");
@@ -611,6 +623,36 @@ pub(super) const MOUSE_CANCEL: InputEvent = InputEvent::PointerCancel {
 };
 
 impl HostSession {
+    fn update_dock_preview(
+        &mut self,
+        preview: Option<((HostWindowId, SurfaceId), NativeDockPreview)>,
+    ) {
+        let destination = preview.map(|(destination, _)| destination);
+        let previous = std::mem::replace(&mut self.drag.preview_destination, destination);
+        if let Some(previous) = previous.filter(|&previous| Some(previous) != destination) {
+            self.set_dock_preview(previous, None);
+        }
+        if let Some((destination, preview)) = preview {
+            self.set_dock_preview(destination, Some(preview));
+        }
+    }
+
+    fn set_dock_preview(
+        &mut self,
+        (window, surface): (HostWindowId, SurfaceId),
+        preview: Option<NativeDockPreview>,
+    ) {
+        if let Some((ui, _)) = self.surfaces.get_mut(&surface)
+            && ui.native_dock_preview != preview
+        {
+            ui.native_dock_preview = preview;
+            ui.tree.mark_dirty(ui.root, fret_core::DirtyFlags::PAINT);
+            if let Some(window) = self.windows.get(&window) {
+                window.window.request_redraw();
+            }
+        }
+    }
+
     fn single_window_transfer_hit(
         &self,
         id: HostWindowId,
@@ -638,6 +680,12 @@ impl HostSession {
         }
 
         pub(in crate::session) fn clear_drag(&mut self, event_loop: &ActiveEventLoop, window: Option<HostWindowId>) -> Option<(HostWindowId, InputResponse)> {
+            if let Some((destination, _)) = self.drag.preview_destination
+                && Some(destination) == window
+            {
+                self.dock.clear_drag_hover();
+                self.update_dock_preview(None);
+            }
             let drag = self.drag.take(window)?;
             self.cancel_active_drag(event_loop, drag)
         }
@@ -649,6 +697,7 @@ impl HostSession {
             event_loop.listen_device_events(DeviceEvents::WhenFocused);
             if matches!(drag.state, Drag::Floating(_)) {
                 self.dock.cancel_drag();
+                self.update_dock_preview(None);
                 self.passthrough(id, false);
             }
             let response = drag.cancel(&mut self.surfaces);

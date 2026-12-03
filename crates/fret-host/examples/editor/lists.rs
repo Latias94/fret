@@ -1,525 +1,665 @@
-use std::{collections::BTreeMap, iter::successors, ops::Range, sync::Arc};
+use std::{collections::HashMap, iter::successors, sync::Arc, time::Duration};
 
-use fret_core::layout::{EdgeInsets, Length, Position};
-use fret_core::text::TextStyle;
-use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PathId, UiTree, UiValue};
-use fret_data::patch::MountedBlueprint;
-use fret_host::session::HostedSurface;
-use fret_render::Color;
-use fret_widgets::virtual_list::{
-    BandInsert, NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
+use fret_base::{
+    BaseRuntime, ControlId, ControlInputSnapshot, TreeRow, TreeView, TreeViewSkin,
 };
+use fret_core::{
+    InputEvent, InputResponse, KeyCode, Modifiers, NodeId, NodeKind, PointerButton, PseudoState,
+    SeatId, UiAction, UiTree,
+    behaviors::{RowKey, SelectionMode, SelectionModel, SelectionOp},
+    input::DragKindId,
+    layout::{LayoutDirection, Length},
+    paint::{PaintOverlay, PaintOverlayContext},
+    semantics::{ControlSemantics, SemanticActionRequest, SemanticsActions, SemanticsRole},
+    text::{FontWeight, RichText, TextSpan},
+};
+use fret_data::{
+    DataStore, PathId, UiValue,
+    patch::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint},
+};
+use fret_host::session::HostedSurface;
+use fret_render::{Color, DrawList, Rect};
+use fret_widgets::primitives::{TreeDrop, TreeModel, TreeReparent, TreeRow as DocumentRow};
 
 use super::model::{GROUP_SIZE, SceneObject};
-use super::{Result, set_label, token_color};
+use super::{Result, token_color};
 
-pub(super) const NODES_PER_TREE_ROW: usize = 4;
-const LOG_ROW: f64 = 23.0;
-pub(super) const LOG_COUNT: usize = 100_000;
-
-pub(super) struct VirtualRows {
-    pub panel: NodeId,
-    pub axis: VirtualAxis,
-    pub pool: NodePool<usize>,
-    pub offset: f64,
-    pub height: f64,
-    pub window: Range<usize>,
-}
-
-impl VirtualRows {
-    fn new(panel: NodeId, axis: VirtualAxis) -> Self {
-        Self {
-            panel,
-            axis,
-            pool: NodePool::default(),
-            offset: 0.0,
-            height: 0.0,
-            window: 0..0,
-        }
-    }
-
-    pub fn limit(&self) -> f64 {
-        (self.axis.total_size() - self.height).max(0.0)
-    }
-
-    fn input(&mut self, tree: &UiTree, event: Option<&InputEvent>, response: &mut InputResponse) {
-        if let (Some([_, dy]), Some(target)) =
-            (event.and_then(InputEvent::scroll_delta), response.target)
-            && dy != 0.0
-            && successors(Some(target), |&node| tree.parent(node)).any(|node| node == self.panel)
-        {
-            self.offset = (self.offset + f64::from(dy)).clamp(0.0, self.limit());
-            response.consumed = true;
-        }
-    }
-
-    fn sync(
-        &mut self,
-        ui: &mut HostedSurface,
-        anchor: ScrollAnchor,
-        overscan: usize,
-        mut bind: impl FnMut(&mut UiTree, NodeId, usize),
-    ) {
-        let height = ui
-            .tree
-            .bounds(self.panel)
-            .map_or(0.0, |rect| f64::from(rect.height));
-        let follow = anchor == ScrollAnchor::End && self.offset >= self.limit();
-        self.height = height;
-        if follow {
-            self.offset = self.limit();
-        }
-        let scroll = self.axis.begin_frame(self.offset, self.height, anchor);
-        let plan = self.axis.plan(&scroll, overscan, &[], &[]);
-        self.offset = plan.scroll_offset;
-
-        if self.window != plan.window {
-            let panel = self.panel;
-            self.pool
-                .reconcile(&mut ui.tree, plan.window.clone(), |tree, change| {
-                    let (node, key) = match change {
-                        PoolChange::Bind { node, key, .. } => (node, Some(*key)),
-                        PoolChange::Remove { node, .. } => (node, None),
-                    };
-                    if let Some(key) = key {
-                        tree.append_child(panel, node).expect("virtual row parent");
-                        bind(tree, node, key);
-                    }
-                });
-            self.window = plan.window;
-        }
-
-        for key in self.window.clone() {
-            let node = self.pool.get(&key).expect("planned row");
-            let start = self.axis.prefix(key);
-            let top = Length::Px((start - self.offset) as f32);
-            let height = Length::Px((self.axis.prefix(key + 1) - start) as f32);
-            let style = ui.tree.style(node).expect("pooled row style");
-            if style.inset.top != top || style.height != height {
-                let style = style.clone().with(|style| {
-                    style.position = Position::Absolute;
-                    style.width = Length::Percent(100.0);
-                    style.height = height;
-                    style.inset = EdgeInsets {
-                        top,
-                        start: Length::Px(0.0),
-                        ..EdgeInsets::default()
-                    };
-                });
-                ui.tree
-                    .node_mut(node)
-                    .and_then(|mut node| node.set_style(style))
-                    .expect("pooled row layout");
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RowColors {
-    text: Color,
-    warning: Color,
-    error: Color,
-    success: Color,
-}
-
-impl RowColors {
-    fn new(ui: &HostedSurface, mount: &MountedBlueprint) -> Result<Self> {
-        let color = |name| token_color(&ui.store, mount, name);
-        Ok(Self {
-            text: color("$text.primary")?,
-            warning: color("$status.warning")?,
-            error: color("$status.danger")?,
-            success: color("$status.success")?,
-        })
-    }
-}
+const ROW_CAPACITY: usize = 160;
+const INDENT: f32 = 12.0;
+const TREE_DRAG: DragKindId = DragKindId(1_179_796_820);
+const PARENTS: [Option<usize>; GROUP_SIZE] = [
+    None,
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(2),
+    Some(1),
+    Some(5),
+    Some(5),
+    Some(0),
+    Some(8),
+];
 
 pub(super) struct Hierarchy {
+    pub mount: MountedBlueprint,
     pub outline: NodeId,
     pub panel: NodeId,
-    content: NodeId,
-    fixed_nodes: usize,
+    sticky: NodeId,
+    query: PathId,
+    control: ControlId,
+    base: BaseRuntime,
+    model: TreeModel,
+    selection: SelectionModel<RowKey>,
+    layers: HashMap<RowKey, u8>,
+    locks: std::collections::HashSet<RowKey>,
+    input: Option<ControlInputSnapshot>,
+    pending_selection: Option<(RowKey, SelectionOp)>,
+    tick: u64,
+    view_geometry: Option<(Option<Rect>, [f32; 2])>,
+    pub paint: GuidePaint,
 }
 
 impl Hierarchy {
-    pub fn model_rows(objects: &[SceneObject]) -> UiValue {
-        const PARENTS: [Option<usize>; GROUP_SIZE] = [
-            None,
-            Some(0),
-            Some(1),
-            Some(2),
-            Some(2),
-            Some(1),
-            Some(5),
-            Some(5),
-            Some(0),
-            Some(8),
-        ];
-        UiValue::List(
-            objects
-                .iter()
-                .map(|object| {
-                    let slot = object.id % GROUP_SIZE;
-                    let start = object.id - slot;
-                    let parent = PARENTS[slot]
-                        .map(|parent| (start + parent).to_string().as_str().into())
-                        .unwrap_or_default();
-                    UiValue::Object(Arc::new(BTreeMap::from([
-                        ("id".into(), object.id.to_string().as_str().into()),
-                        ("label".into(), object.name.as_str().into()),
-                        ("parent".into(), parent),
-                        (
-                            "expanded".into(),
-                            UiValue::Bool(PARENTS.contains(&Some(slot))),
-                        ),
-                    ])))
-                })
-                .collect(),
-        )
-    }
-
-    pub fn new(
-        ui: &HostedSurface,
-        outline: NodeId,
-        panel: NodeId,
-        fixed_nodes: usize,
+    pub fn mount(
+        ui: &mut HostedSurface,
+        parent: NodeId,
+        module: Arc<CompiledModule>,
+        objects: &[SceneObject],
     ) -> Result<Self> {
-        let first = ui
-            .widgets
-            .tree_row(outline, "0")
-            .ok_or("initial outliner row")?;
-        let content = ui.tree.parent(first).ok_or("virtual outliner content")?;
-        Ok(Self {
+        let query = ui.store.path("editor.outliner_query");
+        let _ = ui.store.set(query, "".into());
+        let mut mount = module.mount(
+            &mut ui.tree,
+            &mut ui.store,
+            "EditorOutliner",
+            MountOptions {
+                environment: EnvironmentScope::Shared(ui.root),
+                track_changes: true,
+                ..MountOptions::default()
+            },
+        )?;
+        ui.tree.node_mut(mount.root())?.edit_style(|style| {
+            style.width = Length::Percent(100.0);
+            style.height = Length::Percent(100.0);
+            style.min_width = Length::Px(0.0);
+            style.min_height = Length::Px(0.0);
+        })?;
+        let find = |key| {
+            ui.tree
+                .find_by_key(mount.root(), key)
+                .ok_or("Outliner skin part missing")
+        };
+        let (outline, panel, sticky) = (find("outline")?, find("rows")?, find("outline-sticky")?);
+        ui.tree.append_child(parent, mount.root())?;
+        let mut base = BaseRuntime::default();
+        base.attach(&mut ui.tree, &mut ui.store, &mut mount)?;
+        let control = base.control(outline).ok_or("Outliner controller missing")?;
+        base.set_tree_view_skin(
+            &mut ui.tree,
+            &mut ui.store,
+            &mount,
+            control,
+            TreeViewSkin::new(module, "studio::WorkbenchOutlinerRow", ROW_CAPACITY)
+                .with_overscan(2)
+                .with_drag_kind(TREE_DRAG),
+        )?;
+        let model = TreeModel::new(objects.iter().map(|object| {
+            let slot = object.id % GROUP_SIZE;
+            let mut row = DocumentRow::new(object.id.to_string(), object.name.as_str());
+            row.parent = PARENTS[slot].map(|parent| (object.id - slot + parent).to_string().into());
+            row.expanded = PARENTS.contains(&Some(slot));
+            row.accepts_children = true;
+            row
+        }))?;
+        let mut selection = SelectionModel::new(SelectionMode::Multiple);
+        selection.select("0".into(), &[], SelectionOp::Replace);
+        let mut hierarchy = Self {
+            mount,
             outline,
             panel,
-            content,
-            fixed_nodes,
-        })
+            sticky,
+            query,
+            control,
+            base,
+            model,
+            selection,
+            layers: HashMap::new(),
+            locks: Default::default(),
+            input: None,
+            pending_selection: None,
+            tick: 0,
+            view_geometry: None,
+            paint: GuidePaint::default(),
+        };
+        ui.tree.set_control_hidden(sticky, true);
+        hierarchy.replace_rows(&mut ui.tree, &mut ui.store)?;
+        Ok(hierarchy)
     }
 
-    pub fn row(&self, ui: &HostedSurface, id: usize) -> Option<NodeId> {
-        ui.widgets.tree_row(self.outline, &id.to_string())
+    pub fn view(&self) -> &TreeView {
+        self.base.tree_view(self.control).expect("mounted Outliner")
     }
 
-    pub fn resident<'a>(&self, ui: &'a HostedSurface) -> &'a [NodeId] {
-        ui.tree.children(self.content)
+    #[cfg(test)]
+    pub fn row(&self, key: usize) -> Option<NodeId> {
+        self.view().row_node(&key.to_string())
     }
 
-    pub fn node_budget(&self, ui: &HostedSurface) -> usize {
-        self.fixed_nodes + self.resident(ui).len() * NODES_PER_TREE_ROW
+    fn replace_rows(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
+        let mut rows = Vec::new();
+        let mut pending: Vec<_> = self
+            .model
+            .children(None)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .collect();
+        while let Some(key) = pending.pop() {
+            let row = self.model.row(key).expect("linked scene row");
+            rows.push(TreeRow {
+                key: key.clone(),
+                label: row.label.clone(),
+                parent: row.parent.clone(),
+                expanded: self
+                    .view()
+                    .row(key)
+                    .map_or(row.expanded, |previous| previous.expanded),
+                disabled: false,
+            });
+            pending.extend(
+                self.model
+                    .children(Some(key))
+                    .unwrap_or_default()
+                    .iter()
+                    .rev(),
+            );
+        }
+        self.base
+            .set_tree_view_rows(tree, store, self.control, rows)?;
+        self.view_geometry = None;
+        Ok(())
     }
-}
 
-pub(super) struct Console {
-    pub rows: VirtualRows,
-    pub count: usize,
-    pub variable: bool,
-    colors: RowColors,
-    filter_paths: [PathId; 5],
-    filter: LogFilter,
-    indices: Option<Vec<usize>>,
-}
+    pub fn flush(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> std::result::Result<(), fret_data::BlueprintError> {
+        self.base.flush(tree, store, &mut self.mount)
+    }
 
-#[derive(PartialEq, Eq)]
-struct LogFilter {
-    query: String,
-    levels: [bool; 4],
-}
+    pub fn prepare(
+        &mut self,
+        ui: &mut HostedSurface,
+        objects: &[SceneObject],
+        elapsed: Duration,
+    ) -> Result<()> {
+        self.tick += 1;
+        self.base
+            .advance(&mut ui.tree, &mut ui.store, self.tick, elapsed);
+        self.sync(ui, objects)
+    }
 
-impl Default for LogFilter {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            levels: [true; 4],
+    pub fn sync(&mut self, ui: &mut HostedSurface, objects: &[SceneObject]) -> Result<()> {
+        let geometry = (
+            ui.tree.scroll_viewport_rect(self.panel),
+            ui.tree.scroll_offset(self.panel),
+        );
+        if self.view_geometry != Some(geometry) {
+            self.base
+                .refresh_tree_view(&mut ui.tree, &mut ui.store, self.control)?;
+            self.view_geometry = Some(geometry);
+        }
+        self.project(&mut ui.tree, &ui.store, objects)
+    }
+
+    pub fn before_input(&mut self, ui: &mut HostedSurface, event: &InputEvent) {
+        self.input = Some(self.base.capture_input(&ui.tree, event));
+        self.pending_selection = None;
+        if let InputEvent::PointerDown {
+            button: PointerButton::Primary,
+            point,
+            ..
+        } = *event
+            && let Some(hit) = ui.tree.hit_test(ui.root, point)
+            && let Some(key) = self.main_row_key(&ui.tree, hit).cloned()
+        {
+            self.pending_selection = Some((key, selection_op(ui.tree.input_modifiers())));
         }
     }
-}
 
-impl Console {
-    pub fn new(ui: &HostedSurface, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
-        let mut rows = VirtualRows::new(panel, log_axis(0..LOG_COUNT, true));
-        rows.offset = rows.limit();
-        let instance = ui
-            .tree
-            .find_by_key(ui.root, "search")
-            .and_then(|node| mount.instance(node))
-            .ok_or("LogConsole stateful instance")?;
-        let filter_path = |name| {
-            mount
-                .local_path_for("LogConsole", instance, name)
-                .ok_or("LogConsole filter binding")
-        };
-        Ok(Self {
-            rows,
-            count: LOG_COUNT,
-            variable: true,
-            colors: RowColors::new(ui, mount)?,
-            filter_paths: [
-                filter_path("search")?,
-                filter_path("info")?,
-                filter_path("warning")?,
-                filter_path("error")?,
-                filter_path("success")?,
-            ],
-            filter: LogFilter::default(),
-            indices: None,
-        })
-    }
-
+    /// Lets base controls see the native dispatch result, including focus and IME changes.
     pub fn input(
         &mut self,
-        ui: &HostedSurface,
-        event: Option<&InputEvent>,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
         response: &mut InputResponse,
-    ) {
-        self.rows.input(&ui.tree, event, response);
-    }
-
-    pub fn latest(&mut self) {
-        self.rows.offset = self.rows.limit();
-    }
-
-    pub fn append(&mut self, ui: &mut HostedSurface) {
-        let index = self.count;
-        self.count += 1;
-        if self.matches_filter(index) {
-            if let Some(indices) = &mut self.indices {
-                indices.push(index);
+    ) -> Option<Vec<usize>> {
+        let state = self.input.take()?;
+        let previous = self.active_key(&ui.tree).cloned();
+        if !matches!((event, response.target), (InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. }, Some(target)) if accessory(&ui.tree, target))
+        {
+            self.base.route_input(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event,
+                state,
+                response,
+            );
+        }
+        let modifiers = ui.tree.input_modifiers();
+        let selection = match event {
+            InputEvent::PointerDown { .. } => self.pending_selection.take(),
+            InputEvent::KeyDown { stroke, .. } if ui.tree.focused() == Some(self.outline) => {
+                let current = self.active_key(&ui.tree)?;
+                match stroke.key {
+                    KeyCode::Home | KeyCode::End | KeyCode::Arrow(_)
+                        if Some(current) != previous.as_ref() =>
+                    {
+                        Some((current.clone(), selection_op(modifiers)))
+                    }
+                    KeyCode::Enter | KeyCode::Space
+                        if ui.tree.input_activation() == Some(self.outline) =>
+                    {
+                        Some((current.clone(), selection_op(modifiers)))
+                    }
+                    KeyCode::Delete if !modifiers.shortcut() && !self.selection.is_empty() => {
+                        let action = ui.store.action_interner_mut().intern("editor.delete");
+                        ui.tree.emit_action(UiAction::Trigger {
+                            source: self.outline,
+                            action,
+                            payload: Some(UiValue::List(
+                                self.selection
+                                    .iter()
+                                    .map(|key| key.as_str().into())
+                                    .collect(),
+                            )),
+                            source_kind: fret_core::ChangeSource::Keyboard,
+                            seat: event.seat(),
+                            surface: ui.surface_origin(),
+                            tx: fret_core::TransactionId::allocate(),
+                            point: None,
+                            command_context: None,
+                        });
+                        response.consumed = true;
+                        None
+                    }
+                    _ => None,
+                }
             }
-            self.append_row(index);
-        }
-        self.update_count(ui);
-    }
-
-    fn append_row(&mut self, index: usize) {
-        let rows = &mut self.rows;
-        let frame = rows
-            .axis
-            .begin_frame(rows.offset, rows.height, ScrollAnchor::End);
-        let sizes = [log_height(index)];
-        rows.axis
-            .append(if self.variable {
-                BandInsert::Variable(&sizes)
-            } else {
-                BandInsert::Uniform(1)
-            })
-            .expect("log append");
-        rows.offset = rows.axis.plan(&frame, 0, &[], &[]).scroll_offset;
-    }
-
-    fn update_count(&self, ui: &mut HostedSurface) {
-        let count = self.indices.as_ref().map_or(self.count, Vec::len);
-        set_label(
-            &mut ui.store,
-            "editor.log_count",
-            format!("{count} entries"),
-        );
-    }
-
-    pub fn clear(&mut self, ui: &mut HostedSurface) {
-        self.count = 0;
-        self.rebuild_filter(ui);
-    }
-
-    fn matches_filter(&self, index: usize) -> bool {
-        let (level, _, search) = log_entry(index);
-        self.filter.levels[level] && search.contains(&self.filter.query)
-    }
-
-    fn rebuild_filter(&mut self, ui: &mut HostedSurface) {
-        let rows = &mut self.rows;
-        rows.pool.reconcile(&mut ui.tree, [], |_, _| {});
-        rows.window = 0..0;
-        self.indices = (self.filter != LogFilter::default()).then(|| {
-            (0..self.count)
-                .filter(|&index| self.matches_filter(index))
-                .collect()
-        });
-        self.rows.axis = self.axis();
-        self.latest();
-        self.update_count(ui);
-    }
-
-    fn axis(&self) -> VirtualAxis {
-        if let Some(indices) = &self.indices {
-            log_axis(indices.iter().copied(), self.variable)
-        } else {
-            log_axis(0..self.count, self.variable)
-        }
-    }
-
-    pub fn toggle_mode(&mut self, ui: &mut HostedSurface) {
-        self.variable = !self.variable;
-        let axis = self.axis();
-        let rows = &mut self.rows;
-        let follow = rows.offset >= rows.limit();
-        let key = rows.axis.lookup(rows.offset);
-        let within = rows.offset - rows.axis.prefix(key);
-        rows.axis = axis;
-        rows.offset = if follow {
-            rows.limit()
-        } else {
-            let start = rows.axis.prefix(key);
-            let band = rows.axis.prefix(key + 1) - start;
-            (start + within.min((band - 1.0).max(0.0))).min(rows.limit())
+            _ => None,
         };
-        for key in rows.window.clone() {
-            let node = rows.pool.get(&key).expect("mounted log row");
-            let index = self.indices.as_ref().map_or(key, |indices| indices[key]);
-            log_label(&mut ui.tree, node, index, self.variable, self.colors);
-        }
-        set_label(
-            &mut ui.store,
-            "editor.row_mode",
-            if self.variable {
-                "Uniform rows"
-            } else {
-                "Variable rows"
-            },
-        );
+        selection.map(|(key, op)| self.select(key, op))
     }
 
-    pub fn sync(&mut self, ui: &mut HostedSurface) {
-        let [search, info, warning, error, success] = self.filter_paths;
-        let filter = LogFilter {
-            query: ui
+    fn select(&mut self, key: RowKey, op: SelectionOp) -> Vec<usize> {
+        let range = if op == SelectionOp::Extend {
+            self.selection.anchor().and_then(|anchor| {
+                let (a, b) = (
+                    self.view().row_info(anchor)?.index,
+                    self.view().row_info(&key)?.index,
+                );
+                Some(
+                    self.view()
+                        .visible_keys()
+                        .skip(a.min(b))
+                        .take(a.abs_diff(b) + 1)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(range) = range {
+            self.selection.extend_to(key, range);
+        } else {
+            self.selection.select(key, &[], op);
+        }
+        let mut ids: Vec<_> = self
+            .selection
+            .iter()
+            .filter_map(|key| key.parse().ok())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub fn semantic(
+        &mut self,
+        ui: &mut HostedSurface,
+        request: SemanticActionRequest,
+    ) -> Option<Vec<usize>> {
+        let key = self.view().row_key(request.target).cloned();
+        self.base.dispatch_semantic(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            SeatId::PRIMARY,
+            request,
+        )?;
+        Some(
+            if let Some(key) = key.filter(|_| request.action == SemanticsActions::ACTIVATE) {
+                self.select(key, SelectionOp::Replace)
+            } else {
+                self.selection
+                    .iter()
+                    .filter_map(|key| key.parse().ok())
+                    .collect()
+            },
+        )
+    }
+
+    pub fn set_query(&mut self, ui: &mut HostedSurface, path: PathId) -> Result<()> {
+        if path == self.query {
+            let query = ui
                 .store
-                .get(search)
+                .get(self.query)
                 .and_then(UiValue::as_str)
                 .unwrap_or_default()
-                .trim()
-                .to_lowercase(),
-            levels: [info, warning, error, success].map(|path| {
-                ui.store
-                    .get(path)
-                    .and_then(UiValue::as_bool)
-                    .unwrap_or(true)
-            }),
-        };
-        if filter != self.filter {
-            self.filter = filter;
-            self.rebuild_filter(ui);
+                .to_owned();
+            self.base
+                .set_tree_view_filter(&mut ui.tree, &mut ui.store, self.control, &query)?;
         }
-        let (variable, colors) = (self.variable, self.colors);
-        let indices = self.indices.as_ref();
-        self.rows.sync(ui, ScrollAnchor::End, 3, |tree, node, key| {
-            tree.node_mut(node)
-                .and_then(|mut node| {
-                    node.set_style(NodeStyle::default().with(|style| {
-                        style.padding = EdgeInsets {
-                            start: Length::Px(10.0),
-                            top: Length::Px(3.0),
-                            ..EdgeInsets::ZERO
-                        };
-                    }))
-                })
-                .expect("log row padding");
-            let index = indices.map_or(key, |indices| indices[key]);
-            log_label(tree, node, index, variable, colors);
-        });
+        Ok(())
     }
-}
 
-fn log_height(index: usize) -> f64 {
-    if index.is_multiple_of(13) {
-        LOG_ROW + 16.0
-    } else {
-        LOG_ROW
+    pub fn active_key<'a>(&'a self, tree: &UiTree) -> Option<&'a RowKey> {
+        self.view()
+            .row_key(tree.semantic_node(self.outline)?.active_descendant?)
     }
-}
 
-fn log_axis(indices: impl ExactSizeIterator<Item = usize>, variable: bool) -> VirtualAxis {
-    let count = indices.len();
-    let sizes = if variable {
-        SizeModel::Variable(
-            SegmentTree::new(indices.map(log_height).collect()).expect("log row heights"),
-        )
-    } else {
-        SizeModel::Uniform(LOG_ROW)
-    };
-    VirtualAxis::new(count, 1, sizes).expect("log axis")
-}
-
-fn log_entry(key: usize) -> (usize, &'static str, &'static str) {
-    if key.is_multiple_of(13) {
-        (1, "WARN  Asset upload retried", "asset upload retried")
-    } else if key.is_multiple_of(11) {
-        (2, "ERROR  Texture missing", "texture missing")
-    } else if key.is_multiple_of(3) {
-        (3, "SUCCESS  Scene chunk ready", "scene chunk ready")
-    } else {
-        (
-            0,
-            "INFO  Render submission completed",
-            "render submission completed",
-        )
+    fn main_row_key<'a>(&'a self, tree: &UiTree, hit: NodeId) -> Option<&'a RowKey> {
+        if accessory(tree, hit)
+            || tree.key(hit) == Some("outline-fold")
+            || tree.key(hit) == Some("outline-rename")
+        {
+            return None;
+        }
+        successors(Some(hit), |node| tree.parent(*node)).find_map(|node| self.view().row_key(node))
     }
-}
 
-fn log_label(tree: &mut UiTree, node: NodeId, key: usize, variable: bool, colors: RowColors) {
-    let (level, message, _) = log_entry(key);
-    let color = [colors.text, colors.warning, colors.error, colors.success][level];
-    let detail = if level == 1 && variable {
-        "\n            Recovered from the staging cache"
-    } else {
-        ""
-    };
-    tree.node_mut(node)
-        .and_then(|mut node| {
-            node.set_kind(NodeKind::Text(
-                format!("{:06}    {message}{detail}", key + 1).into(),
-            ))
-        })
-        .expect("log row content");
-    text_style(tree, node, 13.0, color);
-}
+    pub fn start_rename(&mut self, ui: &mut HostedSurface, key: &str) {
+        self.base.rename_tree_row(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            self.control,
+            key,
+            SeatId::PRIMARY,
+        );
+    }
 
-fn text_style(tree: &mut UiTree, node: NodeId, size: f32, color: Color) {
-    let _ = tree
-        .node_mut(node)
-        .is_ok_and(|mut node| node.apply_property("text-color", &fret_core::UiValue::Color(color)));
-    tree.node_mut(node)
-        .and_then(|mut node| {
-            node.set_text_style(Some(TextStyle::default().with(|style| {
-                style.font_size = Length::Px(size);
-                style.wrap = false;
-            })))
-        })
-        .expect("list text style");
-}
+    pub fn rename(&mut self, ui: &mut HostedSurface, key: &str, label: &str) -> Result<bool> {
+        let changed = !label.is_empty() && self.model.set_label(key, label);
+        if changed {
+            self.replace_rows(&mut ui.tree, &mut ui.store)?;
+        }
+        Ok(changed)
+    }
 
-#[cfg(test)]
-#[test]
-fn editor_virtual_rows_scroll_with_wheel_and_precise_trackpad_deltas() {
-    use fret_core::PointerId;
-    use fret_core::input::{PointerPhase, ScrollPhase};
+    pub fn delete(&mut self, ui: &mut HostedSurface, keys: &[UiValue]) -> Result<Vec<RowKey>> {
+        let removed = self
+            .model
+            .remove_many(keys.iter().filter_map(UiValue::as_str));
+        self.selection.clear();
+        self.replace_rows(&mut ui.tree, &mut ui.store)?;
+        Ok(removed)
+    }
 
-    let mut tree = UiTree::new();
-    let panel = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let row = tree
-        .spawn_child(panel, NodeKind::Box, NodeStyle::default())
-        .unwrap();
-    let mut rows = VirtualRows::new(panel, log_axis(0..9, false));
-    rows.height = 80.0;
-    let mut scroll = |phase: PointerPhase| {
-        let event = phase.at(PointerId::Mouse, [5.0, 5.0]);
-        let mut response = InputResponse {
-            target: Some(row),
-            ..Default::default()
+    pub fn drop(
+        &mut self,
+        ui: &mut HostedSurface,
+        action: &UiAction,
+    ) -> Result<Option<TreeReparent>> {
+        let UiAction::DragDrop {
+            source: Some(source),
+            target,
+            payload,
+            zone,
+            ..
+        } = action
+        else {
+            return Ok(None);
         };
-        rows.input(&tree, Some(&event), &mut response);
-        (rows.offset, response.consumed)
-    };
-    let trackpad = |dy, phase| PointerPhase::TrackpadScroll([0.0, dy], Default::default(), phase);
-    assert_eq!(
-        scroll(PointerPhase::Wheel([0.0, 20.0], Default::default())),
-        (20.0, true)
-    );
-    assert_eq!(scroll(trackpad(-3.5, ScrollPhase::Moved)), (16.5, true));
-    assert_eq!(scroll(trackpad(0.0, ScrollPhase::Ended)), (16.5, false));
-    assert_eq!(
-        scroll(trackpad(10.0, ScrollPhase::Cancelled)),
-        (16.5, false)
-    );
+        if payload.kind != TREE_DRAG
+            || !self
+                .base
+                .tree_view_allows_drop(&ui.tree, Some(*source), *target, payload, *zone)
+        {
+            return Ok(None);
+        }
+        let (Some(from), Some(to)) = (self.view().row_key(*source), self.view().row_key(*target))
+        else {
+            return Ok(None);
+        };
+        if self.locks.contains(from) || self.locks.contains(to) {
+            return Ok(None);
+        }
+        let drop = TreeDrop {
+            sources: vec![from.clone()],
+            target: to.clone(),
+            zone: *zone,
+        };
+        let Ok(edit) = self.model.reparent_with_undo(&drop) else {
+            return Ok(None);
+        };
+        self.replace_rows(&mut ui.tree, &mut ui.store)?;
+        Ok(Some(edit))
+    }
+
+    pub fn replay(
+        &mut self,
+        ui: &mut HostedSurface,
+        edit: &TreeReparent,
+        redo: bool,
+    ) -> Result<()> {
+        if redo {
+            self.model.redo_reparent(edit)?;
+        } else {
+            self.model.undo_reparent(edit)?;
+        }
+        self.replace_rows(&mut ui.tree, &mut ui.store)
+    }
+
+    pub fn toggle_lock(&mut self, key: &str) {
+        if !self.locks.remove(key) {
+            self.locks.insert(key.into());
+        }
+    }
+
+    pub fn next_layer(&mut self, key: &str) -> u8 {
+        let layer = self.layers.entry(key.into()).or_default();
+        *layer = (*layer + 1) % 4;
+        *layer + 1
+    }
+
+    fn project(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        objects: &[SceneObject],
+    ) -> Result<()> {
+        let ink = token_color(store, &self.mount, "$studio::accent.primary")?;
+        let guide_ink = token_color(store, &self.mount, "$studio::border.subtle")?;
+        let focus = tree.focused();
+        let rtl = tree
+            .style(self.outline)
+            .is_some_and(|style| style.direction == LayoutDirection::Rtl);
+        let mut lines = HashMap::new();
+        for (key, item) in self.view().mounted_rows() {
+            let Some(info) = self.view().row_info(key) else {
+                continue;
+            };
+            let Some(object) = key.parse::<usize>().ok().and_then(|id| objects.get(id)) else {
+                continue;
+            };
+            if let Some(glyph) = tree.find_by_key(item, "outline-disclosure-glyph") {
+                let channel = tree.intern_state_attr_channel("editor.outliner");
+                let expanded = tree
+                    .find_by_key(item, "outline-fold")
+                    .is_some_and(|fold| tree.state_attr(fold, "data-state") == Some("expanded"));
+                tree.set_state_attr(glyph, channel, "data-expanded", expanded.then_some("true"));
+            }
+            let padding = Length::Px(4.0 + INDENT * info.depth.min(8) as f32);
+            if tree
+                .style(item)
+                .is_some_and(|style| style.padding.start != padding)
+            {
+                tree.node_mut(item)?
+                    .edit_style(|style| style.padding.start = padding)?;
+            }
+            let selected = self.selection.contains(key);
+            // Keep the controller's expansion and activation semantics when projecting app selection.
+            let owned = PseudoState::SELECTED | PseudoState::OPEN | PseudoState::DISABLED;
+            let mut state = tree.pseudo_state(item) & owned;
+            state.set(PseudoState::SELECTED, selected);
+            let actions = tree
+                .semantic_node(item)
+                .map_or(SemanticsActions::empty(), |entry| entry.actions);
+            tree.set_control_semantics(
+                item,
+                Some(ControlSemantics {
+                    role: SemanticsRole::TreeItem,
+                    owned,
+                    state,
+                    actions,
+                    label: Some(info.row.label.clone()),
+                    level: Some(info.depth),
+                    size_of_set: Some(info.size_of_set),
+                    position_in_set: Some(info.position_in_set),
+                    ..Default::default()
+                }),
+            );
+            let bits = [
+                !object.visible,
+                self.locks.contains(key),
+                self.layers.contains_key(key),
+            ];
+            for (id, checked) in ["outline-eye", "outline-lock", "outline-layer"]
+                .into_iter()
+                .zip(bits)
+            {
+                if let Some(button) = tree.find_by_key(item, id) {
+                    tree.set_pseudo_state(button, PseudoState::CHECKED, checked);
+                }
+            }
+            if let Some(node) = tree.find_by_key(item, "outline-label") {
+                let editing = tree.find_by_key(item, "outline-rename") == focus;
+                tree.set_control_hidden(node, editing);
+                if let Some(matched) = info.matched {
+                    let rich = RichText {
+                        text: info.row.label.clone(),
+                        spans: matched
+                            .byte_ranges
+                            .iter()
+                            .cloned()
+                            .map(|range| TextSpan {
+                                range,
+                                color: Some(ink),
+                                weight: Some(FontWeight::SEMI_BOLD),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        inline_boxes: Vec::new(),
+                    };
+                    if !matches!(tree.kind(node), Some(NodeKind::RichText(old)) if **old == rich) {
+                        tree.node_mut(node)?
+                            .set_kind(NodeKind::RichText(Arc::new(rich)))?;
+                    }
+                } else if matches!(tree.kind(node), Some(NodeKind::RichText(_))) {
+                    tree.node_mut(node)?.set_text(info.row.label.as_str())?;
+                }
+            }
+            if let Some(guides) = self.view().indent_guides(key) {
+                lines.insert(item, guides);
+            }
+        }
+        self.paint = GuidePaint {
+            lines,
+            color: guide_ink,
+            rtl,
+        };
+        if let Some(sticky) = self.view().sticky_parent() {
+            tree.node_mut(self.sticky)?
+                .set_text(sticky.label.as_str())?;
+            let top = Length::Px(sticky.offset as f32);
+            let start = Length::Px(6.0 + INDENT * sticky.depth.min(8) as f32);
+            if tree
+                .style(self.sticky)
+                .is_some_and(|style| style.inset.top != top || style.padding.start != start)
+            {
+                tree.node_mut(self.sticky)?.edit_style(|style| {
+                    style.inset.top = top;
+                    style.padding.start = start;
+                })?;
+            }
+            tree.set_control_hidden(self.sticky, false);
+        } else {
+            tree.set_control_hidden(self.sticky, true);
+        }
+        Ok(())
+    }
+}
+
+fn accessory(tree: &UiTree, node: NodeId) -> bool {
+    successors(Some(node), |node| tree.parent(*node))
+        .take_while(|&node| tree.key(node) != Some("outline-row"))
+        .any(|node| {
+            matches!(
+                tree.key(node),
+                Some("outline-eye" | "outline-lock" | "outline-layer")
+            )
+        })
+}
+
+fn selection_op(modifiers: Modifiers) -> SelectionOp {
+    if modifiers.shift {
+        SelectionOp::Extend
+    } else if modifiers.ctrl || modifiers.meta {
+        SelectionOp::Toggle
+    } else {
+        SelectionOp::Replace
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GuidePaint {
+    lines: HashMap<NodeId, fret_base::IndentGuides>,
+    color: Color,
+    rtl: bool,
+}
+
+impl PaintOverlay for GuidePaint {
+    fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
+        self.lines
+            .get(&node)
+            .filter(|guides| !guides.spans.is_empty())
+            .map(|_| bounds)
+    }
+
+    fn paint(&mut self, _tree: &UiTree, context: PaintOverlayContext, out: &mut DrawList) {
+        for guide in &self.lines[&context.node].spans {
+            let from_start = 12.0 + INDENT * guide.depth.min(7) as f32;
+            let b = context.bounds;
+            let x = if self.rtl {
+                b.x + b.width - from_start - 1.0
+            } else {
+                b.x + from_start
+            };
+            out.push_quad(
+                Rect::new(
+                    x,
+                    b.y + b.height * guide.span.start,
+                    1.0,
+                    b.height * (guide.span.end - guide.span.start),
+                ),
+                self.color,
+                Default::default(),
+                context.opacity,
+                Default::default(),
+            );
+        }
+    }
 }

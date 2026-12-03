@@ -69,10 +69,10 @@ use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
-    ActiveDocumentPane, CloseDecision, ClosePlan, DockPlacement, Dockspace, HostWindowId,
-    MonitorBounds, PointerClearance, RetirementTicket, SavedWorkspaceLayout, SplitBranch,
-    SurfaceId, SurfaceRole, WindowGeometry, WorkspaceLayout, WorkspaceLayoutError, accessors,
-    records,
+    ActiveDocumentPane, CloseDecision, ClosePlan, DockPlacement, DockRect, Dockspace, DropTarget,
+    HostWindowId, MonitorBounds, PaneHit, PointerClearance, RetirementTicket, SavedWorkspaceLayout,
+    SplitBranch, SurfaceId, SurfaceRole, WindowGeometry, WorkspaceLayout, WorkspaceLayoutError,
+    accessors, records,
 };
 
 records! {
@@ -170,6 +170,15 @@ records! {
     }
 }
 
+/// Native dock hover geometry in destination-window logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeDockPreview {
+    pub container: DockRect,
+    pub pane: Option<PaneHit>,
+    pub target: DropTarget,
+    pub bounds: DockRect,
+}
+
 records! {
     /// Logical surface state survives a window move. GPU pass state belongs to the native window.
     #[derive(Debug)]
@@ -179,7 +188,7 @@ records! {
         focused: Option<NodeId>, tree_id: TreeId,
         #[cfg(feature = "devtools")]
         inspector: Option<HostInspector>,
-        shortcut_epoch: Instant,
+        shortcut_epoch: Instant, native_dock_preview: Option<NativeDockPreview>,
     }
 }
 
@@ -197,7 +206,7 @@ impl HostedSurface {
                 focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
                 #[cfg(feature = "devtools")]
                 inspector: None,
-                shortcut_epoch: Instant::now(),
+                shortcut_epoch: Instant::now(), native_dock_preview: None,
             }
         };
         /// Routes a native request through the published tree, host, and built-in controls.
@@ -215,6 +224,11 @@ impl HostedSurface {
     /// Returns the origin stored in actions issued by this logical surface.
     pub fn surface_origin(&self) -> SurfaceOrigin {
         self.tree.surface_origin(self.root)
+    }
+
+    /// Returns the current native drop preview for painting over this surface.
+    pub fn native_dock_preview(&self) -> Option<NativeDockPreview> {
+        self.native_dock_preview
     }
 
     fn advance_shortcut_clock(&mut self, now: Instant) -> bool {

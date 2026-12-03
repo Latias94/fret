@@ -1,9 +1,13 @@
 import "icon_button.fret"
 import "@fret-ui/icons/index.fret" as=icons
 
-style ".studio-icon-button:checked:not(:disabled)" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-icon-button:checked:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.3)}"; border-color $accent.primary; }
-style ".studio-icon-button:checked:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
+layer "studio-components" {
+    style ".studio-toggle-button" { bg $surface.control; border-color $border.control; }
+    style ".studio-toggle-button:checked:not(:disabled)" { bg $accent.subtle; border-color $accent.primary; }
+    style ".studio-toggle-button:checked:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.3)}"; }
+    style ".studio-toggle-button:checked:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
+    style ".studio-toggle-button:checked:disabled" { bg $surface.control; border-color $border.default; }
+}
 
 export template "ToggleButton" {
     param label
@@ -13,7 +17,7 @@ export template "ToggleButton" {
     param action_arg #null
     param disabled: bool = #false
 
-    toggle id=toggle-button part=button class=studio-icon-button aria-label="{label}" tooltip="{label}" \
+    toggle id=toggle-button part=button class="studio-icon-button studio-toggle-button" aria-label="{label}" tooltip="{label}" \
         bind:checked="{checked}" on-click="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
         slot default id=slot-icon {
             use "icons::Icon" path="{icon}" part=icon pointer-filter=ignore-tree \

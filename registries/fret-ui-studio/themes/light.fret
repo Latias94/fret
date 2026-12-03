@@ -1,45 +1,76 @@
 tokens {
-    surface.base "#e8ebf0"
-    surface.raised "#f3f5f8"
-    surface.elevated "#ffffff"
-    surface.overlay "#ffffff"
-    surface.input "#ffffff"
-    surface.hover "#e2e6ee"
-    surface.pressed "#d4dbe7"
-    text.primary "#181b20"
-    text.secondary "#525a66"
-    text.muted "#555f6e"
-    text.disabled "#5e6877"
-    text.on-accent "#ffffff"
-    accent.primary "#2563eb"
-    accent.hover "#2d6aee"
-    accent.active "#1d4ed8"
-    accent.subtle "#dbeafe"
-    scrub.fill "#2563eb3d"
-    border.subtle "#00000012"
-    border.default "#c5cbd6"
-    border.strong "#5c6675"
-    border.focus "#2563eb"
+    surface.track "#D0D2D5"
+    surface.input "#F9FAFB"
+    surface.frame "#DCDEE2"
+    surface.panel "#EFF1F3"
+    surface.section "#E4E6EA"
+    surface.control "#F6F7F9"
+    surface.hover "#E8EAED"
+    surface.pressed "#DEE0E4"
+    surface.overlay "#FFFFFF"
+    surface.base $surface.frame
+    surface.raised $surface.panel
+    surface.elevated $surface.section
+
+    text.primary "#1C1D20"
+    text.secondary "#343840"
+    text.muted "#434851"
+    text.disabled "#737780"
+    text.on-accent "#FFFFFF"
+    accent.primary "#2455B2"
+    accent.hover "#3163BB"
+    accent.active "#204C9A"
+    accent.subtle "#DCE7F5"
+    scrub.fill "#DEE9F8"
+
+    border.hairline "#B9BDC4"
+    border.subtle "#CACDD2"
+    border.default "#C6C9CE"
+    border.control "#707580"
+    border.strong "#585D66"
+    border.focus "#2455B2"
     rim.highlight "#00000000"
-    shadow.overlay "#09090b24"
-    status.info "#1d4ed8"
+    picker.marker-light "#FFFFFF"
+    picker.marker-dark "#111214"
+    scrim.modal "#0000008C"
+    shadow.overlay "#09090B29"
+
+    status.info "#2455B2"
     status.success "#166534"
-    status.warning "#92400e"
-    status.danger "#b91c1c"
-    status.info-tint "#dbeafe"
-    status.success-tint "#16653420"
-    status.warning-tint "#92400e20"
-    status.danger-tint "#b91c1c20"
-    axis.x "#ac343e"
-    axis.y "#236b36"
-    axis.z "#165eae"
-    control.height 28
+    status.warning "#92400E"
+    status.danger "#A8282F"
+    status.info-tint "#DFEAF8"
+    status.success-tint "#E4F0E5"
+    status.warning-tint "#F4ECDD"
+    status.danger-tint "#F7E9E9"
+    axis.x.base "#EF7676"
+    axis.y.base "#6FD078"
+    axis.z.base "#63A8FA"
+    axis.w.base "#B18CF2"
+    axis.x.ink "#972B34"
+    axis.y.ink "#215B30"
+    axis.z.ink "#215687"
+    axis.w.ink "#65409B"
+    override.bar "#125D63"
+    keyframe.none $text.muted
+    keyframe.keyed "#7E4B08"
+    keyframe.animated "#1D54A1"
+    keyframe.driven "#693D99"
+    dirty.indicator "#943920"
+
+    density.row 22
+    density.input 20
+    density.section 24
+    density.chrome 26
+    density.status 22
+    control.height $density.row
     space.xs 2
     space.sm 4
     space.md 6
     space.lg 8
     space.xl 12
-    radius.sm 4
+    radius.xs 2
+    radius.sm 3
     radius.md 4
     radius.lg 6
     radius.pill 999

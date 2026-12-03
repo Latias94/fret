@@ -6,7 +6,8 @@ use std::{
     },
 };
 
-use fret_core::input::ShortcutPlatform;
+use fret_base::{BaseRuntime, ControlId, ControlInputSnapshot, PartId, TreeViewSkin};
+use fret_core::input::{DragPayload, DropZone, ShortcutPlatform};
 use fret_core::semantics::SemanticsRole;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
@@ -14,17 +15,24 @@ use fret_core::{
     SeatId, UiAction, UiTree, UiValue,
 };
 use fret_data::{
-    DataStore, UiBlueprint,
-    patch::{EnvironmentScope, MountedBlueprint},
+    BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
+    patch::{EnvironmentScope, MountOptions, MountedBlueprint},
+    reflect::SmolStr,
 };
 use fret_host::session::{ClipboardService, HostedSurface};
-use fret_widgets::BuiltInspector;
-use fret_widgets::asset::{ASSET_DRAG, AssetCatalog, AssetId, AssetInfo};
-use fret_widgets::color::ColorPickerController;
-use fret_widgets::property_inspector::InspectorAction;
+use fret_inspector::{
+    InspectorController,
+    asset::{
+        ASSET_DRAG, ASSET_PICK_ACTION, AssetCatalog, AssetId, AssetInfo, AssetPicker,
+        AssetPickerConfig,
+    },
+};
 
-use super::model::{Document, PREVIEW_OBJECT, TINT};
 use super::{HistoryDirection, Result, find, mount_surface, set_label, set_value};
+use super::{
+    inspector::compile_skin,
+    model::{DOCUMENT, Document, MESH, PREVIEW_OBJECT},
+};
 
 pub(super) const STAGE: AssetId = AssetId(701);
 pub(super) const OPTICS: AssetId = AssetId(502);
@@ -32,7 +40,6 @@ pub(super) const PROXY_MESH: AssetId = AssetId(903);
 
 pub(super) struct Studio {
     pub catalog: AssetCatalog,
-    pub color: ColorPickerController,
     context_panel: NodeId,
     menu_scope: NodeId,
     can_undo: Arc<AtomicBool>,
@@ -148,7 +155,6 @@ impl Studio {
         for (path, value) in [
             ("editor.context_open", UiValue::Bool(false)),
             ("editor.rename_open", UiValue::Bool(false)),
-            ("editor.color_open", UiValue::Bool(false)),
             ("editor.sv_material", UiValue::I64(0)),
             ("editor.context_point", UiValue::Vec2([0.0; 2])),
             ("editor.context_items", list([])),
@@ -161,6 +167,11 @@ impl Studio {
         set_asset_folder(store, "all");
         set_value(
             store,
+            "editor.workbench_tools",
+            toolbar_rows(ShortcutPlatform::default(), |_| false),
+        );
+        set_value(
+            store,
             "editor.menus",
             menu_bar(false, ShortcutPlatform::default(), |_| {
                 CommandAvailability::Enabled
@@ -168,12 +179,7 @@ impl Studio {
         );
     }
 
-    pub fn new(
-        ui: &mut HostedSurface,
-        mount: &MountedBlueprint,
-        inspector: &BuiltInspector,
-        document: &Document,
-    ) -> Result<Self> {
+    pub fn new(ui: &mut HostedSurface, document: &Document) -> Result<Self> {
         let can_undo = Arc::new(AtomicBool::new(document.history.undo_len() != 0));
         for command in [
             SAVE,
@@ -236,19 +242,14 @@ impl Studio {
             };
             ui.tree.commands_mut().register(descriptor);
         }
-        let sv = find(ui, "color-picker-sv")?;
-        let color =
-            ColorPickerController::attach(&ui.tree, mount, sv).ok_or("ColorPickerPopover parts")?;
         let menu_scope = find(ui, "menu-bar").or_else(|_| find(ui, "editor-menu"))?;
         ui.widgets.defer_menu_selection_in(Some(menu_scope));
-        let mut studio = Self {
+        let studio = Self {
             catalog: AssetCatalog::new(project_assets())?,
-            color,
             context_panel: find(ui, "context-panel")?,
             menu_scope,
             can_undo,
         };
-        studio.refresh_color(ui, inspector, document);
         studio.refresh_menu_bar(ui, false);
         studio.refresh_toolbar(ui);
         Ok(studio)
@@ -262,12 +263,18 @@ impl Studio {
         let Some(context) = toolbar_context(ui, SeatId::PRIMARY) else {
             return;
         };
-        for (command, path) in TOOLBAR_COMMANDS {
-            let disabled = action_id(ui, command.name).is_none_or(|action| {
+        let mut disabled = [false; TOOLBAR_COMMANDS.len()];
+        for ((command, path), disabled) in TOOLBAR_COMMANDS.into_iter().zip(&mut disabled) {
+            *disabled = action_id(ui, command.name).is_none_or(|action| {
                 ui.tree.evaluate_command(action, &context, None) != CommandAvailability::Enabled
             });
-            set_value(&mut ui.store, path, disabled.into());
+            set_value(&mut ui.store, path, (*disabled).into());
         }
+        let mut disabled = disabled.into_iter();
+        let tools = toolbar_rows(ui.tree.shortcut_platform(), |_| {
+            disabled.next().unwrap_or(false)
+        });
+        set_value(&mut ui.store, "editor.workbench_tools", tools);
     }
 
     pub fn refresh_menu_bar(&self, ui: &mut HostedSurface, snap: bool) {
@@ -307,77 +314,11 @@ impl Studio {
         set_value(&mut ui.store, "editor.menus", menus);
     }
 
-    pub fn color_input(
-        &mut self,
-        ui: &mut HostedSurface,
-        event: Option<&InputEvent>,
-        response: &mut InputResponse,
-        inspector: &mut BuiltInspector,
-        document: &mut Document,
-    ) -> Result<bool> {
-        let Document { targets, history } = document;
-        let pointer = if let Some(event) = event {
-            self.color.input(
-                &mut ui.tree,
-                &mut ui.store,
-                &mut ui.widgets,
-                inspector,
-                targets,
-                history,
-                TINT,
-                event,
-                response,
-            )?
-        } else {
-            false
-        };
-        let changes = self.color.drain_actions(
-            &mut ui.tree,
-            &mut ui.store,
-            &mut ui.widgets,
-            inspector,
-            targets,
-            history,
-            TINT,
-        )?;
-        Ok(pointer || changes != 0)
-    }
-
-    pub fn cancel_color(
-        &mut self,
-        ui: &mut HostedSurface,
-        inspector: &mut BuiltInspector,
-        document: &mut Document,
-    ) -> Result<()> {
-        self.color.cancel(
-            &mut ui.tree,
-            &mut ui.store,
-            &mut ui.widgets,
-            inspector,
-            &mut document.targets,
-            TINT,
-        )?;
-        set_value(&mut ui.store, "editor.color_open", UiValue::Bool(false));
-        Ok(())
-    }
-
-    pub fn refresh_color(
-        &mut self,
-        ui: &mut HostedSurface,
-        inspector: &BuiltInspector,
-        document: &Document,
-    ) {
-        let _ = self
-            .color
-            .refresh(&mut ui.store, inspector, &document.targets, TINT);
-    }
-
     pub fn handle_action(
         &mut self,
         ui: &mut HostedSurface,
         action: &UiAction,
         clipboard: &mut ClipboardService,
-        inspector: &BuiltInspector,
         document: &Document,
     ) -> Result<bool> {
         let UiAction::Trigger {
@@ -395,13 +336,6 @@ impl Studio {
         };
         let arg = payload.as_ref().and_then(UiValue::as_str);
         match ui.store.action_interner().resolve(*action) {
-            Some("editor.color_show") => {
-                let open = !ui.tree.layers().contains(self.color.panel())
-                    && self
-                        .color
-                        .refresh(&mut ui.store, inspector, &document.targets, TINT);
-                set_value(&mut ui.store, "editor.color_open", UiValue::Bool(open));
-            }
             Some("editor.context") => {
                 let Some((context, point)) = command_context.as_ref().zip(*point) else {
                     return Ok(true);
@@ -498,13 +432,6 @@ impl Studio {
                     clipboard.set_text(name.as_str())?;
                 }
             }
-            Some("editor.select_asset") => {
-                let id = arg.unwrap_or_default();
-                set_label(&mut ui.store, "editor.active_asset", id);
-                if let Some(asset) = id.parse().ok().and_then(|id| self.catalog.get(AssetId(id))) {
-                    set_asset_folder(&mut ui.store, asset.asset_type.as_str());
-                }
-            }
             Some("editor.asset_folder") => set_asset_folder(&mut ui.store, arg.unwrap_or("all")),
             _ => return Ok(false),
         }
@@ -578,6 +505,11 @@ fn menu_bar(
     )
 }
 
+fn toolbar_rows(platform: ShortcutPlatform, mut disabled: impl FnMut(Command) -> bool) -> UiValue {
+    let primary = primary_shortcut_label(platform);
+    list(TOOLBAR_COMMANDS.map(|(command, _)| command.row(disabled(command), None, primary)))
+}
+
 fn set_asset_folder(store: &mut DataStore, name: &str) {
     let mut path = vec![record([("id", "all".into()), ("label", "Project".into())])];
     if name != "all" {
@@ -589,7 +521,6 @@ fn set_asset_folder(store: &mut DataStore, name: &str) {
         "editor.asset_tiles",
         list(
             project_assets()
-                .into_iter()
                 .filter(|asset| name == "all" || name == asset.asset_type)
                 .map(|asset| {
                     record([
@@ -602,13 +533,81 @@ fn set_asset_folder(store: &mut DataStore, name: &str) {
     );
 }
 
-fn project_assets() -> [AssetInfo; 4] {
+fn project_assets() -> impl Iterator<Item = AssetInfo> {
     [
         (STAGE, "stage", "Stage", "Mesh"),
         (OPTICS, "optics", "Optics", "Material"),
         (AssetId(803), "sky", "Studio Sky", "Texture"),
         (PROXY_MESH, "proxy", "Proxy", "Mesh"),
+        (
+            AssetId(1_001),
+            "examples/hud_assets/hud_atlas.png",
+            "HUD Atlas",
+            "Texture",
+        ),
+        (
+            AssetId(1_002),
+            "examples/hud_glow.wgsl",
+            "HUD Glow",
+            "Shader",
+        ),
+        (
+            AssetId(1_003),
+            "examples/hud_particles.wgsl",
+            "HUD Particles",
+            "Shader",
+        ),
+        (AssetId(1_004), "examples/hud.fret", "Flight HUD", "Layout"),
+        (
+            AssetId(1_005),
+            "examples/phantom_hud.fret",
+            "Phantom HUD",
+            "Layout",
+        ),
+        (
+            AssetId(1_006),
+            "examples/editor.fret",
+            "Editor Workbench",
+            "Layout",
+        ),
+        (
+            AssetId(1_007),
+            "registries/fret-ui-studio/themes/dark.fret",
+            "Studio Dark",
+            "Theme",
+        ),
+        (
+            AssetId(1_008),
+            "registries/fret-ui-studio/themes/light.fret",
+            "Studio Light",
+            "Theme",
+        ),
+        (
+            AssetId(1_009),
+            "registries/fret-ui-studio/themes/high-contrast.fret",
+            "Studio High Contrast",
+            "Theme",
+        ),
+        (
+            AssetId(1_010),
+            "registries/fret-ui-icons/index.fret",
+            "Fret Icons",
+            "Icon Set",
+        ),
+        (
+            AssetId(1_011),
+            "crates/fret-host/examples/editor/color_picker.wgsl",
+            "Color Plane",
+            "Shader",
+        ),
+        (
+            AssetId(1_012),
+            "kits/fret-test/tests/fixtures/curve_editor.wgsl",
+            "Curve Editor",
+            "Shader",
+        ),
     ]
+    .into_iter()
     .map(|(id, reference, name, kind)| AssetInfo {
         id,
         reference: reference.into(),
@@ -632,7 +631,20 @@ fn list(items: impl IntoIterator<Item = UiValue>) -> UiValue {
 
 pub(super) struct Preview {
     pub mount: MountedBlueprint,
-    pub inspector: BuiltInspector,
+    skin: MountedBlueprint,
+    inspector: InspectorController,
+    picker: AssetPicker,
+    base: BaseRuntime,
+    field: FieldKind,
+    trigger: NodeId,
+    panel: NodeId,
+    suggestions: NodeId,
+    search: ControlId,
+    results: ControlId,
+    open: PathId,
+    input: Option<ControlInputSnapshot>,
+    reference: SmolStr,
+    query: SmolStr,
     revision: u64,
 }
 
@@ -640,15 +652,12 @@ impl Preview {
     pub fn new(
         blueprint: UiBlueprint,
         skin: UiBlueprint,
+        catalog: &AssetCatalog,
         document: &Document,
         text: &mut TextLayoutCache,
     ) -> Result<(Self, HostedSurface)> {
         let mut store = DataStore::new();
-        set_label(
-            &mut store,
-            "editor.preview_status",
-            "Drop a Mesh from the Asset Browser",
-        );
+        super::docking::DockChrome::seed(&mut store, super::PREVIEW);
         let (mut ui, mount) = mount_surface(blueprint, "EditorPreview", store, text)?;
         for command in [UNDO, REDO] {
             let action = ui.store.action_interner_mut().intern(command.name);
@@ -656,26 +665,156 @@ impl Preview {
                 .commands_mut()
                 .register(CommandDescriptor::new(action, command.label));
         }
-        let inspector = BuiltInspector::from_targets_with_environment(
+        let fields = find(&ui, "preview_fields")?;
+        let module = compile_skin(skin)?;
+        let mut skin = module.mount(
             &mut ui.tree,
             &mut ui.store,
-            &mut ui.widgets,
-            &document.targets,
-            &[PREVIEW_OBJECT],
-            skin,
-            EnvironmentScope::Shared(ui.root),
-        )?;
-        let fields = find(&ui, "preview_fields")?;
-        ui.tree.append_child(fields, inspector.root)?;
-        ui.layout(super::screen([432, 400]), text);
-        Ok((
-            Self {
-                mount,
-                inspector,
-                revision: document.targets.preview.mesh_revision,
+            "studio::PreviewInspector",
+            MountOptions {
+                track_changes: true,
+                environment: EnvironmentScope::Shared(ui.root),
+                ..Default::default()
             },
-            ui,
-        ))
+        )?;
+        ui.tree.append_child(fields, skin.root())?;
+        let root = find(&ui, "preview-inspector")?;
+        let mut base = BaseRuntime::default();
+        base.attach(&mut ui.tree, &mut ui.store, &mut skin)?;
+        let picker = AssetPicker::attach(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut base,
+            &skin,
+            root,
+            TreeViewSkin::new(module, "studio::PreviewAssetRow", 8),
+            AssetPickerConfig::default(),
+        )?;
+        let search = base
+            .control(picker.parts().search)
+            .ok_or("Missing asset search control")?;
+        let results = base
+            .control(picker.parts().results)
+            .ok_or("Missing asset results control")?;
+        let suggestions = base
+            .state(search)
+            .and_then(|state| state.part(PartId("content")))
+            .ok_or("Missing asset suggestions")?;
+        let trigger = picker
+            .parts()
+            .drop_target
+            .ok_or("Missing Preview Mesh field")?;
+        let panel = find(&ui, "asset-picker-panel")?;
+        let open = skin
+            .write_binding(panel, "open")
+            .ok_or("Missing asset picker open binding")?
+            .path;
+        let field = document
+            .targets
+            .preview
+            .schema()
+            .field_kind(MESH)
+            .cloned()
+            .ok_or("Missing Preview Mesh schema")?;
+        let mut inspector = InspectorController::default();
+        inspector.set_selection(DOCUMENT, [PREVIEW_OBJECT]);
+        let mut preview = Self {
+            mount,
+            skin,
+            inspector,
+            picker,
+            base,
+            field,
+            trigger,
+            panel,
+            suggestions,
+            search,
+            results,
+            open,
+            input: None,
+            reference: SmolStr::default(),
+            query: SmolStr::default(),
+            revision: 0,
+        };
+        preview.refresh_reference(&mut ui, catalog, document)?;
+        ui.layout(super::screen([432, 400]), text);
+        Ok((preview, ui))
+    }
+
+    pub fn mounts(&mut self) -> [&mut MountedBlueprint; 2] {
+        [&mut self.mount, &mut self.skin]
+    }
+
+    pub fn flush_mount(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> std::result::Result<(), BlueprintError> {
+        self.base.flush(tree, store, &mut self.skin)?;
+        let _ = self.base.take_delta();
+        Ok(())
+    }
+
+    pub fn capture_input(&mut self, ui: &HostedSurface, event: &InputEvent) {
+        self.input = Some(self.base.capture_input(&ui.tree, event));
+    }
+
+    pub fn route_input(
+        &mut self,
+        ui: &mut HostedSurface,
+        catalog: &AssetCatalog,
+        event: &InputEvent,
+        response: &mut InputResponse,
+    ) -> Result<()> {
+        let Some(input) = self.input.take() else {
+            return Ok(());
+        };
+        let revision = self.base.state(self.results).map(|state| state.revision());
+        self.base
+            .route_input(&mut ui.tree, &mut ui.store, ui.root, event, input, response);
+        for attempt in ui
+            .tree
+            .take_matching_dismiss_attempts(|attempt| attempt.root == self.suggestions)
+        {
+            response.consumed |=
+                self.base
+                    .resolve_collection_dismissal(&mut ui.tree, &ui.store, attempt, true);
+        }
+        if let Some(state) = self.base.state(self.results)
+            && Some(state.revision()) != revision
+        {
+            let value = state.accepted_value().clone();
+            let pick = ui.store.action_interner_mut().intern(ASSET_PICK_ACTION);
+            let seat = event.seat();
+            let source = ui.tree.active_input_device_for_seat(seat).source();
+            ui.tree
+                .emit_trigger(self.picker.parts().results, pick, Some(value), source, seat);
+        }
+        if self
+            .base
+            .collection(self.search)
+            .is_some_and(|state| state.filter_query() != self.query)
+        {
+            self.refresh_assets(ui, catalog)?;
+        }
+        if ui.tree.layers().contains(self.panel) {
+            self.picker
+                .refresh_layout(&mut ui.tree, &mut ui.store, &mut self.base)?;
+        }
+        let _ = self.base.take_delta();
+        Ok(())
+    }
+
+    pub fn allows_drop(
+        &self,
+        ui: &HostedSurface,
+        catalog: &AssetCatalog,
+        target: NodeId,
+        payload: &DragPayload,
+        zone: DropZone,
+    ) -> bool {
+        self.picker
+            .allows_drop(&ui.tree, catalog, target, payload, zone)
     }
 
     pub fn prepare(
@@ -684,23 +823,14 @@ impl Preview {
         catalog: &AssetCatalog,
         document: &Document,
     ) -> Result<()> {
-        let preview = &document.targets.preview;
-        if self.revision != preview.mesh_revision {
-            self.inspector.refresh_targets_with_assets(
-                &mut ui.tree,
-                &mut ui.store,
-                &mut ui.widgets,
-                &document.targets,
-                catalog,
-            )?;
-            let name = catalog
-                .by_reference(&preview.mesh)
-                .map_or("Drop a Mesh from the Asset Browser", |asset| {
-                    asset.name.as_str()
-                });
-            set_label(&mut ui.store, "editor.preview_status", name);
-            self.revision = preview.mesh_revision;
+        if self.revision != document.targets.preview.mesh_revision {
+            self.refresh_reference(ui, catalog, document)?;
         }
+        if ui.tree.layers().contains(self.panel) {
+            self.picker
+                .refresh_layout(&mut ui.tree, &mut ui.store, &mut self.base)?;
+        }
+        let _ = self.base.take_delta();
         Ok(())
     }
 
@@ -709,29 +839,122 @@ impl Preview {
         ui: &mut HostedSurface,
         catalog: &AssetCatalog,
         document: &mut Document,
-        response: &mut InputResponse,
+        _response: &mut InputResponse,
     ) -> Result<(bool, Vec<HistoryDirection>)> {
-        let Document { targets, history } = document;
-        let actions = self.inspector.drain_target_actions_with_assets(
-            &mut ui.tree,
-            &mut ui.store,
-            &mut ui.widgets,
-            targets,
-            history,
-            catalog,
-            response,
-        )?;
         let mut changed = false;
         let mut replays = Vec::new();
-        for action in actions {
-            match action {
-                InspectorAction::BatchApplied(_) => changed = true,
-                InspectorAction::Forward(action) => {
-                    replays.extend(HistoryDirection::from_action(&ui.store, &action));
+        for action in ui.store.drain_actions(&mut ui.tree) {
+            if let UiAction::Trigger { source, action, .. } = action {
+                match ui.store.action_interner().resolve(action) {
+                    Some("editor.preview_asset_open") if source == self.trigger => {
+                        let open = !ui.tree.layers().contains(self.panel);
+                        if open {
+                            self.feedback(ui, "");
+                            self.refresh_assets(ui, catalog)?;
+                            let _ = ui.store.set(self.open, true.into());
+                        } else {
+                            self.close_picker(ui);
+                        }
+                        continue;
+                    }
+                    Some("editor.preview_asset_dismissed") if source == self.panel => {
+                        self.close_picker(ui);
+                        continue;
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if let UiAction::DragDrop {
+                target,
+                payload,
+                zone,
+                ..
+            } = &action
+                && self.picker.parts().drop_target == Some(*target)
+                && !self.allows_drop(ui, catalog, *target, payload, *zone)
+            {
+                self.feedback(ui, "Drop an available Mesh asset");
+                continue;
+            }
+            let Some(request) = self.picker.request(&ui.tree, &self.base, &action) else {
+                replays.extend(HistoryDirection::from_action(&ui.store, &action));
+                continue;
+            };
+            self.inspector.refresh(&document.targets);
+            match document.edit(|sink| {
+                self.inspector
+                    .assign_asset(MESH, catalog, request.assignment, sink)
+            }) {
+                Ok(receipt) => {
+                    changed |= !receipt.applied.changes.is_empty();
+                    request.acknowledge(
+                        &mut ui.tree,
+                        &mut ui.store,
+                        &mut self.base,
+                        Ok(document.targets.preview.mesh_revision),
+                    );
+                    self.close_picker(ui);
+                    self.feedback(ui, "");
+                    self.refresh_reference(ui, catalog, document)?;
+                }
+                Err(issue) => {
+                    self.feedback(ui, issue.message.as_str());
+                    request.acknowledge(&mut ui.tree, &mut ui.store, &mut self.base, Err(issue));
+                }
             }
         }
+        self.flush_mount(&mut ui.tree, &mut ui.store)?;
         Ok((changed, replays))
+    }
+
+    fn close_picker(&mut self, ui: &mut HostedSurface) {
+        let _ = ui.tree.close_layer(self.suggestions);
+        let _ = ui.store.set(self.open, false.into());
+    }
+
+    fn feedback(&self, ui: &mut HostedSurface, message: &str) {
+        let _ = self.skin.set_local(
+            &mut ui.store,
+            self.skin.root_instance(),
+            "feedback",
+            message.into(),
+        );
+    }
+
+    fn refresh_reference(
+        &mut self,
+        ui: &mut HostedSurface,
+        catalog: &AssetCatalog,
+        document: &Document,
+    ) -> Result<()> {
+        let preview = &document.targets.preview;
+        self.reference = preview.mesh.as_str().into();
+        self.revision = preview.mesh_revision;
+        let name = catalog
+            .by_reference(&preview.mesh)
+            .map_or("Drop a Mesh from the Asset Browser", |asset| {
+                asset.name.as_str()
+            });
+        set_label(&mut ui.store, "editor.preview_status", name);
+        self.refresh_assets(ui, catalog)
+    }
+
+    fn refresh_assets(&mut self, ui: &mut HostedSurface, catalog: &AssetCatalog) -> Result<()> {
+        self.picker.refresh(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut self.base,
+            &mut self.skin,
+            catalog,
+            &self.field,
+            &self.reference,
+        )?;
+        self.query = self
+            .base
+            .collection(self.search)
+            .ok_or("Missing asset search state")?
+            .filter_query()
+            .into();
+        Ok(())
     }
 }

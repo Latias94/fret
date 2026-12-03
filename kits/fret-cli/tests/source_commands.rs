@@ -95,8 +95,10 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| name.as_str() != "icons")
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(palette, 49);
-    assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#4c9aff");
+    assert_eq!(palette, 76);
+    assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#272f3b");
+    assert_eq!(studio["axis"]["x"]["base"]["$value"]["hex"], "#ef7676");
+    assert_eq!(studio["axis"]["x"]["ink"]["$value"]["hex"], "#ffa5a4");
     let icon_catalog: serde_json::Value = serde_json::from_str(&fret(&[
         "tokens",
         "fret-to-dtcg",
@@ -117,10 +119,10 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
     );
     assert_eq!(
         tokens["studio"]["shadow"]["overlay"]["$value"]["alpha"],
-        0.6
+        0.4
     );
     assert_eq!(
         tokens["studio"]["status"]["info-tint"]["$value"]["hex"],
-        "#253b59"
+        "#243144"
     );
 }
