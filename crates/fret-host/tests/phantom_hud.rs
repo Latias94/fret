@@ -510,7 +510,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
     let combat = capture(&hud, "combat")?;
     let amber = |[r, g, b, _]: [u8; 4]| r > 210 && g > 103 && r > b.saturating_add(75);
     assert!(
-        region(&combat, [526, 225, 665, 421], amber) > 260,
+        region(&combat, [526, 225, 665, 421], amber) > 3000,
         "reverse-Z blade surface"
     );
     assert!(
@@ -564,7 +564,7 @@ fn metal_offscreen_capture() -> hud::Result<()> {
         "masked portrait and speed lines"
     );
     assert!(
-        region(&cutin, [680, 396, 970, 421], red) < 100,
+        region(&cutin, [920, 360, 1120, 440], red) < 100,
         "transparent mask and clipped edge preserve the arena"
     );
 

@@ -1056,6 +1056,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-dock"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fret-fluent"
 version = "0.2.0"
 dependencies = [
@@ -1098,6 +1106,7 @@ dependencies = [
  "fret-a11y",
  "fret-core",
  "fret-data",
+ "fret-dock",
  "fret-render",
  "fret-wgpu",
  "fret-widgets",
@@ -1106,7 +1115,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster",
- "serde",
  "sys-locale",
  "thiserror 2.0.21",
  "uuid",

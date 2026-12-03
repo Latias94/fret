@@ -23,8 +23,8 @@ struct Raster {
     let x = c * p.x + s * p.z;
     let z = c * p.z - s * p.x;
     let y = p.y - 1.12;
-    let depth = 8.2 - (0.966 * z - 0.259 * y);
-    let up = 0.966 * y + 0.259 * z;
+    let depth = 8.2 - (0.966 * z + 0.259 * y);
+    let up = 0.966 * y - 0.259 * z;
     let diffuse = max(0.0, dot(vertex.normal, normalize(vec3(-0.48, 0.8, 0.4))));
     let lit = vertex.pigment.rgb * mix(0.32 + 0.68 * diffuse, 1.0, vertex.pigment.a);
     let fog = smoothstep(9.0, 19.0, depth);

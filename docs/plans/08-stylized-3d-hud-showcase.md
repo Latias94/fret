@@ -1,7 +1,7 @@
 # Plan 08: Stylized 3D Arena HUD Showcase (`examples/phantom_hud`)
 
 - **Priority**: P2 (Parallelizable immediately after Plan 03 — independent of Plans 05–07)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Paths**: `examples/phantom_hud/` (or `crates/fret-host/examples/phantom_hud/`)
 
