@@ -2,7 +2,7 @@
 
 - **Priority**: P1 (executes strictly after Plan 18 clears all architectural and state-machine debt).
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0016](../adr/0016-cross-boundary-tooling-ai-loop-and-open-registries.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0002](../adr/0002-capability-placement.md), [ADR-0003](../adr/0003-fret-source-model.md), [ADR-0006](../adr/0006-reactive-state.md), [ADR-0011](../adr/0011-host-settled-edits.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0024](../adr/0024-validated-tooling.md)
 - **Crates & Paths**: All root `crates/*`, `kits/fret-bindgen`, `kits/fret-tooling`, `kits/fret-cli`, `kits/fret-lsp`, `docs/contracts.md`, `docs/engine-integration.md` (plus separate external bridge repositories)
 
 ---

@@ -1,0 +1,39 @@
+# ADR-0004: Resolve Styles on One Node with Explicit Visual Projections
+
+- **Status**: Accepted
+- **Date**: 2026-12-04
+
+## Context & Decision Drivers
+
+- Styles must update when interaction changes without making every state change a broad rematch.
+- Independent skins need access to control state even when their node structures differ.
+- Each canonical property needs one effective value and an unambiguous binding owner.
+
+## Decision Outcome
+
+Match each selector against a single node using its tag, identity, classes,
+part, attributes, and resolved pseudo-states. Runtime-provided states, such as
+focus-within, are predicates on that node. Index rules and subscriptions so a
+change reaches the nodes and rules that read the changed state.
+
+Controllers publish the visual facts that skins need to declared control or
+semantic-part endpoints. A skin reads those projections through local selector
+predicates. Runtime attribute channels own their entries independently, so
+clearing one channel preserves state supplied by another.
+
+Resolve stylesheet rules by layer, specificity, caller-class precedence, and
+source order. Inline declarations take precedence. One effective declaration
+owns the value, subscription, and any write target and commit policy; transitions
+interpolate the displayed value. See [Core Contracts](../contracts.md) and the
+[language reference](../fret-language-spec.md) for the ordering rules.
+
+## Consequences & Trade-offs
+
+- **Gains**: Style updates have bounded targets, independent skins share controller behavior, and edits route through one winning binding.
+- **Costs**: A relationship that matters visually must be represented as a runtime predicate or declared projection endpoint.
+
+## Considered Options
+
+- **Single-node matching with projections (Chosen)**: It exposes the visual facts skins need at the nodes that consume them.
+- **Ancestor and sibling combinators (Rejected)**: Relational matching makes markup expressive but expands the nodes that may need rematching when state changes.
+- **Controllers writing skin classes (Rejected)**: It is direct for one skin but couples behavior to class names and template structure.

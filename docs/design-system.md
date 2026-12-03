@@ -1,6 +1,6 @@
 # Fret Design System & Component Extensibility Spec (`v0.2.0`)
 
-This document defines visual design, interaction states, and composition for the official `.fret` registries. App follows the neutral Coss UI, Base UI, and shadcn visual style. Studio uses a compact graphite palette and token-based accents. [Design system decision](./adr/0011-design-system-ui-state-and-composability.md)
+This document defines visual design, interaction states, and composition for the official `.fret` registries. App follows the neutral Coss UI, Base UI, and shadcn visual style. Studio uses a compact graphite palette and token-based accents. [Skin-agnostic controls ADR](./adr/0012-skin-agnostic-controls.md) | [Lexical themes ADR](./adr/0007-lexical-themes.md)
 
 ---
 
@@ -16,7 +16,7 @@ Fret delivers modern SaaS and pro-editor aesthetics inside its lean, manifest-go
 
 ---
 
-## 2. Orthogonal 5-Dimension UI State Architecture (`ADR-0011`)
+## 2. Orthogonal 5-Dimension UI State Architecture (`ADR-0012`)
 
 Never collapse distinct UI states into one ambiguous `active` flag. Fret widens `PseudoState` to **`u16`** so five independent dimensions coexist cleanly in SoA with zero allocation:
 
@@ -53,7 +53,7 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 | `font.ui` / `font.mono` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` | `"system-ui, sans-serif"` / `"ui-monospace, monospace"` |
 
 > [!NOTE]
-> **Resting Chrome vs Contrast Affordance Separation (`ADR-0012`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), modern Light and Dark themes separate quiet resting chrome (`border.subtle` / `border.default` — refined `#e4e7ec` / `#cfd5df` on Light, `#ffffff12` / `#ffffff22` on Dark, no light-mode bevels, whisper `5%` card shadows) from high-contrast interactive affordances (`border.strong` `#64748b` / `#ffffff44` on checkboxes, radios, switches, slider thumbs, and hover states, vivid `border.focus` rings, and strict `>= 3:1` / `>= 7:1` guarantees across High-Contrast themes), verified by GPU pixel readback.
+> **Resting Chrome vs Contrast Affordance Separation (`ADR-0007`)**: Because `fret-wgpu` composites in linear light (`pipeline.rs`), modern Light and Dark themes separate quiet resting chrome (`border.subtle` / `border.default` — refined `#e4e7ec` / `#cfd5df` on Light, `#ffffff12` / `#ffffff22` on Dark, no light-mode bevels, whisper `5%` card shadows) from high-contrast interactive affordances (`border.strong` `#64748b` / `#ffffff44` on checkboxes, radios, switches, slider thumbs, and hover states, vivid `border.focus` rings, and strict `>= 3:1` / `>= 7:1` guarantees across High-Contrast themes), verified by GPU pixel readback.
 
 ### 3.2 Form Spine & Priority Components
 - **Metrics**: `xs=12px (lh 1.35)`, `sm=13px (lh 1.45)`, `md=14px (lh 1.45)`, `lg=16px (lh 1.35, -0.015em)`, `xl=18px (lh 1.3, -0.02em)`. Weights: `400` body, **`500`** controls/labels/tabs/card titles, `600` page titles. Control heights `sm=28, md=34–36, lg=40`; radii `sm=6, md=8, lg=12, pill=999`.
@@ -142,7 +142,7 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 | App `Accordion` chevron | Apply the target rotation in `0ms`. | Apply the target rotation in `0ms`. |
 | Overlay entrance and exit | `100–140ms` opacity and scale. An interrupted exit may reopen the same layer. | Finite non-essential animations reach their terminal state on the same tick, including an exit already in flight. |
 
-Looping non-essential keyframes hold at `t = 0`. Essential timelines keep their clock. [ADR-0008](./adr/0008-theming-i18n-assets-and-sandbox.md)
+Looping non-essential keyframes hold at `t = 0`. Essential timelines keep their clock. [ADR-0020](./adr/0020-data-driven-motion.md)
 
 ### 6.3 Official component catalog
 
@@ -168,7 +168,7 @@ Looping non-essential keyframes hold at `t = 0`. Essential timelines keep their 
 ## 7. 4-Layer Component Composition & Extensibility Architecture
 
 1. **Layer 1 — Token & Theme Overrides.** Each presenting surface selects a palette and optional high-contrast layer. Explicit named density layers supply local metrics. Inline `tokens` blocks override individual values for a subtree and its logical overlays. [`.fret` language reference](./fret-language-spec.md#surface-palettes-and-density)
-2. **Layer 2 — Declarative `.fret` Composition & File-Scoped Governance (`ADR-0012`)**: File-private `style` rules by default (`export style` / `export template` for cross-file sharing), optional static `param`/`state` type annotations, single-node `O(1)` selectors (`.class[attr]:pseudo`, zero ancestor/descendant/sibling combinators; primitives mirror state onto child parts directly), single-winner `bind:` + `...rest` forwarding, dynamic `on-click` + bounded atomic `set`/`emit` local handlers, mixed named+default slots + `has_slot(...)`, and declarative `labelled-by` / `described-by` / `aria-label` / `aria-invalid` a11y wiring.
+2. **Layer 2 — Declarative `.fret` Composition & File-Scoped Governance (`ADR-0003`, `ADR-0004`, `ADR-0011`)**: File-private `style` rules by default (`export style` / `export template` for cross-file sharing), optional static `param`/`state` type annotations, single-node `O(1)` selectors (`.class[attr]:pseudo`, zero ancestor/descendant/sibling combinators; primitives mirror state onto child parts directly), single-winner `bind:` + `...rest` forwarding, dynamic `on-click` + bounded atomic `set`/`emit` local handlers, mixed named+default slots + `has_slot(...)`, and declarative `labelled-by` / `described-by` / `aria-label` / `aria-invalid` a11y wiring.
 3. **Layer 3 — Compound templates and headless controls.** `BaseRuntime` attaches controls from `fret_base::CONTROL_TAGS` to authored parts in templates such as `Field` and `ScrubNumber`. `ScrollArea` places overlay scroll bars around the built-in `scroll_view`. Reflection editing, docking, vector canvases, and runtime diagnostics use `fret-inspector`, `fret-dock`, `fret-canvas`, and `fret-devtools`.
 4. **Layer 4 — Ecosystem Distribution**: Both **copy-and-own** local `.fret` registries AND zero-I/O embedded **`kits/fret-ui-assets`** (`BuiltinAssetProvider` for `@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`) or disk overlays (`FsAssetProvider::mount_package`), backed by panel-per-file `build.rs` `fret-bindgen` and `fret check` CI validation.
 

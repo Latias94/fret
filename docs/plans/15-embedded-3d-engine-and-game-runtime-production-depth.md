@@ -2,7 +2,7 @@
 
 - **Priority**: P1. Builds on Plan 14 (`fret-canvas`, HUD wireframe recipes, and vertical suites).
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0009](../adr/0009-asset-resolution.md), [ADR-0016](../adr/0016-retained-text-editing.md), [ADR-0018](../adr/0018-unified-input-routing.md), [ADR-0022](../adr/0022-caller-owned-gpu-pass.md), [ADR-0023](../adr/0023-measured-cache-admission.md)
 - **Crates & Paths**: `crates/fret-render`, `crates/fret-core`, `crates/fret-data`, `crates/fret-wgpu`, `crates/fret-cpu`, `crates/fret-host/examples/`, `docs/engine-integration.md`, `tools/check_boundaries.py`
 
 ---
@@ -21,7 +21,7 @@ Harden Fret's **hostless 3D engine embedding** and **game HUD runtime** from wor
 - **Offscreen VRAM & tile bandwidth observability**: Extend `FrameStats` (without creating a telemetry crate or adding shaders) with `backdrop_copy_bytes`, `peak_offscreen_attachment_bytes`, and `filter_pass_count`; benchmark inline draws, external textures, and backdrop blur on Apple Silicon and mobile TBDR profiles to document concrete budgets and fallback thresholds.
 
 ### Track `15b` — Game HUD Runtime Polish (MSDF Evaluation, Inline Sprites, Click-Through & Resource Producers)
-- **`WorldSpace3D` MSDF text evaluation**: Benchmark bitmap glyph atlases vs an optional multi-channel SDF (MSDF) glyph path at oblique angles, far distances, and continuous camera dolly; record peak atlas bytes and legibility diffs before deciding whether to promote an allowlisted MSDF entry into `BUILTIN_WGSL_MANIFEST` (ADR-0004).
+- **`WorldSpace3D` MSDF text evaluation**: Benchmark bitmap glyph atlases vs an optional multi-channel SDF (MSDF) glyph path at oblique angles, far distances, and continuous camera dolly; record peak atlas bytes and legibility diffs before deciding whether to promote an allowlisted MSDF entry into `BUILTIN_WGSL_MANIFEST` ([ADR-0022](../adr/0022-caller-owned-gpu-pass.md)).
 - **Declarative inline sprites in `.fret`**: Expose clean `.fret` authoring over Parley inline boxes (e.g., gamepad/keyboard button glyph icons embedded directly inside wrapped mixed CJK/Latin dialogue text with baseline alignment and zero custom shaping forks).
 - **Alpha-threshold click-through helper**: Ship a reusable `AlphaHitMask` / `HitFilter` host helper & test fixture proving irregular/non-rectangular HUD artwork passes transparent edge clicks/rays cleanly through to the underlying 3D scene.
 - **Resource producers & incremental LiveOps bundles**: Provide production reference producers for `asset://` compressed textures, `rt://`/`scene://` render targets, `ninepatch://`, and optional async decode placeholders, plus verifiable incremental hashed-manifest patching for `.fret`, Fluent messages, and sprite atlases.

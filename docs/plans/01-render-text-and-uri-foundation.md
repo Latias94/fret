@@ -2,7 +2,7 @@
 
 - **Priority**: P0 (Foundation Spine 1/4 — Serial)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md)
+- **Owning ADRs**: [ADR-0009](../adr/0009-asset-resolution.md), [ADR-0016](../adr/0016-retained-text-editing.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0022](../adr/0022-caller-owned-gpu-pass.md)
 - **Crates**: `fret-render`, `fret-wgpu`, `fret-core` (`text/`, `paint.rs`, `surface`), `fret-data` (`asset.rs`, `blueprint.rs`, `schema.rs`, `sandbox.rs`, `patch/style.rs`)
 
 ---

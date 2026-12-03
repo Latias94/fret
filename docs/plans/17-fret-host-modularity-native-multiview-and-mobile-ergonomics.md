@@ -2,7 +2,7 @@
 
 - **Priority**: P2 (modularization track `17a` can be pulled forward independently; native OS multiview track `17b` executes when full desktop multiview is prioritized).
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0015](../adr/0015-cpu-software-backend-and-damage-tracking.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0002](../adr/0002-capability-placement.md), [ADR-0018](../adr/0018-unified-input-routing.md), [ADR-0021](../adr/0021-shared-drawlist.md)
 - **Crates & Paths**: `crates/fret-host`, `kits/fret-dockspace`, `examples/settings-starter`, `tools/check_boundaries.py`
 
 ---

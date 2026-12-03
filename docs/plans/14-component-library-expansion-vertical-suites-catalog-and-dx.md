@@ -2,14 +2,14 @@
 
 - **Priority**: P1. Builds on Plan 13 (`13a`/`13b`/`13c`) and the `fret-canvas` feathered stroke/path/hit-test foundation.
 - **Status**: Ready ([execution index](README.md#active-sub-tracks))
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0016](../adr/0016-cross-boundary-tooling-ai-loop-and-open-registries.md), [ADR-0017](../adr/0017-retained-sync-invariants-lifecycle-primitives-and-stateful-verification.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0002](../adr/0002-capability-placement.md), [ADR-0007](../adr/0007-lexical-themes.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0024](../adr/0024-validated-tooling.md), [ADR-0025](../adr/0025-source-registries.md)
 - **Crates & Paths**: `crates/fret-base`, `crates/fret-canvas`, `crates/fret-inspector`, `crates/fret-devtools`, `crates/fret-host`, `crates/fret-dock` (retired), `kits/fret-dockspace` (new), `kits/fret-datetime` (new), `kits/fret-graph` (new), `kits/fret-timeline` (new), `kits/fret-grid`, `kits/fret-cli`, `kits/fret-tooling`, `kits/fret-lsp`, `kits/fret-test`, `registries/fret-ui-{app,studio,icons}`, `registries/recipes/`, `tools/check_boundaries.py`
 
 ---
 
 ## Goal
 
-Expand Fret's component library, professional Studio tool suites, Game HUD wireframe recipes, interactive catalog, and theme/upgrade DX **without bloating the hostless core or compromising compile-time hygiene**. Placement is governed strictly by architectural responsibility, dependency cost, and L1–L3 quality gates (ADR-0013), with zero arbitrary numeric quotas (Goodhart's Law).
+Expand Fret's component library, professional Studio tool suites, Game HUD wireframe recipes, interactive catalog, and theme/upgrade DX **without bloating the hostless core or compromising compile-time hygiene**. Placement is governed strictly by architectural responsibility, dependency cost, and L1–L3 quality gates ([ADR-0002](../adr/0002-capability-placement.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md)), with zero arbitrary numeric quotas.
 
 ---
 
@@ -91,7 +91,7 @@ Keep the following permanently OUTSIDE `crates/` and `kits/` (support them stric
 
 ## 5. Mandatory Acceptance Criteria
 
-- Every new `fret-base` primitive and official skin passes all applicable **L1–L3** tiers ([ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)): multimodal keyboard/gamepad/pointer interaction, live `accesskit_consumer::Tree` replay across two structurally independent skins, and shrinkable `UiOp` stateful stress tests.
+- Every new `fret-base` primitive and official skin passes all applicable **L1–L3** tiers ([ADR-0012](../adr/0012-skin-agnostic-controls.md)): multimodal keyboard/gamepad/pointer interaction, live `accesskit_consumer::Tree` replay across two structurally independent skins, and shrinkable `UiOp` stateful stress tests.
 - `kits/fret-datetime` builds with `jiff` (`default-features = false`), zero ambient clocks, zero `chrono`, and passes `wasm32-unknown-unknown` + keyboard/range/IME/AccessKit tests.
 - `kits/fret-graph` passes dual-host integration tests (**Animation State Machine** + **Shader Graph**) proving identical coordinates across cards/wires/hit-testing, cancellable reconnects, single-transaction drags, and 1,000-wire zero-atlas-upload GPU rendering (`<= 8` draws).
 - `kits/fret-timeline` passes virtualized track/key drag, snap, cancel, single-gesture Undo transaction, and synchronized `DopeSheet`/`CurveEditor` tests.

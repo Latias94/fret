@@ -2,7 +2,7 @@
 
 - **Priority**: P1 (Parallelizable into 3 Independent Tracks after Plan `04a`)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0014](../adr/0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0002](../adr/0002-capability-placement.md), [ADR-0011](../adr/0011-host-settled-edits.md), [ADR-0017](../adr/0017-semantic-projection.md), [ADR-0019](../adr/0019-scoped-commands.md)
 - **Crates**: `crates/fret-dock`, `crates/fret-canvas`, `crates/fret-inspector`, `crates/fret-devtools` (all hostless, WASM-ready, zero `wgpu`/`winit`/`accesskit`, zero skin hardcoding; registered in `tools/check_boundaries.py`)
 
 ---
@@ -12,7 +12,7 @@
 - **Responsibilities**:
   - Extract pure hostless docking logic out of `crates/fret-host/src/dock.rs` into `crates/fret-dock`.
   - Provide authoritative pane tree (`Split`, `Tabs`, `ContainedFloating`), active pane tracking, 5-way center + 4-way edge drop-guide targeting with hysteresis, non-interactive live drag preview ghost reconciliation (reusing one overlay across targets without remounting documents), fail-closed `PointerClearance`, deferred `ClosePlan`, versioned `WorkspaceLayout` / `DockspaceDocument` serialization with cold-start monitor clamping, and explicit native tear-out / dock-back presentation protocol for `fret-host`.
-  - Publish active document pane context for [ADR-0014](../adr/0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) detached-utility-window fallback layers.
+  - Publish active document pane context for [ADR-0019](../adr/0019-scoped-commands.md) detached-utility-window fallback layers.
 - **Verification**: Pass host-conformance scenarios (`L01`–`L08` center merge, N/S/E/W split, contained floating, native tear-out/dock-back, cancel/occlusion/rejection rollback, cold-start recovery) plus preservation of scroll, drafts, focus, and explicit IME handoff/settlement policy.
 
 ## Track B: `fret-canvas` (Hostless 2D Vector Painter, `ViewPanner`, Curve & Gradient)

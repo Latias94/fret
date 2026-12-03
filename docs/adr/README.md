@@ -1,25 +1,48 @@
-# Fret Architecture Decision Records (ADRs)
+# Architecture Decision Records
 
-This directory contains the Architecture Decision Records for **Fret**. Every ADR defines one authoritative enduring architectural decision and its trade-offs. Current public API behavior lives in [`docs/contracts.md`](../contracts.md), concrete `.fret` syntax in [`docs/fret-language-spec.md`](../fret-language-spec.md), and implementation status in [`docs/ui-semantics-matrix.md`](../ui-semantics-matrix.md).
+This index names the ADR that owns each enduring architectural decision. Current runtime APIs and ABI budgets live in [Core Contracts](../contracts.md), authoring syntax in the [`.fret` language specification](../fret-language-spec.md), and execution status in the [implementation plan index](../plans/README.md).
 
-## Index
+## Topology and Governance
 
-| ADR | Title | Authoritative Scope | Status |
-| --- | --- | --- | --- |
-| [0001](./0001-hostless-topology-and-budgets.md) | Hostless Layering, Structural Invariants & Portable Core | Unidirectional hostless layering, zero engine coupling, `unsafe_code = "forbid"`, manifest-governed WGSL, deterministic clocks & cross-target portability | Accepted |
-| [0002](./0002-three-tier-state-and-reactive-bindings.md) | Three-Tier State, Static-DAG `CompiledExpr` & `UiAction` | `DataStore`, `TreeId`, typed handles, static-DAG flush, selector buckets, two-way bindings, `UiAction` & `UiCue` | Accepted |
-| [0003](./0003-fret-kdl-grammar-and-hot-reload.md) | `.fret` KDL v2 Grammar, Single-Node Cascade, Composition & In-Place Hot-Reload | KDL v2 assets, single-node `@layer`/specificity/`:not(...)` cascade, `slot merge-props`, lexical `provide`/`consume`, hot-reload & tree ownership | Accepted |
-| [0004](./0004-drawlist-and-lean-wgpu-pipeline.md) | Unified `DrawList`, Lean `fret-wgpu` & `vello_gpu` Seam | Shared `WgpuUiRenderer`/`UiPassState`, reusable `DrawList` side-tables, color/HDR/leases, Anti-Goodhart WGSL manifest & lazy pipelines, 2.5D/`RenderSlot`, `BoundsTree` & Vello seam | Accepted |
-| [0005](./0005-incremental-layout-text-ime-and-a11y.md) | Incremental `taffy` Layout, Native `parley`, Responsive RTL, IME & A11y | `taffy` incremental solve, `Length`/`ViewportMetrics`, RTL, `parley`/`fontique` optical typography & font-discovery boundary, UTF-16 IME, pull-based `A11yCursor` | Accepted |
-| [0006](./0006-headless-behaviors-widgets-and-reflection.md) | Headless Behavior Engines, Pooled Virtualization & `UiReflect` | `fret-core::behaviors`, headless primitive admission, persistent pooled virtual row identity & `AccessId` rotation, `UiReflect` multi-select inspection | Accepted |
-| [0007](./0007-unified-input-focus-keymaps-and-dnd.md) | Unified Input Routing, Multi-Device Focus, Keymaps & Drag-and-Drop | `PointerFilter` & passive scroll bubbling, 2D/3D press ownership, capture vs OS lock/clipboard, `FocusMode`/`FocusScope`/`SpatialNav`, `Keymap`, `DragSession`, `UiCue` | Accepted |
-| [0008](./0008-theming-i18n-assets-and-sandbox.md) | Theming, Color Algebra, Hostless i18n, Sans-IO Assets, Motion & Sandboxed `PatchOp` | Runtime theme stack, linear-safe OKLab/OKLCH color algebra, `Localizer`, paint-only motion, `@org/pkg` vs `protocol://` URIs, sandboxed `PatchOp` | Accepted |
-| [0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md) | Extension Boundaries, Observability Spine, Macros & Ecosystem Governance | `CustomMaterial`, RenderTextures, external widget protocol, engine click arbitration, `UiObserver`/`BatchBreakCounts`/`fret-test`, macros & 36-token contract | Accepted |
-| [0010](./0010-performance-registries-and-non-goals.md) | Retained SoA Cache Discipline, Official `.fret` Registries & Non-Goals | Retained SoA cache discipline, `B1`–`B7` benchmarks, registry layering and naming, and scope boundaries | Accepted |
-| [0011](./0011-design-system-ui-state-and-composability.md) | Orthogonal UI State Model, Dual-Registry Coexistence & Single-Instance Visual Primitives | 5D orthogonal UI state, `EditMode::{Absolute, RelativeDelta}`, per-surface dual-registry coexistence, declarative a11y linking & single-instance `SdfQuad`/`Icon` | Accepted |
-| [0012](./0012-foundation-contracts-overlays-and-local-actions.md) | Instance Identity, Single-Writer Bindings, Staged Atomic Actions & Surface Coordinate Mapping | Single-winner `...rest` & vector channels, hierarchical instance `state`, staged atomic `set`/`emit`, file-scoped styles, `UiScalePolicy`/4-mode sizing & `PasswordInput` privacy | Accepted |
-| [0013](./0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) | Skin-Agnostic Controller Contracts & Responsibility Layering | Static `part`/port descriptors, independent-skin verification bar & responsibility-based crate/ecosystem placement | Accepted |
-| [0014](./0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) | Scoped Command Context & Routing | Single-route hover/focus arbitration, per-key context slots & cross-key consistency, authorized fallback, chord locking & zero-side-effect availability/execution | Accepted |
-| [0015](./0015-cpu-software-backend-and-damage-tracking.md) | Optional Pure-CPU Software Backend (`fret-cpu`), Damage Tracking & Dual-Backend Contract | Shared `DrawList` ABI, pure-Rust `#![forbid(unsafe_code)]` `fret-cpu`, 3-rect `DamageRegion`/`DamageHistory`, `HostBackend::Auto` (`softbuffer`/Canvas2D) & dual-tier goldens | Accepted |
-| [0016](./0016-cross-boundary-tooling-ai-loop-and-open-registries.md) | `.fret` Cross-Boundary Tooling, Content-Gated Bindgen & Open Registries | Manifest-driven bindgen, shared tooling core, verified source edits, and open registry distribution | Accepted |
-| [0017](./0017-retained-sync-invariants-lifecycle-primitives-and-stateful-verification.md) | Retained Multi-Structure Invariants, Kernel Lifecycle Primitives & Shrinkable Stateful Verification | Direct `LayoutPartialTree` (zero mirrored `TaffyTree`), `RemovalCursor` `RemovalLagged` prune, `ControlledPort`, ABA-proof `NodePool`, `FocusGuard` + `accesskit_consumer` replay, stale-state-free reload & shrinkable `Arbitrary` `UiOp` oracles | Accepted |
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [ADR-0001](./0001-hostless-runtime.md) | Host-Owned Platform Services | Accepted |
+| [ADR-0002](./0002-capability-placement.md) | Place Capabilities by Responsibility and Measured Cost | Accepted |
+
+## `.fret` Language, State, and Resources
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [ADR-0003](./0003-fret-source-model.md) | One Declarative KDL v2 Source Model | Accepted |
+| [ADR-0004](./0004-single-node-cascade.md) | Resolve Styles on One Node with Explicit Visual Projections | Accepted |
+| [ADR-0005](./0005-keyed-reconciliation.md) | Reconcile Validated Assets In Place | Accepted |
+| [ADR-0006](./0006-reactive-state.md) | Settle Explicit Binding Dependencies Locally | Accepted |
+| [ADR-0007](./0007-lexical-themes.md) | Resolve Themes by Presenting Surface and Lexical Scope | Accepted |
+| [ADR-0008](./0008-injected-localization.md) | Inject Localization at the Host Boundary | Accepted |
+| [ADR-0009](./0009-asset-resolution.md) | Resolve Package Imports and External Assets Separately | Accepted |
+| [ADR-0010](./0010-restricted-mounts.md) | Validate Restricted Patches Before Commit | Accepted |
+
+## Edits, Controls, Lifecycle, and Input
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [ADR-0011](./0011-host-settled-edits.md) | Let Hosts Settle Domain Edits and Undo | Accepted |
+| [ADR-0012](./0012-skin-agnostic-controls.md) | Bind Headless Controls Through Semantic Parts | Accepted |
+| [ADR-0013](./0013-retained-lifecycle.md) | Retire Interaction Before Visual Exit | Accepted |
+| [ADR-0014](./0014-keyed-virtualization.md) | Separate Item Identity from Reused Slots | Accepted |
+| [ADR-0015](./0015-incremental-layout.md) | Solve Incremental Layout Directly on the Retained Tree | Accepted |
+| [ADR-0016](./0016-retained-text-editing.md) | Share Shaped Text Geometry with Editing and Host IME | Accepted |
+| [ADR-0017](./0017-semantic-projection.md) | Project One Retained Semantics Model Incrementally | Accepted |
+| [ADR-0018](./0018-unified-input-routing.md) | Route Multimodal Input Through Retained Ownership | Accepted |
+| [ADR-0019](./0019-scoped-commands.md) | Capture One Authorized Command Route | Accepted |
+| [ADR-0020](./0020-data-driven-motion.md) | Advance Declarative Motion on Host Time | Accepted |
+
+## Rendering, Caching, and Ecosystem
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [ADR-0021](./0021-shared-drawlist.md) | Share One Paint ABI Across GPU and CPU Backends | Accepted |
+| [ADR-0022](./0022-caller-owned-gpu-pass.md) | Record GPU Draws into Caller-Owned Passes | Accepted |
+| [ADR-0023](./0023-measured-cache-admission.md) | Admit Retained Caches Against Measured Workloads | Accepted |
+| [ADR-0024](./0024-validated-tooling.md) | Share Runtime Validation and Separate Publication Authority | Accepted |
+| [ADR-0025](./0025-source-registries.md) | Distribute UI Components as Open Source Assets | Accepted |

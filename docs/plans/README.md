@@ -36,25 +36,25 @@ flowchart TD
 
 | # | Plan Document | Priority | Execution Mode | Status | Owning ADRs |
 | --- | --- | --- | --- | --- | --- |
-| **01** | [01-render-text-and-uri-foundation.md](./01-render-text-and-uri-foundation.md) | P0 | Serial | Done | ADR-0004, ADR-0005, ADR-0008 |
-| **02** | [02-layout-scroll-input-and-scoped-commands.md](./02-layout-scroll-input-and-scoped-commands.md) | P0 | Serial | Done | ADR-0005, ADR-0007, ADR-0014 |
-| **03** | [03-fret-cascade-color-composition-and-row-pool.md](./03-fret-cascade-color-composition-and-row-pool.md) | P0 | Serial | Done | ADR-0002, ADR-0003, ADR-0006, ADR-0008, ADR-0011, ADR-0012 |
-| **04** | [04-headless-base-protocol-and-controls.md](./04-headless-base-protocol-and-controls.md) | P0 | Serial gate (`04a`), then Parallel (`04b`) | Done | ADR-0006, ADR-0011, ADR-0013 |
-| **05** | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./05-studio-subsystems-dock-canvas-inspector-devtools.md) | P1 | Parallel (3 independent crates after `04a`) | Done | ADR-0001, ADR-0006, ADR-0013, ADR-0014 |
-| **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | Done | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
-| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Done | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
-| **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0004, ADR-0007, ADR-0009 |
-| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0004, ADR-0013, ADR-0015 |
-| **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Done | ADR-0006, ADR-0010, ADR-0013 |
-| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | Done | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013, ADR-0016 |
-| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Done | ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
-| **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | In Progress | ADR-0002, ADR-0003, ADR-0006, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014 |
-| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| `14d`) | Ready | ADR-0001, ADR-0004, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0016, ADR-0017 |
-| **15** | [15-embedded-3d-engine-and-game-runtime-production-depth.md](./15-embedded-3d-engine-and-game-runtime-production-depth.md) | P1 | Parallel (`15a` \| `15b` \| `15c`) | Planned | ADR-0001, ADR-0004, ADR-0005, ADR-0007, ADR-0008, ADR-0009 |
-| **16** | [16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md](./16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) | P1 | Parallel (`16a` \| `16b` \| `16c`) | Planned | ADR-0005, ADR-0007, ADR-0009, ADR-0010, ADR-0016, ADR-0017 |
-| **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` → (`17b` \| `17c`) | Planned | ADR-0001, ADR-0007, ADR-0013, ADR-0015 |
-| **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | Planned | All ADRs |
-| **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | Planned | ADR-0001, ADR-0003, ADR-0004, ADR-0009, ADR-0016 |
+| **01** | [01-render-text-and-uri-foundation.md](./01-render-text-and-uri-foundation.md) | P0 | Serial | Done | ADR-0009, ADR-0016, ADR-0021, ADR-0022 |
+| **02** | [02-layout-scroll-input-and-scoped-commands.md](./02-layout-scroll-input-and-scoped-commands.md) | P0 | Serial | Done | ADR-0015, ADR-0018, ADR-0019 |
+| **03** | [03-fret-cascade-color-composition-and-row-pool.md](./03-fret-cascade-color-composition-and-row-pool.md) | P0 | Serial | Done | ADR-0003, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0011, ADR-0014 |
+| **04** | [04-headless-base-protocol-and-controls.md](./04-headless-base-protocol-and-controls.md) | P0 | Serial gate (`04a`), then Parallel (`04b`) | Done | ADR-0011, ADR-0012, ADR-0014 |
+| **05** | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./05-studio-subsystems-dock-canvas-inspector-devtools.md) | P1 | Parallel (3 independent crates after `04a`) | Done | ADR-0001, ADR-0002, ADR-0011, ADR-0017, ADR-0019 |
+| **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | Done | ADR-0001, ADR-0008, ADR-0009, ADR-0010, ADR-0017, ADR-0024 |
+| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Done | ADR-0007, ADR-0012, ADR-0020, ADR-0025 |
+| **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0018, ADR-0020, ADR-0022 |
+| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0021, ADR-0023 |
+| **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Done | ADR-0002, ADR-0012, ADR-0014 |
+| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | Done | ADR-0003, ADR-0005, ADR-0010, ADR-0024, ADR-0025 |
+| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Done | ADR-0001, ADR-0005, ADR-0011, ADR-0013, ADR-0014, ADR-0017, ADR-0018, ADR-0022 |
+| **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | In Progress | ADR-0004, ADR-0006, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0018, ADR-0019 |
+| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| ADR-0001, ADR-0002, ADR-0007, ADR-0012, ADR-0024, ADR-0025 | Ready | ADR-0001, ADR-0004, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0016, ADR-0017 |
+| **15** | [15-embedded-3d-engine-and-game-runtime-production-depth.md](./15-embedded-3d-engine-and-game-runtime-production-depth.md) | P1 | Parallel (`15a` \| `15b` \| ADR-0001, ADR-0009, ADR-0016, ADR-0018, ADR-0022, ADR-0023 | Planned | ADR-0001, ADR-0004, ADR-0005, ADR-0007, ADR-0008, ADR-0009 |
+| **16** | [16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md](./16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) | P1 | Parallel (`16a` \| `16b` \| ADR-0014, ADR-0017, ADR-0018, ADR-0023, ADR-0024 | Planned | ADR-0005, ADR-0007, ADR-0009, ADR-0010, ADR-0016, ADR-0017 |
+| **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` → (`17b` \| `17c`) | ADR-0001, ADR-0002, ADR-0018, ADR-0021 | ADR-0001, ADR-0007, ADR-0013, ADR-0015 |
+| **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | All ADRs | All ADRs |
+| **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0011, ADR-0021, ADR-0024 | ADR-0001, ADR-0003, ADR-0004, ADR-0009, ADR-0016 |
 
 ### Active sub-tracks
 
@@ -68,7 +68,7 @@ flowchart TD
 ## Shared Non-Negotiable Invariants (Every Plan)
 
 1. **Hostless layering**: Hostless crates never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine; every new workspace crate registers its allowed/forbidden dependency edges in `tools/check_boundaries.py`.
-2. **Shader & safety discipline**: Every built-in `.wgsl` file in `crates/fret-wgpu` is registered in `BUILTIN_WGSL_MANIFEST` (`tools/check_boundaries.py`, ADR-0004: zero permutation explosion, lazy optional pipelines, universal primitives only), `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
+2. **Shader & safety discipline**: Every built-in `.wgsl` file in `crates/fret-wgpu` is registered in `BUILTIN_WGSL_MANIFEST` (`tools/check_boundaries.py`, ADR-0002 / ADR-0022: lazy optional pipelines, universal primitives only), `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
 3. **Binary, memory & steady-frame budgets**: `size_of::<DrawCmd>() <= 64`, `size_of::<NodeKind>() <= 48`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `authored_tree_heap <= 8.35 MB` pre-layout / `<= 8.60 MB` post-layout, warmed `B1` (`0` allocs, `<= 2` draws), warmed `B3` (`0` allocs).
 4. **Deterministic clocks & WASM readiness**: Zero `Instant::now()`, `SystemTime::now()`, or `std::fs` in hostless or GPU crates; all hostless + `fret-wgpu` crates compile for `wasm32-unknown-unknown`.
 5. **Mandatory verification before committing locally on `main`**:

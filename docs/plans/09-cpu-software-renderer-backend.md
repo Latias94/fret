@@ -2,7 +2,7 @@
 
 - **Priority**: P2 (Parallelizable independently against `fret-render`; runs cleanly alongside Plan 07)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0023](../adr/0023-measured-cache-admission.md)
 - **Crates**: `crates/fret-cpu` (new hostless pure-CPU backend), `crates/fret-render` (`DamageRegion`), `crates/fret-core` (damage accumulation), `crates/fret-host` (optional `backend-cpu` presentation via `softbuffer` / Canvas2D), `tools/check_boundaries.py`
 
 ---

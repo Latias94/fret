@@ -2,7 +2,7 @@
 
 - **Priority**: P0 (Pre-1.0 tech-debt removal before stabilizing grammar, CLI, or LSP)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
+- **Owning ADRs**: [ADR-0002](../adr/0002-capability-placement.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0014](../adr/0014-keyed-virtualization.md)
 - **Scope**: Delete `crates/fret-widgets/`, remove all `base_*` tag aliases from `crates/fret-base/`, migrate all remaining callers (`kits/fret-table`, `kits/fret-grid`, `crates/fret-host`, `kits/fret-test`, `kits/fret-cli`, `crates/fret-a11y`, `registries/`, `tools/`), and enforce strictly ONE authoritative headless control runtime (`fret-base`).
 
 ---

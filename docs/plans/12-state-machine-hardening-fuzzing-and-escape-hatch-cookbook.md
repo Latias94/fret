@@ -2,7 +2,7 @@
 
 - **Priority**: P1, before 1.0. Builds on Plan 10 and can run alongside Plan 11.
 - **Status**: Done ([execution index](README.md#active-sub-tracks))
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0017](../adr/0017-retained-sync-invariants-lifecycle-primitives-and-stateful-verification.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0005](../adr/0005-keyed-reconciliation.md), [ADR-0011](../adr/0011-host-settled-edits.md), [ADR-0013](../adr/0013-retained-lifecycle.md), [ADR-0014](../adr/0014-keyed-virtualization.md), [ADR-0017](../adr/0017-semantic-projection.md), [ADR-0018](../adr/0018-unified-input-routing.md), [ADR-0022](../adr/0022-caller-owned-gpu-pass.md)
 - **Crates & Paths**: `crates/fret-core`, `crates/fret-data`, `crates/fret-base`, `crates/fret-devtools`, `crates/fret-canvas`, `crates/fret-a11y`, `crates/fret-host`, `crates/fret-wgpu`, `kits/fret-table`, `kits/fret-grid`, `kits/fret-test`, `fuzz/`, `docs/custom-controls-cookbook.md`
 
 ---
@@ -30,7 +30,7 @@ runnable recipe for custom controls such as node graphs, timelines, and brushes.
      retirement separately through `MountDelta` for `BaseRuntime` and `fret-table` and
      the incremental change stream for `fret-a11y`.
 2. **One motion tick per tree (`fret-data`).** Guard `SurfaceFrame::finish` at tree/frame scope
-   according to [ADR-0001](../adr/0001-hostless-topology-and-budgets.md). Step two independent
+   according to [ADR-0001](../adr/0001-hostless-runtime.md). Step two independent
    roots on one `UiTree` with the same nonzero `dt` in one frame and assert both present, but
    motion advances once. Two independent trees each advance once on their own clocks.
 3. **Controlled edit settlement (`fret-base`).** Consolidate the `ValuePort::{Local, Controlled,
@@ -78,7 +78,7 @@ runnable recipe for custom controls such as node graphs, timelines, and brushes.
   lease. Verify rejected replacement and transaction failure leave the old texture drawable.
 - **In-tree popup fallback (`fret-host`).** If `inner_position()` or native global positioning
   is unavailable, as on Wayland, present the in-tree popup required by
-  [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md). A capability-path regression
+  [ADR-0018](../adr/0018-unified-input-routing.md). A capability-path regression
   must show that an unavailable origin creates no unpositioned OS window and preserves
   anchor, dismissal, and focus behavior.
 

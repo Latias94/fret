@@ -2,7 +2,7 @@
 
 - **Priority**: P0 Gate (mandatory before Plan 19 public API freeze and downstream ecosystem bridges).
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: All ADRs (`ADR-0001` through `ADR-0017`+)
+- **Owning ADRs**: All ADRs ([ADR Index](../adr/README.md))
 - **Crates & Paths**: Entire root workspace (`crates/*`), entire `kits/*` workspace, `registries/*`, `tools/check_boundaries.py`, `fuzz/`, `docs/adr/`, `docs/contracts.md`
 
 ---

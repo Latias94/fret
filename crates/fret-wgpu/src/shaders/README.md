@@ -1,6 +1,6 @@
 # Fret Built-In WGSL Shaders (Explicit Manifest, Zero Permutation Explosion)
 
-Enforced by `tools/check_boundaries.py` (`BUILTIN_WGSL_MANIFEST`) and ADR-0004. Every built-in
+Enforced by `tools/check_boundaries.py` (`BUILTIN_WGSL_MANIFEST`) and ADR-0022. Every built-in
 `.wgsl` module must represent a universal renderer primitive, share the `@group(0)` ABI with zero
 combinatorial variant generation, and compile optional pipelines lazily on first use.
 

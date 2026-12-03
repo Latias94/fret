@@ -2,7 +2,7 @@
 
 - **Priority**: P0 (Foundation Spine 3/4 — Serial, after Plan 02)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md), [ADR-0012](../adr/0012-foundation-contracts-overlays-and-local-actions.md)
+- **Owning ADRs**: [ADR-0003](../adr/0003-fret-source-model.md), [ADR-0004](../adr/0004-single-node-cascade.md), [ADR-0005](../adr/0005-keyed-reconciliation.md), [ADR-0006](../adr/0006-reactive-state.md), [ADR-0007](../adr/0007-lexical-themes.md), [ADR-0011](../adr/0011-host-settled-edits.md), [ADR-0014](../adr/0014-keyed-virtualization.md)
 - **Crates**: `fret-core` (`state.rs`, `behaviors/{placement,motion}.rs`), `fret-data`, `kits/fret-test`
 
 ---
@@ -20,7 +20,7 @@
    - Add sparse interned runtime `StateAttrs` (`SparseSecondaryMap<NodeId, SmallVec<[(AttrKeyId, AttrValId, AttrChannel); 4]>>`) on `UiTree` so controllers can project `data-side`, `data-align`, `data-orientation`, `data-highlighted`, `data-dirty`, `data-touched`, `data-popup-open`, `data-override`, `data-keyframe` with **per-channel ownership** (preventing Tooltip + Popover sharing a trigger from clobbering each other's attributes) and single-node `[data-*='...']` selector matching invalidating only the affected node.
 
 ## 2. Linear-Safe Perceptual Color Algebra (`crates/fret-data/src/expr/ops.rs`)
-Breaking pre-1.0 fix obeying [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md) §2:
+Color-algebra update obeying [ADR-0007](../adr/0007-lexical-themes.md):
 - `alpha(color, factor)`: strictly multiplicative (`color.a * clamp(factor, 0.0, 1.0)`), rejecting non-finite factors.
 - `with_alpha(color, abs)`: assigns absolute opacity (`clamp(abs, 0.0, 1.0)`).
 - `mix(a, b, t)`: clamp `t` to `[0.0, 1.0]`, convert straight linear `Color` endpoints to OKLab, premultiply `(L, a, b)` by each endpoint's alpha, interpolate premultiplied components and alpha, unpremultiply when resulting alpha `> 0.0` (canonical zero-alpha transparent when `== 0.0`), convert back to straight linear RGB (transparent red + opaque blue at `0.5` -> half-transparent blue with zero red fringe).

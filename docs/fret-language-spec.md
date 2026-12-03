@@ -182,7 +182,7 @@ to apply reactive changes to its semantic nodes.
 
 ### Attaching Rust Subtrees
 
-Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree. Mounts that track changes report the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#5-tree-ownership--single-patch-path)
+Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree. Mounts that track changes report the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0005-keyed-reconciliation.md)
 
 For a `tree_view`, put a `host_slot` with `part=content` inside a vertical `scroll_view`. Set
 `row-template="MyRow"` to mount fixed-structure row instances with writable string state
@@ -386,7 +386,7 @@ the write target.
 
 ---
 
-## 6. The 36 Canonical Semantic Tokens (`ADR-0009`)
+## 6. The 36 Canonical Semantic Tokens (`ADR-0007`)
 
 Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) share these 36 semantic tokens. A registry may add names for its own density, rim treatment, tinted statuses, and axes. Import its templates and themes under the same alias to isolate those names, for example `$app::control.height` and `$studio::control.height`.
 

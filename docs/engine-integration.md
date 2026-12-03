@@ -23,7 +23,7 @@ depth attachment and call `.with_sample_count(sample_count, &renderer)?` after s
 attachment formats. The renderer validates 1×, 2×, 4×, or 8× sampling against the enabled color
 and depth format capabilities. The depth comparison defaults to `LessEqual`. For Reverse-Z world
 panels, chain `.with_depth_compare(wgpu::CompareFunction::GreaterEqual)` after setting the depth format.
-[Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
+[Renderer ADR](adr/0022-caller-owned-gpu-pass.md)
 
 Mount controls with `BaseRuntime::mount` or compile with `fret_base::CONTROL_TAGS`, opt in to
 `MountOptions::track_changes`, and attach the mount with `BaseRuntime::attach`. Use the built-in
@@ -99,7 +99,7 @@ pointer.route(phase, physical_xy, ray, nearest_mesh_t, &panels, |target, event| 
 Compute `nearest_mesh_t` with the same ray origin and direction used for panel picking. The router tries the HUD first, then finite panel hits in increasing `t` until a surface consumes the press. Scene geometry wins equal-depth ties. A panel owner receives `PointerId::Ray(ray_id)` and logical positions on its current infinite plane, including positions outside the panel. A parallel ray cancels that gesture once. Forward platform capture loss and window blur to `pointer.cancel(dispatch)`. Call `pointer.remove_surface(target, dispatch)` before destroying a presented surface so its controllers receive the terminal event. On the web, call `setPointerCapture` for scene presses as well as UI presses and route `lostpointercapture` to the same cancel path.
 
 The sandbox uses a right-handed infinite Reverse-Z projection with near depth `1`, a `Depth32Float` attachment cleared to `0`, and `GreaterEqual` for both the opaque cube and the world panel. It prepares the preview's isolated HUD layer after the scene has rendered. The browser probe reads from the presented canvas and that frame's depth texture. [Sandbox](../crates/fret-wgpu/examples/embedded_3d_sandbox.rs) · [DPR 1 and 2 acceptance](../examples/verify_embedded_3d_sandbox.py)
-[Input ADR](adr/0007-unified-input-focus-keymaps-and-dnd.md) | [Foundation Contracts ADR](adr/0012-foundation-contracts-overlays-and-local-actions.md)
+[Input ADR](adr/0018-unified-input-routing.md) | [Host-Settled Edits ADR](adr/0011-host-settled-edits.md)
 
 ### 2. Drain actions and cues
 
@@ -216,7 +216,7 @@ submission index. Recall the belt after submission. Then record the UI pass in a
 submit it on the same queue. On WebGPU (`wasm32`), use `TextLayoutCache::register_font_bytes` to
 register a bundled font. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`, and
 renderer `FrameStats` before adding a cache.
-[Performance rules](adr/0010-performance-registries-and-non-goals.md)
+[Performance rules](adr/0023-measured-cache-admission.md)
 
 ## Zero-copy texture producers and consumers
 
@@ -286,7 +286,7 @@ across identical pass target keys. Stereo records each eye separately with its o
 and scene depth. Use separate state when the eyes have different preparation inputs or targets.
 Single-pass GPU multiview is outside the stereo contract. For large sets of `WorldSpace3D`
 panels, the host performs coarse frustum culling before `prepare` and uses the visible panels
-and nearest scene intersection for new pointer hits. [Rendering scope](adr/0010-performance-registries-and-non-goals.md)
+and nearest scene intersection for new pointer hits. [Rendering scope](adr/0022-caller-owned-gpu-pass.md)
 
 ## Fluent messages and right-to-left layout
 
@@ -389,7 +389,7 @@ can poll the provider, load the bytes, and register the resulting texture before
 
 Treat downloaded assets as sandboxed mounts. Expose only the model paths, material namespaces,
 assets, and capabilities needed by the mount. Stream edits into a shadow `BlueprintDraft` and
-publish only a successful validation and patch transaction. [Sandbox ADR](adr/0008-theming-i18n-assets-and-sandbox.md)
+publish only a successful validation and patch transaction. [Sandbox ADR](adr/0010-restricted-mounts.md)
 
 ## Custom GPU passes
 
@@ -404,7 +404,7 @@ using its registration. For many four-vertex quads, use a batchable pipeline and
 shader clip. For particles, set the custom draw's `vertex_count` to six vertices per particle and
 pull attributes with `vertex_index` in one additive draw. The renderer preserves paint order for
 this draw. Use premultiplied blend inputs where the pipeline requires them.
-[Extension ADR](adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+[Extension ADR](adr/0002-capability-placement.md)
 
 Spine2D and Live2D can render into external textures before the UI pass. This supports their
 native multi-slot compositing and masks. A caller with one compatible interleaved material can

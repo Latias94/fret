@@ -72,4 +72,4 @@ sample changes the value at every derived node. Fret verifies 999 evaluations pe
 Slint reads and checks the lazy terminal value. Fret verifies first-fork equality cutoff before
 warmup. The Fret B7 timing includes parsing and reconciliation. Tuning GPU pin lifetime,
 external texture batch breaks, or draft cloning requires measurements
-that isolate those costs under [ADR-0010](../../docs/adr/0010-performance-registries-and-non-goals.md).
+that isolate those costs under [ADR-0023](../../docs/adr/0023-measured-cache-admission.md).

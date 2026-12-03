@@ -1,26 +1,22 @@
-# Fret architecture
+# Fret Architecture
 
-Fret is a pure-Rust, hostless, data-driven retained UI engine for game HUDs and 3D/GPU studio
-tools. A caller can embed `fret-wgpu` in an existing render pass, use the same runtime for native
-windows with `fret-host`, or rasterize 2D UI with optional `fret-cpu`.
+Fret is a pure-Rust, hostless, data-driven retained UI engine for desktop apps, 3D studio workbenches, and in-game HUDs. Callers embed `fret-wgpu` in an existing GPU render pass, rasterize 2D UI with optional `fret-cpu`, or run native desktop windows through `fret-host`.
 
-## Authoritative Documentation Map (Single Source of Truth)
+## Authoritative Documentation Map
 
 | Document | Owns |
 | --- | --- |
-| [Architecture](#fret-architecture) | System topology, crate responsibilities, and the frame pipeline. |
-| [Core contracts](contracts.md) | Public runtime invariants, data ownership, and lifecycle guarantees. |
+| [Architecture](#fret-architecture) | System topology, crate responsibilities, dependency direction, and frame dataflow. |
+| [Core contracts](contracts.md) | Public runtime invariants, ABI and memory budgets, data ownership, and lifecycle guarantees. |
 | [Engine integration](engine-integration.md) | Host setup, input routing, frame scheduling, and rendering recipes. |
 | [`.fret` language reference](fret-language-spec.md) | Authoring syntax, declarations, expressions, properties, and selectors. |
 | [Design system](design-system.md) | Official registry visuals, interaction states, and composition patterns. |
 | [UI semantics matrix](ui-semantics-matrix.md) | Capability coverage, ownership by layer, and implementation status. |
-| [Architecture decision records](adr/README.md) | Accepted architectural decisions, rationale, and trade-offs. |
-| [Implementation plans](plans/README.md) | Canonical execution index, dependencies, delivery status, and acceptance criteria. |
+| [Architecture decision records](adr/README.md) | Enduring architectural decisions, trade-offs, and considered options. |
+| [Implementation plans](plans/README.md) | Execution index, dependencies, delivery status, and acceptance criteria. |
 | [Roadmap](roadmap.md) | Future product and ecosystem tracks. |
 
-Link to the owning document when referring to a contract, decision, or implementation plan.
-
-## Frame pipeline
+## Frame Pipeline
 
 ```mermaid
 flowchart LR
@@ -35,79 +31,45 @@ flowchart LR
   Core --> A11y["fret-a11y: AccessKit projection"]
 ```
 
-The host routes input, supplies frame time, and handles application actions and sensory cues.
-`fret-data` flushes bindings and updates `UiTree` in place. Layout uses retained Taffy caches and
-Parley text layout. Paint extraction reuses `DrawList`, `PaintCache` and the text cache. The
-warmed Phantom HUD test measures zero heap allocations during update and extraction.
-[Input and frame integration](engine-integration.md) | [HUD allocation test](../crates/fret-host/tests/phantom_hud.rs)
+The host supplies frame time, input, and platform services, and settles domain edits from drained `UiAction` queues while routing `UiCue` feedback separately. `fret-data` reconciles validated assets and flushes reactive bindings into `UiTree` in place. Layout, text shaping, paint extraction, and semantic projection read the same retained tree incrementally.
+[Hostless runtime ADR](adr/0001-hostless-runtime.md) | [Core contracts](contracts.md) | [Engine integration](engine-integration.md)
 
-## Workspace topology
+## Workspace Topology
 
-| Layer | Crate | Responsibility |
-| --- | --- | --- |
-| Hostless kernel | [`fret-render`](../crates/fret-render) | Backend-neutral `DrawList`, `UiSurface`, `DamageRegion`, and texture and material contracts. |
-| Hostless kernel | [`fret-core`](../crates/fret-core) | Retained SoA `UiTree`, incremental layout and text, hit testing, animation, input, and semantics. |
-| Hostless kernel | [`fret-data`](../crates/fret-data) | KDL v2 `.fret` compiler and reconciler, reactive `DataStore`, theming, localization, and sandboxed patches. |
-| Headless controls | [`fret-base`](../crates/fret-base) | `BaseRuntime`, skin-agnostic control and value ports, and collection virtualization. |
-| Workbench | [`fret-dock`](../crates/fret-dock) | Docking graph, tab and split layout, drop targets, and protocols for floating panes and native tear-out. |
-| Workbench | [`fret-canvas`](../crates/fret-canvas) | Vector painting, viewport panning, 1D Bézier curves, and gradient ramps. |
-| Workbench | [`fret-inspector`](../crates/fret-inspector) | Reflection-driven field editing, multi-selection, HDR/OKHSL color controls, and edit transactions. |
-| Workbench | [`fret-devtools`](../crates/fret-devtools) | On-demand element, cascade, store, event, and frame inspection. |
-| GPU backend | [`fret-wgpu`](../crates/fret-wgpu) | Caller-owned pass integration, per-surface batch state, shared atlas, and optional Vello vector layers. |
-| CPU backend | [`fret-cpu`](../crates/fret-cpu) | Pure-Rust rasterization into caller-owned buffers with incremental dirty-rectangle redraw. |
-| Accessibility | [`fret-a11y`](../crates/fret-a11y) | Incremental AccessKit projection and semantic action routing. The host supplies the native adapter. |
-| Optional shell | [`fret-host`](../crates/fret-host) | Native `winit` event loop, window and docking integration, accessibility, clipboard, and file watching. |
+| Layer | Crate | Responsibility | Owning ADR |
+| --- | --- | --- | --- |
+| Hostless kernel | [`fret-render`](../crates/fret-render) | Backend-neutral `DrawList`, `UiSurface`, `DamageRegion`, and texture/material ABI. | [ADR-0021](adr/0021-shared-drawlist.md) |
+| Hostless kernel | [`fret-core`](../crates/fret-core) | Retained SoA `UiTree`, incremental layout and text, hit testing, motion, input, and semantics. | [ADR-0015](adr/0015-incremental-layout.md), [ADR-0016](adr/0016-retained-text-editing.md), [ADR-0018](adr/0018-unified-input-routing.md) |
+| Hostless kernel | [`fret-data`](../crates/fret-data) | KDL v2 `.fret` compiler and reconciler, reactive `DataStore`, lexical theming, l10n, and sandboxed patches. | [ADR-0003](adr/0003-fret-source-model.md), [ADR-0005](adr/0005-keyed-reconciliation.md), [ADR-0006](adr/0006-reactive-state.md) |
+| Headless controls | [`fret-base`](../crates/fret-base) | `BaseRuntime`, `CONTROL_TAGS`, skin-agnostic control protocols, and collection virtualization. | [ADR-0012](adr/0012-skin-agnostic-controls.md), [ADR-0014](adr/0014-keyed-virtualization.md) |
+| Workbench | [`fret-dock`](../crates/fret-dock) | Docking graph and viewport presentation protocol (scheduled to migrate to `dockspace` in Plan 14a). | [ADR-0002](adr/0002-capability-placement.md) |
+| Workbench | [`fret-canvas`](../crates/fret-canvas) | Hostless 2D vector painting, feathered stroke meshes, curves, hit-testing, and viewport navigation. | [ADR-0002](adr/0002-capability-placement.md) |
+| Workbench | [`fret-inspector`](../crates/fret-inspector) | Reflection-driven field editing, multi-selection, color controls, and host edit transactions. | [ADR-0011](adr/0011-host-settled-edits.md) |
+| Workbench | [`fret-devtools`](../crates/fret-devtools) | On-demand element, cascade, store, event, and frame inspection. | [ADR-0017](adr/0017-semantic-projection.md) |
+| GPU backend | [`fret-wgpu`](../crates/fret-wgpu) | Caller-owned pass integration, shared device resources, per-surface pass state, and optional Vello layers. | [ADR-0022](adr/0022-caller-owned-gpu-pass.md) |
+| CPU backend | [`fret-cpu`](../crates/fret-cpu) | Pure-Rust 2D software rasterization into caller-owned buffers with bounded damage redraw. | [ADR-0021](adr/0021-shared-drawlist.md) |
+| Accessibility | [`fret-a11y`](../crates/fret-a11y) | Incremental AccessKit projection and semantic action routing; hosts supply native adapters. | [ADR-0017](adr/0017-semantic-projection.md) |
+| Optional shell | [`fret-host`](../crates/fret-host) | Native `winit` event loop, multi-window presentation, accessibility adapter, clipboard, and hot reload. | [ADR-0001](adr/0001-hostless-runtime.md) |
 
-Each surface attaches authored controls through `BaseRuntime`. `fret_base::CONTROL_TAGS` defines
-one canonical tag and its associated parts, ports, and state projections for each control. Native
-scrolling is part of `UiTree` and available through the built-in `.fret` tag `scroll_view`.
-[Workspace manifest](../Cargo.toml)
+Companion workspaces depend strictly downward on root crates:
+- **`kits/`**: Optional vertical UI shells (`fret-table`, `fret-grid`, `fret-fluent`, `fret-ui-assets`), authoring/verification tooling (`fret-tooling`, `fret-cli`, `fret-lsp`, `fret-bindgen`, `fret-derive`, `fret-test`). [Companion kits](../kits/README.md) | [ADR-0002](adr/0002-capability-placement.md) | [ADR-0024](adr/0024-validated-tooling.md)
+- **`registries/`**: Open `.fret` source asset packages (`@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`). [Registries](../registries/README.md) | [ADR-0025](adr/0025-source-registries.md)
+- **`fuzz/`**: Stateful oracle fuzzing and pinned regression corpus. [ADR-0013](adr/0013-retained-lifecycle.md)
 
-App, Studio and icon registries supply `.fret` templates and themes. Rust controllers define the
-parts, ports and state that any skin can wire. App and Studio can share one surface and color
-scheme with independent spacing and typography. The companion `kits/` workspace includes tables,
-grids, headless tests, reflection derives, binding generation, Fluent localization, asset bundles
-and the `fret` CLI. [Skin contract ADR](adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md) |
-[Registries](../registries/README.md) | [Companion kits](../kits/README.md)
-
-## Rendering and presentation
-
-**Embedded `wgpu`.** The engine owns the device, queue, attachments, window and event loop.
-`WgpuUiRenderer` shares pipelines and atlases across targets. Each independently prepared target
-keeps its own `UiPassState`. Prepare draw data and any required layer prepasses, then record it
-into the caller's `wgpu::RenderPass`. `RenderSlot` invokes caller draws in paint order in the
-root pass. Phantom // Rift records its Reverse-Z arena between HUD layers. The GPU pipeline
-uses per-instance clipping and a compact, explicitly allowlisted set of built-in `.wgsl` shaders with lazy pipeline compilation.
-[Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md) |
-[Phantom pass recording](../crates/fret-host/examples/phantom_hud/gpu.rs)
+## Presentation Modes
 
 | `UiSurface` mode | Where it renders |
 | --- | --- |
-| `ScreenOverlay` | In pixel-aligned orthographic coordinates for HUDs and editor overlays. |
-| `Offscreen` | Into a caller-owned texture target for a panel, cached layer or texture mapped onto a mesh. |
-| `WorldSpace3D` | In the 3D pass with `view_proj * model` and depth testing. `WorldUiQuad` supports finite-panel picking and projection onto the plane during capture. |
+| `ScreenOverlay` | Pixel-aligned orthographic coordinates for desktop UI, HUDs, and editor overlays. |
+| `Offscreen` | Caller-owned texture targets for cached layers, render-to-texture panels, or meshes. |
+| `WorldSpace3D` | Caller 3D render passes with `view_proj * model`, depth testing, and planar ray picking. |
 
-**Native desktop and software rendering.** `fret-host` provides the native shell for App utilities
-and Studio workbenches. Its `backend-cpu` feature enables software presentation through
-`softbuffer` on desktop or Canvas2D on the web. `fret-cpu` consumes the same `DrawList` as
-`fret-wgpu`, with up to three rectangles per `DamageRegion` and damage history for rotating
-buffers. 3D interleaving and custom WGSL materials use `fret-wgpu`.
-[Host backend setup](../crates/fret-host/README.md#software-rendering) |
-[CPU renderer](../crates/fret-cpu/README.md)
+Shared device resources (`WgpuUiRenderer`) stay separate from per-surface frame state (`UiPassState`). Built-in shaders are explicitly enumerated in `BUILTIN_WGSL_MANIFEST`, and stylized effects or interleaved 3D draws use `CustomMaterial`, `RenderSlot`, or optional `vello`. `fret-cpu` consumes the same `DrawList` ABI for software presentation on desktop or Canvas2D web fallback.
+[Shared DrawList ADR](adr/0021-shared-drawlist.md) | [Caller-owned GPU pass ADR](adr/0022-caller-owned-gpu-pass.md) | [Boundary checker](../tools/check_boundaries.py)
 
-## Retained state and interaction
+## Retained State, Interaction, and Verification
 
-- Host, UI-local and theme or environment token paths share an interned `DataStore`. Static
-  `CompiledExpr` bindings evaluate in dependency order with equality cutoff, and selector
-  buckets route changes to matching targets. [Reactive bindings ADR](adr/0002-three-tier-state-and-reactive-bindings.md)
-- `UiTree` owns retained interaction state, including focus, scroll, IME and animation state.
-  Keyed reloads preserve compatible state and leave the live UI in place when a candidate fails
-  validation. [Hot-reload ADR](adr/0003-fret-kdl-grammar-and-hot-reload.md)
-- Controls emit `UiAction`s and keep audio and haptic `UiCue`s in a separate queue. Edit phases
-  and change sources let applications group writes into Undo transactions. The input pipeline
-  supports pointer capture, 3D picking, scoped spatial navigation, keymaps and cross-window
-  drag sessions. [Input ADR](adr/0007-unified-input-focus-keymaps-and-dnd.md)
-- Core semantics and observation hooks serve native accessibility, on-demand DevTools and
-  headless testing. The workspace forbids unsafe code and checks unidirectional crate
-  dependencies and the shader limit. [Accessibility ADR](adr/0005-incremental-layout-text-ime-and-a11y.md) |
-  [Boundary checker](../tools/check_boundaries.py)
+- **State and styling**: `DataStore` resolves host, local, and token bindings through static dependency graphs; selectors match one node with explicit instance-scoped visual projections; compatible hot reloads reconcile in place. [ADR-0004](adr/0004-single-node-cascade.md) | [ADR-0005](adr/0005-keyed-reconciliation.md) | [ADR-0006](adr/0006-reactive-state.md) | [ADR-0007](adr/0007-lexical-themes.md)
+- **Controls and lifecycle**: Headless controllers bind skins through semantic parts; closing retires input and semantics immediately while preserving exit visuals; virtualized pools decouple item identity from reused slots. [ADR-0012](adr/0012-skin-agnostic-controls.md) | [ADR-0013](adr/0013-retained-lifecycle.md) | [ADR-0014](adr/0014-keyed-virtualization.md)
+- **Input and commands**: Retained ownership governs pointer capture, 3D picking, IME key ownership, logical layers, and snapshot-validated scoped commands. [ADR-0018](adr/0018-unified-input-routing.md) | [ADR-0019](adr/0019-scoped-commands.md) | [ADR-0020](adr/0020-data-driven-motion.md)
+- **Enforcement**: The workspace forbids `unsafe` code and enforces unidirectional dependency edges and `BUILTIN_WGSL_MANIFEST` mechanically via [check_boundaries.py](../tools/check_boundaries.py).

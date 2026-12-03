@@ -59,7 +59,7 @@ reconciles keyed nodes in place and can preserve focus, scroll and drafts. The h
 source bytes and controls when to reload. The offscreen live HUD check reports save-to-commit
 and save-to-GPU-submit timings separately. It enforces a 16 ms save-to-submit budget for
 blueprint, theme, atlas, and instance color changes and measures shader recompilation separately.
-[Hot-reload ADR](adr/0003-fret-kdl-grammar-and-hot-reload.md) |
+[Hot-reload ADR](adr/0005-keyed-reconciliation.md) |
 [Live HUD reload checks](../examples/README.md#live-hud-and-visual-ui-inspector)
 
 Fret's stateful fuzzer and property tests share an operation model for host receipts, reloads,

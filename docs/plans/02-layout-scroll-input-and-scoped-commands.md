@@ -2,7 +2,7 @@
 
 - **Priority**: P0 (Foundation Spine 2/4 — Serial, after Plan 01)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0014](../adr/0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md)
+- **Owning ADRs**: [ADR-0015](../adr/0015-incremental-layout.md), [ADR-0018](../adr/0018-unified-input-routing.md), [ADR-0019](../adr/0019-scoped-commands.md)
 - **Crates**: `fret-core` (`layout/`, `input/`, `behaviors/`, `tree/`), `fret-data` (`schema.rs`, `patch/`), `fret-host` (`session/`)
 
 ---
@@ -50,7 +50,7 @@
    - Move pure-data `LockOwner` enum from `fret-host/src/session/window.rs` into `fret-core::input` (re-exporting in `fret-host`).
    - Complete `CursorIcon` enum (adding `None` for hidden cursor, `Wait`, `Progress`, `Help`, `Cell`, `ZoomIn`, `ZoomOut`, `Alias`, `Copy`, `NoDrop`, `ContextMenu`, `AllScroll`, diagonal resize variants) and wire to `winit` in `fret-host`.
 
-## 4. Scoped Command Context & Routing (All 5 [ADR-0014](../adr/0014-declarative-cascade-color-algebra-rendering-and-scoped-context.md) Invariants)
+## 4. Scoped Command Context & Routing (All 5 [ADR-0019](../adr/0019-scoped-commands.md) Invariants)
 Implement cleanly in `crates/fret-core/src/input/{commands.rs, keymap.rs, keyboard.rs}`:
 1. **Sparse Keyed Context Slots**:
    - Add `ContextKeyId` / `ContextKey` and sparse `context_slots: SparseSecondaryMap<NodeId, SmallVec<[(ContextKey, ContextSlotValue); 2]>>` where `ContextSlotValue` distinguishes `Value(UiValue)` vs `Mask` (explicit blocking of ancestor/fallback inheritance for that key).
@@ -73,5 +73,5 @@ Implement cleanly in `crates/fret-core/src/input/{commands.rs, keymap.rs, keyboa
 - Unit tests for Taffy `grid-column`/`row`/`auto-fit`/`flex-basis`/`min-content`/`calc()`/`clamp()`, `ClipReveal` zero-child-squash layout + 1-pass `$self.*`, `Position::Sticky` paint + hit parity, `ScrollMode::Reserve`, `overflow-anchor`, and `drain_resized_nodes`.
 - Regression tests for passive `PointerFilter::Stop` child inside a `ScrollView` passing both `Wheel` and `TrackpadScroll` to the enclosing scroller, one-axis wheel folding, generalized `SafeCorridor` on non-menu `Popover`/`HoverCard`, drag-edge auto-scroll, and `transfer_pointer_capture`.
 - Unit tests for `Pinch`/`Rotate`/`DoubleTap`, `Numpad*`/`Gamepad*`/`CapsLock`, analog 8-way `SpatialNav`, 4-way `FocusMode`, hostless clipboard intents, and full `CursorIcon`.
-- Comprehensive `commands.rs` test suite verifying all 5 ADR-0014 invariants: keyed slots without shadowing, explicit `Mask` blocking fallback, `HoverThenFocus` disabled-result preservation (never mutating focused document B when hovered document A's command is disabled!), keyboard-cleared-`:hover` re-validated pointer picking, popup opener context, detached utility window fallback, chord snapshot invalidation, and zero-side-effect pre-execution failure when `Interaction::Restore` fails.
+- Comprehensive `commands.rs` test suite verifying all 5 ADR-0019 invariants: keyed slots without shadowing, explicit `Mask` blocking fallback, `HoverThenFocus` disabled-result preservation (never mutating focused document B when hovered document A's command is disabled!), keyboard-cleared-`:hover` re-validated pointer picking, popup opener context, detached utility window fallback, chord snapshot invalidation, and zero-side-effect pre-execution failure when `Interaction::Restore` fails.
 - All 4 mandatory checks + `authored_tree_heap <= 8.35 MB` + `wasm32-unknown-unknown` green.

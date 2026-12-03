@@ -2,7 +2,7 @@
 
 - **Priority**: P1 (2 Fully Parallel Disjoint Tracks after Plans 04, 05 & 06)
 - **Status**: Done
-- **Owning ADRs**: [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
+- **Owning ADRs**: [ADR-0007](../adr/0007-lexical-themes.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0020](../adr/0020-data-driven-motion.md), [ADR-0025](../adr/0025-source-registries.md)
 - **Paths**:
   - **Track A (App)**: `registries/fret-ui-app/`, `kits/fret-ui-assets/assets/fret-ui-app/`, `crates/fret-host/examples/gallery.rs`
   - **Track B (Studio)**: `registries/fret-ui-studio/`, `kits/fret-ui-assets/assets/fret-ui-studio/`, `examples/editor.fret`, `crates/fret-host/examples/editor/`

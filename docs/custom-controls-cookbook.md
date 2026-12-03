@@ -75,7 +75,7 @@ Keep one `RemovalCursor` per subscriber and store view state in `NodeStateMap<T>
 `SecondaryMap<NodeId, T>` alias. Drain recorded IDs incrementally. When the cursor falls more
 than 4,096 removals behind, `RemovalLagged` advances it to the current tail. Retain only the
 controller's entries whose IDs still resolve in `UiTree`, then resume incremental drains.
-[Lifecycle contract](adr/0017-retained-sync-invariants-lifecycle-primitives-and-stateful-verification.md)
+[Lifecycle contract](adr/0013-retained-lifecycle.md)
 
 ## Extend the paint path
 

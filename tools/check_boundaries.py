@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce Fret crate layering, hostless dependency boundaries, and the built-in WGSL manifest.
 
-Following Goodhart's Law (ADR-0004 / ADR-0013), Fret enforces explicit responsibility boundaries
+Following Goodhart's Law (ADR-0002 / ADR-0022), Fret enforces explicit responsibility boundaries
 and allowlisted manifests rather than arbitrary numeric count caps on crates, controls, or shaders.
 New workspace crates or universal renderer shader modules are welcome whenever responsibility and
 measurable cost justify them — register their edges or manifest entries below.
@@ -104,7 +104,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }
 
-# Explicit allowlisted built-in WGSL manifest for crates/fret-wgpu (ADR-0004).
+# Explicit allowlisted built-in WGSL manifest for crates/fret-wgpu (ADR-0002 / ADR-0022).
 # Every entry must be a static, universal renderer primitive with zero permutation explosion.
 BUILTIN_WGSL_MANIFEST: set[str] = {
     "src/shaders/external_texture.wgsl",
@@ -196,7 +196,7 @@ def main() -> int:
     check_workspace("kits/Cargo.toml", KIT_DEPS, errors)
     check_workspace("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data", "fret-test"}}, errors)
 
-    # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0004)
+    # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"
     actual_wgsl = {
         path.relative_to(wgpu_root).as_posix()
@@ -209,7 +209,7 @@ def main() -> int:
     if unregistered_wgsl:
         errors.append(
             f"fret-wgpu has unregistered .wgsl files {unregistered_wgsl}; "
-            "register universal primitives in BUILTIN_WGSL_MANIFEST and ADR-0004, "
+            "register universal primitives in BUILTIN_WGSL_MANIFEST and ADR-0022, "
             "or use CustomMaterial / RenderSlot for stylized effects"
         )
     if missing_wgsl:

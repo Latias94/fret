@@ -1,4 +1,4 @@
-//! Fine-grained reactive [`DataStore`] (`ADR-0002`).
+//! Fine-grained reactive [`DataStore`] (`ADR-0006`).
 
 mod diagnostics;
 mod snapshot;

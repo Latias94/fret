@@ -1,7 +1,7 @@
 //! Hostless, bring-your-own-`wgpu` renderer for Fret.
 //!
 //! Callers own `wgpu::Device`, `wgpu::Queue`, surfaces, and `wgpu::RenderPass`.
-//! Built-in shaders are hard-capped at ≤ 5 WGSL files (`ADR-0004`).
+//! Built-in shaders are explicitly allowlisted in `BUILTIN_WGSL_MANIFEST` (`ADR-0022`).
 
 pub mod atlas;
 pub mod batch;

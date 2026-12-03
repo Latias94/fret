@@ -81,7 +81,7 @@ records! {
     pub enum ChangeSource { Mouse, Touch, Pen, Ray3D, Gamepad, Keyboard, #[default] Programmatic, Agent, }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
-    /// Edit lifecycle enabling Undo/Redo coalescing across continuous drags (`ADR-0002`).
+    /// Edit lifecycle enabling Undo/Redo coalescing across continuous drags (`ADR-0011`).
     pub enum EditPhase { Begin, Live, #[default] Commit, Cancel, }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]

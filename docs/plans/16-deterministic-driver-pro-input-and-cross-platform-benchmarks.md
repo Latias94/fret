@@ -2,7 +2,7 @@
 
 - **Priority**: P1. Runs after Plan 14 (and can overlap in disjoint crates with Plan 15).
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0016](../adr/0016-cross-boundary-tooling-ai-loop-and-open-registries.md), [ADR-0017](../adr/0017-retained-sync-invariants-lifecycle-primitives-and-stateful-verification.md)
+- **Owning ADRs**: [ADR-0014](../adr/0014-keyed-virtualization.md), [ADR-0017](../adr/0017-semantic-projection.md), [ADR-0018](../adr/0018-unified-input-routing.md), [ADR-0023](../adr/0023-measured-cache-admission.md), [ADR-0024](../adr/0024-validated-tooling.md)
 - **Crates & Paths**: `kits/fret-test`, `kits/fret-cli`, `kits/fret-tooling`, `kits/fret-table`, `crates/fret-core`, `crates/fret-base`, `benches/fret-bench`, `docs/testing.md`
 
 ---
