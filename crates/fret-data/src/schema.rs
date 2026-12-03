@@ -1,6 +1,6 @@
 //! Canonical descriptors shared by the compiler, authored widgets, and schema consumers.
 
-use fret_core::behaviors::MaterialParam;
+use fret_core::{PseudoState, behaviors::MaterialParam, semantics::SemanticsRole};
 
 use crate::ValueKind;
 pub use crate::patch::TagSpec;
@@ -43,6 +43,63 @@ pub struct PropSpec {
     pub required: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartId(pub &'static str);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortKind {
+    Scalar,
+    Bool,
+    String,
+    Number,
+    Value,
+    Action,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlPortSpec {
+    pub name: &'static str,
+    pub kind: PortKind,
+    pub default_prop: Option<&'static str>,
+    pub request_action: Option<&'static str>,
+}
+
+impl ControlPortSpec {
+    pub const fn value(kind: PortKind) -> Self {
+        Self {
+            name: "value",
+            kind,
+            default_prop: Some("default-value"),
+            request_action: Some("change"),
+        }
+    }
+
+    pub const fn value_properties(self) -> [PropSpec; 2] {
+        let Some(default) = self.default_prop else {
+            panic!("missing default property")
+        };
+        let kind = match self.kind {
+            PortKind::Bool => PropType::Bool,
+            PortKind::Scalar | PortKind::Number => PropType::Scalar,
+            PortKind::String | PortKind::Action => PropType::Text,
+            PortKind::Value => PropType::Any,
+        };
+        [PropSpec::new(self.name, kind), PropSpec::new(default, kind)]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectionSpec {
+    pub part: Option<PartId>,
+    pub role: SemanticsRole,
+    pub pseudo_states: PseudoState,
+    pub state_attrs: &'static [&'static str],
+}
+
+pub(crate) fn is_identity_property(name: &str) -> bool {
+    name == "item-key"
+}
+
 impl PropSpec {
     pub const fn new(name: &'static str, kind: PropType) -> Self {
         Self {
@@ -67,6 +124,7 @@ pub enum PartPlacement {
 pub struct PartSpec {
     pub name: &'static str,
     pub min_count: usize,
+    pub max_count: Option<usize>,
     pub required_when: Option<&'static str>,
     pub placement: PartPlacement,
     pub live_bindings: bool,
@@ -85,6 +143,7 @@ impl PartSpec {
         Self {
             name,
             min_count,
+            max_count: None,
             required_when: None,
             placement: PartPlacement::Descendant,
             live_bindings: false,
@@ -104,12 +163,69 @@ impl PartSpec {
         self
     }
 
+    pub const fn with_max_count(mut self, max_count: usize) -> Self {
+        self.max_count = Some(max_count);
+        self
+    }
+
     /// Maintains bindings for a hidden part whose values are read by its controller.
     pub const fn with_live_bindings(mut self) -> Self {
         self.live_bindings = true;
         self
     }
 }
+
+/// A rejected control anatomy, reported before the candidate reaches the retained tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlAttachError {
+    pub tag: &'static str,
+    pub part: &'static str,
+    pub span: crate::SourceSpan,
+    pub kind: ControlAttachErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAttachErrorKind {
+    Missing { minimum: usize, actual: usize },
+    Duplicate { maximum: usize, actual: usize },
+    Misplaced(PartPlacement),
+    ProjectionConflict { controller: &'static str },
+}
+
+impl std::fmt::Display for ControlAttachError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            tag, part, kind, ..
+        } = *self;
+        match kind {
+            ControlAttachErrorKind::ProjectionConflict { controller } => {
+                write!(
+                    output,
+                    "controller `{controller}` cannot also project as part `{part}` of `{tag}`"
+                )
+            }
+            ControlAttachErrorKind::Missing { minimum: 1, .. } => {
+                write!(output, "`{tag}` requires part `{part}`")
+            }
+            ControlAttachErrorKind::Missing { minimum, .. } => {
+                write!(output, "`{tag}` requires at least {minimum} `{part}` parts")
+            }
+            ControlAttachErrorKind::Duplicate { maximum, actual } => write!(
+                output,
+                "`{tag}` allows at most {maximum} `{part}` parts, found {actual}"
+            ),
+            ControlAttachErrorKind::Misplaced(placement) => {
+                write!(output, "part `{part}` must be a direct child of `{tag}`")?;
+                if let PartPlacement::DirectChildOrChildOf(parent) = placement {
+                    write!(output, " or its `{parent}` part")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ControlAttachError {}
 
 use PropType::*;
 

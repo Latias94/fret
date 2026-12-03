@@ -399,6 +399,10 @@ impl UiTree {
         if self.layers.contains(id) {
             effective.insert(P::OPEN);
         }
+        if let Some(control) = self.control_semantics.get(id) {
+            effective = (effective - (control.owned & (FROM_SOURCES - INHERITED)))
+                | (control.state & FROM_SOURCES);
+        }
         effective
     }
 

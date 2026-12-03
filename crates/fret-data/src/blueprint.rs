@@ -269,6 +269,7 @@ pub(crate) fn parse_blueprint_document(
             span: first.span,
             message: first.message.clone(),
             diagnostics: context.diagnostics,
+            control: None,
         })
     }
 }

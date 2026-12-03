@@ -16,7 +16,8 @@ use crate::blueprint::{
 };
 use crate::expr::{CompiledExpr, EvalScratch, PathAccess};
 use crate::schema::{
-    BUILTIN_TAGS, PartPlacement, PartSpec, PropType, TagSpec, canonical_property, property_kind,
+    BUILTIN_TAGS, ControlAttachError, ControlAttachErrorKind, PartPlacement, PartSpec, PropType,
+    TagSpec, canonical_property, property_kind,
 };
 use crate::{UiValue, ValueKind};
 
@@ -995,10 +996,11 @@ impl<'a> SourceValidation<'a> {
                 name: part.name,
                 placement: part.placement,
                 limit: part.min_count.max(1),
+                guaranteed: false,
             };
-            if self.possible_parts(&node.children, &scope, PartParent::Controller, query)?
-                < part.min_count
-            {
+            let count =
+                self.possible_parts(&node.children, &scope, PartParent::Controller, query)?;
+            if count < part.min_count {
                 if let Some(name) = part.required_when
                     && self.possible_parts(
                         &node.children,
@@ -1014,7 +1016,31 @@ impl<'a> SourceValidation<'a> {
                 {
                     continue;
                 }
-                return missing_part(&node.tag, node.span, part);
+                return missing_part(spec.tag, node.span, part, count);
+            }
+            if let Some(maximum) = part.max_count {
+                let count = self.possible_parts(
+                    &node.children,
+                    &scope,
+                    PartParent::Controller,
+                    PartQuery {
+                        guaranteed: true,
+                        limit: maximum.saturating_add(1),
+                        ..query
+                    },
+                )?;
+                if count > maximum {
+                    return Err(ControlAttachError {
+                        tag: spec.tag,
+                        part: part.name,
+                        span: node.span,
+                        kind: ControlAttachErrorKind::Duplicate {
+                            maximum,
+                            actual: count,
+                        },
+                    }
+                    .into());
+                }
             }
         }
         Ok(())
@@ -1101,6 +1127,14 @@ impl<'a> SourceValidation<'a> {
                 continue;
             }
             let tag = node.tag.as_str();
+            if query.guaranteed
+                && (matches!(tag, "if" | "else-if" | "else" | "for")
+                    || node
+                        .prop("when")
+                        .is_some_and(|entry| self.condition(entry, scope) != Some(true)))
+            {
+                continue;
+            }
             if !matches!(tag, "else-if" | "else") {
                 count = count.saturating_add(branch_max);
                 branch_max = 0;
@@ -1135,7 +1169,7 @@ impl<'a> SourceValidation<'a> {
                     Some((nodes, projected)) => {
                         self.possible_parts(nodes, &projected, parent, query)
                     }
-                    None => Ok(if parent.allows(query.placement) {
+                    None => Ok(if !query.guaranteed && parent.allows(query.placement) {
                         query.limit
                     } else {
                         0
@@ -1194,7 +1228,7 @@ impl<'a> SourceValidation<'a> {
         let mut count = usize::from(
             allowed
                 && match name {
-                    PartName::Unknown => true,
+                    PartName::Unknown => !query.guaranteed,
                     PartName::Known(name) => name == Some(query.name),
                 },
         );
@@ -1250,6 +1284,7 @@ struct PartQuery {
     name: &'static str,
     placement: PartPlacement,
     limit: usize,
+    guaranteed: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1457,23 +1492,21 @@ fn kind_name(kind: ValueKind) -> &'static str {
     }
 }
 
-fn missing_part(tag: &str, span: Span, part: &PartSpec) -> Parsed<()> {
-    let name = part.name;
-    if part.min_count == 1 {
-        fail(span, format!("`{tag}` requires part `{name}`"))
-    } else {
-        fail(
-            span,
-            format!(
-                "`{tag}` requires at least {} `{name}` parts",
-                part.min_count
-            ),
-        )
+fn missing_part(tag: &'static str, span: Span, part: &PartSpec, actual: usize) -> Parsed<()> {
+    Err(ControlAttachError {
+        tag,
+        part: part.name,
+        span,
+        kind: ControlAttachErrorKind::Missing {
+            minimum: part.min_count,
+            actual,
+        },
     }
+    .into())
 }
 
 pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {
-    if module.custom_tags.iter().any(has_part_constraints) {
+    if module.custom_tags.iter().any(needs_part_validation) {
         validate_parts(module, roots, PartParent::Descendant, None)?;
     }
     Ok(())
@@ -1515,28 +1548,30 @@ impl PartParent<'_> {
 }
 
 fn misplaced_part(
-    tag: &str,
+    tag: &'static str,
     span: Span,
-    name: &str,
+    name: &'static str,
     placement: PartPlacement,
 ) -> crate::BlueprintError {
-    let parent = match placement {
-        PartPlacement::DirectChild => String::new(),
-        PartPlacement::DirectChildOrChildOf(name) => format!(" or its `{name}` part"),
-        PartPlacement::Descendant => String::new(),
-    };
-    invalid(
+    ControlAttachError {
+        tag,
+        part: name,
         span,
-        format!("part `{name}` must be a direct child of `{tag}`{parent}"),
-    )
+        kind: ControlAttachErrorKind::Misplaced(placement),
+    }
+    .into()
 }
 
 fn constrained(part: &PartSpec) -> bool {
-    part.min_count > 0 || part.placement != PartPlacement::Descendant
+    part.min_count > 0 || part.max_count.is_some() || part.placement != PartPlacement::Descendant
 }
 
 fn has_part_constraints(spec: &TagSpec) -> bool {
     spec.parts().iter().any(constrained)
+}
+
+fn needs_part_validation(spec: &TagSpec) -> bool {
+    has_part_constraints(spec) || !spec.projections().is_empty()
 }
 
 fn part_boundary(module: &CompiledModule, tag: &str) -> Option<TagSpec> {
@@ -1550,7 +1585,7 @@ struct PartCount {
 }
 
 struct PartRequirements {
-    tag: &'static str,
+    owner: TagSpec,
     span: Span,
     parts: SmallVec<[PartCount; 4]>,
 }
@@ -1558,7 +1593,7 @@ struct PartRequirements {
 impl PartRequirements {
     fn new(spec: TagSpec, span: Span) -> Self {
         Self {
-            tag: spec.tag,
+            owner: spec,
             span,
             parts: spec
                 .parts()
@@ -1573,18 +1608,56 @@ impl PartRequirements {
         }
     }
 
-    fn observe(&mut self, name: &str, parent: PartParent<'_>, span: Span) -> Parsed<()> {
+    fn observe(
+        &mut self,
+        name: &str,
+        parent: PartParent<'_>,
+        span: Span,
+        nested: Option<TagSpec>,
+    ) -> Parsed<()> {
+        if let Some(controller) = nested.filter(|spec| !spec.projections().is_empty())
+            && let Some(part) = self
+                .owner
+                .projections()
+                .iter()
+                .filter_map(|projection| projection.part)
+                .find(|part| part.0 == name)
+        {
+            return Err(ControlAttachError {
+                tag: self.owner.tag,
+                part: part.0,
+                span,
+                kind: ControlAttachErrorKind::ProjectionConflict {
+                    controller: controller.tag,
+                },
+            }
+            .into());
+        }
         for part in &mut self.parts {
             if part.spec.name == name {
                 if !parent.allows(part.spec.placement) {
                     return Err(misplaced_part(
-                        self.tag,
+                        self.owner.tag,
                         span,
                         part.spec.name,
                         part.spec.placement,
                     ));
                 }
                 part.count += 1;
+                if let Some(maximum) = part.spec.max_count
+                    && part.count > maximum
+                {
+                    return Err(ControlAttachError {
+                        tag: self.owner.tag,
+                        part: part.spec.name,
+                        span,
+                        kind: ControlAttachErrorKind::Duplicate {
+                            maximum,
+                            actual: part.count,
+                        },
+                    }
+                    .into());
+                }
             }
             part.required |= part.spec.required_when == Some(name);
         }
@@ -1594,7 +1667,7 @@ impl PartRequirements {
     fn finish(self) -> Parsed<()> {
         for part in self.parts {
             if part.required && part.count < part.spec.min_count {
-                return missing_part(self.tag, self.span, part.spec);
+                return missing_part(self.owner.tag, self.span, part.spec, part.count);
             }
         }
         Ok(())
@@ -1609,10 +1682,11 @@ fn validate_parts(
 ) -> Parsed<()> {
     for Desired { node, children, .. } in children {
         let name = node.style.part.as_deref();
+        let nested = part_boundary(module, &node.tag);
         if let (Some(name), Some(parts)) = (name, enclosing.as_deref_mut()) {
-            parts.observe(name, parent, node.span)?;
+            parts.observe(name, parent, node.span, nested)?;
         }
-        if let Some(spec) = part_boundary(module, &node.tag) {
+        if let Some(spec) = nested {
             let mut parts = PartRequirements::new(spec, node.span);
             validate_parts(module, children, PartParent::Controller, Some(&mut parts))?;
             parts.finish()?;
@@ -1655,7 +1729,7 @@ pub(super) fn validate_part_changes(
                 break;
             };
             if let Some(spec) = part_boundary(module, &node.tag) {
-                if has_part_constraints(&spec) && controllers.insert(id) {
+                if needs_part_validation(&spec) && controllers.insert(id) {
                     pending.push((id, spec, node.span));
                 }
                 break;
@@ -1696,10 +1770,11 @@ impl LiveParts<'_> {
                 .get(&id)
                 .unwrap_or(&node.style.part)
                 .as_deref();
+            let nested = part_boundary(self.module, &node.tag);
             if let Some(name) = name {
-                parts.observe(name, parent, node.span)?;
+                parts.observe(name, parent, node.span, nested)?;
             }
-            if part_boundary(self.module, &node.tag).is_none() {
+            if nested.is_none() {
                 self.visit(
                     self.tree.children(id),
                     parent.for_child(PartName::Known(name)),

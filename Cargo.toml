@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/fret-a11y",
+    "crates/fret-base",
     "crates/fret-core",
     "crates/fret-data",
     "crates/fret-host",
@@ -50,6 +51,7 @@ winit = "0.30"
 fret-render = { version = "0.2.0", path = "crates/fret-render" }
 fret-core = { version = "0.2.0", path = "crates/fret-core" }
 fret-data = { version = "0.2.0", path = "crates/fret-data" }
+fret-base = { path = "crates/fret-base" }
 fret-wgpu = { version = "0.2.0", path = "crates/fret-wgpu" }
 fret-widgets = { version = "0.2.0", path = "crates/fret-widgets" }
 fret-a11y = { version = "0.2.0", path = "crates/fret-a11y" }

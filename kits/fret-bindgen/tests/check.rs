@@ -28,6 +28,100 @@ fn success(output: &Output) -> &str {
 }
 
 #[test]
+fn base_control_descriptors_drive_validation_generation_and_schema() {
+    let fixture = "base_controls.fret";
+    let checked = run(&["check", fixture, "--base-controls", "--schema-json"]);
+    let schema: Value = serde_json::from_str(success(&checked)).unwrap();
+    let toggle = schema["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tag| tag["name"] == "toggle")
+        .unwrap();
+    let trigger = &toggle["parts"][0];
+    assert_eq!(trigger["name"], "trigger");
+    assert_eq!(trigger["min_count"], 1);
+    assert_eq!(trigger["max_count"], 1);
+    for (name, kind, part, role, pseudo, attr) in [
+        (
+            "toggle",
+            "bool",
+            "trigger",
+            "switch",
+            "checked",
+            "data-state",
+        ),
+        ("tabs", "string", "tab", "tab", "selected", "data-active"),
+        (
+            "drag_number",
+            "number",
+            "input",
+            "spin-button",
+            "invalid",
+            "data-scrubbing",
+        ),
+    ] {
+        let tag = schema["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tag| tag["name"] == name)
+            .unwrap();
+        assert_eq!(tag["ports"][0]["name"], "value");
+        assert_eq!(tag["ports"][0]["kind"], kind);
+        assert_eq!(tag["ports"][0]["request_action"], "change");
+        assert_eq!(tag["ports"][1]["name"], "change");
+        assert_eq!(tag["ports"][1]["kind"], "action");
+        let projection = tag["projections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|projection| projection["part"] == part)
+            .unwrap();
+        assert_eq!(projection["role"], role);
+        assert!(
+            projection["pseudo_states"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == pseudo)
+        );
+        assert!(
+            projection["state_attrs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == attr)
+        );
+    }
+
+    let generated = run(&["bindgen", fixture, "--base-controls"]);
+    assert!(success(&generated).contains("pub const RELAY"));
+    assert!(success(&generated).contains("pub const REQUEST_RELAY"));
+
+    let duplicate = include_str!("fixtures/base_controls.fret").replace(
+        "text \"Relay\" part=trigger",
+        "box part=trigger; box part=trigger",
+    );
+    let options = fret_bindgen::Options {
+        custom_tags: fret_base::CONTROL_TAGS.to_vec(),
+        ..Default::default()
+    };
+    let error =
+        fret_bindgen::generate(&parse_blueprint(&duplicate).unwrap(), &options).unwrap_err();
+    let fret_bindgen::Error::Blueprint(error) = error else {
+        panic!("expected a control attachment error: {error}");
+    };
+    assert!(matches!(
+        error.control_attachment().unwrap().kind,
+        fret_base::ControlAttachErrorKind::Duplicate {
+            maximum: 1,
+            actual: 2
+        }
+    ));
+}
+
+#[test]
 fn check_emits_deterministic_shared_descriptors_and_declarations() {
     let args = [
         "check",

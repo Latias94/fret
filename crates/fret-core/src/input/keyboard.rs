@@ -5,7 +5,7 @@ use super::{
 use crate::EventKind;
 use crate::{
     NodeId, UiTree,
-    behaviors::{Interaction, LayerKind},
+    behaviors::{DismissReason, Interaction, LayerKind},
     semantics::SemanticsRole,
     tree::accessors,
 };
@@ -188,7 +188,7 @@ impl UiTree {
                 true
             }
             _ if cancel => {
-                let overlay = match self.top_interactive_overlay(root) {
+                let overlay = match self.top_dismissal_layer(root, DismissReason::Escape) {
                     Some(layer) if layer.kind.is_popover() && !layer.dismiss_on_escape => {
                         self.active_modal(root)
                     }
@@ -206,8 +206,8 @@ impl UiTree {
                             || scope == Some(layer.root)
                             || target.is_some_and(|id| self.is_within(id, layer.root)))
                 });
-                if let Some(modal) = dismiss.filter(|layer| layer.kind == LayerKind::Modal) {
-                    let consumed = self.dismiss_layer(modal, source, seat, false);
+                if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
+                    let consumed = self.dismiss_layer(layer, DismissReason::Escape, source, seat);
                     if consumed && let KeyDown { ref stroke, .. } = event {
                         let key = (root, stroke.physical_key);
                         if !self.input.dismiss_keys.contains(&key) {
@@ -222,7 +222,9 @@ impl UiTree {
                     self.emit_cue(id, CueTrigger::Cancel, source, seat, self.center(id))
                 });
                 interrupted
-                    || dismiss.is_some_and(|layer| self.dismiss_layer(layer, source, seat, false))
+                    || dismiss.is_some_and(|layer| {
+                        self.dismiss_layer(layer, DismissReason::Escape, source, seat)
+                    })
                     || self.bubble(path, &EventKind::Cancel, source)
                     || editing.is_some_and(|id| {
                         self.write_binding(id, "value")

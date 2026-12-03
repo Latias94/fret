@@ -35,8 +35,9 @@ data_records! {
         pub max_keyframes: usize,
     }
     #[non_exhaustive]
-    [Clone, Copy, PartialEq, Eq] pub enum ValidationKind {
+    [Clone, PartialEq, Eq] pub enum ValidationKind {
         Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Unmounted, MissingNode, Blueprint,
+        ControlAttachment(Box<crate::schema::ControlAttachError>),
     }
     [Clone, PartialEq, Eq] pub struct ValidationIssue {
         pub kind: ValidationKind, pub span: Span, pub message: String,
@@ -91,10 +92,20 @@ impl SandboxLimit {
     }
 }
 impl From<BlueprintError> for ValidationIssue {
-    accessors! { fn from(error: BlueprintError) -> Self = issue(ValidationKind::Blueprint, error.span, error.message); }
+    fn from(error: BlueprintError) -> Self {
+        let kind = error
+            .control
+            .map_or(ValidationKind::Blueprint, ValidationKind::ControlAttachment);
+        issue(kind, error.span, error.message)
+    }
 }
 impl From<ValidationIssue> for BlueprintError {
-    accessors! { fn from(issue: ValidationIssue) -> Self = invalid(issue.span, issue.message); }
+    fn from(issue: ValidationIssue) -> Self {
+        match issue.kind {
+            ValidationKind::ControlAttachment(error) => (*error).into(),
+            _ => invalid(issue.span, issue.message),
+        }
+    }
 }
 impl Default for SandboxLimits {
     accessors! {

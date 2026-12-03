@@ -21,6 +21,7 @@ path = "src/bin/fret.rs"
 workspace = true
 
 [dependencies]
+fret-base = { workspace = true }
 fret-data = { workspace = true }
 fret-grid = { workspace = true }
 fret-table = { workspace = true }

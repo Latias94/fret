@@ -1,0 +1,54 @@
+use fret_core::{NodeId, TreeError, UiTree, behaviors::Layer};
+
+pub use fret_core::behaviors::{DismissAttempt, DismissReason};
+
+/// Tracks accepted open state separately from the lifetime of its current presentation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayOpenState {
+    pub requested_open: bool,
+    pub presented: bool,
+}
+
+impl OverlayOpenState {
+    pub fn set_requested_open(&mut self, open: bool) {
+        self.requested_open = open;
+        self.presented &= open;
+    }
+
+    pub fn set_presented(&mut self, anchor_available: bool) {
+        self.presented = self.requested_open && anchor_available;
+    }
+
+    /// Presents a layer whose user dismissal requires a receipt.
+    pub fn present(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        mut layer: Layer,
+    ) -> Result<(), TreeError> {
+        if self.requested_open {
+            layer.managed_dismissal = true;
+            tree.open_layer(surface, layer)?;
+            self.presented = true;
+        }
+        Ok(())
+    }
+
+    pub fn retire(&mut self) {
+        self.presented = false;
+    }
+
+    /// Resolves an explicit user gesture through the layer stack's single-use receipt.
+    pub fn resolve_dismissal(
+        &mut self,
+        tree: &mut UiTree,
+        attempt: DismissAttempt,
+        accept: bool,
+    ) -> bool {
+        let resolved = tree.resolve_dismiss_attempt(attempt, accept && self.presented);
+        if resolved && accept && self.presented {
+            self.set_requested_open(false);
+        }
+        resolved
+    }
+}

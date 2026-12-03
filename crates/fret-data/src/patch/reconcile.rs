@@ -124,6 +124,7 @@ data_records! { [Default] pub(crate) struct MountChanges {
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,
     proposed_parts: FxHashMap<NodeId, UiValue>,
+    parts_changed: FxHashSet<NodeId>, reordered: FxHashSet<NodeId>,
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
 } }
@@ -134,7 +135,13 @@ impl MountChanges {
         pub(crate) fn keeps_bindings(&self, id: NodeId) -> bool =
             !self.live_binding_parts.is_empty() && self.prop(id, "part").and_then(UiValue::as_str)
                 .is_some_and(|name| self.live_binding_parts.contains(&name));
-        fn changed(&mut self, id: NodeId) -> () = { self.record(id, Change::Properties); };
+        pub(crate) fn changed(&mut self, id: NodeId) -> () = { self.record(id, Change::Properties); };
+        fn part_changed(&mut self, id: NodeId) -> () = {
+            if self.track_changes && self.pending.get(&id) != Some(&Change::Spawned) {
+                self.parts_changed.insert(id);
+            }
+            self.changed(id);
+        };
         fn record(&mut self, id: NodeId, change: Change) -> () = {
             if self.track_changes { self.pending.entry(id).or_insert(change); }
         };
@@ -252,6 +259,8 @@ impl MountChanges {
         fn remove(&mut self, id: NodeId, host_container: bool) -> () = {
             self.values.remove(&id);
             self.proposed_parts.remove(&id);
+            self.parts_changed.remove(&id);
+            self.reordered.remove(&id);
             self.semantics.remove(&id);
             self.configuration.remove(&id);
             if self.track_changes {
@@ -330,6 +339,13 @@ impl MountedBlueprint {
             self.check_store(store).is_ok() && store.mount_changes(self.token).is_some()
                 && self.local_path(instance, name).is_some_and(|path| store.set(path, value));
         pub fn tree_id(&self) -> TreeId = self.tree;
+        pub fn tracks_changes(&self, store: &DataStore) -> bool =
+            self.store == store.id() && store.mount_changes(self.token).is_some_and(|changes| changes.track_changes);
+        /// Enumerates live authored nodes for initial attachment. Animation exits are excluded.
+        pub fn live_nodes(&self) -> impl Iterator<Item = NodeId> + '_ =
+            self.nodes.keys().filter(|id| !self.exit_paint.contains(id));
+        pub fn is_live_node(&self, id: NodeId) -> bool =
+            self.nodes.contains_key(id) && !self.exit_paint.contains(&id);
         pub(crate) fn surface_token_path(&self, store: &DataStore, name: &str) -> Option<PathId> = {
             self.ensure_mounted(store).ok()?;
             store.surface_environment_path(self.tree, self.surface, name)
@@ -353,6 +369,15 @@ impl MountedBlueprint {
             let node = self.nodes.get(id)?;
             let property = canonical_property(&node.tag, property);
             node.writes.iter().find_map(|(name, binding)| (name == property).then_some(*binding))
+        };
+        /// The winning reactive declaration, independent of its evaluated value.
+        pub fn read_binding(&self, id: NodeId, property: &str) -> Option<&BindingExpr> = {
+            let node = self.nodes.get(id)?;
+            let property = canonical_property(&node.tag, property);
+            match node.properties().rfind(|(_, Property(name, ..))| name == property)?.1 {
+                Property(_, PropertyValue::Bound(binding), _) => Some(binding),
+                _ => None,
+            }
         };
         /// Returns an event action after resolving its module and sandbox namespace.
         pub fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
@@ -430,6 +455,8 @@ impl MountChanges {
     fn take_delta(&mut self) -> MountDelta {
         let mut delta = MountDelta::default();
         delta.sessions_reset.extend(self.sessions_reset.drain());
+        delta.parts_changed.extend(self.parts_changed.drain());
+        delta.reordered.extend(self.reordered.drain());
         for (id, change) in self.pending.drain() {
             match change {
                 Change::Spawned => &mut delta.spawned,
@@ -443,6 +470,8 @@ impl MountChanges {
             &mut delta.props_changed,
             &mut delta.removed,
             &mut delta.sessions_reset,
+            &mut delta.parts_changed,
+            &mut delta.reordered,
         ] {
             ids.sort_unstable();
         }
@@ -688,6 +717,7 @@ impl MountedBlueprint {
                 let changes = store.mount_changes_mut(self.token);
                 if node.style.part.as_deref() == value.as_str() {
                     changes.publish_binding(id, "part", &value, layout_feedback);
+                    changes.part_changed(id);
                 } else {
                     changes.proposed_parts.insert(id, value);
                 }
@@ -1311,6 +1341,7 @@ impl MountedBlueprint {
             let changed = node.rules != rules;
             if node.style.part != state.part {
                 let changes = store.mount_changes_mut(self.token);
+                changes.part_changed(id);
                 changes.proposed_parts.remove(&id);
                 changes.publish_binding(
                     id,
@@ -1419,6 +1450,9 @@ impl MountedBlueprint {
                 id
             };
             let was_exiting = self.exit_paint.remove(&id);
+            if was_exiting {
+                store.mount_changes_mut(self.token).part_changed(id);
+            }
             if spawned && node.rules.watches(PseudoState::STARTING) {
                 tree.mark_starting(id);
             }
@@ -1467,8 +1501,8 @@ impl MountedBlueprint {
                 }
                 node.sync_selector_states(tree, id, tree.pseudo_state(id));
                 let retagged = old.tag != node.tag;
-                if retagged {
-                    store.mount_changes_mut(self.token).changed(id);
+                if retagged || old.style.part != node.style.part {
+                    store.mount_changes_mut(self.token).part_changed(id);
                 }
                 reset
                     || retagged
@@ -1553,7 +1587,11 @@ impl MountedBlueprint {
         }
         if tree.children(parent) != next.as_slice() {
             if self.nodes.contains_key(parent) {
-                store.mount_changes_mut(self.token).changed(parent);
+                let changes = store.mount_changes_mut(self.token);
+                changes.changed(parent);
+                if changes.track_changes {
+                    changes.reordered.insert(parent);
+                }
             }
             tree.reorder_children(parent, &next)?;
         }
@@ -1588,6 +1626,7 @@ impl MountedBlueprint {
                 tree.set_owned_key_context(id, None, Arc::downgrade(&self.lifetime));
             }
             let changes = store.mount_changes_mut(self.token);
+            changes.part_changed(id);
             changes.configuration.remove(&id);
             changes.proposed_parts.remove(&id);
             changes.semantics.remove(&id);

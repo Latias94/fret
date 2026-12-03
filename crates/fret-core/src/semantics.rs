@@ -86,6 +86,14 @@ records! {
         pub controls: Vec<NodeId>,
         pub owns: Vec<NodeId>,
     }
+    #[derive(Clone, Default, PartialEq)]
+    /// Controller-owned fields layered over authored labels, descriptions and links.
+    pub struct ControlSemantics {
+        pub role: SemanticsRole, pub actions: SemanticsActions,
+        pub owned: PseudoState, pub state: PseudoState,
+        pub numeric: Option<SemanticsNumeric>, pub orientation: Option<Orientation>,
+        pub controls: Vec<NodeId>,
+    }
 }
 
 impl SemanticActionRequest {
@@ -276,6 +284,23 @@ impl NodeId {
 }
 
 impl UiTree {
+    /// Publishes semantic fields and selector bits using the same controller state.
+    pub fn set_control_semantics(&mut self, id: NodeId, next: Option<ControlSemantics>) {
+        if self.kind(id).is_none() || self.control_semantics.get(id) == next.as_ref() {
+            return;
+        }
+        if let Some(next) = next {
+            self.control_semantics.insert(id, next);
+        } else {
+            self.control_semantics.remove(id);
+        }
+        let changed = self.refresh_pseudo_sources(id);
+        self.mark_semantics(id);
+        if self.retire_pseudo_input(id, changed) {
+            self.invalidate_pointer_geometry();
+        }
+    }
+
     fn forget_active_descendant(&mut self, owner: NodeId, target: NodeId) {
         let links = &mut self.a11y_changes.active_descendants;
         if let Some(owners) = links.get_mut(&target) {
@@ -369,9 +394,11 @@ impl UiTree {
         fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let state = self.pseudo_state(id);
             let mut flags = self.eligibility(id).semantic_flags();
+            let owned = self.control_semantics.get(id).map_or(PseudoState::empty(), |control| control.owned);
             for (pseudo, flag) in SEMANTIC_STATES {
-                if state.contains(pseudo) { flags.insert(flag); }
+                if state.contains(pseudo) || owned.contains(pseudo) { flags.set(flag, state.contains(pseudo)); }
             }
+            if owned.contains(PseudoState::OPEN) { flags.set(F::COLLAPSED, !state.contains(PseudoState::OPEN)); }
             if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
@@ -570,6 +597,13 @@ impl UiTree {
         let kind = self.kind(id)?;
         let mut node = self.authored_semantics(id).cloned().unwrap_or_default();
         node.flags = flags;
+        if let Some(control) = self.control_semantics.get(id) {
+            node.role = control.role;
+            node.actions = control.actions;
+            node.numeric = control.numeric;
+            node.orientation = control.orientation;
+            node.controls.clone_from(&control.controls);
+        }
         let click = self.has_node_event(id, &EventKind::Click);
         let config = self.text_edit(id).and_then(TextEditState::config);
         let input = config.is_some();

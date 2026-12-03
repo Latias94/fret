@@ -570,14 +570,25 @@ impl UiTree {
             .filter(|layer| hit.is_none() && layer.kind == LayerKind::Menu);
         if !modal_backdrop
             && let Some(layer) = menu_shield
-                .or_else(|| self.top_interactive_overlay(root))
+                .or_else(|| self.top_dismissal_layer(root, DismissReason::Backdrop))
                 .filter(|layer| layer.dismiss_on_backdrop && layer.kind != LayerKind::Modal)
-            && (matches!(phase, Down(_)) || wheel_event && modal.is_none())
+            && (if layer.managed_dismissal {
+                matches!(phase, Down(PointerButton::Primary))
+            } else {
+                matches!(phase, Down(_)) || wheel_event && modal.is_none()
+            })
             && capture.is_none()
             && hit.is_none_or(|hit| !self.layer_contains_hit(layer, hit))
         {
             let was_shielded = shield.is_some();
-            self.dismiss_layer(layer, source, SeatId::PRIMARY, true);
+            self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
+            if layer.managed_dismissal
+                && let Down(button) = phase
+            {
+                self.break_click_sequence_in(root);
+                self.suppress(id, button);
+                return InputResponse::routed(None, true);
+            }
             (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
             if let Down(button) = phase {
                 self.break_click_sequence_in(root);
@@ -603,12 +614,7 @@ impl UiTree {
                         .visual_bounds(modal.root)
                         .is_none_or(|bounds| !bounds.contains(point[0], point[1]))
                 {
-                    self.request_modal_dismissal(
-                        modal,
-                        DismissReason::Backdrop,
-                        source,
-                        SeatId::PRIMARY,
-                    );
+                    self.dismiss_layer(modal, DismissReason::Backdrop, source, SeatId::PRIMARY);
                 }
             }
             return InputResponse::routed(None, true);

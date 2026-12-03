@@ -78,6 +78,7 @@ pub struct BlueprintError {
     pub span: SourceSpan,
     pub message: String,
     pub diagnostics: Vec<Diagnostic>,
+    pub(crate) control: Option<Box<crate::schema::ControlAttachError>>,
 }
 
 impl BlueprintError {
@@ -86,7 +87,12 @@ impl BlueprintError {
             span,
             message: message.into(),
             diagnostics: Vec::new(),
+            control: None,
         }
+    }
+
+    pub fn control_attachment(&self) -> Option<crate::schema::ControlAttachError> {
+        self.control.as_deref().copied()
     }
 
     pub(crate) fn with_source(mut self, source: Arc<SourceSnapshot>) -> Self {
@@ -100,7 +106,19 @@ impl BlueprintError {
     }
 }
 
-impl std::error::Error for BlueprintError {}
+impl From<crate::schema::ControlAttachError> for BlueprintError {
+    fn from(error: crate::schema::ControlAttachError) -> Self {
+        let mut diagnostic = Self::new(error.span, error.to_string());
+        diagnostic.control = Some(Box::new(error));
+        diagnostic
+    }
+}
+
+impl std::error::Error for BlueprintError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.control.as_deref().map(|error| error as _)
+    }
+}
 
 impl fmt::Display for BlueprintError {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {

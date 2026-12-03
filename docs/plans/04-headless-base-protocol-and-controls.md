@@ -1,7 +1,7 @@
 # Plan 04: Skin-Agnostic Headless Base Protocol & Control Catalog (`fret-base`)
 
 - **Priority**: P0 (Gate `04a` Serial after Plan 03; `04b` Parallel with Plans 05 & 06)
-- **Status**: Ready
+- **Status**: In Progress (Stage `04a` Done; Stage `04b` In Progress)
 - **Owning ADRs**: [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
 - **Crate**: `crates/fret-base` (hostless; depends ONLY on `fret-core`, `fret-data`, `fret-render`; zero `wgpu`/`winit`/`accesskit`/skin strings; registered in `tools/check_boundaries.py`)
 

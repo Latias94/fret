@@ -899,7 +899,7 @@ impl UiTree {
     }
 
     fn trigger_origin(&mut self, source: NodeId) -> (SurfaceOrigin, TransactionId) {
-        let new_tx = || TransactionId(crate::tree::next_identity());
+        let new_tx = TransactionId::allocate;
         let (root, tx) = if let Some((_, surface, tx)) = &mut self.input.action_origin {
             (*surface, *tx.get_or_insert_with(new_tx))
         } else {
@@ -1264,6 +1264,13 @@ impl UiTree {
             response.pointer_lock = self.take_pointer_lock_request();
         }
         response
+    }
+}
+
+impl TransactionId {
+    /// Allocates an ID for a controller transaction that spans multiple input events.
+    pub fn allocate() -> Self {
+        Self(crate::tree::next_identity())
     }
 }
 

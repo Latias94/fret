@@ -1,0 +1,7 @@
+extern relay bool read-only=#true
+action request_relay
+template Instrument {
+    toggle value="{relay}" on-change=request_relay {
+        text "Relay" part=trigger
+    }
+}

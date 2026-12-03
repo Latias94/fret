@@ -13,6 +13,8 @@ The command writes Rust source to stdout unless given `-o`. Relative input paths
 
 `fret bindgen` runs the same command. Run `fret check <file-or-directory> --builtin` to validate an import graph or recursively check a project. `--deny-warnings` treats unused private styles as errors. `--schema-json` writes the project schema to stdout or to the supplied file. `fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` convert between W3C DTCG 2025.10 JSON and a `.fret` token layer.
 
+Use `--base-controls` with `fret check` or `fret bindgen` for documents mounted by `fret_base::BaseRuntime`. The flag uses `fret_base::CONTROL_TAGS` for validation, handle generation, and schema export. Library callers can pass the same descriptors through `Options::custom_tags`.
+
 ```rust
 use fret_bindgen::{Options, generate};
 use fret_data::parse_blueprint;

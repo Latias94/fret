@@ -1,0 +1,22 @@
+[package]
+name = "fret-base"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Skin-agnostic retained control protocol and headless controls for Fret."
+exclude = ["/tests/"]
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-core = { workspace = true }
+fret-data = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+smallvec = { workspace = true }
+smol_str = { workspace = true }
+

@@ -471,6 +471,8 @@ tree_columns! {
         backdrop_saturations: SparseSecondaryMap<NodeId, f32>,
         pub(crate) texture_resources: SparseSecondaryMap<NodeId, crate::TextureResource>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
+        pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
+        control_display: SparseSecondaryMap<NodeId, Display>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
     sets { pub(crate) pseudo_dirty, pub(crate) state_attr_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
@@ -573,7 +575,11 @@ impl UiTree {
         pub fn parent(&self, id: NodeId) -> Option<NodeId> = self.links.get(id).and_then(|l| l.parent);
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
-        pub fn style(&self, id: NodeId) -> Option<NodeStyle> = self.styles.snapshot(id);
+        pub fn style(&self, id: NodeId) -> Option<NodeStyle> = {
+            let mut style = self.styles.snapshot(id)?;
+            if let Some(&display) = self.control_display.get(id) { style.display = display; }
+            Some(style)
+        };
         pub fn root_direction(&self) -> Direction = self.root_direction;
         pub fn root_locale(&self) -> Option<&str> = self.root_locale.as_deref();
         pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
@@ -1062,12 +1068,31 @@ impl UiTree {
         replace: bool,
     ) -> Result<(), TreeError> {
         self.kind(id).ok_or(TreeError::MissingNode)?;
+        if let Some(display) = self.control_display.get_mut(id) {
+            *display = std::mem::replace(&mut style.display, Display::None);
+        }
         self.motion
             .retarget_style(id, &mut self.styles, &mut style, replace);
         let old = self.styles.keys(id, self.layout.direction(id));
         let flags = self.styles.replace(id, style);
         self.finish_style_change(id, old, flags);
         Ok(())
+    }
+
+    /// Suspends a controller-owned subtree while retaining its authored display and retained state.
+    pub fn set_control_hidden(&mut self, id: NodeId, hidden: bool) {
+        if hidden == self.control_display.contains_key(id) {
+            return;
+        }
+        let Some(style) = self.style(id) else {
+            return;
+        };
+        if hidden {
+            self.control_display.insert(id, style.display);
+        } else {
+            self.control_display.remove(id);
+        }
+        let _ = self.write_style(id, style, false);
     }
 
     fn set_paint_property(
@@ -1112,6 +1137,16 @@ impl UiTree {
     /// Applies a declarative property with exact invalidation and respects active text edits.
     #[must_use]
     pub(crate) fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
+        if prop == "display" && self.control_display.contains_key(id) {
+            let Some(mut style) = self.style(id) else {
+                return false;
+            };
+            if !style.apply_property(prop, value) || style.display == self.control_display[id] {
+                return false;
+            }
+            self.control_display[id] = style.display;
+            return true;
+        }
         if prop == "stretch-shrink" {
             let factor = if *value == UiValue::Null {
                 Some(1.0)

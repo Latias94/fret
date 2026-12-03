@@ -18,10 +18,10 @@ use files::Sources;
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
 const BINDGEN_USAGE: &str = "<source.fret> [-o <bindings.rs>] [--root <dir>] \
-[--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--module <identifier>] \
+[--package @org/pkg=<dir>]... [--builtin] [--base-controls] [--entry <template>] [--module <identifier>] \
 [--path-type <path=RustType>] [--path-name <path=identifier>] [--action-name <action=identifier>]";
 const CHECK_USAGE: &str = "Usage: fret check <source.fret|dir> [--root <dir>] \
-[--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--deny-warnings] [--schema-json [out.json]]";
+[--package @org/pkg=<dir>]... [--builtin] [--base-controls] [--entry <template>] [--deny-warnings] [--schema-json [out.json]]";
 const TOKENS_USAGE: &str = "Usage: fret tokens dtcg-to-fret <input> [-o <output>] [--theme <name>]
        fret tokens fret-to-dtcg <input> [-o <output>] [--theme <name>] \
 [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
@@ -95,6 +95,7 @@ fn source_command(
             Some("--root" | "--package" | "--builtin") => {
                 source_option(&mut sources, &arg, &mut args)?;
             }
+            Some("--base-controls") => options.custom_tags = fret_base::CONTROL_TAGS.to_vec(),
             Some("--entry") => {
                 set_once(&mut options.entry, utf8(next(&mut args, &arg)?)?, "--entry")?
             }

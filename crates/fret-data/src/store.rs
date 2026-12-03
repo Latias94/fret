@@ -838,6 +838,7 @@ impl DataStore {
                 if !self.write(path, Null) {
                     let slot = &mut self.state.paths[index];
                     slot.revision = slot.revision.wrapping_add(1);
+                    self.value_revision = self.value_revision.wrapping_add(1);
                 }
                 self.state.paths[index].secret = Some(value);
             }
@@ -847,9 +848,27 @@ impl DataStore {
                 if !self.write(path, value) {
                     let slot = &mut self.state.paths[index];
                     slot.revision = slot.revision.wrapping_add(1);
+                    self.value_revision = self.value_revision.wrapping_add(1);
                 }
             }
             _ => return false,
+        }
+        let channels = self.state.channel_readers.get(&path);
+        let paths =
+            std::iter::once(path).chain(channels.into_iter().flat_map(|ids| ids.values().copied()));
+        for path in paths {
+            for tree in self.trees.values() {
+                if let Some(readers) = tree.subs.paths.get(&path) {
+                    for &(id, _) in &readers.direct {
+                        let binding = &tree.subs.bindings[id];
+                        if binding.expr.direct_path() == Some(path)
+                            && let Some(mount) = self.mounts.get_mut(&binding.owner)
+                        {
+                            mount.changes.changed(binding.node);
+                        }
+                    }
+                }
+            }
         }
         true
     }
@@ -2058,6 +2077,25 @@ impl DataStore {
         }
     }
 
+    /// Commits a controller edit to a UI-local path as a single store operation.
+    /// The receipt is also returned for a valid identical-value write.
+    pub fn commit_local_value(&mut self, path: PathId, value: UiValue) -> Option<u64> {
+        self.reap_dropped_mounts();
+        if self.origin(path) != Some(PathOrigin::Local)
+            || !self.is_writable(path)
+            || self.local_edits.contains_key(&path)
+            || !self.can_set_value(path, &value)
+        {
+            return None;
+        }
+        let changed = self.set(path, value.clone());
+        if changed || self.get(path) == Some(&value) {
+            self.revision(self.vector_projection(path).map_or(path, |(base, _)| base))
+        } else {
+            None
+        }
+    }
+
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
@@ -2344,7 +2382,8 @@ fn binding_can_run(
     while let Some(node) = current {
         let at_target = node == binding.node;
         let surface = tree.layer_surface(node);
-        if !(tree.eligibility(node).is_painted()
+        if !(crate::schema::is_identity_property(prop)
+            || tree.eligibility(node).is_painted()
             || at_target && reveals_self
             || mounts
                 .get(&binding.owner)

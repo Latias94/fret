@@ -31,15 +31,17 @@ records! {
         pub safe_corridor: bool,
         pub scrim_color: Color, pub backdrop_blur: f32,
         pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
+        /// Waits for a dismissal receipt before closing a non-modal overlay.
+        pub managed_dismissal: bool,
         pub click_through_dismiss: bool,
         /// Optional first focus target within a popover, menu, or modal.
         pub initial_focus: Option<NodeId>,
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum DismissReason { Backdrop, Escape }
+    pub enum DismissReason { Backdrop, Escape, Blur }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    /// A host decision requested by a modal. Each request can be resolved once.
+    /// A host decision requested by a layer. Each request can be resolved once.
     pub struct DismissAttempt {
         pub root: NodeId, pub surface: NodeId, pub seat: SeatId, pub reason: DismissReason,
         pub source: ChangeSource, serial: u64,
@@ -106,6 +108,7 @@ impl Layer {
             dismiss_on_escape: false,
             dismiss_on_backdrop: false,
             dismiss_on_blur: false,
+            managed_dismissal: false,
             click_through_dismiss: false,
             initial_focus: None,
             block_shortcuts: false,
@@ -116,6 +119,10 @@ impl Layer {
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self
+    }
+
+    pub(crate) fn needs_dismiss_receipt(self) -> bool {
+        self.kind == LayerKind::Modal || self.managed_dismissal
     }
 
     pub(crate) fn position(self) -> Option<(PlacementTarget, Placement)> {
@@ -207,6 +214,23 @@ impl UiTree {
         };
         pub(crate) fn top_interactive_overlay(&self, surface: NodeId) -> Option<Layer> =
             self.interactive_layers(surface).rfind(|layer| layer.kind.paint_rank() == 0);
+        fn dismissal_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
+            let available = self.is_available(surface);
+            self.layers.paint_order_in(surface).filter(move |layer| {
+                let eligibility = self.eligibility(layer.root);
+                available && (eligibility.is_focus_eligible()
+                    || layer.kind == LayerKind::Tooltip && layer.managed_dismissal
+                        && eligibility.is_painted() && !eligibility.is_disabled()
+                        && !self.pseudo_state(layer.root).contains(PseudoState::EXITING))
+            })
+        };
+        pub(crate) fn top_dismissal_layer(&self, surface: NodeId, reason: DismissReason) -> Option<Layer> =
+            self.dismissal_layers(surface).rfind(|layer| layer.kind.paint_rank() == 0
+                || layer.managed_dismissal && match reason {
+                    DismissReason::Escape => layer.dismiss_on_escape,
+                    DismissReason::Backdrop => layer.dismiss_on_backdrop,
+                    DismissReason::Blur => layer.dismiss_on_blur,
+                });
         pub(crate) fn active_modal(&self, surface: NodeId) -> Option<Layer> =
             self.interactive_layers(surface).rfind(|layer| layer.kind == LayerKind::Modal);
         pub(crate) fn layer_input_scope(&self, surface: NodeId) -> Option<NodeId> =
@@ -799,17 +823,17 @@ impl UiTree {
     pub(crate) fn dismiss_layer(
         &mut self,
         layer: Layer,
+        reason: DismissReason,
         source: ChangeSource,
         seat: SeatId,
-        group: bool,
     ) -> bool {
-        if layer.kind == LayerKind::Modal {
-            return self.request_modal_dismissal(layer, DismissReason::Escape, source, seat);
+        if layer.needs_dismiss_receipt() {
+            return self.request_dismissal(layer, reason, source, seat);
         }
-        self.commit_dismissal(layer, source, seat, group)
+        self.commit_dismissal(layer, source, seat, reason != DismissReason::Escape)
     }
 
-    pub(crate) fn request_modal_dismissal(
+    fn request_dismissal(
         &mut self,
         layer: Layer,
         reason: DismissReason,
@@ -843,7 +867,7 @@ impl UiTree {
         self.layers.dismiss_attempts.drain(..)
     }
 
-    /// Resolves a pending modal request. Rejection leaves edits, focus, and open state untouched.
+    /// Resolves a pending request. Rejection leaves edits, focus, and open state untouched.
     #[must_use]
     pub fn resolve_dismiss_attempt(&mut self, attempt: DismissAttempt, accept: bool) -> bool {
         let Some(entry) = self.layers.open_layer_mut(attempt.root) else {
@@ -860,9 +884,10 @@ impl UiTree {
         if !accept {
             return true;
         }
-        if self
-            .active_modal(attempt.surface)
-            .is_none_or(|modal| modal.root != attempt.root)
+        if layer.kind == LayerKind::Modal
+            && self
+                .active_modal(attempt.surface)
+                .is_none_or(|modal| modal.root != attempt.root)
         {
             return false;
         }
@@ -878,7 +903,12 @@ impl UiTree {
                 self.center(id),
             );
         }
-        self.commit_dismissal(layer, attempt.source, attempt.seat, false)
+        self.commit_dismissal(
+            layer,
+            attempt.source,
+            attempt.seat,
+            attempt.reason != DismissReason::Escape,
+        )
     }
 
     fn commit_dismissal(
@@ -941,14 +971,18 @@ impl UiTree {
     pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {
         let mut changed = false;
         let layers: SmallVec<[_; 4]> = self
-            .interactive_layers(surface)
+            .dismissal_layers(surface)
             .rev()
             .filter(|layer| {
-                (layer.kind == LayerKind::Menu || layer.kind.is_popover()) && layer.dismiss_on_blur
+                layer.kind != LayerKind::Modal
+                    && (layer.managed_dismissal
+                        || layer.kind == LayerKind::Menu
+                        || layer.kind.is_popover())
+                    && layer.dismiss_on_blur
             })
             .collect();
         for layer in layers {
-            changed |= self.dismiss_layer(layer, source, SeatId::PRIMARY, true);
+            changed |= self.dismiss_layer(layer, DismissReason::Blur, source, SeatId::PRIMARY);
         }
         changed
     }

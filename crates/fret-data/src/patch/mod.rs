@@ -55,7 +55,7 @@ use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
 use crate::sandbox::{Sandbox, SandboxTags};
-use crate::schema::{PartSpec, PropSpec, PropType};
+use crate::schema::{ControlPortSpec, PartSpec, ProjectionSpec, PropSpec, PropType};
 use crate::store::{BindingExpr, Extern};
 use crate::value::{PathInterner, UiValue, ValueKind};
 
@@ -89,6 +89,7 @@ data_records! {
         pub tag: &'static str, pub props: &'static [CustomPropSpec],
         pub sandbox_tag: SandboxTags,
         properties: &'static [PropSpec], parts: Option<&'static [PartSpec]>,
+        ports: &'static [ControlPortSpec], projections: &'static [ProjectionSpec],
         default_kind: Option<fn() -> NodeKind>, default_focusable: Option<bool>,
         default_semantics: Option<fn() -> SemanticsNode>, default_overflow: Option<[Overflow; 2]>,
         checked_scope: bool,
@@ -100,6 +101,10 @@ data_records! {
         pub spawned: Vec<NodeId>, pub props_changed: Vec<NodeId>, pub removed: Vec<NodeId>,
         /// Reused nodes whose controller-owned interaction should be cancelled.
         pub sessions_reset: Vec<NodeId>,
+        /// Reused nodes whose authored part name, tag, or active membership changed.
+        pub parts_changed: Vec<NodeId>,
+        /// Parents whose authored children changed order.
+        pub reordered: Vec<NodeId>,
     }
     /// A Rust child attached directly to a blueprint container without a host slot.
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
@@ -151,6 +156,8 @@ impl TagSpec {
             sandbox_tag: SandboxTags::BOX,
             properties: &[],
             parts: None,
+            ports: &[],
+            projections: &[],
             default_kind: None,
             default_focusable: None,
             default_semantics: None,
@@ -169,6 +176,24 @@ impl TagSpec {
     pub const fn with_parts(mut self, parts: &'static [PartSpec]) -> Self {
         self.parts = Some(parts);
         self
+    }
+
+    pub const fn with_control_metadata(
+        mut self,
+        ports: &'static [ControlPortSpec],
+        projections: &'static [ProjectionSpec],
+    ) -> Self {
+        self.ports = ports;
+        self.projections = projections;
+        self
+    }
+
+    pub const fn ports(&self) -> &'static [ControlPortSpec] {
+        self.ports
+    }
+
+    pub const fn projections(&self) -> &'static [ProjectionSpec] {
+        self.projections
     }
 
     /// Includes the exact kinds and required flags of registered extension properties.
