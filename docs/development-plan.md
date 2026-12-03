@@ -17,10 +17,10 @@ Start here before implementing any stage:
 | P0 | [03-fret-cascade-color-composition-and-row-pool.md](./plans/03-fret-cascade-color-composition-and-row-pool.md) | Serial | Done |
 | P0 | [04-headless-base-protocol-and-controls.md](./plans/04-headless-base-protocol-and-controls.md) | Serial gate (`04a`), then Parallel (`04b`) | Done |
 | P1 | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./plans/05-studio-subsystems-dock-canvas-inspector-devtools.md) | Parallel (3 tracks after `04a`) | Done |
-| P1 | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./plans/06-host-a11y-cli-i18n-and-wasm-hardening.md) | Parallel (after `04a`) | In Progress |
-| P1 | [07-app-and-studio-design-systems.md](./plans/07-app-and-studio-design-systems.md) | Parallel (2 tracks: App + Studio) | Ready |
+| P1 | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./plans/06-host-a11y-cli-i18n-and-wasm-hardening.md) | Parallel (after `04a`) | Done |
+| P1 | [07-app-and-studio-design-systems.md](./plans/07-app-and-studio-design-systems.md) | Parallel (2 tracks: App + Studio) | In Progress |
 | P2 | [08-stylized-3d-hud-showcase.md](./plans/08-stylized-3d-hud-showcase.md) | Parallel (after `03`) | Done |
-| P2 | [09-cpu-software-renderer-backend.md](./plans/09-cpu-software-renderer-backend.md) | Parallel (alongside `07`) | Ready |
+| P2 | [09-cpu-software-renderer-backend.md](./plans/09-cpu-software-renderer-backend.md) | Parallel (alongside `07`) | In Progress |
 
 ## Historical Archives
 

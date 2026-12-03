@@ -1,7 +1,7 @@
 # Plan 06: Host Session Hardening, Accessibility Completeness, CLI Split, i18n Tooling & WASM Verification
 
 - **Priority**: P1 (Parallel Track alongside Plans `04b` & `05`, after Plan `04a`)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
 - **Crates**: `fret-host`, `fret-data`, `fret-a11y`, `fret-core`, `kits/fret-bindgen`, `kits/fret-cli`, `kits/fret-ui-assets`, `fuzz/`, `tools/check_boundaries.py`
 

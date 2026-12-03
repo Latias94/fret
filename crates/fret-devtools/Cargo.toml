@@ -6,7 +6,9 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Skin-agnostic, on-demand runtime diagnostics for Fret."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

@@ -26,10 +26,10 @@ flowchart TD
 | **03** | [03-fret-cascade-color-composition-and-row-pool.md](./03-fret-cascade-color-composition-and-row-pool.md) | P0 | Serial | Done | ADR-0002, ADR-0003, ADR-0006, ADR-0008, ADR-0011, ADR-0012 |
 | **04** | [04-headless-base-protocol-and-controls.md](./04-headless-base-protocol-and-controls.md) | P0 | Serial gate (`04a`), then Parallel (`04b`) | Done | ADR-0006, ADR-0011, ADR-0013 |
 | **05** | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./05-studio-subsystems-dock-canvas-inspector-devtools.md) | P1 | Parallel (3 independent crates after `04a`) | Done | ADR-0001, ADR-0006, ADR-0013, ADR-0014 |
-| **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | In Progress | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
-| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Ready | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
+| **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | Done | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
+| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | In Progress | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
 | **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0004, ADR-0007, ADR-0009 |
-| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Ready | ADR-0001, ADR-0004, ADR-0013 |
+| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | In Progress | ADR-0001, ADR-0004, ADR-0013 |
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 
