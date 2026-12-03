@@ -1,7 +1,7 @@
 # Plan 13: Kernel Projection & Presence Primitives, `fret-base` Exemplar Refactor & 6-Family Reference Audits
 
 - **Priority**: P1. Follows Plan 11 (`11b`/`11c`) and Plan 12 (`12a`/`12b`) so every family refactor is mechanically protected by shrinkable stateful `UiOp` fuzzing, clean-cache Taffy equivalence, and live `accesskit_consumer::Tree` replay.
-- **Status**: In Progress ([execution index](README.md#active-sub-tracks))
+- **Status**: Done ([execution index](README.md#active-sub-tracks))
 - **Owning ADRs**: [ADR-0004](../adr/0004-single-node-cascade.md), [ADR-0006](../adr/0006-reactive-state.md), [ADR-0011](../adr/0011-host-settled-edits.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0013](../adr/0013-retained-lifecycle.md), [ADR-0014](../adr/0014-keyed-virtualization.md), [ADR-0018](../adr/0018-unified-input-routing.md), [ADR-0019](../adr/0019-scoped-commands.md)
 - **Crates & Paths**: `crates/fret-core`, `crates/fret-data`, `crates/fret-base`, `crates/fret-inspector`, `crates/fret-host`, `kits/fret-table`, `kits/fret-grid`, `kits/fret-tooling`, `registries/fret-ui-{app,studio}`, `kits/fret-ui-assets`
 

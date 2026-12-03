@@ -48,13 +48,13 @@ flowchart TD
 | **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Done | ADR-0002, ADR-0012, ADR-0014 |
 | **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | Done | ADR-0003, ADR-0005, ADR-0010, ADR-0024, ADR-0025 |
 | **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Done | ADR-0001, ADR-0005, ADR-0011, ADR-0013, ADR-0014, ADR-0017, ADR-0018, ADR-0022 |
-| **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | In Progress | ADR-0004, ADR-0006, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0018, ADR-0019 |
-| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| ADR-0001, ADR-0002, ADR-0007, ADR-0012, ADR-0024, ADR-0025 | Ready | ADR-0001, ADR-0004, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0016, ADR-0017 |
-| **15** | [15-embedded-3d-engine-and-game-runtime-production-depth.md](./15-embedded-3d-engine-and-game-runtime-production-depth.md) | P1 | Parallel (`15a` \| `15b` \| ADR-0001, ADR-0009, ADR-0016, ADR-0018, ADR-0022, ADR-0023 | Planned | ADR-0001, ADR-0004, ADR-0005, ADR-0007, ADR-0008, ADR-0009 |
-| **16** | [16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md](./16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) | P1 | Parallel (`16a` \| `16b` \| ADR-0014, ADR-0017, ADR-0018, ADR-0023, ADR-0024 | Planned | ADR-0005, ADR-0007, ADR-0009, ADR-0010, ADR-0016, ADR-0017 |
-| **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` → (`17b` \| `17c`) | ADR-0001, ADR-0002, ADR-0018, ADR-0021 | ADR-0001, ADR-0007, ADR-0013, ADR-0015 |
-| **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | All ADRs | All ADRs |
-| **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0011, ADR-0021, ADR-0024 | ADR-0001, ADR-0003, ADR-0004, ADR-0009, ADR-0016 |
+| **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | Done | ADR-0004, ADR-0006, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0018, ADR-0019 |
+| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| `14d`) | In Progress | ADR-0001, ADR-0002, ADR-0007, ADR-0012, ADR-0024, ADR-0025 |
+| **15** | [15-embedded-3d-engine-and-game-runtime-production-depth.md](./15-embedded-3d-engine-and-game-runtime-production-depth.md) | P1 | Parallel (`15a` \| `15b` \| `15c`) | Planned | ADR-0001, ADR-0009, ADR-0016, ADR-0018, ADR-0022, ADR-0023 |
+| **16** | [16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md](./16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) | P1 | Parallel (`16a` \| `16b` \| `16c`) | Planned | ADR-0014, ADR-0017, ADR-0018, ADR-0023, ADR-0024 |
+| **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` → (`17b` \| `17c`) | Planned | ADR-0001, ADR-0002, ADR-0018, ADR-0021 |
+| **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | Planned | All ADRs |
+| **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | Planned | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0011, ADR-0021, ADR-0024 |
 
 ### Active sub-tracks
 
@@ -62,8 +62,8 @@ flowchart TD
   starter, and benchmarks (Done) → `11c` `fret-lsp` (Done).
 - **Plan 12 (Done).** `12a` Kernel, GPU, and host hardening plus the cookbook (Done) → `12b` Stateful
   oracle fuzzer and dual-tier goldens (Done).
-- **Plan 13 (In Progress).** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (In Progress) → `13b` `fret-base` canonical exemplar & public authoring seam → `13c` 6 parallel family reference audits & official skin convergence.
-- **Plan 14 (Ready).** `14a` Studio pillars hardening, quick-win registry additions, HUD recipes & single-source gallery → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground & transactional `fret diff`/`fret upgrade`).
+- **Plan 13 (Done).** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (Done) → `13b` `fret-base` canonical exemplar & public authoring seam (Done) → `13c` 6 parallel family reference audits & official skin convergence (Done).
+- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground & transactional `fret diff`/`fret upgrade`).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 
