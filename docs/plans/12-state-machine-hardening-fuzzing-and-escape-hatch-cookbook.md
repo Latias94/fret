@@ -111,9 +111,15 @@ fuzzing. Frame paths use incremental state.
    minimized cases in `fuzz/tests/corpus.rs`. Include Chinese IME preedit followed by virtual
    row reuse and overlay-anchor removal. A rejected patch preserves focus, draft, and semantics.
 3. **Oracles after each operation.**
-   - **Virtualization.** Visible row keys, order, and text match the model's visible slice.
-     A cancelled offscreen focus request never focuses a recycled slot. Test the container,
-     active descendant, and inline editor as separate focus outcomes.
+   - **Incremental layout cache equivalence.** After random SoA tree mutations, style updates,
+     reloads, and viewport resizes, compare every node's incrementally computed `LayoutRect`
+     against a clean-cache full Taffy layout pass (within floating-point epsilon) to prove zero
+     missed dirty propagation or stale layout cache drift.
+   - **Virtualization and scroll anchoring.** Visible row keys, order, and text match the model's
+     visible slice; variable-height insertions, removals, and item resizes above the viewport
+     preserve anchor visual offset without scroll jumps. A cancelled offscreen focus request
+     never focuses a recycled slot. Test the container, active descendant, and inline editor as
+     separate focus outcomes.
    - **Controlled edit.** Immediate ack settles to the canonical host value without an
      intermediate rebound. Late ack keeps the pending edit identifiable across frames and
      settles it only on a matching receipt. An `AwaitingReceipt` numeric editor can display the
