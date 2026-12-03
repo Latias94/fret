@@ -8,17 +8,15 @@ description = "Headless responsive and two-axis virtual grids for Fret"
 exclude = ["/tests/"]
 
 [dependencies]
+fret-base.workspace = true
 fret-core.workspace = true
 fret-data.workspace = true
 fret-render.workspace = true
-fret-widgets.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+fret-inspector.workspace = true
 fret-table = { path = "../fret-table" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-fret-host = { path = "../../crates/fret-host", default-features = false }
 
 [lints]
 workspace = true

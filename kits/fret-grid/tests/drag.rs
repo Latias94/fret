@@ -1,3 +1,4 @@
+use fret_base::PoolChange;
 use fret_core::{
     DragPreview, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiAction,
     UiTree, UiValue,
@@ -6,11 +7,10 @@ use fret_core::{
 };
 use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_grid::{
-    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridOptions, GridSection,
-    GridSlot, PoolChange,
+    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridOptions, GridSection, GridSlot,
 };
+use fret_inspector::asset::{AssetId, asset_drag_payload};
 use fret_render::{Color, Rect};
-use fret_widgets::asset::{AssetId, asset_drag_payload};
 
 const POINTER: PointerId = PointerId::Mouse;
 const PRIMARY: PointerButton = PointerButton::Primary;

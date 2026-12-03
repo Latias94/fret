@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Headless grid geometry, keyed inventory, and retained nodes for `.fret` skins.
 
 mod axis;
@@ -18,8 +19,8 @@ use crate::{
     interaction::Slots,
 };
 
+pub use fret_base::{PoolChange, ScrollAnchor};
 pub use fret_core::behaviors::{RowKey, SelectionModel};
-pub use fret_widgets::virtual_list::{PoolChange, ScrollAnchor};
 pub use interaction::GRID_ITEM_DRAG;
 pub use mount::{DATA_GRID_TAG, GridMounts};
 

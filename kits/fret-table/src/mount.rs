@@ -1,5 +1,6 @@
 use std::{collections::HashMap, iter::successors};
 
+use fret_base::{NodePool, PoolChange};
 use fret_core::{
     InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter,
     PointerId, PseudoState, TreeError, UiTree,
@@ -11,7 +12,6 @@ use fret_data::{
     DataStore, ValueKind,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
 };
-use fret_widgets::virtual_list::{NodePool, PoolChange};
 
 use crate::{CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, Table, TableRowKey, TableWindow};
 

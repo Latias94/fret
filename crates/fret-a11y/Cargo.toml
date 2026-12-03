@@ -25,5 +25,4 @@ fret-render = { workspace = true }
 accesskit_consumer = "0.39.2"
 fret-base = { workspace = true }
 fret-data = { workspace = true }
-fret-widgets = { workspace = true }
 ttf-noto-sans = { workspace = true }

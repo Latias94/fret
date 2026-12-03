@@ -11,12 +11,12 @@ exclude = ["/tests/"]
 workspace = true
 
 [dependencies]
+fret-base = { workspace = true }
 fret-core = { workspace = true }
 fret-data = { workspace = true }
-fret-widgets = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-fret-test = { path = "../fret-test", default-features = false, features = ["widgets"] }
+fret-test = { path = "../fret-test", default-features = false }
 serde_json = "1"

@@ -1,8 +1,6 @@
 use std::ops::Range;
 
-use fret_widgets::virtual_list::{
-    ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis,
-};
+use fret_base::{ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis};
 
 use crate::GridError;
 

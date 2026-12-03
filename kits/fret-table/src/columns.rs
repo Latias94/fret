@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use fret_widgets::virtual_list::{ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
+use fret_base::{ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use serde::{Deserialize, Serialize};
 
 use crate::{ColumnKey, TableError, finite};

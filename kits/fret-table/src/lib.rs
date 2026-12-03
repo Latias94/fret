@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Headless table projection, selection, and two-axis virtualization for Fret.
 //!
 //! [`Table`] computes the window. [`Tables`] follows a mount's deltas, and
@@ -12,12 +13,12 @@ use std::{
     ops::Range,
 };
 
+use fret_base::{ScrollAlign, SizeModel, VirtualAxis};
 use fret_core::behaviors::SelectionModel;
-use fret_widgets::virtual_list::{ScrollAlign, SizeModel, VirtualAxis};
 use thiserror::Error;
 
+pub use fret_base::{PoolChange, ScrollAnchor};
 pub use fret_core::behaviors::{RowKey, SelectionMode, SelectionOp};
-pub use fret_widgets::virtual_list::{PoolChange, ScrollAnchor};
 
 pub use columns::{ColumnDef, ColumnPin, ColumnState, VisibleColumn};
 pub use mount::{DATA_TABLE_TAG, MountedTable, TableNodeChange, Tables};

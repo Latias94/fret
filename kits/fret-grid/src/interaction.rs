@@ -4,6 +4,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use fret_base::NodePool;
 use fret_core::{
     DragEffect, DragPreview, DragPreviewContent, NodeId, NodeKind, PseudoState, TreeError, TreeId,
     UiAction, UiTree,
@@ -11,7 +12,6 @@ use fret_core::{
     layout::{EdgeInsets, Length, Position},
     semantics::SemanticsRole,
 };
-use fret_widgets::virtual_list::NodePool;
 
 use crate::{
     Cell, Data, Grid, GridError, GridItem, GridPlan, GridSlot, GridTile, Place, PoolChange, RowKey,
