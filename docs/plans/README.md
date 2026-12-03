@@ -20,6 +20,8 @@ flowchart TD
   P07 --> P10["10 Retire fret-widgets & Unify BaseRuntime<br/>(Gate -> Parallel Caller Migration)"]
   P10 --> P11["11 DX, Grammar Polish, LSP, Open fret add & AI Loop<br/>(11a, then 11b, then 11c)"]
   P10 --> P12["12 State-Machine Hardening, Stateful Oracle Fuzzing & Cookbook<br/>(Parallel alongside 11)"]
+  P11 --> P13["13 Kernel Projection & Presence, fret-base Exemplar & 6-Family Audits<br/>(Gate 13a -> 13b -> 6 Parallel Family Tracks)"]
+  P12 --> P13
 ```
 
 ## Plan Index (By Priority)
@@ -37,14 +39,16 @@ flowchart TD
 | **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0004, ADR-0013, ADR-0015 |
 | **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Done | ADR-0006, ADR-0010, ADR-0013 |
 | **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | In Progress | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013, ADR-0016 |
-| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Ready | ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
+| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | In Progress | ADR-0001, ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0010, ADR-0017 |
+| **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | Ready | ADR-0002, ADR-0003, ADR-0006, ADR-0007, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014 |
 
 ### Active sub-tracks
 
-- **Plan 11.** `11a` Grammar, row templates, and bindgen (In Review) → `11b` CLI, AI workflow,
-  starter, and benchmarks (Ready) → `11c` `fret-lsp` (Ready).
-- **Plan 12.** `12a` Kernel, GPU, and host hardening plus the cookbook (Ready) → `12b` Stateful
+- **Plan 11.** `11a` Grammar, row templates, and bindgen (Done) → `11b` CLI, AI workflow,
+  starter, and benchmarks (In Progress) → `11c` `fret-lsp` (Ready).
+- **Plan 12.** `12a` Kernel, GPU, and host hardening plus the cookbook (In Progress) → `12b` Stateful
   oracle fuzzer and dual-tier goldens (after `12a`).
+- **Plan 13.** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (Ready) → `13b` `fret-base` canonical exemplar & public authoring seam → `13c` 6 parallel family reference audits & official skin convergence.
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 
