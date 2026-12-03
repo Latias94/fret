@@ -4,7 +4,7 @@ layer "reset" "base" "components" "overrides"
 
 layer "components" {
     style ".app-toggle-group" { min-width 0; flex-wrap wrap; gap $space.xs; }
-    style ".app-toggle-group.vertical" { flex-direction column; flex-wrap nowrap; align-items start; }
+    style ".app-toggle-group.vertical" { flex-direction column; flex-wrap no-wrap; align-items start; }
     style ".app-toggle:checked:not(:disabled)" { bg $accent.subtle; border-color $border.strong; }
     style ".app-toggle:checked:hover:not(:disabled)" { bg $surface.hover; border-color $border.strong; }
     style ".app-toggle:checked:active:not(:disabled)" { bg $surface.pressed; border-color $border.strong; }

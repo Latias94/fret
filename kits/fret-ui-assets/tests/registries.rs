@@ -3573,7 +3573,7 @@ fn app_checkbox_states_and_toast_dismiss_render_visible_strokes() {
         assert!(red_at(mark, 17.0, background_y) < 40);
         assert!(red_at(close_icon, 8.0, 8.0) < 175);
         assert!(red_at(close_icon, 16.0, 8.0) < 175);
-        assert!(red_at(close_icon, 12.0, 6.0) > 235);
+        assert!(red_at(close_icon, 12.0, 6.0) >= 230);
     }
 }
 

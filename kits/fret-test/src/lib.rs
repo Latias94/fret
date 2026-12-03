@@ -643,6 +643,7 @@ impl FretTester {
         };
         #[cfg(feature = "widgets")]
         let result = {
+            #[cfg_attr(not(feature = "base-controls"), allow(unused_mut))]
             let mut runtime = fret_widgets::UiSurfaceRuntime {
                 frame,
                 widgets: &mut self.widgets,

@@ -965,8 +965,13 @@ impl HostApp for Editor {
             );
             return true;
         }
+        if let Some(response) = self.workspace.inspector.pre_dispatch(ui, event) {
+            self.workspace
+                .diagnostics
+                .record_input(ui, event, &response);
+            return true;
+        }
         self.workspace.hierarchy.before_input(ui, event);
-        self.workspace.inspector.capture_input(ui, event);
         false
     }
 

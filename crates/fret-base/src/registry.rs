@@ -210,7 +210,7 @@ catalog![
     form::FIELD,
     form::FIELDSET,
     form::FORM,
-    DRAG_NUMBER,
+    DRAG_NUMBER => "base_drag_number",
     range::SLIDER => "base_slider",
     range::SPLIT_PANE,
     range::SCROLL_BAR,

@@ -2,7 +2,7 @@ import "property_row.fret"
 
 layer studio-hdr-picker {
     style ".studio-hdr-popup" {
-        width 264; max-width "{--available-width ?? 264}"; max-height "{--available-height}";
+        width 304; max-width "{--available-width ?? 304}"; max-height "{--available-height}";
         bg $surface.overlay; border-width 1; border-color $border.control; radius $radius.lg;
         shadow-color $shadow.overlay; shadow-blur 12; shadow-offset-y 5;
     }
@@ -30,7 +30,7 @@ layer studio-hdr-picker {
         bg $picker.marker-dark; translate-x -2; pointer-filter ignore-tree;
     }
     style ".studio-hdr-caption" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; text-box-trim "cap-alphabetic"; vertical-align center; }
-    style ".studio-hdr-text" { font-family $font.mono; font-variant-numeric tabular; text-direction ltr; text-align end; }
+    style ".studio-hdr-text" { font-family $font.mono; font-variant-numeric tabular; text-direction ltr; text-align end; padding-x $space.xs; }
     style ".studio-hdr-note" { color $text.muted; font-family $font.ui; font-size $font.size-sm; }
     style ".studio-hdr-error" { color $status.danger; font-family $font.ui; font-size $font.size-sm; }
     style ".studio-hdr-swatch" {
@@ -88,7 +88,7 @@ export template WorkbenchColorPicker {
         hdr_color_picker id=color-picker-panel class=studio-hdr-popup picker-view="{picker_view}" \
             role=dialog aria-label="{label}" layer=popover anchor="#tint-swatch" placement=below-end placement-size="fit-available-main fit-available-cross" \
             bind:open="{popup_open}" dismiss-on-escape=#true dismiss-on-backdrop=#true hide-when-detached=#true on-dismiss=editor.inspector_color_dismissed {
-            scroll_view id=color-picker-content class=studio-hdr-content focusable=#false scroll-axis=vertical overscroll-behavior=contain {
+            box id=color-picker-content class=studio-hdr-content focusable=#false scroll-axis=vertical overscroll-behavior=contain {
                 box class=studio-hdr-line {
                     button "HSV" id=color-picker-hsv part=sv-tab class=studio-hdr-button class:chosen="{picker_view.plane_mode == 0}" on-click=editor.color_hsv
                     button "OKHSL" id=color-picker-okhsl part=okhsl-tab class=studio-hdr-button class:chosen="{picker_view.plane_mode == 1}" on-click=editor.color_okhsl

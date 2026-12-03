@@ -119,8 +119,11 @@ jobs:
           cargo package --manifest-path kits/Cargo.toml -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-table -p fret-grid -p fret-test \
             --locked --no-verify --target-dir target/ci-package-kits \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
+            --config 'patch.crates-io.fret-canvas.path="crates/fret-canvas"' \
             --config 'patch.crates-io.fret-data.path="crates/fret-data"' \
+            --config 'patch.crates-io.fret-devtools.path="crates/fret-devtools"' \
             --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
+            --config 'patch.crates-io.fret-inspector.path="crates/fret-inspector"' \
             --config 'patch.crates-io.fret-render.path="crates/fret-render"' \
             --config 'patch.crates-io.fret-widgets.path="crates/fret-widgets"' \
             --config 'patch.crates-io.fret-wgpu.path="crates/fret-wgpu"'

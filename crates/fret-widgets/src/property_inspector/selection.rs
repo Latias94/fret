@@ -942,9 +942,12 @@ impl BuiltInspector {
                 Some(rows::KEYFRAME) => SnapshotKind::Keyframe,
                 _ => return Ok(Some(InspectorAction::Forward(action))),
             };
-            let Some(index) = tree
-                .parent(source)
-                .and_then(|parent| self.field_nodes.iter().position(|(_, row)| *row == parent))
+            let Some(index) = std::iter::successors(tree.parent(source), |&node| tree.parent(node))
+                .find_map(|ancestor| {
+                    self.field_nodes
+                        .iter()
+                        .position(|(_, row)| *row == ancestor)
+                })
             else {
                 return Ok(Some(InspectorAction::Forward(action)));
             };

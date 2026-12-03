@@ -587,14 +587,19 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
 
             #[cfg(feature = "registry-goldens")]
             {
+                let has_outer_shadow = decoration.is_some_and(|data| {
+                    data.shadows
+                        .iter()
+                        .any(|shadow| !shadow.inset && shadow.color.a > 0.0)
+                });
                 let [x, y] = center(rect);
                 let right = rect.x + rect.width;
                 let bottom = rect.y + rect.height;
                 for (edge_name, on_edge, off_edge) in [
-                    ("top", [x, rect.y + 0.5], [x, rect.y - 2.0]),
-                    ("bottom", [x, bottom - 0.5], [x, bottom + 2.0]),
-                    ("left", [rect.x + 0.5, y], [rect.x - 2.0, y]),
-                    ("right", [right - 0.5, y], [right + 2.0, y]),
+                    ("top", [x, rect.y + 0.5], [x, rect.y - 8.0]),
+                    ("bottom", [x, bottom - 0.5], [x, bottom + 8.0]),
+                    ("left", [rect.x + 0.5, y], [rect.x - 8.0, y]),
+                    ("right", [right - 0.5, y], [right + 8.0, y]),
                 ] {
                     if app && matches!(edge_name, "top" | "bottom") && !high_contrast {
                         continue;
@@ -607,7 +612,19 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                     } else {
                         composite_over(fill, pixels::linear(outside))
                     };
-                    pixels::assert_color(edge, pixels::srgb(composite_over(border, under)));
+                    let expected_edge = pixels::srgb(composite_over(border, under));
+                    if has_outer_shadow && background_clip == BackgroundClip::PaddingBox {
+                        assert_eq!(edge[3], expected_edge[3]);
+                        assert!(
+                            edge[..3]
+                                .iter()
+                                .zip(expected_edge)
+                                .all(|(&a, b)| a <= b && b - a <= 6),
+                            "{registry}/{theme}/{surface}/{edge_name}: {edge:?} vs {expected_edge:?}"
+                        );
+                    } else {
+                        pixels::assert_color(edge, expected_edge);
+                    }
                     let reference = if check_surrounding_contrast {
                         outside
                     } else {
@@ -618,6 +635,12 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                         ratio >= resting_minimum,
                         "{registry}/{theme}/{surface}/{edge_name}: {ratio:.2}:1"
                     );
+                    if app && !high_contrast {
+                        assert!(
+                            ratio <= 1.75,
+                            "{registry}/{theme}/{surface}/{edge_name}: decorative border glare {ratio:.2}:1"
+                        );
+                    }
                 }
             }
         }
@@ -635,7 +658,7 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             let hovered = pixels::capture(&mut gpu, &ui);
             let y = center(rect)[1];
             let edge = pixels::at(&hovered, [rect.x + 0.5, y]);
-            let outside = pixels::at(&hovered, [rect.x - 2.0, y]);
+            let outside = pixels::at(&hovered, [rect.x - 8.0, y]);
             pixels::assert_color(outside, pixels::srgb(raised));
             let background_clip = paint
                 .decoration

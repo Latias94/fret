@@ -20,7 +20,9 @@ fluent-syntax = "0.12"
 fret-base.workspace = true
 fret-bindgen = { version = "0.2.0", path = "../fret-bindgen" }
 fret-data.workspace = true
+fret-devtools.workspace = true
 fret-grid.workspace = true
+fret-inspector.workspace = true
 fret-table.workspace = true
 fret-ui-assets.workspace = true
 fret-widgets.workspace = true

@@ -155,7 +155,14 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
 
 fn standard_tags() -> Vec<CustomTagSpec> {
     fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
-        .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
+        .chain([
+            fret_table::DATA_TABLE_TAG,
+            fret_grid::DATA_GRID_TAG,
+            fret_inspector::InspectorParts::TAG_SPEC,
+            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+            fret_inspector::asset::ASSET_PICKER_TAG,
+        ])
+        .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
         .collect()
 }
 

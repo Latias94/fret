@@ -19,6 +19,8 @@ all = { level = "warn", priority = -1 }
 fret-base = { version = "0.2.0", path = "../crates/fret-base" }
 fret-core = { version = "0.2.0", path = "../crates/fret-core" }
 fret-data = { version = "0.2.0", path = "../crates/fret-data" }
+fret-devtools = { version = "0.2.0", path = "../crates/fret-devtools" }
+fret-inspector = { version = "0.2.0", path = "../crates/fret-inspector" }
 fret-render = { version = "0.2.0", path = "../crates/fret-render" }
 fret-grid = { version = "0.2.0", path = "fret-grid" }
 fret-table = { version = "0.2.0", path = "fret-table" }

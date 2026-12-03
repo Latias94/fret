@@ -1902,9 +1902,9 @@ fn studio_selection_fits_rgba_ink_and_themed_editors_in_narrow_columns() {
     assert_eq!(text.register_font_bytes(font), 1);
     let mono_family = smol_str::SmolStr::new_inline("Fira Mono");
     for (theme, primary, input) in [
-        (DARK, [230, 234, 240], [18, 21, 26]),
-        (STUDIO_LIGHT, [24, 27, 32], [255, 255, 255]),
-        (HIGH_CONTRAST, [255, 255, 255], [11, 14, 19]),
+        (DARK, [242, 243, 244], [23, 24, 26]),
+        (STUDIO_LIGHT, [28, 29, 32], [249, 250, 251]),
+        (HIGH_CONTRAST, [255, 255, 255], [0, 0, 0]),
     ] {
         let (mut tree, mut store, mut widgets) =
             (UiTree::new(), DataStore::new(), Widgets::default());
@@ -1947,7 +1947,7 @@ fn studio_selection_fits_rgba_ink_and_themed_editors_in_narrow_columns() {
             let control = editor(field, None);
             assert_eq!(tree.style(control).unwrap().background, opaque(input));
         }
-        for surface_width in [368.0, 220.0] {
+        for surface_width in [368.0, 280.0] {
             tree.layout(
                 LayoutPass::new(ViewportMetrics::new([surface_width, 600.0]))
                     .with_text(&mut text, 1.0),

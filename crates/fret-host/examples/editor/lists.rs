@@ -1,8 +1,6 @@
 use std::{collections::HashMap, iter::successors, sync::Arc, time::Duration};
 
-use fret_base::{
-    BaseRuntime, ControlId, ControlInputSnapshot, TreeRow, TreeView, TreeViewSkin,
-};
+use fret_base::{BaseRuntime, ControlId, ControlInputSnapshot, TreeRow, TreeView, TreeViewSkin};
 use fret_core::{
     InputEvent, InputResponse, KeyCode, Modifiers, NodeId, NodeKind, PointerButton, PseudoState,
     SeatId, UiAction, UiTree,
@@ -239,14 +237,8 @@ impl Hierarchy {
         let previous = self.active_key(&ui.tree).cloned();
         if !matches!((event, response.target), (InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. }, Some(target)) if accessory(&ui.tree, target))
         {
-            self.base.route_input(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                event,
-                state,
-                response,
-            );
+            self.base
+                .route_input(&mut ui.tree, &mut ui.store, ui.root, event, state, response);
         }
         let modifiers = ui.tree.input_modifiers();
         let selection = match event {

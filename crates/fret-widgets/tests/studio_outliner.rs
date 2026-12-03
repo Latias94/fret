@@ -23,7 +23,7 @@ use fret_widgets::{
 };
 
 const METRICS: [f32; 2] = [240.0, 148.0];
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = 22.0;
 
 struct Studio {
     tree: UiTree,
@@ -398,7 +398,7 @@ fn pooled_outliner_labels_follow_the_surface_palette_from_cold_mount() {
                 .contains(SemanticsFlags::HIDDEN)
         );
     };
-    check(&ui, [0xe6, 0xea, 0xf0]);
+    check(&ui, [0xf2, 0xf3, 0xf4]);
     ui.store
         .set_surface_environment(&ui.tree, root, studio_environment(ColorScheme::Dark, true));
     ui.step();
@@ -409,7 +409,7 @@ fn pooled_outliner_labels_follow_the_surface_palette_from_cold_mount() {
         studio_environment(ColorScheme::Light, false),
     );
     ui.step();
-    check(&ui, [0x18, 0x1b, 0x20]);
+    check(&ui, [0x1c, 0x1d, 0x20]);
 }
 
 #[test]
@@ -482,16 +482,16 @@ fn official_outliner_keeps_10k_visible_entities_and_selection_in_the_model() {
     .chain((0..9_997).map(|i| row(&format!("part-{i}"), Some("parts"), false)));
     let options = r#"bind:selection="{selection}" on_select="studio.select" on-context-menu="studio.context""#;
     let fixed_nodes = Studio::mount([], options).tree.len();
-    // Five visible rows, two overscan on either side and one focus pin. Each row owns
+    // Six visible rows (124px / 22px), two overscan on either side and one focus pin. Each row owns
     // just its row, disclosure, glyph and label nodes.
-    let node_limit = fixed_nodes + 4 * (5 + 4 + 1);
+    let node_limit = fixed_nodes + 4 * (6 + 4 + 1);
     let mut ui = Studio::mount(rows, options);
     let outline = ui.node("outline");
     let viewport = ui.node("rows");
     assert_eq!(ui.mount.part(viewport), Some("viewport"));
     assert_eq!(
         ui.tree.bounds(viewport).unwrap().height,
-        120.0,
+        124.0,
         "host {:?}, outliner {:?}, outliner height {:?}, viewport height {:?}",
         ui.tree.bounds(ui.node("host")),
         ui.tree.bounds(ui.node("outliner")),
@@ -514,7 +514,7 @@ fn official_outliner_keeps_10k_visible_entities_and_selection_in_the_model() {
         ..Default::default()
     };
     ui.key(KeyCode::PageDown, shift);
-    assert_eq!(ui.tree.key(ui.tree.focused().unwrap()), Some("part-2"));
+    assert_eq!(ui.tree.key(ui.tree.focused().unwrap()), Some("part-3"));
     ui.key(KeyCode::End, shift);
     let path = ui.store.find_path("selection").unwrap();
     let actions = ui.store.drain_actions(&mut ui.tree);
@@ -542,7 +542,7 @@ fn official_outliner_keeps_10k_visible_entities_and_selection_in_the_model() {
     assert_eq!(ui.tree.focused(), Some(last));
     assert_eq!(
         ui.tree.scroll_offset(viewport)[1],
-        (10_000.0 - 5.0) * ROW_HEIGHT
+        10_000.0 * ROW_HEIGHT - 124.0
     );
     assert_eq!(ui.widgets.tree_selection(outline).unwrap().len(), 10_000);
     assert!(ui.widgets.tree_row(outline, "parts").is_none());
@@ -564,7 +564,7 @@ fn official_outliner_keeps_10k_visible_entities_and_selection_in_the_model() {
     );
     assert_eq!(
         ui.tree.style(last).unwrap().background,
-        Color::from_srgb8(0x25, 0x3b, 0x59, 0xff),
+        Color::from_srgb8(0x22, 0x2c, 0x38, 0xff),
     );
     assert!(ui.tree.len() <= node_limit);
     ui.key(KeyCode::Function(10), shift);

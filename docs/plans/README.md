@@ -15,6 +15,8 @@ flowchart TD
   P05 --> P07["07 App & Studio Design Systems<br/>(2 Parallel Tracks: App | Studio)"]
   P06 --> P07
   P01 --> P09["09 Optional Pure-CPU Backend & Damage Tracking<br/>(Parallel alongside 07)"]
+  P07 --> P10["10 Retire fret-widgets & Unify BaseRuntime<br/>(Gate -> Parallel Caller Migration)"]
+  P10 --> P11["11 DX, Grammar Polish, LSP, Open fret add & AI Loop<br/>(Parallel Tracks)"]
 ```
 
 ## Plan Index (By Priority)
@@ -27,9 +29,11 @@ flowchart TD
 | **04** | [04-headless-base-protocol-and-controls.md](./04-headless-base-protocol-and-controls.md) | P0 | Serial gate (`04a`), then Parallel (`04b`) | Done | ADR-0006, ADR-0011, ADR-0013 |
 | **05** | [05-studio-subsystems-dock-canvas-inspector-devtools.md](./05-studio-subsystems-dock-canvas-inspector-devtools.md) | P1 | Parallel (3 independent crates after `04a`) | Done | ADR-0001, ADR-0006, ADR-0013, ADR-0014 |
 | **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | Done | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
-| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | In Progress | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
+| **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Done | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
 | **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0004, ADR-0007, ADR-0009 |
 | **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0004, ADR-0013 |
+| **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Ready | ADR-0006, ADR-0010, ADR-0013 |
+| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | Parallel tracks (CLI/LSP/AI/Docs) | Ready | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013 |
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

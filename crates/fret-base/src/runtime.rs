@@ -22,7 +22,7 @@ use fret_core::{
     semantics::Orientation,
 };
 use fret_data::{
-    BlueprintError, DataStore, UiBlueprint, UiValue,
+    BlueprintError, DataStore, PathId, UiBlueprint, UiValue,
     patch::{MountDelta, MountOptions, MountedBlueprint, SubtreeBindings, patch_blueprint},
     store::StoreId,
 };
@@ -148,6 +148,7 @@ pub struct BaseRuntime {
     owners: FxHashMap<NodeId, PartOwner>,
     frame: u64,
     in_flight_writes: SmallVec<[InFlightWrite; 4]>,
+    transactional_row_source: Option<PathId>,
     active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerId, ControlId>,
     timed: FxHashSet<ControlId>,
@@ -161,6 +162,13 @@ pub struct BaseRuntime {
 }
 
 impl BaseRuntime {
+    /// Routes edits to projections of this row model through the host receipt protocol.
+    /// Set before attaching the mount. The host intercepts the actions, acknowledges each
+    /// commit, and publishes the accepted values through the original model path.
+    pub fn set_transactional_row_source(&mut self, source: PathId) {
+        self.transactional_row_source = Some(source);
+    }
+
     /// Compiles, validates, mounts, and attaches a document using the shared control descriptors.
     pub fn mount(
         &mut self,

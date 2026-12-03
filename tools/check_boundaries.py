@@ -44,8 +44,8 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
 KIT_DEPS: dict[str, set[str]] = {
     "fret-bindgen": {"fret-data"},
     "fret-cli": {
-        "fret-base", "fret-bindgen", "fret-data", "fret-grid", "fret-table",
-        "fret-ui-assets", "fret-widgets",
+        "fret-base", "fret-bindgen", "fret-data", "fret-devtools", "fret-grid",
+        "fret-inspector", "fret-table", "fret-ui-assets", "fret-widgets",
     },
     "fret-derive": set(),
     "fret-fluent": {"fret-core", "fret-data"},

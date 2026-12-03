@@ -162,11 +162,24 @@ impl WorkbenchInspector {
         Ok(())
     }
 
-    pub fn capture_input(&mut self, ui: &HostedSurface, event: &InputEvent) {
-        self.input = Some((
-            self.base.capture_input(&ui.tree, event),
-            ui.tree.focused_for_seat(event.seat()),
-        ));
+    pub fn pre_dispatch(
+        &mut self,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+    ) -> Option<InputResponse> {
+        let snapshot = self.base.capture_input(&ui.tree, event);
+        if let Some(response) = self.base.pre_dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            event,
+            Default::default(),
+            snapshot,
+        ) {
+            return Some(response);
+        }
+        self.input = Some((snapshot, ui.tree.focused_for_seat(event.seat())));
+        None
     }
 
     pub fn semantic(&mut self, ui: &mut HostedSurface, mut request: SemanticActionRequest) -> bool {
@@ -222,14 +235,8 @@ impl WorkbenchInspector {
                     },
                 );
             }
-            self.base.route_input(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                event,
-                state,
-                response,
-            );
+            self.base
+                .route_input(&mut ui.tree, &mut ui.store, ui.root, event, state, response);
             // A relative draft can carry a delta while the selected values still differ.
             if let InputEvent::PointerMove { id, .. } = *event
                 && let Some(capture) = ui.tree.pointer_capture(id)

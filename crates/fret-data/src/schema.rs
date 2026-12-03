@@ -468,13 +468,19 @@ pub(crate) fn context_slot_key(name: &str) -> Option<&str> {
 /// An empty tag looks up properties shared by possible matches of a class or part selector.
 pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropType> {
     let name = canonical_property(tag, name);
+    if tag.is_empty() {
+        return general_kind(name)
+            .or_else(|| tag_property_kind(BUILTIN_TAGS, tag, name))
+            .or_else(|| tag_property_kind(registered, tag, name))
+            .or_else(|| (name == "text").then_some(Text))
+            .or_else(|| patterned_kind(name));
+    }
     tag_property_kind(registered, tag, name)
         .or_else(|| {
             (tag == "render-slot" && name == RENDER_SLOT_ID.name).then_some(RENDER_SLOT_ID.kind)
         })
         .or_else(|| general_kind(name))
         .or_else(|| tag_property_kind(BUILTIN_TAGS, tag, name))
-        .or_else(|| (tag.is_empty() && name == "text").then_some(Text))
         .or_else(|| patterned_kind(name))
 }
 

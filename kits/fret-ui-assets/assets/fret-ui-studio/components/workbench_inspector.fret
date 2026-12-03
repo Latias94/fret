@@ -83,7 +83,7 @@ template InspectorNumber {
     param step 0.01
     param integer #false
 
-    drag_number id=scrub class=workbench-number class:mixed="{mixed}" focusable=#false disabled="{read_only}" bind:value="{target}" \
+    base_drag_number id=scrub class=workbench-number class:mixed="{mixed}" focusable=#false disabled="{read_only}" bind:value="{target}" \
         min="{mixed ? null : caps.min}" max="{mixed ? null : caps.max}" soft-min="{mixed ? caps.mixed_min : caps.soft_min}" \
         soft-max="{mixed ? caps.mixed_max : caps.soft_max}" drag-speed="{caps.speed ?? 0.01}" step="{step}" integer="{integer}" {
         text id=handle part=handle class="workbench-handle {lower(handle)}" value="{handle}"
@@ -127,7 +127,7 @@ export template PropertyInspector {
                 icon "M6 3h12m-9 0v6l-3 3v2h12v-2l-3-3V3m-3 11v7" width=13 height=13 stroke-width=1.6 color="{pinned ? $accent.primary : $text.secondary}" pointer-filter=ignore-tree
             }
         }
-        scroll_view id=inspector_scroll class=workbench-fields scroll-axis=vertical scroll-mode=reserve overscroll-behavior=contain focusable=#false {
+        box id=inspector_scroll class=workbench-fields scroll-axis=vertical scroll-mode=reserve overscroll-behavior=contain focusable=#false {
             box id=inspector-sections part=sections width="100%" min-width=0 flex-direction=column {
                 if "{len(rows) == 0}" id=empty {
                     text class=workbench-message value="{has_selection ? 'No matching properties' : 'No selection'}"
@@ -163,8 +163,13 @@ export template PropertyInspector {
                                     }
                                     if "{row.kind == 'bool'}" id=boolean {
                                         checkbox id=boolean-field bind:value="{row.value}" disabled="{row.read_only}" {
-                                            box part=trigger class=workbench-command aria-label="{row.label}" {
-                                                text value="{row.state == 'mixed' ? '—' : row.value ? '✓' : '○'}" pointer-filter=ignore-tree
+                                            box part=trigger class=studio-inspector-checkbox aria-label="{row.label}" {
+                                                if "{row.state == 'mixed'}" id=bool-mixed {
+                                                    icon "M5 12h14" class=studio-inspector-check stroke-width=2.2 pointer-filter=ignore-tree
+                                                }
+                                                if "{row.state != 'mixed' && row.value == true}" id=bool-checked {
+                                                    icon "M5 13l4 4L19 7" class=studio-inspector-check stroke-width=2.2 pointer-filter=ignore-tree
+                                                }
                                             }
                                         }
                                     }

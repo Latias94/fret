@@ -611,15 +611,17 @@ fn builtin_galleries_use_standard_tags_and_emit_their_reachable_actions() {
         (
             "app",
             &[
-                "fret-ui-app.command.execute",
-                "gallery.accordion.toggle",
+                "fret-ui-app.command.export-png",
+                "fret-ui-app.command.export-jpeg",
                 "gallery.apply",
-                "gallery.draft.show",
+                "gallery.confirm.open",
                 "gallery.export",
                 "gallery.export.cancel",
                 "gallery.export.confirm",
                 "gallery.menu.select",
+                "gallery.motion.play",
                 "showcase.palette.open",
+                "showcase.palette.pick",
             ],
         ),
         (

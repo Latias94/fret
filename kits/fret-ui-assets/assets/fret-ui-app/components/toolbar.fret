@@ -2,7 +2,7 @@ layer "reset" "base" "components" "overrides"
 
 layer "components" {
     style ".app-toolbar" { min-width 0; align-items center; flex-wrap wrap; gap $space.xs; }
-    style ".app-toolbar.vertical" { flex-direction column; flex-wrap nowrap; align-items start; }
+    style ".app-toolbar.vertical" { flex-direction column; flex-wrap no-wrap; align-items start; }
 }
 
 // Mark each navigable control with part=item. Base keeps one Tab stop and

@@ -67,7 +67,7 @@ export template "ToolStrip" {
                 button id=activate part=tool class=studio-tool-button aria-label="{tool.label}" \
                     selected="{tool.id == active_key}" disabled="{tool.disabled == true}" on-click="{on_activate}" arg="{tool.id}" {
                     if "{tool.icon != null}" id=has-icon {
-                        icon id=tool-icon path="{tool.icon}" width=16 height=16 flex-shrink=0 class=studio-tool-ink \
+                        icon id=tool-icon path="{tool.icon}" width=14 height=14 stroke-width=1.8 flex-shrink=0 class=studio-tool-ink \
                             class:studio-tool-current="{tool.id == active_key}" pointer-filter=ignore-tree
                     }
                     text id=label part=label class="studio-tool-label studio-tool-ink" value="{tool.label}" \

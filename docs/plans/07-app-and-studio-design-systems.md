@@ -1,7 +1,7 @@
 # Plan 07: `@fret-ui/app` + `gallery` & `@fret-ui/studio` + `editor` Design System Overhaul
 
 - **Priority**: P1 (2 Fully Parallel Disjoint Tracks after Plans 04, 05 & 06)
-- **Status**: Ready
+- **Status**: Done
 - **Owning ADRs**: [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md)
 - **Paths**:
   - **Track A (App)**: `registries/fret-ui-app/`, `kits/fret-ui-assets/assets/fret-ui-app/`, `crates/fret-host/examples/gallery.rs`

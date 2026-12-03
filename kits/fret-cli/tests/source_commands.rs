@@ -84,11 +84,10 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| !matches!(name.as_str(), "icons" | "select"))
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(app_theme, 47);
-    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#272830");
-    let select = count(&app["select"]);
-    assert_eq!(select, 1);
-    assert!(app["select"]["option-height"].get("$value").is_some());
+    assert_eq!(app_theme, 85);
+    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#303030");
+    assert!(app["control"]["height-sm"].get("$value").is_some());
+    assert!(app["status"]["danger-solid"].get("$value").is_some());
     let studio = tokens["studio"].as_object().unwrap();
     let palette: usize = studio
         .iter()
@@ -111,11 +110,11 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
     assert_eq!(studio["icons"], icon_catalog);
     let app_icons = count(&app["icons"]);
     let studio_icons = count(&studio["icons"]);
-    assert_eq!(count(&tokens["app"]), app_theme + select + app_icons);
+    assert_eq!(count(&tokens["app"]), app_theme + app_icons);
     assert_eq!(count(&tokens["studio"]), palette + studio_icons);
     assert_eq!(
         count(&tokens),
-        app_theme + select + app_icons + palette + studio_icons
+        app_theme + app_icons + palette + studio_icons
     );
     assert_eq!(
         tokens["studio"]["shadow"]["overlay"]["$value"]["alpha"],

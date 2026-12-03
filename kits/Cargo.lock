@@ -1003,6 +1003,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-canvas"
+version = "0.2.0"
+dependencies = [
+ "fret-core",
+ "fret-render",
+]
+
+[[package]]
 name = "fret-cli"
 version = "0.2.0"
 dependencies = [
@@ -1011,7 +1019,9 @@ dependencies = [
  "fret-bindgen",
  "fret-core",
  "fret-data",
+ "fret-devtools",
  "fret-grid",
+ "fret-inspector",
  "fret-render",
  "fret-table",
  "fret-ui-assets",
@@ -1065,6 +1075,19 @@ dependencies = [
  "quote",
  "smol_str 0.3.7",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "fret-devtools"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str 0.3.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1133,6 +1156,19 @@ dependencies = [
  "wl-clipboard-rs",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "fret-inspector"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str 0.3.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
