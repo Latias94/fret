@@ -36,7 +36,7 @@ Driven directly by live interactive desktop testing of `gallery` and `editor`:
 
 ## Track 1 — Engine Integration & Downstream Architecture Readiness
 
-Distilled from real downstream 3D engine integration audits (including Nara M15B) and Bevy/wgpu embedding patterns:
+Distilled from real downstream 3D engine integration audits and Bevy/wgpu embedding patterns:
 
 - **`[DONE]` Pluggable Inspector Undo Sink (`fret-inspector`)**
   - `InspectorController` submits document edits through `TransactionSink`, so the host can record reflected field edits alongside gizmo transforms and hierarchy changes in one Undo history.
@@ -50,10 +50,9 @@ Distilled from real downstream 3D engine integration audits (including Nara M15B
   - Gate `notify` behind a default-enabled `hot-reload` Cargo feature so embedding editors that already maintain their own file watcher avoid compiling duplicate `notify` major versions.
 - **`[NEXT]` Zero-Upload Static UI Regression Gate on 3D Viewport Refresh**
   - Add an automated GPU test in `editor --headless` asserting that when the 3D scene texture redraws continuously while UI panels remain static, UI `instance_upload_bytes == 0` and `atlas_upload_bytes == 0`.
-- **`[PLANNED]` Official `bevy_fret` Bridge Crate (External / Optional)**
-  - `RenderNode` sharing Bevy's `RenderDevice`/`RenderQueue` and HDR/MSAA render targets with zero readback copies.
-  - `AssetServer` integration for `.fret` hot-reload and automatic `bevy_reflect -> UiReflect` adapter.
-  - Dual-`wgpu`-version compatibility strategy so downstream engines on adjacent `wgpu` releases can adopt Fret smoothly.
+- **`[PLANNED]` Optional Tier-1 `fret-bevy` Bridge Crate & Adjacent `wgpu` Compatibility Policy**
+  - Provide an optional `RenderNode` sharing Bevy's `RenderDevice`/`RenderQueue` and HDR/MSAA render targets with zero readback copies, `AssetServer` integration for `.fret` hot-reload, and an automatic `bevy_reflect -> UiReflect` adapter, keeping `fret-core` / `fret-data` / `fret-base` / `fret-wgpu` strictly engine-agnostic.
+  - Post-1.0 adjacent-version `wgpu` support policy (`fret-wgpu` maintaining clean maintenance branches or feature-gated tracking across the latest two upstream `wgpu` minor series) so downstream 3D engines can adopt Fret without lockstep graphics upgrades.
 
 ---
 
@@ -65,7 +64,7 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
   - Collapsible `PropertyGroup` sections with clean disclosure animation and remembered open state.
   - `TreeOutliner` subtle indentation guide lines, hover row highlights, and crisp drop-zone indicators (above / inside / below).
   - Enhanced `ColorPickerPopover`: saved swatches, HDR linear-vs-sRGB toggle, eyedropper hook, alpha checkerboard preview.
-- **`[PLANNED]` `kits/fret-canvas` (`Painter2D` over `CustomMaterial` / `Viewport`)**
+- **`[DONE]` `crates/fret-canvas` (`Painter2D` over `CustomMaterial` / `Viewport`)**
   - Reusable 2D immediate-vector/canvas seam for pro-editor widgets without bloating core primitives: animation curve & easing editors, gradient ramp editors, node-graph wires/minimap, audio waveforms, and performance flamegraphs / timeline scrubbers.
 - **`[PLANNED]` Input & Shortcut Polish**
   - One-axis wheel delta folding: automatically fold horizontal/vertical wheel deltas onto the active axis of single-axis scroll views (e.g., horizontal timelines / tab strips).
@@ -80,13 +79,12 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
 
 Addressing the real-world "last 10%" runtime gaps highlighted by Unity UI Toolkit, NoesisGUI, and RmlUi production teams, anchored by an extreme stylized showcase:
 
-- **`[NEXT]` Extreme Stylized Game UI Stress-Test Showcase (`phantom-hud`, P5R-Inspired Original Art)**
-  - Build a runnable, 100% original-IP stylized RPG battle & pause HUD showcase over a live 3D arena (`wgpu` zero-copy embed) to pressure-test Fret far beyond flat desktop forms: angled/sheared command menus, animated crimson halftone & jagged slash shaders, ransom-note per-glyph rotated/inverted typography with hard comic shadows, irregular Cut-in portrait masking, snappy zero-lag spring choreography with `UiCue` audio hooks, and controller-first diagonal/radial navigation.
-  - Concrete engine capabilities forced & verified by this showcase:
-    - Add `skew-x` / `skew-y` shear support to `Transform2d` (`Affine2d`, preserving exact inverse-transform hit-testing and clipped rotated/sheared AA accuracy).
-    - Verify animated `material-param.float.*` / `material-param.vec4.*` uniform tracks at 60–120fps with zero heap allocations and `< 0.5 ms` CPU overhead.
-    - Validate non-rectangular polygon / Vello vector Cut-in masking composited cleanly with live nested UI without breaking batching.
-    - Validate click-through transparent HUD overlays and explicit directional gamepad overrides on heavily rotated/non-grid menus.
+- **`[DONE]` Extreme Stylized Game UI Stress-Test Showcase (`phantom_hud`, P5R-Inspired Original Art)**
+  - Runnable, 100% original-IP stylized RPG battle & pause HUD showcase over a live 3D arena (`wgpu` zero-copy embed) exercising angled/sheared command menus (`skew-x` / `skew-y` on `Affine2d`), animated halftone & jagged slash shaders (`material-param.*`), per-glyph rotated/inverted typography with hard shadows, polygon/Vello Cut-in masking, spring choreography with `UiCue` audio hooks, and controller-first navigation.
+- **`[PLANNED]` Crisp `WorldSpace3D` MSDF Text & Text Rendering Refinements**
+  - Evaluate optional multi-channel signed distance field (MSDF) glyph atlas tier for continuous perspective zoom on diegetic `WorldSpace3D` panels without re-rasterizing bitmap glyphs on camera dolly.
+  - Empirical Windows 100% DPI (1x) grayscale stem-darkening / contrast gamma calibration against DirectWrite / ClearType baselines for crisp small UI text on non-HiDPI desktop monitors.
+  - Track upstream `parley` vertical-writing (`writing-mode: vertical-rl`) support for CJK diegetic banners and visual-novel layouts without forking text shaping.
 - **`[PLANNED]` Explicit Declarative Gamepad Navigation Rules**
   - Extend spatial navigation with explicit directional overrides (`nav-up`, `nav-down`, `nav-left`, `nav-right`, `nav-trap`) and customizable focus ring / highlight visuals for console & controller-first menus.
 - **`[PLANNED]` Runtime HUD Interaction Primitives & Alpha-Threshold Passthrough**
@@ -134,9 +132,9 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
   - Add a mock `DataStore` editor to the F12 DevTools panel for testing long strings, RTL mirroring, and error states during a live session. Offer optional `PatchOp` writeback to `.fret` files.
 - **`[PLANNED]` `fret-mcp` AI-Native UI Verification Loop**
   - Expose `.fret` schema, DTCG tokens, registry recipes, and live `PatchOp` sandboxing over MCP so coding agents iterate in a verified loop: `PatchOp` -> `fret check` -> `AccessKit` semantic assertion -> offscreen visual screenshot check.
-- **`[PLANNED]` `fret add <recipe>` Registry Distribution & WebGPU Playground**
-  - shadcn-style source-copy starter kits (3D Editor Kit, Game HUD Kit) and a zero-install `play.fret` WebGPU interactive playground.
-  - Reproducible cross-framework benchmark harness (`Fret` vs `egui` with/without AccessKit vs `bevy_ui`).
+- **`[IN PROGRESS]` `fret add <recipe>` Open Registry Distribution, Embedded Studio Flywheel & WebGPU Playground**
+  - Hostless `wgpu` embeddability + zero-compile `.fret` hot-reload + transactional `PatchOp` / CLI / Skills / MCP AI loop + open `fret add` registries (official `@fret-ui/{app,studio,icons}` plus third-party local/Git/HTTPS registries in both source-copy and package-import modes) form Fret's core adoption flywheel across 3D game HUDs, custom engine editors, and lightweight companion apps.
+  - Zero-install `play.fret` WebGPU interactive playground and reproducible cross-framework benchmark harness (`Fret` vs `egui` with/without AccessKit vs `bevy_ui`).
 
 ---
 

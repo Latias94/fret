@@ -187,9 +187,9 @@ adapter. `capabilities()` reports optional HDR, isolation, and blur support. Bui
 
 Record the scene and every texture producer before the consumer UI pass. Load an existing scene
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
-target key so opaque scene geometry can occlude the panel. Set `UiPassState::set_hdr_white_scale`
-when the engine places SDR UI white above or below `1.0` in a linear `Rgba16Float`, `Rgb10a2Unorm`,
-or `Rgba32Float` pass. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature.
+target key so opaque scene geometry can occlude the panel.
+
+**HDR & Tonemapping placement:** For standard SDR HUDs and editor chrome over an HDR 3D pipeline, composite the UI *after* scene tonemapping onto the final LDR swapchain (`Bgra8UnormSrgb` / `Rgba8UnormSrgb`) so UI colors and contrast are never distorted by ACES/AgX curves or scene bloom. When compositing UI directly inside a linear HDR pass (`Rgba16Float`, `Rgb10a2Unorm`, or `Rgba32Float`, e.g., diegetic `WorldSpace3D` panels or HDR-aware overlays), set `UiPassState::set_hdr_white_scale` to match the engine's SDR paper-white level. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature.
 Call `UiPassState::set_glyph_display_transfer(ColorTransfer::Srgb)` when linear-light UI blending
 is presented through an sRGB display curve. The main pass and isolated layers use the same edge
 weights. When the main pass blends in software sRGB, both use the gamma- and contrast-adjusted
@@ -209,6 +209,8 @@ renderer `FrameStats` before adding a cache.
 [Performance rules](adr/0010-performance-registries-and-non-goals.md)
 
 ## Zero-copy texture producers and consumers
+
+Prefer **`ExternalTexture`** (`Viewport` / `push_external_texture`) for embedding 3D viewports, minimaps, and offscreen previews: rendering the producer in its own prior pass and sampling the resolved texture inside the UI pass avoids breaking UI batching, prevents mobile/Apple Silicon TBDR tile-memory flushes, and lets Fret apply clip rects, rounded corners, opacity, and UI overlays directly on top. Use an inline **`RenderSlot`** callback only when custom rendering must draw directly into the active UI render pass (for example, direct swapchain geometry without an intermediate target); `fret-wgpu` automatically restores its viewport, scissor, stencil reference, and active pipeline immediately after each `RenderSlot` returns.
 
 Reserve one `TextureId` for each producer. Create the texture with `RENDER_ATTACHMENT` and
 `TEXTURE_BINDING` usage and register its view. Use a sampleable resolve target if the producer
