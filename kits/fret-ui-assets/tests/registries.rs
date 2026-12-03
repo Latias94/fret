@@ -1215,7 +1215,8 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                         || EXTRA_TOKENS.contains(&token)
                         || matches!(
                             token,
-                            "env.vw"
+                            "locale.rev"
+                                | "env.vw"
                                 | "env.vh"
                                 | "env.high-contrast"
                                 | "env.reduced-motion"

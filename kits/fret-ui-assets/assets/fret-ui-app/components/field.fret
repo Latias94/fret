@@ -145,18 +145,23 @@ export template NumberField {
     param max 100
     param step 1
     param unit #null
+    param decrease_fallback "Decrease {label}"
+    param increase_fallback "Increase {label}"
+
     use Field id=number-field label="{label}" description="{description}" {
         drag_number id=number part=number bind:value="{value}" min="{min}" max="{max}" step="{step}" unit="{unit}" focusable=#false flex-direction=column gap=$space.xs {
             use InputGroup id=number-frame {
                 slot prefix {
                     slot prefix id=number-prefix
-                    button id=number-decrease part=decrease class=app-number-step aria-label="Decrease {label}" {
+                    button id=number-decrease part=decrease class=app-number-step \
+                        aria-label="{t('fret-ui-app-number-field-decrease', label=label, fallback=decrease_fallback)}" {
                         icon "M5 11 H19 V13 H5 Z" width=14 height=14 color=$text.secondary
                     }
                 }
                 text id=number-input part=input class="app-field-control numeric" labelled-by="{label_ref}" described-by="{description_ref}"
                 slot suffix {
-                    button id=number-increase part=increase class=app-number-step aria-label="Increase {label}" {
+                    button id=number-increase part=increase class=app-number-step \
+                        aria-label="{t('fret-ui-app-number-field-increase', label=label, fallback=increase_fallback)}" {
                         icon "M5 11 H11 V5 H13 V11 H19 V13 H13 V19 H11 V13 H5 Z" width=14 height=14 color=$text.secondary
                     }
                     slot suffix id=number-suffix

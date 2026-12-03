@@ -19,6 +19,10 @@ pub struct ProjectSchema {
     general_props: Vec<Value>,
     patterned_props: Vec<Value>,
     tags: Vec<Value>,
+    expressions: Vec<Value>,
+    semantic_tokens: &'static [&'static str],
+    #[serde(serialize_with = "map_values")]
+    externs: BTreeMap<String, Value>,
     #[serde(serialize_with = "map_values")]
     templates: BTreeMap<Declaration, Value>,
     #[serde(serialize_with = "map_values")]
@@ -141,6 +145,9 @@ impl ProjectSchema {
                 .map(|spec| property("", *spec))
                 .collect(),
             tags: tags.into_values().collect(),
+            expressions: crate::docs::expression_docs(),
+            semantic_tokens: &crate::SEMANTIC_TOKENS,
+            externs: BTreeMap::new(),
             templates: BTreeMap::new(),
             tokens: BTreeMap::new(),
             styles: BTreeMap::new(),
@@ -153,6 +160,32 @@ impl ProjectSchema {
     pub fn add(&mut self, blueprint: &UiBlueprint, manifest: &BlueprintManifest) {
         for node in &blueprint.declarations {
             self.declaration(blueprint, node, None, None);
+        }
+        for node in blueprint.declarations("extern") {
+            let Some(name) = node.arg(0).and_then(BlueprintEntry::as_str) else {
+                continue;
+            };
+            let Some(kind) = node.arg(1).and_then(BlueprintEntry::as_str) else {
+                continue;
+            };
+            let read = manifest
+                .read_paths
+                .iter()
+                .any(|entry| !entry.instance_local && entry.name == name);
+            let write = manifest
+                .write_paths
+                .iter()
+                .any(|entry| !entry.instance_local && entry.name == name);
+            if !read && !write {
+                continue;
+            }
+            let read_only = node
+                .prop("read-only")
+                .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))));
+            self.externs.entry(name.to_owned()).or_insert_with(|| {
+                json!({"name": name, "kind": kind, "readable": true, "writable": !read_only,
+                    "source_uri": uri(blueprint, node.span)})
+            });
         }
         for entry in &manifest.actions {
             let name = entry.name.as_str();
@@ -175,6 +208,56 @@ impl ProjectSchema {
         let mut output = serde_json::to_string_pretty(self)?;
         output.push('\n');
         Ok(output)
+    }
+
+    pub(crate) fn tag(&self, query: &str) -> Option<&Value> {
+        self.tags.iter().find(|value| {
+            value["name"] == query
+                || value["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias == query))
+        })
+    }
+
+    pub(crate) fn property(&self, query: &str) -> Option<&Value> {
+        if let Some((tag, property)) = query.split_once('.')
+            && let Some(tag) = self.tag(tag)
+        {
+            return tag["properties"]
+                .as_array()?
+                .iter()
+                .find(|value| value["name"] == property)
+                .or_else(|| self.property(property));
+        }
+        self.general_props
+            .iter()
+            .chain(&self.patterned_props)
+            .find(|value| value["name"] == query)
+    }
+
+    pub(crate) fn extern_entries(&self) -> impl Iterator<Item = &Value> {
+        self.externs.values()
+    }
+
+    pub(crate) fn authored(&self, query: &str) -> Vec<&Value> {
+        self.templates
+            .values()
+            .chain(self.styles.values())
+            .chain(self.actions.values())
+            .filter(|value| {
+                value["name"] == query
+                    || value["selector"] == query
+                    || value["name"]
+                        .as_str()
+                        .is_some_and(|name| name.rsplit("::").next() == Some(query))
+            })
+            .chain(
+                self.tokens
+                    .values()
+                    .filter(|value| value.name == format!("${query}"))
+                    .flat_map(|value| value.declarations.values()),
+            )
+            .collect()
     }
 
     fn asset(&mut self, name: &str) {

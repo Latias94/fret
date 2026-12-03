@@ -15,7 +15,7 @@ import tempfile
 
 from check_package import workspace_members
 
-KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"}
+KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test", "fret-tooling", "fret-ui-assets"}
 DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-test", "fret-ui-assets")
 ACTIONS = {
     "app": {
@@ -87,16 +87,33 @@ def workspace(root: Path, core: Path, kits: Path) -> None:
 def smoke(root: Path, mode: str) -> None:
     target_dir = os.environ.get("CARGO_TARGET_DIR", str(root / "target"))
 
-    def cargo(*args: str, capture: bool = False) -> str | None:
+    def cargo(*args: str, capture: bool = False, stdin: str | None = None) -> str | None:
         command, *arguments = args
         result = subprocess.run(
             ["cargo", command, "--target-dir", target_dir, *arguments],
             cwd=root, check=True, text=True, stdout=subprocess.PIPE if capture else None,
+            input=stdin,
         )
         return result.stdout
 
     assert not (root / "registries").exists()
-    cargo("check", "-p", "fret-host")
+    cargo("check", "-p", "fret-host", "-p", "fret-tooling")
+    docs = cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "docs", "select", capture=True)
+    if not docs or "data-active" not in docs or "Minimal skin" not in docs:
+        raise ValueError("packaged CLI could not query the shared control schema")
+    with tempfile.TemporaryDirectory(prefix="mcp-", dir=root) as sandbox:
+        project = Path(sandbox)
+        entry = project / "entry.fret"
+        source = 'state caption "Original"\ntemplate Main { text value="{caption}"; }\n'
+        entry.write_text(source, encoding="utf-8")
+        responses = cargo(
+            "run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--",
+            "mcp", "--workspace", str(project), "--allow-add", capture=True,
+            stdin=mcp_requests(root / "Cargo.toml"),
+        )
+        verify_mcp(responses or "")
+        if entry.read_text(encoding="utf-8") != source:
+            raise ValueError("packaged MCP patched the entry on disk")
     cargo("test", "-p", "fret-data", "-p", "fret-grid", "--lib")
     if mode != "fs-only":
         cargo("run", "--bin", "builtin")
@@ -114,6 +131,60 @@ def smoke(root: Path, mode: str) -> None:
         cargo("build", "--bin", "fs_overlay")
     else:
         cargo("run", "--bin", "fs_overlay")
+
+
+def mcp_requests(outside: Path) -> str:
+    tools = [
+        ("check", {"path": "entry.fret"}),
+        ("docs", {"symbol": "select"}),
+        ("patch_sandbox", {"entry": "entry.fret", "ops": [
+            {"SetLocalState": {"path": "caption", "value": {"Str": "Packaged preview"}}},
+        ]}),
+        ("preview_check", {"entry": "entry.fret"}),
+        ("add", {"recipe": "@fret-ui/icons"}),
+        ("check", {"path": str(outside)}),
+    ]
+    requests = [
+        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/list"},
+    ]
+    requests.extend(
+        {"id": index, "method": "tools/call", "params": {"name": name, "arguments": args}}
+        for index, (name, args) in enumerate(tools, start=3)
+    )
+    return "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests)
+
+
+def verify_mcp(stdout: str) -> None:
+    responses = [json.loads(line) for line in stdout.splitlines()]
+    if [(response.get("jsonrpc"), response.get("id")) for response in responses] != [
+        ("2.0", index) for index in range(1, 9)
+    ]:
+        raise ValueError(f"packaged MCP returned unexpected JSON-RPC responses: {stdout}")
+    init, listing, check, docs, patch, preview, add, outside = [response.get("result", {}) for response in responses]
+    if init.get("protocolVersion") != "2025-06-18" or init.get("serverInfo", {}).get("name") != "fret":
+        raise ValueError(f"packaged MCP failed to initialize: {init}")
+    if {tool["name"] for tool in listing.get("tools", [])} != {"check", "docs", "patch_sandbox", "preview_check", "add"}:
+        raise ValueError(f"packaged MCP returned the wrong tools: {listing}")
+
+    def content(result: dict) -> dict:
+        if result.get("isError") is not False:
+            raise ValueError(f"packaged MCP tool failed: {result}")
+        return result.get("structuredContent", {})
+
+    if (content(check).get("success") is not True
+            or "data-active" not in content(docs).get("text", "")
+            or content(patch).get("status") != "sandboxed"
+            or content(add).get("entry") != "ui/fret-ui/icons/index.fret"):
+        raise ValueError("packaged MCP check, docs, patch_sandbox, or add returned unexpected content")
+    checked = content(preview)
+    if checked.get("phases", {}).get("semantics") != "passed" or not any(
+        node.get("name") == "Packaged preview" for node in checked.get("semantics", {}).values()
+    ):
+        raise ValueError(f"packaged MCP preview did not use the draft: {checked}")
+    if outside.get("isError") is not True or "outside workspace" not in outside.get("structuredContent", {}).get("error", ""):
+        raise ValueError(f"packaged MCP did not reject an out-of-workspace path: {outside}")
 
 
 def main() -> int:

@@ -48,6 +48,7 @@ jobs:
           cargo clippy -p fret-core --features complex-scripts -- -D warnings
           cargo clippy -p fret-host --features complex-scripts -- -D warnings
           cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo check --manifest-path kits/Cargo.toml -p fret-cli --features gpu
           cargo check -p fret-host --no-default-features
 
       - name: Check WASM / WebGPU targets
@@ -55,7 +56,7 @@ jobs:
           cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-dock -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
-          cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent -p fret-ui-assets
+          cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
 
       - name: Check rustdoc (zero warnings)
         env:
@@ -91,7 +92,7 @@ jobs:
 
       - name: Run companion kits & CPU registry tests
         run: |
-          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-ui-assets
+          cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-tooling -p fret-ui-assets
           cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
           cargo check --manifest-path kits/Cargo.toml --no-default-features --features golden --tests -p fret-test
 
@@ -101,6 +102,10 @@ jobs:
       - name: Run the CurveEditor GPU test
         if: runner.os == 'macOS'
         run: cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test --test external_widget curve_shader_renders
+
+      - name: Run the Phantom GPU preview test
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path kits/Cargo.toml -p fret-cli --features gpu --test preview phantom_renders_offscreen_around_the_unavailable_host_render_slot -- --ignored --exact
 
       - name: Compare App and Studio registry goldens
         if: runner.os == 'macOS'
@@ -118,9 +123,11 @@ jobs:
         run: |
           cargo package --workspace --locked --no-verify --target-dir target/ci-package
           # The core crates are unpublished until the release. Resolve the normalized kit manifest locally.
-          cargo package --manifest-path kits/Cargo.toml -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-table -p fret-grid -p fret-test \
+          cargo package --manifest-path kits/Cargo.toml -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
+            --config 'patch.crates-io.fret-a11y.path="crates/fret-a11y"' \
+            --config 'patch.crates-io.fret-cpu.path="crates/fret-cpu"' \
             --config 'patch.crates-io.fret-canvas.path="crates/fret-canvas"' \
             --config 'patch.crates-io.fret-data.path="crates/fret-data"' \
             --config 'patch.crates-io.fret-devtools.path="crates/fret-devtools"' \

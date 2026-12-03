@@ -1,0 +1,826 @@
+mod fixture;
+mod inspect;
+mod pixels;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use fret_base::{BaseRuntime, UiSurfaceRuntime};
+use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
+use fret_data::{
+    BlueprintError, DataStore, MountId, UiBlueprint,
+    asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
+    blueprint::BlueprintManifest,
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    patch::{CompiledModule, CustomTagSpec, EnvironmentScope, MountOptions},
+    sandbox::{BlueprintDraft, SandboxPolicy},
+};
+use fret_render::{DrawList, UiSurface};
+use fret_tooling::{Diagnostic, Severity, check_blueprint, check_error, standard_tags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{CliResult, files::Sources, next, set_once, source_option, utf8};
+
+use self::{fixture::Fixture, inspect::NodeLocation, pixels::CpuReport};
+
+pub(super) const USAGE: &str = "Usage: fret preview <source.fret> [--entry <template>] [--check] \
+[-o|--output|--out <preview.png>] [--format human|json] [--theme light|dark|high-contrast] \
+[--size <width>x<height>] [--scale <dpi-scale>] [--rtl] [--pseudo-l10n] [--data <mock.json>] \
+[--backend cpu|gpu] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PreviewTheme {
+    Light,
+    #[default]
+    Dark,
+    HighContrast,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum PreviewBackend {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct PreviewOptions {
+    pub entry: Option<String>,
+    /// Logical viewport dimensions before DPI scaling.
+    pub size: [u32; 2],
+    pub scale: f32,
+    pub theme: PreviewTheme,
+    pub rtl: bool,
+    pub pseudo_l10n: bool,
+    pub data: Option<Value>,
+    pub backend: PreviewBackend,
+    pub png: bool,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            size: [800, 600],
+            scale: 1.0,
+            theme: PreviewTheme::default(),
+            rtl: false,
+            pseudo_l10n: false,
+            data: None,
+            backend: PreviewBackend::default(),
+            png: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PreviewResult {
+    pub report: PreviewReport,
+    pub png: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct PreviewReport {
+    uri: String,
+    entry: Option<String>,
+    backend: PreviewBackend,
+    fixture: Fixture,
+    phases: Phases,
+    diagnostics: Vec<Diagnostic>,
+    issues: Vec<Issue>,
+    coverage: Vec<CoverageLimit>,
+    layout: BTreeMap<String, inspect::LayoutNode>,
+    semantics: BTreeMap<String, inspect::SemanticNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu: Option<CpuReport>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Passed,
+    Failed,
+    #[default]
+    Limited,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Static,
+    Mount,
+    Layout,
+    Semantics,
+    Pixels,
+}
+
+impl Phase {
+    const ALL: [Self; 5] = [
+        Self::Static,
+        Self::Mount,
+        Self::Layout,
+        Self::Semantics,
+        Self::Pixels,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Mount => "mount",
+            Self::Layout => "layout",
+            Self::Semantics => "semantics",
+            Self::Pixels => "pixels",
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Phases {
+    #[serde(rename = "static")]
+    static_check: Status,
+    mount: Status,
+    layout: Status,
+    semantics: Status,
+    pixels: Status,
+}
+
+impl Phases {
+    fn status(&mut self, phase: Phase) -> &mut Status {
+        match phase {
+            Phase::Static => &mut self.static_check,
+            Phase::Mount => &mut self.mount,
+            Phase::Layout => &mut self.layout,
+            Phase::Semantics => &mut self.semantics,
+            Phase::Pixels => &mut self.pixels,
+        }
+    }
+
+    fn cannot_preview(&self) -> bool {
+        [self.static_check, self.mount, self.pixels].contains(&Status::Failed)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Issue {
+    phase: Phase,
+    kind: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<NodeLocation>,
+}
+
+#[derive(Debug, Serialize)]
+struct CoverageLimit {
+    phases: &'static [Phase],
+    kind: &'static str,
+    resource: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<NodeLocation>,
+}
+
+const RUNTIME_PHASES: &[Phase] = &[Phase::Layout, Phase::Semantics, Phase::Pixels];
+const PIXEL_PHASE: &[Phase] = &[Phase::Pixels];
+
+impl PreviewReport {
+    fn new(uri: &AssetUri, options: &PreviewOptions) -> CliResult<Self> {
+        Ok(Self {
+            uri: uri.to_string(),
+            entry: options.entry.clone(),
+            backend: options.backend,
+            fixture: Fixture::new(options)?,
+            phases: Phases::default(),
+            diagnostics: Vec::new(),
+            issues: Vec::new(),
+            coverage: Vec::new(),
+            layout: BTreeMap::new(),
+            semantics: BTreeMap::new(),
+            cpu: None,
+        })
+    }
+
+    pub(super) fn has_failures(&self) -> bool {
+        self.phases.cannot_preview()
+            || [self.phases.layout, self.phases.semantics].contains(&Status::Failed)
+    }
+
+    fn fail(
+        &mut self,
+        phase: Phase,
+        kind: &'static str,
+        message: impl Into<String>,
+        node: Option<NodeLocation>,
+    ) {
+        *self.phases.status(phase) = Status::Failed;
+        self.issues.push(Issue {
+            phase,
+            kind,
+            message: message.into(),
+            node,
+        });
+    }
+
+    fn limit(
+        &mut self,
+        phases: &'static [Phase],
+        kind: &'static str,
+        resource: impl Into<String>,
+        node: Option<NodeLocation>,
+    ) {
+        self.coverage.push(CoverageLimit {
+            phases,
+            kind,
+            resource: resource.into(),
+            node,
+        });
+    }
+
+    fn apply_coverage(&mut self) {
+        for limit in &self.coverage {
+            for &phase in limit.phases {
+                let status = self.phases.status(phase);
+                if *status == Status::Passed {
+                    *status = Status::Limited;
+                }
+            }
+        }
+    }
+
+    fn blueprint_error(&mut self, phase: Phase, error: &BlueprintError, tags: &[CustomTagSpec]) {
+        *self.phases.status(phase) = Status::Failed;
+        self.diagnostics.extend(check_error(error, &self.uri, tags));
+    }
+
+    fn write_text(&mut self, out: &mut impl Write) -> io::Result<()> {
+        for phase in Phase::ALL {
+            let status = match self.phases.status(phase) {
+                Status::Passed => "passed",
+                Status::Failed => "failed",
+                Status::Limited => "limited",
+            };
+            writeln!(out, "{} {status}", phase.name())?;
+        }
+        for diagnostic in &self.diagnostics {
+            writeln!(out, "{diagnostic}")?;
+        }
+        for issue in &self.issues {
+            write!(out, "{} {}", issue.phase.name(), issue.kind)?;
+            if let Some(node) = &issue.node {
+                write!(out, " {node}")?;
+            }
+            writeln!(out, " — {}", issue.message)?;
+        }
+        for limit in &self.coverage {
+            write!(out, "coverage {} {:?}", limit.kind, limit.resource)?;
+            if let Some(node) = &limit.node {
+                write!(out, " {node}")?;
+            }
+            writeln!(out)?;
+        }
+        if let Some(cpu) = &self.cpu {
+            cpu.write_text(out)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct PreviewDiff<'a> {
+    layout: Vec<Change<'a, inspect::LayoutNode>>,
+    semantics: Vec<Change<'a, inspect::SemanticNode>>,
+}
+
+#[derive(Debug, Serialize)]
+struct Change<'a, T> {
+    node: &'a str,
+    before: Option<&'a T>,
+    after: Option<&'a T>,
+}
+
+/// Compares two independent mounts using authored keys scoped to their tree position.
+pub(super) fn diff<'a>(before: &'a PreviewReport, after: &'a PreviewReport) -> PreviewDiff<'a> {
+    fn changed<'a, T: PartialEq>(
+        before: &'a BTreeMap<String, T>,
+        after: &'a BTreeMap<String, T>,
+    ) -> Vec<Change<'a, T>> {
+        let keys: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+        keys.into_iter()
+            .filter_map(|key| {
+                let (before, after) = (before.get(key), after.get(key));
+                (before != after).then_some(Change {
+                    node: key,
+                    before,
+                    after,
+                })
+            })
+            .collect()
+    }
+
+    PreviewDiff {
+        layout: changed(&before.layout, &after.layout),
+        semantics: changed(&before.semantics, &after.semantics),
+    }
+}
+
+/// Loads the entry and its imports through the caller's provider, including any overlay.
+pub(super) fn preview_uri(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    options: &PreviewOptions,
+) -> CliResult<PreviewResult> {
+    let tags = standard_tags();
+    match load_blueprint(provider, uri) {
+        Ok(LoadOutcome::Ready(blueprint)) => preview_blueprint(provider, uri, &blueprint, options),
+        Ok(LoadOutcome::Pending { uris, .. }) => {
+            let mut report = PreviewReport::new(uri, options)?;
+            report.fail(
+                Phase::Static,
+                "pending_source",
+                "waiting for source bytes",
+                None,
+            );
+            for uri in uris {
+                report.limit(&Phase::ALL, "pending_source", uri.to_string(), None);
+            }
+            Ok(PreviewResult { report, png: None })
+        }
+        Err(error) => {
+            let mut report = PreviewReport::new(uri, options)?;
+            report.blueprint_error(Phase::Static, &error, &tags);
+            Ok(PreviewResult { report, png: None })
+        }
+    }
+}
+
+/// Checks a loaded candidate and mounts it in a fresh, reproducible preview fixture.
+pub(super) fn preview_blueprint(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    blueprint: &UiBlueprint,
+    options: &PreviewOptions,
+) -> CliResult<PreviewResult> {
+    preview_candidate(provider, uri, Candidate::Source(blueprint), options)
+}
+
+/// Mounts a loaded in-memory draft under the caller's policy. PNG bytes are returned in memory.
+/// Use a workspace-scoped provider for the shared checker and authorize source loads separately.
+pub(super) fn preview_draft(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    draft: &BlueprintDraft,
+    options: &PreviewOptions,
+    policy: &SandboxPolicy,
+    namespace: Option<MountId>,
+) -> CliResult<PreviewResult> {
+    preview_candidate(
+        provider,
+        uri,
+        Candidate::Draft {
+            draft,
+            policy,
+            namespace,
+        },
+        options,
+    )
+}
+
+enum Candidate<'a> {
+    Source(&'a UiBlueprint),
+    Draft {
+        draft: &'a BlueprintDraft,
+        policy: &'a SandboxPolicy,
+        namespace: Option<MountId>,
+    },
+}
+
+impl<'a> Candidate<'a> {
+    fn source(&self) -> &'a UiBlueprint {
+        match self {
+            Self::Source(source) => source,
+            Self::Draft { draft, .. } => draft.source(),
+        }
+    }
+}
+
+fn preview_candidate(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    candidate: Candidate<'_>,
+    options: &PreviewOptions,
+) -> CliResult<PreviewResult> {
+    let mut report = PreviewReport::new(uri, options)?;
+    let tags = standard_tags();
+    let blueprint = candidate.source();
+    let (compiled, diagnostics) = check_blueprint(blueprint, provider, &tags);
+    let has_errors = diagnostics
+        .iter()
+        .any(|item| item.severity == Severity::Error);
+    report.diagnostics = diagnostics;
+    let png = if let Some(compiled) = compiled.filter(|_| !has_errors) {
+        match entry_name(blueprint, options.entry.as_deref()) {
+            Ok(entry) => match compiled.manifest(entry) {
+                Ok(manifest) => {
+                    report.entry = Some(entry.to_owned());
+                    report.phases.static_check = Status::Passed;
+                    render_entry(&mut report, candidate, &compiled, &manifest, options)?
+                }
+                Err(error) => {
+                    report.blueprint_error(Phase::Static, &error, &tags);
+                    None
+                }
+            },
+            Err(message) => {
+                report.fail(Phase::Static, "entry", message, None);
+                None
+            }
+        }
+    } else {
+        report.phases.static_check = Status::Failed;
+        None
+    };
+    report.apply_coverage();
+    Ok(PreviewResult { report, png })
+}
+
+fn entry_name<'a>(
+    blueprint: &'a UiBlueprint,
+    explicit: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(entry) = explicit {
+        return Ok(entry);
+    }
+    let entries: Vec<_> = blueprint
+        .declarations("template")
+        .filter(|entry| entry.span.file_id == 0)
+        .filter_map(|entry| entry.arg(0)?.as_str())
+        .collect();
+    match entries.as_slice() {
+        [entry] => Ok(entry),
+        [] => {
+            Err("no template declared in the entry source; pass --entry to select an import".into())
+        }
+        _ => Err(format!(
+            "select a template with --entry ({})",
+            entries.join(", ")
+        )),
+    }
+}
+
+fn render_entry(
+    report: &mut PreviewReport,
+    candidate: Candidate<'_>,
+    compiled: &Arc<CompiledModule>,
+    manifest: &BlueprintManifest,
+    options: &PreviewOptions,
+) -> CliResult<Option<Vec<u8>>> {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let fixture = &report.fixture;
+    let blueprint = candidate.source();
+    let locale = fixture.install_locale(&mut tree, &mut store);
+    let mock = fixture::install_data(&mut store, blueprint, manifest, options.data.as_ref())?;
+    let viewport = ViewportMetrics::new(options.size.map(|n| n as f32));
+    let mut mount = MountOptions {
+        track_changes: true,
+        environment: EnvironmentScope::Initial(fixture.environment(viewport)),
+        ..MountOptions::default()
+    };
+    let mut base = BaseRuntime::default();
+    let entry = report
+        .entry
+        .as_deref()
+        .expect("the entry has been validated");
+    let tags = compiled.custom_tags();
+    let mounted = match candidate {
+        Candidate::Source(_) => compiled.mount(&mut tree, &mut store, entry, mount),
+        Candidate::Draft {
+            draft,
+            policy,
+            namespace,
+        } => {
+            mount.namespace = namespace;
+            match draft.mount_with_tags(&mut tree, &mut store, entry, mount, policy, tags) {
+                Ok(mounted) => Ok(mounted),
+                Err(issues) => {
+                    for issue in issues {
+                        report.fail(Phase::Mount, "draft_validation", issue.to_string(), None);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    let mut mounted = match mounted.and_then(|mut mounted| {
+        fixture.apply_named_themes(blueprint, &mut mounted, &mut tree, &mut store)?;
+        base.attach(&mut tree, &mut store, &mounted)?;
+        Ok(mounted)
+    }) {
+        Ok(mounted) => mounted,
+        Err(error) => {
+            report.blueprint_error(Phase::Mount, &error, tags);
+            return Ok(None);
+        }
+    };
+
+    let mut text = fixture::text_cache();
+    let mut paint_cache = PaintCache::new();
+    let mut draw_list = DrawList::new();
+    let [width, height] = viewport.size;
+    let surface = UiSurface::Offscreen {
+        width,
+        height,
+        scale_factor: options.scale,
+    };
+    let root = mounted.root();
+    let input = SurfaceFrameInput::new(root, viewport, options.scale, fixture.step_seconds())
+        .for_surface(surface);
+    for _ in 0..fixture.frames {
+        let _ = tree.take_anim_frame_request();
+        tree.tick_caret(input.delta_seconds);
+        let frame = SurfaceFrame {
+            tree: &mut tree,
+            store: &mut store,
+            text: &mut text,
+            paint_cache: &mut paint_cache,
+            draw_list: &mut draw_list,
+        };
+        if let Err(error) = UiSurfaceRuntime::new(frame, &mut base).step(input, [&mut mounted]) {
+            report.blueprint_error(Phase::Mount, &error, tags);
+            return Ok(None);
+        }
+    }
+    report.phases.mount = Status::Passed;
+    let missing = fixture::missing_host_data(manifest, &store, &mock);
+    fixture::report_limits(report, &missing, &locale);
+    let locations = inspect::collect_layout(
+        report,
+        &tree,
+        &store,
+        &mounted,
+        &base,
+        &mut text,
+        viewport.root_font_size,
+    );
+    inspect::collect_accessibility(
+        report,
+        &tree,
+        root,
+        &mut text,
+        &locations,
+        inspect::NameBindings {
+            store: &store,
+            mounted: &mounted,
+            missing: &missing,
+        },
+    );
+    Ok(pixels::capture(
+        report,
+        surface,
+        &mut draw_list,
+        &text,
+        options.png,
+    ))
+}
+
+pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
+    let mut options = PreviewOptions::default();
+    let mut sources = Sources::default();
+    let mut input = None;
+    let mut output = None;
+    let mut data = None;
+    let mut check = false;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        let mut value = || next(&mut args, &arg);
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
+                return Ok(true);
+            }
+            Some("--root" | "--package" | "--builtin") => {
+                source_option(&mut sources, &arg, &mut args)?;
+            }
+            Some("--entry") => set_once(&mut options.entry, utf8(value()?)?, "--entry")?,
+            Some("-o" | "--output" | "--out") => {
+                set_once(&mut output, PathBuf::from(value()?), "--output")?;
+            }
+            Some("--data") => set_once(&mut data, PathBuf::from(value()?), "--data")?,
+            Some("--check") => check = true,
+            Some("--rtl") => options.rtl = true,
+            Some("--pseudo-l10n") => options.pseudo_l10n = true,
+            Some("--size") => options.size = logical_size(&utf8(value()?)?)?,
+            Some("--scale") => options.scale = utf8(value()?)?.parse()?,
+            Some("--theme") => {
+                options.theme = match utf8(value()?)?.as_str() {
+                    "light" => PreviewTheme::Light,
+                    "dark" => PreviewTheme::Dark,
+                    "high-contrast" => PreviewTheme::HighContrast,
+                    _ => return Err("expected --theme light, dark, or high-contrast".into()),
+                };
+            }
+            Some("--backend") => {
+                options.backend = match utf8(value()?)?.as_str() {
+                    "cpu" => PreviewBackend::Cpu,
+                    "gpu" => PreviewBackend::Gpu,
+                    _ => return Err("expected --backend cpu or gpu".into()),
+                };
+            }
+            Some("--format") => {
+                json = match utf8(value()?)?.as_str() {
+                    "human" => false,
+                    "json" => true,
+                    _ => return Err("expected --format human or json".into()),
+                };
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option {arg:?}").into());
+            }
+            _ => set_once(&mut input, PathBuf::from(arg), "input")?,
+        }
+    }
+
+    let input = input.ok_or(USAGE)?;
+    options.data = data.as_deref().map(read_mock).transpose()?;
+    options.png = output.is_some();
+    let (files, input) = sources.resolve(&input)?;
+    let uri = files.project_uri(&input)?;
+    let mut provider = files.into_provider()?;
+    let PreviewResult { mut report, png } = preview_uri(&mut *provider, &uri, &options)?;
+    if let (Some(path), Some(bytes)) = (output, png) {
+        fs::write(path, bytes)?;
+    }
+    let mut stdout = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut stdout, &report)?;
+        writeln!(stdout)?;
+    } else {
+        report.write_text(&mut stdout)?;
+    }
+    Ok(if check {
+        !report.has_failures()
+    } else {
+        !report.phases.cannot_preview()
+    })
+}
+
+fn read_mock(path: &Path) -> CliResult<Value> {
+    let file = fs::File::open(path)?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn logical_size(input: &str) -> CliResult<[u32; 2]> {
+    let (width, height) = input
+        .split_once('x')
+        .ok_or("expected --size WIDTHxHEIGHT")?;
+    Ok([width.parse()?, height.parse()?])
+}
+
+#[cfg(test)]
+mod tests {
+    use fret_data::{
+        asset::{AssetBytes, MemoryAssetProvider},
+        parse_blueprint,
+    };
+    use fret_tooling::{Source, SourceOverlay};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn preview_diff_tracks_overlay_geometry_and_names_without_publishing() {
+        let mut assets = MemoryAssetProvider::default();
+        let uri = AssetUri::new("main.fret").unwrap();
+        assets
+            .insert(
+                uri.as_str(),
+                AssetBytes::Static(
+                    br#"
+            import "caption.fret" as=parts
+            template Main { use parts::Caption; }
+        "#,
+                ),
+            )
+            .unwrap();
+        let caption = "caption.fret";
+        let original = assets
+            .insert(
+                caption,
+                AssetBytes::Static(
+                    br#"
+            export template Caption { text "Before" id=caption width=72 height=24; }
+        "#,
+                ),
+            )
+            .unwrap();
+        let options = PreviewOptions {
+            size: [128, 64],
+            ..PreviewOptions::default()
+        };
+        let before = preview_uri(&mut assets, &uri, &options).unwrap().report;
+        let sources = BTreeMap::from([(
+            caption.into(),
+            Source::new(
+                caption,
+                r#"
+            export template Caption { text "After" id=caption width=96 height=24; }
+        "#,
+            ),
+        )]);
+        let after = preview_uri(
+            &mut SourceOverlay {
+                provider: &mut assets,
+                sources: &sources,
+            },
+            &uri,
+            &options,
+        )
+        .unwrap()
+        .report;
+        assert!(!before.has_failures(), "{before:#?}");
+        assert!(!after.has_failures(), "{after:#?}");
+        let changes = serde_json::to_value(diff(&before, &after)).unwrap();
+        let geometry = changes["layout"].as_array().unwrap();
+        let caption_change = geometry
+            .iter()
+            .find(|change| change["before"]["key"] == "caption")
+            .unwrap();
+        assert_eq!(caption_change["before"]["rect"]["width"], 72.0);
+        assert_eq!(caption_change["after"]["rect"]["width"], 96.0);
+        let semantics = changes["semantics"].as_array().unwrap();
+        assert_eq!(semantics.len(), 1, "{changes}");
+        assert_eq!(semantics[0]["node"], caption_change["node"]);
+        assert_eq!(semantics[0]["before"]["name"], "Before");
+        assert_eq!(semantics[0]["after"]["name"], "After");
+        assert_eq!(assets.revision(caption), Some(original));
+        let fresh = preview_uri(&mut assets, &uri, &options).unwrap().report;
+        assert_eq!(
+            serde_json::to_value(diff(&before, &fresh)).unwrap(),
+            json!({"layout": [], "semantics": []})
+        );
+    }
+
+    #[test]
+    fn preview_draft_enforces_the_callers_namespace_and_host_read_policy() {
+        let mut assets = MemoryAssetProvider::default();
+        let uri = AssetUri::new("draft.fret").unwrap();
+        let draft = BlueprintDraft::new(
+            parse_blueprint(
+                r#"
+            extern "host.caption" string
+            template Main { text id=caption value="{host.caption}" width=96 height=24; }
+        "#,
+            )
+            .unwrap(),
+        );
+        let options = PreviewOptions {
+            size: [128, 64],
+            data: Some(json!({"host.caption": "Draft"})),
+            png: true,
+            ..PreviewOptions::default()
+        };
+        let namespace = MountId("ai.preview".into());
+        let mut policy = SandboxPolicy::for_mount(namespace.clone());
+        let denied = preview_draft(
+            &mut assets,
+            &uri,
+            &draft,
+            &options,
+            &policy,
+            Some(namespace.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            denied.report.phases.static_check,
+            Status::Passed,
+            "{denied:#?}"
+        );
+        assert_eq!(denied.report.phases.mount, Status::Failed, "{denied:#?}");
+        assert!(denied.report.issues.iter().any(
+            |issue| issue.kind == "draft_validation" && issue.message.contains("host.caption")
+        ));
+        assert!(denied.png.is_none());
+        policy.allow_read("host.caption");
+        let allowed = preview_draft(
+            &mut assets,
+            &uri,
+            &draft,
+            &options,
+            &policy,
+            Some(namespace),
+        )
+        .unwrap();
+        assert!(!allowed.report.has_failures(), "{allowed:#?}");
+        assert!(allowed.png.is_some());
+        assert_eq!(assets.revision(uri.as_str()), None);
+    }
+}

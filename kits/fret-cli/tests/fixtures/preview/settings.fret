@@ -1,0 +1,22 @@
+import "@fret-ui/app/index.fret" as=app
+
+theme light color-scheme=light {
+    import "@fret-ui/app/themes/light.fret" as=app
+}
+theme dark color-scheme=dark {
+    import "@fret-ui/app/themes/dark.fret" as=app
+}
+theme high-contrast high-contrast=#true {
+    import "@fret-ui/app/themes/high-contrast.fret" as=app
+}
+
+extern "settings.profile" string
+action "settings.save"
+
+template Settings {
+    box id=panel width="100vw" height="100vh" padding=16 bg=$app::surface.base {
+        use app::Form id=settings width="100%" label="Settings" on_submit="settings.save" submit_label="Save settings" {
+            use app::Input id=profile label="Profile name" bind:value="{settings.profile}"
+        }
+    }
+}

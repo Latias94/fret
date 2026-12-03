@@ -3,43 +3,148 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_bindgen::Options;
-use fret_cli::ProjectSchema;
 use fret_data::{
-    UiBlueprint,
-    asset::{AssetProvider, AssetStatus, LoadOutcome, load_blueprint},
-    parse_blueprint,
+    asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
+    patch::CustomTagSpec,
+};
+use fret_tooling::{
+    Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes, check_blueprint,
+    check_error,
 };
 
-use super::{CliResult, files::Sources, write_output};
+use crate::{
+    CliResult,
+    files::{Files, Sources, read_source},
+    transaction::{Write, publish, workspace_path},
+    write_output,
+};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) enum Format {
+    #[default]
+    Human,
+    Compact,
+    Json,
+}
+
+impl Format {
+    pub fn parse(value: &str) -> CliResult<Self> {
+        match value {
+            "human" => Ok(Self::Human),
+            "compact" => Ok(Self::Compact),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("unknown format {value:?}").into()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Options {
+    pub format: Format,
+    pub deny_warnings: bool,
+    pub schema_output: Option<Option<PathBuf>>,
+    pub fix: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Report {
+    pub diagnostics: Vec<Diagnostic>,
+    pub schema: Option<ProjectSchema>,
+}
+
+impl Report {
+    pub fn successful(&self, deny_warnings: bool) -> bool {
+        !self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| deny_warnings || diagnostic.severity == Severity::Error)
+    }
+}
 
 pub(super) fn run(
     input: &Path,
     sources: &Sources,
-    options: &Options,
-    deny_warnings: bool,
-    schema_output: Option<Option<PathBuf>>,
+    tags: &[CustomTagSpec],
+    entry: Option<&str>,
+    options: Options,
 ) -> CliResult<bool> {
     let (mut files, path) = sources.resolve(input)?;
     let (uris, project) = files.project_uris(&path)?;
-    let mut provider = files.into_provider()?;
-    let mut errors = BTreeSet::new();
-    let mut warnings = BTreeSet::new();
+    let mut provider = files.provider()?;
+    let report = if options.fix {
+        fix(
+            &files,
+            &mut *provider,
+            &uris,
+            project,
+            tags,
+            entry,
+            &options,
+        )?
+    } else {
+        inspect(
+            &mut *provider,
+            &uris,
+            project,
+            tags,
+            entry,
+            options.schema_output.is_some(),
+        )?
+    };
+    let success = report.successful(options.deny_warnings);
+    let schema_stdout = success && matches!(options.schema_output, Some(None));
+    match options.format {
+        Format::Human => {
+            for item in &report.diagnostics {
+                eprintln!("{item}");
+            }
+        }
+        Format::Compact => {
+            for item in &report.diagnostics {
+                if schema_stdout {
+                    eprintln!("{}", item.compact());
+                } else {
+                    println!("{}", item.compact());
+                }
+            }
+        }
+        Format::Json => {
+            let output = Diagnostic::render_json(&report.diagnostics)?;
+            if !schema_stdout {
+                println!("{output}");
+            } else if !report.diagnostics.is_empty() {
+                eprintln!("{output}");
+            }
+        }
+    }
+    if success && let (Some(file), Some(schema)) = (options.schema_output, report.schema) {
+        write_output(file.as_deref(), &schema.to_json()?)?;
+    }
+    Ok(success)
+}
+
+pub(super) fn inspect(
+    provider: &mut dyn AssetProvider,
+    uris: &[AssetUri],
+    project: bool,
+    tags: &[CustomTagSpec],
+    entry: Option<&str>,
+    schema: bool,
+) -> CliResult<Report> {
     let mut candidates = BTreeMap::new();
     let mut imported = BTreeSet::new();
+    let mut diagnostics = Vec::new();
     for uri in uris {
         if project && imported.contains(uri.as_str()) {
             continue;
         }
-        match load_blueprint(&mut *provider, &uri) {
+        match load_blueprint(provider, uri) {
             Ok(LoadOutcome::Ready(blueprint)) => {
                 let files: BTreeSet<_> = blueprint
                     .declarations
                     .iter()
                     .map(|node| node.span.file_id)
                     .collect();
-                // Theme imports project only styles and tokens. A file imported only as a
-                // palette still needs a standalone check of its other declarations.
                 for dep in blueprint
                     .dependencies
                     .iter()
@@ -48,39 +153,24 @@ pub(super) fn run(
                     imported.insert(dep.uri.as_str().to_owned());
                     candidates.remove(dep.uri.as_str());
                 }
-                candidates.insert(uri.as_str().to_owned(), blueprint);
+                candidates.insert(uri.as_str(), blueprint);
             }
-            Ok(LoadOutcome::Pending { .. }) => {
-                errors.insert(format!("{uri}: waiting for an imported asset"));
-            }
-            Err(error) => {
-                errors.insert(error.to_string());
-            }
+            Ok(LoadOutcome::Pending { .. }) => diagnostics.push(Diagnostic::unresolved(
+                uri.as_str(),
+                "waiting for an imported asset",
+            )),
+            Err(error) => diagnostics.extend(check_error(&error, uri.as_str(), tags)),
         }
     }
-    let mut schema = schema_output
-        .as_ref()
-        .map(|_| ProjectSchema::new(&options.custom_tags));
-    let mut entry_found = options.entry.is_none();
-    let mut palettes = BTreeMap::new();
+    let mut schema = schema.then(|| ProjectSchema::new(tags));
+    let mut entry_found = entry.is_none();
     for (uri, blueprint) in candidates {
-        let compiled = match blueprint.clone().compile(&options.custom_tags) {
-            Ok(compiled) => compiled,
-            Err(error) => {
-                errors.insert(error.to_string());
-                continue;
-            }
+        let (compiled, items) = check_blueprint(&blueprint, provider, tags);
+        diagnostics.extend(items);
+        let Some(compiled) = compiled else {
+            continue;
         };
-        let palette_tokens = palette_tokens(&mut *provider, &blueprint, &mut palettes)?;
-        let mut analysis = compiled.analyze_with_tokens(palette_tokens.iter().map(String::as_str));
-        errors.extend(analysis.errors.drain(..).map(|error| error.to_string()));
-        warnings.extend(
-            analysis
-                .warnings
-                .drain(..)
-                .map(|warning| warning.to_string()),
-        );
-        if let Some(entry) = &options.entry {
+        if let Some(entry) = entry {
             match compiled.manifest(entry) {
                 Ok(manifest) => {
                     entry_found = true;
@@ -89,9 +179,7 @@ pub(super) fn run(
                     }
                     continue;
                 }
-                Err(error) if !project => {
-                    errors.insert(format!("{uri}: {}", error.message));
-                }
+                Err(error) if !project => diagnostics.extend(check_error(&error, uri, tags)),
                 Err(_) => {}
             }
         }
@@ -100,77 +188,115 @@ pub(super) fn run(
         }
     }
     if !entry_found
-        && errors.is_empty()
-        && let Some(entry) = &options.entry
+        && !diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error)
+        && let Some(entry) = entry
     {
-        errors.insert(format!("{}: unknown template `{entry}`", input.display()));
+        let uri = uris.first().map_or("<entry>", AssetUri::as_str);
+        diagnostics.push(Diagnostic::unresolved(
+            uri,
+            format!("unknown template `{entry}`"),
+        ));
     }
-    for warning in &warnings {
-        eprintln!("warning: {warning}");
-    }
-    for error in &errors {
-        eprintln!("error: {error}");
-    }
-    let success = errors.is_empty() && (!deny_warnings || warnings.is_empty());
-    if success && let (Some(schema), Some(file)) = (schema, schema_output) {
-        write_output(file.as_deref(), &schema.to_json()?)?;
-    }
-    Ok(success)
+    diagnostics.sort_by(|a, b| {
+        (&a.uri, a.span, a.severity, a.code, &a.message)
+            .cmp(&(&b.uri, b.span, b.severity, b.code, &b.message))
+    });
+    diagnostics.dedup();
+    Ok(Report {
+        diagnostics,
+        schema,
+    })
 }
 
-fn palette_tokens(
+fn fix(
+    files: &Files,
     provider: &mut dyn AssetProvider,
-    blueprint: &UiBlueprint,
-    cache: &mut BTreeMap<String, BTreeSet<String>>,
-) -> CliResult<BTreeSet<String>> {
-    let mut tokens = BTreeSet::new();
-    for dep in &blueprint.dependencies {
-        // The two registry catalogs are intentionally palette-independent. Check their token
-        // contract against the real companion palettes from the same layer/namespace.
-        let package = match dep.uri.package_id() {
-            Some(package @ ("@fret-ui/app" | "@fret-ui/studio")) => package,
-            _ => continue,
+    uris: &[AssetUri],
+    project: bool,
+    tags: &[CustomTagSpec],
+    entry: Option<&str>,
+    options: &Options,
+) -> CliResult<Report> {
+    let root = files.root();
+    let mut originals = BTreeMap::new();
+    let mut overlay = BTreeMap::<String, Source>::new();
+    let mut applied = BTreeSet::new();
+    let mut original_report = None;
+    let report = loop {
+        let mut provider = SourceOverlay {
+            provider,
+            sources: &overlay,
         };
-        if !cache.contains_key(package) {
-            let mut common: Option<BTreeSet<String>> = None;
-            for name in ["dark", "light"] {
-                let uri = format!("{package}/themes/{name}.fret");
-                let declared: BTreeSet<_> = match provider.fetch(&uri) {
-                    AssetStatus::Ready { bytes, .. } => {
-                        let text = std::str::from_utf8(bytes.as_ref())
-                            .map_err(|error| format!("{uri}: {error}"))?;
-                        let palette =
-                            parse_blueprint(text).map_err(|error| format!("{uri}: {error}"))?;
-                        palette
-                            .declarations("tokens")
-                            .flat_map(|block| &block.children)
-                            .map(|token| token.tag.trim_start_matches('$').to_owned())
-                            .collect()
-                    }
-                    AssetStatus::NotFound => BTreeSet::new(),
-                    AssetStatus::Error(error) => return Err(format!("{uri}: {error}").into()),
-                    AssetStatus::Pending => {
-                        return Err(format!("{uri}: waiting for palette").into());
-                    }
-                };
-                common = Some(match common {
-                    None => declared,
-                    Some(mut common) => {
-                        common.retain(|token| declared.contains(token));
-                        common
-                    }
-                });
-            }
-            cache.insert(package.to_owned(), common.unwrap_or_default());
+        let report = inspect(
+            &mut provider,
+            uris,
+            project,
+            tags,
+            entry,
+            options.schema_output.is_some(),
+        )?;
+        let mut edits = BTreeMap::<_, Vec<_>>::new();
+        for item in report
+            .diagnostics
+            .iter()
+            .filter(|item| !item.edits.is_empty())
+        {
+            edits
+                .entry(item.uri.clone())
+                .or_default()
+                .push(item.clone());
         }
-        for name in &cache[package] {
-            let name = if dep.namespace.is_empty() {
-                format!("${name}")
-            } else {
-                format!("${}::{name}", dep.namespace)
+        let mut changed = false;
+        for (uri, edits) in edits {
+            let Some(path) = files
+                .disk_path(&AssetUri::new(&uri)?)
+                .filter(|path| path.starts_with(root))
+            else {
+                continue;
             };
-            tokens.insert(name);
+            let path = workspace_path(root, &path)?;
+            let source = if let Some(source) = overlay.get(&uri) {
+                source.clone()
+            } else {
+                let text = String::from_utf8(read_source(root, &path)?)?;
+                let source = Source::new(&uri, text);
+                originals.insert(uri.clone(), (path, source.clone()));
+                source
+            };
+            if !applied.insert((uri.clone(), source.version().to_owned())) {
+                return Err(
+                    format!("{uri}: automatic fixes repeated for the same source version").into(),
+                );
+            }
+            overlay.insert(uri, apply_fixes(&source, &edits)?);
+            changed = true;
         }
+        if !changed {
+            if !report.successful(options.deny_warnings) {
+                // Every returned span and version must describe the files still on disk.
+                return Ok(original_report.unwrap_or(report));
+            }
+            break report;
+        }
+        if original_report.is_none() {
+            original_report = Some(report);
+        }
+    };
+    let writes = overlay
+        .into_iter()
+        .filter_map(|(uri, edited)| {
+            let (path, original) = originals.remove(&uri)?;
+            (original != edited).then(|| Write {
+                path,
+                before: Some(original.text().as_bytes().to_vec()),
+                after: edited.text().as_bytes().to_vec(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if !writes.is_empty() {
+        publish(root, writes)?;
     }
-    Ok(tokens)
+    Ok(report)
 }

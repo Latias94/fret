@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
-description = "Validate Fret projects, generate Rust bindings, and check localization catalogs."
+description = "Check, preview, and edit Fret projects and generate Rust bindings."
 exclude = ["/tests/"]
 
 [[bin]]
@@ -15,21 +15,30 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+gpu = ["dep:fret-wgpu", "dep:pollster", "dep:wgpu"]
+
 [dependencies]
+fret-a11y.workspace = true
+fret-core.workspace = true
+fret-cpu.workspace = true
+fret-render.workspace = true
+fret-tooling.workspace = true
+fret-wgpu = { workspace = true, optional = true }
+png.workspace = true
+pollster = { workspace = true, optional = true }
+tempfile = "3"
+ttf-noto-sans.workspace = true
+wgpu = { workspace = true, optional = true }
 fluent-syntax = "0.12"
 fret-base.workspace = true
 fret-bindgen = { version = "0.2.0", path = "../fret-bindgen" }
 fret-data.workspace = true
-fret-devtools.workspace = true
-fret-grid.workspace = true
-fret-inspector.workspace = true
-fret-table.workspace = true
 fret-ui-assets.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror.workspace = true
 
 [dev-dependencies]
-fret-core.workspace = true
-fret-render.workspace = true
-tempfile = "3"
+accesskit_consumer = "0.39.2"
+fret-table.workspace = true

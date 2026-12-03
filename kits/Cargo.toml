@@ -1,5 +1,5 @@
 [workspace]
-members = ["fret-bindgen", "fret-cli", "fret-derive", "fret-fluent", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"]
+members = ["fret-bindgen", "fret-cli", "fret-derive", "fret-fluent", "fret-grid", "fret-table", "fret-test", "fret-tooling", "fret-ui-assets"]
 resolver = "2"
 
 [workspace.package]
@@ -16,6 +16,8 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+fret-a11y = { version = "0.2.0", path = "../crates/fret-a11y" }
+fret-cpu = { version = "0.2.0", path = "../crates/fret-cpu" }
 fret-base = { version = "0.2.0", path = "../crates/fret-base" }
 fret-core = { version = "0.2.0", path = "../crates/fret-core" }
 fret-data = { version = "0.2.0", path = "../crates/fret-data" }
@@ -25,6 +27,7 @@ fret-render = { version = "0.2.0", path = "../crates/fret-render" }
 fret-grid = { version = "0.2.0", path = "fret-grid" }
 fret-table = { version = "0.2.0", path = "fret-table" }
 fret-test = { version = "0.2.0", path = "fret-test", default-features = false }
+fret-tooling = { version = "0.2.0", path = "fret-tooling" }
 fret-ui-assets = { version = "0.2.0", path = "fret-ui-assets" }
 fret-wgpu = { version = "0.2.0", path = "../crates/fret-wgpu" }
 allocation-counter = "0.8"

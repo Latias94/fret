@@ -1,0 +1,354 @@
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+
+const SKILL: &str = include_str!("../../../skills/fret-authoring/SKILL.md");
+const ROUTING_SNIPPET: &str = include_str!("../../../docs/ai/AGENTS-snippet.md");
+
+fn fenced_blocks(markdown: &str, language: &str) -> Vec<String> {
+    let mut lines = markdown.lines();
+    let mut blocks = Vec::new();
+    while let Some(line) = lines.next() {
+        let opening = line.trim_start_matches(' ');
+        let indent = line.len() - opening.len();
+        let Some(marker) = opening.chars().next().filter(|ch| matches!(ch, '`' | '~')) else {
+            continue;
+        };
+        let info = opening.trim_start_matches(marker);
+        let markers = opening.len() - info.len();
+        if indent > 3 || markers < 3 || marker == '`' && info.contains('`') {
+            continue;
+        }
+        let selected = info
+            .split_whitespace()
+            .next()
+            .is_some_and(|name| name.trim_start_matches('.') == language);
+        let mut source = String::new();
+        let mut closed = false;
+        for line in lines.by_ref() {
+            let closing = line.trim_start_matches(' ');
+            let rest = closing.trim_start_matches(marker);
+            if line.len() - closing.len() <= 3
+                && closing.len() - rest.len() >= markers
+                && rest.trim().is_empty()
+            {
+                closed = true;
+                break;
+            }
+            if selected {
+                let spaces = line.len() - closing.len();
+                source.push_str(&line[indent.min(spaces)..]);
+                source.push('\n');
+            }
+        }
+        if selected {
+            assert!(closed, "unterminated {language} code block in the skill");
+            blocks.push(source);
+        }
+    }
+    blocks
+}
+
+fn fret(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fret"));
+    command.current_dir(dir).args(args);
+    command
+}
+
+fn stdout<'a>(output: &'a Output, args: &[&str]) -> &'a str {
+    assert!(
+        output.status.success(),
+        "fret {args:?} exited with {}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    std::str::from_utf8(&output.stdout).unwrap()
+}
+
+fn fret_json(dir: &Path, args: &[&str]) -> Value {
+    let output = fret(dir, args).output().unwrap();
+    serde_json::from_str(stdout(&output, args)).unwrap()
+}
+
+fn check(dir: &Path, file: &str) {
+    let args = ["check", file, "--builtin", "--deny-warnings"];
+    let output = fret(dir, &args).output().unwrap();
+    stdout(&output, &args);
+}
+
+fn preview(dir: &Path, file: &str) -> Value {
+    fret_json(
+        dir,
+        &[
+            "preview",
+            file,
+            "--builtin",
+            "--check",
+            "--backend",
+            "cpu",
+            "--format",
+            "json",
+        ],
+    )
+}
+
+fn assert_clean_preview(report: &Value) {
+    assert_eq!(report["backend"], "cpu", "{report}");
+    assert_eq!(report["issues"], json!([]), "{report}");
+    for phase in ["static", "mount", "layout", "semantics", "pixels"] {
+        assert_eq!(report["phases"][phase], "passed", "{phase}: {report}");
+    }
+}
+
+#[test]
+fn skill_is_under_300_lines_and_every_fret_block_previews_cleanly() {
+    let lines = SKILL.lines().count();
+    assert!(lines < 300, "the authoring skill has {lines} lines");
+    let examples = fenced_blocks(SKILL, "fret");
+    assert!(
+        examples.len() >= 3,
+        "expected HUD, Inspector, and Settings examples"
+    );
+
+    for (index, source) in examples.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("example-{}.fret", index + 1);
+        fs::write(dir.path().join(&file), source).unwrap();
+        check(dir.path(), &file);
+        let report = preview(dir.path(), &file);
+        assert_clean_preview(&report);
+    }
+}
+
+#[test]
+fn quick_reference_matches_the_live_schema() {
+    let schema = fret_json(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[
+            "check",
+            "tests/fixtures/check/valid.fret",
+            "--deny-warnings",
+            "--schema-json",
+        ],
+    );
+    let (_, reference) = SKILL.split_once("## Schema quick reference\n").unwrap();
+    let (reference, _) = reference.split_once("\n## ").unwrap();
+    let (_, version) = reference.split_once("schema version `").unwrap();
+    let (version, _) = version.split_once('`').unwrap();
+    assert_eq!(schema["schema_version"], version.parse::<u64>().unwrap());
+
+    let rows: Vec<_> = reference
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .skip(2)
+        .collect();
+    assert!(rows.len() >= 7, "expected the pinned quick-reference rows");
+    for row in rows {
+        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        let [scope, property, kind, values] = cells.as_slice() else {
+            panic!("invalid quick-reference row: {row}");
+        };
+        let scope = scope.trim_matches('`');
+        let property = property.trim_matches('`');
+        let props = if scope == "general" {
+            &schema["general_props"]
+        } else {
+            let tag = named(&schema["tags"], scope);
+            &tag["properties"]
+        };
+        let descriptor = named(props, property);
+        let values: Vec<_> = if *values == "—" {
+            Vec::new()
+        } else {
+            values
+                .split(',')
+                .map(|value| value.trim().trim_matches('`'))
+                .collect()
+        };
+        assert_eq!(descriptor["kind"], kind.trim_matches('`'), "{row}");
+        assert_eq!(descriptor["enum_values"], json!(values), "{row}");
+    }
+}
+
+fn named<'a>(items: &'a Value, name: &str) -> &'a Value {
+    items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == name)
+        .unwrap_or_else(|| panic!("schema has no descriptor for {name}"))
+}
+
+fn assert_boost_name(report: &Value, name: &str) {
+    assert_clean_preview(report);
+    assert!(
+        report["semantics"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|node| { node["role"] == "Button" && node["name"] == name }),
+        "expected a button named {name:?} in {report}",
+    );
+}
+
+fn assert_sandbox(report: &Value) -> &str {
+    assert_eq!(report["status"], "sandboxed", "{report}");
+    assert_boost_name(&report["preview"], "Boost armed");
+    let semantics = report["diff"]["semantics"].as_array().unwrap();
+    assert!(
+        semantics.iter().any(|change| {
+            change["before"]["name"] == "Arm boost" && change["after"]["name"] == "Boost armed"
+        }),
+        "{report}"
+    );
+    let baseline = report["baseline"].as_str().unwrap();
+    assert!(!baseline.is_empty());
+    baseline
+}
+
+fn mcp_session(dir: &Path, messages: &str) -> Vec<Value> {
+    let args = ["mcp", "--workspace", "."];
+    let mut child = fret(dir, &args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(messages.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    stdout(&output, &args)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn structured_content(response: &Value) -> &Value {
+    let result = &response["result"];
+    assert_eq!(result["isError"], false, "{response}");
+    &result["structuredContent"]
+}
+
+#[test]
+fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
+    assert!(ROUTING_SNIPPET.contains("`skills/fret-authoring/SKILL.md`"));
+    let hud = fenced_blocks(SKILL, "fret")
+        .into_iter()
+        .find(|block| block.contains("\ntemplate GameHud {"))
+        .expect("the skill must include its Game HUD example");
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let source = dir.join("hud.fret");
+    fs::write(&source, &hud).unwrap();
+
+    let transcripts = fenced_blocks(SKILL, "jsonl");
+    let [transcript] = transcripts.as_slice() else {
+        panic!("expected the documented MCP session");
+    };
+    let replies = mcp_session(dir, transcript);
+    let [
+        initialize,
+        listed,
+        docs,
+        checked,
+        staged,
+        draft,
+        rollback,
+        reverted,
+    ] = replies.as_slice()
+    else {
+        panic!("expected one MCP reply per request: {replies:#?}");
+    };
+    for (index, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["jsonrpc"], "2.0", "{reply}");
+        assert_eq!(reply["id"], index + 1, "{reply}");
+    }
+    assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "fret");
+    let mut tools: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(
+        tools,
+        ["add", "check", "docs", "patch_sandbox", "preview_check"]
+    );
+    assert!(
+        structured_content(docs)["text"]
+            .as_str()
+            .unwrap()
+            .contains("row-template")
+    );
+    assert_eq!(structured_content(checked)["success"], true, "{checked}");
+    assert_eq!(
+        structured_content(checked)["diagnostics"],
+        json!([]),
+        "{checked}"
+    );
+    let mcp_baseline = assert_sandbox(structured_content(staged));
+    assert_boost_name(structured_content(draft), "Boost armed");
+    let rollback = structured_content(rollback);
+    assert_eq!(rollback["status"], "rolled_back", "{rollback}");
+    assert_eq!(rollback["baseline"], mcp_baseline, "{rollback}");
+    assert_eq!(rollback["remaining"], 0, "{rollback}");
+    assert_boost_name(structured_content(reverted), "Arm boost");
+    assert_eq!(fs::read_to_string(&source).unwrap(), hud);
+
+    check(dir, "hud.fret");
+    let ops = fenced_blocks(SKILL, "json");
+    let [ops] = ops.as_slice() else {
+        panic!("expected the documented CLI patch batch");
+    };
+    fs::write(dir.join("ops.json"), ops).unwrap();
+    let sandbox = fret_json(
+        dir,
+        &[
+            "patch",
+            "hud.fret",
+            "--ops",
+            "ops.json",
+            "--sandbox",
+            "--format",
+            "json",
+        ],
+    );
+    let baseline = assert_sandbox(&sandbox);
+    assert_eq!(baseline, mcp_baseline);
+    assert_eq!(fs::read_to_string(&source).unwrap(), hud);
+
+    let committed = fret_json(
+        dir,
+        &[
+            "patch",
+            "hud.fret",
+            "--ops",
+            "ops.json",
+            "--commit",
+            "--baseline",
+            baseline,
+            "--writable",
+            "hud.fret",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(committed["status"], "committed", "{committed}");
+    let expected = hud.replacen("state selected #false", "state selected #true", 1);
+    assert_ne!(hud, expected, "the HUD must declare the authored default");
+    assert_eq!(fs::read_to_string(&source).unwrap(), expected);
+    check(dir, "hud.fret");
+    assert_boost_name(&preview(dir, "hud.fret"), "Boost armed");
+}

@@ -1,0 +1,268 @@
+use std::{
+    error::Error,
+    io,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+use fret_base::{BaseRuntime, WriteOutcome};
+use fret_core::{
+    EditMode, EditPhase, InputEvent, InputResponse, UiAction, UiTree, UiValue,
+    text::TextLayoutCache,
+};
+use fret_data::{
+    BlueprintError, DataStore, PathKey,
+    asset::{AssetUri, LoadOutcome, load_blueprint},
+    patch::MountedBlueprint,
+};
+use fret_host::{
+    ClipboardService, HostApp, HostBackend, HostCommand, HostConfig, HostSession, SurfaceId,
+    UiSurfaceRuntime,
+    hot_reload::{FsAssetProvider, LiveBlueprint},
+    session::{HostEvent, HostedSurface},
+};
+use winit::event_loop::EventLoopProxy;
+
+struct SettingsApp {
+    mount: MountedBlueprint,
+    show_details: PathKey<bool>,
+    assets: FsAssetProvider,
+    live: LiveBlueprint,
+    proxy: Arc<OnceLock<EventLoopProxy<HostEvent>>>,
+}
+
+impl SettingsApp {
+    fn load(ui_dir: &Path) -> Result<(Self, HostedSurface), Box<dyn Error>> {
+        let proxy = Arc::<OnceLock<EventLoopProxy<HostEvent>>>::default();
+        let redraw = Arc::clone(&proxy);
+        let mut assets = FsAssetProvider::with_wakeup(ui_dir, move || {
+            if let Some(proxy) = redraw.get() {
+                let _ = proxy.send_event(HostEvent::Commands(vec![HostCommand::Redraw(
+                    SurfaceId::ROOT,
+                )]));
+            }
+        })?;
+        let uri = AssetUri::new("settings.fret")?;
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri)? else {
+            return Err(io::Error::other("settings.fret is not ready").into());
+        };
+        let live = LiveBlueprint::new(uri, &blueprint);
+
+        let (mount, show_details, surface) = mount_settings(blueprint)?;
+        let app = Self {
+            mount,
+            show_details,
+            assets,
+            live,
+            proxy,
+        };
+        Ok((app, surface))
+    }
+}
+
+impl HostApp for SettingsApp {
+    fn ready(&mut self, proxy: EventLoopProxy<HostEvent>) {
+        let _ = self.proxy.set(proxy);
+    }
+
+    fn frame_mounts(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+        std::iter::once(&mut self.mount)
+    }
+
+    fn flush_surface_mounts(
+        &mut self,
+        _id: SurfaceId,
+        runtime: &mut UiSurfaceRuntime<'_>,
+    ) -> Result<(), BlueprintError> {
+        let changes = self.assets.poll_changes();
+        for error in changes.errors {
+            eprintln!("Asset watcher error: {error}");
+        }
+        if changes.changed.iter().any(|uri| self.live.watches(uri)) {
+            let root = self.mount.root();
+            // Failed saves leave the current mount live and display a diagnostic banner.
+            if let Err(error) = self.live.reload(
+                &mut self.assets,
+                runtime.frame.tree,
+                root,
+                runtime.frame.store,
+                &mut self.mount,
+            ) {
+                eprintln!("Reload error: {error}");
+            }
+            self.assets.retain_active(self.live.watched_uris());
+        }
+        runtime.flush([&mut self.mount])
+    }
+
+    fn on_actions(
+        &mut self,
+        _id: SurfaceId,
+        ui: &mut HostedSurface,
+        _event: Option<&InputEvent>,
+        _response: &mut InputResponse,
+        _clipboard: &mut ClipboardService,
+        _text: &mut TextLayoutCache,
+    ) -> Vec<HostCommand> {
+        apply_settings_actions(self.show_details, ui);
+        Vec::new()
+    }
+}
+
+fn mount_settings(
+    blueprint: fret_data::UiBlueprint,
+) -> Result<(MountedBlueprint, PathKey<bool>, HostedSurface), BlueprintError> {
+    let mut store = DataStore::new();
+    let show_details = store.key::<bool>("settings.show_details");
+    let _ = store.set_typed(show_details, false);
+    let mut tree = UiTree::new();
+    let mut controls = BaseRuntime::default();
+    let mount = controls.mount(
+        &mut tree,
+        &mut store,
+        blueprint,
+        "Settings",
+        Default::default(),
+    )?;
+    let surface = HostedSurface::new(tree, store, controls, mount.root());
+    Ok((mount, show_details, surface))
+}
+
+fn apply_settings_actions(show_details: PathKey<bool>, ui: &mut HostedSurface) {
+    for action in ui.store.drain_actions(&mut ui.tree) {
+        let UiAction::SetPath {
+            path,
+            mode: EditMode::Absolute(UiValue::Bool(value)),
+            phase: EditPhase::Commit,
+            channel: None,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        if path != show_details.id() {
+            continue;
+        }
+        let Some(key) = ui.controls.edit_key_for_action(&action) else {
+            continue;
+        };
+        let _ = ui.store.set_typed(show_details, value);
+        if let Some(revision) = ui.store.revision(path) {
+            ui.controls.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: UiValue::Bool(value),
+                    revision,
+                },
+            );
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let (app, surface) = SettingsApp::load(Path::new("ui"))?;
+    let mut config = HostConfig::new("Fret Settings", 420, 260);
+    config.min_size = Some([320, 200]);
+    config.backend = if cfg!(feature = "backend-cpu") {
+        HostBackend::Cpu
+    } else {
+        HostBackend::Wgpu
+    };
+    HostSession::new(config, surface).run(app)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use fret_core::{KeyCode, KeyStroke, NodeKind, layout::ViewportMetrics};
+    use fret_data::{
+        asset::{AssetBytes, MemoryAssetProvider},
+        frame::SurfaceFrameInput,
+    };
+
+    use super::*;
+
+    #[test]
+    fn the_switch_writes_back_and_a_file_save_updates_the_same_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.fret");
+        let source = include_str!("../ui/settings.fret");
+        fs::write(&path, source).unwrap();
+        // Feed the saved file through the asset provider without starting an OS watcher.
+        let mut assets = MemoryAssetProvider::default();
+        let uri = AssetUri::new("settings.fret").unwrap();
+        assets
+            .insert(
+                uri.as_str(),
+                AssetBytes::Shared(fs::read(&path).unwrap().into()),
+            )
+            .unwrap();
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
+            panic!("settings is pending");
+        };
+        let mut live = LiveBlueprint::new(uri.clone(), &blueprint);
+        let (mut mount, show_details, mut ui) = mount_settings(blueprint).unwrap();
+        let mut text = TextLayoutCache::with_bundled_fonts();
+        let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([420.0, 260.0]), 1.0, 0.0);
+        ui.step(input, &mut text, [&mut mount]).unwrap();
+        let toggle = ui.tree.find_by_key(ui.root, "details-toggle").unwrap();
+        let heading = ui.tree.find_by_key(ui.root, "settings-heading").unwrap();
+        let status = ui.tree.find_by_key(ui.root, "details-status").unwrap();
+        assert!(ui.tree.set_focus_in(ui.root, toggle));
+        let event = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+            repeat: false,
+        };
+        let response = ui.controls.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            event,
+            Default::default(),
+        );
+        assert!(response.consumed);
+        assert_eq!(ui.store.get_typed(show_details), Some(false));
+        apply_settings_actions(show_details, &mut ui);
+        assert_eq!(ui.store.get_typed(show_details), Some(true));
+        ui.step(input, &mut text, [&mut mount]).unwrap();
+        assert_eq!(
+            ui.tree.kind(status),
+            Some(&NodeKind::Text("Connection: online".into()))
+        );
+
+        fs::write(
+            &path,
+            source.replace("\"Settings\"", "\"Network settings\""),
+        )
+        .unwrap();
+        assets
+            .insert(
+                uri.as_str(),
+                AssetBytes::Shared(fs::read(&path).unwrap().into()),
+            )
+            .unwrap();
+        live.reload(
+            &mut assets,
+            &mut ui.tree,
+            mount.root(),
+            &mut ui.store,
+            &mut mount,
+        )
+        .unwrap();
+        ui.step(input, &mut text, [&mut mount]).unwrap();
+        assert_eq!(
+            ui.tree.kind(heading),
+            Some(&NodeKind::Text("Network settings".into()))
+        );
+        assert_eq!(ui.tree.focused(), Some(toggle));
+        assert_eq!(ui.store.get_typed(show_details), Some(true));
+        assert_eq!(
+            ui.tree.kind(status),
+            Some(&NodeKind::Text("Connection: online".into()))
+        );
+    }
+}

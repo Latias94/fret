@@ -1,0 +1,29 @@
+import "cabinet.fret" as=skin
+
+template BandSelector {
+    consume "cabinet.band" as=band
+
+    select id=band-picker bind:value="{band}" width=164 flex-direction=column {
+        slot dial id=dial-slot merge-props=#true part=trigger height=32 {
+            text "Band" aria-label="Receiver band"
+        }
+        box id=band-options part=content width=164 flex-direction=column {
+            text "Longwave" id=longwave part=option item-key=longwave height=26
+            text "Shortwave" id=shortwave part=option item-key=shortwave height=26
+        }
+    }
+}
+
+template Main {
+    use skin::RecordCabinet caption="Recorded signals" {
+        slot instruments {
+            use BandSelector {
+                slot dial {
+                    text "Tune" id=frequency-dial aria-label="Receiver band"
+                }
+            }
+            data_table id=ledger row-height=26 width=220 height=72 \
+                labelled-by="{label_ref}" described-by="{hint_ref}"
+        }
+    }
+}

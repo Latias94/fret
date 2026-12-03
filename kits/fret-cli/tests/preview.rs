@@ -1,0 +1,381 @@
+use std::{fs, io::Cursor, path::Path, process::Command};
+
+use serde_json::{Value, json};
+
+fn preview(args: &[&str], success: bool) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview"))
+        .args(["preview", "--format=json"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.success(),
+        success,
+        "{args:?}\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn phase<'a>(report: &'a Value, name: &str) -> &'a str {
+    report["phases"][name].as_str().unwrap()
+}
+
+#[test]
+fn official_app_form_renders_reproducibly_at_the_requested_dpi() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = temp.path().join("mock.json");
+    fs::write(&mock, r#"{"settings":{"profile":"Ada"}}"#).unwrap();
+    let png = temp.path().join("settings.png");
+    let args = [
+        "--check",
+        "settings.fret",
+        "--builtin",
+        "--theme",
+        "light",
+        "--size",
+        "240x160",
+        "--scale",
+        "1.5",
+        "--data",
+        mock.to_str().unwrap(),
+        "--output",
+        png.to_str().unwrap(),
+    ];
+    let report = preview(&args, true);
+    for name in ["static", "mount", "layout", "semantics", "pixels"] {
+        assert_eq!(phase(&report, name), "passed", "{report}");
+    }
+    let semantics = report["semantics"].as_object().unwrap();
+    let input = semantics
+        .values()
+        .find(|node| node["role"] == "TextInput")
+        .unwrap();
+    assert_eq!(input["value"], "Ada");
+    assert_eq!(input["labelled_by"].as_array().unwrap().len(), 1);
+    assert!(input["described_by"].as_array().unwrap().is_empty());
+    let label = &semantics[input["labelled_by"][0].as_str().unwrap()];
+    assert_eq!(label["name"], "Profile name");
+    assert!(
+        semantics
+            .values()
+            .any(|node| node["name"] == "Save settings")
+    );
+
+    let first_png = fs::read(&png).unwrap();
+    let mut reader = png::Decoder::new(Cursor::new(&first_png))
+        .read_info()
+        .unwrap();
+    assert_eq!(reader.info().size(), (360, 240));
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    let (pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(pixels.iter().any(|pixel| pixel != &pixels[0]));
+    assert_eq!(preview(&args, true), report);
+    assert_eq!(fs::read(png).unwrap(), first_png);
+}
+
+#[test]
+fn studio_panel_renders_all_three_palettes() {
+    let temp = tempfile::tempdir().unwrap();
+    let png = temp.path().join("studio.png");
+    let mut images = Vec::new();
+    for theme in ["light", "dark", "high-contrast"] {
+        let report = preview(
+            &[
+                "--check",
+                "studio.fret",
+                "--builtin",
+                "--size=240x96",
+                "--theme",
+                theme,
+                "--out",
+                png.to_str().unwrap(),
+            ],
+            true,
+        );
+        assert_eq!(phase(&report, "pixels"), "passed", "{report}");
+        assert!(
+            report["semantics"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|node| { node["role"] == "Status" && node["name"] == "Scene ready" })
+        );
+        let image = fs::read(&png).unwrap();
+        assert!(!images.contains(&image), "{theme} must affect the pixels");
+        images.push(image);
+    }
+}
+
+#[test]
+fn coverage_names_host_dependencies_and_counts_skipped_cpu_draws() {
+    let report = preview(&["--check", "coverage.fret", "--size=128x100"], true);
+    assert_eq!(phase(&report, "static"), "passed", "{report}");
+    assert_eq!(phase(&report, "mount"), "passed", "{report}");
+    assert_eq!(phase(&report, "layout"), "limited", "{report}");
+    assert_eq!(phase(&report, "semantics"), "limited", "{report}");
+    assert_eq!(phase(&report, "pixels"), "limited", "{report}");
+    let coverage = report["coverage"].as_array().unwrap();
+    for (kind, resource) in [
+        ("render_slot", "8"),
+        ("material", "43"),
+        ("texture", "poster.png"),
+        ("controller", "data_table"),
+        ("host_slot", "extension"),
+    ] {
+        assert!(
+            coverage.iter().any(|limit| {
+                limit["kind"] == kind
+                    && limit["resource"] == resource
+                    && limit["node"]["rect"].is_object()
+            }),
+            "{kind}: {report}"
+        );
+    }
+    for field in [
+        "unsupported_slots",
+        "unsupported_materials",
+        "unsupported_transforms",
+    ] {
+        assert_eq!(report["cpu"][field], 1, "{field}: {report}");
+    }
+}
+
+#[test]
+fn reports_exact_geometry_and_accessibility_failures_with_rtl_and_pseudo_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("anomalies.fret");
+    fs::write(
+        &source,
+        r##"
+        action "activate"
+        template Main {
+            box id=panel width=100 height=50 flex-direction=column align-items=start {
+                box width=20 height=10 clip-children=#true {
+                    box id=overflow width=30 height=10 flex-shrink=0 bg="#000000"
+                }
+                button id=unnamed width=40 height=10 on-click="activate"
+                text id=translated value=(t)"Ready" width=100 height=30
+            }
+        }
+        "##,
+    )
+    .unwrap();
+    let report = preview(
+        &[
+            "--check",
+            source.to_str().unwrap(),
+            "--size",
+            "100x50",
+            "--rtl",
+            "--pseudo-l10n",
+        ],
+        false,
+    );
+    assert_eq!(report["fixture"]["locale"], "ar-XB");
+    assert_eq!(phase(&report, "static"), "passed", "{report}");
+    assert_eq!(phase(&report, "layout"), "failed", "{report}");
+    assert_eq!(phase(&report, "semantics"), "failed", "{report}");
+    let issues = report["issues"].as_array().unwrap();
+    let issue = |kind: &str| issues.iter().find(|issue| issue["kind"] == kind).unwrap();
+    assert_eq!(issue("clipped_child")["node"]["key"], "overflow");
+    assert_eq!(
+        issue("clipped_child")["node"]["rect"],
+        json!({"x":70.0,"y":0.0,"width":30.0,"height":10.0})
+    );
+    assert_eq!(issue("missing_accessible_name")["node"]["key"], "unnamed");
+    assert_eq!(issue("missing_accessible_name")["node"]["rect"]["x"], 60.0);
+    assert!(
+        report["semantics"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|node| {
+                node["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("[\u{202e}Ŕéåðý"))
+            }),
+        "{report}"
+    );
+}
+
+#[test]
+fn missing_data_limits_only_the_accessible_names_that_use_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("names.fret");
+    let authored = r#"
+extern "host.caption" string
+computed caption "host.caption"
+template Main {
+    box flex-direction=column {
+        button id=bound-label width=100 height=24 aria-label="{host.caption}"
+        button id=bound-text width=100 height=24 {
+            text width=100 height=24 value="{caption}"
+        }
+    }
+}
+"#;
+    fs::write(&source, authored).unwrap();
+    let args = ["--check", source.to_str().unwrap(), "--size=128x100"];
+    let report = preview(&args, true);
+    assert_eq!(phase(&report, "semantics"), "limited", "{report}");
+    let coverage = report["coverage"].as_array().unwrap();
+    for key in ["bound-label", "bound-text"] {
+        assert!(
+            coverage.iter().any(|limit| {
+                limit["kind"] == "missing_accessible_name"
+                    && limit["resource"] == "host.caption"
+                    && limit["node"]["key"] == key
+            }),
+            "{report}"
+        );
+    }
+
+    let independent = authored.replace(
+        "        button id=bound-label",
+        "        button id=static width=100 height=24\n        button id=bound-label",
+    );
+    fs::write(&source, independent).unwrap();
+    let report = preview(&args, false);
+    assert_eq!(phase(&report, "semantics"), "failed", "{report}");
+    let missing: Vec<_> = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|issue| issue["kind"] == "missing_accessible_name")
+        .map(|issue| issue["node"]["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(missing, ["static"], "{report}");
+
+    fs::write(&source, authored).unwrap();
+    let mock = temp.path().join("mock.json");
+    fs::write(&mock, r#"{"host":{"caption":""}}"#).unwrap();
+    let report = preview(
+        &[args.as_slice(), &["--data", mock.to_str().unwrap()]].concat(),
+        false,
+    );
+    assert_eq!(phase(&report, "semantics"), "failed", "{report}");
+    assert_eq!(
+        report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["kind"] == "missing_accessible_name")
+            .count(),
+        2,
+        "{report}"
+    );
+}
+
+#[test]
+fn static_errors_block_mount_and_leave_pixel_coverage_unverified() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bad.fret");
+    fs::write(&source, "template Main { box width=16px; }\n").unwrap();
+    let png = temp.path().join("bad.png");
+    let report = preview(
+        &[
+            "--check",
+            source.to_str().unwrap(),
+            "-o",
+            png.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(phase(&report, "static"), "failed");
+    for name in ["mount", "layout", "semantics", "pixels"] {
+        assert_eq!(phase(&report, name), "limited");
+    }
+    assert!(!report["diagnostics"].as_array().unwrap().is_empty());
+    assert!(!png.exists());
+}
+
+#[test]
+fn human_format_reports_coverage_and_cpu_skip_counts() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview/coverage.fret");
+    let output = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .args([
+            "preview", "--check", "--format", "human", "--size", "128x100",
+        ])
+        .arg(fixture)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("pixels limited"), "{report}");
+    assert!(
+        report.contains("coverage render_slot \"8\" key=\"arena\""),
+        "{report}"
+    );
+    assert!(report.contains("cpu unsupported_transforms=1"), "{report}");
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn default_build_reports_that_gpu_preview_is_unavailable() {
+    let report = preview(
+        &[
+            "--check",
+            "coverage.fret",
+            "--size=128x100",
+            "--backend=gpu",
+        ],
+        false,
+    );
+    assert_eq!(phase(&report, "mount"), "passed", "{report}");
+    assert_eq!(phase(&report, "pixels"), "failed", "{report}");
+    assert!(report["issues"].as_array().unwrap().iter().any(|issue| {
+        issue["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("gpu feature"))
+    }));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn phantom_renders_offscreen_around_the_unavailable_host_render_slot() {
+    let phantom = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/phantom_hud.fret");
+    let temp = tempfile::tempdir().unwrap();
+    let png = temp.path().join("phantom.png");
+    // The fixture's title can exceed its layout box with the bundled font.
+    let report = preview(
+        &[
+            phantom.to_str().unwrap(),
+            "--backend",
+            "gpu",
+            "--size",
+            "1280x720",
+            "-o",
+            png.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(phase(&report, "static"), "passed", "{report}");
+    assert_eq!(phase(&report, "mount"), "passed", "{report}");
+    assert_eq!(phase(&report, "pixels"), "limited", "{report}");
+    assert!(report["coverage"].as_array().unwrap().iter().any(|limit| {
+        limit["kind"] == "render_slot"
+            && limit["resource"] == "8"
+            && limit["node"]["key"] == "arena"
+    }));
+    let mut reader = png::Decoder::new(Cursor::new(fs::read(png).unwrap()))
+        .read_info()
+        .unwrap();
+    assert_eq!(reader.info().size(), (1280, 720));
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    let (pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(pixels.iter().any(|pixel| pixel[3] > 0));
+}

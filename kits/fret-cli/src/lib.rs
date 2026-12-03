@@ -1,6 +1,5 @@
 #![doc = include_str!("../README.md")]
-
-mod project_schema;
+#![forbid(unsafe_code)]
 
 pub mod dtcg;
-pub use project_schema::ProjectSchema;
+pub use fret_tooling::ProjectSchema;

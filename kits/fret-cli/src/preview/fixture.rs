@@ -1,0 +1,371 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+use fret_core::{
+    UiTree,
+    layout::{Direction, Length, ViewportMetrics},
+    text::{Blob, TextLayoutCache},
+};
+use fret_data::{
+    BlueprintError, ColorScheme, DataStore, PathOrigin, PropExpr, SurfaceEnvironment, UiBlueprint,
+    UiValue,
+    blueprint::BlueprintManifest,
+    i18n::{L10nRequest, Localizer, PseudoLocalizer},
+    patch::MountedBlueprint,
+};
+use fret_render::{Color, TextureId};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{CliResult, PreviewOptions, PreviewReport, PreviewTheme, RUNTIME_PHASES};
+
+#[derive(Debug, Serialize)]
+pub(super) struct Fixture {
+    logical_size: [u32; 2],
+    pub(super) pixel_size: [u32; 2],
+    pub(super) scale: f32,
+    theme: PreviewTheme,
+    font: &'static str,
+    locale: &'static str,
+    rtl: bool,
+    pseudo_l10n: bool,
+    pub(super) frames: u32,
+    step_ms: u32,
+}
+
+impl Fixture {
+    pub(super) fn new(options: &PreviewOptions) -> CliResult<Self> {
+        if !options.scale.is_finite() || options.scale <= 0.0 || options.size.contains(&0) {
+            return Err("preview size and scale must be finite and positive".into());
+        }
+        let pixels = options
+            .size
+            .map(|size| (f64::from(size) * f64::from(options.scale)).round());
+        // Bound the raster target and the larger working image used for compositing.
+        if !pixels.into_iter().all(|n| (1.0..=8192.0).contains(&n))
+            || pixels[0] * pixels[1] > 16_777_216.0
+        {
+            return Err(
+                "preview requires 1–8192 physical pixels per side and at most 16 Mi pixels".into(),
+            );
+        }
+        let locale = match (options.rtl, options.pseudo_l10n) {
+            (false, false) => "en-US",
+            (true, false) => "ar",
+            (false, true) => "en-XA",
+            (true, true) => "ar-XB",
+        };
+        Ok(Self {
+            logical_size: options.size,
+            pixel_size: pixels.map(|n| n as u32),
+            scale: options.scale,
+            theme: options.theme,
+            font: "Noto Sans",
+            locale,
+            rtl: options.rtl,
+            pseudo_l10n: options.pseudo_l10n,
+            // The follow-up frames also flush bindings that sample the preceding layout.
+            frames: 3,
+            step_ms: 16,
+        })
+    }
+
+    pub(super) fn step_seconds(&self) -> f32 {
+        self.step_ms as f32 / 1000.0
+    }
+
+    pub(super) fn environment(&self, viewport: ViewportMetrics) -> SurfaceEnvironment {
+        let mut env = SurfaceEnvironment::new(viewport, self.scale, self.scale);
+        env.color_scheme = Some(match self.theme {
+            PreviewTheme::Light => ColorScheme::Light,
+            PreviewTheme::Dark | PreviewTheme::HighContrast => ColorScheme::Dark,
+        });
+        env.high_contrast = matches!(self.theme, PreviewTheme::HighContrast);
+        env
+    }
+
+    pub(super) fn apply_named_themes(
+        &self,
+        blueprint: &UiBlueprint,
+        mounted: &mut MountedBlueprint,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), BlueprintError> {
+        let is_contrast = |node: &fret_data::BlueprintNode| {
+            node.prop("high-contrast")
+                .is_some_and(|prop| matches!(prop.value, PropExpr::Literal(UiValue::Bool(true))))
+        };
+        let themes = || {
+            blueprint
+                .declarations("theme")
+                .filter(|node| node.span.file_id == 0)
+        };
+        let palette = match self.theme {
+            PreviewTheme::Light => "light",
+            PreviewTheme::Dark | PreviewTheme::HighContrast => "dark",
+        };
+        let has_system_palette = themes()
+            .any(|node| node.prop("color-scheme").and_then(|prop| prop.as_str()) == Some(palette));
+        let named_palette = !has_system_palette
+            && themes().any(|node| {
+                node.arg(0).and_then(|arg| arg.as_str()) == Some(palette)
+                    && node.prop("color-scheme").is_none()
+                    && !is_contrast(node)
+            });
+        let mut overrides = Vec::new();
+        if named_palette {
+            overrides.push(palette.into());
+        }
+        if matches!(self.theme, PreviewTheme::HighContrast) {
+            let system = themes().find(|node| is_contrast(node));
+            let named = themes().find(|node| {
+                node.arg(0).and_then(|arg| arg.as_str()) == Some("high-contrast")
+                    && node.prop("color-scheme").is_none()
+            });
+            // A manually selected palette must still be below the contrast overrides.
+            if let Some(contrast) = system
+                .filter(|_| named_palette)
+                .or_else(|| if system.is_none() { named } else { None })
+                .and_then(|node| node.arg(0)?.as_str())
+            {
+                overrides.push(contrast.into());
+            }
+        }
+        if !overrides.is_empty() {
+            mounted.set_themes(tree, store, overrides)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_locale(&self, tree: &mut UiTree, store: &mut DataStore) -> Localizations {
+        let direction = if self.rtl {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        };
+        tree.set_root_language(direction, Some(self.locale.into()));
+        let lookups = Localizations::default();
+        let localizer = FixtureLocalizer {
+            locale: self.locale,
+            direction,
+            pseudo: self.pseudo_l10n,
+            lookups: Arc::clone(&lookups),
+        };
+        let localizer: Box<dyn Localizer> = if self.pseudo_l10n {
+            Box::new(PseudoLocalizer::new(localizer, direction))
+        } else {
+            Box::new(localizer)
+        };
+        store.set_localizer(Some(localizer));
+        lookups
+    }
+}
+
+pub(super) fn text_cache() -> TextLayoutCache {
+    let mut text = TextLayoutCache::new();
+    text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
+    text
+}
+
+pub(super) type Localizations = Arc<Mutex<BTreeSet<String>>>;
+
+struct FixtureLocalizer {
+    locale: &'static str,
+    direction: Direction,
+    pseudo: bool,
+    lookups: Localizations,
+}
+
+impl Localizer for FixtureLocalizer {
+    fn revision(&self) -> u64 {
+        0
+    }
+
+    fn locale(&self) -> &str {
+        self.locale
+    }
+
+    fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    fn format(&self, request: &L10nRequest<'_>, out: &mut String) -> bool {
+        let mut name = String::new();
+        if let Some(domain) = request.domain {
+            name.push_str(domain);
+            name.push_str("::");
+        }
+        name.push_str(request.key);
+        if let Some(attr) = request.attr {
+            name.push('.');
+            name.push_str(attr);
+        }
+        self.lookups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name);
+        if self.pseudo {
+            // A message key supplies representative text when the host catalog is absent.
+            out.push_str(request.key);
+            for (_, arg) in request.args() {
+                if let Some(value) = arg.as_str() {
+                    out.push(' ');
+                    out.push_str(value);
+                }
+            }
+        }
+        self.pseudo
+    }
+}
+
+pub(super) fn install_data(
+    store: &mut DataStore,
+    blueprint: &UiBlueprint,
+    manifest: &BlueprintManifest,
+    data: Option<&Value>,
+) -> CliResult<BTreeSet<String>> {
+    let Some(data) = data else {
+        return Ok(BTreeSet::new());
+    };
+    let values = data
+        .as_object()
+        .ok_or("preview mock data must be a JSON object")?;
+    let types: BTreeMap<_, _> = blueprint
+        .declarations("extern")
+        .filter_map(|node| Some((node.arg(0)?.as_str()?, node.arg(1)?.as_str()?)))
+        .collect();
+    let mut paths: BTreeMap<_, _> = values
+        .iter()
+        .map(|(path, value)| (path.as_str(), value))
+        .collect();
+    let used_paths = manifest.read_paths.iter().chain(&manifest.write_paths);
+    for path in used_paths.filter(|path| !path.instance_local && host_path(&path.name)) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = paths.entry(path.name.as_str())
+            && let Some(value) = path
+                .name
+                .split('.')
+                .try_fold(data, |value, part| value.get(part))
+        {
+            entry.insert(value);
+        }
+    }
+
+    let mut supplied = BTreeSet::new();
+    for (path, value) in paths {
+        if !host_path(path) {
+            return Err(format!("preview data key {path:?} must name a host path").into());
+        }
+        let value = mock_value(value, types.get(path).copied())
+            .map_err(|error| format!("preview data {path:?}: {error}"))?;
+        let id = store.path(path);
+        let _ = store.set(id, value);
+        supplied.insert(path.to_owned());
+    }
+    Ok(supplied)
+}
+
+fn host_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('$') && path != "ui.input.device"
+}
+
+fn mock_value(value: &Value, kind: Option<&str>) -> CliResult<UiValue> {
+    let number = |value: &Value| value.as_f64().filter(|value| value.is_finite());
+    let scalar = |value: &Value| {
+        number(value)
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite())
+    };
+    let vector = |size| {
+        let parts = value.as_array().filter(|parts| parts.len() == size)?;
+        parts.iter().map(scalar).collect::<Option<Vec<_>>>()
+    };
+    let typed = match kind {
+        Some("float" | "f32" | "f64") => number(value).map(UiValue::F64),
+        Some("vec2") => vector(2)
+            .and_then(|parts| parts.try_into().ok())
+            .map(UiValue::Vec2),
+        Some("vec3") => vector(3)
+            .and_then(|parts| parts.try_into().ok())
+            .map(UiValue::Vec3),
+        Some("vec4") => vector(4)
+            .and_then(|parts| parts.try_into().ok())
+            .map(UiValue::Vec4),
+        Some("color") => value.as_str().and_then(Color::from_hex).map(UiValue::Color),
+        Some("length") => scalar(value).map(|value| UiValue::Length(Length::Px(value))),
+        Some("texture") => value
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .map(|id| UiValue::Texture(TextureId(id))),
+        _ => None,
+    };
+    if let Some(value) = typed {
+        return Ok(value);
+    }
+    Ok(match value {
+        Value::Null => UiValue::Null,
+        Value::Bool(value) => UiValue::Bool(*value),
+        Value::String(value) => UiValue::Str(value.as_str().into()),
+        Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                UiValue::I64(value)
+            } else {
+                UiValue::F64(
+                    value
+                        .as_f64()
+                        .filter(|value| value.is_finite())
+                        .ok_or("number is outside the finite f64 range")?,
+                )
+            }
+        }
+        Value::Array(values) => UiValue::List(
+            values
+                .iter()
+                .map(|value| mock_value(value, None))
+                .collect::<CliResult<Vec<_>>>()?
+                .into(),
+        ),
+        Value::Object(fields) => UiValue::Object(Arc::new(
+            fields
+                .iter()
+                .map(|(key, value)| Ok((key.as_str().into(), mock_value(value, None)?)))
+                .collect::<CliResult<_>>()?,
+        )),
+    })
+}
+
+pub(super) fn missing_host_data<'a>(
+    manifest: &'a BlueprintManifest,
+    store: &DataStore,
+    mock: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    manifest
+        .read_paths
+        .iter()
+        .filter_map(|path| {
+            let name = path.name.as_str();
+            (!path.instance_local
+                && host_path(name)
+                && !mock.contains(name)
+                && store.find_path(name).and_then(|id| store.origin(id)) == Some(PathOrigin::Host))
+            .then_some(name)
+        })
+        .collect()
+}
+
+pub(super) fn report_limits(
+    report: &mut PreviewReport,
+    missing: &BTreeSet<&str>,
+    localizations: &Localizations,
+) {
+    for &name in missing {
+        report.limit(RUNTIME_PHASES, "host_data", name, None);
+    }
+    let lookups = localizations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for lookup in lookups.iter() {
+        report.limit(RUNTIME_PHASES, "localization_catalog", lookup, None);
+    }
+}

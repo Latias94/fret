@@ -1,0 +1,476 @@
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+
+const ENTRY: &str = "// pinned\nimport \"skin.fret\"\nstate name \"Old\" // keep\ntemplate Entry { use Screen name=\"{name}\"; }\n";
+const SKIN: &str = "// keep skin\nexport template Screen { param name: string; text id=title value=\"{name}\" aria-label=\"{name}\"; }\n";
+
+fn project(root: &Path) {
+    fs::write(root.join("entry.fret"), ENTRY).unwrap();
+    fs::write(root.join("skin.fret"), SKIN).unwrap();
+}
+
+fn command(root: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn output_json(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn ops(name: &str) -> Value {
+    json!([{"SetLocalState":{"path":"name","value":{"Str":name}}}])
+}
+
+#[test]
+fn patch_pins_import_revisions_and_commits_localized_source_only() {
+    let temp = tempfile::tempdir().unwrap();
+    project(temp.path());
+    let json = serde_json::to_vec(&ops("New")).unwrap();
+    let preview = command(
+        temp.path(),
+        &[
+            "patch",
+            "entry.fret",
+            "--ops",
+            "-",
+            "--sandbox",
+            "--format=json",
+            "--preview-out",
+            "preview.png",
+        ],
+        &json,
+    );
+    let report = output_json(&preview);
+    assert_eq!(report["status"], "sandboxed");
+    assert!(!report["diff"]["semantics"].as_array().unwrap().is_empty());
+    assert!(temp.path().join("preview.png").is_file());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
+        ENTRY
+    );
+    let baseline = report["baseline"].as_str().unwrap();
+    let commit = [
+        "patch",
+        "entry.fret",
+        "--ops",
+        "-",
+        "--commit",
+        "--baseline",
+        baseline,
+        "--writable",
+        "entry.fret",
+        "--format=json",
+    ];
+    fs::write(
+        temp.path().join("skin.fret"),
+        format!("{SKIN}// external change\n"),
+    )
+    .unwrap();
+    let stale = command(temp.path(), &commit, &json);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale patch baseline"));
+    assert_eq!(
+        fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
+        ENTRY
+    );
+    fs::write(temp.path().join("skin.fret"), SKIN).unwrap();
+    fs::create_dir(temp.path().join("unwritable.png")).unwrap();
+    let mut invalid_output = commit.to_vec();
+    invalid_output.extend(["--preview-out", "unwritable.png"]);
+    assert!(
+        !command(temp.path(), &invalid_output, &json)
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
+        ENTRY
+    );
+    assert_eq!(
+        output_json(&command(temp.path(), &commit, &json))["status"],
+        "committed"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
+        ENTRY.replace("\"Old\"", "\"New\"")
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("skin.fret")).unwrap(),
+        SKIN
+    );
+}
+
+#[test]
+fn patch_rejects_remapped_imports_and_keeps_mock_data_out_of_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let entry = root.join("entry.fret");
+    let source = r#"
+import "@demo/skin/index.fret"
+extern greeting string read-only=#true
+state name "Old"
+template Entry { use Screen name="{greeting}, {name}"; }
+"#;
+    fs::write(&entry, source).unwrap();
+    fs::write(root.join("mock.json"), r#"{"greeting":"Fixture"}"#).unwrap();
+    for directory in ["skin-a", "skin-b"] {
+        fs::create_dir(root.join(directory)).unwrap();
+        fs::write(root.join(directory).join("index.fret"), SKIN).unwrap();
+    }
+    let batch = serde_json::to_vec(&ops("New")).unwrap();
+    let common = [
+        "patch",
+        "entry.fret",
+        "--ops",
+        "-",
+        "--format=json",
+        "--data",
+        "mock.json",
+        "--package",
+    ];
+    let preview = [common.as_slice(), &["@demo/skin=skin-a", "--sandbox"]].concat();
+    let report = output_json(&command(root, &preview, &batch));
+    assert!(
+        report["preview"]["semantics"]
+            .to_string()
+            .contains("Fixture, New")
+    );
+    let commit = [
+        "--commit",
+        "--baseline",
+        report["baseline"].as_str().unwrap(),
+        "--writable",
+        entry.to_str().unwrap(),
+    ];
+    let remapped = [common.as_slice(), &["@demo/skin=skin-b"], &commit].concat();
+    let stale = command(root, &remapped, &batch);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale patch baseline"));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), source);
+    let pinned = [common.as_slice(), &["@demo/skin=skin-a"], &commit].concat();
+    assert_eq!(
+        output_json(&command(root, &pinned, &batch))["status"],
+        "committed"
+    );
+    assert_eq!(
+        fs::read_to_string(entry).unwrap(),
+        source.replace("\"Old\"", "\"New\"")
+    );
+}
+
+#[test]
+fn patch_rejects_edits_to_one_disk_file_loaded_under_two_uris() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let entry = r#"
+import "@demo/a/skin.fret" as=a
+import "@demo/b/skin.fret" as=b
+state name "Old"
+template Entry { box { use "a::Screen"; use "b::Screen"; }; }
+"#;
+    let skin = "state caption \"Original\"\nexport template Screen { text value=\"{caption}\"; }\n";
+    fs::create_dir(root.join("skin")).unwrap();
+    fs::write(root.join("skin/skin.fret"), skin).unwrap();
+    fs::write(root.join("entry.fret"), entry).unwrap();
+    let common = [
+        "patch",
+        "entry.fret",
+        "--ops",
+        "-",
+        "--format=json",
+        "--package",
+        "@demo/a=skin",
+        "--package",
+        "@demo/b=skin",
+    ];
+    let sandbox = [common.as_slice(), &["--sandbox"]].concat();
+    let preview = output_json(&command(
+        root,
+        &sandbox,
+        &serde_json::to_vec(&ops("New")).unwrap(),
+    ));
+    assert_eq!(preview["status"], "sandboxed");
+
+    let operation = json!([{"SetLocalState":{"path":"a::caption","value":{"Str":"Changed"}}}]);
+    let batch = serde_json::to_vec(&operation).unwrap();
+    let writable = [common.as_slice(), &["--writable", "skin/skin.fret"]].concat();
+    for mode in [
+        &["--sandbox"][..],
+        &[
+            "--commit",
+            "--baseline",
+            preview["baseline"].as_str().unwrap(),
+        ][..],
+    ] {
+        let output = command(root, &[writable.as_slice(), mode].concat(), &batch);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            error.contains("alias")
+                && error.contains("@demo/a/skin.fret")
+                && error.contains("@demo/b/skin.fret"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("skin/skin.fret")).unwrap(),
+            skin
+        );
+    }
+}
+
+fn tool(id: u64, name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name,"arguments":args}})
+}
+
+fn session(root: &Path, allow_add: bool, messages: &[Value]) -> Vec<Value> {
+    let mut args = vec!["mcp", "--workspace", "."];
+    if allow_add {
+        args.push("--allow-add");
+    }
+    let mut input = String::new();
+    for message in messages {
+        input.push_str(&message.to_string());
+        input.push('\n');
+    }
+    let result = command(root, &args, input.as_bytes());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn mcp_exposes_five_tools_and_rolls_back_sequential_draft_batches() {
+    let temp = tempfile::tempdir().unwrap();
+    project(temp.path());
+    let responses = session(
+        temp.path(),
+        false,
+        &[
+            json!({"jsonrpc":"2.0", "id":"init", "method":"initialize", "params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+            tool(
+                2,
+                "patch_sandbox",
+                json!({"entry":"entry.fret", "ops":ops("First")}),
+            ),
+            tool(
+                3,
+                "patch_sandbox",
+                json!({"entry":"entry.fret", "ops":ops("Second")}),
+            ),
+            tool(4, "preview_check", json!({"entry":"entry.fret"})),
+            tool(
+                5,
+                "patch_sandbox",
+                json!({"entry":"entry.fret", "rollback":true}),
+            ),
+            tool(6, "preview_check", json!({"entry":"entry.fret"})),
+            tool(7, "add", json!({"recipe":"@fret-ui/icons"})),
+        ],
+    );
+    assert_eq!(responses.len(), 8);
+    assert_eq!(responses[0]["id"], "init");
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
+    let names: Vec<_> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["check", "docs", "patch_sandbox", "preview_check", "add"]
+    );
+    for result in &responses[2..7] {
+        assert_eq!(result["result"]["isError"], false, "{result}");
+    }
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["audit"]["depth"],
+        2
+    );
+    let second_preview = &responses[4]["result"]["structuredContent"];
+    assert!(second_preview["semantics"].to_string().contains("Second"));
+    assert_eq!(
+        responses[5]["result"]["structuredContent"]["status"],
+        "rolled_back"
+    );
+    let history = responses[5]["result"]["structuredContent"]["audit_history"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2]["operation"], "rollback");
+    assert_ne!(history[0]["batch_sha256"], history[2]["batch_sha256"]);
+    assert_eq!(history[1]["batch_sha256"], history[2]["batch_sha256"]);
+    let first_preview = &responses[6]["result"]["structuredContent"];
+    assert!(first_preview["semantics"].to_string().contains("First"));
+    assert_eq!(responses[7]["result"]["isError"], true);
+    assert!(!temp.path().join("fret-lock.json").exists());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
+        ENTRY
+    );
+}
+
+#[test]
+fn mcp_rejects_paths_outside_its_workspace_before_reading_or_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    project(temp.path());
+    project(outside.path());
+    let absolute = outside.path().join("entry.fret");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), temp.path().join("escape")).unwrap();
+    let mut calls = vec![
+        tool(1, "check", json!({"path":"sub/../entry.fret"})),
+        tool(2, "docs", json!({"symbol":"select", "entry":absolute})),
+        tool(
+            3,
+            "patch_sandbox",
+            json!({"entry":"entry.fret", "ops":ops("No"), "writable":["../entry.fret"]}),
+        ),
+        tool(
+            4,
+            "add",
+            json!({"recipe":"@fret-ui/icons", "dest":outside.path()}),
+        ),
+    ];
+    if cfg!(unix) {
+        calls.push(tool(
+            5,
+            "preview_check",
+            json!({"entry":"escape/entry.fret"}),
+        ));
+        calls.push(tool(6, "add", json!({"recipe":"demo", "from":"escape"})));
+    }
+    let responses = session(temp.path(), true, &calls);
+    assert_eq!(responses.len(), calls.len());
+    for result in responses {
+        assert_eq!(result["result"]["isError"], true, "{result}");
+    }
+    assert_eq!(
+        fs::read_to_string(outside.path().join("entry.fret")).unwrap(),
+        ENTRY
+    );
+    assert!(!temp.path().join("fret-lock.json").exists());
+}
+
+#[test]
+fn mcp_local_registry_needs_a_directory_strictly_inside_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::write(root.join("catalog.json"), "malformed registry bytes").unwrap();
+    let nested = root.join("local");
+    fs::create_dir(&nested).unwrap();
+    let source = "export template Main { box width=20; }\n";
+    fs::write(nested.join("main.fret"), source).unwrap();
+    fs::write(nested.join("fret-registry.json"), json!({"schema_version": 1, "recipes": [{
+        "id": "@local/demo", "version": "1.0.0", "license": "MIT", "entry": "main.fret",
+        "files": [{"path": "main.fret", "uri": "main.fret", "sha256": fret_tooling::sha256(source.as_bytes())}]
+    }]}).to_string()).unwrap();
+    let call = |id, from: &Path| tool(id, "add", json!({"recipe":"demo", "from": from}));
+    let responses = session(
+        &root,
+        true,
+        &[
+            call(1, Path::new(".")),
+            call(2, Path::new("catalog.json")),
+            call(3, &nested.join("fret-registry.json")),
+        ],
+    );
+    for response in &responses[..2] {
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(
+            response["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("inside"),
+            "{response}"
+        );
+    }
+    assert_eq!(
+        responses[2]["result"]["isError"], false,
+        "{:?}",
+        responses[2]
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ui/local/demo/main.fret")).unwrap(),
+        source
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_rejects_a_replaced_workspace_with_the_same_path() {
+    use std::io::{BufRead as _, BufReader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .args(["mcp", "--workspace"])
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0", "id":1, "method":"initialize"})
+    )
+    .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["serverInfo"]["name"],
+        "fret"
+    );
+
+    fs::rename(&root, temp.path().join("previous")).unwrap();
+    fs::create_dir(&root).unwrap();
+    writeln!(input, "{}", tool(2, "docs", json!({"symbol":"select"}))).unwrap();
+    drop(input);
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert!(child.wait().unwrap().success());
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        response["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("workspace root changed"),
+        "{response}"
+    );
+}

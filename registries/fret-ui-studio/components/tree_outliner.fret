@@ -96,13 +96,15 @@ export template TreeOutlinerRow {
             box flex-shrink=0 align-items=center {
                 box id=indent part=indent flex-shrink=0 pointer-filter=ignore-tree
                 box id=fold class=studio-outliner-fold {
-                    box part=trigger class=studio-outliner-toggle aria-label="Expand or collapse" {
+                    box part=trigger class=studio-outliner-toggle \
+                        aria-label="{t('fret-ui-studio-tree-outliner-toggle', fallback='Expand or collapse')}" {
                         use "icons::Icon" id=chevron path=$icons::icon.chevron-right size=14 color=$text.secondary
                     }
                 }
             }
             text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree
-            text_input id=rename part=input class=studio-outliner-rename aria-label="Object name"
+            text_input id=rename part=input class=studio-outliner-rename \
+                aria-label="{t('fret-ui-studio-tree-outliner-rename', fallback='Object name')}"
         }
     }
 }

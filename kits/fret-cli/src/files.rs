@@ -12,45 +12,70 @@ use fret_ui_assets::BuiltinAssetProvider;
 
 use super::CliResult;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Sources {
     pub root: Option<PathBuf>,
+    pub pinned_root: Option<PinnedDirectory>,
     pub packages: BTreeMap<String, PathBuf>,
     pub builtin: bool,
 }
 
 impl Sources {
     pub fn resolve(&self, input: &Path) -> CliResult<(Files, PathBuf)> {
+        let configured_root = self
+            .pinned_root
+            .as_ref()
+            .map(PinnedDirectory::path)
+            .or(self.root.as_deref());
+        if let Some(root) = &self.pinned_root {
+            root.verify()?;
+        }
         let mut path = input.to_owned();
         if !package_path(input)
             && !input.is_absolute()
-            && let Some(root) = &self.root
+            && let Some(root) = configured_root
         {
             let rooted = root.join(input);
             if rooted.try_exists()? || !input.try_exists()? {
                 path = rooted;
             }
         }
-        let root = match self.root.as_deref() {
-            Some(root) => root,
-            None if package_path(input) => Path::new("."),
-            None if path.is_dir() => &path,
-            None => path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
+        let starting_dir = if package_path(input) {
+            std::path::absolute(".")?
+        } else if path.is_dir() {
+            std::path::absolute(&path)?
+        } else {
+            std::path::absolute(
+                path.parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?
         };
+        let root = configured_root.unwrap_or_else(|| {
+            starting_dir
+                .ancestors()
+                .find(|dir| dir.join(crate::add::DEFAULT_LOCK).is_file())
+                .unwrap_or(&starting_dir)
+        });
+        let root = if let Some(pinned) = &self.pinned_root {
+            DiskRoot::pinned(pinned.clone())
+        } else {
+            DiskRoot::new(root)?
+        };
+        let mut packages: BTreeMap<_, _> = crate::add::package_roots(&root.directory)?
+            .into_iter()
+            .map(|(package, directory)| (package, DiskRoot::pinned(directory)))
+            .collect();
+        for (package, dir) in &self.packages {
+            packages.insert(package.clone(), DiskRoot::new(dir)?);
+        }
         let mut roots = PackageRoots::new();
-        for package in self.packages.keys() {
+        for package in packages.keys() {
             roots.insert(package)?;
         }
-        let packages = self
-            .packages
-            .iter()
-            .map(|(name, dir)| Ok((name.clone(), DiskRoot::new(dir)?)))
-            .collect::<CliResult<_>>()?;
+        root.directory.verify()?;
         let files = Files {
-            root: DiskRoot::new(root)?,
+            root,
             packages,
             roots,
             builtin: self.builtin,
@@ -68,20 +93,27 @@ pub(super) struct Files {
 
 struct DiskRoot {
     logical: PathBuf,
-    canonical: PathBuf,
+    directory: PinnedDirectory,
 }
 
 impl DiskRoot {
     fn new(path: &Path) -> CliResult<Self> {
         Ok(Self {
             logical: std::path::absolute(path)?,
-            canonical: directory(path)?,
+            directory: PinnedDirectory::new(path)?,
         })
+    }
+
+    fn pinned(directory: PinnedDirectory) -> Self {
+        Self {
+            logical: directory.path().to_owned(),
+            directory,
+        }
     }
 
     fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         path.strip_prefix(&self.logical)
-            .or_else(|_| path.strip_prefix(&self.canonical))
+            .or_else(|_| path.strip_prefix(self.directory.path()))
             .ok()
             .filter(|relative| {
                 !relative
@@ -89,6 +121,69 @@ impl DiskRoot {
                     .any(|part| part == Component::ParentDir)
             })
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PinnedDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl PinnedDirectory {
+    pub fn new(path: &Path) -> CliResult<Self> {
+        let path = directory(path)?;
+        #[cfg(unix)]
+        let identity = directory_identity(&path.symlink_metadata()?);
+        let directory = Self {
+            path,
+            #[cfg(unix)]
+            identity,
+        };
+        directory.verify()?;
+        Ok(directory)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn verify(&self) -> io::Result<()> {
+        let matches = || -> io::Result<bool> {
+            Ok(self.path.canonicalize()? == self.path
+                && self.matches(&self.path.symlink_metadata()?))
+        };
+        if matches().unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("pinned directory changed: {}", self.path.display()),
+            ))
+        }
+    }
+
+    pub fn matches(&self, metadata: &Metadata) -> bool {
+        #[cfg(unix)]
+        if self.identity != directory_identity(metadata) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        metadata.is_dir()
+    }
+}
+
+#[cfg(unix)]
+fn directory_identity(metadata: &Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
 }
 
 impl Files {
@@ -131,6 +226,34 @@ impl Files {
         Ok(())
     }
 
+    pub fn root(&self) -> &Path {
+        self.pinned_root().path()
+    }
+
+    pub fn pinned_root(&self) -> &PinnedDirectory {
+        &self.root.directory
+    }
+
+    pub fn disk_path(&self, uri: &AssetUri) -> Option<PathBuf> {
+        let base = match uri.package_id() {
+            Some(package) => self.packages.get(package)?,
+            None if uri.scheme().is_none() => &self.root,
+            None => return None,
+        };
+        Some(base.directory.path().join(uri.rel_path()))
+    }
+
+    pub fn provider(&self) -> CliResult<Box<dyn AssetProvider + '_>> {
+        if self.builtin {
+            Ok(Box::new(CompositeAssetProvider::new(
+                FilesProvider(self),
+                BuiltinAssetProvider::default(),
+            )?))
+        } else {
+            Ok(Box::new(FilesProvider(self)))
+        }
+    }
+
     pub fn into_provider(self) -> CliResult<Box<dyn AssetProvider>> {
         if self.builtin {
             Ok(Box::new(CompositeAssetProvider::new(
@@ -167,7 +290,7 @@ impl Files {
         let canonical = directory(path)?;
         if std::iter::once(&self.root)
             .chain(self.packages.values())
-            .any(|root| canonical.starts_with(&root.canonical))
+            .any(|root| canonical.starts_with(root.directory.path()))
         {
             Ok(canonical)
         } else {
@@ -253,12 +376,35 @@ fn logical_name(path: &Path) -> CliResult<String> {
     Ok(parts.join("/"))
 }
 
+struct FilesProvider<'a>(&'a Files);
+
+impl AssetProvider for FilesProvider<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        self.0.package_roots()
+    }
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        self.0.read(uri)
+    }
+    fn revision(&self, _uri: &str) -> Option<u64> {
+        None
+    }
+}
+
 impl AssetProvider for Files {
     fn package_roots(&self) -> &PackageRoots {
         &self.roots
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {
+        self.read(uri)
+    }
+    fn revision(&self, _uri: &str) -> Option<u64> {
+        None
+    }
+}
+
+impl Files {
+    fn read(&self, uri: &str) -> AssetStatus {
         let resolved = match self.roots.resolve(uri) {
             Ok(resolved) => resolved,
             Err(error) => return AssetStatus::Error(format!("{uri}: {error}").into()),
@@ -274,8 +420,19 @@ impl AssetProvider for Files {
             },
             None => &self.root,
         };
-        let base = &base.canonical;
-        let result = read_source(base, &base.join(resolved.rel_path()));
+        let read = || -> io::Result<Vec<u8>> {
+            self.pinned_root().verify()?;
+            let directory = &base.directory;
+            directory.verify()?;
+            let bytes = read_source(
+                directory.path(),
+                &directory.path().join(resolved.rel_path()),
+            );
+            directory.verify()?;
+            self.pinned_root().verify()?;
+            bytes
+        };
+        let result = read();
         match result {
             Ok(bytes) => AssetStatus::Ready {
                 bytes: AssetBytes::Shared(bytes.into()),
@@ -285,15 +442,11 @@ impl AssetProvider for Files {
             Err(error) => AssetStatus::Error(format!("{uri}: {error}").into()),
         }
     }
-
-    fn revision(&self, _uri: &str) -> Option<u64> {
-        None
-    }
 }
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn read_source(base: &Path, logical: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_source(base: &Path, logical: &Path) -> io::Result<Vec<u8>> {
     let path = logical.canonicalize()?;
     if !path.starts_with(base) {
         return Err(io::Error::new(
