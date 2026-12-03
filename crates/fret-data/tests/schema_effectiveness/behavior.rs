@@ -176,6 +176,35 @@ fn semantics(coverage: &mut Coverage) {
     assert!(private.flags.contains(SemanticsFlags::SECRET), "secret");
     assert_eq!(private.value, None);
     assert!(private.properties.is_none());
+
+    coverage.general(&["aria-hidden"]);
+    let mut scene =
+        Fixture::new("style button { aria-hidden #true; }\ntemplate Main { button id=entry; }");
+    let button = scene.node();
+    let root = scene.root();
+    let hidden = scene.tree.semantic_node(button).unwrap();
+    assert!(hidden.flags.contains(SemanticsFlags::HIDDEN));
+    assert!(!scene.tree.eligibility(button).is_a11y_projected());
+    assert!(!scene.tree.set_focus_in(root, button));
+    fret_data::patch::patch_blueprint(
+        &mut scene.tree,
+        &mut scene.store,
+        &mut scene.mount,
+        parse_blueprint(
+            "style button { aria-hidden #true; }\ntemplate Main { button id=entry aria-hidden=#false; }",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scene.find("entry"), button);
+    assert!(
+        !scene
+            .tree
+            .semantic_flags(button)
+            .contains(SemanticsFlags::HIDDEN)
+    );
+    assert!(scene.tree.eligibility(button).is_a11y_projected());
+    assert!(scene.tree.set_focus_in(root, button));
 }
 
 fn input_state(coverage: &mut Coverage) {

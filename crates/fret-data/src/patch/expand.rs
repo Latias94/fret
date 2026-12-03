@@ -211,14 +211,30 @@ impl CompiledModule {
 
     /// Whether the named template is callable as an entry from the root document.
     pub fn is_entry_template(&self, name: &str) -> bool {
-        let Some(index) = self.templates.get(name).and_then(Template::index) else {
-            return false;
-        };
+        self.entry_template_name(name).is_some()
+    }
+
+    pub(super) fn entry_template_name(&self, name: &str) -> Option<&str> {
+        let (name, template) = self.templates.get_key_value(name)?;
+        let index = template.index()?;
         let node = &self.source.declarations[index];
         let file = node.span.file_id;
-        file == 0
+        (file == 0
             || self.source.dependencies.is_empty()
-            || node.exported && self.visible_from(0, file)
+            || node.exported && self.visible_from(0, file))
+        .then_some(name.as_str())
+    }
+
+    pub(super) fn scoped_entry_template_name(&self, file: u32, reference: &str) -> Option<&str> {
+        if !reference.contains("::") {
+            let qualified = self.source.canonical_name(file, reference);
+            if qualified != reference
+                && let Some(name) = self.entry_template_name(&qualified)
+            {
+                return Some(name);
+            }
+        }
+        self.entry_template_name(reference)
     }
 
     pub(super) fn lower(
@@ -451,12 +467,24 @@ impl CompiledModule {
                             .copied()
                     })
                 };
-                let expr = entry
-                    .compile(|path| {
-                        Ok(PathAccess::resolve(path, known)?
-                            .map_base(|name| self.symbols.intern(name)))
-                    })?
-                    .expect("expression syntax");
+                let expr = if matches!(mode, ExprMode::Code | ExprMode::Target | ExprMode::Text)
+                    && let Some(name) = text
+                        .strip_prefix('{')
+                        .and_then(|text| text.strip_suffix('}'))
+                        .map(str::trim)
+                    && name.starts_with(|ch: char| ch == '_' || ch.is_alphabetic())
+                    && name.contains('-')
+                    && scope.kinds.contains_key(name)
+                {
+                    Expr::Direct(self.symbols.intern(name))
+                } else {
+                    entry
+                        .compile(|path| {
+                            Ok(PathAccess::resolve(path, known)?
+                                .map_base(|name| self.symbols.intern(name)))
+                        })?
+                        .expect("expression syntax")
+                };
                 if self.sandbox.is_some() {
                     self.check_limit(SandboxLimit::ExprOps, expr.op_count(&mut |_| 1), entry.span)?;
                 }
@@ -2394,14 +2422,14 @@ impl Expansion<'_> {
             if (tag, name) == ("render-slot", "id") {
                 validate_render_slot_id(&value, entry.span)?;
             }
+            let declared = spec.and_then(|spec| spec.property(name)).map_or(schema, |prop| prop.kind);
+            if let PropType::Enum(values) = declared && !super::validation::valid_enum_value(name, values, &value) {
+                let detail = value.as_str().map_or_else(String::new, |value| format!(" `{value}`"));
+                return Err(invalid(entry.span, format!("invalid `{name}` value{detail}")).into());
+            }
             let value = match custom_kind {
                 Some(kind) => coerce_kind(value, kind),
                 None => {
-                    if let PropType::Enum(values) = schema
-                        && let Some(value) = value.as_str() && !values.contains(&value)
-                    {
-                        return Err(invalid(entry.span, format!("invalid `{name}` value `{value}`")).into());
-                    }
                     let value = if let Some(kind) = schema_kind.filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
                     else if !matches!(entry.value, Literal(_)) && typed_property(name) { parse_literal(&value).unwrap_or(value) }
                     else { value };

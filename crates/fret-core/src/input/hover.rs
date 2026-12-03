@@ -5,47 +5,57 @@ use crate::{NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction};
 /// Resolves a cursor in the same untransformed, top-left-relative coordinates as [`HitFilter`].
 pub type CursorResolver<'a> = dyn Fn(NodeId, [f32; 2]) -> Option<CursorIcon> + 'a;
 
-impl CursorIcon {
-    pub(crate) fn from_css_name(name: &str) -> Option<Self> {
-        use CursorIcon::*;
-        Some(match name {
-            "default" => Default,
-            "none" => None,
-            "pointer" => Pointer,
-            "text" => Text,
-            "crosshair" => Crosshair,
-            "grab" => Grab,
-            "grabbing" => Grabbing,
-            "ew-resize" => EwResize,
-            "ns-resize" => NsResize,
-            "nesw-resize" => NeswResize,
-            "nwse-resize" => NwseResize,
-            "col-resize" => ColResize,
-            "row-resize" => RowResize,
-            "nw-resize" => NwResize,
-            "ne-resize" => NeResize,
-            "sw-resize" => SwResize,
-            "se-resize" => SeResize,
-            "n-resize" => NResize,
-            "s-resize" => SResize,
-            "e-resize" => EResize,
-            "w-resize" => WResize,
-            "move" => Move,
-            "not-allowed" => NotAllowed,
-            "wait" => Wait,
-            "progress" => Progress,
-            "help" => Help,
-            "cell" => Cell,
-            "alias" => Alias,
-            "copy" => Copy,
-            "no-drop" => NoDrop,
-            "context-menu" => ContextMenu,
-            "all-scroll" => AllScroll,
-            "zoom-in" => ZoomIn,
-            "zoom-out" => ZoomOut,
-            _ => return Option::None,
-        })
-    }
+macro_rules! cursor_names {
+    ($($name:literal => $icon:ident),+ $(,)?) => {
+        impl CursorIcon {
+            /// Cursor names accepted by the authored UI grammar. `auto` clears the override.
+            pub const AUTHORED_NAMES: &'static [&'static str] = &["auto", $($name),+];
+
+            pub(crate) fn from_css_name(name: &str) -> Option<Self> {
+                Some(match name {
+                    $($name => Self::$icon,)+
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
+cursor_names! {
+    "default" => Default,
+    "none" => None,
+    "pointer" => Pointer,
+    "text" => Text,
+    "crosshair" => Crosshair,
+    "grab" => Grab,
+    "grabbing" => Grabbing,
+    "ew-resize" => EwResize,
+    "ns-resize" => NsResize,
+    "nesw-resize" => NeswResize,
+    "nwse-resize" => NwseResize,
+    "col-resize" => ColResize,
+    "row-resize" => RowResize,
+    "nw-resize" => NwResize,
+    "ne-resize" => NeResize,
+    "sw-resize" => SwResize,
+    "se-resize" => SeResize,
+    "n-resize" => NResize,
+    "s-resize" => SResize,
+    "e-resize" => EResize,
+    "w-resize" => WResize,
+    "move" => Move,
+    "not-allowed" => NotAllowed,
+    "wait" => Wait,
+    "progress" => Progress,
+    "help" => Help,
+    "cell" => Cell,
+    "alias" => Alias,
+    "copy" => Copy,
+    "no-drop" => NoDrop,
+    "context-menu" => ContextMenu,
+    "all-scroll" => AllScroll,
+    "zoom-in" => ZoomIn,
+    "zoom-out" => ZoomOut,
 }
 
 impl UiTree {

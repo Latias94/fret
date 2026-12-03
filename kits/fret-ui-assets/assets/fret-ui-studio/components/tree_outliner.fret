@@ -57,6 +57,7 @@ export template "TreeOutliner" {
     param label "Outliner"
     param selection
     param selection_mode "multiple"
+    param row-template "TreeOutlinerRow"
     param view_height 120
     param fill: bool = "{view_height == pct(100) || view_height == '100%'}"
     param drag_kind #null
@@ -76,7 +77,7 @@ export template "TreeOutliner" {
         tree_view id=outline part=outline class=studio-outline-branch labelled-by="#title" \
             height="{fill ? px(0) : view_height}" flex-grow="{fill ? 1 : 0}" min-height=0 \
             row-height=$density.row indentation="{$space.xl + $space.sm}" drag-kind="{drag_kind}" \
-            selection-mode="{selection_mode}" bind:value="{selection}" \
+            selection-mode="{selection_mode}" bind:value="{selection}" row-template="{row-template}" \
             on-select="{on_select}" on-expand="{on_expand}" on-activate="{on_activate}" \
             on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" {
             scroll_view id=rows part=viewport class=studio-outline-scroll height="100%" focusable=#false {

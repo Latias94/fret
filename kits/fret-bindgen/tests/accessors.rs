@@ -78,6 +78,12 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
     assert!(!paths.pos_x_channel.set(&mut store, f32::INFINITY));
     assert_eq!(store.get_typed(paths.pos), Some([-2.0, 3.5, 3.0]));
     assert_eq!(store.get_typed(paths.pos_x), Some(99_i32));
+    let mut writer = paths.writer(&mut store);
+    assert!(writer.set_pos_x_channel(2.0));
+    assert_eq!(writer.get_pos_y(), Some(3.5));
+    assert_eq!(writer.get_pos_x(), Some(99));
+    assert_eq!(writer.get_locked_x(), Some(4.0));
+    assert_eq!(writer.get_pos(), Some([2.0, 3.5, 3.0]));
 
     let handle = Locals::ROW_DRAFT;
     assert_ne!(handle.path(&mounted, first), handle.path(&mounted, second));

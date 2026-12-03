@@ -209,6 +209,39 @@ fn contextual_property_grammar_reports_invalid_forms() {
 }
 
 #[test]
+fn enum_keywords_are_validated_at_the_authoring_boundary() {
+    let scene =
+        Fixture::new("style box { flex-wrap wrap; }\ntemplate Main { box flex-wrap=nowrap; }");
+    assert_eq!(
+        scene.tree.style(scene.node()).unwrap().flex_wrap,
+        fret_core::layout::FlexWrap::NoWrap,
+    );
+
+    for (name, value) in [
+        ("flex-wrap", "no-wrap"),
+        ("align-items", "bottom-left"),
+        ("cursor", "not-a-cursor"),
+        ("role", "tree-item"),
+    ] {
+        for source in [
+            format!("template Main {{ box {name}={value}; }}"),
+            format!("style box {{ {name} {value}; }}\ntemplate Main {{ box; }}"),
+        ] {
+            let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+            let error = module
+                .mount(
+                    &mut UiTree::new(),
+                    &mut DataStore::new(),
+                    "Main",
+                    MountOptions::default(),
+                )
+                .unwrap_err();
+            assert!(error.message.contains(name), "{source}\n{error}");
+        }
+    }
+}
+
+#[test]
 fn builtin_scroll_view_defaults_to_vertical_scroll_without_custom_tags() {
     use fret_core::layout::Overflow;
     let compiled = parse_blueprint(

@@ -6,7 +6,8 @@ use fret_data::{
     DataStore, MountId, PathKey, PathOrigin, UiValue, UiValueCodec,
     asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, MemoryAssetProvider, PackageRoots},
     parse_blueprint,
-    patch::{mount_blueprint, patch_blueprint},
+    patch::{CustomTagSpec, mount_blueprint, patch_blueprint},
+    schema::{PropSpec, PropType},
 };
 use fret_render::{Color, TextureId};
 
@@ -134,17 +135,66 @@ fn reachable_private_state_is_generated_without_a_private_entry_constant() {
 }
 
 #[test]
+fn entry_bindings_include_literal_row_template_dependencies_in_the_declaring_namespace() {
+    const TREE_VIEW_TAG: CustomTagSpec = CustomTagSpec::new("tree_view", &[])
+        .with_properties(&[PropSpec::new("row-template", PropType::Text)]);
+    let mut provider = MemoryAssetProvider::new(PackageRoots::new());
+    provider
+        .insert(
+            "main.fret",
+            AssetBytes::Static(
+                br#"
+            import "kit.fret" as=kit
+            template Main { use "kit::View"; }
+            template Row { button "{host.caption}" on-click="host.select"; }
+        "#,
+            ),
+        )
+        .unwrap();
+    provider
+        .insert(
+            "kit.fret",
+            AssetBytes::Static(
+                br#"
+            export template View { tree_view row-template=Row; }
+            export template Row { use Detail; }
+            template Detail { button "{row.caption}" on-click="row.select"; }
+        "#,
+            ),
+        )
+        .unwrap();
+    let code = generate_with_provider(
+        &mut provider,
+        &AssetUri::new("main.fret").unwrap(),
+        &Options {
+            entry: Some("Main".into()),
+            custom_tags: vec![TREE_VIEW_TAG],
+            ..Options::default()
+        },
+    )
+    .unwrap()
+    .unwrap()
+    .code;
+    assert!(code.contains("pub struct Bindings"));
+    assert!(code.contains("pub row_caption:"));
+    assert!(code.contains("pub row_select:"));
+    assert!(code.contains("pub const KIT_ROW: &str"));
+    assert!(!code.contains("host.caption"));
+    assert!(!code.contains("host.select"));
+}
+
+#[test]
 fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     use generated::bindings::{
-        Action, Actions, Assets, Paths, ReadKey, ReadPath, Slots, Templates, Themes,
+        Action, Assets, Bindings, Paths, ReadKey, ReadPath, Slots, Templates, Themes,
     };
     let mut store = DataStore::new();
     let health = store.key::<f64>("player.health");
     let cast = store.action_interner_mut().intern("hud.cast");
     let unknown = store.action_interner_mut().intern("hud.unknown");
     let namespace = MountId("hud".into());
-    let paths = Paths::intern(&mut store, &namespace);
-    let actions = Actions::intern(&mut store);
+    let bindings = Bindings::intern(&mut store, &namespace);
+    let (paths, actions) = (bindings.paths, bindings.actions);
     assert_eq!(paths.player_health.id(), health.id());
     let _: ReadKey<f64> = paths.player_health;
     let _: ReadKey<Arc<str>> = paths.player_name;
@@ -179,8 +229,20 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     round_trip(&mut store, paths.player_score, i32::MAX);
     round_trip(&mut store, paths.ready, true);
     let name = store.key("player.name");
-    assert!(store.set_typed(name, Arc::<str>::from("Player")));
+    let shared_name: Arc<str> = Arc::from("Player");
+    assert!(store.set_typed(name, Arc::clone(&shared_name)));
     assert_eq!(paths.player_name.get(&store).as_deref(), Some("Player"));
+    let name_references = Arc::strong_count(&shared_name);
+    {
+        let mut projection = paths.writer(&mut store);
+        assert!(projection.set_player_level(124));
+        assert_eq!(projection.get_player_level(), Some(124));
+        assert_eq!(projection.get_player_health(), Some(5.0));
+        let player_name: &str = projection.get_player_name().unwrap();
+        assert!(std::ptr::eq(player_name, shared_name.as_ref()));
+        assert_eq!(Arc::strong_count(&shared_name), name_references);
+    }
+    assert_eq!(store.get_typed(paths.player_level), Some(124));
 
     assert!(store.set(
         paths.player_score.id(),
@@ -191,8 +253,9 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     assert_eq!(store.get_typed(paths.hud_zoom), None);
 
     let list = UiValue::List([UiValue::I64(1)].into());
-    assert!(store.set(paths.player_items, list.clone()));
-    assert_eq!(store.get(paths.player_items), Some(&list));
+    let mut projection = paths.writer(&mut store);
+    assert!(projection.set_player_items(list.clone()));
+    assert_eq!(projection.get_player_items(), Some(&list));
     assert!(store.set(paths.host_message, UiValue::Str("Live".into())));
 
     let mut tree = UiTree::new();
@@ -253,6 +316,29 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         matches!(drained.as_slice(), [UiAction::Trigger { action, .. }]
         if actions.decode(*action) == Some(Action::CastSpell))
     );
+    assert_eq!(
+        match bindings.decode_action(&drained[0]).unwrap() {
+            Action::CastSpell => "hud.cast",
+            Action::Gen => "gen",
+            Action::Type => "type",
+        },
+        "hud.cast",
+    );
+    let mut unrelated = drained[0].clone();
+    if let UiAction::Trigger { action, .. } = &mut unrelated {
+        *action = unknown;
+    }
+    assert_eq!(bindings.decode_action(&unrelated), None);
+    tree.emit_path_edit(
+        button,
+        paths.host_message,
+        fret_core::EditMode::Absolute(UiValue::from("Edit")),
+        fret_core::EditPhase::Commit,
+        ChangeSource::Programmatic,
+    );
+    let edits = store.drain_actions(&mut tree);
+    assert!(matches!(edits.as_slice(), [UiAction::SetPath { .. }]));
+    assert_eq!(bindings.decode_action(&edits[0]), None);
 }
 
 #[test]

@@ -31,10 +31,12 @@ pub(super) fn code(
         body.push_str(READ_PATH);
     }
     render_paths(&mut body, paths);
+    render_path_writer(&mut body, paths);
     if !handles.locals.is_empty() {
         render_locals(&mut body, &handles.locals);
     }
     render_actions(&mut body, actions);
+    body.push_str(BINDINGS);
     for (group, names) in catalog {
         let _ = writeln!(body, "\n{DEAD_CODE}pub struct {group};");
         if !names.is_empty() {
@@ -109,7 +111,73 @@ fn render_paths(out: &mut String, paths: &[PathHandle]) {
         }
         out.push_str("        }\n");
     }
-    out.push_str("    }\n}\n");
+    out.push_str(
+        "    }\n\n    pub fn writer<'a>(&'a self, store: &'a mut ::fret_data::DataStore) -> PathWriter<'a> {\n        PathWriter { paths: self, store }\n    }\n}\n",
+    );
+}
+
+fn render_path_writer(out: &mut String, paths: &[PathHandle]) {
+    let _ = writeln!(
+        out,
+        "\n{DEAD_CODE}#[derive(::core::fmt::Debug)]\npub struct PathWriter<'a> {{\n    paths: &'a Paths,\n    store: &'a mut ::fret_data::DataStore,\n}}"
+    );
+    let mut paths = paths
+        .iter()
+        .filter(|path| !path.scope.is_scoped_token())
+        .peekable();
+    if paths.peek().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "\n{DEAD_CODE}impl PathWriter<'_> {{");
+    for path in paths {
+        let ident = &path.name.ident;
+        let handle = format!("self.paths.{ident}");
+        let (ty, get, set) = match (&path.ty, path.channel) {
+            (Some(ty), Some(_)) => (
+                ty.to_string(),
+                format!("{handle}.get(self.store)"),
+                format!("{handle}.set(self.store, value)"),
+            ),
+            (Some(ty), None) => {
+                let key = if path.writable {
+                    handle.clone()
+                } else {
+                    format!("{handle}.0")
+                };
+                (
+                    format!("<{ty} as ::fret_data::UiValueCodec>::Borrowed<'_>"),
+                    format!("self.store.get_typed_ref({key})"),
+                    format!("self.store.set_typed({key}, value)"),
+                )
+            }
+            (None, _) => {
+                let id = if path.writable {
+                    handle
+                } else {
+                    format!("{handle}.id()")
+                };
+                (
+                    "&::fret_data::UiValue".to_owned(),
+                    format!("self.store.get({id})"),
+                    format!("self.store.set({id}, value)"),
+                )
+            }
+        };
+        let _ = writeln!(
+            out,
+            "    pub fn get_{ident}(&self) -> ::core::option::Option<{ty}> {{\n        {get}\n    }}"
+        );
+        if path.writable {
+            let value = path.ty.as_deref().unwrap_or("::fret_data::UiValue");
+            let _ = writeln!(
+                out,
+                "\n    #[must_use]\n    pub fn set_{ident}(&mut self, value: {value}) -> bool {{\n        {set}\n    }}"
+            );
+        }
+        out.push('\n');
+    }
+    out.pop();
+    out.push_str("}\n");
 }
 
 fn channel_handle(writable: bool) -> &'static str {
@@ -304,6 +372,32 @@ fn begin_impl<'a>(out: &mut String, group: &str, names: impl ExactSizeIterator<I
         out.push('\n');
     }
 }
+
+const BINDINGS: &str = r#"
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
+pub struct Bindings {
+    pub paths: Paths,
+    pub actions: Actions,
+}
+
+#[allow(dead_code)]
+impl Bindings {
+    pub fn intern(store: &mut ::fret_data::DataStore, namespace: &::fret_data::MountId) -> Self {
+        Self {
+            paths: Paths::intern(store, namespace),
+            actions: Actions::intern(store),
+        }
+    }
+
+    pub fn decode_action(&self, action: &::fret_data::UiAction) -> ::core::option::Option<Action> {
+        match action {
+            ::fret_data::UiAction::Trigger { action, .. } => self.actions.decode(*action),
+            _ => ::core::option::Option::None,
+        }
+    }
+}
+"#;
 
 const READ_KEY: &str = r#"#[allow(dead_code)]
 #[derive(::core::fmt::Debug)]

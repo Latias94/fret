@@ -69,10 +69,10 @@ fn layout_and_quad(coverage: &mut Coverage) {
         "flex-basis": "7" => flex_basis = length;
         "flex-grow": "2" => flex_grow = 2.0;
         "flex-shrink": "0" => flex_shrink = 0.0;
-        "align-items": "center" => align_items = AlignItems::CENTER;
+        "align-items": "baseline" => align_items = AlignItems::BASELINE;
         "align-self": "end" => align_self = Some(AlignSelf::END);
         "align-content": "space-around" => align_content = Some(AlignContent::SPACE_AROUND);
-        "justify-content": "space-between" => justify_content = JustifyContent::SPACE_BETWEEN;
+        "justify-content": "stretch" => justify_content = JustifyContent::STRETCH;
         "justify-items": "start" => justify_items = Some(JustifyItems::START);
         "justify-self": "end" => justify_self = Some(JustifySelf::END);
         "gap": "7" => gap = length;

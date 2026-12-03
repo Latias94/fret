@@ -366,6 +366,7 @@ bitflags! {
     #[derive(Debug, Clone, Copy)]
     struct NodeBits: u8 {
         const CLIP = 1 << 0;
+        const ARIA_HIDDEN = 1 << 1;
         const AUTOFOCUS = 1 << 2;
         const STOP_PROPAGATION = 1 << 3;
         const SCROLL_DISABLED = 1 << 4;
@@ -465,13 +466,13 @@ style_columns! {
         flex_grow: f32 [STYLE_LAYOUT] = 0.0 => "flex-grow" => v.pixel_scalar()?,
         flex_shrink: f32 [STYLE_LAYOUT] = 1.0 => "flex-shrink" => v.pixel_scalar()?,
         flex_wrap: FlexWrap [STYLE_LAYOUT] = FlexWrap::default() => "flex-wrap" =>
-            parse_enum!(v, FlexWrap, "wrap" => Wrap, "no-wrap" => NoWrap, "wrap-reverse" => WrapReverse),
+            parse_enum!(v, FlexWrap, "wrap" => Wrap, "nowrap" => NoWrap, "wrap-reverse" => WrapReverse),
         align_items: AlignItems [STYLE_LAYOUT] = AlignItems::default() => "align-items" | "align" =>
             parse_enum!(v, AlignItems, "start" => START, "center" => CENTER,
-                "end" | "bottom-left" => END, "stretch" => STRETCH),
+                "end" => END, "stretch" => STRETCH, "baseline" => BASELINE),
         align_self: Option<AlignSelf> [STYLE_LAYOUT] = None => "align-self" => read_align_self(v)?,
         justify_content: JustifyContent [STYLE_LAYOUT] = JustifyContent::default() => "justify-content" =>
-            parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END,
+            parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END, "stretch" => STRETCH,
                 "space-between" => SPACE_BETWEEN, "space-around" => SPACE_AROUND,
                 "space-evenly" => SPACE_EVENLY),
         position: Position [STYLE_LAYOUT] = Position::default() => "position" =>
@@ -574,6 +575,16 @@ impl NodeStyle {
 }
 
 impl NodeFlags {
+    pub(crate) fn aria_hidden(self) -> bool {
+        self.bits.contains(NodeBits::ARIA_HIDDEN)
+    }
+
+    pub(crate) fn set_aria_hidden(&mut self, hidden: bool) -> bool {
+        let changed = self.aria_hidden() != hidden;
+        self.bits.set(NodeBits::ARIA_HIDDEN, hidden);
+        changed
+    }
+
     pub(crate) fn focus_mode(self) -> FocusMode {
         match (self.bits & NodeBits::FOCUS_MODE).bits() >> 6 {
             1 => FocusMode::Click,

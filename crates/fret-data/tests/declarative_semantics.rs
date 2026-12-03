@@ -1,6 +1,8 @@
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PseudoState, UiTree,
-    semantics::{LiveRegion, SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole},
+    semantics::{
+        AriaCurrent, LiveRegion, SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole,
+    },
 };
 use fret_data::{
     DataStore, PathPrivacy, UiValue,
@@ -16,6 +18,215 @@ fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBluep
 
 fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
     tree.children(parent).try_into().unwrap()
+}
+
+#[test]
+fn aria_hidden_clears_focus_and_reveals_the_same_subtree_on_false_or_removal() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let hidden = store.key::<bool>("hidden");
+    let label = store.key::<i64>("count");
+    assert!(store.set_typed(hidden, false));
+    assert!(store.set_typed(label, 1));
+    let source = r#"
+        template Main {
+            box id=group aria-hidden="{hidden}" {
+                button id=child aria-label="Count {count}"
+            }
+        }
+    "#;
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let root = mounted.root();
+    let [group] = children(&tree, root);
+    let [button] = children(&tree, group);
+    for next in [true, false, true] {
+        if next {
+            assert!(tree.set_focus_in(root, button));
+        } else {
+            assert!(store.set_typed(label, 2));
+        }
+        assert!(store.set_typed(hidden, next));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            tree.semantic_flags(group).contains(SemanticsFlags::HIDDEN),
+            next
+        );
+        assert_eq!(
+            tree.semantic_flags(button).contains(SemanticsFlags::HIDDEN),
+            next
+        );
+        assert_eq!(tree.set_focus_in(root, button), !next);
+        if next {
+            assert_eq!(tree.focused(), None);
+            assert!(tree.semantic_node(button).unwrap().actions.is_empty());
+        } else {
+            let semantics = tree.semantic_node(button).unwrap();
+            assert!(semantics.actions.contains(SemanticsActions::FOCUS));
+            assert_eq!(semantics.label.as_deref(), Some("Count 2"));
+        }
+    }
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&source.replace(r#" aria-hidden="{hidden}""#, "")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(group), [button]);
+    assert!(!tree.semantic_flags(button).contains(SemanticsFlags::HIDDEN));
+    assert!(tree.set_focus_in(root, button));
+}
+
+#[test]
+fn aria_hidden_and_host_semantics_hide_independently() {
+    for reveal in ["aria-hidden=#false", ""] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let source = |property| format!("template Main {{ button id=target {property}; }}");
+        let hidden = source("aria-hidden=#true");
+        let mut mounted = mount(&hidden, &mut tree, &mut store);
+        let root = mounted.root();
+        let [button] = children(&tree, root);
+        let set_host = |tree: &mut UiTree, hidden| {
+            let semantics = SemanticsNode::new(SemanticsRole::Button).with(|node| {
+                node.label = Some("Host label".into());
+                node.flags.set(SemanticsFlags::HIDDEN, hidden);
+            });
+            tree.node_mut(button)
+                .unwrap()
+                .set_semantics(Some(semantics))
+                .unwrap();
+        };
+        let assert_hidden = |tree: &mut UiTree, hidden: bool| {
+            assert_eq!(
+                tree.semantic_flags(button).contains(SemanticsFlags::HIDDEN),
+                hidden
+            );
+            assert_eq!(tree.eligibility(button).is_a11y_projected(), !hidden);
+            assert_eq!(tree.set_focus_in(root, button), !hidden);
+        };
+        let reload = |tree: &mut UiTree,
+                      store: &mut DataStore,
+                      mounted: &mut MountedBlueprint,
+                      source: &str| {
+            patch_blueprint(tree, store, mounted, parse_blueprint(source).unwrap()).unwrap();
+            assert_eq!(tree.children(root), [button]);
+        };
+        let revealed = source(reveal);
+
+        set_host(&mut tree, false);
+        assert_hidden(&mut tree, true);
+        reload(&mut tree, &mut store, &mut mounted, &revealed);
+        assert_hidden(&mut tree, false);
+
+        reload(&mut tree, &mut store, &mut mounted, &hidden);
+        assert_eq!(tree.focused(), None);
+        set_host(&mut tree, true);
+        reload(&mut tree, &mut store, &mut mounted, &revealed);
+        assert!(
+            tree.authored_semantics(button)
+                .unwrap()
+                .flags
+                .contains(SemanticsFlags::HIDDEN)
+        );
+        assert_hidden(&mut tree, true);
+        set_host(&mut tree, false);
+        assert_hidden(&mut tree, false);
+    }
+}
+
+#[test]
+fn aria_hidden_selector_recovers_when_disabled_binding_clears() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let disabled = store.key::<bool>("disabled");
+    assert!(store.set_typed(disabled, false));
+    let mut mounted = mount(
+        r#"
+        style ":disabled" { aria-hidden #true; }
+        style "[mode='closed']" { aria-hidden #true; }
+        template Main {
+            button disabled="{disabled}"
+            button mode="{disabled ? 'closed' : 'open'}"
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let [button, matching_attr] = children(&tree, root);
+    assert!(tree.set_focus_in(root, button));
+    for hidden in [true, false] {
+        assert!(store.set_typed(disabled, hidden));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            tree.pseudo_state(button).contains(PseudoState::DISABLED),
+            hidden
+        );
+        for node in [button, matching_attr] {
+            assert_eq!(
+                tree.semantic_flags(node).contains(SemanticsFlags::HIDDEN),
+                hidden
+            );
+            assert_eq!(tree.set_focus_in(root, node), !hidden);
+        }
+    }
+}
+
+#[test]
+fn enum_validation_agrees_between_static_analysis_and_mount() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    for (property, inline) in [
+        ("role", true),
+        ("cursor", true),
+        ("role", false),
+        ("cursor", false),
+    ] {
+        let source = if inline {
+            format!("template Main {{ button {property}=#true; }}")
+        } else {
+            format!("style button {{ {property} #true; }}\ntemplate Main {{ button; }}")
+        };
+        let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+        let errors = module.analyze().errors;
+        assert_eq!(errors.len(), 1, "{source}");
+        let error = module
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap_err();
+        assert_eq!(error.span, errors[0].span, "{source}");
+    }
+
+    let source = r#"
+        template Main {
+            box
+            box role=#null cursor=#null aria-current=#null
+            box aria-current=#true
+            box aria-current=#false
+        }
+    "#;
+    let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    assert!(module.analyze().errors.is_empty());
+    let mounted = module
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let [plain, reset, current, previous] = children(&tree, mounted.root());
+    let current_state = |id| {
+        tree.semantic_node(id)
+            .and_then(|node| node.properties?.current)
+    };
+    assert_eq!(
+        tree.semantic_node(reset).unwrap().role,
+        tree.semantic_node(plain).unwrap().role
+    );
+    assert_eq!(
+        tree.style(reset).unwrap().cursor,
+        tree.style(plain).unwrap().cursor
+    );
+    assert_eq!(current_state(reset), None);
+    assert_eq!(current_state(current), Some(AriaCurrent::True));
+    assert_eq!(current_state(previous), Some(AriaCurrent::False));
 }
 
 #[test]
@@ -839,7 +1050,7 @@ fn a11y_style_rules_preserve_text_and_resolve_scoped_ids_and_local_state() {
     let mut mount = mount(
         r##"
         state help "#error"
-        style "text_input" { labelled-by "#facade"; aria-label "50%"; role text-input; }
+        style "text_input" { labelled-by "#facade"; aria-label "50%"; role textbox; }
         style "text_input:invalid" { described-by "{help}"; cursor not-allowed; }
         template Main {
             text "Caption" id=facade

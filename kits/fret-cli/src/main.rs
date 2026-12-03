@@ -149,7 +149,11 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
         let mut provider = files.into_provider()?;
         let generated = generate_with_provider(&mut *provider, &uri, &options)?
             .ok_or("waiting for an imported asset")?;
-        write_output(output.as_deref(), &generated.code)?;
+        if let Some(path) = output {
+            generated.write_if_changed(path)?;
+        } else {
+            io::stdout().lock().write_all(generated.code.as_bytes())?;
+        }
         Ok(true)
     }
 }

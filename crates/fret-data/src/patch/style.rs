@@ -770,7 +770,9 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
         "animation-delay" => animation_delay(value).is_some(),
         "transform-origin" => transform_origin(value).is_some(),
         "stretch-shrink" => matches!(value.length(), Some(Length::Px(_))),
-        "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
+        "isolate-layer" | "clip-children" | "secret" | "aria-expanded" | "aria-hidden" => {
+            value.as_bool().is_some()
+        }
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
         "pointer-filter" | "scroll-axis" | "box-shadow" | "gradient" | "shadow-blur"
         | "inset-shadow-blur" | "blend-mode" | "clip-path" => {

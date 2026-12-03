@@ -188,6 +188,114 @@ fn outliner(ui: &FretTester) -> &fret_base::TreeView {
         .unwrap()
 }
 
+#[test]
+fn studio_outliner_prefers_its_own_namespaced_row_and_accepts_qualified_overrides() {
+    let mut pack = Pack::read("studio");
+    pack.replace(
+        "fixture.fret",
+        r#"
+        import "@fret-ui/studio/components/tree_outliner.fret" as=studio
+        theme dark {
+            import "@fret-ui/studio/themes/dark.fret" as=studio
+        }
+        template DefaultRow {
+            use "studio::TreeOutliner" selection="{selection}"
+        }
+        template QualifiedRow {
+            use "studio::TreeOutliner" selection="{selection}" row-template="custom::OutlinerRow"
+        }
+        template TreeOutlinerRow {
+            state row_key ""
+            state label ""
+            box id=host-row part=item { text id=label value="{label}"; }
+        }
+        template "custom::OutlinerRow" {
+            state row_key ""
+            state label ""
+            box id=custom-row part=item { text id=label value="{label}"; }
+        }
+        "#
+        .into(),
+    );
+    let module = pack.load("fixture.fret").compile(&tags()).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut base = fret_base::BaseRuntime::default();
+    let key = "scene".into();
+    let [first, second] = [
+        (
+            "DefaultRow",
+            "First scene",
+            "studio::TreeOutlinerRow",
+            "row",
+        ),
+        (
+            "QualifiedRow",
+            "Second scene",
+            "custom::OutlinerRow",
+            "custom-row",
+        ),
+    ]
+    .map(|(entry, title, template, row_id)| {
+        let mount = module
+            .mount(
+                &mut tree,
+                &mut store,
+                entry,
+                MountOptions {
+                    track_changes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        base.attach(&mut tree, &mut store, &mount).unwrap();
+        let outline = tree.find_by_key(mount.root(), "outline").unwrap();
+        let authored = mount.active_prop(&store, outline, "row-template").unwrap();
+        assert_eq!(
+            mount.resolve_entry_template(outline, authored.as_str().unwrap()),
+            Some(template),
+            "{entry}: {authored:?}",
+        );
+        let id = base.control(outline).unwrap();
+        base.set_tree_view_rows(
+            &mut tree,
+            &mut store,
+            id,
+            [fret_base::TreeRow::new("scene", title)],
+        )
+        .unwrap();
+        let view = base.tree_view(id).unwrap();
+        let row = view
+            .row_node("scene")
+            .unwrap_or_else(|| panic!("{entry} has no row"));
+        assert_eq!(tree.key(row), Some(row_id));
+        let row_mount = view.row_mount(&key).unwrap();
+        let label = tree.find_by_key(row_mount.root(), "label").unwrap();
+        assert!(Arc::ptr_eq(row_mount.module(), &module));
+        assert_eq!(row_mount.presenting_surface(), mount.root());
+        assert_eq!(
+            tree.kind(label),
+            Some(&fret_core::NodeKind::Text(title.into()))
+        );
+        assert_eq!(
+            tree.semantic_node(row).unwrap().role,
+            SemanticsRole::TreeItem
+        );
+        let path = view.row_path(&key, "label").unwrap();
+        (mount, row, path)
+    });
+    assert_ne!(first.1, second.1);
+    assert_ne!(first.2, second.2);
+    assert_eq!(
+        store.get(first.2).and_then(UiValue::as_str),
+        Some("First scene")
+    );
+    assert_eq!(
+        store.get(second.2).and_then(UiValue::as_str),
+        Some("Second scene")
+    );
+}
+
 const MONO: &[u8] = include_bytes!("../../fret-test/tests/fixtures/FiraMono-subset.ttf");
 const INTER: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf");
 const JETBRAINS_MONO: &[u8] =

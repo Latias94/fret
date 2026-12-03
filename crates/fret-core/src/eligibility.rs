@@ -109,7 +109,9 @@ impl UiTree {
             .authored_semantics(id)
             .map_or(Flags::empty(), |node| node.flags);
         let style = self.styles.flags.get(id);
-        if style.is_none_or(|style| style.display == Display::None) || self.layers.is_closed(id) {
+        if style.is_none_or(|style| style.display == Display::None || style.aria_hidden())
+            || self.layers.is_closed(id)
+        {
             presentation.insert(Flags::HIDDEN);
         }
         let state = self.pseudo_state(id);

@@ -38,9 +38,10 @@ wires semantic links through scoped slots. `Input` and `NumberField` project the
 affixes into an `InputGroup` frame, while sliders and numeric steppers write to their value
 bindings. Studio's `PropertyRow` takes a shared `label_width` and a scoped `control` slot.
 
-Attach the `TreeOutlinerRow` template as a `TreeViewSkin` and supply your tree model through
-`BaseRuntime::set_tree_view_rows`. Refresh the pooled row skin after input that changes row styles.
-Asset picker results use `AssetPickerRow` with the same protocol. `AssetPickerPopover` defaults
+`TreeOutliner` uses `TreeOutlinerRow` by default. Supply your tree model through
+`BaseRuntime::set_tree_view_rows` on each mount. Set `row-template` to select another authored
+row template, or install an explicit `TreeViewSkin` from Rust to override it.
+Asset picker results use `AssetPickerRow` with the same row model protocol. `AssetPickerPopover` defaults
 to hiding its empty message. To show it, bind `empty` to whether the same result set passed to
 `set_tree_view_rows` is empty, and update both when the search results change.
 

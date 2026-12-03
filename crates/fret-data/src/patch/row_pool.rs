@@ -89,6 +89,7 @@ pub struct VirtualRowPool<K> {
     fields: Box<[SmolStr]>,
     capacity: usize,
     axis: FlexDirection,
+    surface: Option<NodeId>,
     owner: Option<Owner>,
     slots: Vec<Slot<K>>,
     live: FxHashMap<K, usize>,
@@ -109,6 +110,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             fields: fields.into_iter().map(Into::into).collect(),
             capacity,
             axis: FlexDirection::Column,
+            surface: None,
             owner: None,
             slots: Vec::new(),
             live: FxHashMap::default(),
@@ -119,6 +121,12 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     /// Sets the main axis for roots created when the pool grows.
     pub fn with_axis(mut self, axis: FlexDirection) -> Self {
         self.axis = axis;
+        self
+    }
+
+    /// Reads this surface's environment for every slot, including mounts made before attachment.
+    pub fn with_presenting_surface(mut self, surface: NodeId) -> Self {
+        self.surface = Some(surface);
         self
     }
 
@@ -462,9 +470,13 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         store: &mut DataStore,
         container: NodeId,
     ) -> Result<(), VirtualRowPoolError> {
-        let surface = successors(Some(container), |&id| tree.parent(id))
-            .find_map(|id| tree.layer_surface(id))
-            .or_else(|| successors(Some(container), |&id| tree.parent(id)).last())
+        let surface = self
+            .surface
+            .or_else(|| {
+                successors(Some(container), |&id| tree.parent(id))
+                    .find_map(|id| tree.layer_surface(id))
+                    .or_else(|| successors(Some(container), |&id| tree.parent(id)).last())
+            })
             .ok_or(VirtualRowPoolError::Detached)?;
         let mut mount = self.module.mount(
             tree,

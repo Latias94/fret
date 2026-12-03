@@ -73,6 +73,9 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
         ROW_VALUE.value_properties()[0],
         ROW_VALUE.value_properties()[1],
         PropSpec::new("row-height", PropType::Scalar),
+        PropSpec::new("row-template", PropType::Text),
+        PropSpec::new("row-capacity", PropType::Value(ValueKind::I64)),
+        PropSpec::new("row-overscan", PropType::Value(ValueKind::I64)),
         PropSpec::new("selection-mode", PropType::Enum(&["single", "multiple"])),
         PropSpec::new("indentation", PropType::Scalar),
         PropSpec::new("drag-kind", PropType::Value(ValueKind::I64)),
@@ -164,6 +167,34 @@ impl TreeViewSkin {
         self.drag_kind =
             (!matches!(kind, DragKindId::DOCK | DragKindId::EXTERNAL_FILES)).then_some(kind);
         self
+    }
+
+    fn authored(mount: &MountedBlueprint, store: &DataStore, root: NodeId) -> Option<Self> {
+        let name = mount.active_prop(store, root, "row-template")?;
+        let name = name.as_str()?;
+        if name.trim().is_empty() {
+            return None;
+        }
+        let template = mount.resolve_entry_template(root, name)?;
+        let integer = |prop| {
+            mount
+                .active_prop(store, root, prop)
+                .and_then(|value| value.as_i64())
+        };
+        let capacity =
+            usize::try_from(integer("row-capacity").unwrap_or(32).max(1)).unwrap_or(usize::MAX);
+        let overscan = usize::try_from(integer("row-overscan").unwrap_or(2).max(0))
+            .unwrap_or(usize::MAX)
+            .min(capacity - 1);
+        Some(Self::new(Arc::clone(mount.module()), template, capacity).with_overscan(overscan))
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.module, &other.module)
+            && self.template == other.template
+            && self.capacity == other.capacity
+            && self.overscan == other.overscan
+            && self.drag_kind == other.drag_kind
     }
 }
 
@@ -503,13 +534,10 @@ impl RowParts {
 #[derive(Debug)]
 struct Rows {
     pool: VirtualRowPool<RowKey>,
-    content: NodeId,
+    skin: TreeViewSkin,
+    host: RowHost,
     canvas: NodeId,
-    viewport: NodeId,
-    capacity: usize,
-    overscan: usize,
     drag_kind: Option<DragKindId>,
-    skin_drag_kind: Option<DragKindId>,
     slots: FxHashMap<NodeId, RowParts>,
     live: FxHashMap<RowKey, RowParts>,
     by_node: FxHashMap<NodeId, RowKey>,
@@ -520,6 +548,28 @@ struct Rows {
     dirty: bool,
     pending_scroll: Option<f64>,
     sticky: Option<StickyParent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowHost {
+    content: NodeId,
+    viewport: NodeId,
+    surface: NodeId,
+}
+
+#[derive(Debug)]
+struct PendingSkin {
+    host: RowHost,
+    skin: TreeViewSkin,
+    last_viewport: (f64, f64, f64),
+    last_row_height: f32,
+}
+
+impl PendingSkin {
+    fn should_retry(&self, tree: &UiTree, row_height: f32) -> bool {
+        self.last_row_height != row_height
+            || self.last_viewport != self.host.measure(tree, None, row_height)
+    }
 }
 
 #[derive(Debug)]
@@ -560,6 +610,8 @@ impl RowDrag {
 pub struct TreeView {
     model: Model,
     rows: Option<Rows>,
+    skin_override: Option<TreeViewSkin>,
+    pending_skin: Option<PendingSkin>,
     row_height: f32,
     indentation: f32,
     drag_kind: Option<DragKindId>,
@@ -577,6 +629,8 @@ impl TreeView {
         Self {
             model: Model::default(),
             rows: None,
+            skin_override: None,
+            pending_skin: None,
             row_height: 24.0,
             indentation: 0.0,
             drag_kind: None,
@@ -946,17 +1000,12 @@ impl TreeView {
 }
 
 impl Rows {
-    fn mount(
-        tree: &mut UiTree,
-        content: NodeId,
-        viewport: NodeId,
-        skin: TreeViewSkin,
-    ) -> Result<Self, TreeViewError> {
+    fn mount(tree: &mut UiTree, host: RowHost, skin: TreeViewSkin) -> Result<Self, TreeViewError> {
         if skin.capacity == 0 {
             return Err(VirtualRowPoolError::Capacity(0).into());
         }
         let canvas = tree.spawn_child(
-            content,
+            host.content,
             NodeKind::Box,
             NodeStyle::default().with(|style| {
                 style.width = Length::Percent(100.0);
@@ -966,14 +1015,17 @@ impl Rows {
             }),
         )?;
         Ok(Self {
-            pool: VirtualRowPool::new(skin.module, skin.template, skin.capacity, ROW_FIELDS),
-            content,
+            pool: VirtualRowPool::new(
+                Arc::clone(&skin.module),
+                skin.template.clone(),
+                skin.capacity,
+                ROW_FIELDS,
+            )
+            .with_presenting_surface(host.surface),
+            host,
             canvas,
-            viewport,
-            capacity: skin.capacity,
-            overscan: skin.overscan,
             drag_kind: skin.drag_kind,
-            skin_drag_kind: skin.drag_kind,
+            skin,
             slots: FxHashMap::default(),
             live: FxHashMap::default(),
             by_node: FxHashMap::default(),
@@ -988,26 +1040,7 @@ impl Rows {
     }
 
     fn viewport(&self, tree: &UiTree, row_height: f32) -> (f64, f64, f64) {
-        let measured = tree.scroll_viewport_rect(self.viewport);
-        let extent = measured
-            .map(|rect| rect.height)
-            .filter(|&height| height > 0.0)
-            .or_else(|| match tree.style(self.viewport)?.height {
-                Length::Px(height) if height > 0.0 => Some(height),
-                _ => None,
-            })
-            .unwrap_or(row_height);
-        let origin = tree
-            .bounds(self.canvas)
-            .zip(tree.bounds(self.viewport))
-            .map_or(0.0, |(canvas, viewport)| {
-                f64::from(canvas.y - viewport.y - measured.map_or(0.0, |rect| rect.y))
-            });
-        (
-            f64::from(tree.scroll_offset(self.viewport)[1]) - origin,
-            f64::from(extent),
-            origin,
-        )
+        self.host.measure(tree, Some(self.canvas), row_height)
     }
 
     fn probe_empty(
@@ -1056,16 +1089,17 @@ impl Rows {
                 .filter(|(_, parts)| tree.drag_source_active(parts.item))
                 .filter_map(|(key, _)| pin(key)),
         );
-        let plan = axis.plan(&frame, self.overscan, &[], &[]);
+        let plan = axis.plan(&frame, self.skin.overscan, &[], &[]);
         pins.retain(|index| !plan.visible.contains(index));
         pins.sort_unstable();
         pins.dedup();
-        if plan.visible.len() + pins.len() > self.capacity {
-            return Err(VirtualRowPoolError::Capacity(self.capacity).into());
+        let capacity = self.skin.capacity;
+        if plan.visible.len() + pins.len() > capacity {
+            return Err(VirtualRowPoolError::Capacity(capacity).into());
         }
         let mut start = plan.visible.start;
         let mut end = plan.visible.end;
-        let mut remaining = self.capacity - plan.visible.len() - pins.len();
+        let mut remaining = capacity - plan.visible.len() - pins.len();
         while remaining > 0 && (start > plan.window.start || end < plan.window.end) {
             if start > plan.window.start {
                 start -= 1;
@@ -1160,13 +1194,14 @@ impl Rows {
             self.dirty = false;
         }
         if self.pending_scroll.is_some() || native > axis.scroll_limit(extent) {
-            let mut offset = tree.scroll_offset(self.viewport);
+            let viewport = self.host.viewport;
+            let mut offset = tree.scroll_offset(viewport);
             offset[1] = (plan.scroll_offset + origin).max(0.0) as f32;
-            if tree.scroll_offset(self.viewport) != offset {
-                let _ = tree.set_scroll_offset(self.viewport, offset);
+            if tree.scroll_offset(viewport) != offset {
+                let _ = tree.set_scroll_offset(viewport, offset);
             }
             self.pending_scroll =
-                (tree.scroll_offset(self.viewport) != offset).then_some(plan.scroll_offset);
+                (tree.scroll_offset(viewport) != offset).then_some(plan.scroll_offset);
         }
         self.sticky = model
             .visible
@@ -1239,6 +1274,32 @@ impl Rows {
     }
 }
 
+impl RowHost {
+    fn measure(self, tree: &UiTree, canvas: Option<NodeId>, row_height: f32) -> (f64, f64, f64) {
+        let measured = tree.scroll_viewport_rect(self.viewport);
+        let extent = measured
+            .map(|rect| rect.height)
+            .filter(|&height| height > 0.0)
+            .or_else(|| match tree.style(self.viewport)?.height {
+                Length::Px(height) if height > 0.0 => Some(height),
+                _ => None,
+            })
+            .unwrap_or(row_height);
+        let origin = canvas
+            .and_then(|canvas| tree.bounds(canvas))
+            .or_else(|| tree.bounds(self.content))
+            .zip(tree.bounds(self.viewport))
+            .map_or(0.0, |(content, viewport)| {
+                f64::from(content.y - viewport.y - measured.map_or(0.0, |rect| rect.y))
+            });
+        (
+            f64::from(tree.scroll_offset(self.viewport)[1]) - origin,
+            f64::from(extent),
+            origin,
+        )
+    }
+}
+
 impl BaseRuntime {
     pub fn tree_view(&self, id: ControlId) -> Option<&TreeView> {
         match &self.controls.get(id)?.behavior {
@@ -1254,7 +1315,7 @@ impl BaseRuntime {
         }
     }
 
-    /// Installs an independently compiled skin at this tree view's `content` part.
+    /// Installs a Rust skin override at this tree view's `content` part.
     pub fn set_tree_view_skin(
         &mut self,
         tree: &mut UiTree,
@@ -1266,8 +1327,22 @@ impl BaseRuntime {
         if !self.owns(tree, store) || mount.tree_id() != tree.id() {
             return Err(TreeViewError::Unavailable);
         }
+        let host = self.tree_view_host(tree, mount, id)?;
+        self.install_tree_view_skin(tree, store, id, host, skin.clone())?;
+        self.refresh_tree_view(tree, store, id)?;
+        self.tree_view_mut(id)
+            .ok_or(TreeViewError::Unavailable)?
+            .skin_override = Some(skin);
+        Ok(())
+    }
+
+    fn tree_view_host(
+        &self,
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+        id: ControlId,
+    ) -> Result<RowHost, TreeViewError> {
         let control = self.state(id).ok_or(TreeViewError::Unavailable)?;
-        let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         let content = control
             .part(CONTENT)
             .filter(|&node| mount.is_host_container(node))
@@ -1285,9 +1360,25 @@ impl BaseRuntime {
                 name: CONTENT.0,
                 requirement: "must be in a vertical scroll viewport",
             })?;
+        Ok(RowHost {
+            content,
+            viewport,
+            surface: mount.presenting_surface(),
+        })
+    }
+
+    fn install_tree_view_skin(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        host: RowHost,
+        skin: TreeViewSkin,
+    ) -> Result<(), TreeViewError> {
+        let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         let axis = view.axis()?;
-        let mut rows = Rows::mount(tree, content, viewport, skin)?;
-        rows.drag_kind = view.drag_kind.or(rows.skin_drag_kind);
+        let mut rows = Rows::mount(tree, host, skin)?;
+        rows.drag_kind = view.drag_kind.or(rows.skin.drag_kind);
         let initialized = if view.model.visible.is_empty() {
             rows.probe_empty(tree, store)
         } else {
@@ -1305,12 +1396,44 @@ impl BaseRuntime {
             return Err(error);
         }
         self.retire_tree_view(tree, store, id);
-        self.install_tree_row_routes(id, &rows);
         self.tree_view_mut(id)
             .ok_or(TreeViewError::Unavailable)?
             .rows = Some(rows);
         self.pooled_trees.insert(id);
-        self.refresh_tree_view(tree, store, id)
+        Ok(())
+    }
+
+    fn try_tree_view_skin(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        host: RowHost,
+        skin: TreeViewSkin,
+    ) {
+        if self
+            .install_tree_view_skin(tree, store, id, host, skin.clone())
+            .is_ok()
+        {
+            return;
+        }
+        if self
+            .tree_view(id)
+            .and_then(|view| view.rows.as_ref())
+            .is_some_and(|rows| rows.host != host || tree.parent(rows.canvas) != Some(host.content))
+        {
+            self.retire_tree_view(tree, store, id);
+        }
+        if let Some(view) = self.tree_view_mut(id) {
+            // Keep the last usable rows while the candidate waits for new geometry or capacity.
+            view.pending_skin = Some(PendingSkin {
+                host,
+                skin,
+                last_viewport: host.measure(tree, None, view.row_height),
+                last_row_height: view.row_height,
+            });
+            self.pooled_trees.insert(id);
+        }
     }
 
     /// Replaces the logical rows. Surviving visible keys keep their pooled slots.
@@ -1415,6 +1538,12 @@ impl BaseRuntime {
             return Err(TreeViewError::Unavailable);
         }
         let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
+        if let Some(pending) = &view.pending_skin
+            && pending.should_retry(tree, view.row_height)
+        {
+            self.try_tree_view_skin(tree, store, id, pending.host, pending.skin.clone());
+        }
+        let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         if view.rename.as_ref().is_some_and(|rename| {
             view.row_info(&rename.key)
                 .is_none_or(|info| info.row.disabled)
@@ -1432,7 +1561,7 @@ impl BaseRuntime {
         let axis = view.axis()?;
         if let Some(rows) = &mut view.rows {
             let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
-            let drag_kind = view.drag_kind.or(rows.skin_drag_kind);
+            let drag_kind = view.drag_kind.or(rows.skin.drag_kind);
             if rows.drag_kind != drag_kind {
                 for node in rows.draggable.drain().map(|(node, _)| node) {
                     tree.set_drag_source(node, None);
@@ -1479,9 +1608,12 @@ impl BaseRuntime {
 
     fn tree_view_needs_layout(&self, tree: &UiTree, id: ControlId) -> bool {
         self.tree_view(id).is_some_and(|view| {
-            view.rows.as_ref().is_some_and(|rows| {
-                rows.last_viewport != Some(rows.viewport(tree, view.row_height))
-            })
+            view.pending_skin
+                .as_ref()
+                .is_some_and(|pending| pending.should_retry(tree, view.row_height))
+                || view.rows.as_ref().is_some_and(|rows| {
+                    rows.last_viewport != Some(rows.viewport(tree, view.row_height))
+                })
         })
     }
 
@@ -1497,16 +1629,6 @@ impl BaseRuntime {
             } else if let Some(rows) = self.tree_view_mut(id).and_then(|view| view.rows.as_mut()) {
                 let _ = rows.pool.flush(tree, store);
             }
-        }
-    }
-
-    fn install_tree_row_routes(&mut self, id: ControlId, rows: &Rows) {
-        for parts in rows.live.values() {
-            self.owners.extend(
-                parts
-                    .nodes()
-                    .map(|(part, node)| (node, PartOwner { control: id, part })),
-            );
         }
     }
 
@@ -1535,17 +1657,37 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mount: &MountedBlueprint,
         id: ControlId,
     ) {
-        let Some(rows) = self.tree_view(id).and_then(|view| view.rows.as_ref()) else {
+        let Some(view) = self.tree_view(id) else {
             return;
         };
-        if self.controls[id].part(CONTENT) != Some(rows.content) || tree.kind(rows.canvas).is_none()
-        {
+        let control = &self.controls[id];
+        let skin = view
+            .skin_override
+            .clone()
+            .or_else(|| TreeViewSkin::authored(mount, store, control.root));
+        let (Some(skin), Ok(host)) = (skin, self.tree_view_host(tree, mount, id)) else {
             self.retire_tree_view(tree, store, id);
-        } else {
-            let _ = self.refresh_tree_view(tree, store, id);
+            return;
+        };
+        if view.rows.as_ref().is_some_and(|rows| {
+            rows.skin.matches(&skin)
+                && rows.host == host
+                && tree.parent(rows.canvas) == Some(host.content)
+        }) {
+            if let Some(view) = self.tree_view_mut(id) {
+                view.pending_skin = None;
+            }
+        } else if !view
+            .pending_skin
+            .as_ref()
+            .is_some_and(|pending| pending.host == host && pending.skin.matches(&skin))
+        {
+            self.try_tree_view_skin(tree, store, id, host, skin);
         }
+        let _ = self.refresh_tree_view(tree, store, id);
     }
 
     pub(super) fn retire_tree_view(
@@ -1557,6 +1699,7 @@ impl BaseRuntime {
         self.pooled_trees.remove(&id);
         self.cancel_tree_rename(tree, id, false);
         if let Some(view) = self.tree_view_mut(id) {
+            view.pending_skin = None;
             view.hover = None;
             view.dwell = Duration::ZERO;
             if let Some(rows) = view.rows.take() {

@@ -934,6 +934,9 @@ impl DataStore {
             Ok(self.key(path))
         };
         pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = self.get(key.id()).and_then(T::decode);
+        /// Reads through a typed key without cloning or allocating an owned value.
+        pub fn get_typed_ref<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T::Borrowed<'_>> =
+            self.get(key.id()).and_then(T::borrow);
         #[must_use]
         pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> bool =
             value.encode().is_some_and(|value| self.set(key.id(), value));
@@ -2431,12 +2434,25 @@ fn binding_can_run(
     mounts: &FxHashMap<MountToken, MountRuntime>,
 ) -> bool {
     let prop = binding.prop.as_str();
+    let changes = mounts.get(&binding.owner).map(|mount| &mount.changes);
+    // These bindings can change the visibility or matching selectors of their own node.
     let reveals_self = matches!(
         prop,
-        "display" | "open" | "layer" | "class" | "@caller-class"
-    ) || prop.starts_with("class:");
+        "display"
+            | "aria-hidden"
+            | "open"
+            | "layer"
+            | "class"
+            | "@caller-class"
+            | "disabled"
+            | "read-only"
+            | "checked"
+            | "selected"
+            | "aria-invalid"
+            | "aria-expanded"
+    ) || prop.starts_with("class:")
+        || changes.is_some_and(|changes| changes.drives_selector(prop));
     let mut current = Some(binding.node);
-    let changes = mounts.get(&binding.owner).map(|mount| &mount.changes);
     while let Some(node) = current {
         let at_target = node == binding.node;
         let surface = tree.layer_surface(node);

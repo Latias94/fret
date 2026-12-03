@@ -117,6 +117,157 @@ pub mod bindings {
                 ready: store.key(Self::READY),
             }
         }
+
+        pub fn writer<'a>(&'a self, store: &'a mut ::fret_data::DataStore) -> PathWriter<'a> {
+            PathWriter { paths: self, store }
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(::core::fmt::Debug)]
+    pub struct PathWriter<'a> {
+        paths: &'a Paths,
+        store: &'a mut ::fret_data::DataStore,
+    }
+
+    #[allow(dead_code)]
+    impl PathWriter<'_> {
+        pub fn get_camera_offset(&self) -> ::core::option::Option<<[::core::primitive::f32; 2] as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.camera_offset)
+        }
+
+        #[must_use]
+        pub fn set_camera_offset(&mut self, value: [::core::primitive::f32; 2]) -> bool {
+            self.store.set_typed(self.paths.camera_offset, value)
+        }
+
+        pub fn get_camera_position(&self) -> ::core::option::Option<<[::core::primitive::f32; 3] as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.camera_position)
+        }
+
+        #[must_use]
+        pub fn set_camera_position(&mut self, value: [::core::primitive::f32; 3]) -> bool {
+            self.store.set_typed(self.paths.camera_position, value)
+        }
+
+        pub fn get_camera_rotation(&self) -> ::core::option::Option<<[::core::primitive::f32; 4] as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.camera_rotation)
+        }
+
+        #[must_use]
+        pub fn set_camera_rotation(&mut self, value: [::core::primitive::f32; 4]) -> bool {
+            self.store.set_typed(self.paths.camera_rotation, value)
+        }
+
+        pub fn get_caption(&self) -> ::core::option::Option<&::fret_data::UiValue> {
+            self.store.get(self.paths.caption.id())
+        }
+
+        pub fn get_card_icon(&self) -> ::core::option::Option<<::fret_render::TextureId as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.card_icon)
+        }
+
+        #[must_use]
+        pub fn set_card_icon(&mut self, value: ::fret_render::TextureId) -> bool {
+            self.store.set_typed(self.paths.card_icon, value)
+        }
+
+        pub fn get_card_tint(&self) -> ::core::option::Option<<::fret_render::Color as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.card_tint)
+        }
+
+        #[must_use]
+        pub fn set_card_tint(&mut self, value: ::fret_render::Color) -> bool {
+            self.store.set_typed(self.paths.card_tint, value)
+        }
+
+        pub fn get_card_width(&self) -> ::core::option::Option<<::fret_core::layout::Length as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.card_width)
+        }
+
+        #[must_use]
+        pub fn set_card_width(&mut self, value: ::fret_core::layout::Length) -> bool {
+            self.store.set_typed(self.paths.card_width, value)
+        }
+
+        pub fn get_draft(&self) -> ::core::option::Option<&::fret_data::UiValue> {
+            self.store.get(self.paths.draft)
+        }
+
+        #[must_use]
+        pub fn set_draft(&mut self, value: ::fret_data::UiValue) -> bool {
+            self.store.set(self.paths.draft, value)
+        }
+
+        pub fn get_host_hint(&self) -> ::core::option::Option<&::fret_data::UiValue> {
+            self.store.get(self.paths.host_hint.id())
+        }
+
+        pub fn get_host_message(&self) -> ::core::option::Option<&::fret_data::UiValue> {
+            self.store.get(self.paths.host_message)
+        }
+
+        #[must_use]
+        pub fn set_host_message(&mut self, value: ::fret_data::UiValue) -> bool {
+            self.store.set(self.paths.host_message, value)
+        }
+
+        pub fn get_hud_zoom(&self) -> ::core::option::Option<<::core::primitive::f32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.hud_zoom)
+        }
+
+        #[must_use]
+        pub fn set_hud_zoom(&mut self, value: ::core::primitive::f32) -> bool {
+            self.store.set_typed(self.paths.hud_zoom, value)
+        }
+
+        pub fn get_player_health(&self) -> ::core::option::Option<<::core::primitive::f64 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.player_health.0)
+        }
+
+        pub fn get_player_items(&self) -> ::core::option::Option<&::fret_data::UiValue> {
+            self.store.get(self.paths.player_items)
+        }
+
+        #[must_use]
+        pub fn set_player_items(&mut self, value: ::fret_data::UiValue) -> bool {
+            self.store.set(self.paths.player_items, value)
+        }
+
+        pub fn get_player_level(&self) -> ::core::option::Option<<crate :: Level as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.player_level)
+        }
+
+        #[must_use]
+        pub fn set_player_level(&mut self, value: crate :: Level) -> bool {
+            self.store.set_typed(self.paths.player_level, value)
+        }
+
+        pub fn get_player_metadata(&self) -> ::core::option::Option<&::fret_data::UiValue> {
+            self.store.get(self.paths.player_metadata.id())
+        }
+
+        pub fn get_player_name(&self) -> ::core::option::Option<<::std::sync::Arc<::core::primitive::str> as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.player_name.0)
+        }
+
+        pub fn get_player_score(&self) -> ::core::option::Option<<::core::primitive::i32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.player_score)
+        }
+
+        #[must_use]
+        pub fn set_player_score(&mut self, value: ::core::primitive::i32) -> bool {
+            self.store.set_typed(self.paths.player_score, value)
+        }
+
+        pub fn get_ready(&self) -> ::core::option::Option<<::core::primitive::bool as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+            self.store.get_typed_ref(self.paths.ready)
+        }
+
+        #[must_use]
+        pub fn set_ready(&mut self, value: ::core::primitive::bool) -> bool {
+            self.store.set_typed(self.paths.ready, value)
+        }
     }
 
     #[allow(dead_code)]
@@ -159,6 +310,30 @@ pub mod bindings {
                 _ => return ::core::option::Option::None,
             };
             ::core::option::Option::Some(action)
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
+    pub struct Bindings {
+        pub paths: Paths,
+        pub actions: Actions,
+    }
+
+    #[allow(dead_code)]
+    impl Bindings {
+        pub fn intern(store: &mut ::fret_data::DataStore, namespace: &::fret_data::MountId) -> Self {
+            Self {
+                paths: Paths::intern(store, namespace),
+                actions: Actions::intern(store),
+            }
+        }
+
+        pub fn decode_action(&self, action: &::fret_data::UiAction) -> ::core::option::Option<Action> {
+            match action {
+                ::fret_data::UiAction::Trigger { action, .. } => self.actions.decode(*action),
+                _ => ::core::option::Option::None,
+            }
         }
     }
 

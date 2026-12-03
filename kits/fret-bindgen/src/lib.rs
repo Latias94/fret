@@ -6,6 +6,10 @@ mod render;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use fret_data::{
@@ -39,6 +43,65 @@ pub struct Generated {
     /// Sorted canonical URIs of the loaded source and its transitive imports.
     /// Empty for an inline blueprint parsed without a provider.
     pub dependencies: Vec<AssetUri>,
+}
+
+impl Generated {
+    /// Atomically writes changed bytes to the destination, following output symlinks.
+    /// Identical content keeps its modification time.
+    pub fn write_if_changed(&self, path: impl AsRef<Path>) -> io::Result<bool> {
+        let target = output_target(path.as_ref())?;
+        let path = target.as_ref();
+        match fs::read(path) {
+            Ok(bytes) if bytes == self.code.as_bytes() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        static NEXT_DRAFT: AtomicUsize = AtomicUsize::new(0);
+        let (draft, mut file) = loop {
+            let sequence = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".fret-bindgen-{}-{sequence}.tmp", std::process::id());
+            if path
+                .file_name()
+                .is_some_and(|target| target.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let draft = parent.join(name);
+            match File::create_new(&draft) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => break (draft, result?),
+            }
+        };
+        let written = file.write_all(self.code.as_bytes());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&draft, path));
+        if result.is_err() {
+            let _ = fs::remove_file(draft);
+        }
+        result.map(|()| true)
+    }
+}
+
+fn output_target(path: &Path) -> io::Result<Cow<'_, Path>> {
+    let mut path = Cow::Borrowed(path);
+    for _ in 0..=40 {
+        match fs::symlink_metadata(path.as_ref()) {
+            Ok(metadata) if metadata.is_symlink() => {
+                let target = fs::read_link(path.as_ref())?;
+                path = Cow::Owned(path.with_file_name(target));
+            }
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("too many symlinks in the output path"))
 }
 
 #[derive(Debug, Error)]
@@ -422,4 +485,37 @@ fn is_identifier(ident: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
         && syn::parse_str::<syn::Ident>(ident).is_ok()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn write_if_changed_updates_the_target_of_a_symlink_chain_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join("nested")).unwrap();
+        let output = root.join("bindings.rs");
+        let link = root.join("nested/second.rs");
+        let target = root.join("actual.rs");
+        fs::write(&target, "previous output").unwrap();
+        symlink("nested/second.rs", &output).unwrap();
+        symlink("../actual.rs", &link).unwrap();
+        let generated = Generated {
+            code: "new output".into(),
+            dependencies: Vec::new(),
+        };
+
+        assert!(generated.write_if_changed(&output).unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), generated.code);
+        assert_eq!(
+            fs::read_link(&output).unwrap(),
+            Path::new("nested/second.rs")
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("../actual.rs"));
+        assert!(!generated.write_if_changed(&output).unwrap());
+    }
 }

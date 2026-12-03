@@ -133,7 +133,7 @@ External crates register `TagSpec` descriptors with `PropSpec` and `PartSpec` en
 | `select` | `trigger` and `content`, with keyed `option` parts and optional `value-label`, `option-label`, and `group` parts. Use `bind:value` for the selected key. Place long option lists in a `scroll_view`. |
 | `menu` | `content`, optional `trigger`, and `item` or `entry` parts. Use `bind:open` for open state and `menu_item_checkbox` or `menu_item_radio` for selectable entries. Use `menu_bar` for keyboard navigation and share `menu-group` across menus that switch on hover. |
 | `tabs` | One or more `tab` parts, with optional `strip`, `panel`, `close`, and `indicator` parts. Tabs and panels share an `item-key` or `id`, and `bind:value` holds the selected key. `on-close` requests closure. |
-| `tree_view` | `content` plus row `item` parts and optional `trigger`, `indent`, and `input` parts. Use stable row keys and `bind:value` for selection. Mount reusable authored rows with `TreeViewSkin`. |
+| `tree_view` | `content` plus row `item` parts and optional `trigger`, `indent`, and `input` parts. Use stable row keys and `bind:value` for selection. Select an authored row with `row-template`. |
 | `split_pane` | `first`, `second`, and `handle`. `bind:value` is the first pane’s fraction. |
 | `scroll_bar` | `track`, `thumb`; optional `viewport` part, or virtual `content-size` / `viewport-size` and a bound offset in `bind:value`. With a `scroll_view part=viewport`, the track overlays the viewport without taking layout space. `visibility` accepts `scrolling`, `hover`, or `always`. |
 | `toggle` | `trigger`. Use `bind:value` for checked state. |
@@ -162,20 +162,38 @@ example `slot control label_ref="#field-label"`. Ordinary nested wrappers preser
 Missing, ambiguous, and self references resolve to an empty link. Mount reconciliation updates
 the links when targets appear, disappear, or change on reload.
 
-`aria-label` sets the accessible name and `aria-invalid` accepts a boolean. `#true` sets the invalid
-semantics flag and matches `:invalid`. Supported `role` values include `box`, `text`, `textbox`,
+`aria-label` sets the accessible name and `aria-invalid=#true` sets the invalid semantics flag and
+matches `:invalid`. `aria-hidden` is a boolean on any element. In Fret, `#true` excludes the subtree
+from paint, input, focus, and accessibility projection without removing it from layout. `#false`
+clears authored hiding and makes the node eligible again unless another rule or an ancestor hides
+it. Clearing the flag does not move focus back automatically.
+
+Supported `role` values include `box`, `text`, `textbox`,
 `textarea`, `button`, `img`, `viewport`, `custom`, `scroll-view`, `scrollbar`, `checkbox`, `switch`,
 `radio`, `radiogroup`, `combobox`, `listbox`, `option`, `menu`, `menuitem`, `menuitemcheckbox`,
 `separator`, `tree`, `treeitem`, `tablist`, `tab`, `tabpanel`, `spinbutton`, `slider`, `splitter`,
-`dialog`, `alertdialog`, `table`, `row`, `columnheader`, `cell`, `progressbar`, `alert`, and `status`.
-`auto`, `#null`, and unknown names leave role inference to the tree.
+`dialog`, `alertdialog`, `table`, `row`, `columnheader`, `cell`, `progressbar`, `alert`, `status`,
+`menubar`, `menuitemradio`, `toolbar`, `tooltip`, `meter`, `form`, `heading`, `link`, `list`,
+`listitem`, `grid`, `gridcell`, `navigation`, `main`, `region`, and `group`.
+Use `auto` or `#null` to infer the role. Unknown literal role names are errors.
 Semantic properties accept one-way expressions. `aria-orientation` sets a radio group's navigation
 axis. `aria-valuenow` sets a progress indicator's numeric value on the 0–100 scale. Flush the mount
 to apply reactive changes to its semantic nodes.
 
 ### Attaching Rust Subtrees
 
-Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree. Mounts that track changes report the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
+Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree. Mounts that track changes report the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#5-tree-ownership--single-patch-path)
+
+For a `tree_view`, put a `host_slot` with `part=content` inside a vertical `scroll_view`. Set
+`row-template="MyRow"` to mount fixed-structure row instances with writable string state
+`row_key` and `label` and one `part=item`. The name first matches an entry in the current module
+exactly, then resolves in the `tree_view` element's file namespace. Imported row templates must
+be exported. The host still supplies the model with `BaseRuntime::set_tree_view_rows` for each
+mount. `row-capacity` defaults to 32 and must cover the visible rows and any pinned row. Values
+below 1 are clamped to 1. `row-overscan` defaults to 2 and is clamped to `0..row-capacity`.
+An empty or unresolved name leaves the logical rows in place without rendering a row skin.
+Bindings and source reloads update the declarative skin. An explicit `set_tree_view_skin`
+override takes precedence across reloads.
 
 ---
 
@@ -183,6 +201,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 
 ### One-Way & Two-Way Bindings
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
+- A whole binding such as `row-template="{row-template}"` resolves an exact hyphenated declaration in the template. Put spaces around `-` to subtract values with the same names.
 - **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). The last declaration of the canonical property supplies the binding and value. A caller's forwarded property overrides template defaults. A literal or one-way property clears the write target. Direct authored children of a toggle can read its effective `checked` value using `$self.checked`.
 - `UiAction::SetPath` carries the originating `seat`, presenting root (`surface`), `tx`, and optional `channel`. An explicitly declared flat key such as `position.x` takes precedence over the dotted vector component. `position[0]` always selects the first channel of a declared vector. For host edits, use the canonical `path` to fetch the latest vector and merge the action's channel onto it. Capture that channel's baseline on `Begin` and merge it back on `Cancel`.
 - **Events** use `on-click="hud.cast"` or `on-click="{on_click}"`. Use `<pkg>.<action>` namespacing in reusable packages. `arg="{row.id}"` supplies the `UiAction::Trigger` payload. Triggers include the seat, presenting root, and transaction. A container with `pointer-filter="ignore-self"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container. `on-context-menu` handles a secondary press, Context Menu, Shift+F10, and accessible invocation. Its action also carries the opening point.
@@ -295,14 +314,14 @@ Factors, opacity, mix amounts, and lightness deltas clamp to `[0, 1]`. Non-finit
 | `text`, `label` | `value` | `text`, `button`, `text_input` / `text-input`, `text_area` / `text-area` |
 
 ### Supported Style & Text Properties
-- **Layout (`taffy 0.16`)** includes `display` (`none|flex|grid`), `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, and `aspect-ratio` (a positive number or width-to-height string such as `"16 / 9"`). Flex and positioning properties include `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `flex-basis`, `align-items`, `align-self`, `align-content`, `justify-content`, and `position` (`relative|absolute|sticky`). `row-gap` and `column-gap` set spacing per axis. `border-start-width` and `border-end-width` follow the layout direction. Edge groups `padding`, `margin` and `inset` support `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`, `-x`, and `-y`.
+- **Layout (`taffy 0.16`)** includes `display` (`none|flex|grid`), `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, and `aspect-ratio` (a positive number or width-to-height string such as `"16 / 9"`). Flex and positioning properties include `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|nowrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `flex-basis`, and `position` (`relative|absolute|sticky`). `align-items` accepts `start|center|end|stretch|baseline`. `align-self`, `justify-items`, and `justify-self` also accept `auto`. `align-content` adds `auto` to the `justify-content` values of `start|center|end|stretch|space-between|space-around|space-evenly`. `row-gap` and `column-gap` set spacing per axis. `border-start-width` and `border-end-width` follow the layout direction. Edge groups `padding`, `margin` and `inset` support `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`, `-x`, and `-y`.
 - **Grid** accepts `grid-template-columns` and `grid-template-rows` such as `"repeat(auto-fit, minmax(12rem, 1fr))"`. Use `auto-fill` to keep empty tracks. `grid-auto-columns` and `grid-auto-rows` size implicit tracks. `grid-auto-flow` accepts `row`, `column`, `"row dense"`, and `"column dense"`. `grid-column` and `grid-row` accept `auto`, a nonzero line number, `"span 2"`, `"1 / 3"`, or `"2 / span 2"`. Set `justify-items` for the container and `justify-self` for an individual item.
 - **Lengths** accept `min-content` and `max-content` for width, height, flex basis, and supported grid track sizes. Taffy 0.16 accepts numeric lengths, percentages, and `auto` for the `min-*` and `max-*` constraints. Quote composite lengths such as `"clamp(12rem, calc(50% - 8px), 90vw)"`. The expressions support nested `calc`, `min`, `max`, `clamp`, arithmetic, and `px`, `%`, `rem`, `vw`, `vh`, `vmin`, and `vmax`. Percentages use the property's layout basis. Non-finite arithmetic resolves to zero.
 - **Clipping and scrolling** use `clip-children=#true` to clip descendants on both axes. `reveal-width` and `reveal-height` scale the corresponding outer layout axis by a fraction from zero to one. Descendants keep their natural layout and are clipped on the revealed axes. `scroll-axis` accepts `vertical`, `horizontal`, and `both`. `scroll-mode=reserve` keeps scrollbar space allocated even when the content fits. `overflow-anchor=auto` preserves visible content when preceding content shifts. Set `overflow-anchor=none` to opt out. `overscroll-behavior=contain` stops scroll chaining at the container boundary. The default is `auto`.
 - **Sticky positioning** keeps the node in flow and offsets it visually as its scroll viewport moves. Use `inset-top`, `inset-bottom`, `inset-left`, or `inset-right` to select the pinned edges. Percentages use the nearest scroll viewport. The parent's content box limits the offset.
 - **Embedded viewports** accept `stretch-shrink` as a positive target-resolution divisor. For example, `stretch-shrink=2` halves both dimensions reported by `UiTree::viewport_target_size` while keeping the fitted display region unchanged.
 - **Polygon clipping** uses `clip-path="polygon(15% 0%, 100% 0%, 85% 100%, 0% 100%)"` to clip the node and its inline descendants, including pointer hits, without an intermediate texture. Supply three to eight strictly convex vertices in either winding. Each coordinate is a percentage of the corresponding border-box dimension or a logical `px` offset from its origin. Mixed units are checked in a `100 × 100` reference box and resolved again at layout size. If the resolved shape is no longer convex, it is empty. `clip-path=none` removes the clip.
-- **Visual & Hit-Test** properties include `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `cursor` (for example `auto`, `pointer`, `text`, `ew-resize`), `pointer-filter` (`pass|stop|ignore-self|ignore-tree`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, and `rotation`.
+- **Visual & Hit-Test** properties include `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `cursor` (CSS-style names such as `auto`, `pointer`, `text`, and `ew-resize`), `pointer-filter` (`pass|stop|stop-scroll|ignore-self|ignore-tree`), `stop-propagation` (`#true|#false`), `z-index`, `focus-mode` (`none|click|all|accessibility`), `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, and `rotation`.
 - **2.5D transforms** add `skew-x`, `skew-y`, `rotate-x`, `rotate-y`, `translate-z`, and `perspective`. Angles use radians or strings such as `"12deg"`. Depth and camera distance use logical pixels. Positive `translate-z` approaches the camera, and non-positive `perspective` disables the camera effect. The default `origin-x` and `origin-y` are both `0.5`. Transforms affect paint and pointer geometry, not layout.
 - Use `hit-slop` with a length to expand a pointer target on all four sides without changing layout or paint. For example, `width 1; hit-slop 2.5` makes a 6px-wide divider target. Ancestor clips and input eligibility still apply.
 - **Quad decoration** supports `border-style` (`solid|dashed`) and `background-clip` (`border-box|padding-box`). The default `border-box` places the border over the fill. `padding-box` keeps the fill inside a solid border. Dashed borders always use `border-box` so their gaps still show the fill. `ring-color`, `ring-width`, and `ring-offset` paint a focus ring around a visible quad.

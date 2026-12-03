@@ -20,6 +20,7 @@ pub(super) enum SemanticProperty {
     Role,
     Label,
     Invalid,
+    Hidden,
     Expanded,
     Live,
     Orientation,
@@ -41,10 +42,11 @@ pub(super) enum SemanticProperty {
 impl SemanticProperty {
     pub(super) const RELATIONS: [Self; 3] =
         [Self::LabelledBy, Self::DescribedBy, Self::ErrorMessage];
-    pub(super) const ALL: [Self; 19] = [
+    pub(super) const ALL: [Self; 20] = [
         Self::Role,
         Self::Label,
         Self::Invalid,
+        Self::Hidden,
         Self::Expanded,
         Self::Live,
         Self::Orientation,
@@ -72,6 +74,7 @@ impl SemanticProperty {
             Self::Role => "role",
             Self::Label => "aria-label",
             Self::Invalid => "aria-invalid",
+            Self::Hidden => "aria-hidden",
             Self::Expanded => "aria-expanded",
             Self::Live => "aria-live",
             Self::Orientation => "aria-orientation",
@@ -226,6 +229,13 @@ pub(super) fn apply(
             .or_else(|| defaults.placeholder.clone());
         patched += usize::from(tree.set_text_placeholder(id, hint));
     }
+    if fields.contains(&SemanticProperty::Hidden) {
+        let hidden = changes
+            .prop(id, SemanticProperty::Hidden.name())
+            .and_then(UiValue::as_bool)
+            .unwrap_or(false);
+        patched += usize::from(tree.set_aria_hidden(id, hidden));
+    }
     let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
     let mut semantics_changed = 0;
     for &field in fields {
@@ -246,9 +256,10 @@ pub(super) fn apply(
                     .or_else(|| defaults.label.clone()),
             ),
             SemanticProperty::Invalid | SemanticProperty::Secret => {
-                let flag = match field {
-                    SemanticProperty::Invalid => SemanticsFlags::INVALID,
-                    _ => SemanticsFlags::SECRET,
+                let flag = if field == SemanticProperty::Invalid {
+                    SemanticsFlags::INVALID
+                } else {
+                    SemanticsFlags::SECRET
                 };
                 let enabled = value
                     .and_then(UiValue::as_bool)
@@ -306,7 +317,7 @@ pub(super) fn apply(
                     .map(SmolStr::new)
                     .or_else(|| defaults.test_id.clone()),
             ),
-            SemanticProperty::Placeholder => continue,
+            SemanticProperty::Hidden | SemanticProperty::Placeholder => continue,
             SemanticProperty::LabelledBy | SemanticProperty::DescribedBy => {
                 let labelled = field == SemanticProperty::LabelledBy;
                 let relation = if matches!(value, None | Some(UiValue::Null)) {

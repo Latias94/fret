@@ -1,4 +1,9 @@
-use std::{path::Path, process::Command};
+use std::{
+    fs::{self, File},
+    path::Path,
+    process::Command,
+    time::{Duration, UNIX_EPOCH},
+};
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -28,6 +33,47 @@ fn cli_output_matches_generated_fixture() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, GENERATED.as_bytes());
+}
+
+#[test]
+fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("nested/bindings.rs");
+    let source = directory.path().join("feature.fret");
+    let run = |flag| {
+        let result = Command::new(env!("CARGO_BIN_EXE_fret"))
+            .args(["bindgen", "--entry", "Feature"])
+            .arg(&source)
+            .arg(flag)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stdout.is_empty());
+    };
+    let document = "template Feature { button width=100 on-click=save; }";
+    fs::write(&source, document).unwrap();
+    run("-o");
+    let original = fs::read(&output).unwrap();
+    let time = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    File::options()
+        .write(true)
+        .open(&output)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    fs::write(&source, document.replace("width=100", "width=120")).unwrap();
+    run("--output");
+    assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), time);
+    assert_eq!(fs::read(&output).unwrap(), original);
+    fs::write(&source, document.replace("on-click=save", "on-click=apply")).unwrap();
+    run("-o");
+    assert_ne!(fs::read(&output).unwrap(), original);
+    assert_ne!(fs::metadata(&output).unwrap().modified().unwrap(), time);
 }
 
 #[test]

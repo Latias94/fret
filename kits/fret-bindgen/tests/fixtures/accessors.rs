@@ -65,6 +65,73 @@ impl Paths {
             pos_x: store.key(Self::POS_X),
         }
     }
+
+    pub fn writer<'a>(&'a self, store: &'a mut ::fret_data::DataStore) -> PathWriter<'a> {
+        PathWriter { paths: self, store }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug)]
+pub struct PathWriter<'a> {
+    paths: &'a Paths,
+    store: &'a mut ::fret_data::DataStore,
+}
+
+#[allow(dead_code)]
+impl PathWriter<'_> {
+    pub fn get_initial(&self) -> ::core::option::Option<<[::core::primitive::f32; 2] as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+        self.store.get_typed_ref(self.paths.initial)
+    }
+
+    #[must_use]
+    pub fn set_initial(&mut self, value: [::core::primitive::f32; 2]) -> bool {
+        self.store.set_typed(self.paths.initial, value)
+    }
+
+    pub fn get_locked(&self) -> ::core::option::Option<<[::core::primitive::f32; 2] as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+        self.store.get_typed_ref(self.paths.locked.0)
+    }
+
+    pub fn get_locked_x(&self) -> ::core::option::Option<::core::primitive::f32> {
+        self.paths.locked_x.get(self.store)
+    }
+
+    pub fn get_pos(&self) -> ::core::option::Option<<[::core::primitive::f32; 3] as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+        self.store.get_typed_ref(self.paths.pos)
+    }
+
+    #[must_use]
+    pub fn set_pos(&mut self, value: [::core::primitive::f32; 3]) -> bool {
+        self.store.set_typed(self.paths.pos, value)
+    }
+
+    pub fn get_pos_x_channel(&self) -> ::core::option::Option<::core::primitive::f32> {
+        self.paths.pos_x_channel.get(self.store)
+    }
+
+    #[must_use]
+    pub fn set_pos_x_channel(&mut self, value: ::core::primitive::f32) -> bool {
+        self.paths.pos_x_channel.set(self.store, value)
+    }
+
+    pub fn get_pos_y(&self) -> ::core::option::Option<f64> {
+        self.paths.pos_y.get(self.store)
+    }
+
+    #[must_use]
+    pub fn set_pos_y(&mut self, value: f64) -> bool {
+        self.paths.pos_y.set(self.store, value)
+    }
+
+    pub fn get_pos_x(&self) -> ::core::option::Option<<i32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+        self.store.get_typed_ref(self.paths.pos_x)
+    }
+
+    #[must_use]
+    pub fn set_pos_x(&mut self, value: i32) -> bool {
+        self.store.set_typed(self.paths.pos_x, value)
+    }
 }
 
 #[allow(dead_code)]
@@ -104,6 +171,30 @@ impl Actions {
 
     pub fn decode(&self, _id: ::fret_data::ActionId) -> ::core::option::Option<Action> {
         ::core::option::Option::None
+    }
+}
+
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
+pub struct Bindings {
+    pub paths: Paths,
+    pub actions: Actions,
+}
+
+#[allow(dead_code)]
+impl Bindings {
+    pub fn intern(store: &mut ::fret_data::DataStore, namespace: &::fret_data::MountId) -> Self {
+        Self {
+            paths: Paths::intern(store, namespace),
+            actions: Actions::intern(store),
+        }
+    }
+
+    pub fn decode_action(&self, action: &::fret_data::UiAction) -> ::core::option::Option<Action> {
+        match action {
+            ::fret_data::UiAction::Trigger { action, .. } => self.actions.decode(*action),
+            _ => ::core::option::Option::None,
+        }
     }
 }
 

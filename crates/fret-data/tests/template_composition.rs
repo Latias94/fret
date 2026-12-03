@@ -16,6 +16,52 @@ fn mount(source: &str) -> (UiTree, DataStore, fret_data::patch::MountedBlueprint
 }
 
 #[test]
+fn direct_bindings_resolve_hyphenated_template_parameters_without_changing_subtraction() {
+    let (tree, _, mount) = mount(
+        r#"
+        template Row {
+            param row-template "DefaultRow"
+            param row 42
+            param template 12
+            text id=name value="{row-template}"
+            box id=spaced width="{row - template}"
+        }
+        template Arithmetic {
+            param row 44
+            param template 12
+            box id=unspaced width="{row-template}"
+        }
+        template Main {
+            use Row row-template="CustomRow"
+            use Arithmetic
+        }
+        "#,
+    );
+    let name = tree.find_by_key(mount.root(), "name").unwrap();
+    assert_eq!(tree.kind(name), Some(&NodeKind::Text("CustomRow".into())));
+    for (id, width) in [("spaced", 30.0), ("unspaced", 32.0)] {
+        let node = tree.find_by_key(mount.root(), id).unwrap();
+        assert_eq!(tree.style(node).unwrap().width, Length::Px(width));
+    }
+}
+
+#[test]
+fn a_hyphenated_parameter_does_not_make_a_placement_metric_writable() {
+    let error = parse_blueprint(
+        r#"
+        template Main {
+            param "--available-width" 100
+            text_input bind:value="{--available-width}"
+        }
+        "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap_err();
+    assert!(error.message.contains("layout metrics are read-only"));
+}
+
+#[test]
 fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
     let (mut tree, mut store, mut mount) = mount(
         r#"

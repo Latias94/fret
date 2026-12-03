@@ -24,7 +24,7 @@ pub use blueprint::{
     SourceSpan, SourceStore, UiBlueprint, parse_blueprint,
 };
 pub use environment::{Breakpoints, ColorScheme, SurfaceEnvironment};
-pub use fret_core::{ActionId, ActionInterner};
+pub use fret_core::{ActionId, ActionInterner, UiAction};
 pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
 pub use patch::{
     GuardedRowAction, InstanceId, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,

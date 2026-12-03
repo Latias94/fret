@@ -1414,11 +1414,21 @@ fn constant(module: &CompiledModule, entry: &Entry) -> Option<UiValue> {
     }
 }
 
+fn enum_accepts_bool(name: &str) -> bool {
+    matches!(name, "focus-mode" | "aria-current")
+}
+
+pub(super) fn valid_enum_value(name: &str, values: &[&str], value: &UiValue) -> bool {
+    *value == UiValue::Null
+        || enum_accepts_bool(name) && value.as_bool().is_some()
+        || value.as_str().is_some_and(|value| values.contains(&value))
+}
+
 fn valid_property_kind(name: &str, expected: PropType, actual: ValueKind) -> bool {
     use PropType::*;
     use ValueKind as K;
     actual == K::Null
-        || matches!(name, "focus-mode" | "aria-current") && actual == K::Bool
+        || enum_accepts_bool(name) && actual == K::Bool
         || match expected {
             Any => true,
             Bool => actual == K::Bool,
@@ -1464,10 +1474,7 @@ fn valid_property_value(name: &str, expected: PropType, value: &UiValue) -> bool
         return false;
     }
     match expected {
-        Enum(values) => {
-            matches!(name, "focus-mode" | "aria-current") && value.as_bool().is_some()
-                || value.as_str().is_some_and(|value| values.contains(&value))
-        }
+        Enum(values) => valid_enum_value(name, values, value),
         Color | Value(ValueKind::Color) => value.as_color().is_some(),
         Length if super::style::is_layout_length(name) => true,
         Length | Value(ValueKind::Length) if name != "line-height" => value.length().is_some(),

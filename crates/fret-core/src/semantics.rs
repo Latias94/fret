@@ -237,68 +237,79 @@ impl SemanticsNumeric {
     }
 }
 
-impl SemanticsRole {
-    /// Resolves a role name as used by authored UI.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "auto" => Self::Auto,
-            "box" | "generic" => Self::Box,
-            "text" | "label" => Self::Text,
-            "textbox" | "text-input" => Self::TextInput,
-            "textarea" | "text-area" | "multiline-text-input" => Self::MultilineTextInput,
-            "button" => Self::Button,
-            "img" | "image" => Self::Image,
-            "viewport" => Self::Viewport,
-            "custom" => Self::Custom,
-            "scroll-view" => Self::ScrollView,
-            "checkbox" | "check-box" => Self::CheckBox,
-            "combobox" | "combo-box" => Self::ComboBox,
-            "switch" => Self::Switch,
-            "slider" => Self::Slider,
-            "separator" => Self::Separator,
-            "splitter" => Self::Splitter,
-            "scrollbar" | "scroll-bar" => Self::ScrollBar,
-            "radio" | "radio-button" => Self::RadioButton,
-            "radiogroup" | "radio-group" => Self::RadioGroup,
-            "listbox" | "list-box" => Self::ListBox,
-            "option" => Self::Option,
-            "menu" => Self::Menu,
-            "menubar" | "menu-bar" => Self::MenuBar,
-            "menuitem" | "menu-item" => Self::MenuItem,
-            "menuitemcheckbox" | "menu-item-checkbox" => Self::MenuItemCheckBox,
-            "menuitemradio" | "menu-item-radio" => Self::MenuItemRadio,
-            "toolbar" => Self::Toolbar,
-            "tooltip" => Self::Tooltip,
-            "meter" => Self::Meter,
-            "form" => Self::Form,
-            "heading" => Self::Heading,
-            "link" => Self::Link,
-            "list" => Self::List,
-            "listitem" | "list-item" => Self::ListItem,
-            "grid" => Self::Grid,
-            "gridcell" | "grid-cell" => Self::GridCell,
-            "navigation" => Self::Navigation,
-            "main" => Self::Main,
-            "region" => Self::Region,
-            "group" => Self::Group,
-            "tree" => Self::Tree,
-            "treeitem" | "tree-item" => Self::TreeItem,
-            "tablist" | "tabs" => Self::Tabs,
-            "tab" => Self::Tab,
-            "tabpanel" | "tab-panel" => Self::TabPanel,
-            "spinbutton" | "spin-button" => Self::SpinButton,
-            "dialog" => Self::Dialog,
-            "alertdialog" | "alert-dialog" => Self::AlertDialog,
-            "progressbar" | "progress-indicator" => Self::ProgressIndicator,
-            "table" => Self::Table,
-            "row" => Self::Row,
-            "cell" => Self::Cell,
-            "columnheader" | "column-header" => Self::ColumnHeader,
-            "alert" => Self::Alert,
-            "status" => Self::Status,
-            _ => return None,
-        })
-    }
+macro_rules! authored_roles {
+    ($($name:literal => $role:ident),+ $(,)?) => {
+        impl SemanticsRole {
+            /// Role names accepted by the authored UI grammar.
+            pub const AUTHORED_NAMES: &'static [&'static str] = &[$($name),+];
+
+            /// Resolves a role name as used by authored UI.
+            pub fn from_name(name: &str) -> Option<Self> {
+                Some(match name {
+                    $($name => Self::$role,)+
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
+authored_roles! {
+    "auto" => Auto,
+    "box" => Box,
+    "text" => Text,
+    "textbox" => TextInput,
+    "textarea" => MultilineTextInput,
+    "button" => Button,
+    "img" => Image,
+    "viewport" => Viewport,
+    "custom" => Custom,
+    "scroll-view" => ScrollView,
+    "checkbox" => CheckBox,
+    "combobox" => ComboBox,
+    "switch" => Switch,
+    "slider" => Slider,
+    "separator" => Separator,
+    "splitter" => Splitter,
+    "scrollbar" => ScrollBar,
+    "radio" => RadioButton,
+    "radiogroup" => RadioGroup,
+    "listbox" => ListBox,
+    "option" => Option,
+    "menu" => Menu,
+    "menubar" => MenuBar,
+    "menuitem" => MenuItem,
+    "menuitemcheckbox" => MenuItemCheckBox,
+    "menuitemradio" => MenuItemRadio,
+    "toolbar" => Toolbar,
+    "tooltip" => Tooltip,
+    "meter" => Meter,
+    "form" => Form,
+    "heading" => Heading,
+    "link" => Link,
+    "list" => List,
+    "listitem" => ListItem,
+    "grid" => Grid,
+    "gridcell" => GridCell,
+    "navigation" => Navigation,
+    "main" => Main,
+    "region" => Region,
+    "group" => Group,
+    "tree" => Tree,
+    "treeitem" => TreeItem,
+    "tablist" => Tabs,
+    "tab" => Tab,
+    "tabpanel" => TabPanel,
+    "spinbutton" => SpinButton,
+    "dialog" => Dialog,
+    "alertdialog" => AlertDialog,
+    "progressbar" => ProgressIndicator,
+    "table" => Table,
+    "row" => Row,
+    "cell" => Cell,
+    "columnheader" => ColumnHeader,
+    "alert" => Alert,
+    "status" => Status,
 }
 
 impl SemanticsNode {
@@ -477,6 +488,40 @@ impl UiTree {
         }
     }
 
+    /// Sets the authored `aria-hidden` state independently of [`SemanticsNode::flags`].
+    /// Returns whether the authored state changed.
+    pub fn set_aria_hidden(&mut self, id: NodeId, hidden: bool) -> bool {
+        let Some(style) = self.styles.flags.get_mut(id) else {
+            return false;
+        };
+        if !style.set_aria_hidden(hidden) {
+            return false;
+        }
+        if !self
+            .authored_semantics(id)
+            .is_some_and(|node| node.flags.contains(F::HIDDEN))
+        {
+            self.semantic_visibility_changed(id, hidden);
+        }
+        true
+    }
+
+    fn semantic_visibility_changed(&mut self, id: NodeId, hidden: bool) {
+        self.invalidate_paint_order();
+        self.invalidate(
+            id,
+            DirtyFlags::A11Y | DirtyFlags::PAINT | DirtyFlags::HIT,
+            InvalidationCause::Semantics,
+        );
+        if hidden {
+            self.on_lifecycle_transition(crate::lifecycle::Transition::NodeHidden(id));
+        }
+        self.invalidate_pointer_geometry();
+        if let Some(parent) = self.parent(id) {
+            self.mark_semantics(parent);
+        }
+    }
+
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
         pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
@@ -497,7 +542,7 @@ impl UiTree {
             let flags = |node: Option<&SemanticsNode>| node.map_or(F::empty(), |n| n.flags);
             let next = flags(semantics.as_ref());
             let changed = flags(current) ^ next;
-            let mut dirty = DirtyFlags::A11Y | self.text_semantics_dirty(id, current, semantics.as_ref());
+            let dirty = DirtyFlags::A11Y | self.text_semantics_dirty(id, current, semantics.as_ref());
             let previous_descendant = current.and_then(|node| node.active_descendant);
             let next_descendant = semantics.as_ref().and_then(|node| node.active_descendant);
             let managed = self.control_semantics.get(id).and_then(|node| node.active_descendant);
@@ -506,24 +551,19 @@ impl UiTree {
                 Some(node) => self.semantics.insert(id, node),
                 None => self.semantics.remove(id),
             };
-            let hidden_changed = changed.contains(F::HIDDEN);
-            if hidden_changed {
-                self.invalidate_paint_order();
-                dirty |= DirtyFlags::PAINT | DirtyFlags::HIT;
-            }
             self.invalidate(id, dirty, InvalidationCause::Semantics);
+            let hidden_changed = changed.contains(F::HIDDEN) && !self.styles.flags[id].aria_hidden();
+            let hidden = next.contains(F::HIDDEN);
             let pseudo = if changed.is_empty() { PseudoState::empty() } else { self.refresh_pseudo_sources(id) };
-            let input_changed = if hidden_changed && next.contains(F::HIDDEN) {
-                self.on_lifecycle_transition(crate::lifecycle::Transition::NodeHidden(id));
-                true
-            } else {
-                self.retire_pseudo_input(id, pseudo) || hidden_changed
-            };
-            if input_changed {
+            if hidden_changed {
+                self.semantic_visibility_changed(id, hidden);
+            } else if changed.contains(F::DEBUG_OVERLAY) && let Some(parent) = self.parent(id) {
+                self.mark_semantics(parent);
+            }
+            if !(hidden_changed && hidden) && self.retire_pseudo_input(id, pseudo) {
                 self.invalidate_pointer_geometry();
             }
             if changed.contains(F::SECRET) { self.invalidate_text_presentation(id); }
-            if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let mut flags = self.surface_ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {

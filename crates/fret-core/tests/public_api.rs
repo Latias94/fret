@@ -1,7 +1,7 @@
 use fret_core::{
     ActionId, ChangeSource, EventKind, NodeKind, NodeStyle, TreeError, UiAction, UiTree,
     behaviors::{KeyframeError, KeyframeTrack, Layer, LayerKind, MotionProperty},
-    layout::{AlignItems, LayoutPass, Length, ViewportMetrics},
+    layout::{AlignItems, FlexWrap, LayoutPass, Length, ViewportMetrics},
 };
 use fret_render::{Color, Corners, NineSliceInsets, TextureId, UvRect};
 
@@ -207,7 +207,7 @@ fn sensory_feedback_is_opt_in_and_drops_new_cues_when_full() {
 }
 
 #[test]
-fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
+fn nine_slice_and_flex_properties_use_canonical_order_and_keywords() {
     let mut tree = UiTree::new();
     let sprite = tree.spawn(
         NodeKind::Sprite {
@@ -234,10 +234,15 @@ fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
             ..
         })
     ));
-    let _ = tree
-        .node_mut(sprite)
-        .is_ok_and(|mut node| node.apply_property("align-items", &"bottom-left".into()));
-    assert_eq!(tree.style(sprite).unwrap().align_items, AlignItems::END);
+    let mut style = NodeStyle::default();
+    assert!(style.apply_property("align-items", &"baseline".into()));
+    assert_eq!(style.align_items, AlignItems::BASELINE);
+    assert!(!style.apply_property("align-items", &"bottom-left".into()));
+    assert!(style.apply_property("flex-wrap", &"wrap".into()));
+    assert_eq!(style.flex_wrap, FlexWrap::Wrap);
+    assert!(style.apply_property("flex-wrap", &"nowrap".into()));
+    assert_eq!(style.flex_wrap, FlexWrap::NoWrap);
+    assert!(!style.apply_property("flex-wrap", &"no-wrap".into()));
 }
 
 #[test]

@@ -26,6 +26,7 @@ pub(super) struct ManifestBody {
     template: Option<ManifestEntry>,
     sites: Vec<SiteEntry>,
     calls: Vec<Call>,
+    row_templates: Vec<(u32, SmolStr)>,
     parameters: SmallVec<[Parameter; 4]>,
     state: FxHashMap<SmolStr, Span>,
     implicit_parameters: bool,
@@ -168,17 +169,17 @@ impl ManifestGraph {
         Ok(())
     }
 
-    fn reachable(&self, root: usize) -> Vec<usize> {
+    fn reachable(&self, program: &CompiledModule, root: usize) -> Vec<usize> {
         let mut seen = FxHashSet::default();
         let mut pending: SmallVec<[_; 8]> = smallvec![root];
         while let Some(body) = pending.pop() {
             if seen.insert(body) {
-                pending.extend(
-                    self.bodies[body]
-                        .calls
-                        .iter()
-                        .filter_map(|call| call.callee),
-                );
+                let body = &self.bodies[body];
+                pending.extend(body.calls.iter().filter_map(|call| call.callee));
+                pending.extend(body.row_templates.iter().filter_map(|(file, name)| {
+                    let template = program.scoped_entry_template_name(*file, name)?;
+                    program.templates.get(template)?.index()
+                }));
             }
         }
         let mut ordered: Vec<_> = seen.into_iter().collect();
@@ -391,6 +392,17 @@ impl ManifestBody {
         parameter: Option<(usize, Option<&Entry>)>,
         in_template: bool,
     ) -> Parsed<()> {
+        if in_template
+            && node.tag == "tree_view"
+            && let Some(entry) = node
+                .entries
+                .iter()
+                .rfind(|entry| parameter_name(entry.field()) == "row-template")
+            && let PropExpr::Literal(crate::UiValue::Str(name)) = &entry.value
+        {
+            self.row_templates
+                .push((entry.span.file_id, SmolStr::new(name.as_ref())));
+        }
         if in_template && !is_flow(&node.tag) && super::expand::projected_content(node) {
             let rest = self.take_rest_marker(node);
             let mut properties = Vec::new();
@@ -497,7 +509,7 @@ impl CompiledModule {
             .get(template)
             .and_then(Template::index)
             .ok_or_else(|| invalid(Span::default(), format!("unknown template `{template}`")))?;
-        let reachable = self.manifest.reachable(root);
+        let reachable = self.manifest.reachable(self, root);
         Ok(self.describe(reachable.into_iter(), ManifestScope::Entry(root)))
     }
 

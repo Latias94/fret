@@ -53,14 +53,14 @@ fn authored_roles_project_to_their_accesskit_roles() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let roles = [
         ("menubar", Role::MenuBar),
-        ("menu-item-radio", Role::MenuItemRadio),
+        ("menuitemradio", Role::MenuItemRadio),
         ("toolbar", Role::Toolbar),
         ("meter", Role::Meter),
         ("tooltip", Role::Tooltip),
         ("heading", Role::Heading),
         ("link", Role::Link),
         ("list", Role::List),
-        ("list-item", Role::ListItem),
+        ("listitem", Role::ListItem),
         ("grid", Role::Grid),
         ("gridcell", Role::GridCell),
         ("navigation", Role::Navigation),

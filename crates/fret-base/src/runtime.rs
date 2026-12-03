@@ -11,7 +11,10 @@ pub(crate) mod toasts;
 mod transaction;
 pub(crate) mod tree_view;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use fret_core::{
     ActionId, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId, TransactionId,
@@ -24,7 +27,8 @@ use fret_core::{
 use fret_data::{
     BlueprintError, DataStore, PathId, UiBlueprint, UiValue,
     patch::{
-        InstanceId, MountDelta, MountOptions, MountedBlueprint, SubtreeBindings, patch_blueprint,
+        CompiledModule, InstanceId, MountDelta, MountOptions, MountedBlueprint, SubtreeBindings,
+        patch_blueprint,
     },
     store::StoreId,
 };
@@ -140,6 +144,12 @@ impl ControlState {
     }
 }
 
+#[derive(Debug)]
+struct MountedControls {
+    module: Weak<CompiledModule>,
+    ids: FxHashSet<ControlId>,
+}
+
 /// Retains controls for one tree and store. A presenter supplies input events and frame numbers.
 #[derive(Debug, Default)]
 pub struct BaseRuntime {
@@ -147,7 +157,7 @@ pub struct BaseRuntime {
     projector: Option<ControlProjector>,
     controls: SlotMap<ControlId, ControlState>,
     roots: FxHashMap<NodeId, ControlId>,
-    mount_controls: FxHashMap<InstanceId, FxHashSet<ControlId>>,
+    mount_controls: FxHashMap<InstanceId, MountedControls>,
     owners: FxHashMap<NodeId, PartOwner>,
     frame: u64,
     in_flight_writes: SmallVec<[InFlightWrite; 4]>,
@@ -375,7 +385,7 @@ impl BaseRuntime {
                     || tree.kind(node).is_none()
                 {
                     if let Some(controls) = self.mount_controls.get_mut(&instance) {
-                        controls.remove(&id);
+                        controls.ids.remove(&id);
                     }
                     self.retire(tree, store, id, &mut removed);
                     candidates.extend(tree.children(node));
@@ -386,11 +396,23 @@ impl BaseRuntime {
             && let Some(controls) = self.mount_controls.remove(&instance)
         {
             // An observer may already have drained the mount's final delta.
-            let mut controls: SmallVec<[_; 8]> = controls.into_iter().collect();
+            let mut controls: SmallVec<[_; 8]> = controls.ids.into_iter().collect();
             controls.sort_unstable();
             for id in controls {
                 self.retire(tree, store, id, &mut removed);
             }
+        }
+        if let Some(controls) = self.mount_controls.get_mut(&instance)
+            && controls.module.as_ptr() != Arc::as_ptr(mount.module())
+        {
+            controls.module = Arc::downgrade(mount.module());
+            affected.extend(
+                controls
+                    .ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| matches!(self.controls[id].behavior, Behavior::TreeView(_))),
+            );
         }
         for &node in &delta.parts_changed {
             if self.control(node).is_none() && registry::mounted_spec(mount, node).is_some() {
@@ -409,7 +431,14 @@ impl BaseRuntime {
                 registry::mounted_spec(mount, node).filter(|_| tree.kind(node).is_some())
             {
                 let id = self.ensure_control(node, spec);
-                self.mount_controls.entry(instance).or_default().insert(id);
+                self.mount_controls
+                    .entry(instance)
+                    .or_insert_with(|| MountedControls {
+                        module: Arc::downgrade(mount.module()),
+                        ids: FxHashSet::default(),
+                    })
+                    .ids
+                    .insert(id);
                 affected.push(id);
             }
         }
@@ -528,7 +557,7 @@ impl BaseRuntime {
                 }
                 Behavior::Collection(_) => self.configure_collection_parts(tree, store, mount, id),
                 Behavior::Layers(_) => self.configure_layer_parts(tree, store, mount, id),
-                Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, id),
+                Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, mount, id),
                 _ => {}
             }
             self.sync_port(tree, store, mount, id);

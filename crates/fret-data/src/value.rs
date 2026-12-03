@@ -385,15 +385,20 @@ mod private {
 /// Converts a supported Rust type to and from its canonical value variant.
 pub trait UiValueCodec: private::Sealed + Sized {
     const KIND: ValueKind;
+    /// A zero-copy view, or the decoded value itself for scalar and fixed-size types.
+    type Borrowed<'a>;
     /// Returns `None` if the value cannot be represented by the storage kind.
     fn encode(self) -> Option<UiValue>;
     fn decode(value: &UiValue) -> Option<Self>;
+    fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>>;
 }
 macro_rules! codec {
-    ($ty:ty, $variant:ident, $owned:ident => $encode:expr, $inner:ident => $decode:expr) => {
+    ($ty:ty, $variant:ident, $owned:ident => $encode:expr, $inner:ident => $decode:expr,
+        $lifetime:lifetime, $borrowed:ty => $project:expr) => {
         impl private::Sealed for $ty {}
         impl UiValueCodec for $ty {
             const KIND: ValueKind = ValueKind::$variant;
+            type Borrowed<$lifetime> = $borrowed;
             fn encode(self) -> Option<UiValue> {
                 let $owned = self;
                 Some(UiValue::$variant($encode))
@@ -404,7 +409,16 @@ macro_rules! codec {
                     _ => None,
                 }
             }
+            fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>> {
+                match value {
+                    UiValue::$variant($inner) => $project,
+                    _ => None,
+                }
+            }
         }
+    };
+    ($ty:ty, $variant:ident, $owned:ident => $encode:expr, $inner:ident => $decode:expr) => {
+        codec!($ty, $variant, $owned => $encode, $inner => $decode, 'a, $ty => $decode);
     };
     ($($ty:ty => $variant:ident),+ $(,)?) => {
         $(codec!($ty, $variant, value => value, value => Some(*value));)+
@@ -417,20 +431,26 @@ codec!(f32, F64, value => f64::from(value), value => {
     let narrowed = *value as f32;
     (!value.is_finite() || narrowed.is_finite()).then_some(narrowed)
 });
-codec!(Arc<str>, Str, value => value, value => Some(Arc::clone(value)));
-codec!(SmolStr, Str, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))));
-codec!(String, Str, value => Arc::from(value), value => Some(value.to_string()));
+codec!(Arc<str>, Str, value => value, value => Some(Arc::clone(value)),
+    'a, &'a str => Some(value.as_ref()));
+codec!(SmolStr, Str, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))),
+    'a, &'a str => Some(value.as_ref()));
+codec!(String, Str, value => Arc::from(value), value => Some(value.to_string()),
+    'a, &'a str => Some(value.as_ref()));
 codec!(u32, I64, value => i64::from(value), value => u32::try_from(*value).ok());
-codec!(Arc<[UiValue]>, List, value => value, value => Some(Arc::clone(value)));
+codec!(Arc<[UiValue]>, List, value => value, value => Some(Arc::clone(value)),
+    'a, &'a [UiValue] => Some(value.as_ref()));
 
 /// The map held by a [`UiValue::Object`].
 pub type UiObject = std::collections::BTreeMap<SmolStr, UiValue>;
 
-codec!(Arc<UiObject>, Object, value => value, value => Some(Arc::clone(value)));
+codec!(Arc<UiObject>, Object, value => value, value => Some(Arc::clone(value)),
+    'a, &'a UiObject => Some(value.as_ref()));
 
 impl private::Sealed for Option<Arc<str>> {}
 impl UiValueCodec for Option<Arc<str>> {
     const KIND: ValueKind = ValueKind::Str;
+    type Borrowed<'a> = Option<&'a str>;
 
     fn encode(self) -> Option<UiValue> {
         Some(self.map_or(UiValue::Null, UiValue::Str))
@@ -443,11 +463,20 @@ impl UiValueCodec for Option<Arc<str>> {
             _ => None,
         }
     }
+
+    fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>> {
+        match value {
+            UiValue::Null => Some(None),
+            UiValue::Str(value) => Some(Some(value.as_ref())),
+            _ => None,
+        }
+    }
 }
 
 impl private::Sealed for () {}
 impl UiValueCodec for () {
     const KIND: ValueKind = ValueKind::Null;
+    type Borrowed<'a> = Self;
 
     fn encode(self) -> Option<UiValue> {
         Some(UiValue::Null)
@@ -456,6 +485,10 @@ impl UiValueCodec for () {
     fn decode(value: &UiValue) -> Option<Self> {
         matches!(value, UiValue::Null).then_some(())
     }
+
+    fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>> {
+        Self::decode(value)
+    }
 }
 
 macro_rules! unsigned_codecs {
@@ -463,8 +496,10 @@ macro_rules! unsigned_codecs {
         impl private::Sealed for $ty {}
         impl UiValueCodec for $ty {
             const KIND: ValueKind = ValueKind::I64;
+            type Borrowed<'a> = Self;
             fn encode(self) -> Option<UiValue> { i64::try_from(self).ok().map(UiValue::I64) }
             fn decode(value: &UiValue) -> Option<Self> { Self::try_from(value.as_i64()?).ok() }
+            fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>> { Self::decode(value) }
         }
     )+};
 }

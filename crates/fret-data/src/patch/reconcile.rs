@@ -145,6 +145,8 @@ impl MountChanges {
     accessors! {
         pub(super) fn props(&self, id: NodeId) -> &[(SmolStr, UiValue)] = self.values.get(&id).map_or(&[], |props| props.as_slice());
         pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&UiValue> = find_prop(self.props(id), name);
+        pub(crate) fn drives_selector(&self, name: &str) -> bool = self.selector_attrs.contains(name)
+            || self.rtl_rules && name == "direction" || name == "part";
         pub(crate) fn keeps_bindings(&self, id: NodeId) -> bool =
             self.subtree_bindings.get(&id) == Some(&SubtreeBindings::KeepActive)
             || !self.live_binding_parts.is_empty() && self.prop(id, "part").and_then(UiValue::as_str)
@@ -252,12 +254,10 @@ impl MountChanges {
         }
     }
     fn configuration_property(&self, prop: &str, has_layer: bool) -> bool {
-        self.selector_attrs.contains(prop)
-            || self.rtl_rules && prop == "direction"
+        self.drives_selector(prop)
             || matches!(
                 prop,
-                "part"
-                    | "class"
+                "class"
                     | "@caller-class"
                     | "material"
                     | "tooltip"
@@ -361,6 +361,17 @@ impl MountedBlueprint {
             store.mount_changes_mut(self.token).structural_dirty = true;
         }
         changed
+    }
+
+    /// Resolves a row template in the declaring file's namespace. Qualified names resolve directly.
+    pub fn resolve_entry_template(&self, id: NodeId, name: &str) -> Option<&str> {
+        let node = self.nodes.get(id)?;
+        let span = node
+            .properties()
+            .rfind(|(_, Property(property, ..))| property == "row-template")
+            .and_then(|(_, Property(_, _, span))| *span)
+            .unwrap_or(node.span);
+        self.program.scoped_entry_template_name(span.file_id, name)
     }
 
     accessors! {
@@ -645,7 +656,13 @@ impl MountedBlueprint {
         let mut stats = store.flush_bindings(tree, derived, Some(self.token));
         let mut revealed = stats.bindings_patched != 0 && store.has_deferred_derived();
         let mut opened_popovers = SmallVec::new();
-        while self.refresh_configuration(tree, store, &mut opened_popovers) || revealed {
+        loop {
+            let configured = self.refresh_configuration(tree, store, &mut opened_popovers);
+            let (patched, semantics_revealed) = self.refresh_semantics(tree, store);
+            stats.bindings_patched += patched;
+            if !(configured || revealed || semantics_revealed) {
+                break;
+            }
             let evaluated = store.evaluate_derived(tree);
             let catch_up = store.flush_bindings(tree, evaluated, Some(self.token));
             stats.derived_evaluated += catch_up.derived_evaluated;
@@ -653,7 +670,6 @@ impl MountedBlueprint {
             stats.bindings_patched += catch_up.bindings_patched;
             revealed = false;
         }
-        stats.bindings_patched += self.refresh_semantics(tree, store);
         self.refresh_selectors(tree, store);
         if !opened_popovers.is_empty() {
             for root in opened_popovers {
@@ -995,18 +1011,22 @@ impl MountedBlueprint {
         tree.layers().contains(id)
     }
 
-    fn refresh_semantics(&self, tree: &mut UiTree, store: &mut DataStore) -> usize {
+    fn refresh_semantics(&self, tree: &mut UiTree, store: &mut DataStore) -> (usize, bool) {
         let changes = store.mount_changes_mut(self.token);
         if changes.semantics.is_empty() {
-            return 0;
+            return (0, false);
         }
         let mut pending = std::mem::take(&mut changes.semantics);
-        let patched = pending
-            .drain()
-            .map(|(id, fields)| self.apply_semantics(tree, id, &fields, changes))
-            .sum();
+        let mut patched = 0;
+        let mut revealed = false;
+        for (id, fields) in pending.drain() {
+            let was_hidden =
+                fields.contains(&SemanticProperty::Hidden) && !tree.eligibility(id).is_painted();
+            patched += self.apply_semantics(tree, id, &fields, changes);
+            revealed |= was_hidden && tree.eligibility(id).is_painted();
+        }
         changes.semantics = pending;
-        patched
+        (patched, revealed)
     }
 
     fn apply_semantics(
