@@ -1,39 +1,55 @@
-style ".app-checkbox" {
-    min-height $control.height
-    align-items center
-    gap $space.sm
-    padding-start $space.xs
-    padding-end $space.xs
-    radius $radius.sm
-    cursor pointer
-    cue-value-change "@fret-ui/app/cues/click" haptic=light
-    transition bg "80ms" ease
-}
-style ".app-checkbox:hover" { bg $accent.subtle; }
-style ".app-checkbox:active" { bg $surface.elevated; transition bg "0ms" linear; }
-style ".app-checkbox:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-checkbox:disabled" { bg "{alpha($surface.base, 0)}"; cursor auto; }
+layer "reset" "base" "components" "overrides"
 
-style ".app-checkbox-mark" {
-    width 16
-    height 16
-    flex-shrink 0
-    align-items center
-    justify-content center
-    border-width 1
-    border-color $border.strong
-    bg $surface.input
-    radius "{$radius.md / 2}"
-    pointer-filter ignore-tree
-}
-style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
-style ".app-checkbox-mark.invalid" { border-color $status.danger; }
-style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
-style ".app-checkbox-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
-style ".app-checkbox-label:disabled" { color $text.disabled; }
-style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }
-style ".app-checkbox-glyph:disabled" { color $text.disabled; }
+layer "components" {
+    style ".app-checkbox" {
+        min-width 0
+        min-height $control.height
+        align-items center
+        gap $space.sm
+        padding-start $space.xs
+        padding-end $space.xs
+        radius $radius.sm
+        cursor pointer
+        cue-value-change "@fret-ui/app/cues/click" haptic=light
+        transition bg "80ms" ease-out
+    }
+    style ".app-checkbox:hover:not(:disabled)" { bg $surface.hover; }
+    style ".app-checkbox:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
+    style ".app-checkbox:focus-visible:not(:disabled)" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+    style ".app-checkbox:invalid:focus-visible:not(:disabled)" { ring-color $status.danger; }
+    style ".app-checkbox:disabled" { cursor auto; }
 
+    style ".app-checkbox-mark" {
+        width 16
+        height 16
+        flex-shrink 0
+        align-items center
+        justify-content center
+        border-width 1
+        border-color $border.strong
+        bg $surface.input
+        radius $radius.xs
+        pointer-filter ignore-tree
+    }
+    style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
+    style ".app-checkbox-mark.invalid" { border-color $status.danger; }
+    style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
+    style ".app-checkbox-label" {
+        min-width 0
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-md
+        font-weight 500
+        text-overflow ellipsis
+        text-box-trim "cap-alphabetic"
+        wrap #false
+    }
+    style ".app-checkbox-label:disabled" { color $text.disabled; }
+    style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; }
+    style ".app-checkbox-glyph:disabled" { color $text.disabled; }
+}
+
+// The effective checked binding also drives the mark when a caller forwards bind:checked.
 export template Checkbox {
     param checked
     param label "Show grid"
@@ -44,6 +60,6 @@ export template Checkbox {
                 icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{$self.checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
             }
         }
-        text id=checkbox-label part=label class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
+        text id=checkbox-label part=caption class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
     }
 }

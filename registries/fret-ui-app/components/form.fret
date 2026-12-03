@@ -1,0 +1,25 @@
+import "button.fret"
+
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-form" { min-width 0; flex-direction column; gap $space.md; }
+    style ".app-form-submit" { align-self start; }
+}
+
+// The submit slot projects one control. Other actions can go in the default slot.
+export template Form {
+    param label ""
+    param on_submit #null
+    param submit_label "Submit"
+    param disabled #false
+
+    form id=form part=root class=app-form aria-label="{label}" on-submit="{on_submit}" disabled="{disabled}" ...rest {
+        slot default id=slot-fields
+        if "{has_slot('submit') || on_submit != null}" id=has-submit {
+            slot submit id=slot-submit merge-props=#true part=trigger class=app-form-submit {
+                use Button id=form-submit part=trigger class=app-form-submit label="{submit_label}" variant=solid
+            }
+        }
+    }
+}

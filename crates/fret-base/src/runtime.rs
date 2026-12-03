@@ -40,7 +40,7 @@ use crate::{
 };
 
 use input::RoutedInput;
-pub use input::{ControlEvent, ControlInput};
+pub use input::{ControlEvent, ControlInput, ControlInputSnapshot};
 
 #[derive(Debug, Default)]
 pub struct BaseDelta {
@@ -179,6 +179,7 @@ impl BaseRuntime {
             mounted.unmount(tree, store);
             return Err(error);
         }
+        let _ = mounted.take_delta(store);
         if let Err(error) = self.flush_tabs_mount(tree, store, &mut mounted) {
             self.unmount(tree, store, &mut mounted);
             return Err(error);
@@ -187,6 +188,7 @@ impl BaseRuntime {
     }
 
     /// Attaches an already validated, change-tracked mount using the control tag descriptors.
+    /// The mount's pending delta remains available to other consumers.
     pub fn attach(
         &mut self,
         tree: &mut UiTree,
@@ -206,7 +208,6 @@ impl BaseRuntime {
         self.owner = Some((tree.id(), store.id()));
         self.projector
             .get_or_insert_with(|| ControlProjector::new(tree));
-        let _ = mount.take_delta(store);
         let mut spawned: Vec<_> = mount.live_nodes().collect();
         spawned.sort_unstable();
         self.reconcile(
@@ -243,12 +244,49 @@ impl BaseRuntime {
         store: &mut DataStore,
         mount: &mut MountedBlueprint,
     ) -> Result<(), BlueprintError> {
+        self.flush_with_mount_deltas(tree, store, mount, |_, _, _, _| {})
+    }
+
+    /// Settles controls and shares authored changes with other controllers on the same mount.
+    /// If the root or presenting surface was removed, retires the mount and shares its final delta.
+    pub fn flush_with_mount_deltas(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &mut MountedBlueprint,
+        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
         self.sync_tabs_mount(mount, store);
-        mount.flush(tree, store)?;
-        let delta = mount.take_delta(store);
-        self.reconcile(tree, store, mount, &delta);
-        self.flush_tabs_mount(tree, store, mount)
+        let missing = |tree: &UiTree, mount: &MountedBlueprint| {
+            mount.root() != NodeId::default()
+                && [mount.root(), mount.presenting_surface()]
+                    .into_iter()
+                    .any(|node| node != NodeId::default() && tree.kind(node).is_none())
+        };
+        loop {
+            let retired = match mount.flush(tree, store) {
+                Ok(_) => None,
+                Err(error) if missing(tree, mount) => {
+                    let delta = mount.unmount(tree, store);
+                    if mount.root() != NodeId::default() {
+                        return Err(error);
+                    }
+                    Some(delta)
+                }
+                Err(error) => return Err(error),
+            };
+            let was_retired = retired.is_some();
+            let delta = retired.unwrap_or_else(|| mount.take_delta(store));
+            self.reconcile(tree, store, mount, &delta);
+            if delta != MountDelta::default() {
+                receive(tree, store, mount, &delta);
+            }
+            if was_retired || (!self.sync_tabs_mount(mount, store) && !missing(tree, mount)) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn flush_tabs_mount(

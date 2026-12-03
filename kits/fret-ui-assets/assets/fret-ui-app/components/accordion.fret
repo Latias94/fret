@@ -1,4 +1,4 @@
-style ".app-accordion" { width "100%"; flex-direction column; }
+style ".app-accordion" { width "100%"; min-width 0; flex-direction column; }
 
 style ".app-accordion-section" {
     flex-direction column
@@ -8,47 +8,90 @@ style ".app-accordion-section" {
 
 style ".app-accordion-toggle" {
     min-height $control.height
-    padding $space.sm
+    min-width 0
+    padding-start $space.sm
+    padding-end $space.sm
     align-items center
     justify-content space-between
     gap $space.md
     radius $radius.sm
+    cursor pointer
+    transition bg "80ms" ease-out
 }
-style ".app-accordion-toggle:hover" { bg $accent.subtle; }
-style ".app-accordion-toggle:active" { bg $surface.elevated; }
+style ".app-accordion-toggle:hover:not(:disabled)" { bg $surface.hover; }
+style ".app-accordion-toggle:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-accordion-toggle:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 style ".app-accordion-toggle:disabled" { cursor auto; }
 
-style ".app-accordion-title" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-accordion-title" {
+    min-width 0
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 500
+    text-box-trim "cap-alphabetic"
+    text-overflow ellipsis
+    wrap #false
+}
 style ".app-accordion-title:disabled" { color $text.disabled; }
-style ".app-accordion-icon" { width 16; height 16; flex-shrink 0; color $text.muted; pointer-filter ignore-tree; }
+style ".app-accordion-icon" {
+    width 16
+    height 16
+    flex-shrink 0
+    color $text.muted
+    pointer-filter ignore-tree
+    transition rotation "120ms" ease-in-out
+}
 style ".app-accordion-icon:disabled" { color $text.disabled; }
 style ".app-accordion-icon.expanded" { rotation 3.1415927; }
 style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
+// Use bind:value for two-way selection, or pass expanded and handle on_toggle
+// with the activated section key.
 export template Accordion {
     param items
     param expanded #null
+    param value "{expanded}"
     param on_toggle #null
-    box id=accordion-sections part=root class=app-accordion ...rest {
+    param reveal_duration 160
+    accordion id=accordion-sections part=root class=app-accordion value="{value}" \
+        reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" when="{has_slot('sections') || (len(items) ?? 0) > 0}" ...rest {
         slot sections id=slot-sections {
             for item=section in="{items}" key=id id=sections {
                 box id=accordion-section part=section class=app-accordion-section {
-                    button id=accordion-toggle part=trigger class=app-accordion-toggle labelled-by="#accordion-title" \
-                        on-click="{on_toggle}" arg="{section.id}" disabled="{section.disabled == true}" {
+                    box id=accordion-toggle part=trigger class=app-accordion-toggle item-key="{section.id}" \
+                        labelled-by="#accordion-title" disabled="{section.disabled == true}" \
+                        on-click="{on_toggle}" arg="{section.id}" {
                         text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-filter=ignore-tree
-                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon class:expanded="{section.id == expanded}"
+                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon class:expanded="{section.id == value}"
                     }
-                    if "{section.id == expanded}" id=accordion-expanded {
-                        box id=accordion-body part=content class=app-accordion-body {
-                            slot content id=slot-content section="{section}" {
-                                text id=accordion-content class=app-accordion-copy value="{section.content}"
-                            }
+                    box id=accordion-body part=content item-key="{section.id}" class=app-accordion-body {
+                        slot content id=slot-content section="{section}" {
+                            text id=accordion-content class=app-accordion-copy value="{section.content}"
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+export template Collapsible {
+    param label "Details"
+    param open required=#true
+    param reveal_duration 160
+
+    collapsible id=collapsible part=root class=app-accordion bind:open="{open}" \
+        reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
+        slot trigger id=slot-trigger merge-props=#true part=trigger class=app-accordion-toggle aria-label="{label}" {
+            box id=collapsible-toggle part=trigger class=app-accordion-toggle aria-label="{label}" {
+                text id=collapsible-title class=app-accordion-title value="{label}" pointer-filter=ignore-tree
+                icon "m6 9 6 6 6-6" id=collapsible-mark stroke-width=2 class=app-accordion-icon class:expanded="{open}"
+            }
+        }
+        box id=collapsible-body part=content class=app-accordion-body {
+            slot default id=slot-content
         }
     }
 }

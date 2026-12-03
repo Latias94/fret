@@ -51,7 +51,7 @@ KIT_DEPS: dict[str, set[str]] = {
     "fret-fluent": {"fret-core", "fret-data"},
     "fret-grid": {"fret-core", "fret-data", "fret-render", "fret-widgets"},
     "fret-table": {"fret-core", "fret-data", "fret-widgets"},
-    "fret-test": {"fret-core", "fret-data", "fret-render", "fret-wgpu", "fret-widgets"},
+    "fret-test": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-wgpu", "fret-widgets"},
     "fret-ui-assets": {"fret-data"},
 }
 

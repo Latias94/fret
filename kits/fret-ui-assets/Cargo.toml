@@ -21,16 +21,18 @@ serde_json = "1"
 fret-data.workspace = true
 
 [dev-dependencies]
+fret-base.workspace = true
 fret-bindgen = { path = "../fret-bindgen" }
 fret-core = { path = "../../crates/fret-core" }
 fret-grid = { path = "../fret-grid" }
 fret-render = { path = "../../crates/fret-render" }
 fret-table = { path = "../fret-table" }
-fret-test = { workspace = true, features = ["widgets"] }
+fret-test = { workspace = true, features = ["base-controls"] }
 fret-widgets = { path = "../../crates/fret-widgets" }
 swash = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+accesskit_consumer = "0.39.2"
 fret-a11y = { path = "../../crates/fret-a11y" }
 
 [lints]

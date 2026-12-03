@@ -1289,3 +1289,29 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
         assert!(state.requested_open && !state.presented);
     }
 }
+
+#[test]
+fn flushing_a_removed_root_retires_controls_before_broadcasting_the_final_delta() {
+    let mut ui = Harness::new(&skin(TWO_WAY), defaults());
+    let number = ui.node("caliper");
+    let editor = ui.node("etch");
+    let control = ui.control("caliper");
+    let _ = ui.mount.take_delta(&mut ui.store);
+    assert!(ui.tree.remove_subtree(ui.root()));
+    let mut delivered = Vec::new();
+    ui.runtime
+        .flush_with_mount_deltas(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            |_, _, _, delta| {
+                delivered.extend_from_slice(&delta.removed);
+            },
+        )
+        .unwrap();
+    assert!(delivered.contains(&number) && delivered.contains(&editor));
+    assert!(ui.runtime.control(number).is_none());
+    assert!(ui.runtime.state(control).is_none());
+    assert!(ui.runtime.part_owner(editor).is_none());
+    ui.flush();
+}

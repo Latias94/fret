@@ -1,9 +1,10 @@
-style ".app-segments" { min-width 0; flex-direction column; gap $space.xs; }
+style ".app-segments" { min-width 0; flex-direction column; }
 style ".app-segments-track" {
     align-self start
     max-width "100%"
-    padding $space.xs
-    gap $space.xs
+    min-width 0
+    padding "{$space.xs / 2}"
+    gap "{$space.xs / 2}"
     bg $surface.elevated
     border-width 1
     border-color $border.default
@@ -11,12 +12,12 @@ style ".app-segments-track" {
 }
 style ".app-segments-item" {
     min-width 0
-    min-height 28
+    min-height $control.height-sm
     flex-grow 1
     align-items center
     justify-content center
-    padding-start $space.md
-    padding-end $space.md
+    padding-start $space.sm
+    padding-end $space.sm
     bg "{alpha($surface.raised, 0)}"
     border-width 1
     border-color "{alpha($border.default, 0)}"
@@ -24,17 +25,17 @@ style ".app-segments-item" {
     cursor pointer
     transition bg "80ms" ease-out
 }
-style ".app-segments-item:selected" {
+style ".app-segments-item:checked" {
     bg $surface.raised
     border-color $border.default
-    shadow-color "{with_alpha($shadow.overlay, 0.07)}"
-    shadow-blur 3
-    shadow-offset-y 1
+    background-clip $surface.clip
+    box-shadow $shadow.control
 }
 style ".app-segments-item:hover" { bg $accent.subtle; }
 style ".app-segments-item:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-segments-item:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".app-segments-item:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
+style ".app-segments-item:disabled" { bg "{alpha($surface.raised, 0)}"; box-shadow none; cursor auto; }
+style ".app-segments-item:checked:disabled" { bg $surface.hover; border-color $border.subtle; }
 style ".app-segments-caption" {
     min-width 0
     color $text.primary
@@ -50,15 +51,17 @@ style ".app-segments-caption:disabled" { color $text.disabled; }
 
 export template SegmentedControl {
     param items: list
-    param selected
+    param selected #null
     param label: string = "View"
     param disabled: bool = #false
+    param on_change #null
 
-    tabs id=segmented-control part=root class=app-segments orientation=horizontal activation=automatic \
-        bind:value="{selected}" disabled="{disabled}" ...rest {
-        box id=segment-track part=strip class=app-segments-track aria-label="{label}" {
+    // An explicit value property with on_change requests controlled selection.
+    radio_group id=segmented-control part=root class=app-segments orientation=horizontal aria-label="{label}" \
+        bind:value="{selected}" on-change="{on_change}" disabled="{disabled}" when="{(len(items) ?? 0) > 0}" ...rest {
+        box id=segment-track part=strip class=app-segments-track {
             for id=segments item=item in="{items}" key=id {
-                box id=segment part=tab class=app-segments-item item-key="{item.id}" disabled="{item.disabled == true}" labelled-by="#segment-caption" {
+                box id=segment part=item class=app-segments-item item-key="{item.id}" disabled="{item.disabled == true}" labelled-by="#segment-caption" {
                     text id=segment-caption part=label class=app-segments-caption value="{item.label}"
                 }
             }

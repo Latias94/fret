@@ -1,130 +1,61 @@
+import "button.fret"
+import "field.fret"
 import "overlay_motion.fret"
+import "@fret-ui/icons/index.fret" as=icons
 
-style ".app-command-palette" {
-    width "100%"
-    flex-direction column
-    align-items stretch
-    gap $space.sm
+layer "components" {
+    style ".app-command-palette" { min-width 0; flex-direction column; align-items stretch; gap $space.sm; }
+    style ".app-command-panel.app-overlay-surface" { gap $space.sm; padding $space.lg; }
+    style ".app-command-panel[presentation='embedded']" { box-shadow $shadow.control; }
+    style ".app-command-header" { flex-shrink 0; align-items center; justify-content space-between; gap $space.sm; }
+    style ".app-command-results" { min-height 0; flex-direction column; gap "{$space.xs / 2}"; overscroll-behavior contain; }
+    style ".app-command-empty" { padding $space.sm; color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
+
+    export style ".app-command-result" {
+        width "100%"
+        min-height $control.row-height
+        flex-shrink 0
+        padding $space.xs
+        padding-start $space.sm
+        padding-end $space.sm
+        gap $space.sm
+        align-items center
+        justify-content space-between
+        radius $radius.sm
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-md
+        text-align start
+        text-box-trim "cap-alphabetic"
+        cursor pointer
+        transition bg "80ms" ease-out
+    }
+    export style ".app-command-result:hover:not(:disabled)" { bg $surface.hover; }
+    export style ".app-command-result:focus-visible" { bg $surface.hover; ring-color $border.focus; ring-width 2; ring-offset 1; }
+    export style ".app-command-result:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
+    export style ".app-command-result:disabled" { color $text.disabled; cursor auto; }
+
+    style ".app-command-result-label" {
+        min-width 0
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-md
+        text-box-trim "cap-alphabetic"
+        overflow-wrap anywhere
+        pointer-filter ignore-tree
+    }
+    style ".app-command-result-shortcut" {
+        flex-shrink 0
+        color $text.secondary
+        font-family $font.mono
+        font-features "liga=0, calt=0"
+        font-size $font.size-sm
+        text-box-trim "cap-alphabetic"
+        pointer-filter ignore-tree
+    }
+    style ".app-command-result-label:disabled" { color $text.disabled; }
+    style ".app-command-result-shortcut:disabled" { color $text.disabled; }
 }
-
-style ".app-command-panel" {
-    flex-direction column
-    gap $space.sm
-    padding $space.lg
-    bg $surface.overlay
-    border-width 1
-    border-color $border.subtle
-    radius $radius.lg
-}
-style ".app-command-panel[presentation='modal']" {
-    border-color $border.default
-    inset-shadow-offset-y 1
-    inset-shadow-color $rim.highlight
-    shadow-color $shadow.overlay
-    shadow-blur 24
-    shadow-offset-y 8
-}
-
-style ".app-command-header" {
-    align-items center
-    justify-content space-between
-    gap $space.sm
-}
-
-style ".app-command-title" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-lg
-    font-weight 600
-}
-
-style ".app-command-label" {
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-}
-
-style ".app-command-button" {
-    min-height 28
-    padding-start $space.sm
-    padding-end $space.sm
-    align-items center
-    gap $space.sm
-    bg $surface.raised
-    border-width 1
-    border-color $border.default
-    radius $radius.sm
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    cursor pointer
-    transition bg "80ms" ease
-}
-
-style ".app-command-button:hover" { bg $accent.subtle; }
-style ".app-command-button:active" { bg $surface.elevated; transition bg "0ms" linear; }
-style ".app-command-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-
-style ".app-command-search" {
-    width "100%"
-    min-height $control.height
-    padding-start $space.sm
-    padding-end $space.sm
-    padding-top $space.xs
-    padding-bottom $space.xs
-    bg $surface.input
-    border-width 1
-    border-color $border.default
-    radius $radius.md
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-}
-
-style ".app-command-search:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-
-style ".app-command-results" {
-    flex-direction column
-    gap "{$space.xs / 2}"
-    overscroll-behavior contain
-}
-style ".app-command-empty" {
-    padding $space.sm
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
-}
-
-export style ".app-command-result" {
-    width "100%"
-    min-height 28
-    flex-shrink 0
-    padding $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    gap $space.sm
-    align-items center
-    justify-content space-between
-    radius $radius.sm
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    text-align start
-    cursor pointer
-    transition bg "80ms" ease
-}
-
-export style ".app-command-result:hover" { bg $accent.subtle; }
-export style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
-export style ".app-command-result:active" { bg $surface.raised; transition bg "0ms" linear; }
-export style ".app-command-result:disabled" { bg "{alpha($surface.overlay, 0)}"; color $text.disabled; cursor auto; }
-style ".app-command-result-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; pointer-filter ignore-tree; }
-style ".app-command-result-shortcut" { color $text.secondary; font-family $font.mono; font-size $font.size-sm; pointer-filter ignore-tree; }
-style ".app-command-result-label:disabled" { color $text.disabled; }
-style ".app-command-result-shortcut:disabled" { color $text.disabled; }
-style ".app-command-icon" { width 16; height 16; color $text.muted; pointer-filter ignore-tree; }
 
 // Omit `query` for instance-local search. Pass a writable string path to control it.
 // `items` takes { id, label, disabled?, shortcut? }. Selecting an item emits its id.
@@ -150,32 +81,35 @@ export template CommandPalette {
         if "{presentation != 'embedded' || has_slot('trigger')}" id=command-palette-show-trigger {
             box id=command-palette-anchor part=anchor {
                 slot trigger id=slot-trigger {
-                    button id=command-palette-trigger part=trigger class=app-command-button aria-label="{trigger_label}" on-click="{on_open}" {
-                        icon "M4 7h16M4 12h16M4 17h10" stroke-width=2 class=app-command-icon
-                        text value="{trigger_label}" class=app-command-label pointer-filter=ignore-tree
+                    button id=command-palette-trigger part=trigger class="app-button app-button-text" variant=outline size=sm \
+                        aria-label="{trigger_label}" aria-expanded="{open}" on-click="{on_open}" {
+                        use icons::Icon path=$icons::icon.search size=14 color=$text.secondary pointer-filter=ignore-tree
+                        text class=app-button-text variant=outline size=sm value="{trigger_label}" pointer-filter=ignore-tree
                     }
                 }
             }
         }
         if "{presentation != 'embedded' || open}" id=command-palette-present {
-            box id=command-palette-panel part=panel class=app-command-panel class:app-overlay-motion="{presentation != 'embedded'}" presentation="{presentation}" \
-                width="{presentation == 'embedded' ? '100%' : 360}" role="{presentation == 'embedded' ? 'box' : 'dialog'}" \
+            box id=command-palette-panel part=panel class="app-overlay-surface app-command-panel" class:app-overlay-motion="{presentation != 'embedded'}" \
+                presentation="{presentation}" width="{presentation == 'embedded' ? '100%' : min(416, $env.vw - 2 * $space.lg)}" \
+                role="{presentation == 'embedded' ? 'box' : 'dialog'}" \
                 layer="{presentation == 'embedded' ? null : 'modal'}" bind:open="{open}" \
                 anchor="{presentation == 'embedded' ? null : '#command-palette-anchor'}" placement=viewport-top placement-inset=$space.xl \
-                labelled-by="#command-palette-title" scrim-color=$scrim.modal on-dismiss="{on_dismiss}" {
+                labelled-by="#command-palette-title" scrim-color=$scrim.modal on-dismiss="{on_dismiss}" \
+                backdrop-blur="{presentation != 'embedded' && !$env.high-contrast && !$env.reduced-transparency ? $overlay.blur : 0}" {
                 box id=command-palette-header part=header class=app-command-header {
-                    text id=command-palette-title part=title class=app-command-title value="{title}"
+                    text id=command-palette-title part=title class=app-overlay-title value="{title}"
                     if "{on_dismiss != null}" id=command-palette-can-close {
-                        button id=command-palette-close part=close class=app-command-button label="{close_label}" on-click="{on_dismiss}"
+                        button id=command-palette-close part=close class="app-button app-button-text" variant=ghost size=sm label="{close_label}" on-click="{on_dismiss}"
                     }
                 }
-                text id=command-palette-search-label part=search-label class=app-command-label value="{search_label}"
+                text id=command-palette-search-label part=search-label class=app-field-label value="{search_label}"
                 if "{query != null}" id=command-palette-controlled-search {
-                    text_input id=command-palette-search part=search class=app-command-search labelled-by="#command-palette-search-label" \
+                    text_input id=command-palette-search part=search class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
                         bind:value="{query}" commit=change autofocus=#true
                 }
                 else {
-                    text_input id=command-palette-search part=search class=app-command-search labelled-by="#command-palette-search-label" \
+                    text_input id=command-palette-search part=search class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
                         bind:value="{local_query}" commit=change autofocus=#true
                 }
                 scroll_view id=command-palette-results part=results class=app-command-results height="{results_height}" {

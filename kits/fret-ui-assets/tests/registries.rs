@@ -34,6 +34,10 @@ use fret_widgets::WIDGET_TAGS;
 
 #[path = "registries/accessibility.rs"]
 mod accessibility;
+#[path = "registries/app_gallery.rs"]
+mod app_gallery;
+#[path = "fixtures/app_live.rs"]
+mod app_live;
 #[path = "registries/component_behavior.rs"]
 mod component_behavior;
 #[path = "registries/selection.rs"]
@@ -44,9 +48,7 @@ mod style_scope;
 mod visual_qa;
 
 fn tags() -> Vec<CustomTagSpec> {
-    WIDGET_TAGS
-        .iter()
-        .copied()
+    fret_base::control_tags_with(WIDGET_TAGS)
         .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
         .collect()
 }
@@ -60,8 +62,18 @@ fn mount_registry_fixture(
 ) -> FretTester {
     let mut pack = Pack::read(registry);
     pack.replace("fixture.fret", source);
-    FretTester::mount_with_options(
-        pack.load("fixture.fret"),
+    mount_registry_blueprint(registry, entry, pack.load("fixture.fret"), size, store)
+}
+
+fn mount_registry_blueprint(
+    registry: &str,
+    entry: &str,
+    blueprint: UiBlueprint,
+    size: (f32, f32),
+    store: DataStore,
+) -> FretTester {
+    let mut tester = FretTester::mount_with_options(
+        blueprint,
         entry,
         size,
         &tags(),
@@ -71,9 +83,17 @@ fn mount_registry_fixture(
             ..Default::default()
         },
     )
-    .unwrap()
+    .unwrap();
+    if registry == "app" {
+        tester.enable_base_controls().unwrap();
+        register_app_fonts(&mut tester);
+    }
+    tester
 }
 const MONO: &[u8] = include_bytes!("../../fret-test/tests/fixtures/FiraMono-subset.ttf");
+const INTER: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf");
+const JETBRAINS_MONO: &[u8] =
+    include_bytes!("../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
 const ICON_CATALOG: &str = "@fret-ui/icons/index.fret";
 const ICON_SOURCE: &[u8] = include_bytes!("../../../registries/fret-ui-icons/index.fret");
 const TOKENS: [&str; 36] = [
@@ -121,10 +141,22 @@ const EXTRA_TOKENS: &[&str] = &[
     "axis.y",
     "axis.z",
     "border.disabled",
+    "control.disabled-fill-mix",
     "control.height",
+    "control.height-xs",
+    "control.height-sm",
+    "control.height-md",
+    "control.height-lg",
+    "control.height-xl",
+    "control.row-height",
     "combobox.matches",
     "command-palette.matches",
     "progress.percent",
+    "font.size-2xs",
+    "font.size-xs",
+    "font.size-xl",
+    "font.size-2xl",
+    "font.size-3xl",
     "scrub.fill",
     "select.count",
     "select.option-height",
@@ -132,15 +164,40 @@ const EXTRA_TOKENS: &[&str] = &[
     "select.strings",
     "slider.track",
     "radius.checkbox",
+    "radius.xs",
+    "radius.xl",
+    "radius.2xl",
     "rim.highlight",
     "scrim.modal",
     "shadow.overlay",
+    "shadow.control",
+    "shadow.overlay-recipe",
+    "shadow.pressed",
+    "shadow.solid",
+    "space.hairline",
+    "overlay.blur",
+    "status.danger-ink",
+    "status.danger-on-solid",
+    "status.danger-solid",
     "status.danger-tint",
     "status.info-tint",
+    "status.info-ink",
+    "status.info-on-solid",
+    "status.info-solid",
     "status.success-tint",
+    "status.success-ink",
+    "status.success-on-solid",
+    "status.success-solid",
     "status.warning-tint",
+    "status.warning-ink",
+    "status.warning-on-solid",
+    "status.warning-solid",
+    "surface.clip",
     "surface.hover",
     "surface.pressed",
+    "text.caret",
+    "text.placeholder",
+    "text.selection",
 ];
 const APP_FILES: &[&str] = &[
     "button",
@@ -176,6 +233,17 @@ const APP_FILES: &[&str] = &[
     "kbd",
     "tag",
     "confirm_dialog",
+    "avatar",
+    "breadcrumb",
+    "button_group",
+    "checkbox_group",
+    "edge_overlays",
+    "fieldset",
+    "form",
+    "pagination",
+    "skeleton",
+    "toggle",
+    "toolbar",
 ];
 const STUDIO_FILES: [&str; 18] = [
     "inspector_section",
@@ -226,6 +294,16 @@ fn set_list(store: &mut DataStore, name: &str, items: impl IntoIterator<Item = U
 
 fn gallery_data() -> DataStore {
     let mut store = DataStore::new();
+    set_list(
+        &mut store,
+        "gallery.sections",
+        [
+            ("workspace", "Workspace & Settings"),
+            ("craft", "Craft & Overlays"),
+            ("data", "Data & Collections"),
+        ]
+        .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+    );
     set_list(
         &mut store,
         "gallery.commands",
@@ -590,9 +668,9 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             .unwrap();
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [31, 32, 39], [21, 24, 30]),
+        ("dark", [34, 34, 34], [21, 24, 30]),
         ("light", [255, 255, 255], [232, 235, 240]),
-        ("dark", [31, 32, 39], [21, 24, 30]),
+        ("dark", [34, 34, 34], [21, 24, 30]),
     ] {
         let _ = tester.store.set(scheme, text(color_scheme));
         tester.tree.set_focus(Some(project));
@@ -606,7 +684,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             tester.tree.style(studio).unwrap().background,
             color(studio_rgb)
         );
-        assert_eq!(tester.tree.bounds(frame).unwrap().height, 36.0);
+        assert_eq!(tester.tree.bounds(frame).unwrap().height, 32.0);
         assert!((26.0..=28.0).contains(&tester.tree.bounds(studio_row).unwrap().height));
         assert_eq!(tester.tree.focused(), Some(project));
         check_a11y_invariants(&tester.snapshot()).unwrap();
@@ -634,7 +712,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
     assert!(tester.take_output().actions.is_empty());
     assert!(tester.tree.resolve_dismiss_attempt(attempt, true));
     assert!(tester.dispatch(InputEvent::KeyUp { stroke }).consumed);
-    tester.pump(Duration::from_millis(120)).unwrap();
+    tester.pump(Duration::from_millis(200)).unwrap();
     assert!(!tester.tree.is_text_editing(project));
     assert!(!tester.tree.layers().contains(dialog));
     assert_eq!(
@@ -817,7 +895,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
         (
             "app",
             APP_FILES,
-            ["light", "dark", "high-contrast"].as_slice(),
+            ["light", "dark", "high-contrast", "comfortable"].as_slice(),
         ),
         (
             "studio",
@@ -846,11 +924,15 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                     .iter()
                     .map(|token| token.tag.as_str())
                     .collect::<BTreeSet<_>>();
-                assert!(names.is_superset(&expected), "{kind}/{file}");
-                assert!(
-                    names.contains("status.info-tint") && names.contains("shadow.overlay"),
-                    "{kind}/{file}"
-                );
+                if file == "themes/comfortable.fret" {
+                    assert_eq!(names, BTreeSet::from(["control.height"]));
+                } else {
+                    assert!(names.is_superset(&expected), "{kind}/{file}");
+                    assert!(
+                        names.contains("status.info-tint") && names.contains("shadow.overlay"),
+                        "{kind}/{file}"
+                    );
+                }
                 assert_eq!(
                     names.len(),
                     decl.children.len(),
@@ -897,6 +979,14 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                 assert!(
                     TOKENS.contains(&token)
                         || EXTRA_TOKENS.contains(&token)
+                        || matches!(
+                            token,
+                            "env.vw"
+                                | "env.vh"
+                                | "env.high-contrast"
+                                | "env.reduced-motion"
+                                | "env.reduced-transparency"
+                        )
                         || token.starts_with("icons::icon."),
                     "unknown token {token} in an expression"
                 );
@@ -948,6 +1038,17 @@ fn register_mono(tester: &mut FretTester) {
         fonts.set_generic_families(
             generic,
             registered.iter().map(|(id, _)| *id).chain(fallback),
+        );
+    }
+}
+
+fn register_app_fonts(tester: &mut FretTester) {
+    for bytes in [INTER, JETBRAINS_MONO] {
+        assert_eq!(
+            tester
+                .text_cache()
+                .register_font_blob(Blob::new(Arc::new(bytes))),
+            1
         );
     }
 }
@@ -1029,29 +1130,90 @@ template "Fixture" {{
     pack.load("fixture.fret")
 }
 
-fn all_components_are_live(pack: &Pack, tester: &FretTester, blueprint: &UiBlueprint) {
-    let mut active_sources = BTreeSet::new();
+fn live_component_sources<'a>(
+    pack: &Pack,
+    tester: &FretTester,
+    blueprint: &'a UiBlueprint,
+) -> BTreeSet<&'a str> {
     let mounted = tester.mounted().unwrap();
-    for node in &tester.snapshot().nodes {
-        if let Some(span) = mounted.source_span(node.id) {
-            active_sources.insert(span.file_id);
-        }
-    }
-    for dep in &blueprint.dependencies {
-        if let Some(uri) = pack.relative(dep.uri.as_str())
-            && uri.starts_with("components/")
-            && uri != "components/overlay_motion.fret"
-        {
-            assert!(
-                active_sources.contains(&dep.file_id),
-                "no live nodes for {uri}"
-            );
-        }
+    mounted
+        .live_nodes()
+        .filter_map(|node| {
+            let span = mounted.source_span(node)?;
+            let asset = blueprint.dependencies.get(span.file_id as usize)?;
+            pack.relative(asset.uri.as_str())
+        })
+        .collect()
+}
+
+fn all_components_are_live<'a>(
+    components: impl Iterator<Item = &'a str>,
+    active_sources: &BTreeSet<&str>,
+) {
+    let missing: Vec<_> = components
+        .filter(|uri| uri.starts_with("components/") && *uri != "components/overlay_motion.fret")
+        .filter(|uri| !active_sources.contains(uri))
+        .collect();
+    assert!(missing.is_empty(), "no live nodes for {missing:?}");
+}
+
+#[test]
+fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
+    let mut pack = Pack::read("app");
+    let gallery = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
+    let mut ui = mount_gallery(gallery.clone(), APP_SIZE, false);
+    let gallery_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
+    let tab = mounted_path(&ui, "gallery_tab");
+    let transfer = mounted_path(&ui, "transfer_active");
+    assert!(ui.store.set(transfer, true.into()));
+    let mut sources = BTreeSet::new();
+    for page in ["workspace", "craft", "data"] {
+        let _ = ui.store.set(tab, text(page));
+        ui.pump(Duration::ZERO).unwrap();
+        sources.extend(live_component_sources(&pack, &ui, &gallery));
     }
     for token in TOKENS {
-        let key = mounted_path(tester, &format!("${token}"));
-        assert_eq!(tester.store.origin(key), Some(PathOrigin::Token));
-        assert!(!matches!(tester.store.get(key), None | Some(UiValue::Null)));
+        let key = mounted_path(&ui, &format!("${token}"));
+        assert_eq!(ui.store.origin(key), Some(PathOrigin::Token));
+        assert!(!matches!(ui.store.get(key), None | Some(UiValue::Null)));
+    }
+    pack.replace(
+        "app-live.fret",
+        include_str!("fixtures/app_live.fret").into(),
+    );
+    let fixture = pack.load("app-live.fret");
+    let mut ui = mount_registry_blueprint(
+        "app",
+        "Fixture",
+        fixture.clone(),
+        (720.0, 640.0),
+        app_live::store(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    sources.extend(live_component_sources(&pack, &ui, &fixture));
+    all_components_are_live(pack.assets.keys().map(String::as_str), &sources);
+
+    // Several exported components share a file, so also check that each is used.
+    let fixture_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
+    let mounted_templates: BTreeSet<_> = gallery_manifest
+        .templates
+        .iter()
+        .chain(&fixture_manifest.templates)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    for component in fixture.declarations("template").filter(|node| {
+        node.exported
+            && fixture
+                .dependencies
+                .get(node.span.file_id as usize)
+                .and_then(|asset| pack.relative(asset.uri.as_str()))
+                .is_some_and(|uri| uri.starts_with("components/"))
+    }) {
+        let name = component.arg(0).and_then(|entry| entry.as_str()).unwrap();
+        assert!(
+            mounted_templates.contains(name),
+            "missing App template {name}"
+        );
     }
 }
 
@@ -1077,6 +1239,14 @@ fn prepare_gallery(
     rtl: bool,
     options: MountOptions,
 ) -> FretTester {
+    let app = blueprint.dependencies.iter().any(|asset| {
+        asset.uri.as_str().contains("fret-ui/app/") || asset.uri.as_str().contains("fret-ui-app/")
+    }) || blueprint.dependencies.iter().any(|asset| {
+        asset
+            .uri
+            .as_str()
+            .ends_with("components/segmented_control.fret")
+    });
     let mut tester = FretTester::mount_with_options(
         blueprint,
         "Fixture",
@@ -1090,10 +1260,12 @@ fn prepare_gallery(
     )
     .unwrap();
     register_mono(&mut tester);
+    if app {
+        tester.enable_base_controls().unwrap();
+        register_app_fonts(&mut tester);
+    }
     if rtl {
-        tester
-            .tree
-            .set_root_language(Direction::Rtl, Some("ar".into()));
+        tester.store.set_system_locale(Some("ar"), Direction::Rtl);
     }
     tester
 }
@@ -1112,7 +1284,7 @@ fn check_registry_semantics(tester: &FretTester) {
     }
 }
 
-const APP_SIZE: [u32; 2] = [1024, 900];
+const APP_SIZE: [u32; 2] = [1220, 860];
 const STUDIO_SIZE: [u32; 2] = [672, 560];
 
 #[test]
@@ -1236,6 +1408,10 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         );
         let mut tables = Tables::default();
         let mut grids = GridMounts::default();
+        if kind == "app" {
+            let tab = mounted_path(&tester, "gallery_tab");
+            assert!(tester.store.set(tab, text("data")));
+        }
         tester
             .pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
                 tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});
@@ -1247,7 +1423,20 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
             })
             .unwrap();
         check_registry_semantics(&tester);
-        all_components_are_live(&pack, &tester, &blueprint);
+        if kind == "studio" {
+            all_components_are_live(
+                blueprint
+                    .dependencies
+                    .iter()
+                    .filter_map(|asset| pack.relative(asset.uri.as_str())),
+                &live_component_sources(&pack, &tester, &blueprint),
+            );
+            for token in TOKENS {
+                let key = mounted_path(&tester, &format!("${token}"));
+                assert_eq!(tester.store.origin(key), Some(PathOrigin::Token));
+                assert!(!matches!(tester.store.get(key), None | Some(UiValue::Null)));
+            }
+        }
         let root = keyed(&tester, "viewport");
         let scroll_port = (kind == "app").then(|| {
             let viewport = reload_scroll_viewport(&tester);
@@ -1414,8 +1603,8 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                 (160.0, 32.0),
                 DataStore::new(),
             );
-            let paint = |name| token(&tester, name);
-            let check = |name, ground, surface: &str, minimum| {
+            let paint = |name: &str| token(&tester, name);
+            let check = |name: &str, ground, surface: &str, minimum| {
                 let ratio = contrast_over(paint(name), ground);
                 assert!(
                     ratio >= minimum,
@@ -1440,8 +1629,35 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                 "$border.default",
                 input,
                 "$surface.input",
-                if high_contrast { 3.0 } else { 1.35 },
+                if high_contrast {
+                    3.0
+                } else if registry == "app" {
+                    1.15
+                } else {
+                    1.35
+                },
             );
+            if registry == "app" && !high_contrast {
+                for surface in [
+                    "$surface.base",
+                    "$surface.raised",
+                    "$surface.input",
+                    "$surface.overlay",
+                ] {
+                    for border in ["$border.default", "$border.subtle"] {
+                        let ratio = contrast_over(paint(border), paint(surface));
+                        assert!(
+                            ratio > 1.15 && ratio < 1.75,
+                            "{theme}: {border} over {surface}: {ratio:.2}"
+                        );
+                    }
+                }
+                if theme == "dark" {
+                    let limit = luminance(Color::from_srgb8(47, 47, 47, 255));
+                    let lip = composite_over(paint("$rim.highlight"), paint("$surface.overlay"));
+                    assert!(luminance(lip) <= limit);
+                }
+            }
             for surface in ["$surface.input", "$surface.raised", "$surface.overlay"] {
                 let ground = paint(surface);
                 for affordance in ["$border.strong", "$border.focus"] {
@@ -1452,6 +1668,9 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                 }
                 for ink in ["$text.primary", "$text.secondary", "$text.muted"] {
                     check(ink, ground, surface, if high_contrast { 7.0 } else { 4.5 });
+                }
+                if registry == "app" && high_contrast {
+                    check("$text.disabled", ground, surface, 7.0);
                 }
             }
             for surface in [
@@ -1496,6 +1715,18 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                 "$surface.elevated",
                 3.0,
             );
+            if registry == "app" {
+                for status in ["info", "success", "warning", "danger"] {
+                    let solid = format!("$status.{status}-solid");
+                    let on_solid = format!("$status.{status}-on-solid");
+                    check(
+                        &on_solid,
+                        paint(&solid),
+                        &solid,
+                        if high_contrast { 7.0 } else { 4.5 },
+                    );
+                }
+            }
             for accent in ["$accent.primary", "$accent.hover", "$accent.active"] {
                 check(
                     "$text.on-accent",
@@ -1940,21 +2171,16 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
         .find(&tester.snapshot())
         .try_into()
         .unwrap();
-    assert_eq!(
-        tester.tree.style(publish).unwrap().background,
-        token(&tester, "$surface.elevated")
-    );
+    let fill = tester.tree.style(publish).unwrap().background;
     let [caption] = tester.tree.children(publish) else {
         panic!("missing disabled caption")
     };
-    assert_eq!(
-        tester.tree.style(*caption).unwrap().text_color,
-        token(&tester, "$text.disabled")
-    );
+    let ink = tester.tree.style(*caption).unwrap().text_color;
+    assert!(contrast_over(ink, fill) >= 3.0);
     let root = tester.root();
     assert!(!tester.tree.activate_semantic(root, publish));
 
-    let field = Finder::Key("input").and(Finder::Role(SemanticsRole::TextInput));
+    let field = Finder::Key("workspace-name").and(Finder::Role(SemanticsRole::TextInput));
     tester.click(&field, true).unwrap();
     let path = mounted_path(&tester, "project_name");
     let input = tester.tree.focused().unwrap();

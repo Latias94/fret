@@ -21,7 +21,7 @@ pub(super) fn required(ui: &HostedSurface, key: &str) -> Result<NodeId> {
     find_node_by_key(&ui.tree, ui.root, key).ok_or_else(|| format!("missing {key}").into())
 }
 
-fn by_test_id(ui: &HostedSurface, key: &str) -> Result<NodeId> {
+pub(super) fn by_test_id(ui: &HostedSurface, key: &str) -> Result<NodeId> {
     ui.tree
         .snapshot(SnapshotMode::Public)
         .nodes
@@ -29,6 +29,25 @@ fn by_test_id(ui: &HostedSurface, key: &str) -> Result<NodeId> {
         .find(|node| node.semantics.test_id.as_deref() == Some(key))
         .map(|node| node.id)
         .ok_or_else(|| format!("missing test-id {key}").into())
+}
+
+pub(super) fn select_page(
+    gallery: &mut HeadlessGallery,
+    ui: &mut HostedSurface,
+    screen: UiSurface,
+    label: &str,
+) -> Result<()> {
+    let toolbar = required(ui, "gallery-toolbar")?;
+    let segment = find_nodes_by_key(&ui.tree, toolbar, "segment")
+        .into_iter()
+        .find(|&segment| {
+            find_node_by_key(&ui.tree, segment, "segment-caption").is_some_and(|caption| {
+                matches!(ui.tree.kind(caption), Some(NodeKind::Text(value)) if value == label)
+            })
+        })
+        .ok_or_else(|| format!("missing gallery section {label}"))?;
+    click_node(gallery, APP_SURFACE, ui, segment, screen)?;
+    step_headless(gallery, APP_SURFACE, ui, screen)
 }
 
 fn by_label(ui: &HostedSurface, label: &str) -> Result<NodeId> {
@@ -399,30 +418,14 @@ pub(super) fn verify_staples(
     screen: UiSurface,
 ) -> Result<()> {
     let surface = APP_SURFACE;
-    let staples = required(ui, "gallery-staples")?;
-    let cards = ui.tree.children(staples);
-    assert_eq!(cards.len(), 3);
-    let column_width = ui.tree.bounds(cards[0]).ok_or("missing Card bounds")?.width;
-    assert!(column_width > 0.0);
-    for &card in cards {
-        let style = ui.tree.style(card).ok_or("missing staple Card style")?;
-        assert_eq!(style.width, fret_core::layout::Length::Px(0.0));
-        assert_eq!(style.flex_grow, 1.0);
-        let bounds = ui.tree.bounds(card).ok_or("missing Card bounds")?;
-        assert!((bounds.width - column_width).abs() <= 1.0);
-    }
     for key in [
+        "form",
         "text-area",
         "separator",
         "password-input",
         "segment-track",
         "radio-options",
-        "progress-fill",
-        "scroll-area-viewport",
-        "alert",
-        "empty-state",
         "kbd",
-        "tag",
     ] {
         required(ui, key)?;
     }
@@ -463,8 +466,11 @@ pub(super) fn verify_staples(
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
 
-    let segments = find_nodes_by_key(&ui.tree, ui.root, "segment");
-    click(gallery, ui, *segments.first().ok_or("missing segment")?)?;
+    let page = required(ui, "workspace-page")?;
+    let segments = find_nodes_by_key(&ui.tree, page, "segment");
+    let overview = *segments.first().ok_or("missing segment")?;
+    click(gallery, ui, overview)?;
+    assert!(ui.tree.set_focus_in(ui.root, overview));
     dispatch_gallery_event(
         gallery,
         surface,
@@ -475,8 +481,7 @@ pub(super) fn verify_staples(
     assert_eq!(
         gallery
             .app
-            .get_local_str(surface, &ui.store, "preview_mode")
-            .as_deref(),
+            .get_local_str(surface, &ui.store, "preview_mode"),
         Some("history")
     );
 
@@ -543,18 +548,10 @@ pub(super) fn verify_staples(
     assert_eq!(
         gallery
             .app
-            .get_local_str(surface, &ui.store, "asset_choice")
-            .as_deref(),
+            .get_local_str(surface, &ui.store, "asset_choice"),
         Some("High")
     );
     assert_eq!(ui.tree.layer_surface(popup), None);
-
-    let transfer = by_test_id(ui, "transfer-activity")?;
-    click(gallery, ui, transfer)?;
-    let spinner = required(ui, "spinner")?;
-    assert!(ui.tree.kind(spinner).is_some());
-    click(gallery, ui, transfer)?;
-    assert!(required(ui, "spinner").is_err());
 
     let trigger = by_label(ui, "Clear notes")?;
     click(gallery, ui, trigger)?;
@@ -565,28 +562,27 @@ pub(super) fn verify_staples(
     assert_eq!(
         gallery
             .app
-            .get_local_str(surface, &ui.store, "workspace_notes")
-            .as_deref(),
+            .get_local_str(surface, &ui.store, "workspace_notes"),
         Some("Keep a copy of the approved preview.")
     );
     click(gallery, ui, trigger)?;
-    let panel = modal(ui).ok_or("missing confirmation dialog")?;
-    let confirm = find_nodes_by_key(&ui.tree, panel, "button")
-        .into_iter()
-        .find(|&button| {
-            ui.tree
-                .semantic_node(button)
-                .is_some_and(|node| node.label.as_deref() == Some("Clear notes"))
-        })
-        .ok_or("missing confirmation button")?;
+    assert!(modal(ui).is_some());
+    let confirm = required(ui, "confirm-dialog-confirm")?;
     click(gallery, ui, confirm)?;
     assert_eq!(modal(ui), None);
     assert_eq!(
         gallery
             .app
-            .get_local_str(surface, &ui.store, "workspace_notes")
-            .as_deref(),
+            .get_local_str(surface, &ui.store, "workspace_notes"),
         Some("")
     );
+
+    select_page(gallery, ui, screen, "Craft & Overlays")?;
+    let transfer = by_test_id(ui, "transfer-activity")?;
+    click(gallery, ui, transfer)?;
+    let spinner = required(ui, "spinner")?;
+    assert!(ui.tree.kind(spinner).is_some());
+    click(gallery, ui, transfer)?;
+    assert!(required(ui, "spinner").is_err());
     Ok(())
 }

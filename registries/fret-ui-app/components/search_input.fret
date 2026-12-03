@@ -13,11 +13,15 @@ style ".app-search-editor" {
     font-family $font.ui
     font-size $font.size-md
     vertical-align center
+    text-box-trim "cap-alphabetic"
+    caret-color $text.caret
+    selection-color $text.selection
+    placeholder-color $text.placeholder
     wrap #false
     clip-children #true
     cursor text
 }
-style ".app-search-editor:disabled" { color $text.disabled; cursor auto; }
+style ".app-search-editor:disabled" { color $text.disabled; placeholder-color $text.disabled; cursor auto; }
 style ".app-search-count" {
     padding-start $space.sm
     padding-end $space.sm

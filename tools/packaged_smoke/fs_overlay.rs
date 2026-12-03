@@ -57,11 +57,9 @@ fn main() {
     assert!(reload.watches(&button));
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let tags = [
-        fret_widgets::WIDGET_TAGS,
-        &[fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG],
-    ]
-    .concat();
+    let tags: Vec<_> = fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
+        .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
+        .collect();
     let mut mount = source
         .compile(&tags)
         .unwrap()

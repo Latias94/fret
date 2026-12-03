@@ -2,9 +2,6 @@ import "field.fret"
 import "overlay_motion.fret"
 import "scroll_area.fret"
 
-tokens {
-    select.option-height 30
-}
 style ".app-select" { width "100%"; }
 style ".app-select-trigger" {
     justify-content space-between
@@ -13,11 +10,13 @@ style ".app-select-trigger" {
     transition bg "80ms" ease
     transition border-color "80ms" ease
 }
-style ".app-select-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
-style ".app-select-trigger:active" { bg $accent.subtle; transition bg "0ms" linear; }
+style ".app-select-trigger:hover:not(:disabled)" { bg $surface.hover; }
+style ".app-select-trigger:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-select-trigger:disabled" { bg $surface.input; border-color $border.default; cursor auto; }
 // The pinned scrollbar sits on the physical right edge in both directions.
 style ".app-select-trigger:rtl" { padding-start $space.lg; }
+style ".app-select-trigger:focus-within" { padding-start "{$space.xs - $space.hairline}"; }
+style ".app-select-trigger:rtl:focus-within" { padding-start "{$space.lg - $space.hairline}"; }
 style ".app-select-caption" { width 0; min-width 0; flex-grow 1; pointer-filter ignore-tree; }
 // Both labels start at the same gutter plus this indent, inside a one-pixel border.
 style ".app-select-indent" { margin-start "{$space.sm - $space.xs}"; }
@@ -26,12 +25,13 @@ style ".app-select-label" {
     color $text.primary
     font-family $font.ui
     font-size $font.size-md
+    text-box-trim "cap-alphabetic"
     text-overflow ellipsis
     wrap #false
     max-lines 1
     pointer-filter ignore-tree
 }
-style ".app-select-label.placeholder" { color $text.secondary; }
+style ".app-select-label.placeholder" { color $text.placeholder; }
 style ".app-select-label:disabled" { color $text.disabled; }
 style ".app-select-chevron" { width 16; height 16; flex-shrink 0; color $text.secondary; pointer-filter ignore-tree; }
 style ".app-select-chevron:disabled" { color $text.disabled; }
@@ -41,14 +41,11 @@ style ".app-select-options" {
     padding-top $space.xs
     padding-bottom $space.xs
     bg $surface.overlay
+    background-clip $surface.clip
     border-width 1
     border-color $border.default
     radius $radius.md
-    inset-shadow-offset-y 1
-    inset-shadow-color $rim.highlight
-    shadow-color $shadow.overlay
-    shadow-blur 14
-    shadow-offset-y 6
+    box-shadow $shadow.overlay-recipe
 }
 style ".app-select-rows" {
     width "100%"
@@ -59,7 +56,7 @@ style ".app-select-rows" {
 }
 style ".app-select-option" {
     width "100%"
-    height $select.option-height
+    height "{$control.row-height ?? 28}"
     flex-shrink 0
     align-items center
     padding-end $space.xs
@@ -69,7 +66,7 @@ style ".app-select-option" {
 }
 style ".app-select-option:selected" { bg $accent.subtle; }
 style ".app-select-option:hover" { bg $surface.elevated; }
-style ".app-select-option:active" { bg $surface.raised; transition bg "0ms" linear; }
+style ".app-select-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
 style ".app-select-option:disabled" { cursor auto; }
 
@@ -109,7 +106,7 @@ export template Select {
 
             box id=select-options part=popup class="app-select-options app-overlay-motion app-overlay-motion-anchored" \
                 labelled-by="{label_ref}" placement-size="match-anchor-width fit-available-main" \
-                height="{$select.count * $select.option-height + 2 * $space.xs + 2}" max-height="{max_popup_height}" {
+                height="{$select.count * ($control.row-height ?? 28) + 2 * $space.xs + 2}" max-height="{max_popup_height}" {
                 use ScrollArea id=select-scroll part=options-scroll label="{label}" visibility=hover overscroll=contain {
                     box id=select-rows class=app-select-rows {
                         for id=select-options-by-value item=option in="{$select.strings}" key=self {

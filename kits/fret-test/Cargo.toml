@@ -15,9 +15,11 @@ default = []
 allocations = ["dep:allocation-counter"]
 golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:wgpu"]
 widgets = ["dep:fret-widgets"]
+base-controls = ["widgets", "dep:fret-base"]
 
 [dependencies]
 allocation-counter = { workspace = true, optional = true }
+fret-base = { workspace = true, optional = true }
 fret-core.workspace = true
 fret-data.workspace = true
 fret-render.workspace = true

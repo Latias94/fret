@@ -1,30 +1,13 @@
-style ".app-tooltip" { align-items start; pointer-filter ignore-self; }
-style ".app-tooltip.custom-trigger" { align-self start; }
+import "button.fret"
+import "overlay_motion.fret"
+import "@fret-ui/icons/index.fret" as=icons
 
-style ".app-tooltip-trigger" {
-    min-height 28
-    padding $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    align-items center
-    gap $space.xs
-    bg $surface.raised
-    border-width 1
-    border-color $border.default
-    radius $radius.sm
-    transition border-color "80ms" ease
+layer "components" {
+    style ".app-tooltip" { align-items start; pointer-filter ignore-self; }
+    style ".app-tooltip.custom-trigger" { align-self start; }
+    style ".app-hover-card" { min-width 0; align-items start; }
+    style ".app-hover-card-panel" { gap $space.sm; padding $space.md; }
 }
-
-style ".app-tooltip-trigger:hover" { border-color $border.strong; }
-style ".app-tooltip-trigger:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-tooltip-label" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    pointer-filter ignore-tree
-}
-style ".app-tooltip-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
 
 // A trigger slot accepts the caller's focusable control without creating another tab stop.
 export template Tooltip {
@@ -33,10 +16,30 @@ export template Tooltip {
     box id=tooltip part=root class=app-tooltip class:custom-trigger="{has_slot('trigger')}" \
         tooltip="{has_slot('trigger') ? message : null}" ...rest {
         slot trigger id=slot-trigger tooltip_text="{message}" {
-            box id=tooltip-trigger part=trigger class=app-tooltip-trigger focusable=#true tooltip="{message}" labelled-by="#tooltip-label" {
-                icon "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 16v-4m0-4h.01" stroke-width=1.5 class=app-tooltip-icon
-                text id=tooltip-label part=label class=app-tooltip-label value="{trigger_label}"
+            box id=tooltip-trigger part=trigger class="app-button app-button-text" variant=outline size=sm focusable=#true \
+                tooltip="{message}" labelled-by="#tooltip-label" {
+                use icons::Icon path=$icons::icon.info size=14 color=$text.muted pointer-filter=ignore-tree
+                text id=tooltip-label part=label class=app-button-text variant=outline size=sm value="{trigger_label}" pointer-filter=ignore-tree
             }
+        }
+    }
+}
+
+export template HoverCard {
+    param trigger_label "Preview"
+    param title "Details"
+    param description ""
+    param delay_ms 400
+
+    hover_card id=hover-card class=app-hover-card delay-ms="{delay_ms}" ...rest {
+        slot trigger id=hover-card-trigger merge-props=#true part=trigger {
+            use Button part=trigger variant=outline size=sm label="{trigger_label}"
+        }
+        box id=hover-card-panel part=content class="app-overlay-surface app-overlay-motion app-overlay-motion-anchored app-hover-card-panel" \
+            width="{min(272, $env.vw - 2 * $space.lg)}" labelled-by="#hover-card-title" described-by="#hover-card-description" {
+            text id=hover-card-title part=title class=app-overlay-title value="{title}"
+            text id=hover-card-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
+            slot default id=hover-card-body
         }
     }
 }

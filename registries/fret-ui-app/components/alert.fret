@@ -1,34 +1,32 @@
-import "@fret-ui/icons/index.fret" as=icons
+import "badge.fret"
 
-style ".app-alert" {
-    width "100%"
-    align-items start
-    gap $space.sm
-    padding $space.md
-    bg $status.info-tint
-    border-width 1
-    border-color $border.subtle
-    radius $radius.md
+layer "components" {
+    style ".app-alert" {
+        width "100%"
+        min-width 0
+        align-items start
+        gap $space.sm
+        padding $space.md
+        bg $status.info-tint
+        border-width 1
+        border-color $border.subtle
+        radius $radius.md
+    }
+    style ".app-alert-body" { min-width 0; flex-grow 1; flex-direction column; gap $space.xs; }
+    style ".app-alert-title" { color $status.info-ink; font-family $font.ui; font-size $font.size-md; font-weight 600; overflow-wrap anywhere; }
+    style ".app-alert-description" { color $text.primary; font-family $font.ui; font-size $font.size-sm; overflow-wrap anywhere; }
 }
-style ".app-alert.success" { bg $status.success-tint; }
-style ".app-alert.warning" { bg $status.warning-tint; }
-style ".app-alert.danger" { bg $status.danger-tint; }
-style ".app-alert-body" { min-width 0; flex-grow 1; flex-direction column; gap $space.xs; }
-style ".app-alert-title" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 600; line-height 20; }
-style ".app-alert-description" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; line-height 20; }
 
 export template Alert {
     param title: string = "Notice"
     param description: string = ""
     param tone: string = "info"
 
-    box id=alert part=root class="app-alert {tone}" role="{tone == 'danger' ? 'alert' : 'status'}" \
+    box id=alert part=root class="app-alert app-status-tint {tone}" tone="{tone}" role="{tone == 'danger' ? 'alert' : 'status'}" \
         aria-live="{tone == 'danger' ? 'assertive' : 'polite'}" labelled-by="#alert-title" described-by="#alert-description" ...rest {
-        use icons::Icon id=alert-icon part=icon margin-top="{$space.xs / 2}" pointer-filter=ignore-tree \
-            color="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : $status.info}" \
-            path="{tone == 'success' ? $icons::icon.success : tone == 'warning' ? $icons::icon.warning : tone == 'danger' ? $icons::icon.error : $icons::icon.info}"
+        use StatusIcon id=alert-icon part=icon tone="{tone}" margin-top="{$space.xs / 2}"
         box id=alert-body part=body class=app-alert-body {
-            text id=alert-title part=title class=app-alert-title value="{title}"
+            text id=alert-title part=title class="app-alert-title app-status-ink" tone="{tone}" value="{title}"
             text id=alert-description part=description class=app-alert-description value="{description}" when="{description != ''}"
             slot default id=alert-content
         }

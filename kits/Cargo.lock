@@ -1162,6 +1162,7 @@ name = "fret-test"
 version = "0.2.0"
 dependencies = [
  "allocation-counter",
+ "fret-base",
  "fret-core",
  "fret-data",
  "fret-render",
@@ -1178,7 +1179,9 @@ dependencies = [
 name = "fret-ui-assets"
 version = "0.2.0"
 dependencies = [
+ "accesskit_consumer",
  "fret-a11y",
+ "fret-base",
  "fret-bindgen",
  "fret-core",
  "fret-data",

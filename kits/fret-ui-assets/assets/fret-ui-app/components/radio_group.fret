@@ -8,7 +8,7 @@ style ".app-radio-title" {
 style ".app-radio-options" { gap $space.xs; align-items start; }
 style ".app-radio-options.vertical" { flex-direction column; }
 style ".app-radio-option" {
-    min-height 28
+    min-height $control.row-height
     min-width 0
     gap $space.sm
     padding-start $space.xs
@@ -21,7 +21,7 @@ style ".app-radio-option" {
 }
 style ".app-radio-option:hover" { bg $surface.elevated; }
 style ".app-radio-option:active" { bg $accent.subtle; transition bg "0ms" linear; }
-style ".app-radio-option:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".app-radio-option:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 style ".app-radio-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
 style ".app-radio-marker" {
     width 16
@@ -40,10 +40,13 @@ style ".app-radio-marker:disabled" { border-color $border.default; }
 style ".app-radio-dot" { width 8; height 8; bg $accent.primary; radius $radius.pill; }
 style ".app-radio-dot:disabled" { bg $text.disabled; }
 style ".app-radio-caption" {
+    min-width 0
     color $text.primary
     font-family $font.ui
     font-size $font.size-md
-    line-height 20
+    text-box-trim "cap-alphabetic"
+    text-overflow ellipsis
+    wrap #false
     pointer-filter ignore-tree
 }
 style ".app-radio-caption:disabled" { color $text.disabled; }
@@ -57,16 +60,15 @@ export template RadioGroup {
 
     box id=radio-group part=root class=app-radio-group disabled="{disabled}" ...rest {
         text id=radio-group-label part=label class=app-radio-title value="{label}"
-        box id=radio-options part=options class=app-radio-options class:vertical="{orientation != 'horizontal'}" \
-            role=radiogroup labelled-by="#radio-group-label" aria-orientation="{orientation}" focus-scope=#true {
+        radio_group id=radio-options part=options class=app-radio-options class:vertical="{orientation != 'horizontal'}" \
+            labelled-by="#radio-group-label" orientation="{orientation}" bind:value="{selected}" when="{(len(items) ?? 0) > 0}" {
             for id=radio-items item=item in="{items}" key=id {
-                button id=radio-option part=radio class=app-radio-option role=radio labelled-by="#radio-caption" \
-                    checked="{selected == item.id}" disabled="{item.disabled == true}" {
+                box id=radio-option part=item class=app-radio-option item-key="{item.id}" labelled-by="#radio-caption" \
+                    disabled="{item.disabled == true}" {
                     box id=radio-marker part=indicator class=app-radio-marker class:checked="{selected == item.id}" pointer-filter=ignore-tree {
                         box id=radio-dot part=dot class=app-radio-dot when="{selected == item.id}"
                     }
                     text id=radio-caption class=app-radio-caption value="{item.label}"
-                    on "click" { set "selected" "{item.id}"; }
                 }
             }
         }

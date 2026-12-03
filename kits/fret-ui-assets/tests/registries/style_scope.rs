@@ -67,7 +67,7 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
 #[test]
 fn app_select_and_command_results_keep_their_chrome() {
     let mut pack = Pack::read("app");
-    let tester = mount_gallery(
+    let mut tester = mount_gallery(
         revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false),
         APP_SIZE,
         false,
@@ -77,7 +77,7 @@ fn app_select_and_command_results_keep_their_chrome() {
     let style = tree.style(trigger).unwrap();
     assert_eq!(style.justify_content, JustifyContent::SPACE_BETWEEN);
     assert_eq!(style.background, token(&tester, "$surface.input"));
-    assert_eq!(style.border_color, token(&tester, "$border.default"));
+    assert_eq!(style.border_color, token(&tester, "$border.strong"));
     assert_eq!(style.border_width, 1.0);
     assert_eq!(
         tree.bounds(trigger).unwrap().width,
@@ -88,7 +88,17 @@ fn app_select_and_command_results_keep_their_chrome() {
             > tree.bounds(trigger).unwrap().x + 1.0
     );
 
+    let open = tester.store.path("showcase.palette_open");
+    set_list(
+        &mut tester.store,
+        "showcase.palette_results",
+        [("png", "Export PNG"), ("jpeg", "Export JPEG")]
+            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+    );
+    assert!(tester.store.set(open, true.into()));
+    tester.pump_until_settled().unwrap();
     let snapshot = tester.snapshot();
+    let tree = &tester.tree;
     for label in ["Export PNG", "Export JPEG"] {
         let [result] = Finder::Label(label)
             .and(Finder::Role(fret_core::semantics::SemanticsRole::Button))

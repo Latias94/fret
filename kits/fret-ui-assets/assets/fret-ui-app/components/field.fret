@@ -1,63 +1,105 @@
-style ".app-field" { width "100%"; flex-direction column; gap $space.xs; pointer-filter ignore-self; }
-style ".app-field-label" { color $text.primary; font-family $font.ui; font-size $font.size-sm; font-weight 500; }
-style ".app-field-hint" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
-style ".app-field-hint.invalid" { color $status.danger; }
-export style ".app-input-group" {
-    width "100%"
-    height $control.height
-    align-items center
-    padding-start $space.md
-    padding-end $space.sm
-    gap $space.xs
-    bg $surface.input
-    border-width 1
-    border-color $border.default
-    radius $radius.md
-    clip-children #true
-    transition border-color "80ms" ease-out
+layer "reset" "base" "components" "overrides"
+
+layer "base" {
+    export style ".app-field" {
+        width "100%"
+        min-width 0
+        flex-direction column
+        gap $space.xs
+        pointer-filter ignore-self
+    }
+    export style ".app-field-label" {
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-sm
+        font-weight 500
+        overflow-wrap anywhere
+    }
+    export style ".app-field-hint" {
+        color $text.secondary
+        font-family $font.ui
+        font-size $font.size-sm
+        overflow-wrap anywhere
+    }
+    export style ".app-input-group" {
+        width "100%"
+        min-width 0
+        height $control.height
+        align-items center
+        padding-start $space.md
+        padding-end $space.sm
+        gap $space.xs
+        bg $surface.input
+        border-width 1
+        border-color $border.strong
+        radius $radius.md
+        background-clip $surface.clip
+        box-shadow $shadow.control
+        clip-children #true
+        transition border-color "80ms" ease-out
+    }
+    export style ".app-field-control" {
+        width 0
+        min-width 0
+        height "100%"
+        flex-grow 1
+        vertical-align center
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-md
+        text-box-trim "cap-alphabetic"
+        caret-color $text.caret
+        selection-color $text.selection
+        placeholder-color $text.placeholder
+        wrap #false
+        clip-children #true
+    }
+    // A single-line input can also own the frame, including Base Field's :invalid state.
+    export style ".app-field-control.app-input-group" { width "100%"; height $control.height; flex-grow 0; }
+    export style ".app-field-control.numeric" { font-variant-numeric tabular; }
+
+    style ".app-number-step" {
+        width $control.height-xs
+        height $control.height-xs
+        flex-shrink 0
+        align-items center
+        justify-content center
+        color $text.secondary
+        radius $radius.xs
+        transition bg "80ms" ease-out
+    }
 }
-export style ".app-input-group:focus-visible-within" {
-    border-color $border.focus
-    ring-width 2
-    ring-offset 1
-    ring-color $border.focus
+
+layer "components" {
+    export style ".app-field-hint.invalid" { color $status.danger; }
+    export style ".app-input-group:hover:not(:disabled)" { border-color "{mix($border.strong, $border.focus, 0.24)}"; }
+    export style ".app-input-group:focus-within:not(:disabled)" {
+        border-width 2
+        border-color $border.focus
+        padding-start "{$space.md - $space.hairline}"
+        padding-end "{$space.sm - $space.hairline}"
+        transition border-color "0ms" linear
+    }
+    export style ".app-field-control:invalid" { caret-color $status.danger; }
+
+    style ".app-number-step:hover:not(:disabled)" { bg $surface.hover; cursor pointer; }
+    style ".app-number-step:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
+    style ".app-number-step:focus-visible:not(:disabled)" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 }
-export style ".app-input-group:hover" { border-color $border.strong; }
-export style ".app-input-group.invalid" { border-color $status.danger; transition border-color "0ms" linear; }
-export style ".app-input-group.invalid:hover" { border-color $status.danger; transition border-color "0ms" linear; }
-export style ".app-input-group.invalid:focus-visible-within" { border-color $status.danger; transition border-color "0ms" linear; }
-style ".app-field-control" {
-    width 0
-    height "100%"
-    flex-grow 1
-    vertical-align center
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    wrap #false
-    clip-children #true
+
+layer "overrides" {
+    export style ".app-input-group.invalid" { border-color $status.danger; transition border-color "0ms" linear; }
+    export style ".app-input-group:invalid" { border-color $status.danger; transition border-color "0ms" linear; }
+    export style ".app-input-group:disabled" { bg $surface.raised; box-shadow none; }
+    export style ".app-field-control:disabled" { color $text.disabled; placeholder-color $text.disabled; cursor auto; }
 }
-style ".app-field-control.numeric" { font-variant-numeric tabular; }
-style ".app-number-step" {
-    width 24
-    height 24
-    flex-shrink 0
-    align-items center
-    justify-content center
-    color $text.secondary
-    radius $radius.sm
-    transition bg "80ms" ease-out
-}
-style ".app-number-step:hover" { bg $surface.elevated; cursor pointer; }
-style ".app-number-step:active" { bg $accent.subtle; transition bg "0ms" linear; }
-style ".app-number-step:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
 export template Field {
     param label "Text"
     param description ""
     param error ""
     box id=field part=field class=app-field ...rest {
-        text id=field-label part=label class=app-field-label value="{label}"
+        text id=field-label part=field-label class=app-field-label value="{label}"
         slot default id=field-control label_ref="#field-label" description_ref="#field-hint" invalid="{error != ''}"
         if "{description != '' || error != '' || has_slot('error')}" id=field-feedback {
             text id=field-hint part=description class=app-field-hint class:invalid="{error != ''}" value="{error == '' ? description : error}"
@@ -79,14 +121,17 @@ export template Input {
     param label "Text"
     param description ""
     param error ""
+    param placeholder ""
+    param disabled #false
+    param read_only #false
     param autofocus #false
     param numeric #false
     param value
-    use Field id=input-field label="{label}" description="{description}" error="{error}" {
+    use Field id=input-field label="{label}" description="{description}" error="{error}" disabled="{disabled}" ...rest {
         use InputGroup id=input-frame invalid="{invalid}" {
             slot prefix { slot prefix id=input-prefix; }
             text_input id=input part=input class=app-field-control class:numeric="{numeric}" labelled-by="{label_ref}" described-by="{description_ref}" \
-                aria-invalid="{invalid}" bind:value="{value}" commit=change autofocus="{autofocus}"
+                aria-invalid="{invalid}" bind:value="{value}" commit=change placeholder="{placeholder}" read-only="{read_only}" autofocus="{autofocus}"
             slot suffix { slot suffix id=input-suffix; }
         }
     }

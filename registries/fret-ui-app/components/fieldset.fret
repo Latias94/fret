@@ -1,0 +1,17 @@
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-fieldset" { min-width 0; flex-direction column; gap $space.sm; }
+    style ".app-fieldset-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 600; }
+    style ".app-fieldset-label:disabled" { color $text.disabled; }
+}
+
+export template Fieldset {
+    param label ""
+    param disabled #false
+
+    fieldset id=fieldset part=root class=app-fieldset disabled="{disabled}" ...rest {
+        text id=fieldset-label part=label class=app-fieldset-label value="{label}" when="{label != ''}"
+        slot default id=slot-fields
+    }
+}

@@ -1,7 +1,7 @@
-style ".app-tabs" { width "100%"; flex-direction column; gap $space.sm; }
+style ".app-tabs" { width "100%"; min-width 0; flex-direction column; gap $space.sm; }
 
 style ".app-tabs-list" {
-    flex-wrap wrap
+    min-width 0
     gap $space.xs
     padding $space.xs
     bg $surface.elevated
@@ -11,10 +11,12 @@ style ".app-tabs-list" {
 }
 
 style ".app-tab" {
-    min-height 28
+    width 0
+    min-width 0
+    min-height $control.height-sm
     flex-grow 1
-    padding-start $space.md
-    padding-end $space.md
+    padding-start $space.sm
+    padding-end $space.sm
     align-items center
     justify-content center
     border-width 1
@@ -27,17 +29,34 @@ style ".app-tab" {
 style ".app-tab:selected" {
     bg $surface.raised
     border-color $border.default
-    shadow-color "{with_alpha($shadow.overlay, 0.07)}"
-    shadow-blur 3
-    shadow-offset-y 1
+    background-clip $surface.clip
+    box-shadow $shadow.control
 }
 style ".app-tab:hover" { bg $accent.subtle; }
 style ".app-tab:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-tab:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-tab:disabled" { cursor auto; }
+style ".app-tab:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
 
-style ".app-tab-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; text-box-trim "cap-alphabetic"; }
+style ".app-tab-label" {
+    min-width 0
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 500
+    text-box-trim "cap-alphabetic"
+    text-overflow ellipsis
+    wrap #false
+}
 style ".app-tab-label:disabled" { color $text.disabled; }
+style ".app-tabs-indicator" {
+    position absolute
+    inset-bottom 0
+    width 0
+    height 2
+    bg $accent.primary
+    radius $radius.pill
+    pointer-filter ignore-tree
+}
 style ".app-tabs-panel" { flex-direction column; gap $space.xs; padding $space.sm; }
 style ".app-tabs-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
 
@@ -45,7 +64,9 @@ export template Tabs {
     param items
     param selected
     param label "Tabs"
-    tabs id=tabs part=root class=app-tabs bind:value="{selected}" ...rest {
+    param indicator_duration 160
+    base_tabs id=tabs part=root class=app-tabs bind:value="{selected}" \
+        indicator-duration="{indicator_duration}" when="{(len(items) ?? 0) > 0}" ...rest {
         box id=tabs-list part=strip class=app-tabs-list aria-label="{label}" {
             slot tabs id=slot-tabs {
                 for item=tab in="{items}" key=id id=tab-items {
@@ -54,6 +75,7 @@ export template Tabs {
                     }
                 }
             }
+            box id=tabs-indicator part=indicator class=app-tabs-indicator
         }
         for item=tab in="{items}" key=id id=tab-panels {
             box id=tabs-panel part=panel class=app-tabs-panel item-key="{tab.id}" aria-label="{tab.label}" {

@@ -1,61 +1,74 @@
-style ".app-switch" {
-    min-height $control.height
-    align-items center
-    justify-content space-between
-    gap $space.md
-    padding-start $space.xs
-    padding-end $space.xs
-    radius $radius.sm
-    cursor pointer
-    cue-value-change "@fret-ui/app/cues/click" haptic=light
-    transition bg "80ms" ease
-}
-style ".app-switch:hover" { bg $accent.subtle; }
-style ".app-switch:active" { bg $surface.elevated; transition bg "0ms" linear; }
-style ".app-switch:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-switch:disabled" { bg "{alpha($surface.base, 0)}"; cursor auto; }
+layer "reset" "base" "components" "overrides"
 
-style ".app-switch-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
-style ".app-switch-label:disabled" { color $text.disabled; }
-style ".app-switch-track" {
-    width 34
-    height 20
-    flex-shrink 0
-    padding "{$space.xs / 2}"
-    align-items center
-    justify-content start
-    bg $surface.elevated
-    border-width 1
-    border-color $border.strong
-    radius $radius.pill
-    pointer-filter ignore-tree
-}
-style ".app-switch-track.checked" { bg $accent.primary; border-color $accent.primary; }
-style ".app-switch-track:disabled" { bg $surface.elevated; border-color $border.default; }
-style ".app-switch-thumb" {
-    width 14
-    height 14
-    radius $radius.pill
-    bg $text.muted
-    shadow-color $shadow.overlay
-    shadow-blur 3
-    shadow-offset-y 1
-    transition translate-x "120ms" spring 0.043 1
-}
-// Track width minus thumb width, both borders, and combined inline padding.
-style ".app-switch-thumb.checked" { translate-x "{18 - $space.xs}"; bg $text.on-accent; }
-style ".app-switch-thumb.mixed" { translate-x "{(18 - $space.xs) / 2}"; }
-style ".app-switch-thumb.checked:rtl" { translate-x "{$space.xs - 18}"; }
-style ".app-switch-thumb.mixed:rtl" { translate-x "{($space.xs - 18) / 2}"; }
-style ".app-switch-thumb:disabled" { bg $text.disabled; }
+layer "components" {
+    style ".app-switch" {
+        min-width 0
+        min-height $control.height
+        align-items center
+        justify-content space-between
+        gap $space.md
+        padding-start $space.xs
+        padding-end $space.xs
+        radius $radius.sm
+        cursor pointer
+        cue-value-change "@fret-ui/app/cues/click" haptic=light
+        transition bg "80ms" ease-out
+    }
+    style ".app-switch:hover:not(:disabled)" { bg $surface.hover; }
+    style ".app-switch:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
+    style ".app-switch:focus-visible:not(:disabled)" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+    style ".app-switch:invalid:focus-visible:not(:disabled)" { ring-color $status.danger; }
+    style ".app-switch:disabled" { cursor auto; }
 
+    style ".app-switch-label" {
+        min-width 0
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-md
+        font-weight 500
+        text-overflow ellipsis
+        text-box-trim "cap-alphabetic"
+        wrap #false
+    }
+    style ".app-switch-label:disabled" { color $text.disabled; }
+
+    style ".app-switch-track" {
+        width 34
+        height 20
+        flex-shrink 0
+        padding "{$space.xs / 2}"
+        align-items center
+        justify-content start
+        bg $surface.input
+        border-width 1
+        border-color $border.strong
+        radius $radius.pill
+        pointer-filter ignore-tree
+    }
+    style ".app-switch-track.checked" { bg $accent.primary; border-color $accent.primary; }
+    style ".app-switch-track:disabled" { bg $surface.elevated; border-color $border.default; }
+    style ".app-switch-thumb" {
+        width 14
+        height 14
+        radius $radius.pill
+        bg $text.muted
+        box-shadow $shadow.control
+        transition translate-x "120ms" spring 0.043 1
+    }
+    // Track width minus thumb width, both borders, and combined inline padding.
+    style ".app-switch-thumb.checked" { translate-x "{18 - $space.xs}"; bg $text.on-accent; }
+    style ".app-switch-thumb.checked:rtl" { translate-x "{$space.xs - 18}"; }
+    style ".app-switch-thumb:disabled" { bg $text.disabled; box-shadow none; }
+}
+
+// Bind checked to a boolean. The thumb uses the effective binding after forwarding.
 export template Switch {
     param checked
     param label "Auto-save"
     toggle id=switch part=control class=app-switch role=switch labelled-by="#switch-label" bind:checked="{checked}" ...rest {
-        text id=switch-label part=label class=app-switch-label value="{label}" pointer-filter=ignore-tree
+        text id=switch-label part=caption class=app-switch-label value="{label}" pointer-filter=ignore-tree
         box id=switch-track part=track class=app-switch-track class:checked="{$self.checked == true}" {
-            box id=switch-thumb part=thumb class=app-switch-thumb class:checked="{$self.checked == true}" class:mixed="{$self.checked == null}"
+            box id=switch-thumb part=thumb class=app-switch-thumb class:checked="{$self.checked == true}"
         }
     }
 }

@@ -51,15 +51,28 @@ fn key(ui: &mut FretTester, key: KeyCode, modifiers: Modifiers) {
 
 fn accept_write(ui: &mut FretTester, source: NodeId, path: PathId, expected: impl Into<UiValue>) {
     let output = ui.take_output();
+    let commits: Vec<_> = output
+        .actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .collect();
     let [
-        UiAction::SetPath {
+        action @ UiAction::SetPath {
             source: actual_source,
             path: actual_path,
             mode: EditMode::Absolute(value),
             phase: EditPhase::Commit,
             ..
         },
-    ] = output.actions.as_slice()
+    ] = commits.as_slice()
     else {
         panic!(
             "expected a single committed write, got {:?}",
@@ -69,6 +82,15 @@ fn accept_write(ui: &mut FretTester, source: NodeId, path: PathId, expected: imp
     assert_eq!((*actual_source, *actual_path), (source, path));
     assert_eq!(*value, expected.into());
     assert!(ui.store.set(path, value.clone()));
+    let revision = ui.store.revision(path).unwrap();
+    let acknowledged = ui.acknowledge_base_write(
+        action,
+        fret_base::WriteOutcome::Accepted {
+            canonical: value.clone(),
+            revision,
+        },
+    );
+    assert_eq!(acknowledged, output.actions.len() > 1);
     ui.pump(Duration::ZERO).unwrap();
 }
 
@@ -198,7 +220,7 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         Modifiers::default(),
     );
     assert_eq!(ui.tree.focused(), Some(draft));
-    accept_write(&mut ui, draft, selected, "draft");
+    accept_write(&mut ui, group, selected, "draft");
     assert_eq!(
         ui.store.get(selected).and_then(UiValue::as_str),
         Some("draft")
@@ -222,7 +244,7 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         Modifiers::default(),
     );
     assert_eq!(ui.tree.focused(), Some(high));
-    accept_write(&mut ui, high, selected, "high");
+    accept_write(&mut ui, group, selected, "high");
 
     let pressed = one(&ui, Finder::Key("pressed-color"));
     let bounds = ui.tree.visual_bounds(high).unwrap();

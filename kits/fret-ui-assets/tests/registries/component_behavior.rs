@@ -179,12 +179,12 @@ fn vertical_slider_drags_up_and_fills_from_the_bottom() {
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
-    let slider = keyed(&tester, "slider");
+    let thumb_node = keyed(&tester, "slider-thumb");
     let track = tester.tree.bounds(keyed(&tester, "slider-track")).unwrap();
-    let thumb = tester.tree.bounds(keyed(&tester, "slider-thumb")).unwrap();
+    let thumb = tester.tree.bounds(thumb_node).unwrap();
     let fill = tester.tree.bounds(keyed(&tester, "slider-fill")).unwrap();
     assert_eq!(
-        tester.tree.semantic_node(slider).unwrap().orientation,
+        tester.tree.semantic_node(thumb_node).unwrap().orientation,
         Some(Orientation::Vertical)
     );
     assert_eq!(track.width, 5.0);
@@ -243,13 +243,13 @@ fn field_text_is_centered_and_invalid_border_survives_keyboard_focus() {
     key(&mut tester, KeyCode::Tab);
     tester.pump(Duration::ZERO).unwrap();
     assert_eq!(tester.tree.focused(), Some(input));
-    assert_eq!(ring_width(&tester, frame), 2.0);
+    assert_eq!(ring_width(&tester, frame), 0.0);
     let style = tester.tree.style(frame).unwrap();
-    assert_eq!(style.border_color, token(&tester, "$status.danger"));
     assert_eq!(
-        style.decoration.unwrap().ring_color,
-        token(&tester, "$border.focus")
+        quad(&tester, tester.tree.visual_bounds(frame).unwrap()).1,
+        fret_render::BorderWidths::all(2.0)
     );
+    assert_eq!(style.border_color, token(&tester, "$status.danger"));
 }
 
 #[test]
@@ -353,7 +353,12 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
             let pressed = quad(&tester, bounds).0;
             assert_eq!(pressed_frame.elapsed, hovered_frame.elapsed);
             assert_ne!(pressed, hovered, "{theme}/{target}: delayed press");
-            assert_eq!(pressed, token(&tester, "$surface.pressed"));
+            let pressed_token = if target == "password-submit" {
+                "$surface.raised"
+            } else {
+                "$surface.pressed"
+            };
+            assert_eq!(pressed, token(&tester, pressed_token));
             assert_eq!(ring_width(&tester, control), 0.0);
             tester.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
         }
@@ -722,10 +727,10 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
         );
         tester.pump(Duration::ZERO).unwrap();
         let ghost = only(&tester, &Finder::TestId("ghost"));
-        assert_eq!(tester.tree.bounds(ghost).unwrap().height, 40.0);
+        assert_eq!(tester.tree.bounds(ghost).unwrap().height, 36.0);
         let outline = only(&tester, &Finder::TestId("outline"));
         let outline_style = tester.tree.style(outline).unwrap();
-        let resting_minimum = if theme == "high-contrast" { 3.0 } else { 1.35 };
+        let resting_minimum = if theme == "high-contrast" { 3.0 } else { 1.15 };
         assert!(
             contrast_over(outline_style.border_color, outline_style.background) >= resting_minimum
         );
@@ -756,14 +761,20 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
                             contrast_over(style.background, raised) >= 3.0,
                             "{theme}/{which}"
                         );
-                        if which == "danger" {
-                            assert_eq!(style.border_color, token(tester, "$status.danger"));
-                        }
+                        assert_eq!(style.border_color, style.background);
                     }
                     _ => {}
                 }
             };
             assert_paint(&tester);
+            if which == "danger" {
+                let style = tester.tree.style(id).unwrap();
+                assert_eq!(style.background, token(&tester, "$status.danger-solid"));
+                assert_eq!(
+                    tester.tree.style(caption).unwrap().text_color,
+                    token(&tester, "$status.danger-on-solid")
+                );
+            }
             tester.hover(&finder, true).unwrap();
             tester.pump(Duration::from_millis(120)).unwrap();
             assert_paint(&tester);

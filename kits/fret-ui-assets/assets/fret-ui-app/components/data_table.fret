@@ -7,9 +7,11 @@
 // For a virtual table, omit the preview rows and register DATA_TABLE_TAG. The kit
 // reconciles pooled nodes. The host positions them from TableWindow and supplies skin content.
 // Give the last logical row the `last-row` class when projecting the row slot.
+// Use variant=card when the surrounding card already supplies the outer border.
 
 style ".app-data-table" {
     width "100%"
+    min-width 0
     flex-direction "column"
     clip-children #true
     bg $surface.raised
@@ -17,6 +19,7 @@ style ".app-data-table" {
     border-color $border.subtle
     radius $radius.lg
 }
+style ".app-data-table.card" { border-width 0; radius $radius.md; }
 
 style ".app-data-table-columns" {
     width "100%"
@@ -52,6 +55,7 @@ export style ".app-data-table-row.last-row" { border-bottom-width 0; }
 
 export style ".app-data-table-cell" {
     width 0
+    min-width 0
     flex-grow 1
     padding $space.xs
     padding-start $space.md
@@ -73,12 +77,13 @@ export style ".app-data-table-cell.app-data-table-column" {
 
 export template DataTable {
     param label "Data table"
+    param variant "default"
     param row_height 30
     param viewport_height 96
     param columns #null
     param rows #null
     param selected #null
-    box id=data-table part=root class=app-data-table role=table aria-label="{label}" ...rest {
+    box id=data-table part=root class=app-data-table class:card="{variant == 'card'}" role=table aria-label="{label}" ...rest {
         if "{has_slot('header')}" id=data-table-has-header {
             box id=data-table-header part=header align-items=center padding=$space.sm padding-start=$space.md padding-end=$space.md \
                 border-bottom-width=1 border-color=$border.subtle {

@@ -1,0 +1,80 @@
+import "button.fret"
+import "overlay_motion.fret"
+
+layer "components" {
+    style ".app-edge-panel" { padding $space.xl; }
+    style ".app-edge-panel[data-edge='right']" { origin-x 1; }
+    style ".app-edge-panel[data-edge='left']" { origin-x 0; }
+    style ".app-edge-panel[data-edge='bottom']" { origin-y 1; }
+    style ".app-edge-panel[data-edge='top']" { origin-y 0; }
+    style ".app-edge-body" { min-height 0; flex-direction column; gap $space.sm; overscroll-behavior contain; }
+    style ".app-edge-footer" { flex-shrink 0; justify-content end; }
+    style ".app-drawer-handle" { height $space.lg; flex-shrink 0; align-items center; justify-content center; }
+    style ".app-drawer-grip" { width $control.height; height 4; radius $radius.xs; bg $border.strong; }
+}
+
+template EdgePanel {
+    param title
+    param description
+    param close_label
+    param drawer #false
+
+    box id=edge-panel part=content class="app-edge-panel app-overlay-surface app-overlay-motion" \
+        width="{min(drawer ? 520 : 384, $env.vw - 2 * $space.lg)}" \
+        height="{drawer ? null : $env.vh}" max-height="{drawer ? $env.vh - 2 * $space.lg : $env.vh}" \
+        labelled-by="#edge-title" described-by="#edge-description" {
+        if "{drawer}" id=edge-drawer-handle {
+            box id=drawer-handle part=handle class=app-drawer-handle {
+                box id=drawer-grip class=app-drawer-grip pointer-filter=ignore-tree
+            }
+        }
+        text id=edge-title part=title class=app-overlay-title value="{title}"
+        text id=edge-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
+        scroll_view id=edge-body class=app-edge-body flex-grow="{drawer ? 0 : 1}" {
+            slot default id=edge-content
+        }
+        box id=edge-footer class=app-edge-footer {
+            use Button part=close variant=outline label="{close_label}"
+        }
+    }
+}
+
+export template Sheet {
+    param open required=#true
+    param title "Details"
+    param description ""
+    param trigger_label "Open sheet"
+    param close_label "Close"
+    param on_open_change #null
+    param side "right"
+
+    sheet id=sheet side="{side}" bind:open="{open}" on-open-change="{on_open_change}" \
+        scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
+        slot trigger id=sheet-trigger merge-props=#true part=trigger {
+            use Button part=trigger size=sm variant=outline label="{trigger_label}"
+        }
+        use EdgePanel id=sheet-panel title="{title}" description="{description}" close_label="{close_label}" {
+            slot default { slot default id=sheet-content; }
+        }
+    }
+}
+
+export template Drawer {
+    param open required=#true
+    param title "Details"
+    param description ""
+    param trigger_label "Open drawer"
+    param close_label "Close"
+    param on_open_change #null
+    param side "bottom"
+
+    drawer id=drawer side="{side}" bind:open="{open}" on-open-change="{on_open_change}" \
+        scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
+        slot trigger id=drawer-trigger merge-props=#true part=trigger {
+            use Button part=trigger size=sm variant=outline label="{trigger_label}"
+        }
+        use EdgePanel id=drawer-panel title="{title}" description="{description}" close_label="{close_label}" drawer=#true {
+            slot default { slot default id=drawer-content; }
+        }
+    }
+}

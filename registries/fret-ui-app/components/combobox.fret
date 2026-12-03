@@ -9,8 +9,8 @@ style ".app-combobox-trigger" {
     transition bg "80ms" ease-out
     transition border-color "80ms" ease-out
 }
-style ".app-combobox-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
-style ".app-combobox-trigger:active" { bg $accent.subtle; transition bg "0ms" linear; }
+style ".app-combobox-trigger:hover:not(:disabled)" { bg $surface.hover; }
+style ".app-combobox-trigger:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-combobox-trigger:disabled" { bg $surface.raised; border-color $border.default; cursor auto; }
 style ".app-combobox-caption" {
     min-width 0
@@ -18,23 +18,21 @@ style ".app-combobox-caption" {
     font-family $font.ui
     font-size $font.size-md
     wrap #false
+    text-box-trim "cap-alphabetic"
     text-overflow ellipsis
     pointer-filter ignore-tree
 }
-style ".app-combobox-caption.placeholder" { color $text.secondary; }
+style ".app-combobox-caption.placeholder" { color $text.placeholder; }
 style ".app-combobox-caption:disabled" { color $text.disabled; }
 style ".app-combobox-popup" {
     flex-direction column
     min-height 0
     bg $surface.overlay
+    background-clip $surface.clip
     border-width 1
     border-color $border.default
-    inset-shadow-offset-y 1
-    inset-shadow-color $rim.highlight
     radius $radius.md
-    shadow-color $shadow.overlay
-    shadow-blur 14
-    shadow-offset-y 6
+    box-shadow $shadow.overlay-recipe
     clip-children #true
 }
 style ".app-combobox-search" {
@@ -47,17 +45,22 @@ style ".app-combobox-search" {
     border-bottom-width 1
     border-color $border.subtle
     color $text.primary
+    caret-color $text.caret
+    selection-color $text.selection
+    placeholder-color $text.placeholder
     font-family $font.ui
     font-size $font.size-md
     vertical-align center
     wrap #false
+    text-box-trim "cap-alphabetic"
     clip-children #true
     cursor text
 }
 style ".app-combobox-search:focus-visible" { ring-width 1; ring-offset -1; ring-color $border.focus; }
 style ".app-combobox-option" {
     width "100%"
-    min-height 30
+    min-width 0
+    min-height $control.row-height
     flex-shrink 0
     align-items center
     justify-content space-between
@@ -71,8 +74,9 @@ style ".app-combobox-option" {
 }
 style ".app-combobox-option:selected" { bg $accent.subtle; }
 style ".app-combobox-option:hover" { bg $surface.elevated; }
-style ".app-combobox-option:active" { bg $surface.raised; transition bg "0ms" linear; }
-style ".app-combobox-option:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".app-combobox-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
+style ".app-combobox-option:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
+style ".app-combobox-option[data-active='true']" { bg $accent.subtle; }
 style ".app-combobox-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
 style ".app-combobox-empty" {
     padding $space.xs
@@ -126,6 +130,34 @@ export template Combobox {
                         }
                         text id=combobox-empty part=empty class=app-combobox-empty role=status value="{empty_label}" \
                             when="{(len($combobox.matches) ?? 0) == 0}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Option ids are committed for selections. Free text is committed verbatim.
+export template Autocomplete {
+    param items: list
+    param value required=#true
+    param label "Search"
+    param placeholder "Start typing"
+    param results_height 140
+    param disabled #false
+
+    use Field id=autocomplete-field label="{label}" disabled="{disabled}" {
+        autocomplete id=autocomplete part=root bind:value="{value}" width="100%" ...rest {
+            text_input id=autocomplete-input part=input class="app-input-group app-field-control" \
+                labelled-by="{label_ref}" described-by="{description_ref}" aria-invalid="{invalid}" placeholder="{placeholder}"
+            box id=autocomplete-popup part=content class="app-combobox-popup app-overlay-motion app-overlay-motion-anchored" \
+                labelled-by="{label_ref}" height="{results_height}" {
+                use ScrollArea id=autocomplete-scroll label="{label}" visibility=hover content_padding=xs {
+                    for id=autocomplete-options item=item in="{items}" key=id {
+                        box id=autocomplete-option part=option class=app-combobox-option item-key="{item.id}" \
+                            aria-label="{item.label}" disabled="{item.disabled == true}" {
+                            text id=autocomplete-option-label part=option-label class=app-combobox-caption value="{item.label}"
+                        }
                     }
                 }
             }

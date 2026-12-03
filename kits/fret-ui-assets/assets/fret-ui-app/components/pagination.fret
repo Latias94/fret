@@ -1,0 +1,39 @@
+import "button.fret"
+
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-pagination" { min-width 0; flex-wrap wrap; align-items center; gap $space.sm; }
+    style ".app-pagination-reading" {
+        color $text.secondary
+        font-family $font.ui
+        font-size $font.size-sm
+        font-variant-numeric tabular
+        text-box-trim "cap-alphabetic"
+        wrap #false
+    }
+}
+
+// Bind page to a writable, one-based page number. An empty collection displays 0 / 0.
+export template Pagination {
+    param page required=#true
+    param page_count 1
+    param label "Pagination"
+    param previous_label "Previous"
+    param next_label "Next"
+    param disabled #false
+
+    computed last_page "{max(0, floor(page_count))}"
+    computed current_page "{last_page > 0 ? clamp(round(page), 1, last_page) : 0}"
+
+    box id=pagination part=root class=app-pagination role=navigation aria-label="{label}" disabled="{disabled}" ...rest {
+        use Button id=pagination-previous part=previous label="{previous_label}" variant=outline size=sm disabled="{current_page <= 1}" {
+            on click { set "page" "{current_page - 1}"; }
+        }
+        text id=pagination-page part=page class=app-pagination-reading role=status aria-live=polite \
+            value="{current_page:.0} / {last_page:.0}"
+        use Button id=pagination-next part=next label="{next_label}" variant=outline size=sm disabled="{current_page >= last_page}" {
+            on click { set "page" "{current_page + 1}"; }
+        }
+    }
+}

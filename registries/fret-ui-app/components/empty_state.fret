@@ -54,3 +54,15 @@ export template EmptyState {
         }
     }
 }
+
+export template Empty {
+    param title: string = "No items yet"
+    param description: string = ""
+    param icon: string = $icons::icon.folder-open
+
+    use EmptyState title="{title}" description="{description}" icon="{icon}" ...rest {
+        slot actions {
+            slot actions id=slot-actions { slot default id=slot-default; }
+        }
+    }
+}

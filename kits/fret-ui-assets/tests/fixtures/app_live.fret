@@ -1,0 +1,39 @@
+import "@fret-ui/app/index.fret"
+import "@fret-ui/app/themes/light.fret"
+
+extern initial_range list
+state range_limits "{initial_range}"
+state selected_tool "draft"
+extern initial_exports list
+state selected_exports "{initial_exports}"
+state pinned #false
+state confirm_open #false
+state search_text ""
+state loading #true
+
+extern choices list
+
+template Fixture {
+    box id=app-live width=720 height=640 padding=16 gap=8 flex-direction=column {
+        use RangeSlider value="{range_limits}" step=5
+        use ToggleGroup items="{choices}" selected="{selected_tool}"
+        use CheckboxGroup items="{choices}" selected="{selected_exports}" select_all_label="Select all"
+        use ButtonGroup {
+            use Toggle checked="{pinned}" label="Pin"
+            use Button label="Reload" action="fixture.reload"
+        }
+        use Breadcrumb items="{choices}" on_select="fixture.navigate"
+        box gap=8 {
+            use Avatar label="Ada Lovelace" initials="AL"
+            use Tag label="Draft"
+        }
+        use Skeleton width=120 round=#true when="{loading}"
+        use Input label="Filter" value="{search_text}"
+        use Autocomplete label="Export" items="{choices}" value="{selected_tool}"
+        use Progress label="Processing" value=40
+        use Empty title="No archived exports"
+        use AlertDialog open="{confirm_open}"
+        use ContextMenu items="{choices}" label="Export actions"
+        use Toast open=#true message="Draft exported" on_dismiss="fixture.dismiss"
+    }
+}

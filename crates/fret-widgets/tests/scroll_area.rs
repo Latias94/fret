@@ -22,7 +22,6 @@ use fret_widgets::{UiSurfaceRuntime, WIDGET_TAGS, Widgets};
 const APP_THEME: &str = include_str!("../../../registries/fret-ui-app/themes/light.fret");
 const FIELD: &str = include_str!("../../../registries/fret-ui-app/components/field.fret");
 const SELECT: &str = include_str!("../../../registries/fret-ui-app/components/select.fret");
-const SLIDER: &str = include_str!("../../../registries/fret-ui-app/components/slider.fret");
 const SCROLL_AREA: &str =
     include_str!("../../../registries/fret-ui-app/components/scroll_area.fret");
 
@@ -728,21 +727,23 @@ fn authored_button_cursor_and_slider_thumb_focus_are_visible_in_the_normal_frame
     let mut store = DataStore::new();
     let level = store.path("level");
     assert!(store.set(level, UiValue::F64(35.0)));
-    let slider = SLIDER.split_once('\n').unwrap().1;
     let mut ui = Fixture::new(
         &format!(
             r#"
 {APP_THEME}
-{FIELD}
-{slider}
 template Main {{
     box id=page width=150 flex-direction=column {{
         button id=before class=plain-button width=100 height=24 {{ text "Before"; }}
-        use Slider id=level-field value="{{level}}"
+        slider id=slider aria-label="Level" bind:value="{{level}}" width=150 height=32 align-items=center {{
+            box part=track width="100%" height=5 bg=$slider.track {{
+                box id=slider-thumb part=thumb class=slider-thumb width=16 height=16 bg=$surface.overlay
+            }}
+        }}
         button id=after label="After" cursor=crosshair width=100 height=24
     }}
 }}
 style ".plain-button:hover" {{ bg $accent.subtle; }}
+style ".slider-thumb:focus-visible" {{ ring-width 2; ring-offset 1; ring-color $border.focus; }}
 "#
         ),
         store,

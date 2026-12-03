@@ -1,27 +1,112 @@
-style ".app-card" {
-    flex-direction column
-    gap $space.lg
-    padding $space.lg
-    bg $surface.raised
-    border-width 1
-    border-color $border.subtle
-    shadow-color "{with_alpha($shadow.overlay, 0.05)}"
-    shadow-blur 4
-    shadow-offset-y 1
-    radius $radius.lg
-    pointer-filter ignore-self
+layer "reset" "base" "components" "overrides"
+
+layer "base" {
+    style ".app-panel-surface" {
+        min-width 0
+        flex-direction column
+        padding $space.lg
+        bg $surface.raised
+        border-width 1
+        border-color $border.subtle
+        radius $radius.lg
+        background-clip $surface.clip
+        box-shadow $shadow.control
+        pointer-filter ignore-self
+    }
 }
 
-style ".app-card-header" { flex-direction column; gap $space.xs; }
-style ".app-card-body" { flex-direction column; gap $space.md; }
-style ".app-card-footer" { align-items center; justify-content end; flex-wrap wrap; gap $space.sm; }
-style ".app-card-title" { color $text.primary; font-family $font.ui; font-size $font.size-lg; font-weight 600; letter-spacing -0.2; }
-style ".app-card-description" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
+layer "components" {
+    style ".app-card" { gap $space.lg; }
+    style ".app-card-frame" { gap $space.md; }
+    style ".app-frame-panel" { gap $space.md; }
+    style ".app-frame" {
+        min-width 0
+        flex-direction column
+        gap $space.xs
+        padding $space.xs
+        bg $surface.elevated
+        border-width 1
+        border-color $border.subtle
+        radius $radius.xl
+        background-clip $surface.clip
+        pointer-filter ignore-self
+    }
+    style ".app-frame-header" { padding-x $space.md; padding-y $space.sm; }
+    style ".app-card-header" { flex-direction column; gap $space.xs; }
+    style ".app-card-body" { flex-direction column; gap $space.md; }
+    style ".app-card-footer" { align-items center; justify-content end; flex-wrap wrap; gap $space.sm; }
+    style ".app-card-title" {
+        color $text.primary
+        font-family $font.ui
+        font-size $font.size-lg
+        font-weight 600
+        letter-spacing -0.2
+        overflow-wrap anywhere
+    }
+    style ".app-card-description" {
+        color $text.secondary
+        font-family $font.ui
+        font-size $font.size-md
+        overflow-wrap anywhere
+    }
+}
+
+template FrameHeading {
+    param title ""
+    param description ""
+    if "{title != ''}" id=frame-has-title {
+        text id=frame-title part=title class=app-card-title value="{title}" role=heading
+    }
+    if "{description != ''}" id=frame-has-description {
+        text id=frame-description part=description class=app-card-description value="{description}"
+    }
+}
+
+export template Frame {
+    param title ""
+    param description ""
+    box id=frame part=root class=app-frame ...rest {
+        if "{title != '' || description != '' || has_slot('header')}" id=frame-has-header {
+            box id=frame-header part=header class="app-card-header app-frame-header" {
+                slot header id=slot-header {
+                    use FrameHeading title="{title}" description="{description}"
+                }
+            }
+        }
+        slot default id=slot-default
+    }
+}
+
+export template FramePanel {
+    box id=frame-panel part=panel class="app-panel-surface app-frame-panel" ...rest {
+        slot default id=slot-default
+    }
+}
+
+export template CardFrame {
+    param title ""
+    param description ""
+    box id=card-frame part=root class="app-panel-surface app-card-frame" ...rest {
+        if "{title != '' || description != '' || has_slot('header')}" id=card-frame-has-header {
+            box id=card-frame-header part=header class=app-card-header {
+                slot header id=slot-header {
+                    use FrameHeading title="{title}" description="{description}"
+                }
+            }
+        }
+        slot default id=slot-default
+        if "{has_slot('footer')}" id=card-frame-has-footer {
+            box id=card-frame-footer part=footer class=app-card-footer {
+                slot footer id=slot-footer
+            }
+        }
+    }
+}
 
 export template Card {
     param title ""
     param description ""
-    box id=card part=root class=app-card ...rest {
+    box id=card part=root class="app-panel-surface app-card" ...rest {
         if "{title != '' || description != '' || has_slot('header')}" id=card-has-header {
             box id=card-header part=header class=app-card-header {
                 slot header id=slot-header {

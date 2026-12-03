@@ -103,6 +103,8 @@ pub struct FretTester {
     pub store: DataStore,
     #[cfg(feature = "widgets")]
     pub widgets: Widgets,
+    #[cfg(feature = "base-controls")]
+    base: Option<(fret_base::BaseRuntime, u64)>,
     root: NodeId,
     viewport: ViewportMetrics,
     scale_factor: f32,
@@ -152,6 +154,8 @@ impl FretTester {
             store,
             #[cfg(feature = "widgets")]
             widgets: Widgets::default(),
+            #[cfg(feature = "base-controls")]
+            base: None,
             root,
             viewport,
             scale_factor: 1.0,
@@ -237,6 +241,33 @@ impl FretTester {
     }
     pub fn mounted(&self) -> Option<&MountedBlueprint> {
         self.mounted.as_ref()
+    }
+
+    /// Attaches Base controls to a mount created with change tracking and the Base descriptors.
+    #[cfg(feature = "base-controls")]
+    pub fn enable_base_controls(&mut self) -> Result<(), TestError> {
+        if self.base.is_none() {
+            let mount = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
+            let mut base = fret_base::BaseRuntime::default();
+            base.attach(&mut self.tree, &mut self.store, mount)?;
+            self.base = Some((base, 0));
+        }
+        Ok(())
+    }
+
+    /// Delivers a host receipt for a Base write. Returns false for actions without a pending receipt.
+    #[cfg(feature = "base-controls")]
+    pub fn acknowledge_base_write(
+        &mut self,
+        action: &UiAction,
+        outcome: fret_base::WriteOutcome,
+    ) -> bool {
+        let Some((base, _)) = &mut self.base else {
+            return false;
+        };
+        base.edit_key_for_action(action).is_some_and(|key| {
+            base.acknowledge_write(&mut self.tree, &mut self.store, key, outcome)
+        })
     }
     /// Drains the mount's delta, which is empty unless change tracking was enabled.
     pub fn take_delta(&mut self) -> Option<MountDelta> {
@@ -422,6 +453,33 @@ impl FretTester {
     /// Dispatches through the normal input pipeline without routing or draining actions or cues.
     /// A later [`Self::take_output`] or [`Self::pump`] collects anything not drained by the caller.
     pub fn dispatch_raw(&mut self, event: InputEvent) -> InputResponse {
+        #[cfg(feature = "base-controls")]
+        if let Some((base, _)) = &mut self.base {
+            let before = base.capture_input(&self.tree, &event);
+            let options = Default::default();
+            if let Some(response) = base.pre_dispatch(
+                &mut self.tree,
+                &mut self.store,
+                self.root,
+                &event,
+                options,
+                before,
+            ) {
+                return response;
+            }
+            let mut response =
+                self.widgets
+                    .dispatch(&mut self.tree, self.root, event.clone(), options);
+            base.route_input(
+                &mut self.tree,
+                &mut self.store,
+                self.root,
+                &event,
+                before,
+                &mut response,
+            );
+            return response;
+        }
         #[cfg(feature = "widgets")]
         let response = self
             .widgets
@@ -589,15 +647,35 @@ impl FretTester {
                 frame,
                 widgets: &mut self.widgets,
             };
-            if let Some(receive) = receive {
-                runtime.flush_with_mount_deltas(self.mounted.iter_mut(), receive)?;
+            #[cfg(feature = "base-controls")]
+            if let (Some((base, frame_number)), Some(mount)) = (&mut self.base, &mut self.mounted) {
+                *frame_number += 1;
+                base.advance(runtime.frame.tree, runtime.frame.store, *frame_number, dt);
+                let mut receive = receive;
+                base.flush_with_mount_deltas(
+                    runtime.frame.tree,
+                    runtime.frame.store,
+                    mount,
+                    |tree, store, mount, delta| {
+                        runtime.widgets.sync_mount(tree, store, mount, delta);
+                        if let Some(receive) = &mut receive {
+                            receive(tree, store, mount, delta);
+                        }
+                    },
+                )?;
+                let _ = base.take_delta();
+                runtime.flush([mount])?;
+                runtime.finish(input, |input, tree, text| {
+                    input.layout(tree, text);
+                    base.sync_layout(tree);
+                    input.layout(tree, text);
+                    None
+                })
             } else {
-                runtime.flush(self.mounted.iter_mut())?;
+                finish_widget_frame(runtime, input, self.mounted.as_mut(), receive)?
             }
-            runtime.finish(input, |input, tree, text| {
-                input.layout(tree, text);
-                None
-            })
+            #[cfg(not(feature = "base-controls"))]
+            finish_widget_frame(runtime, input, self.mounted.as_mut(), receive)?
         };
         #[cfg(not(feature = "widgets"))]
         let result = {
@@ -667,6 +745,24 @@ impl FretTester {
             .then_some(())
             .ok_or(TestError::StalePaint)
     }
+}
+
+#[cfg(feature = "widgets")]
+fn finish_widget_frame(
+    mut runtime: fret_widgets::UiSurfaceRuntime<'_>,
+    input: SurfaceFrameInput,
+    mount: Option<&mut MountedBlueprint>,
+    receive: Option<&mut MountReceiver<'_>>,
+) -> Result<fret_data::frame::SurfaceFrameResult, BlueprintError> {
+    if let Some(receive) = receive {
+        runtime.flush_with_mount_deltas(mount, receive)?;
+    } else {
+        runtime.flush(mount)?;
+    }
+    Ok(runtime.finish(input, |input, tree, text| {
+        input.layout(tree, text);
+        None
+    }))
 }
 
 fn bundled_text_cache() -> TextLayoutCache {

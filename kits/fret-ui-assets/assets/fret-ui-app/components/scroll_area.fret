@@ -19,8 +19,8 @@ style ".app-scroll-area-thumb" {
 }
 style ".app-scroll-area-thumb:hover" { bg $text.secondary; }
 style ".app-scroll-area-thumb:active" { bg $text.primary; transition bg "0ms" linear; }
-style ".app-scroll-area-thumb:focus-visible" { ring-width 2; ring-color $border.focus; }
-style ".app-scroll-area-viewport:focus-visible" { ring-width 2; ring-color $border.focus; }
+style ".app-scroll-area-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".app-scroll-area-viewport:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
 
 export template ScrollArea {
     param label "Scroll area"

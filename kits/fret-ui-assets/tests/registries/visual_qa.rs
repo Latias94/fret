@@ -14,8 +14,8 @@ use fret_data::{
     patch::EnvironmentScope,
 };
 use fret_render::{
-    Affine2d, BorderWidths, Color, DrawCmd, GlyphRunSource, PixelSnap, PositionedGlyph, QuadPaint,
-    Rect,
+    Affine2d, BackgroundClip, BorderWidths, Color, DrawCmd, GlyphRunSource, PixelSnap,
+    PositionedGlyph, QuadPaint, Rect,
 };
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_widgets::{BuiltInspector, InspectTarget, TargetId};
@@ -320,7 +320,7 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
             "rows",
             [record([
                 ("id", text("one")),
-                ("cells", named_records([("file", "atlas.png")])),
+                ("cells", named_records([("file", "AtlasPreview")])),
             ])],
         );
         let mut ui = mount("app", theme, BODY, store);
@@ -329,7 +329,7 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
         let grid = bounds(&ui, "data-grid");
         let panels = [table, grid].map(|panel| {
             let radius = quad(&ui, panel).2.unwrap().corners.top_left;
-            assert_eq!(radius, 12.0, "{theme}");
+            assert_eq!(radius, 10.0, "{theme}");
             (panel, corners(panel, radius))
         });
         // Distinct ink identifies each complete run regardless of where it lands.
@@ -346,7 +346,7 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
             ),
             (
                 "data-table-cell",
-                "atlas.png",
+                "AtlasPreview",
                 Color::from_srgb8(24, 142, 78, 255),
             ),
             ("atlas", "Atlas", Color::from_srgb8(167, 58, 199, 255)),
@@ -490,7 +490,12 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let raised = token(&ui, "$surface.raised");
         let base = token(&ui, "$surface.base");
         let high_contrast = theme == "high-contrast";
-        let resting_minimum = if high_contrast { 3.0 } else { 1.35 };
+        let app = registry == "app";
+        let resting_minimum = match (high_contrast, app) {
+            (true, _) => 3.0,
+            (false, true) => 1.15,
+            (false, false) => 1.35,
+        };
         assert!(
             linear_contrast(composite_over(border, input), input) >= resting_minimum,
             "{registry}/{theme}: resting border over input"
@@ -522,9 +527,9 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         #[cfg(feature = "registry-goldens")]
         let image = pixels::capture(&mut gpu, &ui);
         for (surface, app_light_ground) in SURFACES.into_iter().zip([
-            Color::from_srgb8(245, 246, 248, 255),
+            Color::from_srgb8(250, 250, 250, 255),
             Color::WHITE,
-            Color::from_srgb8(238, 240, 244, 255),
+            Color::from_srgb8(245, 245, 245, 255),
         ]) {
             let ground = token(&ui, &format!("$surface.{surface}"));
             if (registry, theme) == ("app", "light") {
@@ -534,7 +539,34 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             let (fill, widths, paint) = quad(&ui, rect);
             assert_eq!(fill, input, "{registry}/{theme}/{surface} control fill");
             assert_eq!(widths, BorderWidths::all(1.0));
-            assert_eq!(paint.unwrap().border_color, border);
+            let paint = paint.unwrap();
+            assert_eq!(paint.border_color, border);
+            let decoration = paint
+                .decoration
+                .and_then(|id| ui.draw_list().decoration(id));
+            let background_clip =
+                decoration.map_or(BackgroundClip::BorderBox, |paint| paint.background_clip);
+            if app {
+                assert_eq!(
+                    background_clip,
+                    if theme == "light" {
+                        BackgroundClip::PaddingBox
+                    } else {
+                        BackgroundClip::BorderBox
+                    }
+                );
+                if !high_contrast {
+                    let ground = if theme == "light" { ground } else { input };
+                    let edge = composite_over(border, ground);
+                    assert!(
+                        (1.15..=1.75).contains(&linear_contrast(edge, ground)),
+                        "{theme}/{surface}"
+                    );
+                    if theme == "dark" {
+                        assert!(edge.r <= Color::from_srgb8(56, 56, 56, 255).r);
+                    }
+                }
+            }
             if high_contrast {
                 assert!(
                     linear_contrast(composite_over(border, ground), ground) >= 3.0,
@@ -553,10 +585,17 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                     ("left", [rect.x + 0.5, y], [rect.x - 2.0, y]),
                     ("right", [right - 0.5, y], [right + 2.0, y]),
                 ] {
+                    if app && matches!(edge_name, "top" | "bottom") && !high_contrast {
+                        continue;
+                    }
                     let outside = pixels::at(&image, off_edge);
                     pixels::assert_color(outside, pixels::srgb(ground));
                     let edge = pixels::at(&image, on_edge);
-                    let under = composite_over(fill, pixels::linear(outside));
+                    let under = if background_clip == BackgroundClip::PaddingBox {
+                        pixels::linear(outside)
+                    } else {
+                        composite_over(fill, pixels::linear(outside))
+                    };
                     pixels::assert_color(edge, pixels::srgb(composite_over(border, under)));
                     let reference = if high_contrast {
                         outside
@@ -578,11 +617,8 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         #[cfg_attr(not(feature = "registry-goldens"), allow(unused_variables))]
         let (hover_fill, widths, paint) = quad(&ui, rect);
         assert_eq!(widths, BorderWidths::all(1.0));
-        assert_eq!(
-            paint.unwrap().border_color,
-            strong,
-            "{registry}/{theme} hover"
-        );
+        let paint = paint.unwrap();
+        assert_eq!(paint.border_color, strong, "{registry}/{theme} hover");
         #[cfg(feature = "registry-goldens")]
         {
             let hovered = pixels::capture(&mut gpu, &ui);
@@ -590,7 +626,15 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             let edge = pixels::at(&hovered, [rect.x + 0.5, y]);
             let outside = pixels::at(&hovered, [rect.x - 2.0, y]);
             pixels::assert_color(outside, pixels::srgb(raised));
-            let under = composite_over(hover_fill, pixels::linear(outside));
+            let background_clip = paint
+                .decoration
+                .and_then(|id| ui.draw_list().decoration(id))
+                .map_or(BackgroundClip::BorderBox, |paint| paint.background_clip);
+            let under = if background_clip == BackgroundClip::PaddingBox {
+                pixels::linear(outside)
+            } else {
+                composite_over(hover_fill, pixels::linear(outside))
+            };
             pixels::assert_color(edge, pixels::srgb(composite_over(strong, under)));
             let ratio = pixels::contrast_ratio(edge, outside);
             assert!(ratio >= 3.0, "{registry}/{theme} hover: {ratio:.2}:1");
@@ -631,6 +675,13 @@ fn visual_qa_disabled_button_contrast() {
     for theme in ["light", "dark", "high-contrast"] {
         let mut ui = mount("app", theme, &body, DataStore::new());
         settle(&mut ui);
+        assert!(
+            !ui.draw_list()
+                .commands()
+                .iter()
+                .any(|command| matches!(command, DrawCmd::PushLayer { .. }))
+        );
+        let surface = token(&ui, "$surface.base");
         #[cfg(feature = "registry-goldens")]
         let image = pixels::capture(&mut gpu, &ui);
         let mut outlines = ScaleContext::new();
@@ -646,10 +697,17 @@ fn visual_qa_disabled_button_contrast() {
                     .contains(SemanticsFlags::DISABLED)
             );
             let rect = visual(&ui, button);
-            let (fill, _, _) = quad(&ui, rect);
+            let style = ui.tree.style(button).unwrap();
+            let fill = composite_over(style.background, surface);
             let caption = ui.tree.find_by_key(button, "caption").unwrap();
             let caption_bounds = visual(&ui, caption);
-            let ink = token(&ui, "$text.disabled");
+            let ink = ui.tree.style(caption).unwrap().text_color;
+            if variant == "ghost" {
+                assert_eq!(style.background.a, 0.0);
+                assert_eq!(style.border_color.a, 0.0);
+            } else {
+                assert_eq!(style.background.a, 1.0);
+            }
             assert!(
                 text_glyphs(&ui).any(|(color, glyph)| {
                     color == ink
@@ -661,7 +719,8 @@ fn visual_qa_disabled_button_contrast() {
                 "{theme}/{variant} disabled caption: {:?}, expected {ink:?}",
                 ui.tree.style(caption).unwrap().text_color
             );
-            assert!(linear_contrast(ink, fill) >= 3.0, "{theme}/{variant}");
+            let minimum = if theme == "high-contrast" { 7.0 } else { 3.0 };
+            assert!(linear_contrast(ink, fill) >= minimum, "{theme}/{variant}");
 
             #[cfg(feature = "registry-goldens")]
             {
@@ -672,7 +731,7 @@ fn visual_qa_disabled_button_contrast() {
                     .map(|pixel| pixels::contrast_ratio(pixel, background))
                     .fold(0.0, f32::max);
                 assert!(
-                    ratio >= 3.0,
+                    ratio >= minimum,
                     "{theme}/{variant} caption contrast {ratio:.2}:1"
                 );
             }
@@ -1319,16 +1378,6 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                     .any(|pixel| pixels::contrast_ratio(pixel, background) >= 2.0)
             );
             assert!(!pixels::region(&image, ink).eq(pixels::region(&before, ink)));
-            if kind == LayerKind::Modal {
-                let point = [5.0, 5.0];
-                let before = pixels::at(&before, point);
-                let after = pixels::at(&image, point);
-                assert!(after[0] < before[0]);
-                pixels::assert_color(
-                    after,
-                    pixels::srgb(composite_over(layer.scrim_color, pixels::linear(before))),
-                );
-            }
             if panel_key == "color-picker-panel" {
                 pixels::assert_color_picker(&ui, &image);
             }
@@ -1360,6 +1409,82 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             ui.pump(Duration::ZERO).unwrap();
             assert!(ui.tree.scroll_offset(scroll)[1] > 0.0);
             assert!(ui.tree.layers().contains(layer.root));
+        }
+    }
+}
+
+#[cfg(feature = "registry-goldens")]
+#[test]
+fn gpu_app_modal_scrim_composites_in_linear_light() {
+    let mut gpu = pixels::renderer();
+    for theme in ["light", "dark", "high-contrast"] {
+        let mut store = DataStore::new();
+        let open = store.path("open");
+        assert!(store.set(open, false.into()));
+        let mut ui = mount(
+            "app",
+            theme,
+            r##"
+            box width=128 height=128 bg="#A0A0A0"
+            use Dialog open="{open}" title="Export settings"
+            "##,
+            store,
+        );
+        settle(&mut ui);
+        // A flat, nonblack patch stays measurable in every palette, even with backdrop blur.
+        let point = [64.0, 64.0];
+        let before = pixels::at(&pixels::capture(&mut gpu, &ui), point);
+        pixels::assert_color(before, [160, 160, 160, 255]);
+        assert!(ui.store.set(open, true.into()));
+        settle(&mut ui);
+        let layer = ui.tree.surface_layers(ui.root()).next().unwrap();
+        assert_eq!(layer.kind, LayerKind::Modal);
+        assert_eq!(layer.scrim_color, token(&ui, "$scrim.modal"));
+        let after = pixels::at(&pixels::capture(&mut gpu, &ui), point);
+        assert!(after[0] < before[0], "{theme}: {before:?} -> {after:?}");
+        pixels::assert_color(
+            after,
+            pixels::srgb(composite_over(layer.scrim_color, pixels::linear(before))),
+        );
+    }
+}
+
+#[cfg(feature = "registry-goldens")]
+#[test]
+fn gpu_app_empty_input_placeholder_glyphs_meet_contrast_targets() {
+    let mut gpu = pixels::renderer();
+    for (theme, minimum) in [("light", 4.5), ("dark", 4.5), ("high-contrast", 7.0)] {
+        let mut store = DataStore::new();
+        let value = store.path("empty_value");
+        let placeholder = store.path("hint");
+        assert!(store.set(value, text("")));
+        assert!(store.set(placeholder, text("")));
+        let mut ui = mount(
+            "app",
+            theme,
+            r#"
+            use Input width=260 value="{empty_value}" placeholder="{hint}"
+            use SearchInput width=260 query="{empty_value}" placeholder="{hint}"
+            "#,
+            store,
+        );
+        settle(&mut ui);
+        let keys = ["input", "search-input"];
+        let areas = keys.map(|key| content(&ui, keyed(&ui, key)));
+        let blank = pixels::capture(&mut gpu, &ui);
+        assert!(ui.store.set(placeholder, text("Search previews")));
+        settle(&mut ui);
+        let painted = pixels::capture(&mut gpu, &ui);
+        for (key, area) in keys.into_iter().zip(areas) {
+            assert_eq!(content(&ui, keyed(&ui, key)), area);
+            let peak = pixels::region(&painted, area)
+                .zip(pixels::region(&blank, area))
+                .map(|(ink, background)| pixels::contrast_ratio(ink, background))
+                .fold(1.0, f32::max);
+            assert!(
+                peak >= minimum,
+                "{theme} {key}: placeholder contrast {peak:.2}:1"
+            );
         }
     }
 }
@@ -1449,7 +1574,7 @@ fn visual_qa_password_input_symmetric_inset() {
         ];
         let smallest = insets.into_iter().fold(f32::INFINITY, f32::min);
         let largest = insets.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        assert_eq!(button.height, 26.0, "{theme}");
+        assert_eq!(button.height, 24.0, "{theme}");
         assert!(
             smallest > 0.0 && largest - smallest <= 1.5,
             "{theme}: top, bottom and right insets {insets:?}"

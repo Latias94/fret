@@ -12,26 +12,63 @@ export template ConfirmDialog {
     param on_open: action = #null
     param on_cancel: action = #null
     param on_confirm: action = #null
+    param dismiss_on_backdrop: bool = #true
 
     box id=confirm-dialog part=root width="100%" flex-direction=column ...rest {
-        use Dialog id=confirmation open="{open}" role=alertdialog title="{title}" description="{description}" on_dismiss="{on_cancel}" {
+        use Dialog id=confirmation open="{open}" role=alertdialog title="{title}" description="{description}" \
+            on_dismiss="{on_cancel}" dismiss_on_backdrop="{dismiss_on_backdrop}" {
             slot trigger {
                 slot trigger id=confirm-dialog-trigger {
-                    use Button id=confirm-dialog-open variant=outline label="{trigger_label}" action="{on_open}"
+                    button id=confirm-dialog-open class="app-button app-button-text" variant=outline label="{trigger_label}" \
+                        on-click="{on_open}" aria-expanded="{open}"
                 }
             }
             slot body { slot body id=confirm-dialog-body; }
             slot footer {
                 slot footer id=confirm-dialog-footer {
                     if "{on_cancel == null}" id=confirm-dialog-default-cancel {
-                        button id=confirm-dialog-cancel class=app-dialog-button label="{cancel_label}" autofocus=#true {
+                        button id=confirm-dialog-cancel class="app-button app-button-text" variant=outline label="{cancel_label}" autofocus=#true {
                             on "click" { set "open" "{false}"; }
                         }
                     }
                     else {
-                        use Button id=confirm-dialog-cancel variant=outline label="{cancel_label}" action="{on_cancel}" autofocus=#true
+                        button id=confirm-dialog-cancel class="app-button app-button-text" variant=outline \
+                            label="{cancel_label}" on-click="{on_cancel}" autofocus=#true
                     }
-                    use Button id=confirm-dialog-confirm variant="{destructive ? 'destructive' : 'solid'}" label="{confirm_label}" action="{on_confirm}"
+                    button id=confirm-dialog-confirm class="app-button app-button-text" variant="{destructive ? 'destructive' : 'solid'}" \
+                        label="{confirm_label}" on-click="{on_confirm}"
+                }
+            }
+        }
+    }
+}
+
+export template AlertDialog {
+    param open required=#true
+    param title "Confirm action"
+    param description ""
+    param trigger_label "Open confirmation"
+    param cancel_label "Cancel"
+    param confirm_label "Confirm"
+    param destructive #false
+    param on_open_change #null
+    param on_confirm #null
+
+    alert_dialog id=alert-dialog bind:open="{open}" on-open-change="{on_open_change}" \
+        scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
+        slot trigger id=alert-dialog-trigger merge-props=#true part=trigger {
+            button id=alert-dialog-open class="app-button app-button-text" variant=outline label="{trigger_label}" part=trigger
+        }
+        box id=alert-dialog-panel part=content class="app-overlay-surface app-overlay-motion app-dialog-panel" \
+            width="{min(416, $env.vw - 2 * $space.lg)}" labelled-by="#alert-dialog-title" described-by="#alert-dialog-description" {
+            text id=alert-dialog-title part=title class=app-overlay-title value="{title}"
+            text id=alert-dialog-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
+            slot body id=alert-dialog-body
+            box id=alert-dialog-footer class=app-dialog-footer {
+                button id=alert-dialog-cancel part=safe-action class="app-button app-button-text" variant=outline label="{cancel_label}"
+                slot actions id=alert-dialog-actions {
+                    button id=alert-dialog-confirm class="app-button app-button-text" variant="{destructive ? 'destructive' : 'solid'}" \
+                        label="{confirm_label}" on-click="{on_confirm}"
                 }
             }
         }

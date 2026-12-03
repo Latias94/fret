@@ -16,6 +16,7 @@ style ".app-kbd" {
 style ".app-kbd-label" {
     color $text.secondary
     font-family $font.mono
+    font-features "liga=0, calt=0"
     font-size $font.size-sm
     font-variant-numeric tabular
     line-height 18

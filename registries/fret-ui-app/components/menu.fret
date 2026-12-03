@@ -1,41 +1,16 @@
+import "button.fret"
 import "overlay_motion.fret"
 
 style ".app-menu" { flex-direction column; align-items start; }
 
-style ".app-menu-trigger" {
-    min-height $control.height
-    padding-start $space.md
-    padding-end $space.md
-    align-items center
-    gap $space.sm
-    bg $surface.raised
-    border-width 1
-    border-color $border.default
-    radius $radius.md
-    transition bg "80ms" ease
-    transition border-color "80ms" ease
-}
-
-style ".app-menu-trigger:open" { bg $accent.subtle; }
-style ".app-menu-trigger:hover" { bg $surface.elevated; border-color $border.strong; }
-style ".app-menu-trigger:active" { bg $accent.subtle; transition bg "0ms" linear; }
-style ".app-menu-trigger:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-menu-trigger:disabled" { bg $surface.elevated; border-color $border.default; cursor auto; }
+style ".app-menu-trigger:open:not(:disabled):not(:active)" { bg $accent.subtle; }
 
 style ".app-menu-panel" {
     min-width 196
-    flex-direction column
+    max-width 320
     padding $space.xs
     gap "{$space.xs / 2}"
-    bg $surface.overlay
-    border-width 1
-    border-color $border.default
-    inset-shadow-offset-y 1
-    inset-shadow-color $rim.highlight
     radius $radius.md
-    shadow-color $shadow.overlay
-    shadow-blur 16
-    shadow-offset-y 4
 }
 style ".app-menu-separator" { height 1; flex-shrink 0; margin $space.xs; bg $border.subtle; }
 
@@ -48,7 +23,8 @@ style ".app-menu-title" {
 }
 
 style ".app-menu-option" {
-    min-height 28
+    min-height $control.row-height
+    min-width 0
     padding-start $space.sm
     padding-end $space.sm
     align-items center
@@ -60,18 +36,26 @@ style ".app-menu-option" {
     cue-click "@fret-ui/app/cues/menu-select" haptic=light
     transition bg "80ms" ease
 }
-style ".app-menu-option:selected" { bg $accent.subtle; }
-style ".app-menu-option:hover" { bg $accent.subtle; }
-style ".app-menu-option:active" { bg $surface.elevated; transition bg "0ms" linear; }
-style ".app-menu-option:focus-visible" { ring-color $border.focus; ring-width 2; }
+style ".app-menu-option.selected" { bg $accent.subtle; }
+style ".app-menu-option:hover" { bg $surface.hover; }
+style ".app-menu-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
+style ".app-menu-option:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset -2; }
 style ".app-menu-option:disabled" { bg "{alpha($surface.overlay, 0)}"; cursor auto; }
 
-style ".app-menu-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; }
+style ".app-menu-label" {
+    min-width 0
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    text-box-trim "cap-alphabetic"
+    text-overflow ellipsis
+    wrap #false
+}
 style ".app-menu-label:disabled" { color $text.disabled; }
 style ".app-menu-chevron" { width 14; height 14; color $text.muted; flex-shrink 0; pointer-filter ignore-tree; }
 style ".app-menu-chevron:disabled" { color $text.disabled; }
 style ".app-menu-accessory" { align-items center; gap $space.xs; pointer-filter ignore-tree; }
-style ".app-menu-shortcut" { color $text.secondary; font-family $font.mono; font-size $font.size-sm; wrap #false; }
+style ".app-menu-shortcut" { color $text.secondary; font-family $font.mono; font-features "liga=0, calt=0"; font-size $font.size-sm; wrap #false; }
 style ".app-menu-shortcut:disabled" { color $text.disabled; }
 style ".app-menu-check" { width 14; height 14; color $text.primary; flex-shrink 0; }
 style ".app-menu-check:disabled" { color $text.disabled; }
@@ -98,8 +82,8 @@ template AppMenuCheck {
     param item
     param on_select
     state checked: bool = "{item.checked == true}"
-    box id=menu-check part=check class=app-menu-option item-key="{item.id}" aria-label="{item.label}" \
-        disabled="{item.disabled == true}" bind:checked="{checked}" on-change="{on_select}" arg="{item.id}" {
+    menu_item_checkbox id=menu-check part=entry class=app-menu-option item-key="{item.id}" aria-label="{item.label}" \
+        disabled="{item.disabled == true}" bind:value="{checked}" on-click="{on_select}" arg="{item.id}" {
         use AppMenuCaption item="{item}" marked="{checked}"
     }
 }
@@ -115,50 +99,83 @@ template AppMenuItem {
         use AppMenuCheck id=menu-check-entry item="{item}" on_select="{on_select}"
     }
     else {
-        box id=menu-option part=option class=app-menu-option item-key="{item.id}" aria-label="{item.label}" \
-            disabled="{item.disabled == true}" on-select="{on_select}" arg="{item.id}" {
+        box id=menu-option part=item class=app-menu-option class:selected="{item.id == selected}" item-key="{item.id}" \
+            aria-label="{item.label}" disabled="{item.disabled == true}" on-select="{on_select}" {
             use AppMenuCaption item="{item}" marked="{item.id == selected}"
+        }
+    }
+}
+
+template AppMenuItems {
+    param items
+    param selected
+    param on_select
+
+    for item=item in="{items}" key=id id=menu-items {
+        if "{len(item.items) > 0}" id=menu-submenu-item {
+            base_menu id=menu-submenu-entry part=entry disabled="{item.disabled == true}" {
+                box id=menu-submenu part=trigger class=app-menu-option aria-label="{item.label}" {
+                    use AppMenuCaption item="{item}" submenu=#true
+                }
+                box id=menu-submenu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
+                    aria-label="{item.label}" {
+                    for item=child in="{item.items}" key=id id=menu-submenu-items {
+                        use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
+                    }
+                }
+            }
+        }
+        else {
+            use AppMenuItem id=menu-entry item="{item}" selected="{selected}" on_select="{on_select}"
         }
     }
 }
 
 // Items use unique string ids and can include a shortcut, disabled state, a
 // separator flag, an initial checked value, or an items list for a submenu.
-// The items slot also accepts native parts for fully controlled or deeper menus.
+// Selection is supplied by the caller. on_select reports an activated item id.
+// The items slot accepts Base `item` and `entry` parts for custom menus.
 export template Menu {
-    param items
-    param selected
+    param items #null
+    param selected #null
     param title ""
     param trigger_label "Open menu"
     param on_select #null
     param on_dismiss #null
-    menu id=menu part=root class=app-menu bind:value="{selected}" ...rest {
-        button id=menu-trigger part=trigger class=app-menu-trigger aria-label="{trigger_label}" {
+    base_menu id=menu part=root class=app-menu ...rest {
+        box id=menu-trigger part=trigger class="app-button app-button-text app-menu-trigger" variant=outline aria-label="{trigger_label}" {
             slot trigger id=slot-trigger {
                 text id=menu-trigger-label class=app-menu-label value="{trigger_label}" pointer-filter=ignore-tree
                 icon "m6 9 6 6 6-6" id=menu-chevron stroke-width=2 class=app-menu-chevron
             }
         }
-        box id=menu-panel part=popup class="app-menu-panel app-overlay-motion app-overlay-motion-anchored" labelled-by="#menu-title" on-dismiss="{on_dismiss}" {
+        box id=menu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
+            aria-label="{title == '' ? trigger_label : title}" on-dismiss="{on_dismiss}" {
             if "{title != ''}" id=menu-has-title {
                 text id=menu-title part=title class=app-menu-title value="{title}"
             }
             slot items id=slot-items {
-                for item=item in="{items}" key=id id=menu-items {
-                    if "{len(item.items) > 0}" id=menu-submenu-item {
-                        box id=menu-submenu part=submenu class=app-menu-option item-key="{item.id}" aria-label="{item.label}" disabled="{item.disabled == true}" {
-                            use AppMenuCaption item="{item}" submenu=#true
-                            box id=menu-submenu-panel part=popup class="app-menu-panel app-overlay-motion app-overlay-motion-anchored" aria-label="{item.label}" {
-                                for item=child in="{item.items}" key=id id=menu-submenu-items {
-                                    use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
-                                }
-                            }
-                        }
-                    }
-                    else {
-                        use AppMenuItem id=menu-entry item="{item}" selected="{selected}" on_select="{on_select}"
-                    }
-                }
+                use AppMenuItems id=menu-entries items="{items}" selected="{selected}" on_select="{on_select}"
+            }
+        }
+    }
+}
+
+export template ContextMenu {
+    param items #null
+    param selected #null
+    param label "Context menu"
+    param on_select #null
+    param on_dismiss #null
+
+    context_menu id=context-menu part=root class=app-menu ...rest {
+        slot default id=slot-context-target merge-props=#true part=trigger focusable=#true aria-label="{label}" {
+            button id=context-menu-target part=trigger label="{label}" class="app-button app-button-text" variant=outline
+        }
+        box id=context-menu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
+            aria-label="{label}" on-dismiss="{on_dismiss}" {
+            slot items id=slot-context-items {
+                use AppMenuItems id=context-menu-entries items="{items}" selected="{selected}" on_select="{on_select}"
             }
         }
     }

@@ -15,6 +15,7 @@ use fret_data::{
     patch::MountedBlueprint,
     schema::{PropSpec, PropType},
 };
+use fret_render::Color;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -62,6 +63,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("interactive", PropType::Bool),
     PropSpec::new("follow-cursor", PropType::Bool),
     PropSpec::new("swipe-threshold", PropType::Scalar),
+    PropSpec::new("scrim-blur", PropType::Scalar),
 ];
 
 const MODAL_PARTS: [ControlPartSpec; 3] = [
@@ -315,6 +317,8 @@ impl Hover {
 
 #[derive(Debug)]
 pub(crate) struct Layers {
+    scrim: Color,
+    scrim_blur: f32,
     kind: ControlKind,
     open: OverlayOpenState,
     content: Option<NodeId>,
@@ -340,6 +344,8 @@ pub(crate) struct Layers {
 impl Layers {
     pub fn new(kind: ControlKind) -> Self {
         let mut layers = Self {
+            scrim: Color::TRANSPARENT,
+            scrim_blur: 0.0,
             kind,
             open: OverlayOpenState::default(),
             content: None,
@@ -386,6 +392,8 @@ impl Layers {
                 .unwrap_or(default)
         };
         let flag = |name, default| prop(name).as_bool().unwrap_or(default);
+        self.scrim = prop("scrim-color").as_color().unwrap_or(Color::TRANSPARENT);
+        self.scrim_blur = positive("scrim-blur", 0.0);
         self.placement.gap = positive("placement-gap", if self.modal() { 0.0 } else { 8.0 });
         self.placement.margin = positive("placement-margin", if self.modal() { 0.0 } else { 4.0 });
         self.dismiss_escape = flag("dismiss-on-escape", true);
@@ -520,6 +528,10 @@ impl Layers {
             layer.dismiss_on_escape = self.dismiss_escape;
             layer.dismiss_on_backdrop = self.dismiss_backdrop;
             layer.dismiss_on_blur = self.dismiss_blur;
+            if self.modal() {
+                layer.scrim_color = self.scrim;
+                layer.backdrop_blur = self.scrim_blur;
+            }
         })
     }
 

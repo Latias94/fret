@@ -162,11 +162,16 @@ impl Handles {
             .flat_map(|(template, node)| {
                 node.children
                     .iter()
-                    .filter(|state| state.tag == "state")
+                    .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
                     .map(move |state| (span_key(state.span), (template.clone(), state)))
             })
             .collect();
-        local_accesses.extend(declarations.keys().map(|&key| (key, None)));
+        local_accesses.extend(
+            declarations
+                .iter()
+                .filter(|(_, (_, node))| node.tag == "state")
+                .map(|(&key, _)| (key, None)),
+        );
         let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
         for &(key, _) in &local_accesses {
             let (_, state) = &declarations[&key];

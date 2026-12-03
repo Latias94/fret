@@ -99,7 +99,9 @@ fn main() {
     let viewport = ViewportMetrics::new([960., 640.]);
     let mut environment = SurfaceEnvironment::new(viewport, 1., 1.);
     environment.color_scheme = Some(ColorScheme::Dark);
-    let tags = [fret_widgets::WIDGET_TAGS, &[DATA_TABLE_TAG, DATA_GRID_TAG]].concat();
+    let tags: Vec<_> = fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
+        .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
+        .collect();
     let module = blueprint.compile(&tags).unwrap();
     let mut mount = module
         .mount(

@@ -138,17 +138,21 @@ authored_tags! {
     ];
 }
 
-fn is_widget_tag(tag: &str) -> bool {
-    kind(tag).is_some() || tag == "modal"
+fn is_widget_descriptor(spec: &CustomTagSpec) -> bool {
+    WIDGET_TAGS.iter().any(|widget| {
+        widget.tag == spec.tag
+            && widget.is_part_boundary() == spec.is_part_boundary()
+            && widget.parts() == spec.parts()
+            && widget.properties().eq(spec.properties())
+    })
 }
 
 fn registered(mount: &MountedBlueprint, tag: &str) -> bool {
-    is_widget_tag(tag)
-        && mount
-            .module()
-            .custom_tags()
-            .iter()
-            .any(|spec| spec.tag == tag)
+    mount
+        .module()
+        .custom_tags()
+        .iter()
+        .any(|spec| spec.tag == tag && is_widget_descriptor(spec))
 }
 
 fn part_boundary(mount: &MountedBlueprint, tag: &str) -> bool {
@@ -285,7 +289,7 @@ impl Widgets {
             .module()
             .custom_tags()
             .iter()
-            .any(|spec| is_widget_tag(spec.tag))
+            .any(is_widget_descriptor)
     }
 
     /// Attaches controllers to changed authored nodes. The mount must opt into change tracking.

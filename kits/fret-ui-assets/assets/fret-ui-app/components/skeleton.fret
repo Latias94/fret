@@ -1,0 +1,12 @@
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-skeleton" { min-width 0; bg $surface.elevated; radius $radius.sm; pointer-filter ignore-tree; }
+    style ".app-skeleton.round" { radius $radius.pill; }
+}
+
+export template Skeleton {
+    param round #false
+
+    box id=skeleton part=root class=app-skeleton class:round="{round}" width="100%" height=$control.height ...rest
+}

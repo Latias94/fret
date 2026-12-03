@@ -28,12 +28,13 @@ mod classification;
 #[path = "../build/sha256.rs"]
 mod sha256;
 
+#[path = "fixtures/app_live.rs"]
+mod app_live;
+
 const ICONS: &str = "@fret-ui/icons/index.fret";
 
 fn tags() -> Vec<CustomTagSpec> {
-    WIDGET_TAGS
-        .iter()
-        .copied()
+    fret_base::control_tags_with(WIDGET_TAGS)
         .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
         .collect()
 }
@@ -164,7 +165,10 @@ fn manifest_describes_the_static_bytes_and_revisions() {
     );
 
     let packages = [
-        ("@fret-ui/app", &["fret-grid", "fret-table"][..]),
+        (
+            "@fret-ui/app",
+            &["fret-base", "fret-grid", "fret-table"][..],
+        ),
         ("@fret-ui/icons", &[][..]),
         ("@fret-ui/studio", &["fret-grid"][..]),
     ];
@@ -594,4 +598,128 @@ fn assert_icon(
     assert_eq!(style.width, Length::Px(size));
     assert_eq!(style.height, Length::Px(size));
     assert_eq!(style.text_color, color);
+}
+
+#[test]
+fn embedded_app_controls_mount_and_update_live() {
+    use std::time::Duration;
+
+    use fret_core::{InputEvent, KeyCode, KeyStroke, NavDirection, semantics::SemanticsRole};
+    use fret_data::UiValue;
+    use fret_test::{Finder, FretTester};
+
+    let mut assets = overlay();
+    assets
+        .primary_mut()
+        .insert(
+            "app-live.fret",
+            AssetBytes::Static(include_bytes!("fixtures/app_live.fret")),
+        )
+        .unwrap();
+    let mut ui = FretTester::mount_with_options(
+        load(&mut assets, "app-live.fret").unwrap(),
+        "Fixture",
+        (720.0, 640.0),
+        &tags(),
+        app_live::store(),
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ui.enable_base_controls().unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let node = |ui: &FretTester, key| ui.tree.find_by_key(ui.root(), key).unwrap();
+    let path = |ui: &FretTester, name| {
+        let mount = ui.mounted().unwrap();
+        ui.store
+            .find_path(&mount.namespace().qualify(name))
+            .unwrap()
+    };
+
+    let lower = node(&ui, "slider-thumb");
+    let upper = node(&ui, "slider-upper-thumb");
+    assert_eq!(
+        ui.tree.semantic_node(upper).unwrap().role,
+        SemanticsRole::Slider
+    );
+    assert!(ui.tree.set_focus_in(ui.root(), lower));
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Right), Default::default()),
+            repeat: false,
+        })
+        .consumed
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let limits = ui
+        .store
+        .get(path(&ui, "range_limits"))
+        .and_then(UiValue::as_list)
+        .unwrap();
+    assert_eq!(
+        limits.iter().map(UiValue::as_f64).collect::<Vec<_>>(),
+        [Some(25.0), Some(80.0)]
+    );
+
+    let [label] = Finder::Key("toggle-item-label")
+        .and(Finder::Label("Final"))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    let final_tool = ui.tree.parent(label).unwrap();
+    assert_eq!(
+        ui.tree.semantic_node(final_tool).unwrap().labelled_by,
+        Some(label)
+    );
+    assert!(ui.tree.set_focus_in(ui.root(), final_tool));
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+            repeat: false,
+        })
+        .consumed
+    );
+    ui.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+    });
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        ui.store
+            .get(path(&ui, "selected_tool"))
+            .and_then(UiValue::as_str),
+        Some("final")
+    );
+    ui.click(&Finder::Key("checkbox-group-all"), true).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let exports = ui
+        .store
+        .get(path(&ui, "selected_exports"))
+        .and_then(UiValue::as_list)
+        .unwrap();
+    assert_eq!(exports, [UiValue::from("draft"), UiValue::from("final")]);
+    ui.click(
+        &Finder::Key("toggle-trigger").and(Finder::Label("Pin")),
+        true,
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        ui.store.get(path(&ui, "pinned")),
+        Some(&UiValue::Bool(true))
+    );
+
+    let avatar = ui.tree.semantic_node(node(&ui, "avatar")).unwrap();
+    assert_eq!(avatar.role, SemanticsRole::Image);
+    assert_eq!(avatar.label.as_deref(), Some("Ada Lovelace"));
+    assert!(
+        matches!(ui.tree.kind(node(&ui, "avatar-initials")), Some(NodeKind::Text(value)) if value.as_str() == "AL")
+    );
+    let skeleton = node(&ui, "skeleton");
+    assert_eq!(ui.tree.bounds(skeleton).unwrap().width, 120.0);
+    let loading = path(&ui, "loading");
+    assert!(ui.store.set(loading, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.tree.kind(skeleton).is_none());
 }

@@ -35,6 +35,15 @@ pub enum ControlEvent {
     Cancel,
 }
 
+/// State Base needs from immediately before a host dispatches an input event.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlInputSnapshot {
+    focus: Option<NodeId>,
+    composing: bool,
+    capture: Option<PointerCapture>,
+    scrub_release: Option<NodeId>,
+}
+
 pub(super) struct RoutedInput<'a> {
     pub tree: &'a mut UiTree,
     pub store: &'a mut DataStore,
@@ -64,6 +73,30 @@ impl RoutedInput<'_> {
 }
 
 impl BaseRuntime {
+    pub fn capture_input(&self, tree: &UiTree, event: &InputEvent) -> ControlInputSnapshot {
+        let focus = tree.focused_for_seat(event.seat());
+        ControlInputSnapshot {
+            focus,
+            composing: focus.is_some_and(|node| tree.marked_range_utf16(node).is_some()),
+            capture: match *event {
+                InputEvent::PointerDown { id, .. }
+                | InputEvent::PointerUp { id, .. }
+                | InputEvent::PointerMove { id, .. }
+                | InputEvent::PointerCancel { id }
+                | InputEvent::PointerLeave { id } => tree.pointer_capture(id),
+                _ => None,
+            },
+            scrub_release: match *event {
+                InputEvent::PointerUp {
+                    id,
+                    button: PointerButton::Primary,
+                    ..
+                } => self.captured_scrub(tree, id),
+                _ => None,
+            },
+        }
+    }
+
     pub fn handle(
         &mut self,
         tree: &mut UiTree,
@@ -176,50 +209,78 @@ impl BaseRuntime {
         event: InputEvent,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        if !self.owns(tree, store) {
-            return tree.dispatch(surface, event, options);
-        }
-        let seat = event.seat();
-        let before = tree.focused_for_seat(seat);
-        let editor = before.and_then(|node| self.number_input(node));
-        let composing = before.is_some_and(|node| tree.marked_range_utf16(node).is_some());
-        if let Some(response) = self.number_wheel(tree, store, surface, &event, options) {
+        let snapshot = self.capture_input(tree, &event);
+        if let Some(response) = self.pre_dispatch(tree, store, surface, &event, options, snapshot) {
             return response;
         }
-        if composing
-            && let InputEvent::PointerDown { point, .. } = event
+        let mut response = tree.dispatch(surface, event.clone(), options);
+        self.route_input(tree, store, surface, &event, snapshot, &mut response);
+        response
+    }
+
+    /// Handles input that Base must consume before dispatch to the tree or other controllers.
+    /// When this returns a response, skip dispatch and [`Self::route_input`] for the event.
+    pub fn pre_dispatch(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        options: DispatchOptions<'_>,
+        snapshot: ControlInputSnapshot,
+    ) -> Option<InputResponse> {
+        if !self.owns(tree, store) {
+            return None;
+        }
+        if let Some(response) = self.number_wheel(tree, store, surface, event, options) {
+            return Some(response);
+        }
+        if snapshot.composing
+            && let InputEvent::PointerDown { point, .. } = *event
             && let Some((id, _)) = tree
                 .hit_test_with(surface, point, options.hit_filter)
                 .and_then(|target| self.target(tree, target))
-            && editor.is_some_and(|(editor_id, _)| editor_id == id)
+            && snapshot
+                .focus
+                .and_then(|node| self.number_input(node))
+                .is_some_and(|(editor_id, _)| editor_id == id)
         {
-            return InputResponse {
+            return Some(InputResponse {
                 consumed: true,
-                target: before,
+                target: snapshot.focus,
                 ..Default::default()
-            };
+            });
         }
-        let scrub_release = match event {
-            InputEvent::PointerUp {
-                id,
-                button: PointerButton::Primary,
-                ..
-            } => self.captured_scrub(tree, id),
-            _ => None,
-        };
-        let capture_before = match event {
-            InputEvent::PointerDown { id, .. }
-            | InputEvent::PointerUp { id, .. }
-            | InputEvent::PointerMove { id, .. }
-            | InputEvent::PointerCancel { id }
-            | InputEvent::PointerLeave { id } => tree.pointer_capture(id),
-            _ => None,
-        };
-        let mut response = tree.dispatch(surface, event.clone(), options);
+        None
+    }
+
+    /// Handles the result of an event already dispatched through the tree by a host.
+    /// Call this once per event using the snapshot from [`Self::capture_input`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        snapshot: ControlInputSnapshot,
+        response: &mut InputResponse,
+    ) {
+        if !self.owns(tree, store) {
+            return;
+        }
+        let seat = event.seat();
+        let ControlInputSnapshot {
+            focus: before,
+            composing,
+            capture: capture_before,
+            scrub_release,
+        } = snapshot;
+        let editor = before.and_then(|node| self.number_input(node));
         let source = tree.active_input_device_for_seat(seat).source();
-        let confirm = matches!(&event, InputEvent::KeyDown { stroke, repeat: false } if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
-        let escape = matches!(&event, InputEvent::Cancel { .. })
-            || matches!(&event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
+        let confirm = matches!(event, InputEvent::KeyDown { stroke, repeat: false } if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
+        let escape = matches!(event, InputEvent::Cancel { .. })
+            || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
         let mut confirmed_field_edit = false;
         if let Some((id, node)) = editor {
             if !composing
@@ -237,9 +298,9 @@ impl BaseRuntime {
             } else if seat == SeatId::PRIMARY
                 && tree.marked_range_utf16(node).is_none()
                 && response.target == Some(node)
-                && (matches!(&event, InputEvent::TextCommit(_))
+                && (matches!(event, InputEvent::TextCommit(_))
                     || (!composing
-                        && matches!(&event, InputEvent::KeyDown { .. })
+                        && matches!(event, InputEvent::KeyDown { .. })
                         && tree.is_text_editing(node)))
             {
                 let _ = self.update_number_text(tree, store, surface, node, false);
@@ -249,7 +310,7 @@ impl BaseRuntime {
             id,
             button: PointerButton::Primary,
             ..
-        } = event
+        } = *event
         {
             response.consumed |= self.finish_scrub(
                 tree,
@@ -258,13 +319,13 @@ impl BaseRuntime {
                 scrub_release.is_some_and(|target| response.target == Some(target)),
             );
         } else {
-            response.consumed |= self.route_pointer(tree, store, surface, &event, response.target);
+            response.consumed |= self.route_pointer(tree, store, surface, event, response.target);
         }
         let mut input = RoutedInput {
             tree,
             store,
             surface,
-            event: &event,
+            event,
             before,
             target: response.target,
             composing,
@@ -282,7 +343,7 @@ impl BaseRuntime {
             | self.route_tree_view(&mut input);
         response.consumed |= routed;
         if let Some(target) = tree.input_control_key() {
-            let key = match &event {
+            let key = match event {
                 InputEvent::KeyDown { stroke, .. } => Some(stroke.key.clone()),
                 InputEvent::Navigate { direction, .. } => Some(KeyCode::Arrow(*direction)),
                 _ => None,
@@ -343,13 +404,35 @@ impl BaseRuntime {
             })
         });
         for attempt in attempts {
-            let Some(owner) = self.part_owner(attempt.root) else {
-                continue;
-            };
-            response.consumed |= self.dismiss_menus(tree, store, owner.control, attempt)
-                || self.dismiss_layers(tree, store, owner.control, attempt);
+            response.consumed |= self.dismiss_attempt(tree, store, attempt);
         }
-        response
+    }
+
+    /// Whether a layer dismissal must be routed through its Base value port.
+    pub fn manages_dismissal(&self, root: NodeId) -> bool {
+        self.part_owner(root).is_some_and(|owner| {
+            matches!(
+                self.controls[owner.control].behavior,
+                Behavior::Menus(_) | Behavior::Layers(_)
+            )
+        })
+    }
+
+    /// Processes a dismissal request dequeued by an embedding host.
+    pub fn dismiss_attempt(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        attempt: fret_core::behaviors::DismissAttempt,
+    ) -> bool {
+        if !self.owns(tree, store) {
+            return false;
+        }
+        let Some(owner) = self.part_owner(attempt.root) else {
+            return false;
+        };
+        self.dismiss_menus(tree, store, owner.control, attempt)
+            || self.dismiss_layers(tree, store, owner.control, attempt)
     }
 
     pub fn dispatch_semantic(

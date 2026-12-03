@@ -100,7 +100,11 @@ fn reachable_private_state_is_generated_without_a_private_entry_constant() {
             AssetBytes::Static(
                 br#"
         export template Visible { use Private; }
-        template Private { state host_control: bool = #false; box; }
+        template Private {
+            state host_control: bool = #false
+            computed control_label "{host_control ? 'On' : 'Off'}"
+            text value="{control_label}"
+        }
     "#,
             ),
         )
@@ -118,6 +122,7 @@ fn reachable_private_state_is_generated_without_a_private_entry_constant() {
     assert!(!code.contains("pub const KIT_PRIVATE: &str"));
     assert!(code.contains("pub const HOST_CONTROL: ::fret_data::patch::LocalPath"));
     assert!(code.contains("LocalPath::new(\"kit.fret#kit::Private\", \"host_control\")"));
+    assert!(code.contains("UntypedLocalPath::new(\"kit.fret#kit::Private\", \"control_label\")"));
     for entry in ["kit::Private", "@1::Private"] {
         let options = Options {
             entry: Some(entry.into()),

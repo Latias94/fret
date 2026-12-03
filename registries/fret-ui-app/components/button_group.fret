@@ -1,0 +1,17 @@
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-button-group" { min-width 0; flex-wrap wrap; align-items center; gap $space.xs; }
+    style ".app-button-group.vertical" { flex-wrap nowrap; flex-direction column; align-items start; }
+}
+
+export template ButtonGroup {
+    param label "Actions"
+    param orientation "horizontal"
+    param disabled #false
+
+    box id=button-group part=root class=app-button-group class:vertical="{orientation == 'vertical'}" \
+        role=group aria-label="{label}" disabled="{disabled}" ...rest {
+        slot default id=slot-buttons
+    }
+}

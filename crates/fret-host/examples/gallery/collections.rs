@@ -2,7 +2,11 @@ use fret_core::{
     InputEvent, InputResponse, NodeId, PseudoState, UiTree, UiValue, layout::Length,
     semantics::SemanticActionRequest, text::TextVerticalAlign,
 };
-use fret_data::{BlueprintError, DataStore, frame::SurfaceFrameInput, patch::MountedBlueprint};
+use fret_data::{
+    BlueprintError, DataStore,
+    frame::SurfaceFrameInput,
+    patch::{MountDelta, MountedBlueprint},
+};
 use fret_grid::{DATA_GRID_TAG, GridItem, GridMounts, GridSection, GridSlot, PoolChange};
 use fret_render::Color;
 use fret_table::{
@@ -16,6 +20,10 @@ pub(super) const EXPORTS: [(&str, &str, &str); 2] = [
     ("review", "Review.png", "Ready"),
     ("draft", "Draft.jpeg", "Saved"),
 ];
+const OLDER_EXPORTS: [(&str, &str, &str); 2] = [
+    ("cover", "Cover.png", "Archived"),
+    ("contact-sheet", "Contact sheet.jpeg", "Saved"),
+];
 pub(super) const PREVIEWS: [(&str, &str); 2] =
     [("hero-preview", "HERO"), ("detail-preview", "DETAIL")];
 
@@ -26,6 +34,8 @@ pub(super) struct GalleryCollections {
     table_node: Option<NodeId>,
     grid_node: Option<NodeId>,
     table_window: Option<TableWindow>,
+    page: usize,
+    bound_page: Option<usize>,
     grid_seeded: bool,
     input: Option<SurfaceFrameInput>,
     geometry: Option<[[f32; 2]; 2]>,
@@ -55,12 +65,12 @@ impl Palette {
             }
         };
         Self {
-            row: color("$surface.raised"),
-            tile: color("$surface.elevated"),
-            selected: color("$accent.subtle"),
-            line: color("$border.subtle"),
-            focus: color("$border.focus"),
-            ink: color("$text.primary"),
+            row: color("$app::surface.raised"),
+            tile: color("$app::surface.elevated"),
+            selected: color("$app::accent.subtle"),
+            line: color("$app::border.subtle"),
+            focus: color("$app::border.focus"),
+            ink: color("$app::text.primary"),
         }
     }
 }
@@ -71,64 +81,73 @@ impl GalleryCollections {
         self.input = Some(input);
     }
 
-    pub(super) fn flush(
-        &mut self,
-        runtime: &mut UiSurfaceRuntime<'_>,
-        mount: &mut MountedBlueprint,
-    ) -> std::result::Result<(), BlueprintError> {
-        let mut error = None;
-        runtime.flush_with_mount_deltas([&mut *mount], |tree, store, mount, delta| {
-            self.tables
-                .apply_delta(tree, store, Some(mount), delta, |_, _| {});
-            for (node, problem) in
-                self.grids
-                    .apply_delta(tree, store, Some(mount), delta, |_, _| {})
-            {
-                error.get_or_insert_with(|| {
-                    BlueprintError::new(
-                        mount.source_span(node).unwrap_or_default(),
-                        problem.to_string(),
-                    )
-                });
-            }
-            if self
-                .table_node
-                .is_some_and(|id| self.tables.get(id).is_none())
-            {
-                self.table_node = None;
-                self.table_window = None;
-            }
-            if self
-                .grid_node
-                .is_some_and(|id| self.grids.get(id).is_none())
-            {
-                self.grid_node = None;
-                self.grid_seeded = false;
-            }
-            for &node in delta.spawned.iter().chain(&delta.props_changed) {
-                match (mount.tag(node), tree.key(node)) {
-                    (Some(tag), Some("data-table-viewport")) if tag == DATA_TABLE_TAG.tag => {
-                        self.table_node = Some(node);
-                        self.layout_pending = true;
-                        self.dirty = true;
-                    }
-                    (Some(tag), Some("data-grid-viewport")) if tag == DATA_GRID_TAG.tag => {
-                        self.grid_node = Some(node);
-                        self.layout_pending = true;
-                        self.dirty = true;
-                    }
-                    _ => {}
-                }
-            }
-        })?;
-        if let Some(error) = error {
-            return Err(error);
-        }
-        self.sync(runtime, mount)
-            .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))
+    pub(super) fn frame_input(&self) -> Option<SurfaceFrameInput> {
+        self.input
     }
 
-    fn sync(&mut self, runtime: &mut UiSurfaceRuntime<'_>, mount: &MountedBlueprint) -> Result<()> {
+    pub(super) fn page(&mut self, page: usize) {
+        self.dirty |= self.page != page;
+        self.page = page;
+    }
+
+    pub(super) fn apply_delta(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        mount: &MountedBlueprint,
+        delta: &MountDelta,
+    ) -> std::result::Result<(), BlueprintError> {
+        self.tables
+            .apply_delta(tree, store, Some(mount), delta, |_, _| {});
+        let problems = self
+            .grids
+            .apply_delta(tree, store, Some(mount), delta, |_, _| {});
+        if self
+            .table_node
+            .is_some_and(|id| self.tables.get(id).is_none())
+        {
+            self.table_node = None;
+            self.table_window = None;
+            self.bound_page = None;
+        }
+        if self
+            .grid_node
+            .is_some_and(|id| self.grids.get(id).is_none())
+        {
+            self.grid_node = None;
+            self.grid_seeded = false;
+        }
+        for &node in delta.spawned.iter().chain(&delta.props_changed) {
+            match (mount.tag(node), tree.key(node)) {
+                (Some(tag), Some("data-table-viewport")) if tag == DATA_TABLE_TAG.tag => {
+                    self.table_node = Some(node);
+                    self.layout_pending = true;
+                    self.dirty = true;
+                }
+                (Some(tag), Some("data-grid-viewport")) if tag == DATA_GRID_TAG.tag => {
+                    self.grid_node = Some(node);
+                    self.layout_pending = true;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+        problems
+            .into_iter()
+            .next()
+            .map_or(Ok(()), |(node, problem)| {
+                Err(BlueprintError::new(
+                    mount.source_span(node).unwrap_or_default(),
+                    problem.to_string(),
+                ))
+            })
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        runtime: &mut UiSurfaceRuntime<'_>,
+        mount: &MountedBlueprint,
+    ) -> Result<()> {
         let (Some(table_id), Some(grid_id), Some(input)) =
             (self.table_node, self.grid_node, self.input)
         else {
@@ -166,10 +185,16 @@ impl GalleryCollections {
             .tables
             .get_mut(table_id)
             .ok_or("missing gallery table")?;
-        if self.table_window.is_none() {
+        let exports = if self.page == 0 {
+            &EXPORTS
+        } else {
+            &OLDER_EXPORTS
+        };
+        if self.bound_page != Some(self.page) {
             table.table.set_rows(
-                EXPORTS
-                    .into_iter()
+                exports
+                    .iter()
+                    .copied()
                     .map(|(id, name, status)| {
                         let mut row = Row::new(id);
                         row.cells
@@ -178,7 +203,9 @@ impl GalleryCollections {
                     })
                     .collect(),
             )?;
-            let _ = table.table.select_row("review", false, false);
+            let _ = table.table.select_row(exports[0].0, false, false);
+            self.table_window = None;
+            self.bound_page = Some(self.page);
         }
         if self.geometry.is_none_or(|old| old[0] != table_extent)
             || self.table_window.is_none()
@@ -208,7 +235,7 @@ impl GalleryCollections {
         table.reconcile_nodes(tree, &window, |tree, change| {
             if let TableNodeChange::Cell(PoolChange::Bind { key, node, .. }) = change
                 && let Some((_, name, status)) =
-                    EXPORTS.iter().find(|(id, _, _)| *id == key.row.as_str())
+                    exports.iter().find(|(id, _, _)| *id == key.row.as_str())
             {
                 let caption = if key.column.as_str() == "name" {
                     name
@@ -235,7 +262,7 @@ impl GalleryCollections {
             let _ = row_node.apply_property("border-color", &UiValue::Color(palette.line));
             let _ = row_node.apply_property(
                 "border-bottom-width",
-                &UiValue::I64(i64::from(row.index + 1 != EXPORTS.len())),
+                &UiValue::I64(i64::from(row.index + 1 != exports.len())),
             );
         }
         // Text styling follows the active palette, including already resident pooled cells.
@@ -375,6 +402,10 @@ fn style_caption(tree: &mut UiTree, id: NodeId, ink: Color, centered: bool) -> R
     let mut node = tree.node_mut(id)?;
     node.set_text_color(ink)?;
     let _ = node.apply_property("font-size", &13.into());
+    let _ = node.apply_property(
+        "font-family",
+        &"Inter Variable, Noto Sans, sans-serif".into(),
+    );
     let _ = node.apply_property("font-variant-numeric", &"tabular".into());
     let _ = node.apply_property("wrap", &false.into());
     let _ = node.apply_property("text-overflow", &"ellipsis".into());
