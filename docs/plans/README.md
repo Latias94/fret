@@ -14,6 +14,7 @@ flowchart TD
   P04 --> P06["06 Host, A11y, CLI, i18n & WASM Hardening<br/>(Parallel Track)"]
   P05 --> P07["07 App & Studio Design Systems<br/>(2 Parallel Tracks: App | Studio)"]
   P06 --> P07
+  P01 --> P09["09 Optional Pure-CPU Backend & Damage Tracking<br/>(Parallel alongside 07)"]
 ```
 
 ## Plan Index (By Priority)
@@ -28,6 +29,7 @@ flowchart TD
 | **06** | [06-host-a11y-cli-i18n-and-wasm-hardening.md](./06-host-a11y-cli-i18n-and-wasm-hardening.md) | P1 | Parallel (independent track after `04a`) | In Progress | ADR-0001, ADR-0005, ADR-0008, ADR-0009, ADR-0013 |
 | **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Ready | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
 | **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | In Progress | ADR-0004, ADR-0007, ADR-0009 |
+| **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Ready | ADR-0001, ADR-0004, ADR-0013 |
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

@@ -43,7 +43,13 @@ All built-in rendering fits inside five `.wgsl` files (four primary pipelines sh
 ### 5. Optional `vello_gpu` Escape Hatch
 Under the optional `vello` feature, `fret-wgpu` rasterizes dirty vector layers into extent-bucketed cached textures before the main pass and composites them via `DrawCmd::ExternalTexture`, committing candidate textures only after successful submission.
 
+### 6. Optional Pure-CPU Backend (`fret-cpu`) & Bounded Damage Tracking
+Because `fret-render::DrawList` is strictly backend-neutral, `fret-cpu` serves as an optional pure-Rust (`unsafe_code = "forbid"`), GPU-free sibling backend to `fret-wgpu` depending only on `fret-render` and `swash`:
+- **Bounded damage tracking**: `DamageRegion` (capped at `<= 3` disjoint rectangles with multi-buffer history) allows `fret-cpu` to rasterize only changed regions on idle/typing/scrolling desktop workloads while enabling `fret-wgpu` hosts to skip redundant presents on unchanged frames.
+- **Explicit capability boundary**: `fret-cpu` renders 2D desktop primitives (`SdfQuad`, borders, radii, gradients, `BoxShadow`, `GlyphRun`, `Icon`, `Sprite`/`NineSlice`/`SpriteRadialFill`, `ClipRect`/`ClipPolygon`, isolated layers, `ColorMatrix`) into caller-owned pixel slices (and optional `softbuffer`/Canvas2D host targets) with linear-safe compositing and deterministic backdrop-blur fallback, while reserving 3D `RenderSlot` interleaving and custom WGSL `MaterialId` pipelines strictly for `fret-wgpu` (with optional caller CPU material hooks).
+
 ## Consequences
 
 - `fret-wgpu` serves multi-window docking, MSAA 3D engines, HDR swapchains, 2.5D/3D interleaving, and custom vector canvases within five built-in WGSL files.
+- `fret-cpu` unlocks low-RAM GPU-free desktop utilities, universal Canvas2D WASM fallback when WebGPU is unavailable, and deterministic headless CI rendering without duplicating UI core state or mutating the `DrawList` ABI.
 - Warmed steady-state rendering targets zero heap allocations and minimal draw-call batches.
