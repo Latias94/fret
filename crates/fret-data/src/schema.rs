@@ -380,6 +380,8 @@ const SPRITE_PROPS: &[PropSpec] = &[
 /// Tags implemented by `fret-data` and `fret-core` without a widget registry.
 pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("box", &[]),
+    TagSpec::new("scroll_view", &[]).with_sandbox_tag(SandboxTags::BOX),
+    TagSpec::new("scroll-view", &[]).with_sandbox_tag(SandboxTags::BOX),
     TagSpec::new("host_slot", &[])
         .with_sandbox_tag(SandboxTags::NONE)
         .with_properties(&[PropSpec {
@@ -443,6 +445,7 @@ pub(crate) fn builtin_tag(tag: &str) -> Option<&'static TagSpec> {
 /// Authored spellings supported alongside the primary built-in tag names.
 pub fn tag_aliases(tag: &str) -> &'static [&'static str] {
     match tag {
+        "scroll_view" => &["scroll-view"],
         "text_input" => &["text-input"],
         "text_area" => &["text-area"],
         _ => &[],

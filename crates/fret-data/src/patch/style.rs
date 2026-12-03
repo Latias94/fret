@@ -5,7 +5,7 @@ mod text_effect;
 use std::{ops::Range, sync::Arc};
 
 use fret_core::behaviors::MaterialParam;
-use fret_core::layout::{InlineEdgePrecedence, Length};
+use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
@@ -1061,7 +1061,10 @@ fn refresh_node_with_origin(
     let focusable = spec
         .and_then(|spec| spec.default_focusable)
         .unwrap_or_else(|| tag != "text" && is_text_tag(tag));
-    let overflow = spec.and_then(|spec| spec.default_overflow);
+    let overflow = spec.and_then(|spec| spec.default_overflow).or_else(|| {
+        matches!(tag, "scroll_view" | "scroll-view")
+            .then_some([Overflow::Visible, Overflow::Scroll])
+    });
     let mut style = NodeStyle::default().with(|style| {
         style.focus_mode = if focusable {
             fret_core::FocusMode::All

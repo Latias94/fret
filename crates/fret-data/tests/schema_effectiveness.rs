@@ -207,3 +207,35 @@ fn contextual_property_grammar_reports_invalid_forms() {
         assert!(error.to_string().contains(diagnostic), "{source}\n{error}");
     }
 }
+
+#[test]
+fn builtin_scroll_view_defaults_to_vertical_scroll_without_custom_tags() {
+    use fret_core::layout::Overflow;
+    let compiled = parse_blueprint(
+        "template Main { scroll_view; scroll-view; scroll_view scroll-axis=horizontal; }",
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = compiled
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let axes: Vec<_> = tree
+        .children(mount.root())
+        .iter()
+        .map(|&node| {
+            let style = tree.style(node).unwrap();
+            [style.overflow_x, style.overflow_y]
+        })
+        .collect();
+    assert_eq!(
+        axes,
+        [
+            [Overflow::Visible, Overflow::Scroll],
+            [Overflow::Visible, Overflow::Scroll],
+            [Overflow::Scroll, Overflow::Visible],
+        ]
+    );
+}
