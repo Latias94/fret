@@ -1,0 +1,690 @@
+mod structure;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use fret_core::{
+    EditMode, EditPhase, NodeId, SeatId, SurfaceOrigin, TransactionId, UiTree,
+    input::ContextSlotValue, value::VectorChannel,
+};
+use fret_data::{FieldKind, UiValue};
+use fret_render::Color;
+use smol_str::SmolStr;
+
+use crate::{
+    Consensus, DocumentEdit, DocumentId, EditReceipt, EditValue, FieldDraft, FieldView,
+    FieldWidgetKind, FieldWidgetRegistry, GroupId, InspectorTargets, InspectorView, SchemaId,
+    SectionFolds, SectionView, TargetEdit, TargetId, TargetRef, TransactionSink, WriteRejection,
+    collections::{MapDrafts, payload_kind},
+    transaction::rejection,
+    view::{FieldSnapshot, Sample, component},
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InspectorPin {
+    #[default]
+    FollowSelection,
+    Pinned(TargetId),
+}
+
+/// Owns pane-local state, including drafts. Refresh from the host after applying a receipt,
+/// changing the selection, or importing external writes. Edits address the captured targets.
+#[derive(Debug, Default)]
+pub struct InspectorController {
+    selected_document: Option<DocumentId>,
+    selection: Vec<TargetRef>,
+    pin: InspectorPin,
+    pinned: Option<TargetRef>,
+    schema: Option<SchemaId>,
+    groups: Vec<(GroupId, Vec<SmolStr>)>,
+    fields: HashMap<SmolStr, FieldSnapshot>,
+    drafts: HashMap<(SmolStr, Option<VectorChannel>), DraftSession>,
+    map: MapDrafts,
+    generation: u64,
+    structure_revision: u64,
+    list_revisions: BTreeMap<SmolStr, u64>,
+    pub folds: SectionFolds,
+    pub widgets: FieldWidgetRegistry,
+    query: SmolStr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EditOrigin {
+    pub(crate) source: NodeId,
+    pub(crate) surface: SurfaceOrigin,
+    pub(crate) seat: SeatId,
+    pub(crate) tx: TransactionId,
+}
+
+#[derive(Debug)]
+struct DraftSession {
+    baseline: Vec<DraftSample>,
+    generation: (u64, u64),
+    owner: Option<EditOrigin>,
+    draft: FieldDraft,
+}
+
+#[derive(Debug)]
+struct DraftSample {
+    value: Option<UiValue>,
+    local_override: Option<Option<UiValue>>,
+}
+
+impl InspectorController {
+    pub fn set_selection(
+        &mut self,
+        document: DocumentId,
+        selection: impl IntoIterator<Item = TargetId>,
+    ) {
+        let mut unique = HashSet::new();
+        let next: Vec<_> = selection
+            .into_iter()
+            .filter(|&id| unique.insert(id))
+            .map(|target| TargetRef { document, target })
+            .collect();
+        if self.pin == InspectorPin::FollowSelection && self.selection != next {
+            self.retire_selection();
+        }
+        self.selected_document = Some(document);
+        self.selection = next;
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.pin == InspectorPin::FollowSelection && !self.selection.is_empty() {
+            self.retire_selection();
+        }
+        self.selection.clear();
+        self.selected_document = None;
+    }
+
+    pub fn pin(&self) -> InspectorPin {
+        self.pin
+    }
+
+    /// Pins within the current selection's document. The document is captured at this call.
+    pub fn set_pin(&mut self, pin: InspectorPin) {
+        if self.pin == pin {
+            return;
+        }
+        match pin {
+            InspectorPin::FollowSelection => self.change_pin(pin, None),
+            InspectorPin::Pinned(target) => {
+                let pinned = self
+                    .selected_document
+                    .map(|document| TargetRef { document, target });
+                self.change_pin(pin, pinned);
+            }
+        }
+    }
+
+    pub fn pin_target(&mut self, target: TargetRef) {
+        self.change_pin(InspectorPin::Pinned(target.target), Some(target));
+    }
+
+    fn change_pin(&mut self, pin: InspectorPin, pinned: Option<TargetRef>) {
+        if (self.pin, self.pinned) != (pin, pinned) {
+            self.retire_selection();
+            self.pin = pin;
+            self.pinned = pinned;
+        }
+    }
+
+    fn retire_selection(&mut self) {
+        self.generation += 1;
+        self.schema = None;
+        self.groups.clear();
+        self.fields.clear();
+        self.drafts.clear();
+        self.map.rows.clear();
+        self.list_revisions.clear();
+    }
+
+    pub fn targets(&self) -> &[TargetRef] {
+        match self.pin {
+            InspectorPin::FollowSelection => &self.selection,
+            InspectorPin::Pinned(_) => self.pinned.as_slice(),
+        }
+    }
+
+    /// Refresh these reserved pane slots on selection changes and immediately on document close.
+    /// A closed pin masks both keys, including when the context has a foreign fallback.
+    pub fn sync_command_context(
+        &self,
+        tree: &mut UiTree,
+        pane: NodeId,
+        targets: &dyn InspectorTargets,
+    ) {
+        let pinned = self
+            .pinned
+            .filter(|&target| targets.resolve(target).is_some());
+        let (target, document, domain) = match self.pin {
+            InspectorPin::FollowSelection => (None, None, None),
+            InspectorPin::Pinned(_) => match pinned {
+                Some(pinned) => (
+                    Some(ContextSlotValue::Value(pinned.target.0.to_string().into())),
+                    Some(ContextSlotValue::Value(
+                        pinned.document.0.to_string().into(),
+                    )),
+                    Some(pinned.document.context_domain()),
+                ),
+                None => (
+                    Some(ContextSlotValue::Mask),
+                    Some(ContextSlotValue::Mask),
+                    None,
+                ),
+            },
+        };
+        tree.set_command_context_domain(pane, domain);
+        tree.set_command_context_slot(pane, "target", target);
+        tree.set_command_context_slot(pane, "document", document);
+    }
+
+    pub fn set_filter(&mut self, query: impl Into<SmolStr>) {
+        self.query = query.into();
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.query
+    }
+
+    /// A filtered view expands matches without writing the persistent fold preferences.
+    pub fn toggle_section(&mut self, group: &GroupId) {
+        if self.query.trim().is_empty()
+            && let Some(schema) = &self.schema
+        {
+            let folded = self.folds.is_folded(schema, group);
+            self.folds.set(schema.clone(), group.clone(), !folded);
+        }
+    }
+
+    pub fn view(&self) -> InspectorView {
+        let query = self.query.trim().to_lowercase();
+        let sections = self
+            .schema
+            .iter()
+            .flat_map(|schema| {
+                self.groups.iter().filter_map(|(group, paths)| {
+                    // A group-name match includes all of its fields.
+                    let include_all = group.0.to_lowercase().contains(&query);
+                    let fields: Vec<_> = paths
+                        .iter()
+                        .filter_map(|path| self.field_view(schema, path, &query, include_all))
+                        .collect();
+                    (!fields.is_empty()).then(|| SectionView {
+                        id: group.clone(),
+                        expanded: !query.is_empty() || !self.folds.is_folded(schema, group),
+                        fields,
+                    })
+                })
+            })
+            .collect();
+        InspectorView {
+            schema: self.schema.clone(),
+            filter: self.query.clone(),
+            sections,
+        }
+    }
+
+    fn field_view(
+        &self,
+        schema: &SchemaId,
+        path: &str,
+        query: &str,
+        all: bool,
+    ) -> Option<FieldView> {
+        let field = self.fields.get(path)?;
+        let all = all
+            || field.meta.label.to_lowercase().contains(query)
+            || path.to_lowercase().contains(query);
+        let children: Vec<_> = field
+            .children
+            .iter()
+            .filter_map(|path| self.field_view(schema, path, query, all))
+            .collect();
+        (all || !children.is_empty()).then(|| {
+            field.view(
+                self.widgets.resolve(schema, path, &field.meta.kind),
+                |channel| self.draft(path, channel).cloned(),
+                children,
+            )
+        })
+    }
+
+    pub fn draft(&self, path: &str, channel: Option<VectorChannel>) -> Option<&FieldDraft> {
+        self.drafts
+            .get(&(path.into(), channel))
+            .map(|draft| &draft.draft)
+    }
+
+    pub fn cancel_field_draft(&mut self, path: &str, channel: Option<VectorChannel>) -> bool {
+        self.drafts.remove(&(path.into(), channel)).is_some()
+    }
+
+    pub fn write_field(
+        &mut self,
+        path: &str,
+        channel: Option<VectorChannel>,
+        value: UiValue,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        let key = (path.into(), channel);
+        self.drafts
+            .insert(key, self.new_draft(path, None, EditMode::Absolute(value)));
+        self.commit_field_draft(path, channel, sink)
+    }
+
+    /// Validates a picker or drop action against the live catalog immediately before writing.
+    pub fn assign_asset(
+        &mut self,
+        path: &str,
+        catalog: &crate::asset::AssetCatalog,
+        assignment: crate::asset::AssetAssignment,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        let field = self.writable_field(path)?;
+        let reference = catalog.resolve_assignment(&field.meta.kind, assignment)?;
+        self.write_field(path, None, reference.into(), sink)
+    }
+
+    /// Sends the picker's authoritative linear color to the selected targets.
+    pub fn apply_color(
+        &mut self,
+        path: &str,
+        picker: &crate::color::ColorPicker,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        self.write_field(path, None, UiValue::Color(picker.linear()), sink)
+    }
+
+    pub fn commit_field_draft(
+        &mut self,
+        path: &str,
+        channel: Option<VectorChannel>,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        let key = (path.into(), channel);
+        let draft = self
+            .drafts
+            .get(&key)
+            .ok_or_else(|| rejection("edit.missing", "No active field draft"))?;
+        let result = self
+            .field_edit(path, channel, draft)
+            .and_then(|edit| sink.apply(edit));
+        match &result {
+            Ok(_) => {
+                self.drafts.remove(&key);
+            }
+            Err(issue) => {
+                if let Some(session) = self.drafts.get_mut(&key) {
+                    session.owner = None;
+                    session.draft.issue = Some(issue.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub(crate) fn route_field_edit(
+        &mut self,
+        (path, channel): (&str, Option<VectorChannel>),
+        owner: EditOrigin,
+        phase: EditPhase,
+        mode: &EditMode,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<Option<EditReceipt>, WriteRejection> {
+        let key = (path.into(), channel);
+        let current_owner = self.drafts.get(&key).and_then(|session| session.owner);
+        if current_owner.is_some_and(|active| active != owner) {
+            return Ok(None);
+        }
+        match phase {
+            EditPhase::Begin if current_owner.is_none() => {
+                self.drafts
+                    .insert(key, self.new_draft(path, Some(owner), mode.clone()));
+            }
+            EditPhase::Cancel if current_owner == Some(owner) => {
+                self.drafts.remove(&key);
+            }
+            EditPhase::Live | EditPhase::Commit => {
+                if current_owner.is_none() {
+                    if phase == EditPhase::Live || matches!(mode, EditMode::RelativeDelta(_)) {
+                        return Ok(None);
+                    }
+                    self.drafts
+                        .insert(key.clone(), self.new_draft(path, Some(owner), mode.clone()));
+                }
+                if let Some(draft) = self.drafts.get_mut(&key) {
+                    draft.draft.mode = mode.clone();
+                    draft.draft.issue = None;
+                }
+                if phase == EditPhase::Commit {
+                    return self.commit_field_draft(path, channel, sink).map(Some);
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn new_draft(&self, path: &str, owner: Option<EditOrigin>, mode: EditMode) -> DraftSession {
+        let baseline = self
+            .fields
+            .get(path)
+            .into_iter()
+            .flat_map(|field| &field.samples)
+            .map(|sample| DraftSample {
+                value: sample.value.as_ref().ok().cloned(),
+                local_override: sample.local_override.clone(),
+            })
+            .collect();
+        DraftSession {
+            baseline,
+            generation: self.row_generation(path),
+            owner,
+            draft: FieldDraft { mode, issue: None },
+        }
+    }
+
+    fn field_edit(
+        &self,
+        path: &str,
+        channel: Option<VectorChannel>,
+        draft: &DraftSession,
+    ) -> Result<DocumentEdit, WriteRejection> {
+        let field = self.writable_field(path)?;
+        if draft.generation != self.row_generation(path)
+            || draft.baseline.len() != field.samples.len()
+        {
+            return Err(edit_conflict());
+        }
+        let kind = payload_kind(&field.meta.kind);
+        if let Some(channel) = channel
+            && !kind.channels().iter().any(|meta| meta.channel == channel)
+        {
+            return Err(rejection("field.channel", "The channel is unavailable"));
+        }
+        let changes = field
+            .samples
+            .iter()
+            .zip(&draft.baseline)
+            .map(|(sample, baseline)| {
+                let current = sample_value(sample)?;
+                if baseline.local_override != sample.local_override {
+                    return Err(edit_conflict());
+                }
+                let next = match &draft.draft.mode {
+                    EditMode::Absolute(value) => {
+                        if baseline.value.as_ref() != Some(current) {
+                            return Err(edit_conflict());
+                        }
+                        value.clone()
+                    }
+                    mode @ EditMode::RelativeDelta(_) => {
+                        let base = baseline.value.as_ref().ok_or_else(invalid_value)?;
+                        let back = channel
+                            .map_or_else(|| Some(base.clone()), |channel| component(base, channel));
+                        match channel {
+                            Some(channel) if back != component(current, channel) => {
+                                return Err(edit_conflict());
+                            }
+                            None if base != current => return Err(edit_conflict()),
+                            _ => {}
+                        }
+                        mode.apply_to(&back.ok_or_else(invalid_value)?)
+                            .ok_or_else(invalid_value)?
+                    }
+                };
+                let value = match channel {
+                    Some(channel) => {
+                        merge_channel(current, channel, &next).ok_or_else(invalid_value)?
+                    }
+                    None => {
+                        coerce_value(&field.meta.kind, current, next).ok_or_else(invalid_value)?
+                    }
+                };
+                Ok(value_change(sample, current, value))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(document_edit(field, changes))
+    }
+
+    pub fn revert_override(
+        &self,
+        path: &str,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        let field = self.writable_field(path)?;
+        let changes = field
+            .samples
+            .iter()
+            .map(|sample| {
+                let current = sample.local_override.clone().ok_or_else(|| {
+                    rejection("override.unsupported", "The field has no override")
+                })?;
+                Ok(TargetEdit {
+                    target: sample.id,
+                    before: EditValue::Override(current),
+                    after: EditValue::Override(None),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        sink.apply(document_edit(field, changes))
+    }
+
+    pub fn toggle_keyframe(
+        &self,
+        path: &str,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        let field = self.writable_field(path)?;
+        let remove = field
+            .samples
+            .iter()
+            .all(|sample| matches!(sample.keyframe, Some((_, Some(_)))));
+        let changes = field
+            .samples
+            .iter()
+            .map(|sample| {
+                let (address, current) = sample.keyframe.clone().ok_or_else(|| {
+                    rejection(
+                        "keyframe.unsupported",
+                        "The field does not support keyframes",
+                    )
+                })?;
+                let next = if remove {
+                    None
+                } else {
+                    Some(current.clone().unwrap_or(sample_value(sample)?.clone()))
+                };
+                Ok(TargetEdit {
+                    target: sample.id,
+                    before: EditValue::Keyframe {
+                        address,
+                        value: current,
+                    },
+                    after: EditValue::Keyframe {
+                        address,
+                        value: next,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        sink.apply(document_edit(field, changes))
+    }
+
+    fn writable_field(&self, path: &str) -> Result<&FieldSnapshot, WriteRejection> {
+        let field = self
+            .fields
+            .get(path)
+            .ok_or_else(|| rejection("field.unavailable", "The field is unavailable"))?;
+        if field.read_only() {
+            return Err(rejection(
+                "field.read_only",
+                field
+                    .samples
+                    .iter()
+                    .find_map(|sample| sample.read_only.clone())
+                    .unwrap_or_else(|| "The field is unavailable or read-only".into()),
+            ));
+        }
+        Ok(field)
+    }
+
+    pub(crate) fn require_widget(
+        &self,
+        path: &str,
+        kind: FieldWidgetKind,
+    ) -> Result<(), WriteRejection> {
+        let field = self.writable_field(path)?;
+        self.schema
+            .as_ref()
+            .and_then(|schema| self.widgets.resolve(schema, path, &field.meta.kind))
+            .filter(|widget| widget.kind == kind)
+            .map(drop)
+            .ok_or_else(|| rejection("field.widget", "The field has a different widget"))
+    }
+
+    pub(crate) fn retire_dead_input(&mut self, is_live: impl Fn(NodeId) -> bool) {
+        for draft in self.drafts.values_mut() {
+            if draft.owner.is_some_and(|owner| !is_live(owner.source)) {
+                draft.owner = None;
+            }
+        }
+    }
+
+    pub(crate) fn fields_presence(&self, path: &str) -> Option<Consensus<bool>> {
+        let field = self.fields.get(path)?;
+        Some(Consensus::agree(field.samples.iter().map(|sample| {
+            sample
+                .value
+                .as_ref()
+                .map(|value| *value != UiValue::Null)
+                .map_err(Clone::clone)
+        })))
+    }
+
+    pub(crate) fn row_generation(&self, path: &str) -> (u64, u64) {
+        let structure = self
+            .list_revisions
+            .iter()
+            .filter(|(list, _)| {
+                path.strip_prefix(list.as_str())
+                    .is_some_and(|tail| tail.starts_with('['))
+            })
+            .map(|(_, &revision)| revision)
+            .max()
+            .unwrap_or(0);
+        (self.generation, structure)
+    }
+}
+
+fn coerce_value(kind: &FieldKind, current: &UiValue, next: UiValue) -> Option<UiValue> {
+    use FieldKind as K;
+    use UiValue as V;
+    if matches!(kind, K::Optional(_)) && next == V::Null {
+        return Some(next);
+    }
+    let kind = payload_kind(kind);
+    let next = match (kind, next) {
+        (K::Int { .. }, V::Str(text)) => V::I64(text.trim().parse().ok()?),
+        (K::Float { .. }, V::Str(text)) => V::F64(text.trim().parse().ok()?),
+        (K::Float { .. }, V::I64(number)) => V::F64(number as f64),
+        (K::Bool, V::Str(text)) => V::Bool(text.trim().parse().ok()?),
+        (K::Rgb, V::Color(mut color)) => {
+            color.a = current.as_color().map_or(color.a, |current| current.a);
+            V::Color(color)
+        }
+        (_, value) => value,
+    };
+    let valid = match (kind, &next) {
+        (K::Int { min, max }, V::I64(value)) => {
+            min.is_none_or(|min| *value >= min) && max.is_none_or(|max| *value <= max)
+        }
+        (K::Float { min, max, .. }, V::F64(value)) => {
+            value.is_finite()
+                && min.is_none_or(|min| *value >= min)
+                && max.is_none_or(|max| *value <= max)
+        }
+        (K::Color | K::Rgb, V::Color(color)) => {
+            color.to_array().into_iter().all(f32::is_finite) && (0.0..=1.0).contains(&color.a)
+        }
+        (_, value) => {
+            kind.accepts_value(value)
+                && value
+                    .as_vector()
+                    .is_none_or(|v| v.iter().all(|f| f.is_finite()))
+        }
+    };
+    valid.then_some(next)
+}
+
+fn merge_channel(current: &UiValue, channel: VectorChannel, value: &UiValue) -> Option<UiValue> {
+    let parsed;
+    let value = if let UiValue::Str(text) = value {
+        parsed = UiValue::F64(text.trim().parse().ok()?);
+        &parsed
+    } else {
+        value
+    };
+    match current {
+        UiValue::Color(color) => {
+            let scalar = value
+                .as_f64()
+                .or_else(|| value.as_i64().map(|n| n as f64))? as f32;
+            if !scalar.is_finite()
+                || (channel == VectorChannel::W && !(0.0..=1.0).contains(&scalar))
+            {
+                return None;
+            }
+            let mut rgba = color.to_array();
+            rgba[channel.index()] = scalar;
+            let [r, g, b, a] = rgba;
+            Some(UiValue::Color(Color::from_linear(r, g, b, a)))
+        }
+        _ => channel.merge(current, value),
+    }
+}
+
+fn sample_value(sample: &Sample) -> Result<&UiValue, WriteRejection> {
+    sample
+        .value
+        .as_ref()
+        .map_err(|reason| rejection(&reason.0, "The field value is unavailable"))
+}
+
+fn invalid_value() -> WriteRejection {
+    rejection(
+        "field.invalid_value",
+        "The value does not match the field type or range",
+    )
+}
+
+fn edit_conflict() -> WriteRejection {
+    rejection("edit.conflict", "The field changed during the edit")
+}
+
+fn value_change(sample: &Sample, current: &UiValue, value: UiValue) -> TargetEdit {
+    let (before, after) = match &sample.local_override {
+        Some(local) => (
+            EditValue::Override(local.clone()),
+            EditValue::Override(if *current == value {
+                local.clone()
+            } else {
+                Some(value)
+            }),
+        ),
+        None => (EditValue::Field(current.clone()), EditValue::Field(value)),
+    };
+    TargetEdit {
+        target: sample.id,
+        before,
+        after,
+    }
+}
+
+fn document_edit(field: &FieldSnapshot, changes: Vec<TargetEdit>) -> DocumentEdit {
+    DocumentEdit {
+        label: field.meta.label.clone(),
+        path: field.meta.path.clone(),
+        changes,
+    }
+}

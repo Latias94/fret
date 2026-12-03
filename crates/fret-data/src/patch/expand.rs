@@ -1888,34 +1888,7 @@ impl Expansion<'_> {
     ) -> Checked<StyleRules> {
         let program = self.program;
         let spec = program.custom_tag(tag);
-        let scoped_names: SmallVec<[_; 4]> = state.theme.names().collect();
-        let names = self
-            .themes
-            .iter()
-            .map(SmolStr::as_str)
-            .chain(scoped_names.into_iter().rev());
-        let sheets = std::iter::once((false, &program.base))
-            .chain(names.filter_map(|name| program.themes.get(name).map(|theme| (true, theme))));
-        let mut rules: SmallVec<[(usize, &Rule); 8]> = SmallVec::new();
-        let mut source_order = 0;
-        for (named, sheet) in sheets {
-            sheet.sheet.matching(
-                tag,
-                state,
-                |rule| rule.visible_in(program, file, named),
-                source_order,
-                &mut rules,
-            );
-            source_order += sheet.sheet.rules.len();
-        }
-        rules.sort_unstable_by_key(|&(index, rule)| {
-            (
-                rule.layer,
-                rule.selector.specificity,
-                rule.selector.uses_caller_class(state),
-                index,
-            )
-        });
+        let rules = program.matching_style_rules(tag, file, state, self.themes);
         let scope = Scope::for_theme(state.theme.clone());
         let mut styles = StyleRules::default();
         for (_, rule) in rules {

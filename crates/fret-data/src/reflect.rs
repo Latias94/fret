@@ -45,6 +45,8 @@ data_records! {
     }
     /// Engine-agnostic reflection schema describing an inspectable struct or component.
     [Clone, PartialEq] pub struct UiSchema { pub type_name: SmolStr, pub fields: Vec<FieldMeta> }
+    /// A stable validation code and a human-readable message for a rejected reflected write.
+    [Clone, PartialEq, Eq] pub struct FieldRejection { pub code: SmolStr, pub message: SmolStr }
 }
 
 /// One editable component of a reflected vector or color.
@@ -150,7 +152,9 @@ impl FieldKind {
         kind
     }
 
-    fn accepts_value(&self, value: &UiValue) -> bool {
+    /// Checks the reflected value representation, including optional payloads and enum members.
+    /// Domain restrictions and aggregate key decoding are the object's responsibility.
+    pub fn accepts_value(&self, value: &UiValue) -> bool {
         match (self, value) {
             (Self::Bool, UiValue::Bool(_))
             | (Self::Int { .. }, UiValue::I64(_))
@@ -184,6 +188,11 @@ impl UiSchema {
     }
 }
 
+/// A host-defined keyframe location for a reflected target and field. It stays valid across
+/// playhead moves and identifies the same location even when no key exists there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyframeAddress(pub u64);
+
 /// A reflected write described without mutating its target.
 #[derive(Debug, Clone, Copy)]
 pub enum ReflectedWrite<'a> {
@@ -191,6 +200,7 @@ pub enum ReflectedWrite<'a> {
     RemoveOptional,
     SetOverride(Option<&'a UiValue>),
     SetKeyframe(Option<&'a UiValue>),
+    SetKeyframeAt(KeyframeAddress, Option<&'a UiValue>),
 }
 
 impl<'a> ReflectedWrite<'a> {
@@ -248,7 +258,9 @@ impl<'a> ReflectedWrite<'a> {
     fn payload(self) -> Option<&'a UiValue> {
         match self {
             Self::SetField(value) => Some(value),
-            Self::SetOverride(value) | Self::SetKeyframe(value) => value,
+            Self::SetOverride(value) | Self::SetKeyframe(value) | Self::SetKeyframeAt(_, value) => {
+                value
+            }
             Self::RemoveOptional => None,
         }
     }
@@ -263,6 +275,10 @@ impl<'a> ReflectedWrite<'a> {
             }
             Self::SetKeyframe(value) => {
                 object.field_keyframe(path).is_some()
+                    && value.is_none_or(|value| kind.accepts_value(value))
+            }
+            Self::SetKeyframeAt(address, value) => {
+                object.field_keyframe_at(path, address).is_some()
                     && value.is_none_or(|value| kind.accepts_value(value))
             }
         };
@@ -344,6 +360,16 @@ pub trait UiReflect {
     /// Applies a reflected value. Returning `false` leaves the field unchanged.
     fn set_field(&mut self, path: &str, value: UiValue) -> bool;
 
+    /// Applies a reflected value and explains a rejection without changing the object.
+    fn try_set_field(&mut self, path: &str, value: UiValue) -> Result<(), FieldRejection> {
+        self.set_field(path, value)
+            .then_some(())
+            .ok_or_else(|| FieldRejection {
+                code: "field.rejected".into(),
+                message: format_smolstr!("Write rejected for {path}"),
+            })
+    }
+
     /// Checks application-specific restrictions on a proposed write without changing the object.
     /// This runs after schema validation. Restrictions that depend on other writes in the same
     /// transaction may still be checked by the setters during application.
@@ -374,9 +400,35 @@ pub trait UiReflect {
         None
     }
 
+    /// Reports animation elsewhere on the timeline when this field has no key at the playhead.
+    fn field_is_animated(&self, _path: &str) -> bool {
+        false
+    }
+
     /// Restores a keyframe snapshot, or removes the keyframe when `value` is `None`.
     /// Returning `false` leaves the field unchanged.
     fn set_field_keyframe(&mut self, _path: &str, _value: Option<UiValue>) -> bool {
+        false
+    }
+
+    /// Captures the field's current keyframe location for an edit that may be replayed later.
+    fn field_keyframe_address(&self, _path: &str) -> Option<KeyframeAddress> {
+        None
+    }
+
+    /// Reads the captured location. `Some(None)` is an empty keyframe slot. `None` means
+    /// the location is unavailable.
+    fn field_keyframe_at(&self, _path: &str, _address: KeyframeAddress) -> Option<Option<UiValue>> {
+        None
+    }
+
+    /// Writes the captured location. `None` removes the key and `false` leaves it unchanged.
+    fn set_field_keyframe_at(
+        &mut self,
+        _path: &str,
+        _address: KeyframeAddress,
+        _value: Option<UiValue>,
+    ) -> bool {
         false
     }
 

@@ -1,0 +1,822 @@
+#![forbid(unsafe_code)]
+//! Hostless runtime diagnostics for Fret.
+
+mod elements;
+mod events;
+mod observe;
+mod overlays;
+mod perf;
+mod skin;
+mod views;
+
+use std::{
+    fmt,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use fret_canvas::{Painter2D, Stroke};
+use fret_core::{NodeId, PseudoState, SurfaceOrigin, TreeError, TreeId, UiAction, UiTree};
+use fret_data::{
+    BlueprintError, DataStore, GuardedRowAction, UiValue, VirtualRowPoolError,
+    patch::MountedBlueprint, store::StoreId,
+};
+use fret_render::Rect;
+use thiserror::Error;
+
+pub use elements::ElementRow;
+pub use events::{
+    ActionKind, EventFilter, EventRecord, EventTap, EventTrace, InputKind, RouteKind, RouteTrace,
+};
+pub use observe::{FrameCounters, Invalidation};
+pub use overlays::{BatchTrace, OverlayDescriptor, OverlayKind, OverlayToggles};
+pub use perf::{FrameTiming, PerfHistory, StageTiming, TimingDevice, TimingSeries, TimingStage};
+pub use skin::{DevToolsParts, DevToolsSkin};
+
+use elements::{ElementRows, Elements, is_subject};
+use observe::{Observed, Observer, ObserverSlot};
+use overlays::Overlays;
+use skin::Panel;
+use views::StoreView;
+
+/// Built-in neutral action names for authored controls in the diagnostic skin.
+pub mod actions {
+    pub const VIEW: &str = "fret.devtools.view";
+    pub const SELECT_ELEMENT: &str = "fret.devtools.select-element";
+    pub const TOGGLE_BRANCH: &str = "fret.devtools.toggle-branch";
+    pub const TOGGLE_PSEUDO: &str = "fret.devtools.toggle-pseudo";
+    pub const TOGGLE_OVERLAY: &str = "fret.devtools.toggle-overlay";
+    pub const SELECT_PATH: &str = "fret.devtools.select-path";
+    pub const STORE_PAGE: &str = "fret.devtools.store-page";
+    pub const APPLY_DRAFT: &str = "fret.devtools.apply-draft";
+    pub const PAUSE_EVENTS: &str = "fret.devtools.pause-events";
+    pub const FILTER_EVENTS: &str = "fret.devtools.filter-events";
+    pub const CLOSE: &str = "fret.devtools.close";
+}
+
+const PREVIEW_BITS: PseudoState = PseudoState::HOVERED
+    .union(PseudoState::FOCUS_VISIBLE)
+    .union(PseudoState::ACTIVE)
+    .union(PseudoState::DISABLED);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DevToolsView {
+    #[default]
+    Elements,
+    Cascade,
+    Store,
+    Events,
+    Perf,
+}
+
+impl DevToolsView {
+    pub const ALL: [Self; 5] = [
+        Self::Elements,
+        Self::Cascade,
+        Self::Store,
+        Self::Events,
+        Self::Perf,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Elements => "elements",
+            Self::Cascade => "cascade",
+            Self::Store => "store",
+            Self::Events => "events",
+            Self::Perf => "perf",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevToolsAction {
+    Forward,
+    Handled,
+    Closed,
+}
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum DevToolsError {
+    #[error("devtools already has an open panel")]
+    AlreadyOpen,
+    #[error("devtools is closed")]
+    Closed,
+    #[error("devtools is already observing this tree")]
+    ObserverInUse,
+    #[error("devtools belongs to a different tree or store")]
+    ForeignOwner,
+    #[error("the node is outside the inspected tree")]
+    ForeignElement,
+    #[error("the selected node needs its live blueprint mount to preview pseudo-states")]
+    MissingSubjectMount,
+    #[error("skin requires `{0}`")]
+    MissingPart(&'static str),
+    #[error("skin requires exactly one `{0}`")]
+    DuplicatePart(&'static str),
+    #[error("skin view panes must occupy separate subtrees")]
+    NestedPane,
+    #[error("skin part `element-rows` must be a scrollable host slot")]
+    ElementsHostSlot,
+    #[error("skin has no compatible local state named `{0}`")]
+    InvalidPort(&'static str),
+    #[error("element rows require a finite positive row height and a nonzero capacity")]
+    RowGeometry,
+    #[error(transparent)]
+    Blueprint(#[from] BlueprintError),
+    #[error(transparent)]
+    Pool(#[from] VirtualRowPoolError),
+    #[error(transparent)]
+    Tree(#[from] TreeError),
+}
+
+/// An opt-in diagnostic controller. Call [`Self::close`] at a frame boundary before
+/// discarding an open controller. The tree owns the observer and skin mounts until close.
+pub struct DevTools {
+    session: Option<Session>,
+    event_capacity: NonZeroUsize,
+    timing_capacity: NonZeroUsize,
+}
+
+impl fmt::Debug for DevTools {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("DevTools")
+            .field("view", &self.view())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DevTools {
+    fn default() -> Self {
+        Self::new(
+            NonZeroUsize::new(512).unwrap(),
+            NonZeroUsize::new(240).unwrap(),
+        )
+    }
+}
+
+impl DevTools {
+    pub fn new(event_capacity: NonZeroUsize, timing_capacity: NonZeroUsize) -> Self {
+        Self {
+            session: None,
+            event_capacity,
+            timing_capacity,
+        }
+    }
+
+    /// Mounts a caller-supplied skin under `panel_parent` and observes `surface` in the same tree.
+    /// Pass the presenting root as `surface` and switch observation between frames.
+    pub fn open(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        panel_parent: NodeId,
+        skin: &DevToolsSkin,
+    ) -> Result<(), DevToolsError> {
+        if self.is_open() {
+            return Err(DevToolsError::AlreadyOpen);
+        }
+        tree.kind(surface).ok_or(TreeError::MissingNode)?;
+        let slot = ObserverSlot::reserve(tree.id()).ok_or(DevToolsError::ObserverInUse)?;
+        let (panel, rows) = mount_skin(tree, store, panel_parent, skin)?;
+        let origin = SurfaceOrigin {
+            tree: tree.id(),
+            root: surface,
+        };
+        panel.set_view(tree, store, DevToolsView::Elements);
+        let sample = Arc::default();
+        self.session = Some(Session {
+            tree: tree.id(),
+            store: store.id(),
+            surface,
+            panel_parent,
+            observer: Observer::install(tree, &sample),
+            sample: Some(sample),
+            _slot: slot,
+            panel,
+            rows,
+            elements: Elements::default(),
+            overlays: Overlays::default(),
+            events: EventTap::new(origin, store.id(), self.event_capacity),
+            event_filter: EventFilter::All,
+            perf: PerfHistory::new(self.timing_capacity),
+            store_view: StoreView::default(),
+            view: DevToolsView::Elements,
+            selected: None,
+            forced: None,
+        });
+        Ok(())
+    }
+
+    /// Validates a replacement before removing the current skin and retiring its interactions.
+    pub fn replace_skin(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        skin: &DevToolsSkin,
+    ) -> Result<(), DevToolsError> {
+        let session = self.session.as_mut().ok_or(DevToolsError::Closed)?;
+        session.check_owner(tree, store)?;
+        let (mut panel, mut rows) = mount_skin(tree, store, session.panel_parent, skin)?;
+        if let Err(error) = session.clear_preview(tree, store, mounts) {
+            rows.unmount(tree, store)?;
+            panel.unmount(tree, store);
+            return Err(error);
+        }
+        session.rows.unmount(tree, store)?;
+        session.panel.unmount(tree, store);
+        panel.set_view(tree, store, session.view);
+        session.panel = panel;
+        session.rows = rows;
+        session.store_view = StoreView::default();
+        Ok(())
+    }
+
+    /// Restores the wrapped observer, clears any active preview and unmounts the skin.
+    /// `mounts` supplies the live subject mount if a pseudo-state preview is active.
+    pub fn close(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+    ) -> Result<bool, DevToolsError> {
+        let Some(session) = &mut self.session else {
+            return Ok(false);
+        };
+        session.check_owner(tree, store)?;
+        session.clear_preview(tree, store, mounts)?;
+        session.sample = None;
+        session.observer.restore(tree);
+        session.rows.unmount(tree, store)?;
+        session.panel.unmount(tree, store);
+        self.session = None;
+        Ok(true)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn view(&self) -> Option<DevToolsView> {
+        self.session.as_ref().map(|session| session.view)
+    }
+
+    pub fn root(&self) -> Option<NodeId> {
+        Some(self.session.as_ref()?.panel.mount.root())
+    }
+
+    pub fn parts(&self) -> Option<DevToolsParts> {
+        Some(self.session.as_ref()?.panel.parts)
+    }
+
+    pub fn selected(&self) -> Option<NodeId> {
+        self.session.as_ref()?.selected
+    }
+
+    pub fn elements(&self) -> &[ElementRow] {
+        self.session
+            .as_ref()
+            .map_or(&[], |session| session.elements.rows())
+    }
+
+    pub fn element_row_root(&self, node: NodeId) -> Option<NodeId> {
+        self.session.as_ref()?.rows.row_root(node)
+    }
+
+    pub fn resident_element_slots(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.rows.resident_slots())
+    }
+
+    pub fn event_tap(&mut self) -> Option<&mut EventTap> {
+        let session = self.session.as_mut()?;
+        session.sample.is_some().then_some(&mut session.events)
+    }
+
+    pub fn event_log(&self) -> Option<&EventTap> {
+        Some(&self.session.as_ref()?.events)
+    }
+
+    pub fn perf_tap(&mut self) -> Option<&mut PerfHistory> {
+        let session = self.session.as_mut()?;
+        session.sample.is_some().then_some(&mut session.perf)
+    }
+
+    pub fn perf_history(&self) -> Option<&PerfHistory> {
+        Some(&self.session.as_ref()?.perf)
+    }
+
+    pub fn frame_samples(&self) -> u64 {
+        self.session
+            .as_ref()
+            .and_then(Session::observed)
+            .map_or(0, |observed| observed.frames)
+    }
+
+    pub fn frame_counters(&self) -> Option<FrameCounters> {
+        self.session.as_ref()?.observed()?.counters
+    }
+
+    pub fn last_invalidation(&self, node: NodeId) -> Option<Invalidation> {
+        self.session.as_ref()?.last_invalidation(node)
+    }
+
+    pub fn set_view(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        view: DevToolsView,
+    ) -> Result<(), DevToolsError> {
+        let session = self.session.as_mut().ok_or(DevToolsError::Closed)?;
+        session.check_owner(tree, store)?;
+        session.set_view(tree, store, view);
+        Ok(())
+    }
+
+    pub fn select(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        node: Option<NodeId>,
+    ) -> Result<(), DevToolsError> {
+        let session = self.session.as_mut().ok_or(DevToolsError::Closed)?;
+        session.check_owner(tree, store)?;
+        session.select(tree, store, mounts, node)
+    }
+
+    /// Previews enabled selector bits and preserves the actual focus and input state.
+    pub fn force_pseudo(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        states: PseudoState,
+    ) -> Result<(), DevToolsError> {
+        let session = self.session.as_mut().ok_or(DevToolsError::Closed)?;
+        session.check_owner(tree, store)?;
+        session.force_pseudo(tree, store, mounts, states & PREVIEW_BITS)
+    }
+
+    pub fn set_overlays(&mut self, toggles: OverlayToggles) {
+        if let Some(session) = &mut self.session {
+            session.overlays.set_toggles(toggles);
+        }
+    }
+
+    pub fn wants_batch_trace(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.sample.is_some() && session.overlays.toggles.batches)
+    }
+
+    pub fn record_batches(&mut self, batches: impl IntoIterator<Item = BatchTrace>) {
+        if let Some(session) = &mut self.session
+            && session.sample.is_some()
+        {
+            session.overlays.set_batches(batches);
+        }
+    }
+
+    pub fn overlay_descriptors(&self, tree: &UiTree, store: &DataStore) -> Vec<OverlayDescriptor> {
+        let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| session.check_owner(tree, store).is_ok())
+        else {
+            return Vec::new();
+        };
+        let invalidations = if session.overlays.toggles.dirty {
+            session
+                .observed()
+                .map_or_else(Default::default, |observed| {
+                    observed.recent_invalidations.clone()
+                })
+        } else {
+            Default::default()
+        };
+        session.overlays.descriptors(
+            tree,
+            store,
+            &session.panel,
+            session.surface,
+            session.selected,
+            invalidations.into_iter(),
+        )
+    }
+
+    /// Paints the available series in the skin's plot area. Colors follow the current skin theme.
+    /// The caller emits the recorded commands in the panel surface's logical coordinates.
+    pub fn paint_perf(&self, tree: &UiTree, store: &DataStore, painter: &mut Painter2D) -> usize {
+        let Some(session) = self.session.as_ref().filter(|session| {
+            session.view == DevToolsView::Perf && session.check_owner(tree, store).is_ok()
+        }) else {
+            return 0;
+        };
+        let Some(rect) = tree
+            .visual_bounds(session.panel.parts.perf_plot)
+            .filter(|&rect| valid_rect(rect))
+        else {
+            return 0;
+        };
+        let series = session.perf.series();
+        let height = rect.height / series.len().max(1) as f32;
+        series
+            .into_iter()
+            .enumerate()
+            .filter(|&(index, series)| {
+                let tint = match series.device {
+                    TimingDevice::Cpu => skin::CPU_COLOR,
+                    TimingDevice::Gpu => skin::GPU_COLOR,
+                };
+                let Some(color) = session.panel.tint(store, tint) else {
+                    return false;
+                };
+                let band = Rect::new(rect.x, rect.y + index as f32 * height, rect.width, height);
+                session.perf.paint_sparkline(
+                    series,
+                    band,
+                    Stroke {
+                        width: 1.0_f32.min(height),
+                        color,
+                    },
+                    painter,
+                )
+            })
+            .count()
+    }
+
+    /// Projects the active view and updates its mounted skin. Call after subject mounts flush,
+    /// and again after layout or scrolling when the element viewport's geometry changes.
+    pub fn sync(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+    ) -> Result<(), DevToolsError> {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        session.check_owner(tree, store)?;
+        session.redact_store_draft(tree, store);
+        if session
+            .selected
+            .is_some_and(|id| !is_subject(tree, session.surface, id))
+        {
+            session.select(tree, store, mounts, None)?;
+        }
+        session.refresh_preview(tree, store, mounts)?;
+        let model = match session.view {
+            DevToolsView::Elements => session.project_elements(tree, store)?,
+            DevToolsView::Cascade => session.project_cascade(tree, store, mounts),
+            DevToolsView::Store => session.project_store(store, tree),
+            DevToolsView::Events => views::events(&session.events, session.event_filter, store),
+            DevToolsView::Perf => views::perf(
+                &session.perf,
+                session.observed().and_then(|observed| observed.counters),
+            ),
+        };
+        let _ = store.set(session.panel.ports.model(session.view), model);
+        session.panel.mount.flush(tree, store)?;
+        Ok(())
+    }
+
+    /// Stamps a pooled-row action when the host defers delivery across a `sync` call.
+    pub fn guard_element_action(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        action: UiAction,
+    ) -> Option<GuardedRowAction> {
+        self.session
+            .as_ref()?
+            .rows
+            .guard_action(tree, store, action)
+    }
+
+    pub fn handle_guarded_element_action(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        action: GuardedRowAction,
+    ) -> Result<DevToolsAction, DevToolsError> {
+        let action = self
+            .session
+            .as_ref()
+            .and_then(|session| session.rows.validate_action(tree, action));
+        match action {
+            Some(action) => self.handle_action(tree, store, mounts, &action),
+            None => Ok(DevToolsAction::Handled),
+        }
+    }
+
+    /// Routes diagnostic triggers immediately after `DataStore::drain_actions`.
+    pub fn handle_action(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        action: &UiAction,
+    ) -> Result<DevToolsAction, DevToolsError> {
+        let (
+            Some(session),
+            UiAction::Trigger {
+                source,
+                action,
+                surface,
+                payload,
+                command_context,
+                ..
+            },
+        ) = (&mut self.session, action)
+        else {
+            return Ok(DevToolsAction::Forward);
+        };
+        session.check_owner(tree, store)?;
+        let row = session.rows.target(tree, *source);
+        if surface.tree != session.tree
+            || (!session.panel.mount.is_live_node(*source) && row.is_none())
+        {
+            return Ok(DevToolsAction::Forward);
+        }
+        if command_context
+            .as_ref()
+            .is_some_and(|context| !context.is_valid_in(tree))
+        {
+            return Ok(DevToolsAction::Handled);
+        }
+        let text = payload
+            .as_ref()
+            .and_then(UiValue::as_str)
+            .unwrap_or_default();
+        match store.action_interner().resolve(*action) {
+            Some(actions::VIEW) => {
+                if let Some(view) = DevToolsView::named(text) {
+                    session.set_view(tree, store, view);
+                }
+            }
+            Some(actions::SELECT_ELEMENT) if session.view == DevToolsView::Elements => {
+                if let Some(node) = row {
+                    session.select(tree, store, mounts, Some(node))?;
+                }
+            }
+            Some(actions::TOGGLE_BRANCH) if session.view == DevToolsView::Elements => {
+                if let Some(node) = row {
+                    session.elements.toggle(node);
+                }
+            }
+            Some(actions::TOGGLE_PSEUDO) => {
+                let mask = match text {
+                    "hover" => PseudoState::HOVERED,
+                    "focus-visible" => PseudoState::FOCUS_VISIBLE,
+                    "active" => PseudoState::ACTIVE,
+                    "disabled" => PseudoState::DISABLED,
+                    _ => PseudoState::empty(),
+                };
+                if !mask.is_empty() && session.selected.is_some() {
+                    let old = session
+                        .forced
+                        .map_or(PseudoState::empty(), |preview| preview.mask);
+                    session.force_pseudo(tree, store, mounts, old ^ mask)?;
+                }
+            }
+            Some(actions::TOGGLE_OVERLAY) => session.toggle_overlay(text),
+            Some(actions::SELECT_PATH) if session.view == DevToolsView::Store => {
+                if let Some(path) = views::payload_path(payload.as_ref()) {
+                    session.select_path(tree, store, path);
+                }
+            }
+            Some(actions::STORE_PAGE) if session.view == DevToolsView::Store => {
+                session.store_view.page(text)
+            }
+            Some(actions::APPLY_DRAFT) if session.view == DevToolsView::Store => {
+                session.apply_draft(store, payload.as_ref())
+            }
+            Some(actions::PAUSE_EVENTS) => session.events.set_paused(!session.events.is_paused()),
+            Some(actions::FILTER_EVENTS) => {
+                if let Some(filter) = EventFilter::named(text) {
+                    session.event_filter = filter;
+                }
+            }
+            Some(actions::CLOSE) => {
+                self.close(tree, store, mounts)?;
+                return Ok(DevToolsAction::Closed);
+            }
+            _ => return Ok(DevToolsAction::Forward),
+        }
+        Ok(DevToolsAction::Handled)
+    }
+}
+
+struct Session {
+    tree: TreeId,
+    store: StoreId,
+    surface: NodeId,
+    panel_parent: NodeId,
+    observer: Arc<Observer>,
+    sample: Option<Arc<Mutex<Observed>>>,
+    _slot: ObserverSlot,
+    panel: Panel,
+    rows: ElementRows,
+    elements: Elements,
+    overlays: Overlays,
+    events: EventTap,
+    event_filter: EventFilter,
+    perf: PerfHistory,
+    store_view: StoreView,
+    view: DevToolsView,
+    selected: Option<NodeId>,
+    forced: Option<Preview>,
+}
+
+#[derive(Clone, Copy)]
+struct Preview {
+    node: NodeId,
+    mount: NodeId,
+    mask: PseudoState,
+    applied: PseudoState,
+}
+
+impl Session {
+    fn observed(&self) -> Option<MutexGuard<'_, Observed>> {
+        Some(
+            self.sample
+                .as_ref()?
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn check_owner(&self, tree: &UiTree, store: &DataStore) -> Result<(), DevToolsError> {
+        if self.tree == tree.id() && self.store == store.id() {
+            Ok(())
+        } else {
+            Err(DevToolsError::ForeignOwner)
+        }
+    }
+
+    fn select(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        node: Option<NodeId>,
+    ) -> Result<(), DevToolsError> {
+        if node.is_some_and(|id| !is_subject(tree, self.surface, id)) {
+            return Err(DevToolsError::ForeignElement);
+        }
+        if self.selected != node {
+            self.clear_preview(tree, store, mounts)?;
+            self.elements.select(self.selected, node);
+            self.selected = node;
+        }
+        Ok(())
+    }
+
+    fn set_view(&mut self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {
+        if self.view != view {
+            self.view = view;
+            self.panel.set_view(tree, store, view);
+        }
+    }
+
+    fn toggle_overlay(&mut self, name: &str) {
+        let mut toggles = self.overlays.toggles;
+        match name {
+            "box-model" => toggles.box_model = !toggles.box_model,
+            "clips" => toggles.clips = !toggles.clips,
+            "dirty" => toggles.dirty = !toggles.dirty,
+            "batches" => toggles.batches = !toggles.batches,
+            _ => return,
+        }
+        self.overlays.set_toggles(toggles);
+    }
+
+    fn force_pseudo(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        mask: PseudoState,
+    ) -> Result<(), DevToolsError> {
+        if mask.is_empty() {
+            return self.clear_preview(tree, store, mounts);
+        }
+        let node = self
+            .selected
+            .filter(|&id| is_subject(tree, self.surface, id))
+            .ok_or(DevToolsError::ForeignElement)?;
+        let mount = mounts
+            .iter_mut()
+            .find(|mount| mount.tree_id() == self.tree && mount.is_live_node(node))
+            .ok_or(DevToolsError::MissingSubjectMount)?;
+        let applied = tree.pseudo_state(node) | mask;
+        if !mount.force_pseudo(tree, store, node, Some(applied)) {
+            return Err(DevToolsError::MissingSubjectMount);
+        }
+        self.forced = Some(Preview {
+            node,
+            mount: mount.root(),
+            mask,
+            applied,
+        });
+        Ok(())
+    }
+
+    fn refresh_preview(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+    ) -> Result<(), DevToolsError> {
+        if let Some(preview) = self.forced
+            && tree.pseudo_state(preview.node) | preview.mask != preview.applied
+        {
+            self.force_pseudo(tree, store, mounts, preview.mask)?;
+        }
+        Ok(())
+    }
+
+    fn clear_preview(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+    ) -> Result<(), DevToolsError> {
+        if let Some(preview) = self.forced
+            && tree.kind(preview.node).is_some()
+        {
+            let mount = mounts
+                .iter_mut()
+                .find(|mount| mount.tree_id() == self.tree && mount.root() == preview.mount)
+                .ok_or(DevToolsError::MissingSubjectMount)?;
+            if !mount.force_pseudo(tree, store, preview.node, None) {
+                return Err(DevToolsError::MissingSubjectMount);
+            }
+        }
+        self.forced = None;
+        Ok(())
+    }
+
+    fn last_invalidation(&self, node: NodeId) -> Option<Invalidation> {
+        self.observed()?
+            .recent_invalidations
+            .iter()
+            .rev()
+            .find(|event| event.node == node)
+            .copied()
+    }
+
+    fn project_elements(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<UiValue, DevToolsError> {
+        let revision = self
+            .observed()
+            .map_or(0, |observed| observed.hierarchy_revision);
+        let query = store
+            .public_value(self.panel.ports.element_query)
+            .and_then(UiValue::as_str)
+            .unwrap_or_default();
+        let reset_scroll = self
+            .elements
+            .sync(tree, self.surface, self.selected, revision, query);
+        self.rows
+            .sync(tree, store, self.elements.rows(), reset_scroll)?;
+        Ok(views::elements(self, tree))
+    }
+}
+
+fn mount_skin(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    parent: NodeId,
+    skin: &DevToolsSkin,
+) -> Result<(Panel, ElementRows), DevToolsError> {
+    let mut panel = Panel::mount(tree, store, parent, skin)?;
+    match ElementRows::mount(tree, store, panel.parts.element_rows, skin) {
+        Ok(rows) => Ok((panel, rows)),
+        Err(error) => {
+            panel.unmount(tree, store);
+            Err(error)
+        }
+    }
+}
+
+fn valid_rect(rect: Rect) -> bool {
+    rect.width > 0.0
+        && rect.height > 0.0
+        && [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
+            .into_iter()
+            .all(f32::is_finite)
+}

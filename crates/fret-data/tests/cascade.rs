@@ -2,10 +2,140 @@ use fret_core::{
     ChangeSource, CommitPolicy, EditMode, EditPhase, NodeId, PseudoState, UiAction, UiTree,
     ValueEdit, layout::Length,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::mount_blueprint};
+use fret_data::{DataStore, PathPrivacy, UiValue, parse_blueprint, patch::mount_blueprint};
 
 fn width(tree: &UiTree, id: NodeId) -> Length {
     tree.style(id).unwrap().width
+}
+
+#[test]
+fn trace_orders_layer_specificity_and_pseudo_rules_under_inline_declarations() {
+    let source = r##"
+        tokens { accent "#224466"; paint $accent; }
+        layer base components
+        layer base { style "#probe" { width 10; } }
+        layer components {
+            style ".probe" { width 20; height 40; }
+            style "#probe" { width 30; }
+            style "#probe:hover" { width 50; background $paint; }
+        }
+        template Main { box id=probe class=probe height=60; }
+        "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let blueprint = parse_blueprint(source).unwrap();
+    let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let id = tree.children(mount.root())[0];
+    let trace = mount.cascade_trace(&tree, &store, id);
+    let width_trace = trace
+        .iter()
+        .find(|trace| trace.property == "width")
+        .unwrap();
+    assert_eq!(width(&tree, id), Length::Px(30.0));
+    assert_eq!(width_trace.winner, Some(2));
+    assert_eq!(
+        width_trace
+            .declarations
+            .iter()
+            .map(|rule| (rule.layer.as_deref(), rule.specificity, rule.matches))
+            .collect::<Vec<_>>(),
+        [
+            (Some("base"), (1, 0, 0), true),
+            (Some("components"), (0, 1, 0), true),
+            (Some("components"), (1, 0, 0), true),
+            (Some("components"), (1, 1, 0), false),
+        ]
+    );
+    let span = width_trace.declarations[2].source.unwrap();
+    assert_eq!(Some(span), mount.property_source(id, "width"));
+    assert!(
+        source[span.start..span.start + span.len]
+            .trim()
+            .starts_with("width 30")
+    );
+    let height = trace
+        .iter()
+        .find(|trace| trace.property == "height")
+        .unwrap();
+    let inline = &height.declarations[height.winner.unwrap()];
+    assert_eq!(height.winner, Some(1));
+    assert_eq!(inline.selector, None);
+    assert_eq!(inline.source, mount.property_source(id, "height"));
+    assert_eq!(tree.style(id).unwrap().height, Length::Px(60.0));
+
+    assert!(mount.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
+    let trace = mount.cascade_trace(&tree, &store, id);
+    let width_trace = trace
+        .iter()
+        .find(|trace| trace.property == "width")
+        .unwrap();
+    assert_eq!(width_trace.winner, Some(3));
+    assert_eq!(
+        width_trace.declarations[3].selector.as_deref(),
+        Some("#probe:hover")
+    );
+    assert_eq!(width(&tree, id), Length::Px(50.0));
+    let background = trace
+        .iter()
+        .find(|trace| trace.property == "background")
+        .unwrap();
+    let tokens = &background.declarations[background.winner.unwrap()].token_dependencies;
+    let names = ["$paint", "$accent"].map(|name| mount.namespace().qualify(name));
+    assert_eq!(tokens, &names.map(|name| store.find_path(&name).unwrap()));
+}
+
+#[test]
+fn trace_follows_edge_fallback_and_redacts_private_selector_state() {
+    let source = r#"
+        style ".item" { padding-top 6; }
+        style ".item:hover" { padding "{padding}"; }
+        style ".sensitive-class" { height 42; }
+        style "box:disabled" { opacity 0.5; }
+        template Main {
+            box id=edges class=item;
+            box id=dynamic class="{variant}";
+            text_input id=editor secret=#true value="sensitive text";
+            box id=control disabled="{locked}";
+        }
+        "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let padding = store.path("padding");
+    let variant = store.path("variant");
+    let locked = store.path("locked");
+    assert!(store.set(padding, 8_i64.into()));
+    assert!(store.set(variant, "sensitive-class".into()));
+    assert!(store.set(locked, true.into()));
+    let blueprint = parse_blueprint(source).unwrap();
+    let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let [edges, dynamic, editor, control]: [_; 4] = tree.children(mount.root()).try_into().unwrap();
+    assert_eq!(tree.style(dynamic).unwrap().height, Length::Px(42.0));
+    assert!(mount.cascade_trace(&tree, &store, editor).is_empty());
+    assert!(store.set_privacy(variant, PathPrivacy::Secret));
+    assert!(mount.cascade_trace(&tree, &store, dynamic).is_empty());
+    assert!(!mount.cascade_trace(&tree, &store, control).is_empty());
+    assert!(store.set_privacy(locked, PathPrivacy::Secret));
+    assert!(mount.cascade_trace(&tree, &store, control).is_empty());
+    assert!(mount.force_pseudo(&mut tree, &mut store, edges, Some(PseudoState::HOVERED)));
+    let top_trace = |store: &DataStore, tree: &UiTree| {
+        mount
+            .cascade_trace(tree, store, edges)
+            .into_iter()
+            .find(|trace| trace.property == "padding-top")
+            .unwrap()
+    };
+    assert_eq!(top_trace(&store, &tree).winner, Some(1));
+    assert_eq!(tree.style(edges).unwrap().padding.top, Length::Px(8.0));
+    assert!(store.set(padding, false.into()));
+    assert_eq!(top_trace(&store, &tree).winner, None);
+    store.flush(&mut tree);
+    let fallback = top_trace(&store, &tree);
+    assert_eq!(fallback.winner, Some(0));
+    assert!(fallback.declarations[1].matches);
+    assert_eq!(fallback.declarations[1].property, "padding");
+    assert_eq!(tree.style(edges).unwrap().padding.top, Length::Px(6.0));
+    assert!(store.set_privacy(padding, PathPrivacy::Secret));
+    assert_eq!(top_trace(&store, &tree).winner, None);
 }
 
 #[test]

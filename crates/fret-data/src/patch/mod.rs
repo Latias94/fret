@@ -25,10 +25,11 @@ pub(crate) use crate::schema::is_text_tag;
 pub use analysis::StaticAnalysis;
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
-pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use reconcile::{
-    MountedBlueprint, SubtreeBindings, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
+    CascadeDeclarationTrace, CascadePropertyTrace, MountedBlueprint, SubtreeBindings,
+    mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
+pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use row_pool::{GuardedRowAction, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError};
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 

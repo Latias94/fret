@@ -5,8 +5,10 @@ members = [
     "crates/fret-canvas",
     "crates/fret-core",
     "crates/fret-data",
+    "crates/fret-devtools",
     "crates/fret-dock",
     "crates/fret-host",
+    "crates/fret-inspector",
     "crates/fret-render",
     "crates/fret-wgpu",
     "crates/fret-widgets",
@@ -54,7 +56,8 @@ fret-render = { version = "0.2.0", path = "crates/fret-render" }
 fret-core = { version = "0.2.0", path = "crates/fret-core" }
 fret-data = { version = "0.2.0", path = "crates/fret-data" }
 fret-dock = { version = "0.2.0", path = "crates/fret-dock" }
-fret-base = { path = "crates/fret-base" }
+fret-base = { version = "0.2.0", path = "crates/fret-base" }
+fret-canvas = { version = "0.2.0", path = "crates/fret-canvas" }
 fret-wgpu = { version = "0.2.0", path = "crates/fret-wgpu" }
 fret-widgets = { version = "0.2.0", path = "crates/fret-widgets" }
 fret-a11y = { version = "0.2.0", path = "crates/fret-a11y" }

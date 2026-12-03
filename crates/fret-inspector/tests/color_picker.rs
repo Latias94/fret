@@ -1,0 +1,503 @@
+use fret_core::{
+    EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton,
+    PointerId, PseudoState, UiAction, UiTree, UiValue,
+    input::PointerPhase,
+    layout::{Display, LayoutPass, ViewportMetrics},
+    paint::{PaintCache, extract_draw_list},
+    text::TextLayoutCache,
+};
+use fret_data::{
+    DataStore, parse_blueprint,
+    patch::{MountOptions, MountedBlueprint, patch_blueprint},
+};
+use fret_inspector::color::{
+    ColorEdit, ColorNumber, ColorPicker, ColorPickerController, ColorPickerEvent, ColorPickerParts,
+    ColorPlane, ColorReadout, EV_SOFT_RANGE, EV_STEP, EyedropperRequest,
+};
+use fret_render::{Color, DrawCmd, DrawList, MaterialId};
+
+const SKIN: &str = include_str!("fixtures/color_picker.fret");
+const HDR: Color = Color::from_linear(2.0, 0.5, 0.25, 0.4);
+const TAGS: &[fret_data::patch::CustomTagSpec] = &[ColorPickerParts::tag("ink_console")];
+
+fn close_to(actual: f64, expected: f64, tolerance: f64) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{actual} != {expected}"
+    );
+}
+
+struct Skin {
+    tree: UiTree,
+    store: DataStore,
+    mount: MountedBlueprint,
+    picker: ColorPickerController,
+    forwarded: Vec<UiAction>,
+}
+
+impl Skin {
+    fn new() -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let material = store.path("ink_material");
+        assert!(store.set(material, 119.into()));
+        let mount = parse_blueprint(SKIN)
+            .unwrap()
+            .compile(TAGS)
+            .unwrap()
+            .mount(
+                &mut tree,
+                &mut store,
+                "InkPanel",
+                MountOptions {
+                    track_changes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let root = tree.find_by_key(mount.root(), "workbench").unwrap();
+        let picker = ColorPickerController::attach(
+            &mut tree,
+            &mut store,
+            &mount,
+            root,
+            ColorPicker::new(HDR).unwrap(),
+        )
+        .unwrap();
+        let mut skin = Self {
+            tree,
+            store,
+            mount,
+            picker,
+            forwarded: Vec::new(),
+        };
+        skin.flush();
+        skin
+    }
+
+    fn color(&self) -> Color {
+        self.picker.picker().linear()
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.tree.find_by_key(self.mount.root(), key).unwrap()
+    }
+
+    fn flush(&mut self) {
+        self.mount.flush(&mut self.tree, &mut self.store).unwrap();
+        let delta = self.mount.take_delta(&mut self.store);
+        self.picker
+            .reconcile(&mut self.tree, &mut self.store, &self.mount, &delta)
+            .unwrap();
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([800.0, 600.0])));
+    }
+
+    fn send(&mut self, event: InputEvent) -> InputResponse {
+        let surface = self.mount.root();
+        let mut response = self
+            .tree
+            .dispatch(surface, event.clone(), Default::default());
+        self.picker
+            .handle_input(
+                &mut self.tree,
+                &mut self.store,
+                surface,
+                &event,
+                &mut response,
+            )
+            .unwrap();
+        let actions: Vec<_> = self.tree.drain_actions().collect();
+        for action in actions {
+            if !self
+                .picker
+                .handle_action(&mut self.tree, &mut self.store, &self.mount, &action)
+                .unwrap()
+            {
+                self.forwarded.push(action);
+            }
+        }
+        self.flush();
+        response
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        self.send(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, Default::default()),
+            repeat: false,
+        });
+    }
+
+    fn point(&self, node: NodeId, x: f32, y: f32) -> [f32; 2] {
+        let rect = self.tree.visual_bounds(node).unwrap();
+        [rect.x + x * rect.width, rect.y + y * rect.height]
+    }
+
+    fn click_node(&mut self, node: NodeId) {
+        let point = self.point(node, 0.5, 0.5);
+        self.pointer(PointerPhase::Down(PointerButton::Primary), point);
+        self.pointer(PointerPhase::Up(PointerButton::Primary), point);
+    }
+
+    fn click(&mut self, key: &str) {
+        self.click_node(self.node(key));
+    }
+
+    fn pointer(&mut self, phase: PointerPhase, point: [f32; 2]) -> InputResponse {
+        self.send(phase.at(PointerId::Mouse, point))
+    }
+
+    fn draft(&mut self, key: &str, text: &str) {
+        let node = self.node(key);
+        self.tree.set_focus(None);
+        self.tree.set_focus(Some(node));
+        let len = self
+            .tree
+            .text_edit(node)
+            .unwrap()
+            .draft()
+            .encode_utf16()
+            .count();
+        let _ = self.tree.set_text_selection_utf16(node, [0, len]);
+        self.send(InputEvent::TextCommit(text.into()));
+    }
+
+    fn value(&self, field: &str) -> &UiValue {
+        self.mount
+            .get_local(&self.store, self.mount.root_instance(), "sample_view")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get(field)
+            .unwrap()
+    }
+
+    fn events(&mut self) -> Vec<ColorPickerEvent> {
+        self.picker.drain_events().collect()
+    }
+
+    fn material_floats(&self) -> Vec<(f32, [f32; 4])> {
+        let mut draw = DrawList::new();
+        extract_draw_list(
+            &self.tree,
+            self.mount.root(),
+            &mut TextLayoutCache::new(),
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
+        draw.commands()
+            .iter()
+            .filter_map(|command| {
+                let DrawCmd::CustomMaterial {
+                    material: MaterialId(119),
+                    payload,
+                    ..
+                } = command
+                else {
+                    return None;
+                };
+                let bytes = draw.material_payload(*payload).unwrap();
+                let read =
+                    |offset| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                Some((read(0), [read(16), read(20), read(24), read(28)]))
+            })
+            .collect()
+    }
+
+    fn eyedropper(&mut self) -> EyedropperRequest {
+        self.click("sample");
+        let events = self.events();
+        let [ColorPickerEvent::EyedropperRequested(request)] = events.as_slice() else {
+            panic!("expected an eyedropper request")
+        };
+        *request
+    }
+}
+
+#[test]
+fn hdr_reconstructs_linear_rgb_and_keeps_alpha_independent() {
+    let mut picker = ColorPicker::new(HDR).unwrap();
+    assert_eq!(picker.linear(), HDR);
+    let split = picker.exposure();
+    assert_eq!(split.base_rgb(), [1.0, 0.25, 0.125]);
+    assert_eq!(split.ev(), 1.0);
+    assert_eq!(split.linear_rgb(), [2.0, 0.5, 0.25]);
+    assert_eq!(EV_SOFT_RANGE, [-8.0, 8.0]);
+    assert_eq!(EV_STEP, 0.1);
+    picker.set_number(ColorNumber::Exposure, 9.0).unwrap();
+    assert_eq!(picker.linear(), Color::from_linear(512.0, 128.0, 64.0, 0.4));
+    picker.set_number(ColorNumber::Exposure, -1.0).unwrap();
+    assert_eq!(picker.linear(), Color::from_linear(0.5, 0.125, 0.0625, 0.4));
+    picker.set_number(ColorNumber::Alpha, 0.25).unwrap();
+    assert_eq!(
+        picker.linear(),
+        Color::from_linear(0.5, 0.125, 0.0625, 0.25)
+    );
+    assert!(picker.set_number(ColorNumber::Exposure, 1000.0).is_err());
+    assert_eq!(picker.exposure().ev(), -1.0);
+}
+
+#[test]
+fn okhsl_matches_reference_red_and_round_trips_normalized_rgb() {
+    let mut picker = ColorPicker::new(Color::from_linear(1.0, 0.0, 0.0, 0.4)).unwrap();
+    picker.set_plane(ColorPlane::Okhsl);
+    let [hue, saturation, lightness] = picker.coordinates();
+    close_to(hue, 29.233_885, 2e-6);
+    close_to(saturation, 1.0, 2e-6);
+    close_to(lightness, 0.568_084_65, 2e-8);
+    for rgb in [
+        [0.3, 0.2, 0.7],
+        [0.03, 0.2, 0.4],
+        [1.0, 0.25, 0.125],
+        [0.0; 3],
+        [1.0; 3],
+        [0.25; 3],
+    ] {
+        let [r, g, b] = rgb;
+        picker
+            .replace_color(Color::from_linear(r, g, b, 0.4))
+            .unwrap();
+        let coordinates = picker.coordinates();
+        picker.replace_color(Color::BLACK).unwrap();
+        picker.set_coordinates(coordinates).unwrap();
+        for (actual, expected) in picker.exposure().linear_rgb().into_iter().zip(rgb) {
+            close_to(actual.into(), expected.into(), 5e-7);
+        }
+    }
+}
+
+#[test]
+fn independent_skin_preserves_hdr_on_tab_switch_hex_preview_and_close() {
+    let mut skin = Skin::new();
+    assert_eq!(skin.value("linear").as_color(), Some(HDR));
+    assert_eq!(skin.value("ev").as_f64(), Some(1.0));
+    assert_eq!(skin.value("hex_sdr_preview").as_bool(), Some(true));
+    assert_eq!(
+        skin.tree.style(skin.node("warning")).unwrap().display,
+        Display::Flex
+    );
+    assert!(
+        skin.material_floats()
+            .contains(&(0.0, [1.0, 0.25, 0.125, 0.4]))
+    );
+
+    skin.click("perceptual");
+    assert_eq!(skin.picker.picker().plane(), ColorPlane::Okhsl);
+    assert!(
+        skin.material_floats()
+            .contains(&(1.0, [1.0, 0.25, 0.125, 0.4]))
+    );
+    assert!(
+        skin.material_floats()
+            .contains(&(2.0, [1.0, 0.25, 0.125, 0.4]))
+    );
+    skin.click("encoded");
+    assert_eq!(skin.picker.picker().readout(), ColorReadout::Srgb);
+    close_to(skin.picker.picker().rgb_readout()[1], 0.735_356_98, 2e-8);
+    skin.click("bytes");
+    let shown = skin.value("hex").as_str().unwrap().to_owned();
+    skin.draft("notation", &shown.to_lowercase());
+    skin.key(KeyCode::Enter);
+    assert_eq!(skin.color(), HDR);
+    skin.draft("notation", "#121212");
+    skin.click("raw");
+    assert_eq!(skin.color(), HDR);
+    skin.click("bytes");
+    skin.draft("notation", "#GGGGGG");
+    skin.key(KeyCode::Enter);
+    let hex = skin.node("notation");
+    assert!(skin.tree.pseudo_state(hex).contains(PseudoState::INVALID));
+    assert_eq!(skin.tree.text_edit(hex).unwrap().draft(), "#GGGGGG");
+    skin.draft("notation", "#223344");
+    skin.click("dismiss");
+    assert_eq!(skin.color(), HDR);
+    assert_eq!(skin.value("open").as_bool(), Some(false));
+    assert_eq!(skin.events(), [ColorPickerEvent::Closed]);
+    skin.picker.open(&mut skin.tree, &mut skin.store).unwrap();
+    skin.flush();
+    assert_eq!(skin.value("hex").as_str(), Some(shown.as_str()));
+    assert!(!skin.tree.pseudo_state(hex).contains(PseudoState::INVALID));
+}
+
+#[test]
+fn independent_skin_captures_plane_and_tracks_and_commits_keyboard_numbers() {
+    let mut skin = Skin::new();
+    let plane = skin.node("sheet");
+    let middle = skin.point(plane, 0.5, 0.5);
+    assert!(
+        skin.pointer(PointerPhase::Down(PointerButton::Primary), middle)
+            .consumed
+    );
+    assert_eq!(
+        skin.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        plane
+    );
+    close_to(skin.color().r.into(), 0.428_082_3, 1e-6);
+    assert_eq!(skin.color().a, 0.4);
+    skin.key(KeyCode::Escape);
+    assert_eq!(skin.color(), HDR);
+    assert!(skin.tree.pointer_capture(PointerId::Mouse).is_none());
+    let events = skin.events();
+    let [
+        ColorPickerEvent::Edit(begin),
+        ColorPickerEvent::Edit(live),
+        ColorPickerEvent::Edit(cancel),
+    ] = events.as_slice()
+    else {
+        panic!("expected one aborted gesture")
+    };
+    assert_eq!(
+        [begin.phase, live.phase, cancel.phase],
+        [EditPhase::Begin, EditPhase::Live, EditPhase::Cancel]
+    );
+    assert_eq!(begin.tx, live.tx);
+    assert_eq!(begin.tx, cancel.tx);
+    assert_eq!(cancel.after, HDR);
+
+    skin.click("perceptual");
+    skin.pointer(PointerPhase::Down(PointerButton::Primary), middle);
+    skin.pointer(PointerPhase::Up(PointerButton::Primary), [middle[0], -20.0]);
+    assert_eq!(skin.color(), Color::from_linear(2.0, 2.0, 2.0, 0.4));
+    let edits = skin.events();
+    assert!(matches!(
+        edits.last(),
+        Some(ColorPickerEvent::Edit(ColorEdit {
+            phase: EditPhase::Commit,
+            before: HDR,
+            ..
+        }))
+    ));
+    let alpha = skin.node("opacity");
+    skin.tree.set_focus(Some(alpha));
+    skin.key(KeyCode::Home);
+    assert_eq!(skin.color(), Color::from_linear(2.0, 2.0, 2.0, 0.0));
+    let hue = skin.node("spectrum");
+    skin.tree.set_focus(Some(hue));
+    let previous = skin.picker.picker().number(ColorNumber::Hue);
+    skin.key(KeyCode::Arrow(NavDirection::Right));
+    close_to(
+        skin.picker.picker().number(ColorNumber::Hue),
+        previous + 1.0,
+        1e-9,
+    );
+
+    skin.draft("amp", "1.5");
+    skin.key(KeyCode::Enter);
+    close_to(skin.color().r.into(), 2.0_f64.powf(1.5), 2e-7);
+    assert_eq!(skin.color().a, 0.0);
+    let ev = skin.node("light-power");
+    skin.tree.set_focus(Some(ev));
+    skin.key(KeyCode::Arrow(NavDirection::Right));
+    close_to(skin.picker.picker().exposure().ev(), 1.6, 1e-10);
+    skin.draft("red", "3.25");
+    skin.key(KeyCode::Enter);
+    assert_eq!(skin.color().r, 3.25);
+    skin.click("other");
+    assert!(
+        matches!(skin.forwarded.as_slice(), [UiAction::Trigger { action, .. }]
+        if skin.store.action_interner().resolve(*action) == Some("ink.other"))
+    );
+}
+
+#[test]
+fn independent_skin_uses_saved_recent_colors_and_rejects_stale_sampling_replies() {
+    let mut skin = Skin::new();
+    skin.click("keep");
+    let saved = skin
+        .mount
+        .live_nodes()
+        .find(|&node| skin.mount.part(node) == Some("saved-swatch"))
+        .unwrap();
+    let request = skin.eyedropper();
+    skin.click("stop");
+    assert_eq!(
+        skin.events(),
+        [ColorPickerEvent::EyedropperCancelled(request)]
+    );
+    let next = skin.eyedropper();
+    assert_ne!(next, request);
+    assert!(
+        !skin
+            .picker
+            .resolve_eyedropper(&skin.tree, &mut skin.store, request, Some(Color::BLACK))
+            .unwrap()
+    );
+    let sampled = Color::from_linear(0.1, 0.2, 0.3, 1.0);
+    assert!(
+        skin.picker
+            .resolve_eyedropper(&skin.tree, &mut skin.store, next, Some(sampled))
+            .unwrap()
+    );
+    assert!(
+        !skin
+            .picker
+            .resolve_eyedropper(&skin.tree, &mut skin.store, next, None)
+            .unwrap()
+    );
+    let chosen = Color {
+        a: HDR.a,
+        ..sampled
+    };
+    assert_eq!(skin.color(), chosen);
+    skin.flush();
+    let recent = skin
+        .mount
+        .live_nodes()
+        .find(|&node| skin.mount.part(node) == Some("recent-swatch"))
+        .unwrap();
+    skin.click_node(saved);
+    assert_eq!(skin.color(), HDR);
+    skin.click_node(recent);
+    assert_eq!(skin.color(), chosen);
+    assert_eq!(skin.picker.picker().saved_swatches(), &[HDR]);
+    assert_eq!(skin.picker.picker().recent_swatches(), &[chosen, HDR]);
+
+    let _ = skin.events();
+    let before_close = skin.eyedropper();
+    skin.click("dismiss");
+    assert_eq!(
+        skin.events(),
+        [
+            ColorPickerEvent::EyedropperCancelled(before_close),
+            ColorPickerEvent::Closed
+        ]
+    );
+    skin.picker.open(&mut skin.tree, &mut skin.store).unwrap();
+    assert!(
+        !skin
+            .picker
+            .resolve_eyedropper(
+                &skin.tree,
+                &mut skin.store,
+                before_close,
+                Some(Color::WHITE)
+            )
+            .unwrap()
+    );
+    assert_eq!(skin.color(), chosen);
+}
+
+#[test]
+fn malformed_replacement_skin_preserves_the_attached_picker() {
+    let mut skin = Skin::new();
+    let plane = skin.node("sheet");
+    for candidate in [
+        SKIN.replace("part=plane", "part=extra"),
+        SKIN.replace("part=hue-track", "part=plane"),
+    ] {
+        assert!(
+            patch_blueprint(
+                &mut skin.tree,
+                &mut skin.store,
+                &mut skin.mount,
+                parse_blueprint(&candidate).unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(skin.node("sheet"), plane);
+        assert_eq!(skin.color(), HDR);
+    }
+    skin.click("perceptual");
+    assert_eq!(skin.picker.picker().plane(), ColorPlane::Okhsl);
+}

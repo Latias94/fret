@@ -1,3 +1,7 @@
+mod cascade;
+
+pub use cascade::{CascadeDeclarationTrace, CascadePropertyTrace};
+
 use std::sync::{Arc, Weak};
 
 use fret_core::behaviors::LayerKind;

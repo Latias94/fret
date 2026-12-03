@@ -1,0 +1,962 @@
+use std::{borrow::Cow, collections::BTreeMap};
+
+use fret_canvas::{BezierCurve, GradientRamp};
+use fret_core::{
+    ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, SeatId, UiTree,
+    input::{ContextFallback, ContextLookup, EventKind},
+    layout::{LayoutPass, ViewportMetrics},
+};
+use fret_data::{
+    DataStore, FieldKind, FieldRejection, UiReflect, UiSchema, UiValue, ValueKey, fret_schema,
+    parse_blueprint,
+    patch::MountedBlueprint,
+    reflect::{KeyframeAddress, map_entry_path},
+};
+use fret_inspector::{
+    Consensus, DocumentEdit, DocumentId, EditHistory, FieldKindId, FieldWidget, FieldWidgetKind,
+    GroupId, InspectorAction, InspectorController, InspectorParts, InspectorPin, InspectorTargets,
+    KeyframeMark, OverrideState, ReflectedSink, SchemaId, TargetId, TargetRef, TransactionSink,
+};
+use fret_render::Color;
+
+const DOCUMENT: DocumentId = DocumentId(5);
+const A: TargetId = TargetId(1);
+const B: TargetId = TargetId(2);
+
+const SKIN: &str = r#"
+action fret.inspector.fold
+action fret.inspector.optional
+action fret.inspector.list_add
+action fret.inspector.list_remove
+action fret.inspector.list_up
+action fret.inspector.map_remove
+style ".paper" { gap 3; }
+template Ledger {
+    state query ""
+    state rows #null
+    reflection_inspector id=ledger class=paper flex-direction=column {
+        box id=heading { text_input id=sieve part=filter bind:value="{query}" commit=change aria-label="Find in ledger" height=28; }
+        box id=sheet part=sections flex-direction=column {
+            for item=line in="{rows}" key=id {
+                box flex-direction=column {
+                    if "{line.role == 'section'}" {
+                        button label="{line.label}" on-click=fret.inspector.fold arg="{line.id}" height=24
+                    }
+                    if "{line.role == 'map-key'}" {
+                        text_input id=key-draft aria-label="Entry key" bind:value="{line.editor}" commit=change height=24
+                        if "{line.label == '1'}" {
+                            button "Delete entry" id=delete-one on-click=fret.inspector.map_remove arg="{line.id}"
+                        }
+                    }
+                    if "{line.role == 'field' && line.kind == 'string'}" {
+                        text_input id=inscription aria-label="{line.label}" bind:value="{line.editor}" commit=change height=24
+                    }
+                    if "{line.optional == true}" {
+                        button "Toggle presence" id=presence {
+                            on click { emit fret.inspector.optional arg="{line.id}"; }
+                        }
+                    }
+                    if "{line.kind == 'list' && line.path == 'items'}" {
+                        button "Add item" id=add-sample on-click=fret.inspector.list_add arg="{line.id}"
+                    }
+                    if "{line.list_item == true && line.path == 'items[0]'}" {
+                        button "Remove first" id=remove-first on-click=fret.inspector.list_remove arg="{line.id}"
+                    }
+                    if "{line.list_item == true && line.path == 'items[2]'}" {
+                        button "Move third up" id=move-third on-click=fret.inspector.list_up arg="{line.id}"
+                    }
+                    if "{line.error != '' && line.error != null}" { text value="{line.error}"; }
+                }
+            }
+        }
+    }
+}
+"#;
+
+fn object(values: impl IntoIterator<Item = (&'static str, UiValue)>) -> UiValue {
+    UiValue::Object(
+        values
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect::<BTreeMap<_, _>>()
+            .into(),
+    )
+}
+
+#[derive(Clone)]
+struct Entry {
+    values: BTreeMap<&'static str, UiValue>,
+    local: Option<UiValue>,
+    playhead: u64,
+    keyframes: Option<BTreeMap<u64, UiValue>>,
+    animated: bool,
+    rejects_title: bool,
+    rejects_item: bool,
+}
+
+impl Entry {
+    fn new() -> Self {
+        Self {
+            values: [
+                ("title", "Cloth".into()),
+                ("maybe", UiValue::Null),
+                (
+                    "items",
+                    UiValue::List([10_i64.into(), 20_i64.into()].into()),
+                ),
+                ("keys", object([("1", "one".into()), ("2", "two".into())])),
+                ("offset", UiValue::Vec2([4.0, 8.0])),
+                ("position", UiValue::Vec3([1.0, 2.0, 3.0])),
+                ("rotation", UiValue::Vec4([1.0, 2.0, 3.0, 4.0])),
+                (
+                    "tint",
+                    UiValue::Color(Color::from_linear(2.0, 0.5, 0.25, 0.4)),
+                ),
+                ("curve", UiValue::List([UiValue::Vec2([0.5, 0.2])].into())),
+                (
+                    "ramp",
+                    UiValue::List([Color::WHITE.into(), Color::TRANSPARENT.into()].into()),
+                ),
+            ]
+            .into(),
+            local: Some(42.0.into()),
+            playhead: 0,
+            keyframes: Some(BTreeMap::new()),
+            animated: false,
+            rejects_title: false,
+            rejects_item: false,
+        }
+    }
+}
+
+impl UiReflect for Entry {
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        Cow::Owned(fret_schema!("Entry";
+            "title" => "Fabric", FieldKind::String, category = "Description";
+            "maybe" => "Optional text", FieldKind::Optional(Box::new(FieldKind::String)), category = "Description";
+            "items" => "Samples", FieldKind::List(Box::new(FieldKind::Int { min: None, max: None })), category = "Data";
+            "keys" => "Indices", FieldKind::Map { key: Box::new(FieldKind::Int { min: None, max: None }), value: Box::new(FieldKind::String) }, category = "Data";
+            "offset" => "UV", FieldKind::Vec2 { drag_speed: 1.0 }, category = "Values";
+            "position" => "Position", FieldKind::Vec3 { drag_speed: 1.0 }, category = "Values";
+            "rotation" => "Rotation", FieldKind::Vec4 { drag_speed: 1.0 }, category = "Values";
+            "tint" => "Tint", FieldKind::Color, category = "Values";
+            "weight" => "Weight", FieldKind::Float { min: None, max: None, drag_speed: 1.0 }, category = "Values";
+            "curve" => "Curve", FieldKind::List(Box::new(FieldKind::Vec2 { drag_speed: 1.0 })), category = "Values";
+            "ramp" => "Ramp", FieldKind::List(Box::new(FieldKind::Color)), category = "Values";
+        ))
+    }
+
+    fn get_field(&self, path: &str) -> Option<UiValue> {
+        if path == "weight" {
+            return Some(self.local.clone().unwrap_or(17.0.into()));
+        }
+        if let Some(key) = path
+            .strip_prefix("items[")
+            .and_then(|key| key.strip_suffix(']'))
+        {
+            return self
+                .values
+                .get("items")?
+                .as_list()?
+                .get(key.parse::<usize>().ok()?)
+                .cloned();
+        }
+        if path.starts_with("keys[") {
+            return self
+                .values
+                .get("keys")?
+                .as_object()?
+                .iter()
+                .find(|(key, _)| map_entry_path("keys", key) == path)
+                .map(|(_, value)| value.clone());
+        }
+        self.values.get(path).cloned()
+    }
+
+    fn set_field(&mut self, path: &str, value: UiValue) -> bool {
+        if path == "items[0]"
+            && let Some(UiValue::List(items)) = self.values.get_mut("items")
+        {
+            std::sync::Arc::make_mut(items)[0] = value;
+            return true;
+        }
+        if let Some(old) = self.values.get_mut(path) {
+            *old = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_set_field(&mut self, path: &str, value: UiValue) -> Result<(), FieldRejection> {
+        if self.rejects_item && path == "items[0]" {
+            return Err(FieldRejection {
+                code: "item.locked".into(),
+                message: "The item is locked".into(),
+            });
+        }
+        if self.rejects_title && path == "title" && value.as_str() == Some("reserved") {
+            return Err(FieldRejection {
+                code: "name.reserved".into(),
+                message: "Choose another fabric name".into(),
+            });
+        }
+        self.set_field(path, value)
+            .then_some(())
+            .ok_or_else(|| FieldRejection {
+                code: "fixture.no_field".into(),
+                message: "Cannot write this field".into(),
+            })
+    }
+
+    fn field_override(&self, path: &str) -> Option<Option<UiValue>> {
+        (path == "weight").then(|| self.local.clone())
+    }
+
+    fn set_field_override(&mut self, path: &str, value: Option<UiValue>) -> bool {
+        if path != "weight" {
+            return false;
+        }
+        self.local = value;
+        true
+    }
+
+    fn field_keyframe_address(&self, path: &str) -> Option<KeyframeAddress> {
+        (path == "weight" && self.keyframes.is_some()).then_some(KeyframeAddress(self.playhead))
+    }
+
+    fn field_keyframe_at(&self, path: &str, address: KeyframeAddress) -> Option<Option<UiValue>> {
+        (path == "weight").then_some(())?;
+        Some(self.keyframes.as_ref()?.get(&address.0).cloned())
+    }
+
+    fn field_is_animated(&self, path: &str) -> bool {
+        path == "weight" && self.animated
+    }
+
+    fn set_field_keyframe_at(
+        &mut self,
+        path: &str,
+        address: KeyframeAddress,
+        value: Option<UiValue>,
+    ) -> bool {
+        let Some(keys) = self.keyframes.as_mut().filter(|_| path == "weight") else {
+            return false;
+        };
+        if let Some(value) = value {
+            keys.insert(address.0, value);
+        } else {
+            keys.remove(&address.0);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Entries(BTreeMap<TargetRef, Entry>);
+
+impl InspectorTargets for Entries {
+    fn resolve(&self, id: TargetRef) -> Option<&dyn UiReflect> {
+        self.0.get(&id).map(|entry| entry as &dyn UiReflect)
+    }
+    fn resolve_mut(&mut self, id: TargetRef) -> Option<&mut dyn UiReflect> {
+        self.0.get_mut(&id).map(|entry| entry as &mut dyn UiReflect)
+    }
+}
+
+fn target(target: TargetId) -> TargetRef {
+    TargetRef {
+        document: DOCUMENT,
+        target,
+    }
+}
+
+struct Harness {
+    inspector: InspectorController,
+    tree: UiTree,
+    store: DataStore,
+    mount: MountedBlueprint,
+    parts: InspectorParts,
+    entries: Entries,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        let module = parse_blueprint(SKIN)
+            .unwrap()
+            .compile(&[InspectorParts::TAG_SPEC])
+            .unwrap();
+        let mount = module
+            .mount(&mut tree, &mut store, "Ledger", Default::default())
+            .unwrap();
+        let root = mount
+            .live_nodes()
+            .find(|&node| tree.key(node) == Some("ledger"))
+            .unwrap();
+        let parts = InspectorParts::attach(&tree, &store, &mount, root).unwrap();
+        let mut harness = Self {
+            inspector: InspectorController::default(),
+            tree,
+            store,
+            mount,
+            parts,
+            entries: Entries(BTreeMap::from([
+                (target(A), Entry::new()),
+                (target(B), Entry::new()),
+            ])),
+        };
+        harness.inspector.set_selection(DOCUMENT, [A]);
+        harness.refresh();
+        harness
+    }
+
+    fn refresh(&mut self) {
+        self.inspector.refresh(&self.entries);
+        self.inspector
+            .sync_command_context(&mut self.tree, self.parts.root(), &self.entries);
+        self.parts
+            .publish(
+                &mut self.inspector,
+                &mut self.tree,
+                &mut self.store,
+                &mut self.mount,
+            )
+            .unwrap();
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([640.0, 720.0])));
+    }
+
+    fn row(&self, role: &str, label: &str) -> &BTreeMap<fret_data::reflect::SmolStr, UiValue> {
+        self.rows()
+            .find(|row| {
+                row.get("role").and_then(UiValue::as_str) == Some(role)
+                    && row.get("label").and_then(UiValue::as_str) == Some(label)
+            })
+            .unwrap()
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &BTreeMap<fret_data::reflect::SmolStr, UiValue>> {
+        self.store
+            .get(self.parts.rows)
+            .and_then(UiValue::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(UiValue::as_object)
+    }
+
+    fn editor(&self, role: &str, label: &str) -> NodeId {
+        let id = self.row(role, label)["id"].as_str().unwrap();
+        self.mount
+            .live_nodes()
+            .find(|&node| {
+                self.mount
+                    .write_binding(node, "value")
+                    .and_then(|binding| self.store.row_projection(binding.path))
+                    .is_some_and(|(source, _, key, _)| {
+                        source == self.parts.rows
+                            && matches!(key, ValueKey::Str(key) if key.as_ref() == id)
+                    })
+            })
+            .unwrap()
+    }
+
+    fn input(&mut self, node: NodeId, text: &str) -> InspectorAction {
+        self.queue_input(node, text);
+        self.deliver()
+    }
+
+    fn queue_input(&mut self, node: NodeId, text: &str) {
+        let root = self.mount.root();
+        assert!(self.tree.set_focus_in(root, node));
+        let end = self
+            .tree
+            .text_edit(node)
+            .unwrap()
+            .draft()
+            .encode_utf16()
+            .count();
+        assert!(self.tree.set_text_selection_utf16(node, [0, end]));
+        let event = if text.is_empty() {
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Backspace, Default::default()),
+                repeat: false,
+            }
+        } else {
+            InputEvent::TextCommit(text.into())
+        };
+        assert!(self.tree.dispatch(root, event, Default::default()).consumed);
+    }
+
+    fn activate(&mut self, key: &str) -> InspectorAction {
+        self.queue_activation(key);
+        self.deliver()
+    }
+
+    fn queue_activation(&mut self, key: &str) {
+        let node = self
+            .mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(key))
+            .unwrap();
+        assert!(
+            self.tree
+                .trigger(node, &EventKind::Click, ChangeSource::Keyboard)
+        );
+    }
+
+    fn deliver(&mut self) -> InspectorAction {
+        let [outcome] = self.deliver_all().try_into().unwrap();
+        outcome
+    }
+
+    fn deliver_all(&mut self) -> Vec<InspectorAction> {
+        let mut outcomes = Vec::new();
+        let forwarded = self.store.drain_actions_intercepting(
+            &mut self.tree,
+            |_, _, _| false,
+            |tree, store, action| {
+                let result = self.parts.handle_action(
+                    &mut self.inspector,
+                    tree,
+                    store,
+                    &self.mount,
+                    action,
+                    &mut ReflectedSink(&mut self.entries),
+                );
+                if result == InspectorAction::Forward {
+                    return false;
+                }
+                outcomes.push(result);
+                true
+            },
+        );
+        assert!(forwarded.is_empty());
+        self.refresh();
+        outcomes
+    }
+}
+
+#[test]
+fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors() {
+    let mut ui = Harness::new();
+    let data = GroupId("Data".into());
+    ui.inspector
+        .folds
+        .set(SchemaId("Entry".into()), data.clone(), true);
+    let folds = ui.inspector.folds.clone();
+    ui.refresh();
+    assert_eq!(ui.row("section", "Data")["expanded"], false.into());
+    assert_eq!(
+        ui.input(ui.parts.filter, "indices"),
+        InspectorAction::Handled
+    );
+    assert_eq!(ui.row("section", "Data")["expanded"], true.into());
+    assert_eq!(ui.row("field", "Indices")["kind"], "map".into());
+    assert_eq!(ui.inspector.folds, folds);
+    assert_eq!(ui.input(ui.parts.filter, ""), InspectorAction::Handled);
+    assert_eq!(ui.row("section", "Data")["expanded"], false.into());
+    ui.inspector.set_selection(DOCUMENT, [B]);
+    ui.refresh();
+    assert_eq!(ui.row("section", "Data")["expanded"], false.into());
+
+    let skin = SKIN
+        .replace("template Ledger", "template Cabinet")
+        .replace("id=ledger", "id=cabinet")
+        .replace("id=heading", "id=toolbar")
+        .replace("class=paper", "class=clay");
+    ui.mount.unmount(&mut ui.tree, &mut ui.store);
+    let module = parse_blueprint(&skin)
+        .unwrap()
+        .compile(&[InspectorParts::TAG_SPEC])
+        .unwrap();
+    ui.mount = module
+        .mount(&mut ui.tree, &mut ui.store, "Cabinet", Default::default())
+        .unwrap();
+    let root = ui
+        .mount
+        .live_nodes()
+        .find(|&id| ui.tree.key(id) == Some("cabinet"))
+        .unwrap();
+    ui.parts = InspectorParts::attach(&ui.tree, &ui.store, &ui.mount, root).unwrap();
+    ui.refresh();
+    assert_eq!(ui.row("section", "Data")["expanded"], false.into());
+    let editor = ui.editor("field", "Fabric");
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    assert_eq!(
+        ui.tree.semantic_node(editor).unwrap().label.as_deref(),
+        Some("Fabric")
+    );
+    assert!(matches!(
+        ui.input(editor, "Satin"),
+        InspectorAction::Applied(_)
+    ));
+    assert_eq!(
+        ui.entries.resolve(target(B)).unwrap().get_field("title"),
+        Some("Satin".into())
+    );
+}
+
+#[test]
+fn duplicate_and_invalid_map_renames_keep_the_same_focused_draft() {
+    let mut ui = Harness::new();
+    let editor = ui.editor("map-key", "1");
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    let id = ui
+        .inspector
+        .map_drafts("keys")
+        .find(|draft| draft.original.as_deref() == Some("1"))
+        .unwrap()
+        .id;
+    ui.queue_input(editor, "02");
+    ui.queue_activation("presence");
+    let outcomes = ui.deliver_all();
+    assert!(
+        matches!(outcomes.as_slice(), [InspectorAction::Rejected(issue), InspectorAction::Applied(_)] if issue.code == "map.duplicate_key")
+    );
+    assert_eq!(ui.inspector.map_draft(id).unwrap().text, "02");
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(ui.editor("map-key", "1"), editor);
+    assert_eq!(ui.tree.kind(editor), Some(&NodeKind::Text("02".into())));
+    let outcome = ui.input(editor, "two");
+    assert!(matches!(outcome, InspectorAction::Rejected(issue) if issue.code == "map.key_type"));
+    assert!(matches!(ui.input(editor, "3"), InspectorAction::Applied(_)));
+    assert_eq!(
+        ui.inspector.map_draft(id).unwrap().original.as_deref(),
+        Some("3")
+    );
+    assert_eq!(ui.editor("map-key", "3"), editor);
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(
+        ui.entries.resolve(target(A)).unwrap().get_field("keys"),
+        Some(object([("2", "two".into()), ("3", "one".into())]))
+    );
+
+    let pending = ui.inspector.begin_map_insert("keys").unwrap();
+    assert!(ui.inspector.edit_map_key(pending, "4"));
+    ui.inspector
+        .commit_map_key(
+            pending,
+            Some("four".into()),
+            &mut ReflectedSink(&mut ui.entries),
+        )
+        .unwrap();
+    ui.refresh();
+    assert_eq!(
+        ui.inspector.map_draft(pending).unwrap().original.as_deref(),
+        Some("4")
+    );
+    ui.inspector
+        .remove_map_key(pending, &mut ReflectedSink(&mut ui.entries))
+        .unwrap();
+    ui.refresh();
+    assert!(ui.inspector.map_draft(pending).is_none());
+}
+
+#[test]
+fn map_delete_precedes_queued_rename_and_authored_actions_keep_their_queue_position() {
+    let mut ui = Harness::new();
+    let editor = ui.editor("map-key", "1");
+    ui.queue_activation("delete-one");
+    ui.queue_input(editor, "3");
+    ui.queue_activation("presence");
+    ui.queue_activation("add-sample");
+
+    let outcomes = ui.deliver_all();
+    assert!(matches!(outcomes.as_slice(), [
+        InspectorAction::Applied(delete),
+        InspectorAction::Handled,
+        InspectorAction::Applied(presence),
+        InspectorAction::Applied(add),
+    ] if delete.applied.path == "keys" && presence.applied.path == "maybe" && add.applied.path == "items"));
+    assert_eq!(
+        ui.entries.resolve(target(A)).unwrap().get_field("keys"),
+        Some(object([("2", "two".into())]))
+    );
+}
+
+#[test]
+fn external_list_reorder_invalidates_rejected_indexed_draft() {
+    let mut ui = Harness::new();
+    let before = ui.row("field", "0")["id"].clone();
+    ui.entries.0.get_mut(&target(A)).unwrap().rejects_item = true;
+    let issue = ui
+        .inspector
+        .write_field(
+            "items[0]",
+            None,
+            99_i64.into(),
+            &mut ReflectedSink(&mut ui.entries),
+        )
+        .unwrap_err();
+    assert_eq!(issue.code, "item.locked");
+
+    let entry = ui.entries.0.get_mut(&target(A)).unwrap();
+    entry.rejects_item = false;
+    let reordered = UiValue::List([20_i64.into(), 10_i64.into()].into());
+    assert!(entry.set_field("items", reordered.clone()));
+    ui.refresh();
+
+    assert!(
+        ui.inspector
+            .commit_field_draft("items[0]", None, &mut ReflectedSink(&mut ui.entries))
+            .is_err()
+    );
+    assert_eq!(
+        ui.entries.resolve(target(A)).unwrap().get_field("items"),
+        Some(reordered)
+    );
+    assert_ne!(ui.row("field", "0")["id"], before);
+}
+
+#[test]
+fn closed_pin_masks_both_slots_in_an_existing_fallback() {
+    let mut ui = Harness::new();
+    ui.tree.push_context_fallback(ContextFallback::new([
+        ("document", "foreign-doc".into()),
+        ("target", "foreign-target".into()),
+    ]));
+    ui.inspector.set_pin(InspectorPin::Pinned(A));
+    ui.refresh();
+    let capture = |ui: &Harness| {
+        ui.tree
+            .capture_command_context(ui.mount.root(), SeatId::PRIMARY, Some(ui.parts.filter))
+            .unwrap()
+    };
+    let pinned = capture(&ui);
+    assert_eq!(
+        pinned.slot_typed("target", UiValue::as_str),
+        ContextLookup::Found("1")
+    );
+    assert_eq!(
+        pinned.slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("5")
+    );
+    ui.entries.0.remove(&target(A));
+    ui.inspector.set_selection(DocumentId(9), [B]);
+    ui.refresh();
+    assert!(!pinned.is_valid_in(&ui.tree));
+    assert_eq!(capture(&ui).slot("target"), ContextLookup::Masked);
+    assert_eq!(capture(&ui).slot("document"), ContextLookup::Masked);
+    ui.inspector.set_pin(InspectorPin::FollowSelection);
+    ui.refresh();
+    assert_eq!(
+        capture(&ui).slot_typed("document", UiValue::as_str),
+        ContextLookup::Found("foreign-doc")
+    );
+}
+
+#[test]
+fn rejection_preserves_text_and_atomic_rollback_replays_the_other_target() {
+    let mut ui = Harness::new();
+    ui.entries.0.get_mut(&target(B)).unwrap().rejects_title = true;
+    ui.inspector.set_selection(DOCUMENT, [A, B]);
+    ui.refresh();
+    let editor = ui.editor("field", "Fabric");
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    let result = ui.input(editor, "reserved");
+    assert!(matches!(result, InspectorAction::Rejected(issue) if issue.code == "name.reserved"));
+    assert_eq!(
+        ui.row("field", "Fabric")["error"],
+        "Choose another fabric name".into()
+    );
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(
+        ui.inspector.draft("title", None).unwrap().mode,
+        EditMode::Absolute("reserved".into())
+    );
+    for id in [A, B] {
+        assert_eq!(
+            ui.entries.resolve(target(id)).unwrap().get_field("title"),
+            Some("Cloth".into())
+        );
+    }
+    let entry = ui.entries.0.get_mut(&target(B)).unwrap();
+    entry.rejects_title = false;
+    assert!(entry.set_field("title", "Host update".into()));
+    ui.refresh();
+    let issue = ui
+        .inspector
+        .commit_field_draft("title", None, &mut ReflectedSink(&mut ui.entries))
+        .unwrap_err();
+    assert_eq!(issue.code, "edit.conflict");
+    assert_eq!(
+        ui.entries.resolve(target(B)).unwrap().get_field("title"),
+        Some("Host update".into())
+    );
+    assert!(matches!(
+        ui.input(editor, "retry"),
+        InspectorAction::Applied(_)
+    ));
+}
+
+fn view_field(ui: &Harness, path: &str) -> fret_inspector::FieldView {
+    ui.inspector
+        .view()
+        .sections
+        .into_iter()
+        .flat_map(|section| section.fields)
+        .find(|field| field.meta.path == path)
+        .unwrap()
+}
+
+#[test]
+fn consensus_keeps_null_distinct_and_reports_per_axis_keyframes_and_inheritance() {
+    let mut ui = Harness::new();
+    ui.inspector.set_selection(DOCUMENT, [A, B]);
+    ui.refresh();
+    assert_eq!(
+        view_field(&ui, "maybe").value,
+        Consensus::Same(UiValue::Null)
+    );
+    let b = ui.entries.0.get_mut(&target(B)).unwrap();
+    b.values.insert("maybe", "some".into());
+    b.values.insert("offset", UiValue::Vec2([4.0, 9.0]));
+    b.values.insert("position", UiValue::Vec3([1.0, 2.0, 4.0]));
+    b.values
+        .insert("rotation", UiValue::Vec4([1.0, 2.0, 3.0, 5.0]));
+    b.values.insert(
+        "tint",
+        UiValue::Color(Color::from_linear(2.0, 0.5, 0.25, 0.5)),
+    );
+    ui.refresh();
+    assert_eq!(view_field(&ui, "maybe").value, Consensus::Mixed);
+    for path in ["offset", "position", "rotation", "tint"] {
+        let field = view_field(&ui, path);
+        assert_eq!(field.value, Consensus::Mixed);
+        assert!(matches!(field.channels[0].value, Consensus::Same(_)));
+        assert_eq!(field.channels.last().unwrap().value, Consensus::Mixed);
+    }
+
+    for (keyframe, animated, mark) in [
+        (None, false, KeyframeMark::Unsupported),
+        (Some(None), false, KeyframeMark::Unanimated),
+        (Some(None), true, KeyframeMark::AnimatedUnkeyed),
+        (Some(Some(1.0.into())), true, KeyframeMark::KeyedAtPlayhead),
+    ] {
+        for entry in ui.entries.0.values_mut() {
+            entry.keyframes = keyframe
+                .clone()
+                .map(|key| key.into_iter().map(|value| (0, value)).collect());
+            entry.animated = animated;
+        }
+        ui.refresh();
+        assert_eq!(view_field(&ui, "weight").keyframe, Consensus::Same(mark));
+    }
+    ui.entries.0.get_mut(&target(A)).unwrap().keyframes = Some(BTreeMap::new());
+    ui.refresh();
+    assert_eq!(view_field(&ui, "weight").keyframe, Consensus::Mixed);
+    ui.inspector
+        .toggle_keyframe("weight", &mut ReflectedSink(&mut ui.entries))
+        .unwrap();
+    ui.refresh();
+    assert_eq!(
+        view_field(&ui, "weight").keyframe,
+        Consensus::Same(KeyframeMark::KeyedAtPlayhead)
+    );
+    assert_eq!(
+        view_field(&ui, "weight").override_state,
+        Consensus::Same(OverrideState::Overridden)
+    );
+    let mut history = EditHistory::<DocumentEdit>::default();
+    ui.inspector
+        .revert_override(
+            "weight",
+            &mut history.recording(&mut ReflectedSink(&mut ui.entries)),
+        )
+        .unwrap();
+    ui.refresh();
+    assert_eq!(
+        view_field(&ui, "weight").override_state,
+        Consensus::Same(OverrideState::Inherited)
+    );
+    assert_eq!(
+        view_field(&ui, "weight").value,
+        Consensus::Same(17.0.into())
+    );
+    assert!(
+        history
+            .undo(|edit| ReflectedSink(&mut ui.entries)
+                .apply(edit.reversed())
+                .map(drop))
+            .unwrap()
+    );
+    ui.refresh();
+    assert_eq!(
+        view_field(&ui, "weight").value,
+        Consensus::Same(42.0.into())
+    );
+    ui.entries.0.remove(&target(B));
+    ui.refresh();
+    assert!(
+        matches!(view_field(&ui, "maybe").value, Consensus::Unavailable(reason) if reason.0 == "target.unavailable")
+    );
+}
+
+#[test]
+fn keyframe_history_replays_at_the_captured_frame_after_the_playhead_moves() {
+    let mut ui = Harness::new();
+    let entry = ui.entries.0.get_mut(&target(A)).unwrap();
+    entry.playhead = 10;
+    entry.keyframes.as_mut().unwrap().insert(20, 42.0.into());
+    ui.refresh();
+
+    let mut history = EditHistory::<DocumentEdit>::default();
+    ui.inspector
+        .toggle_keyframe(
+            "weight",
+            &mut history.recording(&mut ReflectedSink(&mut ui.entries)),
+        )
+        .unwrap();
+    let entry = ui.entries.0.get_mut(&target(A)).unwrap();
+    assert_eq!(
+        entry.keyframes,
+        Some(BTreeMap::from([(10, 42.0.into()), (20, 42.0.into())]))
+    );
+    entry.playhead = 20;
+    ui.refresh();
+
+    assert!(
+        history
+            .undo(|edit| ReflectedSink(&mut ui.entries)
+                .apply(edit.reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert_eq!(
+        ui.entries.0[&target(A)].keyframes,
+        Some(BTreeMap::from([(20, 42.0.into())]))
+    );
+    assert!(
+        history
+            .redo(|edit| ReflectedSink(&mut ui.entries).apply(edit.clone()).map(drop))
+            .unwrap()
+    );
+    assert_eq!(
+        ui.entries.0[&target(A)].keyframes,
+        Some(BTreeMap::from([(10, 42.0.into()), (20, 42.0.into())]))
+    );
+
+    // The inspector still shows frame 20 when the playhead moves before dispatch.
+    ui.entries.0.get_mut(&target(A)).unwrap().playhead = 10;
+    ui.inspector
+        .toggle_keyframe("weight", &mut ReflectedSink(&mut ui.entries))
+        .unwrap();
+    assert_eq!(
+        ui.entries.0[&target(A)].keyframes,
+        Some(BTreeMap::from([(10, 42.0.into())]))
+    );
+}
+
+#[test]
+fn option_list_and_canvas_transactions_share_the_same_document_sink() {
+    let mut ui = Harness::new();
+    assert!(matches!(
+        ui.activate("presence"),
+        InspectorAction::Applied(_)
+    ));
+    assert_eq!(
+        view_field(&ui, "maybe").presence,
+        Some(Consensus::Same(true))
+    );
+    assert!(matches!(
+        ui.activate("presence"),
+        InspectorAction::Applied(_)
+    ));
+    assert_eq!(
+        view_field(&ui, "maybe").presence,
+        Some(Consensus::Same(false))
+    );
+    for button in ["add-sample", "move-third", "remove-first"] {
+        assert!(matches!(ui.activate(button), InspectorAction::Applied(_)));
+    }
+    assert_eq!(
+        view_field(&ui, "items").value,
+        Consensus::Same(UiValue::List([0_i64.into(), 20_i64.into()].into()))
+    );
+    let curve_widget = FieldWidget {
+        part: "bezier".into(),
+        kind: FieldWidgetKind::Curve1D,
+    };
+    let gradient_widget = FieldWidget {
+        part: "ramp".into(),
+        kind: FieldWidgetKind::Gradient,
+    };
+    ui.inspector
+        .widgets
+        .register_tag("Curve1D", curve_widget.clone());
+    ui.inspector
+        .widgets
+        .tag_field(SchemaId("Entry".into()), "curve", "Curve1D");
+    ui.inspector
+        .widgets
+        .register_kind(FieldKindId::List, gradient_widget.clone());
+    assert_eq!(view_field(&ui, "curve").widget, Some(curve_widget));
+    assert_eq!(view_field(&ui, "ramp").widget, Some(gradient_widget));
+
+    let mut curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
+    let key = curve.add_key([0.5, 0.2]).unwrap();
+    let mut curve_history = EditHistory::<DocumentEdit>::default();
+    assert!(curve.begin_gesture());
+    assert!(curve.drag_key(key, [0.6, 0.4]));
+    assert!(curve.drag_key(key, [0.7, 0.6]));
+    ui.inspector
+        .commit_curve(
+            "curve",
+            &mut curve,
+            |curve| {
+                UiValue::List(
+                    curve
+                        .keys()
+                        .iter()
+                        .map(|key| UiValue::Vec2(key.position))
+                        .collect(),
+                )
+            },
+            &mut curve_history.recording(&mut ReflectedSink(&mut ui.entries)),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        curve_history
+            .undo(|edit| ReflectedSink(&mut ui.entries)
+                .apply(edit.reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert!(curve_history.undo_entry().is_none());
+    assert_eq!(
+        ui.entries.resolve(target(A)).unwrap().get_field("curve"),
+        Some(UiValue::List([UiValue::Vec2([0.5, 0.2])].into()))
+    );
+
+    let mut gradient = GradientRamp::new(Color::WHITE, Color::TRANSPARENT).unwrap();
+    let mut ramp_history = EditHistory::<DocumentEdit>::default();
+    assert!(gradient.begin_gesture());
+    let stop = gradient.add_stop(0.3).unwrap();
+    assert!(gradient.set_offset(stop, 0.6));
+    assert!(gradient.set_color(stop, Color::from_linear(2.0, 0.5, 0.25, 0.4)));
+    ui.inspector
+        .commit_gradient(
+            "ramp",
+            &mut gradient,
+            |ramp| UiValue::List(ramp.stops().iter().map(|stop| stop.color.into()).collect()),
+            &mut ramp_history.recording(&mut ReflectedSink(&mut ui.entries)),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        ramp_history
+            .undo(|edit| ReflectedSink(&mut ui.entries)
+                .apply(edit.reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert!(ramp_history.undo_entry().is_none());
+    assert_eq!(
+        ui.entries.resolve(target(A)).unwrap().get_field("ramp"),
+        Some(UiValue::List(
+            [Color::WHITE.into(), Color::TRANSPARENT.into()].into()
+        ))
+    );
+}

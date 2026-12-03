@@ -1,7 +1,9 @@
 //! Fine-grained reactive [`DataStore`] (`ADR-0002`).
 
+mod diagnostics;
 mod snapshot;
 
+pub use diagnostics::{BindingSubscriber, InspectedValue, InspectionWriteError, PathInspection};
 pub use snapshot::DataSnapshot;
 
 use crate::{
@@ -621,8 +623,8 @@ impl Default for DataStore {
 impl fmt::Debug for DataStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DataStore")
-            .field("interner", &self.state.interner)
-            .field("values", &self.state.values)
+            .field("id", &self.id)
+            .field("value_revision", &self.value_revision)
             .finish_non_exhaustive()
     }
 }
@@ -810,13 +812,6 @@ impl DataStore {
         self.value_revision
     }
 
-    accessors! {
-        /// Walks up to `limit` live paths in slot order. Secret values are represented by `None`.
-        pub fn inspect_paths(&self, limit: usize) -> impl Iterator<Item = (PathId, &str, Option<&UiValue>)> =
-            self.state.interner.entries().take(limit).map(|(index, id, name)|
-                (id, name, self.state.paths[index].secret.is_none().then_some(&self.state.values[index])));
-    }
-
     /// Updates visibility and invalidates readers of the previous public value.
     #[must_use]
     pub fn set_privacy(&mut self, path: PathId, privacy: PathPrivacy) -> bool {
@@ -841,6 +836,8 @@ impl DataStore {
                     self.value_revision = self.value_revision.wrapping_add(1);
                 }
                 self.state.paths[index].secret = Some(value);
+                let dependents = self.path_dependents(path).collect();
+                self.clear_derived_cache(dependents);
             }
             (PathPrivacy::Public, Some(_)) => {
                 self.touch(path);
@@ -955,9 +952,7 @@ impl DataStore {
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
             self.accepts(path, ValueKind::from(value)) && value_is_finite(value);
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
-            let slot = self.slot(path)?;
-            slot.extern_refs.map(|(contract, _)| contract.kind)
-                .or_else(|| slot.local_kind.map(|local| local.kind))
+            self.slot(path)?.declared_kind()
                 .or_else(|| self.public_value(path).map(ValueKind::from).filter(|kind| *kind != ValueKind::Null))
         };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
@@ -1141,15 +1136,17 @@ impl DataStore {
         }
     }
 
-    pub(crate) fn publish_staged_writes(&mut self, staged: StagedWrites) {
+    pub(crate) fn publish_staged_writes(&mut self, staged: StagedWrites) -> bool {
+        let mut changed = false;
         for (path, value) in staged.0 {
             let index = self
                 .state
                 .interner
                 .index(path)
                 .expect("validated event path");
-            self.publish_source(path, index, value);
+            changed |= self.publish_source(path, index, value);
         }
+        changed
     }
 
     /// Projects a field of a uniquely keyed list row into an interned path. `index` describes
@@ -1441,7 +1438,8 @@ impl DataStore {
     }
     accessors! {
         /// Validates the proposed graph before changing any values, edges, or queued work.
-        /// The last replacement for a path wins. Removing an expression clears its value.
+        /// The last replacement for a path wins. Changed expressions invalidate cached results
+        /// along their dependent paths before evaluation resumes.
         pub fn replace_computed(&mut self, replacements: impl IntoIterator<Item = (PathId, Option<Expr>)>) -> Result<(), StoreError> = {
             self.reap_dropped_mounts();
             self.replace_computed_internal(replacements.into_iter().map(|(path, expr)| {
@@ -1509,6 +1507,11 @@ impl DataStore {
                 }
             }
             if visited != ranks.len() { return Err(StoreError::Cycle); }
+            let changed_paths = changes.iter().filter_map(|(&path, replacement)| {
+                let old = self.slot(path)?.computed.as_ref().map(|computed| &computed.expr);
+                let new = replacement.as_ref().map(|computed| &computed.expr);
+                (old != new).then_some(path)
+            }).collect();
             let topology = (expressions.keys().copied().collect(), dependents);
             let old = mem::replace(&mut self.state.topology, topology);
             if let Some(journal) = &mut self.journal { journal.topology.get_or_insert(old); }
@@ -1531,6 +1534,8 @@ impl DataStore {
                 slot.computed = None;
                 slot.queued = false;
             }
+            // The new graph cannot account for values cached under the old dependencies.
+            self.clear_derived_cache(changed_paths);
             Ok(())
         };
         /// Removes all reverse edges for the node in time proportional to its subscriptions.
@@ -1814,7 +1819,10 @@ impl DataStore {
                 let previous = Some(&state.values[idx]);
                 let value = state.eval(&computed.expr, &mut self.scratch, previous, computed.max_string_bytes);
                 match value {
-                    Ok(value) if value_is_finite(&value) => { self.write(path, value); }
+                    Ok(value) if value_is_finite(&value) => {
+                        self.state.paths[idx].initialized = true;
+                        self.write(path, value);
+                    }
                     Err(_) if validate.is_some_and(|paths| paths.contains(&path)) => {
                         return Err(SandboxLimit::StringBytes.issue(computed.max_string_bytes, computed.span));
                     }
@@ -2271,6 +2279,53 @@ impl DataStore {
         let old = mem::replace(&mut self.state.values[idx], value);
         self.value_changed(path, Some(&old), None);
         true
+    }
+
+    fn path_dependents(&self, path: PathId) -> impl Iterator<Item = PathId> + '_ {
+        self.state
+            .topology
+            .1
+            .get(&path)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(
+                self.state
+                    .channel_readers
+                    .get(&path)
+                    .into_iter()
+                    .flat_map(|channels| channels.values().copied()),
+            )
+            .chain(
+                self.state
+                    .rows
+                    .get(&path)
+                    .into_iter()
+                    .flat_map(|lists| lists.values())
+                    .flat_map(|rows| rows.values())
+                    .flat_map(|row| row.paths.values().copied()),
+            )
+    }
+
+    fn clear_derived_cache(&mut self, mut pending: SmallVec<[PathId; 8]>) {
+        let mut visited = FxHashSet::default();
+        while let Some(path) = pending.pop() {
+            if !visited.insert(path) {
+                continue;
+            }
+            pending.extend(self.path_dependents(path));
+            let Some(index) = self.state.interner.index(path) else {
+                continue;
+            };
+            if self.state.paths[index].computed.is_none() || !self.write(path, Null) {
+                continue;
+            }
+            let slot = &mut self.state.paths[index];
+            if !slot.queued {
+                slot.queued = true;
+                self.state.derived_work.push(Reverse((slot.rank, path)));
+            }
+        }
     }
 
     fn value_changed(&mut self, path: PathId, old: Option<&UiValue>, row_index: Option<usize>) {

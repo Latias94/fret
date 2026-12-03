@@ -1,0 +1,354 @@
+use std::{iter::successors, sync::Arc};
+
+use fret_core::{
+    NodeId, PathId, UiTree,
+    layout::Overflow,
+    semantics::{SemanticsFlags, SemanticsNode},
+};
+use fret_data::{
+    DataStore, UiValue, ValueKind,
+    patch::{CompiledModule, CustomTagSpec, EnvironmentScope, MountOptions, MountedBlueprint},
+    schema::{PartPlacement, PartSpec, PropSpec, PropType},
+};
+use fret_render::Color;
+use smol_str::SmolStr;
+
+use crate::{DevToolsError, DevToolsView};
+
+const PANEL: &str = "devtools_panel";
+const ROW: &str = "devtools_element";
+const ELEMENTS: &str = "elements";
+const ELEMENT_ROWS: &str = "element-rows";
+const CASCADE: &str = "cascade";
+const STORE: &str = "store";
+const EVENTS: &str = "events";
+const PERF: &str = "perf";
+const PERF_PLOT: &str = "perf-plot";
+const ITEM: &str = "item";
+
+const fn one(name: &'static str) -> PartSpec {
+    PartSpec::required(name).with_max_count(1)
+}
+
+const PANEL_PARTS: &[PartSpec] = &[
+    one(ELEMENTS),
+    one(ELEMENT_ROWS).with_placement(PartPlacement::DescendantOf(ELEMENTS)),
+    one(CASCADE),
+    one(STORE),
+    one(EVENTS),
+    one(PERF),
+    one(PERF_PLOT).with_placement(PartPlacement::DescendantOf(PERF)),
+];
+
+pub(crate) const MARGIN_COLOR: &str = "margin-color";
+pub(crate) const BORDER_COLOR: &str = "box-border-color";
+pub(crate) const PADDING_COLOR: &str = "padding-color";
+pub(crate) const CONTENT_COLOR: &str = "content-color";
+pub(crate) const CLIP_COLOR: &str = "clip-color";
+pub(crate) const DIRTY_COLOR: &str = "dirty-color";
+pub(crate) const BATCH_COLOR: &str = "batch-color";
+pub(crate) const CPU_COLOR: &str = "cpu-color";
+pub(crate) const GPU_COLOR: &str = "gpu-color";
+
+const PALETTE: &[PropSpec] = &[
+    PropSpec::new(MARGIN_COLOR, PropType::Color),
+    PropSpec::new(BORDER_COLOR, PropType::Color),
+    PropSpec::new(PADDING_COLOR, PropType::Color),
+    PropSpec::new(CONTENT_COLOR, PropType::Color),
+    PropSpec::new(CLIP_COLOR, PropType::Color),
+    PropSpec::new(DIRTY_COLOR, PropType::Color),
+    PropSpec::new(BATCH_COLOR, PropType::Color),
+    PropSpec::new(CPU_COLOR, PropType::Color),
+    PropSpec::new(GPU_COLOR, PropType::Color),
+];
+
+/// Semantic part bindings for a caller-owned panel and its element rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevToolsParts {
+    pub panel: NodeId,
+    pub elements: NodeId,
+    pub element_rows: NodeId,
+    pub cascade: NodeId,
+    pub store: NodeId,
+    pub events: NodeId,
+    pub perf: NodeId,
+    pub perf_plot: NodeId,
+}
+
+impl DevToolsParts {
+    /// Register these descriptors when compiling a diagnostic skin.
+    pub const TAGS: &'static [CustomTagSpec] = &[
+        CustomTagSpec::new(PANEL, &[])
+            .with_parts(PANEL_PARTS)
+            .with_properties(PALETTE),
+        CustomTagSpec::new(ROW, &[]).with_parts(&[one(ITEM)]),
+    ];
+
+    fn read(tree: &UiTree, mount: &MountedBlueprint) -> Result<Self, DevToolsError> {
+        let panel = controller(mount, PANEL)?;
+        let part = |name| part(tree, mount, panel, name);
+        let parts = Self {
+            panel,
+            elements: part(ELEMENTS)?,
+            element_rows: part(ELEMENT_ROWS)?,
+            cascade: part(CASCADE)?,
+            store: part(STORE)?,
+            events: part(EVENTS)?,
+            perf: part(PERF)?,
+            perf_plot: part(PERF_PLOT)?,
+        };
+        if mount.tag(parts.element_rows) != Some("host_slot")
+            || !tree
+                .style(parts.element_rows)
+                .is_some_and(|style| style.overflow_y == Overflow::Scroll && style.scrolls())
+        {
+            return Err(DevToolsError::ElementsHostSlot);
+        }
+        let panes = DevToolsView::ALL.map(|view| parts.pane(view));
+        if panes.into_iter().any(|pane| {
+            successors(tree.parent(pane), |&node| tree.parent(node))
+                .any(|parent| panes.contains(&parent))
+        }) {
+            return Err(DevToolsError::NestedPane);
+        }
+        Ok(parts)
+    }
+
+    pub fn pane(self, view: DevToolsView) -> NodeId {
+        match view {
+            DevToolsView::Elements => self.elements,
+            DevToolsView::Cascade => self.cascade,
+            DevToolsView::Store => self.store,
+            DevToolsView::Events => self.events,
+            DevToolsView::Perf => self.perf,
+        }
+    }
+}
+
+pub(crate) fn validate_row(tree: &UiTree, mount: &MountedBlueprint) -> Result<(), DevToolsError> {
+    let root = controller(mount, ROW)?;
+    part(tree, mount, root, ITEM).map(drop)
+}
+
+fn controller(mount: &MountedBlueprint, tag: &'static str) -> Result<NodeId, DevToolsError> {
+    unique(
+        mount
+            .live_nodes()
+            .filter(|&node| mount.tag(node) == Some(tag)),
+        tag,
+    )
+}
+
+fn part(
+    tree: &UiTree,
+    mount: &MountedBlueprint,
+    controller: NodeId,
+    name: &'static str,
+) -> Result<NodeId, DevToolsError> {
+    unique(
+        mount.live_nodes().filter(|&node| {
+            mount.part(node) == Some(name)
+                && successors(tree.parent(node), |&parent| tree.parent(parent))
+                    .any(|parent| parent == controller)
+        }),
+        name,
+    )
+}
+
+fn unique(
+    mut nodes: impl Iterator<Item = NodeId>,
+    name: &'static str,
+) -> Result<NodeId, DevToolsError> {
+    let Some(first) = nodes.next() else {
+        return Err(DevToolsError::MissingPart(name));
+    };
+    if nodes.next().is_some() {
+        return Err(DevToolsError::DuplicatePart(name));
+    }
+    Ok(first)
+}
+
+/// Names are selected by the caller. Element rows use a fixed template and logical row height.
+#[derive(Debug, Clone)]
+pub struct DevToolsSkin {
+    pub(crate) module: Arc<CompiledModule>,
+    pub(crate) panel: SmolStr,
+    pub(crate) element_row: SmolStr,
+    pub(crate) row_height: f32,
+    pub(crate) row_capacity: usize,
+}
+
+impl DevToolsSkin {
+    pub fn new(
+        module: Arc<CompiledModule>,
+        panel: impl Into<SmolStr>,
+        element_row: impl Into<SmolStr>,
+        row_height: f32,
+        row_capacity: usize,
+    ) -> Self {
+        Self {
+            module,
+            panel: panel.into(),
+            element_row: element_row.into(),
+            row_height,
+            row_capacity,
+        }
+    }
+}
+
+pub(crate) struct Ports {
+    pub elements: PathId,
+    pub element_query: PathId,
+    pub cascade: PathId,
+    pub store: PathId,
+    pub store_query: PathId,
+    pub store_draft: PathId,
+    pub events: PathId,
+    pub perf: PathId,
+    pub view: PathId,
+}
+
+impl Ports {
+    fn read(mount: &MountedBlueprint, store: &DataStore) -> Result<Self, DevToolsError> {
+        let path = |name, initial| {
+            mount
+                .local_path(mount.root_instance(), name)
+                .filter(|&path| {
+                    store
+                        .inspect_path(path)
+                        .is_some_and(|inspection| inspection.writable)
+                        && store
+                            .public_value(path)
+                            .is_some_and(|value| ValueKind::from(value) == initial)
+                })
+                .ok_or(DevToolsError::InvalidPort(name))
+        };
+        Ok(Self {
+            elements: path("elements", ValueKind::Null)?,
+            element_query: path("element_query", ValueKind::Str)?,
+            cascade: path("cascade", ValueKind::Null)?,
+            store: path("store_model", ValueKind::Null)?,
+            store_query: path("store_query", ValueKind::Str)?,
+            store_draft: path("store_draft", ValueKind::Str)?,
+            events: path("events", ValueKind::Null)?,
+            perf: path("perf", ValueKind::Null)?,
+            view: path("view", ValueKind::Str)?,
+        })
+    }
+
+    pub fn model(&self, view: DevToolsView) -> PathId {
+        match view {
+            DevToolsView::Elements => self.elements,
+            DevToolsView::Cascade => self.cascade,
+            DevToolsView::Store => self.store,
+            DevToolsView::Events => self.events,
+            DevToolsView::Perf => self.perf,
+        }
+    }
+}
+
+pub(crate) struct Panel {
+    pub mount: MountedBlueprint,
+    pub parts: DevToolsParts,
+    pub ports: Ports,
+}
+
+impl Panel {
+    pub fn mount(
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        parent: NodeId,
+        skin: &DevToolsSkin,
+    ) -> Result<Self, DevToolsError> {
+        if tree.kind(parent).is_none() {
+            return Err(fret_core::TreeError::MissingNode.into());
+        }
+        let surface = successors(Some(parent), |&node| tree.parent(node))
+            .find_map(|node| tree.layer_surface(node))
+            .or_else(|| successors(Some(parent), |&node| tree.parent(node)).last())
+            .unwrap_or(parent);
+        let mut mount = skin.module.mount(
+            tree,
+            store,
+            &skin.panel,
+            MountOptions {
+                environment: EnvironmentScope::Shared(surface),
+                ..MountOptions::default()
+            },
+        )?;
+        let result = (|| {
+            let parts = DevToolsParts::read(tree, &mount)?;
+            let ports = Ports::read(&mount, store)?;
+            let root = mount.root();
+            tree.node_mut(root)?
+                .set_semantics(Some(SemanticsNode::default().with(|semantics| {
+                    semantics.flags = SemanticsFlags::DEBUG_OVERLAY;
+                })))?;
+            tree.append_child(parent, root)?;
+            Ok((parts, ports))
+        })();
+        match result {
+            Ok((parts, ports)) => Ok(Self {
+                mount,
+                parts,
+                ports,
+            }),
+            Err(error) => {
+                self::unmount(&mut mount, tree, store);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        unmount(&mut self.mount, tree, store);
+    }
+
+    pub fn set_view(&self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {
+        for pane in DevToolsView::ALL {
+            tree.set_control_hidden(self.parts.pane(pane), pane != view);
+            if pane != view {
+                let _ = store.set(self.ports.model(pane), UiValue::Null);
+            }
+        }
+        let _ = store.set(self.ports.view, view.name().into());
+    }
+
+    pub fn tint(&self, store: &DataStore, property: &str) -> Option<Color> {
+        if self
+            .mount
+            .read_binding(self.parts.panel, property)
+            .is_some_and(|binding| {
+                binding
+                    .dependencies()
+                    .any(|path| store.is_diagnostic_redacted(path))
+            })
+        {
+            return None;
+        }
+        self.mount
+            .active_prop(store, self.parts.panel, property)?
+            .as_color()
+    }
+}
+
+fn unmount(mount: &mut MountedBlueprint, tree: &mut UiTree, store: &mut DataStore) {
+    mount.unmount(tree, store);
+}
+
+pub(crate) fn object<const N: usize>(fields: [(&'static str, UiValue); N]) -> UiValue {
+    UiValue::Object(Arc::new(
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.into(), value))
+            .collect(),
+    ))
+}
+
+pub(crate) fn list(items: impl IntoIterator<Item = UiValue>) -> UiValue {
+    UiValue::List(items.into_iter().collect::<Vec<_>>().into())
+}
+
+pub(crate) fn count(value: impl TryInto<i64>) -> UiValue {
+    UiValue::I64(value.try_into().unwrap_or(i64::MAX))
+}

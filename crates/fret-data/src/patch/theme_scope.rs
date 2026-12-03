@@ -243,17 +243,11 @@ impl CompiledModule {
         namespace: &MountId,
         previous: &FxHashSet<PathId>,
     ) -> Checked<FxHashSet<PathId>> {
-        let mut active: FxHashMap<_, _> = self.base.token_entries().collect();
-        for name in names {
-            active.extend(self.theme(name, Span::default())?.token_entries());
-        }
+        let active = self.active_token_entries(names)?;
         let mut seen = FxHashSet::default();
         for (&name, &entry) in &active {
             let path = self.intern(store, Some(namespace), name, PathOrigin::Token, entry.span)?;
-            let _ = store.set(
-                path,
-                self.token_literal(entry, |name| active.get(name).copied())?,
-            );
+            let _ = store.set(path, self.token_literal(entry, &active)?);
             seen.insert(path);
         }
         for &id in previous.difference(&seen) {
@@ -262,28 +256,43 @@ impl CompiledModule {
         Ok(seen)
     }
 
+    pub(super) fn active_token_entries(
+        &self,
+        names: &[SmolStr],
+    ) -> Parsed<FxHashMap<&str, &Entry>> {
+        let mut active: FxHashMap<_, _> = self.base.token_entries().collect();
+        for name in names {
+            active.extend(self.theme(name, Span::default())?.token_entries());
+        }
+        Ok(active)
+    }
+
+    pub(super) fn token_alias_target<'a>(
+        &self,
+        entry: &Entry,
+        active: &FxHashMap<&'a str, &'a Entry>,
+    ) -> Parsed<Option<(&'a str, &'a Entry)>> {
+        let PropExpr::Token(reference) = &entry.value else {
+            return Ok(None);
+        };
+        let canonical = self.source.canonical_token(entry.span.file_id, reference);
+        active
+            .get_key_value(canonical.as_ref())
+            .or_else(|| active.get_key_value(reference.as_str()))
+            .map(|(&name, &entry)| Some((name, entry)))
+            .ok_or_else(|| invalid(entry.span, format!("unknown theme token `{canonical}`")))
+    }
+
     fn token_literal<'a>(
         &self,
         mut entry: &'a Entry,
-        find: impl Fn(&str) -> Option<&'a Entry>,
+        active: &FxHashMap<&'a str, &'a Entry>,
     ) -> Parsed<UiValue> {
         let mut seen = FxHashSet::default();
-        while let PropExpr::Token(reference) = &entry.value {
-            let canonical = self.source.canonical_token(entry.span.file_id, reference);
-            let (name, next) = if let Some(next) = find(&canonical) {
-                (canonical.as_ref(), next)
-            } else {
-                (
-                    reference.as_str(),
-                    find(reference).ok_or_else(|| {
-                        invalid(entry.span, format!("unknown theme token `{canonical}`"))
-                    })?,
-                )
-            };
-            entry.span.ensure(
-                seen.insert(SmolStr::new(name)),
-                "theme token dependency cycle",
-            )?;
+        while let Some((name, next)) = self.token_alias_target(entry, active)? {
+            entry
+                .span
+                .ensure(seen.insert(name), "theme token dependency cycle")?;
             entry = next;
         }
         entry.need(entry.literal(), "expected a token literal")

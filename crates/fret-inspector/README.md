@@ -1,0 +1,61 @@
+# Fret Inspector
+
+`InspectorController` reads a selection through `InspectorTargets`. The caller refreshes it after a
+selection change, document close, or external write. Author a `.fret` template with your own layout
+and styles. Register `InspectorParts::TAG_SPEC` with the compiler, mount the template, then attach
+its `reflection_inspector` node with `InspectorParts::attach`. Call `publish` after refreshing or
+handling input. Use `DataStore::drain_actions_intercepting` to deliver the panel's `UiAction`s to
+`handle_action` before local edits reach the store. Consume `Handled`, `Applied`, and `Rejected`,
+and return `false` for `InspectorAction::Forward` to keep the regular dispatch path.
+
+## Inspector skin contract
+
+- The controller's template declares the local sources `state query ""` and `state rows #null`.
+- `part=filter` is a text input with `bind:value="{query}"`.
+- `part=sections` contains a keyed loop `for item=row in="{rows}" key=id`.
+- Every row exposes an opaque `id` for action payloads and a `role`. `section` rows expose `label`
+  and `expanded`. `field` and `channel` rows expose `path`, `label`, `depth`, `state`, `value`,
+  `editor`, `read_only`, `reason`, `error_code`, and `error`. `state` distinguishes `same`, `mixed`,
+  and `unavailable`. `value` carries a typed value. `editor` retains raw textual input on rejection.
+- Field rows also expose `kind`, `unit`, `precision`, `step`, `tooltip`, `options`, `widget`,
+  `keyframe`, `override`, `optional`, `present`, `presence_state`, `list_item`, and
+  `read_only_reason`. Use `widget` to select a custom editor and `depth` to style nested fields.
+- A `map-key` row exposes its committed `label`, draft `editor`, and validation error. Give key
+  editors a stable keyed loop and bind them to `row.editor` to retain focus through a rejected or
+  successful rename. Bind typed controls to `row.value` and text inputs to `row.editor`.
+
+Declare and bind the controls your skin uses. Each trigger takes `arg="{row.id}"`.
+
+| Row | Action suffix after `fret.inspector.` |
+| --- | --- |
+| Section | `fold` |
+| Optional field | `optional` |
+| List | `list_add` |
+| List member | `list_remove`, `list_up`, `list_down` |
+| Map | `map_add` |
+| Map key | `map_apply`, `map_cancel`, `map_remove` |
+| Reflected field | `keyframe`, `revert` |
+
+Reattach the parts after a skin remount and keep the same controller so fold preferences and
+rejected drafts survive. Use `SectionFolds::folded` and `SectionFolds::set` to persist the pane's
+fold preferences. `sync_command_context` reserves the pane's `target` and `document` slots. Call
+it on pin changes and immediately when a document closes. Both slots carry decimal strings so the
+entire `u64` handle range fits in a `UiValue`.
+
+## Document edits
+
+An authored edit stages its draft through the live phase and submits one `DocumentEdit` on commit.
+The sink validates the captured targets and expected values and returns the canonical edit in an
+`EditReceipt`. `ReflectedSink` uses `UiReflect::try_set_field` and replays prior writes on rejection.
+Hosts with native document transactions can implement `TransactionSink` with their own atomic
+commit. Wrap a sink with `EditHistory::recording` to retain canonical edits for undo and redo.
+Reverting an override clears the local override so the reflected object exposes its inherited value.
+For structural edits, expose optional absence as `UiValue::Null` and return aggregate list and map
+snapshots from `UiReflect::get_field`. Their setters receive an updated aggregate, which lets undo
+restore the collection in one transaction.
+
+Route asset picker or drag assignments through `InspectorController::assign_asset`. Apply a picker
+result through `apply_color` to submit the authoritative linear color. `commit_curve` and
+`commit_gradient` submit one edit per completed canvas gesture. The host supplies a codec for its
+own reflected curve and ramp representation. The field widget registry maps kinds and custom tags
+to the skin's `widget` port.

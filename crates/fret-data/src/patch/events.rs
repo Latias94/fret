@@ -64,6 +64,8 @@ pub(crate) struct RegisteredEvents {
     handlers: Vec<(u64, Handler)>,
 }
 
+type ActionInterceptor<'a> = dyn FnMut(&UiTree, &DataStore, &UiAction) -> bool + 'a;
+
 impl DataStore {
     pub(super) fn install_events(
         &mut self,
@@ -122,27 +124,62 @@ impl DataStore {
     pub fn resolve_authored_events(
         &mut self,
         tree: &mut UiTree,
-        mut confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
     ) {
+        self.resolve_action_queue_with(tree, confirm, None);
+    }
+
+    /// Drains actions while allowing controllers to claim their edits before local store routing.
+    /// Returning `true` consumes an action. A deferred authored block sees any earlier local
+    /// writes that the controller leaves for the store.
+    pub fn drain_actions_intercepting(
+        &mut self,
+        tree: &mut UiTree,
+        confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        mut intercept: impl FnMut(&UiTree, &Self, &UiAction) -> bool,
+    ) -> Vec<UiAction> {
+        self.resolve_action_queue_with(tree, confirm, Some(&mut intercept))
+    }
+
+    fn resolve_action_queue_with(
+        &mut self,
+        tree: &mut UiTree,
+        mut confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        mut intercept: Option<&mut ActionInterceptor<'_>>,
+    ) -> Vec<UiAction> {
         tree.flush_drag_events();
         self.release_delivered_projections(tree);
         let events = tree.take_authored_events();
-        if events.is_empty() {
-            return;
+        let drain = intercept.is_some();
+        if events.is_empty() && !drain {
+            return Vec::new();
         }
-        self.reap_dropped_mounts();
+        if !events.is_empty() {
+            self.reap_dropped_mounts();
+        }
+        let mut forwarded = Vec::new();
         tree.resolve_action_queue(|tree, actions| {
+            let mut deliver = |store: &mut Self, action, before_event| {
+                if let Some(intercept) = &mut intercept {
+                    if intercept(tree, store, &action) {
+                        return None;
+                    }
+                    store.route_action(tree.id(), action)
+                } else if before_event
+                    && matches!(&action, UiAction::SetPath { path, .. } if store.origin(*path) == Some(PathOrigin::Local))
+                {
+                    store.route_action(tree.id(), action)
+                } else {
+                    Some(action)
+                }
+            };
             let mut ordinary = actions.into_iter();
             let mut output = Vec::with_capacity(ordinary.len());
             let mut consumed = 0;
             for (offset, event) in events {
                 for action in ordinary.by_ref().take(offset.saturating_sub(consumed)) {
                     consumed += 1;
-                    if matches!(&action, UiAction::SetPath { path, .. } if self.origin(*path) == Some(PathOrigin::Local)) {
-                        let _ = self.route_action(tree.id(), action);
-                    } else {
-                        output.push(action);
-                    }
+                    output.extend(deliver(self, action, true));
                 }
                 let key = (tree.id(), event.source);
                 if tree.kind(event.source).is_none() || tree.semantics_id(event.source) != event.entity { continue; }
@@ -152,7 +189,7 @@ impl DataStore {
                         let checkpoint = self.action_interner().checkpoint();
                         if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, block, &event, &mut confirm) {
                             self.publish_staged_writes(prepared.locals);
-                            output.extend(prepared.actions);
+                            output.extend(prepared.actions.into_iter().filter_map(|action| deliver(self, action, false)));
                         } else {
                             self.action_interner_mut().rollback(checkpoint);
                         }
@@ -160,9 +197,13 @@ impl DataStore {
                 }
                 self.events.insert(key, routes);
             }
-            output.extend(ordinary);
+            output.extend(ordinary.filter_map(|action| deliver(self, action, false)));
+            if drain {
+                return std::mem::replace(&mut forwarded, output);
+            }
             output
         });
+        forwarded
     }
 }
 

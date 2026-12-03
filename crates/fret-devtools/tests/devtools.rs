@@ -1,0 +1,721 @@
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use fret_canvas::Painter2D;
+use fret_core::{
+    ChangeSource, CueId, CueTrigger, EditMode, EditPhase, EventKind, HapticKind, InputEvent,
+    InputResponse, NodeId, NodeKind, PathId, PseudoState, SeatId, TransactionId, UiAction, UiCue,
+    UiTree,
+    layout::{LayoutPass, Length, ViewportMetrics},
+    observe::{CoreFrameStats, UiObserver},
+    semantics::SemanticsFlags,
+};
+use fret_data::{
+    ColorScheme, DataStore, PathPrivacy, SurfaceEnvironment, UiValue,
+    expr::CompiledExpr,
+    parse_blueprint,
+    patch::{MountedBlueprint, mount_blueprint},
+    store::InspectedValue,
+};
+use fret_devtools::{
+    ActionKind, BatchTrace, DevTools, DevToolsAction, DevToolsError, DevToolsParts, DevToolsSkin,
+    DevToolsView, EventFilter, EventTrace, FrameTiming, OverlayKind, OverlayToggles, RouteKind,
+    RouteTrace, StageTiming, TimingStage, actions,
+};
+use fret_render::{BatchBreakReason, Color, DrawList, Rect};
+
+const SKIN: &str = include_str!("fixtures/observatory.fret");
+const SUBJECT: &str = r##"
+    tokens { measure 58; alias $measure; }
+    layer defaults { style "#leaf" { width 30; height 20; } }
+    layer details { style ".sample" { width $alias; } }
+    style ".sample:hover" { height 25; }
+    style ".sample:focus-visible" { min-width 18; }
+    style ".sample:active" { opacity 0.6; }
+    style ".sample:disabled" { max-width 72; }
+    computed double "host.count * 2"
+    computed mirrored "host.credential"
+    template Subject {
+        box id=specimens width=100 height=80 clip-children=#true flex-shrink=0 {
+            box id=leaf class=sample margin=2 padding=2 border-width=1 {
+                text id=readout "{double}"
+            }
+        }
+        host_slot id=tools width=260 height=280
+    }
+"##;
+
+fn skin(source: &str) -> DevToolsSkin {
+    let module = parse_blueprint(source)
+        .unwrap()
+        .compile(DevToolsParts::TAGS)
+        .unwrap();
+    DevToolsSkin::new(module, "Observatory", "HierarchyRow", 20.0, 4)
+}
+
+fn viewport() -> ViewportMetrics {
+    ViewportMetrics::new([360.0, 480.0])
+}
+
+struct Scene {
+    tree: UiTree,
+    store: DataStore,
+    subject: MountedBlueprint,
+    leaf: NodeId,
+    tools: DevTools,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let count = store.path("host.count");
+        let credential = store.path("host.credential");
+        assert!(store.set(count, 7.into()));
+        assert!(store.set(credential, "private-credential".into()));
+        let subject = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(SUBJECT).unwrap(),
+            "Subject",
+            None,
+        )
+        .unwrap();
+        let leaf = tree.find_by_key(subject.root(), "leaf").unwrap();
+        let tools = DevTools::new(NonZeroUsize::new(5).unwrap(), NonZeroUsize::new(2).unwrap());
+        Self {
+            tree,
+            store,
+            subject,
+            leaf,
+            tools,
+        }
+    }
+
+    fn open(&mut self) {
+        let parent = self.subject.host_slot("tools").unwrap();
+        self.tools
+            .open(
+                &mut self.tree,
+                &mut self.store,
+                self.subject.root(),
+                parent,
+                &skin(SKIN),
+            )
+            .unwrap();
+        self.sync();
+    }
+
+    fn sync(&mut self) {
+        self.subject.flush(&mut self.tree, &mut self.store).unwrap();
+        self.tools
+            .sync(&mut self.tree, &mut self.store, &mut [&mut self.subject])
+            .unwrap();
+        self.tree.layout(LayoutPass::new(viewport()));
+        self.tools
+            .sync(&mut self.tree, &mut self.store, &mut [&mut self.subject])
+            .unwrap();
+    }
+
+    fn close(&mut self) -> bool {
+        self.tools
+            .close(&mut self.tree, &mut self.store, &mut [&mut self.subject])
+            .unwrap()
+    }
+
+    fn control(&self, key: &str) -> NodeId {
+        self.tree
+            .find_by_key(self.tools.root().unwrap(), key)
+            .unwrap()
+    }
+
+    fn click(&mut self, key: &str) {
+        let node = self.control(key);
+        assert!(
+            self.tree
+                .trigger(node, &EventKind::Click, ChangeSource::Mouse)
+        );
+        let [action] = self.store.drain_actions(&mut self.tree).try_into().unwrap();
+        self.route(&action);
+        if self.tools.is_open() {
+            self.sync();
+        }
+    }
+
+    fn route(&mut self, action: &UiAction) {
+        assert_eq!(
+            self.tools
+                .handle_action(
+                    &mut self.tree,
+                    &mut self.store,
+                    &mut [&mut self.subject],
+                    action
+                )
+                .unwrap(),
+            DevToolsAction::Handled
+        );
+    }
+
+    fn action(&mut self, name: &str, payload: impl Into<UiValue>) {
+        let action = UiAction::Trigger {
+            source: self.tools.parts().unwrap().panel,
+            action: self.store.action_interner_mut().intern(name),
+            payload: Some(payload.into()),
+            surface: self.tree.surface_origin(self.subject.root()),
+            source_kind: ChangeSource::Programmatic,
+            seat: SeatId::PRIMARY,
+            tx: TransactionId(1),
+            point: None,
+            command_context: None,
+        };
+        self.route(&action);
+        self.sync();
+    }
+
+    fn path(&self, name: &str) -> PathId {
+        let suffix = format!(".{name}");
+        self.store
+            .inspect_paths(usize::MAX)
+            .find(|(_, path, _)| path.ends_with(&suffix))
+            .unwrap()
+            .0
+    }
+
+    fn model(&self, name: &str) -> &UiValue {
+        self.store.public_value(self.path(name)).unwrap()
+    }
+}
+
+fn get<'a>(value: &'a UiValue, field: &str) -> &'a UiValue {
+    &value.as_object().unwrap()[field]
+}
+
+#[test]
+fn independent_skin_mounts_replaces_and_switches_all_five_views() {
+    let mut scene = Scene::new();
+    scene.open();
+    let parts = scene.tools.parts().unwrap();
+    assert!(
+        scene
+            .tools
+            .elements()
+            .iter()
+            .any(|row| row.node == scene.leaf)
+    );
+    assert!(scene.tools.element_row_root(scene.leaf).is_some());
+    let row_root = scene.tools.element_row_root(scene.leaf).unwrap();
+    let select = scene.tree.find_by_key(row_root, "inspect").unwrap();
+    assert!(
+        scene
+            .tree
+            .trigger(select, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let [action] = scene
+        .store
+        .drain_actions(&mut scene.tree)
+        .try_into()
+        .unwrap();
+    scene.route(&action);
+    assert_eq!(scene.tools.selected(), Some(scene.leaf));
+
+    for (button, view, model) in [
+        ("show-cascade", DevToolsView::Cascade, "cascade"),
+        ("show-store", DevToolsView::Store, "store_model"),
+        ("show-events", DevToolsView::Events, "events"),
+        ("show-perf", DevToolsView::Perf, "perf"),
+        ("show-elements", DevToolsView::Elements, "elements"),
+    ] {
+        scene.click(button);
+        assert_eq!(scene.tools.view(), Some(view));
+        assert!(scene.model(model).as_object().is_some());
+        for pane in DevToolsView::ALL {
+            assert_eq!(
+                scene
+                    .tree
+                    .semantic_flags(parts.pane(pane))
+                    .contains(SemanticsFlags::HIDDEN),
+                pane != view
+            );
+        }
+    }
+    let original = scene.tools.root().unwrap();
+    let replacement = skin(&SKIN.replace("\"Observatory\"", "\"Survey\""));
+    scene
+        .tools
+        .replace_skin(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            &replacement,
+        )
+        .unwrap();
+    scene.sync();
+    assert!(scene.tree.kind(original).is_none());
+    assert_eq!(
+        scene.tree.kind(scene.control("heading")),
+        Some(&NodeKind::Text("Survey".into()))
+    );
+    assert_eq!(scene.tools.selected(), Some(scene.leaf));
+    assert!(scene.close());
+}
+
+#[derive(Default)]
+struct HostObserver(AtomicUsize);
+
+impl UiObserver for HostObserver {
+    fn on_frame(&self, _: CoreFrameStats) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn observer_and_host_taps_live_only_for_an_open_session() {
+    let mut scene = Scene::new();
+    let draw = DrawList::new();
+    scene.tree.observe_frame(&draw);
+    assert!(scene.tree.observer().is_none());
+    assert!(scene.tools.event_tap().is_none() && scene.tools.perf_tap().is_none());
+    assert_eq!(scene.tools.frame_samples(), 0);
+
+    let host = Arc::<HostObserver>::default();
+    let installed: Arc<dyn UiObserver> = host.clone();
+    scene.tree.set_observer(Some(installed.clone()));
+    scene.open();
+    scene.tree.observe_frame(&draw);
+    assert_eq!(scene.tools.frame_samples(), 1);
+    assert!(scene.tools.frame_counters().unwrap().live_nodes > 0);
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+
+    let mut foreign = UiTree::new();
+    assert!(matches!(
+        scene.tools.close(&mut foreign, &mut scene.store, &mut []),
+        Err(DevToolsError::ForeignOwner)
+    ));
+    scene.tree.observe_frame(&draw);
+    assert_eq!(scene.tools.frame_samples(), 2);
+    assert!(scene.tools.event_tap().is_some() && scene.tools.perf_tap().is_some());
+    assert!(foreign.observer().is_none());
+
+    assert!(scene.close());
+    assert!(!scene.close());
+    assert!(Arc::ptr_eq(scene.tree.observer().unwrap(), &installed));
+    scene.tree.observe_frame(&draw);
+    assert_eq!(scene.tools.frame_samples(), 0);
+    assert_eq!(host.0.load(Ordering::Relaxed), 3);
+    assert!(scene.tools.event_tap().is_none() && scene.tools.perf_tap().is_none());
+
+    scene.open();
+    drop(scene.tools);
+    scene.tree.observe_frame(&draw);
+    assert_eq!(host.0.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn cascade_reports_provenance_and_temporary_pseudo_preview() {
+    let mut scene = Scene::new();
+    scene.open();
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            Some(scene.leaf),
+        )
+        .unwrap();
+    scene.click("force-hover");
+    assert_eq!(
+        scene.tree.style(scene.leaf).unwrap().height,
+        Length::Px(25.0)
+    );
+    scene
+        .tools
+        .force_pseudo(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            PseudoState::HOVERED
+                | PseudoState::FOCUS_VISIBLE
+                | PseudoState::ACTIVE
+                | PseudoState::DISABLED,
+        )
+        .unwrap();
+    let style = scene.tree.style(scene.leaf).unwrap();
+    assert_eq!(style.min_width, Length::Px(18.0));
+    assert_eq!(style.max_width, Length::Px(72.0));
+    assert_eq!(style.opacity, 0.6);
+    assert!(scene.tree.pseudo_state(scene.leaf).is_empty());
+
+    scene.click("show-cascade");
+    let trace = scene.model("cascade");
+    let properties = get(trace, "properties").as_list().unwrap();
+    let width = properties
+        .iter()
+        .find(|property| get(property, "property").as_str() == Some("width"))
+        .unwrap();
+    let [loser, winner] = get(width, "declarations").as_list().unwrap() else {
+        panic!("expected two width rules");
+    };
+    assert_eq!(get(loser, "layer"), &"defaults".into());
+    assert_eq!(get(loser, "winner"), &false.into());
+    assert_eq!(get(winner, "layer"), &"details".into());
+    assert_eq!(get(winner, "selector"), &".sample".into());
+    assert_eq!(get(winner, "winner"), &true.into());
+    assert_eq!(
+        get(winner, "specificity").as_list().unwrap(),
+        &[0.into(), 1.into(), 0.into()]
+    );
+    assert!(get(get(winner, "source"), "length").as_i64().unwrap() > 0);
+    let tokens = get(winner, "tokens").as_list().unwrap();
+    let names: Vec<_> = tokens
+        .iter()
+        .map(|token| {
+            get(token, "name")
+                .as_str()
+                .unwrap()
+                .rsplit('.')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(names, ["$alias", "$measure"]);
+
+    assert!(matches!(
+        scene
+            .tools
+            .close(&mut scene.tree, &mut scene.store, &mut []),
+        Err(DevToolsError::MissingSubjectMount)
+    ));
+    assert!(scene.tools.event_tap().is_some());
+    assert!(scene.close());
+    let style = scene.tree.style(scene.leaf).unwrap();
+    assert_eq!(style.opacity, 1.0);
+    assert_eq!(style.max_width, Length::Auto);
+    assert_eq!(style.height, Length::Px(20.0));
+    assert!(scene.tree.observer().is_none());
+}
+
+#[test]
+fn replacing_a_computed_expression_revokes_its_old_value_in_store_and_dag() {
+    let mut scene = Scene::new();
+    let credential = scene.store.find_path("host.credential").unwrap();
+    let alias = scene.store.path("alias");
+    let downstream = scene.store.path("downstream");
+    scene
+        .store
+        .replace_computed([
+            (alias, Some(CompiledExpr::Direct(credential))),
+            (downstream, Some(CompiledExpr::Direct(alias))),
+        ])
+        .unwrap();
+    scene.open();
+    scene.click("show-store");
+    scene.action(actions::SELECT_PATH, alias.0);
+    let old = UiValue::from("private-credential");
+    assert_eq!(
+        get(get(scene.model("store_model"), "selected"), "value"),
+        &old
+    );
+    scene
+        .store
+        .replace_computed([(alias, Some(CompiledExpr::literal(UiValue::F64(f64::NAN))))])
+        .unwrap();
+    assert!(scene.store.set_privacy(credential, PathPrivacy::Secret));
+    for path in [alias, downstream] {
+        assert_ne!(
+            scene.store.inspect_path(path).unwrap().value,
+            InspectedValue::Public(&old)
+        );
+    }
+    scene.sync();
+    assert_eq!(
+        get(get(scene.model("store_model"), "selected"), "value"),
+        &UiValue::Null
+    );
+    for path in [alias, downstream] {
+        assert_ne!(
+            scene.store.inspect_path(path).unwrap().value,
+            InspectedValue::Public(&old)
+        );
+        scene.action(actions::SELECT_PATH, path.0);
+        assert_eq!(
+            get(get(scene.model("store_model"), "selected"), "value"),
+            &UiValue::Null
+        );
+    }
+}
+
+#[test]
+fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
+    let mut scene = Scene::new();
+    let count = scene.store.find_path("host.count").unwrap();
+    let credential = scene.store.find_path("host.credential").unwrap();
+    let mirror = scene.path("mirrored");
+    let double = scene.path("double");
+    scene.open();
+    scene.click("show-store");
+    scene.action(actions::SELECT_PATH, count.0);
+    let value = get(scene.model("store_model"), "selected");
+    assert!(
+        get(value, "dependents")
+            .as_list()
+            .unwrap()
+            .iter()
+            .any(|edge| get(edge, "id").as_i64() == Some(i64::from(double.0)))
+    );
+    scene.action(actions::APPLY_DRAFT, "wrong type");
+    assert_eq!(
+        get(get(scene.model("store_model"), "issue"), "code"),
+        &"type-mismatch".into()
+    );
+    assert_eq!(scene.store.get(count), Some(&7.into()));
+
+    let draft = scene.path("store_draft");
+    assert!(scene.store.set(draft, "13".into()));
+    scene.click("apply");
+    assert_eq!(scene.store.get(count), Some(&13.into()));
+    scene.action(actions::SELECT_PATH, double.0);
+    let selected = get(scene.model("store_model"), "selected");
+    assert_eq!(
+        get(selected, "value")
+            .as_i64()
+            .or_else(|| get(selected, "value").as_f64().map(|value| value as i64)),
+        Some(26)
+    );
+    let dependencies = get(selected, "dependencies").as_list().unwrap();
+    assert_eq!(get(&dependencies[0], "id"), &count.0.into());
+    assert!(
+        get(selected, "subscribers")
+            .as_list()
+            .unwrap()
+            .iter()
+            .any(|reader| get(reader, "last_invalidation") != &UiValue::Null)
+    );
+
+    scene.action(actions::SELECT_PATH, credential.0);
+    assert_eq!(scene.model("store_draft"), &"private-credential".into());
+    assert!(scene.store.set_privacy(credential, PathPrivacy::Secret));
+    scene.sync();
+    let selected = get(scene.model("store_model"), "selected");
+    assert_eq!(get(selected, "status"), &"redacted".into());
+    assert_eq!(get(selected, "value"), &UiValue::Null);
+    assert_eq!(scene.model("store_draft"), &"".into());
+    scene.action(actions::APPLY_DRAFT, "overwrite attempt");
+    assert_eq!(
+        get(get(scene.model("store_model"), "issue"), "code"),
+        &"redacted".into()
+    );
+    assert_eq!(
+        scene.store.get(credential),
+        Some(&"private-credential".into())
+    );
+    scene.action(actions::SELECT_PATH, mirror.0);
+    assert_eq!(
+        get(get(scene.model("store_model"), "selected"), "value"),
+        &UiValue::Null
+    );
+
+    let surface = scene.tree.surface_origin(scene.subject.root());
+    let tap = scene.tools.event_tap().unwrap();
+    tap.record_input(
+        surface,
+        &InputEvent::TextCommit("private-credential".into()),
+        &InputResponse::default(),
+    );
+    tap.record_route(RouteTrace {
+        surface,
+        target: Some(scene.leaf),
+        seat: SeatId::PRIMARY,
+        kind: RouteKind::Focus,
+        consumed: true,
+    });
+    for (path, transaction) in [(credential, 1), (mirror, 2)] {
+        tap.record_action(
+            &scene.store,
+            &UiAction::SetPath {
+                source: scene.leaf,
+                path,
+                mode: EditMode::Absolute("private-credential".into()),
+                phase: EditPhase::Live,
+                source_kind: ChangeSource::Keyboard,
+                seat: SeatId::PRIMARY,
+                surface,
+                tx: TransactionId(transaction),
+                channel: None,
+            },
+        );
+    }
+    tap.record_cue(
+        surface,
+        &UiCue {
+            source: scene.leaf,
+            trigger: CueTrigger::ValueChange,
+            cue: CueId("private-credential".into()),
+            haptic: HapticKind::Light,
+            source_kind: ChangeSource::Keyboard,
+            seat: SeatId::PRIMARY,
+            screen_pos: [0.0; 2],
+            param: None,
+        },
+    );
+    assert!(tap.records(EventFilter::Edit).all(|entry| matches!(
+        entry.trace,
+        EventTrace::Action {
+            kind: ActionKind::Edit {
+                path: None,
+                phase: EditPhase::Live
+            },
+            ..
+        }
+    )));
+    assert_eq!(tap.records(EventFilter::All).count(), 5);
+    assert!(!format!("{tap:?}").contains("private-credential"));
+
+    scene.click("show-events");
+    assert!(!format!("{:?}", scene.model("events")).contains("private-credential"));
+    scene.click("edits");
+    assert_eq!(
+        get(scene.model("events"), "rows").as_list().unwrap().len(),
+        2
+    );
+    scene.click("pause");
+    let tap = scene.tools.event_tap().unwrap();
+    tap.record_input(
+        surface,
+        &InputEvent::WindowFocus(true),
+        &InputResponse::default(),
+    );
+    assert_eq!(tap.dropped(), 0);
+    scene.click("pause");
+    let tap = scene.tools.event_tap().unwrap();
+    tap.record_input(
+        surface,
+        &InputEvent::WindowFocus(true),
+        &InputResponse::default(),
+    );
+    assert_eq!(tap.dropped(), 1);
+    assert!(scene.close());
+}
+
+#[test]
+fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
+    let mut scene = Scene::new();
+    scene.open();
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            Some(scene.leaf),
+        )
+        .unwrap();
+    scene.tools.set_overlays(OverlayToggles {
+        clips: true,
+        dirty: true,
+        batches: true,
+        ..OverlayToggles::default()
+    });
+    assert!(scene.tools.wants_batch_trace());
+    scene.tools.record_batches([BatchTrace {
+        rect: Rect::new(1.0, 1.0, 10.0, 10.0),
+        instance_start: 0,
+        reason: BatchBreakReason::PipelineKind,
+    }]);
+    for (scheme, high_contrast, tint) in [
+        (ColorScheme::Light, false, "#712453"),
+        (ColorScheme::Dark, false, "#e18bc1"),
+        (ColorScheme::Dark, true, "#ffffff"),
+    ] {
+        let mut environment = SurfaceEnvironment::new(viewport(), 96.0, 1.0);
+        environment.color_scheme = Some(scheme);
+        environment.high_contrast = high_contrast;
+        scene
+            .store
+            .set_surface_environment(&scene.tree, scene.subject.root(), environment);
+        scene.sync();
+        let marks = scene.tools.overlay_descriptors(&scene.tree, &scene.store);
+        assert!(
+            marks.iter().any(
+                |mark| mark.kind == OverlayKind::Content && mark.color == Color::from_hex(tint)
+            )
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|mark| matches!(mark.kind, OverlayKind::Clip { .. }))
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|mark| matches!(mark.kind, OverlayKind::Batch { .. }))
+        );
+    }
+    scene.click("show-perf");
+    assert_eq!(
+        scene.tree.kind(scene.control("timing-status")),
+        Some(&NodeKind::Text("Timing unavailable".into()))
+    );
+    let mut canvas = Painter2D::new();
+    assert_eq!(
+        scene
+            .tools
+            .paint_perf(&scene.tree, &scene.store, &mut canvas),
+        0
+    );
+    let history = scene.tools.perf_tap().unwrap();
+    for frame in 1..=3 {
+        history.record(FrameTiming {
+            frame,
+            stages: [(
+                TimingStage::Render,
+                StageTiming {
+                    cpu: Some(Duration::from_millis(frame)),
+                    gpu: None,
+                },
+            )]
+            .into(),
+        });
+    }
+    for frame in 2..=3 {
+        history.record(FrameTiming {
+            frame,
+            stages: [(
+                TimingStage::Render,
+                StageTiming {
+                    cpu: None,
+                    gpu: Some(Duration::from_millis(4 - frame)),
+                },
+            )]
+            .into(),
+        });
+    }
+    assert_eq!(
+        history
+            .frames()
+            .map(|frame| frame.frame)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    scene.sync();
+    assert_eq!(
+        scene.tree.kind(scene.control("timing-status")),
+        Some(&NodeKind::Text("Timing available".into()))
+    );
+    assert_eq!(
+        scene
+            .tools
+            .paint_perf(&scene.tree, &scene.store, &mut canvas),
+        2
+    );
+    let mut draws = DrawList::new();
+    canvas.emit_draw_list(&mut draws, 0.25);
+    assert!(!draws.commands().is_empty());
+    assert!(scene.close());
+}

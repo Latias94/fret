@@ -28,7 +28,7 @@ pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
 pub use patch::{
     GuardedRowAction, InstanceId, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
 };
-pub use reflect::{FieldKind, FieldMeta, UiReflect, UiSchema};
+pub use reflect::{FieldKind, FieldMeta, FieldRejection, UiReflect, UiSchema};
 pub use sandbox::{
     ActionPermission, BlueprintDraft, NodeAddress, PatchOp, SandboxLimit, SandboxLimits,
     SandboxPolicy, SandboxTags, ValidationIssue, ValidationKind,

@@ -202,6 +202,7 @@ impl StyleRules {
 data_records! {
     [] pub(super) struct Rule {
         pub(super) selector: Arc<Selector>, pub(super) file: u32, pub(super) exported: bool, pub(super) layer: usize,
+        pub(super) selector_text: SmolStr, pub(super) layer_name: Option<SmolStr>,
         pub(super) span: SourceSpan,
         pub(super) properties: Vec<(Node, Option<Effect>)>,
     }
@@ -313,6 +314,43 @@ impl StyleSheet {
 }
 
 impl CompiledModule {
+    pub(super) fn matching_style_rules(
+        &self,
+        tag: &str,
+        file: u32,
+        state: &NodeStyleState,
+        themes: &[SmolStr],
+    ) -> SmallVec<[(usize, &Rule); 8]> {
+        let scoped: SmallVec<[_; 4]> = state.theme.names().collect();
+        let names = themes
+            .iter()
+            .map(SmolStr::as_str)
+            .chain(scoped.into_iter().rev());
+        let sheets = std::iter::once((false, &self.base))
+            .chain(names.filter_map(|name| self.themes.get(name).map(|theme| (true, theme))));
+        let mut rules = SmallVec::new();
+        let mut source_order = 0;
+        for (named, sheet) in sheets {
+            sheet.sheet.matching(
+                tag,
+                state,
+                |rule| rule.visible_in(self, file, named),
+                source_order,
+                &mut rules,
+            );
+            source_order += sheet.sheet.rules.len();
+        }
+        rules.sort_unstable_by_key(|&(index, rule)| {
+            (
+                rule.layer,
+                rule.selector.specificity,
+                rule.selector.uses_caller_class(state),
+                index,
+            )
+        });
+        rules
+    }
+
     pub(super) fn has_visible_selector_attribute(&self, file: u32, tag: &str, name: &str) -> bool {
         self.base
             .sheet
@@ -335,9 +373,10 @@ impl Theme {
         layers: &LayerOrder,
     ) -> Result<()> {
         match node.tag.as_str() {
-            "style" => self.add_rule(source, node, keyframes, custom_tags, usize::MAX),
+            "style" => self.add_rule(source, node, keyframes, custom_tags, (usize::MAX, None)),
             "layer" => {
-                let layer = layers[node.name()?];
+                let name = node.name()?;
+                let layer = (layers[name], Some(name));
                 for child in &node.children {
                     child
                         .span
@@ -356,7 +395,7 @@ impl Theme {
         node: &Node,
         keyframes: &Keyframes,
         custom_tags: &[CustomTagSpec],
-        layer: usize,
+        (layer, layer_name): (usize, Option<&str>),
     ) -> Result<()> {
         let name = node.name()?;
         let selector = Selector::from_text(name)
@@ -389,6 +428,8 @@ impl Theme {
             file: node.span.file_id,
             exported: node.exported,
             layer,
+            selector_text: name.into(),
+            layer_name: layer_name.map(SmolStr::new),
             span: node.span,
             properties,
         });
@@ -816,6 +857,11 @@ fn quad_shorthand_overrides(name: &str, previous: &str) -> bool {
     }
 }
 
+pub(super) fn shorthand_overrides(name: &str, previous: &str) -> bool {
+    quad_shorthand_overrides(name, previous)
+        || name == "gap" && matches!(previous, "row-gap" | "column-gap")
+}
+
 fn overlapping_quad_property(name: &str) -> bool {
     matches!(name, "box-shadow" | "gradient")
         || name.starts_with("shadow-")
@@ -1079,11 +1125,7 @@ fn refresh_node_with_origin(
                 }
             }
         } else {
-            ordinary.retain(|(key, _, _)| {
-                *key != name
-                    && !quad_shorthand_overrides(name, key)
-                    && (name != "gap" || !matches!(*key, "row-gap" | "column-gap"))
-            });
+            ordinary.retain(|(key, _, _)| *key != name && !shorthand_overrides(name, key));
             ordinary.push((name, prop, seed));
         }
     }

@@ -1,0 +1,21 @@
+[package]
+name = "fret-inspector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Skin-agnostic reflection inspector, color editor, and asset picker for Fret."
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-base.workspace = true
+fret-canvas.workspace = true
+fret-core.workspace = true
+fret-data.workspace = true
+fret-render.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true

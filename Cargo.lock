@@ -1202,6 +1202,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-devtools"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str 0.3.7",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fret-dock"
 version = "0.2.0"
 dependencies = [
@@ -1262,6 +1275,19 @@ dependencies = [
  "winsafe",
  "wl-clipboard-rs",
  "x11rb",
+]
+
+[[package]]
+name = "fret-inspector"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str 0.3.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

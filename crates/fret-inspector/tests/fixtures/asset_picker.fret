@@ -1,0 +1,47 @@
+tokens {
+    shelf "#e5eced"
+    highlight "#b7d8ce"
+}
+
+style ".cabinet" { bg $shelf; }
+style ".entry:selected" { bg $highlight; }
+
+action cabinet.choose
+action cabinet.unlink
+
+template ReferenceCabinet {
+    state inventory #null
+
+    box width=420 height=250 gap=12 {
+        asset_picker id=cabinet model="{inventory}" flex-direction=column width=240 {
+            box id=link part=drop-target width=240 height=28 {
+                text id=caption text="{inventory.label}" width=232
+            }
+            combobox id=lookup part=search value="" on-change=cabinet.choose width=240 height=28 {
+                text_input id=phrase part=input width=240 height=28 aria-label="Search inventory"
+                box id=matches part=content flex-direction=column width=240 {
+                    for item=entry in="{inventory.options}" key=id {
+                        text id=suggestion part=option item-key="{entry.id}" text="{entry.name}" \
+                            aria-label="{entry.label}" width=240 height=24
+                    }
+                }
+            }
+            tree_view id=index part=results class=cabinet row-height=24 width=240 height=108 aria-label="Compatible inventory" {
+                scroll_view id=viewport width=240 height=108 scroll-axis=vertical {
+                    host_slot id=cards part=content
+                }
+            }
+            button "Unlink" id=unlink part=clear on-click=cabinet.unlink width=70 height=26 \
+                disabled="{!inventory.can_clear}"
+        }
+        box id=parcel width=80 height=28 aria-label="Dragged asset"
+    }
+}
+
+template InventoryCard {
+    state row_key ""
+    state label ""
+    box id=specimen part=item class=entry width=220 height=24 {
+        text text="{label}" width=210 height=24
+    }
+}

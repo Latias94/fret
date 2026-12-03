@@ -12,12 +12,15 @@ use fret_core::{
     layout::{Direction, Display, Length, SafeEdge},
 };
 use fret_data::{
-    DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey,
+    DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind,
     expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
     parse_blueprint,
     patch::{mount_blueprint, patch_blueprint},
-    store::{BindingExpr, FlushStats, StoreError},
+    store::{
+        BindingExpr, BindingSubscriber, FlushStats, InspectedValue, InspectionWriteError,
+        StoreError,
+    },
 };
 use fret_render::Color;
 
@@ -675,6 +678,24 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
     let sibling = store
         .project_row(list, "meta.id", &ValueKey::I64(2), 1, "name")
         .unwrap();
+    let inspected = store.inspect_path(projected).unwrap();
+    assert_eq!(inspected.dependencies, [list]);
+    assert!(inspected.writable);
+    assert!(
+        store
+            .inspect_path(list)
+            .unwrap()
+            .dependents
+            .contains(&projected)
+    );
+    assert_eq!(
+        store.edit_inspected_path(projected, "first".into()),
+        Ok(false)
+    );
+    assert_eq!(
+        store.edit_inspected_path(stable_key, UiValue::Null),
+        Err(InspectionWriteError::ReadOnly)
+    );
     let [name, other] = ["first", "second"]
         .map(|text| tree.spawn(NodeKind::Text(text.into()), NodeStyle::default()));
     store.replace_bindings(&tree, name, [("value".into(), projected, None)]);
@@ -714,6 +735,11 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
     assert_eq!(tree.kind(name), Some(&NodeKind::Text("edited".into())));
     assert!(store.set(list, UiValue::List([row(2, "second")].into())));
     assert!(!store.set(projected, "not a replacement row".into()));
+    assert!(store.set_privacy(list, PathPrivacy::Secret));
+    assert_eq!(
+        store.inspect_path(sibling).unwrap().value,
+        InspectedValue::Redacted
+    );
 }
 
 #[test]
@@ -1010,7 +1036,8 @@ fn nested_value_changes_preserve_float_bits_and_reject_non_finite_computed_resul
         .replace_computed([(output, Some(CompiledExpr::literal(nested(f32::NAN))))])
         .unwrap();
     assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
-    assert_eq!(store.revision(output), Some(2));
+    assert_eq!(store.get(output), Some(&UiValue::Null));
+    assert_eq!(store.revision(output), Some(3));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 }
 
@@ -1039,6 +1066,173 @@ fn secret_writes_advance_revisions_without_exposing_or_refreshing_the_value() {
             .find(|(id, _, _)| *id == path.id()),
         Some((path.id(), "secret", None))
     );
+}
+
+#[test]
+fn inspection_distinguishes_null_and_lists_subscribers_across_trees() {
+    let mut store = DataStore::new();
+    let [empty, source, derived] = ["empty", "source", "derived"].map(|name| store.path(name));
+    assert_eq!(
+        store.inspect_path(empty).unwrap().value,
+        InspectedValue::Uninitialized
+    );
+    assert_eq!(store.edit_inspected_path(empty, UiValue::Null), Ok(false));
+    assert_eq!(
+        store.inspect_path(empty).unwrap().value,
+        InspectedValue::Public(&UiValue::Null)
+    );
+    store
+        .replace_computed([(derived, Some(CompiledExpr::Direct(source)))])
+        .unwrap();
+    let mut trees = [UiTree::new(), UiTree::new()];
+    assert_eq!(
+        store.inspect_path(derived).unwrap().value,
+        InspectedValue::Uninitialized
+    );
+    store.flush(&mut trees[0]);
+    assert_eq!(store.edit_inspected_path(source, 12_i64.into()), Ok(true));
+    assert_eq!(store.edit_inspected_path(source, 12_i64.into()), Ok(false));
+    assert_eq!(
+        store.inspect_path(derived).unwrap().value,
+        InspectedValue::Public(&UiValue::Null)
+    );
+    let expected = trees.each_mut().map(|tree| {
+        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        store.replace_bindings(tree, node, [("value".into(), derived, None)]);
+        store.flush(tree);
+        BindingSubscriber {
+            tree: tree.id(),
+            node,
+            property: "value",
+        }
+    });
+    let source_info = store.inspect_path(source).unwrap();
+    assert_eq!(source_info.dependents, [derived]);
+    assert!(source_info.writable);
+    let info = store.inspect_path(derived).unwrap();
+    assert_eq!(info.name, Some("derived"));
+    assert_eq!(info.kind, Some(ValueKind::I64));
+    assert_eq!(info.value, InspectedValue::Public(&UiValue::I64(12)));
+    assert_eq!(info.dependencies, [source]);
+    assert!(!info.writable);
+    assert_eq!(info.subscribers.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|reader| info.subscribers.contains(reader))
+    );
+    assert_eq!(
+        store.edit_inspected_path(derived, 13_i64.into()),
+        Err(InspectionWriteError::ReadOnly)
+    );
+}
+
+#[test]
+fn inspection_writes_use_live_extern_contracts() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let blueprint = parse_blueprint(
+        r#"
+        extern count i64
+        extern locked bool read-only=#true
+        template Main { text "{count} {locked}"; }
+        "#,
+    )
+    .unwrap();
+    let _mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let count = store.find_path("count").unwrap();
+    let locked = store.find_path("locked").unwrap();
+    let info = store.inspect_path(count).unwrap();
+    assert_eq!(info.kind, Some(ValueKind::I64));
+    assert!(info.writable);
+    assert_eq!(
+        store.edit_inspected_path(count, true.into()),
+        Err(InspectionWriteError::TypeMismatch {
+            expected: ValueKind::I64,
+            actual: ValueKind::Bool,
+        })
+    );
+    assert_eq!(
+        store.edit_inspected_path(count, UiValue::F64(f64::NAN)),
+        Err(InspectionWriteError::NonFinite)
+    );
+    assert_eq!(
+        store.inspect_path(count).unwrap().value,
+        InspectedValue::Uninitialized
+    );
+    assert_eq!(store.edit_inspected_path(count, 7_i64.into()), Ok(true));
+    assert_eq!(
+        store.edit_inspected_path(locked, true.into()),
+        Err(InspectionWriteError::ReadOnly)
+    );
+}
+
+#[test]
+fn inspection_redacts_vector_aliases_and_transitive_computed_paths_before_flush() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let initial = store.path("initial");
+    assert!(store.set(initial, UiValue::Vec3([1.0, 2.0, 3.0])));
+    let blueprint = parse_blueprint(
+        r#"
+        state position: vec3 = "{initial}"
+        template Main { text_input id=editor bind:value="{position.y}"; }
+        "#,
+    )
+    .unwrap();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let node = tree.find_by_key(mount.root(), "editor").unwrap();
+    let channel = mount.write_binding(node, "value").unwrap().path;
+    let (base, _) = store.vector_projection(channel).unwrap();
+    let [alias, downstream] = ["alias", "downstream"].map(|name| store.path(name));
+    store
+        .replace_computed([
+            (alias, Some(CompiledExpr::Direct(channel))),
+            (downstream, Some(CompiledExpr::Direct(alias))),
+        ])
+        .unwrap();
+    assert_eq!(store.edit_inspected_path(channel, 8_i64.into()), Ok(true));
+    store.flush(&mut tree);
+    assert_eq!(store.get(base), Some(&UiValue::Vec3([1.0, 8.0, 3.0])));
+    let info = store.inspect_path(channel).unwrap();
+    assert_eq!(info.name, None);
+    assert_eq!(info.dependencies, [base]);
+    assert_eq!(info.dependents, [alias]);
+    assert_eq!(info.value, InspectedValue::Public(&UiValue::F64(8.0)));
+    assert_eq!(store.inspect_path(base).unwrap().dependents, [channel]);
+    assert_eq!(store.get(downstream), Some(&UiValue::F64(8.0)));
+
+    assert!(store.set_privacy(base, PathPrivacy::Secret));
+    for path in [base, channel, alias, downstream] {
+        let info = store.inspect_path(path).unwrap();
+        assert!(store.is_diagnostic_redacted(path));
+        assert_eq!(info.value, InspectedValue::Redacted);
+        assert_eq!(info.revision, None);
+        assert!(!info.writable);
+        assert_eq!(
+            store.edit_inspected_path(path, 9_i64.into()),
+            Err(InspectionWriteError::Redacted)
+        );
+    }
+    assert_eq!(
+        store
+            .inspect_paths(usize::MAX)
+            .find(|(path, _, _)| *path == downstream),
+        Some((downstream, "downstream", None))
+    );
+
+    store
+        .replace_computed([(
+            downstream,
+            Some(CompiledExpr::literal(UiValue::F64(f64::NAN))),
+        )])
+        .unwrap();
+    store.flush(&mut tree);
+    assert_eq!(
+        store.inspect_path(downstream).unwrap().value,
+        InspectedValue::Public(&UiValue::Null)
+    );
+    assert!(store.is_diagnostic_redacted(PathId(u32::MAX)));
 }
 
 #[test]

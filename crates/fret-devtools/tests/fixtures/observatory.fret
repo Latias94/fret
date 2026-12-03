@@ -1,0 +1,77 @@
+tokens {
+    outline "#7b3769"
+    cpu "#745b25"
+    gpu "#38734c"
+}
+theme night color-scheme=dark {
+    outline "#e18bc1"
+    cpu "#eabe65"
+    gpu "#83d697"
+}
+theme day color-scheme=light { outline "#712453"; }
+theme contrast high-contrast=#true { outline "#ffffff"; }
+
+template Observatory {
+    state view "elements"
+    state elements #null type=any
+    state element_query ""
+    state cascade #null type=any
+    state store_model #null type=any
+    state store_query ""
+    state store_draft ""
+    state events #null type=any
+    state perf #null type=any
+
+    devtools_panel width=250 height=260 content-color=$outline clip-color=$outline dirty-color=$outline batch-color=$outline cpu-color=$cpu gpu-color=$gpu {
+        text id=heading "Observatory"
+        box height=20 flex-direction=row {
+            button "Tree" id=show-elements on-click=fret.devtools.view arg=elements
+            button "Rules" id=show-cascade on-click=fret.devtools.view arg=cascade
+            button "Store" id=show-store on-click=fret.devtools.view arg=store
+            button "Events" id=show-events on-click=fret.devtools.view arg=events
+            button "Perf" id=show-perf on-click=fret.devtools.view arg=perf
+        }
+        box part=elements {
+            text_input id=search-nodes bind:value="{element_query}" commit=change aria-label="Find nodes" height=20
+            button "Toggle hover" id=force-hover on-click=fret.devtools.toggle-pseudo arg=hover
+            host_slot id=visible-rows part=element-rows scroll-axis=vertical width=220 height=60
+        }
+        box part=cascade {
+            for item=property in="{cascade.properties}" key=property {
+                text "{property.property}"
+            }
+        }
+        box part=store {
+            text_input id=search-paths bind:value="{store_query}" commit=change aria-label="Find paths" height=20
+            for item=path in="{store_model.rows}" key=id {
+                button "{path.name}" on-click=fret.devtools.select-path arg="{path.id}"
+            }
+            text_input id=draft bind:value="{store_draft}" commit=change aria-label="Proposed value" height=20
+            button "Apply" id=apply on-click=fret.devtools.apply-draft
+        }
+        box part=events {
+            button "Pause or resume" id=pause on-click=fret.devtools.pause-events
+            button "Only edits" id=edits on-click=fret.devtools.filter-events arg=edit
+            for item=event in="{events.rows}" key=id { text "{event.kind}"; }
+        }
+        box part=perf {
+            text id=timing-status "{perf.available ? 'Timing available' : 'Timing unavailable'}"
+            box part=perf-plot width=180 height=72
+        }
+    }
+}
+
+template HierarchyRow {
+    state label ""
+    state depth 0
+    state branch #false
+    state expanded #false
+    state selected #false
+
+    devtools_element height=20 {
+        box part=item height=20 flex-direction=row {
+            button "{expanded ? '-' : '+'}" id=fold disabled="{!branch}" on-click=fret.devtools.toggle-branch
+            button "{label}" id=inspect on-click=fret.devtools.select-element
+        }
+    }
+}
