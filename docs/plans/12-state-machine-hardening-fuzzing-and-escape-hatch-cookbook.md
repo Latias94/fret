@@ -1,7 +1,7 @@
 # Plan 12: Retained State-Machine Hardening, Stateful Oracle Fuzzing & Custom Control Cookbook
 
 - **Priority**: P1, before 1.0. Builds on Plan 10 and can run alongside Plan 11.
-- **Status**: Ready ([execution index](README.md#active-sub-tracks))
+- **Status**: Done ([execution index](README.md#active-sub-tracks))
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0017](../adr/0017-retained-sync-invariants-lifecycle-primitives-and-stateful-verification.md)
 - **Crates & Paths**: `crates/fret-core`, `crates/fret-data`, `crates/fret-base`, `crates/fret-devtools`, `crates/fret-canvas`, `crates/fret-a11y`, `crates/fret-host`, `crates/fret-wgpu`, `kits/fret-table`, `kits/fret-grid`, `kits/fret-test`, `fuzz/`, `docs/custom-controls-cookbook.md`
 

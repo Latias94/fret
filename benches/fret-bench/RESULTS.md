@@ -85,3 +85,39 @@ Binary sizes cover these benchmark executables and their selected backends. Fret
 - gpui B5 · Simulated 960/992 by 768 resize through the GPUI window callback; 500 nested Flex/Grid nodes and mock-metric wrapped text. CPU layout and scene construction.
 - gpui B6 · skipped. GPUI has no declarative reactive diamond DAG with an equality cutoff.
 - gpui B7 · One fill property edit and GPUI root replacement, rebuilding 500 children through CPU layout and scene construction. Runtime baseline with no source parser or view state reconciliation.
+
+## Companion CPU vs GPU baseline (`examples/settings-starter`)
+
+Measured at commit `5fd4164` on macOS 27.2.1 (arm64, Apple M4, Metal 4), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, copied outside the Fret checkout with `[patch.crates-io]` pointing at local `0.2.0` workspace crates.
+
+- **Authored & bundled assets**: `ui/settings.fret` = `997 B`, `ui/preview.json` = `36 B`, bundled `ttf-noto-sans` (4 faces: Regular/Bold/Italic/BoldItalic) = `828,828 B`.
+- **Release binaries (stripped)**:
+  - Default WGPU build (`cargo build --release`, features: `fret-host/bundled-fonts,hot-reload`): **`15,983,880 B`** (15.24 MiB)
+  - CPU presentation build (`cargo build --release --no-default-features --features backend-cpu`): **`16,153,288 B`** (15.40 MiB)
+  - **Dependency caveat**: Native `fret-host` unconditionally links `fret-wgpu` / `wgpu` in both builds; enabling `backend-cpu` adds `fret-cpu` + `softbuffer` (`+169,408 B` stripped) rather than stripping GPU dependencies.
+- **Offscreen first-frame presentation (`420x260`, scale `1.0`, same `ui/settings.fret` + `ui/preview.json` + bundled Noto Sans, 3-run median via `/usr/bin/time -l` with release `fret preview --check`)**:
+
+| Backend | Adapter | Cold 1st run wall s | Warm median wall s (3 runs) | Median Max RSS MiB | Median Peak Footprint MiB | Retired instructions (median) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `fret-cpu` (`--backend cpu`) | CPU software | 0.01 | 0.00 (< 10 ms) | 16.2 (`16,990,208 B`) | 5.0 (`5,259,744 B`) | 86,113,090 |
+| `fret-wgpu` (`--backend gpu`) | Apple M4 (Metal 4) | 0.78 | 0.03 (30 ms) | 30.9 (`32,391,168 B`) | 113.5 (`119,046,768 B`) | 252,260,373 |
+
+Note: Headless macOS test host has no attached display, so latency and RSS measure offscreen first-frame presentation through `fret preview --check` rather than windowed Aqua startup.
+
+## Fret AI-loop A/B baseline
+
+Measured at commit `5fd4164` using pinned model tier `sol` across the three CI-pinned standalone fixtures from `skills/fret-authoring/SKILL.md` (`hud.fret`, `inspector.fret`, `settings.fret`), all pre-verified with `fret check --builtin --deny-warnings` and `fret preview --builtin --check --backend cpu` before editing. Both arms were scored by the exact same post-edit `fret check --builtin --deny-warnings`, `fret preview --builtin --check --backend cpu --format json`, and target source/preview assertions.
+
+- **Arm A (`raw`)**: Direct text edit of the `.fret` file with no access to `fret` CLI or `SKILL.md`.
+- **Arm B (`loop`)**: Transactional `SKILL.md` + `fret docs` -> `fret patch --sandbox` -> `fret patch --commit` -> `fret check --deny-warnings` -> `fret preview --check` loop (`0` raw text edits across all three tasks).
+
+| Task | Arm | Pass | Tool calls (exec / edit) | Turns | Cumulative input tokens | Output tokens | Reasoning tokens | Wall s |
+| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Game HUD (`hud.fret`) | `raw` | Pass | 3 (3 / 0) | 4 | 81,618 | 2,318 | 1,702 | 46.45 |
+| Game HUD (`hud.fret`) | `loop` | Pass | 34 (34 / 0) | 21 | 596,604 | 7,157 | 2,321 | 137.16 |
+| Studio Inspector (`inspector.fret`) | `raw` | Pass | 2 (2 / 0) | 3 | 60,122 | 1,543 | 876 | 33.02 |
+| Studio Inspector (`inspector.fret`) | `loop` | Pass | 26 (26 / 0) | 18 | 529,892 | 7,804 | 2,536 | 140.63 |
+| App Settings (`settings.fret`) | `raw` | Pass | 4 (3 / 1) | 5 | 99,364 | 1,121 | 511 | 29.11 |
+| App Settings (`settings.fret`) | `loop` | Pass | 17 (17 / 0) | 19 | 585,355 | 10,714 | 4,070 | 186.09 |
+
+**Summary**: On simple targeted state/property edits to already-valid small fixtures, both arms achieved 3/3 (100%) pass rate; raw editing was 3–6x faster with 5–9x lower token overhead, while the full `docs -> PatchOp -> preview` CLI loop performed zero manual text edits and verified layout/semantics against live preview before publishing. In an earlier unprimed run where fixtures contained unfamiliar `extern` grammar errors, raw editing failed 0/3 silently whereas `fret check` immediately detected and fixed the schema error.

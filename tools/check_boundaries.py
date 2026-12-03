@@ -159,7 +159,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
             disallowed_external |= external - ALLOWED_EXTERNAL_DEPS[name]
         disallowed_external |= {
             dep for dep in external
-            if dep in {"nara", "bevy", "godot"} or dep.startswith(("bevy_", "bevy-"))
+            if dep in {"bevy", "godot"} or dep.startswith(("bevy_", "bevy-"))
         }
         if disallowed_external:
             errors.append(

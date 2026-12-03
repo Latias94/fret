@@ -1,7 +1,7 @@
 # Plan 11: `.fret` DX, Anti-Muscle-Memory Grammar Polish, `fret-lsp`, Open `fret add`, AI-Native Loop & Sharp Positioning
 
 - **Priority**: P1, before 1.0. Builds on the shared runtime from Plan 10.
-- **Status**: In Progress ([execution index](README.md#active-sub-tracks))
+- **Status**: Done ([execution index](README.md#active-sub-tracks))
 - **Owning ADRs**: [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0013](../adr/0013-modular-layering-skin-agnostic-contracts-and-portable-core.md), [ADR-0016](../adr/0016-cross-boundary-tooling-ai-loop-and-open-registries.md)
 - **Crates & Paths**: `crates/fret-data`, `kits/fret-bindgen`, `kits/fret-tooling` (new), `kits/fret-cli`, `kits/fret-lsp` (new), `registries/`, `editors/`, `skills/fret-authoring/SKILL.md`, `docs/ai/AGENTS-snippet.md`, `benches/fret-bench`, `README.md`, `docs/why-fret.md`, `docs/fret-language-spec.md`, `tools/check_boundaries.py`
 
