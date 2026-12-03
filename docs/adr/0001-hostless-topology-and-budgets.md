@@ -14,7 +14,7 @@ Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI fra
 1. **Unidirectional hostless layering**:
    - Every workspace crate declares its responsibility and allowed internal dependency edges in `tools/check_boundaries.py`.
    - Hostless crates (render ABI, retained UI core, data/templates, headless behaviors/controllers, and specialized hostless subsystems) never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine.
-   - The `wgpu` renderer (`fret-wgpu`) depends only on `fret-render`, `wgpu`, small atlas/buffer helpers, and optional vector-layer features; it never creates windows or owns an event loop. Built-in WGSL shaders in `crates/fret-wgpu` stay hard-capped at `<= 5` `.wgsl` files.
+   - The `wgpu` renderer (`fret-wgpu`) depends only on `fret-render`, `wgpu`, small atlas/buffer helpers, and optional vector-layer features; it never creates windows or owns an event loop. Built-in WGSL shaders in `crates/fret-wgpu` are governed by an explicit allowlisted manifest, lazy per-primitive pipeline compilation, and zero permutation explosion ([ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)).
    - Accessibility projection (`fret-a11y`) depends only on `fret-core`, `fret-render`, and `accesskit`, keeping native OS adapters strictly in the host application or optional desktop shell (`fret-host`).
 2. **Engine-independent workspace.** Engines integrate through `UiReflect`, `DataStore`, `UiAction`, `DrawList`, and caller-owned `wgpu::RenderPass`es. The workspace remains independent of engine SDKs.
 3. **Memory safety & authoring model**:
@@ -25,7 +25,7 @@ Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI fra
    - The caller owns the clock. It ticks motion once per `UiTree` per frame with a finite, non-negative step `dt`. Multiple presenting roots on one tree share that tick. Independent trees have independent clocks. Shortcut deadlines use caller-supplied monotonic epochs. Identical input and time sequences produce identical logical state and actions. [Tree and surface ownership](../contracts.md#tree-and-surface-ownership)
    - Native integrations such as OS system-font discovery are explicit opt-in contracts; hostless and GPU crates compile cleanly for native desktop, embedded 3D engines, and WebAssembly (`wasm32-unknown-unknown` + WebGPU).
 5. **Single coherent model.** One authoring model feeds the retained scene graph and one shared `DrawList` ABI serves `fret-wgpu` and `fret-cpu`. Diagnostics use `FrameStats` and `UiSnapshot`. Live UI edits reload assets without recompiling Rust.
-6. **Automated enforcement**: `tools/check_boundaries.py` mechanically verifies registered crate boundaries, forbidden external/UI-proc-macro dependencies, hostless isolation, and the `<= 5` WGSL cap.
+6. **Automated enforcement**: `tools/check_boundaries.py` mechanically verifies registered crate boundaries, forbidden external/UI-proc-macro dependencies, hostless isolation, and the explicit built-in WGSL manifest.
 
 ## Consequences
 

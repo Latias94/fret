@@ -54,9 +54,9 @@ class BoundaryReportTests(unittest.TestCase):
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 self.assertEqual(check_boundaries.main(), 1)
         statuses = dict(
-            line.split()
+            (line.split()[0], line.split()[-1])
             for line in stdout.getvalue().splitlines()
-            if line.endswith(("[OK]", "[FAILED]"))
+            if line.endswith(("[OK]", "[FAILED]")) and not line.strip().startswith("WGSL manifest")
         )
         self.assertEqual(
             statuses,
@@ -68,3 +68,16 @@ class BoundaryReportTests(unittest.TestCase):
         )
         self.assertIn("disallowed internal dependencies ['fret-base']", stderr.getvalue())
         self.assertIn("forbidden external dependencies ['winit']", stderr.getvalue())
+
+    def test_unregistered_wgsl_file_is_rejected(self):
+        with patch.object(
+            check_boundaries,
+            "BUILTIN_WGSL_MANIFEST",
+            check_boundaries.BUILTIN_WGSL_MANIFEST - {"src/shaders/glyph.wgsl"},
+        ):
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(check_boundaries.main(), 1)
+        self.assertIn("WGSL manifest", stdout.getvalue())
+        self.assertIn("[FAILED]", stdout.getvalue())
+        self.assertIn("unregistered .wgsl files ['src/shaders/glyph.wgsl']", stderr.getvalue())

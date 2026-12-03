@@ -6,7 +6,7 @@ This document defines visual design, interaction states, and composition for the
 
 ## 1. Zero-Overhead Visual & Ergonomic Primitives (120 FPS Single-Pass Budget)
 
-Fret delivers modern SaaS and pro-editor aesthetics inside its existing `<= 5` `.wgsl` single-pass GPU pipeline with zero extra nodes or draw-call bloat:
+Fret delivers modern SaaS and pro-editor aesthetics inside its lean, manifest-governed single-pass GPU pipeline with zero extra nodes or draw-call bloat:
 
 1. **Single-Instance `SdfQuad` Polish (`W9`, expanded in `W1b`)**. One `SdfQuad` renders solid or multi-stop gradient fills, solid or dashed borders, outer focus rings, and up to eight outer and inset shadows. Use `padding-box` for a disjoint solid border and a sharp inset shadow for a one-logical-pixel bevel.
 2. **Vector Icons via `GlyphAtlas` (`W9`)**: `NodeKind::Icon` rasterizes Lucide-compatible 24×24 SVG stroke/fill paths into existing `GlyphAtlas` alpha pages — **0 new `.wgsl` shaders, 0 extra draw calls** (batched directly inside `GlyphRun`), full `color` tinting, and crisp HiDPI rendering.

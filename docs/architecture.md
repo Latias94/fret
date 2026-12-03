@@ -77,7 +77,7 @@ and the `fret` CLI. [Skin contract ADR](adr/0013-modular-layering-skin-agnostic-
 keeps its own `UiPassState`. Prepare draw data and any required layer prepasses, then record it
 into the caller's `wgpu::RenderPass`. `RenderSlot` invokes caller draws in paint order in the
 root pass. Phantom // Rift records its Reverse-Z arena between HUD layers. The GPU pipeline
-uses per-instance clipping and at most five built-in `.wgsl` files.
+uses per-instance clipping and a compact, explicitly allowlisted set of built-in `.wgsl` shaders with lazy pipeline compilation.
 [Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md) |
 [Phantom pass recording](../crates/fret-host/examples/phantom_hud/gpu.rs)
 

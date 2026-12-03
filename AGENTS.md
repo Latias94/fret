@@ -13,7 +13,7 @@ Start with the [architecture and documentation map](docs/architecture.md). Read 
 2. **Pure renderer boundary**: `fret-wgpu` depends ONLY on `fret-render` and `wgpu` (plus small atlas/buffer helpers and optional `vello_gpu` behind `--features vello`). It never creates windows or owns an event loop; callers supply `wgpu::Device`, `wgpu::Queue`, and `wgpu::RenderPass`.
 3. **Data-first, zero generic explosion**: Keep retained UI state in compact SoA arenas (`slotmap`) + interned `PathId(u32)` bindings + static-DAG `CompiledExpr` + serializable `UiAction` queues. Never introduce closure-heavy generic builder trees, `Entity<V>` dual models, `unsafe` code (`unsafe_code = "forbid"`), or binary hot-patching (`Subsecond`).
 4. **Headless controls** use `fret_base::CONTROL_TAGS` as the canonical catalog and `BaseRuntime` as the shared attachment runtime. Use the built-in `scroll_view` for native scrolling. Keep themes and styled components in external `.fret` assets.
-5. **Modular crate layering & shader discipline**: Obey all unidirectional dependency boundaries, zero-proc-macro core rules, and built-in WGSL caps enforced mechanically by `tools/check_boundaries.py`. There is NO fixed crate count cap or arbitrary per-crate line-count ceiling — create focused new workspace crates whenever a subsystem justifies clean isolation, and register their dependency boundaries in `tools/check_boundaries.py`.
+5. **Modular crate layering & shader discipline**: Obey all unidirectional dependency boundaries, zero-proc-macro core rules, and explicit built-in WGSL manifest checks enforced mechanically by `tools/check_boundaries.py`. Following Goodhart's Law (ADR-0004 / ADR-0013), there are NO arbitrary numeric count caps on crates, controls, or `.wgsl` files — create focused new workspace crates or register universal renderer shader modules when responsibility and measurable cost justify them, and register every boundary/manifest entry in `tools/check_boundaries.py`.
 6. **Hostless accessibility**: `fret-a11y` depends only on `fret-core`, `fret-render`, and `accesskit`. The application owns the native adapter and chooses which surface to project.
 
 ## Hard Anti-Pattern Prohibitions
@@ -22,7 +22,7 @@ Never introduce any of the following regressions:
 
 1. **No whole-window cloning or per-phase validation scans**: Mutate SoA arenas in place. Never clone unchanged subtrees on partial updates or run full-tree inventory/ancestry proof walks during layout, input, or paint.
 2. **No speculative GPU chunk caches before profiling**: Upload compact POD instance streams into a single grow-only `wgpu` storage buffer. Never build persistent GPU geometry allocators or chunk-reassembly caches without a frozen benchmark proving upload bandwidth is the bottleneck.
-3. **No shader permutation explosion.** Limit `crates/fret-wgpu` to **five `.wgsl` files** across the entire crate. Use caller-registered `MaterialId` pipelines or the optional `vello_gpu` offscreen seam for custom visual effects.
+3. **No shader permutation explosion.** Keep built-in shaders in `crates/fret-wgpu` strictly static, allowlisted in `tools/check_boundaries.py`, lazily compiled on optional paths, sharing `@group(0)` ABI, and limited to universal renderer primitives (ADR-0004). Use caller-registered `MaterialId` pipelines or the optional `vello_gpu` offscreen seam for stylized or domain-specific visual effects.
 4. **No dual generations or telemetry mega-crates.** Keep one authoring model and one shared `DrawList` ABI for `fret-wgpu` and optional `fret-cpu`, with zero legacy `Compat` fallbacks. Keep frame metrics in `FrameStats` and the lightweight `UiSnapshot` observer hook.
 5. **No re-implementing upstream layout/shaping or breaking batching**: Delegate layout to `taffy` and line-breaking/bidi/shaping directly to `parley::Layout::break_all_lines`. Clip ordinary quads/glyphs via per-instance shader `clip_rect` — never emit per-label hardware `set_scissor_rect` or per-label paint bindings.
 
@@ -33,7 +33,7 @@ Never introduce any of the following regressions:
 | `fret-render` | none | Pure backend-neutral render ABI |
 | `fret-core` | `fret-render` | Hostless retained UI tree, layout, text, input, semantics |
 | `fret-data` | `fret-core`, `fret-render` | `.fret` parser/compiler, reactive store, themes, i18n, reflection |
-| `fret-wgpu` | `fret-render` | Pure `wgpu` renderer (hard cap ≤ 5 built-in `.wgsl`) |
+| `fret-wgpu` | `fret-render` | Pure `wgpu` renderer (explicit built-in `.wgsl` manifest, zero permutation explosion) |
 | `fret-cpu` | `fret-render` | Software rendering into caller-owned buffers |
 | `fret-base` | `fret-core`, `fret-data`, `fret-render` | Shared headless controls and virtualization |
 | `fret-dock` | none | Docking graph and presentation protocol |

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Enforce Fret crate layering, hostless dependency boundaries, and WGSL shader cap.
+"""Enforce Fret crate layering, hostless dependency boundaries, and the built-in WGSL manifest.
 
-New workspace crates are welcome whenever a subsystem justifies clean isolation:
-register each new crate's allowed internal dependencies and forbidden external
-dependencies below so hostless layering stays strictly unidirectional.
+Following Goodhart's Law (ADR-0004 / ADR-0013), Fret enforces explicit responsibility boundaries
+and allowlisted manifests rather than arbitrary numeric count caps on crates, controls, or shaders.
+New workspace crates or universal renderer shader modules are welcome whenever responsibility and
+measurable cost justify them — register their edges or manifest entries below.
 """
 
 from __future__ import annotations
@@ -103,7 +104,15 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }
 
-MAX_WGSL_FILES = 5
+# Explicit allowlisted built-in WGSL manifest for crates/fret-wgpu (ADR-0004).
+# Every entry must be a static, universal renderer primitive with zero permutation explosion.
+BUILTIN_WGSL_MANIFEST: set[str] = {
+    "src/shaders/external_texture.wgsl",
+    "src/shaders/glyph.wgsl",
+    "src/shaders/sdf_quad.wgsl",
+    "src/shaders/sprite.wgsl",
+    "src/shaders/vello_resolve.wgsl",
+}
 
 
 def read_manifest(path: Path) -> dict:
@@ -187,12 +196,25 @@ def main() -> int:
     check_workspace("kits/Cargo.toml", KIT_DEPS, errors)
     check_workspace("fuzz/Cargo.toml", {"fret-fuzz": {"fret-core", "fret-data", "fret-test"}}, errors)
 
-    # Enforce built-in WGSL file cap in fret-wgpu
-    wgsl_files = list((ROOT / "crates" / "fret-wgpu").rglob("*.wgsl"))
-    print(f"  {'WGSL shaders':16s}  {len(wgsl_files):2d} / {MAX_WGSL_FILES} files")
-    if len(wgsl_files) > MAX_WGSL_FILES:
+    # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0004)
+    wgpu_root = ROOT / "crates" / "fret-wgpu"
+    actual_wgsl = {
+        path.relative_to(wgpu_root).as_posix()
+        for path in wgpu_root.rglob("*.wgsl")
+    }
+    unregistered_wgsl = sorted(actual_wgsl - BUILTIN_WGSL_MANIFEST)
+    missing_wgsl = sorted(BUILTIN_WGSL_MANIFEST - actual_wgsl)
+    wgsl_status = "OK" if not unregistered_wgsl and not missing_wgsl else "FAILED"
+    print(f"  {'WGSL manifest':16s}  {len(actual_wgsl):2d} files [{wgsl_status}]")
+    if unregistered_wgsl:
         errors.append(
-            f"fret-wgpu has {len(wgsl_files)} .wgsl files (cap is {MAX_WGSL_FILES})"
+            f"fret-wgpu has unregistered .wgsl files {unregistered_wgsl}; "
+            "register universal primitives in BUILTIN_WGSL_MANIFEST and ADR-0004, "
+            "or use CustomMaterial / RenderSlot for stylized effects"
+        )
+    if missing_wgsl:
+        errors.append(
+            f"BUILTIN_WGSL_MANIFEST lists missing .wgsl files {missing_wgsl}"
         )
 
     if errors:

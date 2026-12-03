@@ -6,7 +6,7 @@ dependencies, and delivery status.
 
 Every roadmap item MUST preserve Fret's non-negotiable core invariants ([`AGENTS.md`](../AGENTS.md), [`docs/architecture.md`](./architecture.md), [`docs/contracts.md`](./contracts.md)) and aligns with the living capability & layer-boundary matrix in [`docs/ui-semantics-matrix.md`](./ui-semantics-matrix.md):
 - **Engine-First, Asset-Driven, Hostless Forever**: Unidirectional hostless crate layering (the UI kernel, `fret-base`, and the workbench crates are independent of graphics, windowing, and game engine SDKs). There is no artificial crate-count cap or per-crate LOC ceiling — split out focused new crates freely whenever a subsystem justifies clean isolation and register its boundaries in `tools/check_boundaries.py`.
-- **Safe & Compact**: `unsafe_code = "forbid"`, zero core proc-macros, `<= 5` built-in `.wgsl` files, zero legacy compatibility shims (pre-1.0), and compact SoA arenas (`authored_tree_heap <= 8.35 MB`).
+- **Safe & Compact**: `unsafe_code = "forbid"`, zero core proc-macros, explicit allowlisted built-in `.wgsl` manifest (zero permutation explosion), zero legacy compatibility shims (pre-1.0), and compact SoA arenas (`authored_tree_heap <= 8.35 MB`).
 - **Anti-HTML/CSS Firewall**: Single-node selectors only, zero CSS cascade or combinator creep, and styled themes/kits live in external `.fret` assets or modular companion crates.
 
 Status legend: `[DONE]` | `[IN PROGRESS]` | `[NEXT]` | `[PLANNED]` | `[EXPLORATORY]`
@@ -131,7 +131,7 @@ Addressing the real-world "last 10%" runtime gaps highlighted by Unity UI Toolki
 
 ## Track 4 — Expressive Graphics, Materials & Motion
 
-Expanding visual expressiveness while strictly keeping core built-in shaders `<= 5` `.wgsl` files:
+Expanding visual expressiveness while preserving zero shader permutation explosion and our allowlisted universal-primitive `.wgsl` manifest:
 
 - **`[PLANNED]` Native `.wesl` Custom Material Authoring**
   - Support modular `.wesl` shader composition (`import`, `@if`) for caller-registered `MaterialId` pipelines (outer glow, soft masking, stylized borders, frosted glass, scanlines, health-bar trails) with smooth animation interpolation of custom `material-param.*` uniforms.

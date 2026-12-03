@@ -53,7 +53,7 @@ flowchart TD
 ## Shared Non-Negotiable Invariants (Every Plan)
 
 1. **Hostless layering**: Hostless crates never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine; every new workspace crate registers its allowed/forbidden dependency edges in `tools/check_boundaries.py`.
-2. **Shader & safety discipline**: Strictly `<= 5` built-in `.wgsl` files in `crates/fret-wgpu`, `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
+2. **Shader & safety discipline**: Every built-in `.wgsl` file in `crates/fret-wgpu` is registered in `BUILTIN_WGSL_MANIFEST` (`tools/check_boundaries.py`, ADR-0004: zero permutation explosion, lazy optional pipelines, universal primitives only), `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
 3. **Binary, memory & steady-frame budgets**: `size_of::<DrawCmd>() <= 64`, `size_of::<NodeKind>() <= 48`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `authored_tree_heap <= 8.35 MB` pre-layout / `<= 8.60 MB` post-layout, warmed `B1` (`0` allocs, `<= 2` draws), warmed `B3` (`0` allocs).
 4. **Deterministic clocks & WASM readiness**: Zero `Instant::now()`, `SystemTime::now()`, or `std::fs` in hostless or GPU crates; all hostless + `fret-wgpu` crates compile for `wasm32-unknown-unknown`.
 5. **Mandatory verification before committing locally on `main`**:

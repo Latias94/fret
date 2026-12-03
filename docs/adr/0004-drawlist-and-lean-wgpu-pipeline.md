@@ -25,13 +25,20 @@ Game engines and 3D tools need a compact, predictable `wgpu` UI renderer support
 - **Color emoji atlas**: `GlyphAtlas` allocates color pages as **`Rgba8UnormSrgb`**.
 - **Per-texture `ExternalTextureDesc`**: Every external texture describes its own `{ view, transfer, alpha, sampler, owner }`. Updating a texture view, sampler, or lease with matching alpha and transfer uploads zero instances; each recorded pass pins sampled leases through GPU completion.
 
-### 3. Built-In Pipelines (Hard Cap: <= 5 WGSL Files) & Batchable `CustomMaterial`
-All built-in rendering fits inside five `.wgsl` files (four primary pipelines sharing the quad prelude, plus an optional Vello resolve shader; blur, color filters, and layer compositing reuse entry points in the external texture shader):
-1. **`SdfQuad`**: Analytical rounded rect, border- or padding-box fill, outline ring, multi-stop linear/radial/conic gradients, and ordered outer and sharp inset shadows. Axis-aligned screen draw and clip bounds share the same pixel snapping.
-2. **`Sprite`**: Single-instance UV remapping supporting `TextureFit::{Fill, Contain, Cover}`, 9-slice axis stretch/tile modes, optional center omission, and radial cooldown sweep fills, matching CPU picking (`map_sprite_local_to_uv`) identically.
-3. **`Glyph`**: `R8Unorm` masks and `Rgba8UnormSrgb` color emoji in a shared page-budgeted LRU atlas. Shadow, stroke outline, and fill passes reuse positioned glyph ranges; derivative-gated clamped RGSS keeps oblique 3D text sharp without default atlas mipmaps; desktop hosts opt into calibrated monochrome gamma/contrast while headless renderers default to neutral coverage.
-4. **`ExternalTexture`**: Zero-copy external viewports, screen/offscreen separable linear Gaussian `BackdropBlur` (with optional saturation), and isolated-layer compositing / `ColorMatrix` filters.
-5. **`CustomMaterial` ABI**: Fret reserves `@group(0)` (`FretGlobals`, `fret_instances`, `fret_clips`); custom materials own `@group(1..=3)` and can swap bind groups with zero instance uploads. `QUAD_SHADER_PRELUDE` defines the stable `FretMaterialInstance` ABI.
+### 3. Built-In Pipelines (Explicit Manifest & Anti-Goodhart Discipline) & Batchable `CustomMaterial`
+Following **Goodhart's Law** ("when a measure becomes a target, it ceases to be a good measure"), `fret-wgpu` governs built-in shaders by real GPU cost and architectural responsibility rather than an arbitrary `.wgsl` file-count ceiling (which encourages cramming unrelated pipeline entry points into existing files to dodge a counter while doing nothing to curb real GPU cost). Every built-in shader obeys four auditable invariants:
+- **Zero combinatorial permutation matrices & lazy pipeline compilation**: Built-in shaders are static, branch-minimal WGSL modules with zero runtime string-templating or combinatorial `#ifdef` variant explosions; optional or specialized pipelines (such as `vello_resolve` or future universal vector-mesh passes) compile lazily on first use per `PassTargetKey` so unused paths pay zero cold-start compilation cost.
+- **Single `@group(0)` ABI & grow-only stream**: Built-in UI shaders share the canonical `@group(0)` (`FretGlobals`, `fret_instances`, `fret_clips`) and analytical shader-level clipping (`fret_clip_coverage`), preserving `BoundsTree` batching and single-stream uploads.
+- **Universal-primitive-only admission**: Only cross-vertical, renderer-fundamental primitives live in `crates/fret-wgpu`. Stylized, thematic, or domain-specific visual effects (scanlines, glitch, custom particles, bespoke node-graph glow) stay outside `fret-wgpu` via `CustomMaterial` or `RenderSlot`.
+- **Explicit allowlisted shader manifest**: `tools/check_boundaries.py` enforces an exact allowlisted `BUILTIN_WGSL_MANIFEST` in `crates/fret-wgpu` so adding a new built-in `.wgsl` module requires an explicit ADR-0004 entry and review.
+
+Registered built-in WGSL modules:
+1. **`SdfQuad` (`sdf_quad.wgsl`)**: Analytical rounded rect, border- or padding-box fill, outline ring, multi-stop linear/radial/conic gradients, and ordered outer and sharp inset shadows. Axis-aligned screen draw and clip bounds share the same pixel snapping.
+2. **`Sprite` (`sprite.wgsl`)**: Single-instance UV remapping supporting `TextureFit::{Fill, Contain, Cover}`, 9-slice axis stretch/tile modes, optional center omission, and radial cooldown sweep fills, matching CPU picking (`map_sprite_local_to_uv`) identically.
+3. **`Glyph` (`glyph.wgsl`)**: `R8Unorm` masks and `Rgba8UnormSrgb` color emoji in a shared page-budgeted LRU atlas. Shadow, stroke outline, and fill passes reuse positioned glyph ranges; derivative-gated clamped RGSS keeps oblique 3D text sharp without default atlas mipmaps; desktop hosts opt into calibrated monochrome gamma/contrast while headless renderers default to neutral coverage.
+4. **`ExternalTexture` (`external_texture.wgsl`)**: Zero-copy external viewports, screen/offscreen separable linear Gaussian `BackdropBlur` (with optional saturation), and isolated-layer compositing / `ColorMatrix` filters.
+5. **`VelloResolve` (`vello_resolve.wgsl`)**: Optional `vello_gpu` target format conversion and mipmap downsample reduction.
+6. **`CustomMaterial` ABI**: Fret reserves `@group(0)` (`FretGlobals`, `fret_instances`, `fret_clips`); custom materials own `@group(1..=3)` and can swap bind groups with zero instance uploads. `QUAD_SHADER_PRELUDE` defines the stable `FretMaterialInstance` ABI.
 
 ### 4. Batching, Clipping, Planar Projection, `RenderSlot` & Isolated Layers
 - **Shader-level clipping**: Rounded boxes and `<= 8` half-plane convex polygons retain inverse clip space in the dedicated `112 B` clip buffer with analytical fragment derivatives.
@@ -50,6 +57,6 @@ Because `fret-render::DrawList` is strictly backend-neutral, `fret-cpu` serves a
 
 ## Consequences
 
-- `fret-wgpu` serves multi-window docking, MSAA 3D engines, HDR swapchains, 2.5D/3D interleaving, and custom vector canvases within five built-in WGSL files.
+- `fret-wgpu` serves multi-window docking, MSAA 3D engines, HDR swapchains, 2.5D/3D interleaving, and custom vector canvases through a compact, explicitly allowlisted set of static built-in WGSL modules with lazy pipeline compilation and zero permutation explosion.
 - `fret-cpu` unlocks low-RAM GPU-free desktop utilities, universal Canvas2D WASM fallback when WebGPU is unavailable, and deterministic headless CI rendering without duplicating UI core state or mutating the `DrawList` ABI.
 - Warmed steady-state rendering targets zero heap allocations and minimal draw-call batches.

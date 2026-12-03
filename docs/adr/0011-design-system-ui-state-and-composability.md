@@ -36,7 +36,7 @@ To let `fret-ui-app` and `fret-ui-studio` coexist cleanly inside one `UiTree`, o
 
 ### 3. Declarative Accessibility Wiring & Zero-Overhead Visual Primitives
 - **Declarative A11y linking**: Support `labelled-by="#id"`, `described-by="#id"`, `aria-label="..."`, `aria-invalid="{...}"`, and `role="..."` in `.fret` (resolving `#id` within mount/template scope) so compound templates wire accessibility relations without host Rust glue.
-- **Single-pass visual primitives** (strictly within `<= 5` built-in `.wgsl` files):
+- **Single-pass visual primitives** (inside Fret's lean allowlisted built-in WGSL pipelines):
   - **`NodeStyle::hit_slop`**: Decouples visual line thickness (`1px` divider, `6px` scrollbar) from comfortable hit targets without affecting Taffy layout or rendering.
   - **Single-instance `SdfQuad`**: Border- and padding-box fills, focus rings, solid/dashed borders, up to 8 linear/radial/conic gradient stops, and up to 8 ordered outer or sharp inset shadows in one pass.
   - **Lightweight vector `NodeKind::Icon`**: 24×24 SVG paths rasterized into existing `GlyphAtlas` alpha pages and batched into `DrawCmd::GlyphRun`.

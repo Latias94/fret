@@ -4,7 +4,7 @@ This specification catalogs Fret's core UI semantics, runtime infrastructure cap
 
 Every capability MUST obey Fret's core architecture invariants ([`AGENTS.md`](../AGENTS.md), [`docs/architecture.md`](./architecture.md), [`docs/contracts.md`](./contracts.md)):
 - **Unidirectional hostless core**: Core UI, layout, text, data, and headless behavioral SDK crates never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or game engines. Boundaries are enforced mechanically by `tools/check_boundaries.py`.
-- **Safe & lean**: `unsafe_code = "forbid"`, zero core proc-macros, strictly `<= 5` built-in `.wgsl` files, compact SoA arenas, and zero-alloc steady-state frames.
+- **Safe & lean**: `unsafe_code = "forbid"`, zero core proc-macros, manifest-governed built-in `.wgsl` modules (zero permutation explosion), compact SoA arenas, and zero-alloc steady-state frames.
 - **Anti-HTML/CSS Firewall**: Single-node O(1) selectors only (no ancestor/descendant/sibling combinators or synthetic pseudo-elements).
 
 Legend:
