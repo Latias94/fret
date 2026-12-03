@@ -46,6 +46,11 @@ UI frameworks degrade in latency and maintainability when they wrap upstream lay
 - Use bit 63 for synthetic projection and `Role::TextRun` IDs (`<= 255` chars per run for `u8` word starts). Project the active modal branch while open and gate published focus on OS window activation.
 - `fret-a11y` emits incremental `accesskit::TreeUpdate` patches, validates `ActionRequest`s against presented scope and capabilities, and hands `SemanticActionRequest`s to host controllers.
 
+### 5. Font Discovery Strategy & Text Scope Boundary
+- **UI typography scope (not an IDE/DTP kernel)**: Fret targets game HUDs, 3D/GPU studio workbenches, forms, multi-line inputs, and bounded inline rich text (`RichText`). Rope-backed multi-million-line code editors, full syntax-highlighting IDE buffers, and print/PDF publishing engines remain outside core scope.
+- **Single native font stack (`parley` + `fontique`)**: System font discovery is gated behind the optional `system-fonts` Cargo feature (default ON in `fret-host`, optional in hostless embedding) and delegates directly to `parley`/`fontique` native platform providers (CoreText on macOS, DirectWrite on Windows, Fontconfig on Linux, system XML on Android) so layout, shaping, variable fonts, and script fallback share one font index without duplicating font databases in memory.
+- **Zero-system-dependency deployment path**: `TextLayoutCache::register_font_blob` / `register_font_bytes` (plus optional `bundled-fonts` and bundled OFL UI fonts in `@fret-ui/app` & `@fret-ui/studio`) is a first-class deterministic path for `wasm32`, game asset paks, and minimal Linux containers lacking `libfontconfig`.
+
 ## Consequences
 
 - `fret-core` remains hostless while delivering responsive safe-area/RTL layout, native Parley typography and IME, and incremental multi-surface AccessKit projection.
