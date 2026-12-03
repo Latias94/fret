@@ -9,6 +9,7 @@ mod projector;
 mod registry;
 mod runtime;
 mod spec;
+mod surface;
 mod virtual_axis;
 mod write;
 
@@ -33,8 +34,9 @@ pub use spec::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality, PartId,
     PartPlacement, PortKind, ProjectionSpec,
 };
+pub use surface::UiSurfaceRuntime;
 pub use virtual_axis::{
-    BandInsert, ScrollAlign, ScrollAnchor, ScrollFrame, SegmentTree, SizeModel, StickyHeader,
-    VirtualAxis, VirtualAxisError, VirtualPlan,
+    BandInsert, NodePool, PoolChange, ScrollAlign, ScrollAnchor, ScrollFrame, SegmentTree,
+    SizeModel, StickyHeader, VirtualAxis, VirtualAxisError, VirtualPlan,
 };
 pub use write::{DraftPhase, EditKey, WriteIssue, WriteOutcome, WriteRejection};

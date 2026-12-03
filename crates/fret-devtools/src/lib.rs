@@ -16,7 +16,10 @@ use std::{
 };
 
 use fret_canvas::{Painter2D, Stroke};
-use fret_core::{NodeId, PseudoState, SurfaceOrigin, TreeError, TreeId, UiAction, UiTree};
+use fret_core::{
+    InputEvent, KeyCode, NodeId, PointerButton, PointerId, PseudoState, SurfaceOrigin, TreeError,
+    TreeId, UiAction, UiTree,
+};
 use fret_data::{
     BlueprintError, DataStore, GuardedRowAction, UiValue, VirtualRowPoolError,
     patch::MountedBlueprint, store::StoreId,
@@ -41,6 +44,7 @@ use views::StoreView;
 
 /// Built-in neutral action names for authored controls in the diagnostic skin.
 pub mod actions {
+    pub const PICK: &str = "fret.devtools.pick";
     pub const VIEW: &str = "fret.devtools.view";
     pub const SELECT_ELEMENT: &str = "fret.devtools.select-element";
     pub const TOGGLE_BRANCH: &str = "fret.devtools.toggle-branch";
@@ -139,6 +143,7 @@ pub enum DevToolsError {
 /// discarding an open controller. The tree owns the observer and skin mounts until close.
 pub struct DevTools {
     session: Option<Session>,
+    picked_pointers: Vec<(SurfaceOrigin, StoreId, PointerId)>,
     event_capacity: NonZeroUsize,
     timing_capacity: NonZeroUsize,
 }
@@ -164,6 +169,7 @@ impl DevTools {
     pub fn new(event_capacity: NonZeroUsize, timing_capacity: NonZeroUsize) -> Self {
         Self {
             session: None,
+            picked_pointers: Vec::new(),
             event_capacity,
             timing_capacity,
         }
@@ -209,6 +215,7 @@ impl DevTools {
             store_view: StoreView::default(),
             view: DevToolsView::Elements,
             selected: None,
+            picking: false,
             forced: None,
         });
         Ok(())
@@ -233,6 +240,7 @@ impl DevTools {
         session.rows.unmount(tree, store)?;
         session.panel.unmount(tree, store);
         panel.set_view(tree, store, session.view);
+        tree.set_control_hidden(panel.mount.root(), session.picking);
         session.panel = panel;
         session.rows = rows;
         session.store_view = StoreView::default();
@@ -274,6 +282,92 @@ impl DevTools {
 
     pub fn parts(&self) -> Option<DevToolsParts> {
         Some(self.session.as_ref()?.panel.parts)
+    }
+
+    pub fn is_picking(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.picking)
+    }
+
+    /// Arms element inspection and hides the panel until a pick or cancellation.
+    pub fn set_picking(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        picking: bool,
+    ) -> Result<(), DevToolsError> {
+        let session = self.session.as_mut().ok_or(DevToolsError::Closed)?;
+        session.check_owner(tree, store)?;
+        session.set_picking(tree, picking);
+        Ok(())
+    }
+
+    /// Intercepts pick input before normal dispatch. A picked press consumes its matching release.
+    pub fn pick_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        surface: NodeId,
+        event: &InputEvent,
+    ) -> Result<bool, DevToolsError> {
+        let origin = tree.surface_origin(surface);
+        if let InputEvent::PointerDown {
+            id,
+            button: PointerButton::Primary,
+            ..
+        }
+        | InputEvent::PointerUp {
+            id,
+            button: PointerButton::Primary,
+            ..
+        }
+        | InputEvent::PointerCancel { id } = *event
+            && let Some(index) = self
+                .picked_pointers
+                .iter()
+                .position(|&pick| pick == (origin, store.id(), id))
+        {
+            self.picked_pointers.swap_remove(index);
+            if !matches!(event, InputEvent::PointerDown { .. }) {
+                return Ok(true);
+            }
+        }
+        let Some(session) = &mut self.session else {
+            return Ok(false);
+        };
+        session.check_owner(tree, store)?;
+        if session.surface != surface {
+            return Ok(false);
+        }
+        Ok(match *event {
+            InputEvent::PointerDown {
+                id,
+                button: PointerButton::Primary,
+                point,
+            } if session.picking => {
+                let hit = tree
+                    .inspect_hit_test(surface, point)
+                    .filter(|&node| is_subject(tree, surface, node));
+                session.select(tree, store, mounts, hit)?;
+                session.set_view(tree, store, DevToolsView::Elements);
+                session.set_picking(tree, false);
+                self.picked_pointers.push((origin, store.id(), id));
+                true
+            }
+            InputEvent::WindowFocus(false) => {
+                session.set_picking(tree, false);
+                false
+            }
+            _ if session.picking
+                && (matches!(event, InputEvent::Cancel { .. })
+                    || matches!(event, InputEvent::KeyDown { stroke, repeat: false }
+                    if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())) =>
+            {
+                session.set_picking(tree, false);
+                true
+            }
+            _ => false,
+        })
     }
 
     pub fn selected(&self) -> Option<NodeId> {
@@ -559,6 +653,7 @@ impl DevTools {
             .and_then(UiValue::as_str)
             .unwrap_or_default();
         match store.action_interner().resolve(*action) {
+            Some(actions::PICK) => session.set_picking(tree, true),
             Some(actions::VIEW) => {
                 if let Some(view) = DevToolsView::named(text) {
                     session.set_view(tree, store, view);
@@ -635,6 +730,7 @@ struct Session {
     store_view: StoreView,
     view: DevToolsView,
     selected: Option<NodeId>,
+    picking: bool,
     forced: Option<Preview>,
 }
 
@@ -680,6 +776,11 @@ impl Session {
             self.selected = node;
         }
         Ok(())
+    }
+
+    fn set_picking(&mut self, tree: &mut UiTree, picking: bool) {
+        self.picking = picking;
+        tree.set_control_hidden(self.panel.mount.root(), picking);
     }
 
     fn set_view(&mut self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {

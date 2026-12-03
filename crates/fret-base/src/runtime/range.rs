@@ -1,6 +1,8 @@
+use std::time::Duration;
+
 use fret_core::{
-    ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, PointerButton, PointerId,
-    PseudoState as P, SeatId, TransactionId, UiTree,
+    ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, PointerButton,
+    PointerFilter, PointerId, PseudoState as P, SeatId, TransactionId, UiTree,
     behaviors::Interaction,
     input::{ControlKeys, PointerCapture},
     layout::{FlexDirection, Length, Position},
@@ -41,6 +43,9 @@ const ORIENTATION: PropSpec =
     PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"]));
 const STEP: PropSpec = PropSpec::new("step", PropType::Scalar);
 const MIN_THUMB: PropSpec = PropSpec::new("min-thumb-length", PropType::Scalar);
+const SCROLL_IDLE: Duration = Duration::from_millis(600);
+const SCROLL_FADE: Duration = Duration::from_millis(200);
+const SCROLL_HIDDEN: Duration = Duration::from_millis(800);
 const ATTRS: &[&str] = &[
     "data-orientation",
     "data-invalid",
@@ -132,9 +137,14 @@ pub(crate) const SPLIT_PANE: ControlSpec = ControlSpec {
     ],
 };
 
-const SCROLL_PARTS: [ControlPartSpec; 2] = [
+const SCROLL_VISIBILITY: PropSpec = PropSpec::new(
+    "visibility",
+    PropType::Enum(&["always", "hover", "scrolling"]),
+);
+const SCROLL_PARTS: [ControlPartSpec; 3] = [
     ControlPartSpec::new(TRACK.0, Count::One),
     ControlPartSpec::new(THUMB.0, Count::One),
+    direct(VIEWPORT, Count::ZeroOrOne),
 ];
 pub(crate) const SCROLL_BAR: ControlSpec = ControlSpec {
     tag: "scroll_bar",
@@ -149,6 +159,7 @@ pub(crate) const SCROLL_BAR: ControlSpec = ControlSpec {
         ORIENTATION,
         STEP,
         MIN_THUMB,
+        SCROLL_VISIBILITY,
         PropSpec::new("content-size", PropType::Scalar),
         PropSpec::new("viewport-size", PropType::Scalar),
     ],
@@ -156,6 +167,7 @@ pub(crate) const SCROLL_BAR: ControlSpec = ControlSpec {
         project(None, Role::Box, P::INVALID, SCROLL_ATTRS),
         project(Some(TRACK), Role::Box, P::INVALID, SCROLL_ATTRS),
         project(Some(THUMB), Role::ScrollBar, P::INVALID, SCROLL_ATTRS),
+        project(Some(VIEWPORT), Role::ScrollView, P::INVALID, SCROLL_ATTRS),
     ],
 };
 
@@ -173,7 +185,7 @@ pub(crate) const SCROLL_AREA: ControlSpec = ControlSpec {
     parts: &AREA_PARTS,
     ports: &[],
     schema_parts: &schema_parts(AREA_PARTS),
-    properties: &[STEP, MIN_THUMB],
+    properties: &[STEP, MIN_THUMB, SCROLL_VISIBILITY],
     projections: &[
         project(None, Role::Box, P::INVALID, SCROLL_ATTRS),
         project(Some(VIEWPORT), Role::ScrollView, P::INVALID, SCROLL_ATTRS),
@@ -402,7 +414,10 @@ struct Scroll {
 }
 
 impl Scroll {
-    fn from_viewport(tree: &UiTree, viewport: NodeId, axis: Orientation, rect: Rect) -> Self {
+    fn from_viewport(tree: &UiTree, viewport: NodeId, axis: Orientation) -> Self {
+        let Some(rect) = tree.scroll_viewport_rect(viewport) else {
+            return Self::default();
+        };
         let index = axis_index(axis);
         Self {
             offset: f64::from(tree.scroll_offset(viewport)[index]),
@@ -438,8 +453,91 @@ impl Scroll {
 enum Model {
     Slider(Slider),
     Split(Split),
-    Bar(Scroll),
+    Bar(ScrollBar),
     Area([Scroll; 2]),
+}
+
+#[derive(Debug, Default)]
+struct ScrollBar {
+    virtual_metrics: Scroll,
+    current: Scroll,
+}
+
+#[derive(Debug)]
+struct ScrollOverlay {
+    visibility: Visibility,
+    held: [bool; 2],
+    idle: [Duration; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Visibility {
+    Always,
+    Hover,
+    Scrolling,
+}
+
+impl ScrollOverlay {
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        index: usize,
+        [track, thumb]: [Option<NodeId>; 2],
+        scroll: Scroll,
+        moved: bool,
+        dragging: bool,
+    ) {
+        if track.is_none() && thumb.is_none() {
+            self.observe(index, Scroll::default(), false, false);
+            return;
+        }
+        let held = match self.visibility {
+            Visibility::Always => true,
+            Visibility::Hover => tree.pseudo_state(root).contains(P::HOVERED),
+            Visibility::Scrolling => false,
+        } || thumb
+            .is_some_and(|node| tree.pseudo_state(node).contains(P::FOCUS_VISIBLE))
+            || dragging;
+        self.observe(index, scroll, moved, held);
+        let opacity = self.opacity(index, tree.reduced_motion());
+        // Nested thumbs inherit opacity from their tracks.
+        let separate_thumb = thumb.filter(|&node| track.is_none() || tree.parent(node) != track);
+        for bar in track.into_iter().chain(separate_thumb) {
+            project_scroll_opacity(tree, bar, opacity);
+        }
+    }
+
+    fn observe(&mut self, index: usize, scroll: Scroll, moved: bool, held: bool) {
+        self.idle[index] = if scroll.limit == 0.0 {
+            SCROLL_HIDDEN
+        } else if held || self.held[index] || moved {
+            Duration::ZERO
+        } else {
+            self.idle[index]
+        };
+        self.held[index] = held && scroll.limit != 0.0;
+    }
+
+    fn opacity(&self, index: usize, reduced_motion: bool) -> f32 {
+        if self.held[index] || self.idle[index] < SCROLL_IDLE {
+            1.0
+        } else if reduced_motion {
+            0.0
+        } else {
+            SCROLL_HIDDEN.saturating_sub(self.idle[index]).as_secs_f32() / SCROLL_FADE.as_secs_f32()
+        }
+    }
+
+    fn fading(&self, reduced_motion: bool) -> bool {
+        let end = if reduced_motion {
+            SCROLL_IDLE
+        } else {
+            SCROLL_HIDDEN
+        };
+        (0..2).any(|index| !self.held[index] && self.idle[index] < end)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -482,6 +580,7 @@ impl TrackGeometry {
 #[derive(Debug)]
 pub(crate) struct Range {
     model: Model,
+    overlay: Option<ScrollOverlay>,
     axis: Orientation,
     step: f64,
     min_thumb: f64,
@@ -513,7 +612,11 @@ impl Range {
                 Orientation::Horizontal,
                 0.05,
             ),
-            ControlKind::ScrollBar => (Model::Bar(Scroll::default()), Orientation::Vertical, 40.0),
+            ControlKind::ScrollBar => (
+                Model::Bar(ScrollBar::default()),
+                Orientation::Vertical,
+                40.0,
+            ),
             ControlKind::ScrollArea => (
                 Model::Area([Scroll::default(); 2]),
                 Orientation::Vertical,
@@ -523,6 +626,7 @@ impl Range {
         };
         Self {
             model,
+            overlay: None,
             axis,
             step,
             min_thumb: 0.0,
@@ -534,6 +638,23 @@ impl Range {
         let number = |name| scalar(&prop(name));
         let step = number("step").filter(|value| *value > 0.0);
         self.min_thumb = number("min-thumb-length").unwrap_or_default().max(0.0);
+        if matches!(self.model, Model::Bar(_) | Model::Area(_)) {
+            let visibility = prop("visibility");
+            if visibility.as_str().is_some() || self.overlay.is_some() {
+                let visibility = match visibility.as_str() {
+                    Some("hover") => Visibility::Hover,
+                    Some("scrolling") => Visibility::Scrolling,
+                    _ => Visibility::Always,
+                };
+                self.overlay
+                    .get_or_insert(ScrollOverlay {
+                        visibility,
+                        held: [false; 2],
+                        idle: [SCROLL_HIDDEN; 2],
+                    })
+                    .visibility = visibility;
+            }
+        }
         self.axis = match prop("orientation").as_str() {
             Some("vertical") => Orientation::Vertical,
             Some("horizontal") => Orientation::Horizontal,
@@ -574,7 +695,8 @@ impl Range {
                 split.reset = number("reset-ratio").unwrap_or(0.5).clamp(0.0, 1.0);
                 step.unwrap_or(0.05)
             }
-            Model::Bar(scroll) => {
+            Model::Bar(bar) => {
+                let scroll = &mut bar.virtual_metrics;
                 scroll.page = number("viewport-size").unwrap_or_default().max(0.0);
                 scroll.limit = (number("content-size").unwrap_or_default() - scroll.page).max(0.0);
                 step.unwrap_or(40.0)
@@ -683,33 +805,55 @@ impl Range {
                     }
                 }
             }
-            Model::Bar(scroll) => {
-                scroll.offset = scroll
-                    .domain(self.step)
-                    .numeric(scalar(value).unwrap_or_default())
-                    .value;
-                if let Some(thumb) = part(THUMB) {
-                    absolute(tree, thumb);
-                }
-            }
-            Model::Area(scrolls) => {
+            Model::Bar(bar) => {
                 let viewport = part(VIEWPORT);
-                let measured = viewport.and_then(|viewport| {
-                    tree.scroll_viewport_rect(viewport)
-                        .map(|rect| (viewport, rect))
-                });
+                let track = part(TRACK);
+                let thumb = part(THUMB);
+                let scroll = if let Some(viewport) = viewport {
+                    Scroll::from_viewport(tree, viewport, self.axis)
+                } else {
+                    let mut scroll = bar.virtual_metrics;
+                    scroll.offset = scroll
+                        .domain(self.step)
+                        .numeric(scalar(value).unwrap_or_default())
+                        .value;
+                    scroll
+                };
+                prepare_scroll_parts(tree, viewport, track, thumb);
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.project(
+                        tree,
+                        root,
+                        0,
+                        [track, thumb],
+                        scroll,
+                        scroll.offset != bar.current.offset,
+                        self.drag.is_some(),
+                    );
+                }
+                bar.current = scroll;
+            }
+            Model::Area(axes) => {
+                let viewport = part(VIEWPORT);
                 for (index, &axis) in AXES.iter().enumerate() {
-                    scrolls[index] = measured.map_or_else(Scroll::default, |(viewport, rect)| {
-                        Scroll::from_viewport(tree, viewport, axis, rect)
+                    let scroll = viewport.map_or_else(Scroll::default, |viewport| {
+                        Scroll::from_viewport(tree, viewport, axis)
                     });
-                    if let Some(track) = part(AREA_TRACKS[index]) {
-                        absolute(tree, track);
-                        tree.set_wheel_scroll_target(track, viewport);
+                    let track = part(AREA_TRACKS[index]);
+                    let thumb = part(AREA_THUMBS[index]);
+                    prepare_scroll_parts(tree, viewport, track, thumb);
+                    if let Some(overlay) = &mut self.overlay {
+                        overlay.project(
+                            tree,
+                            root,
+                            index,
+                            [track, thumb],
+                            scroll,
+                            scroll.offset != axes[index].offset,
+                            self.drag.is_some_and(|drag| drag.axis == axis),
+                        );
                     }
-                    if let Some(thumb) = part(AREA_THUMBS[index]) {
-                        absolute(tree, thumb);
-                        tree.set_wheel_scroll_target(thumb, viewport);
-                    }
+                    axes[index] = scroll;
                 }
             }
         }
@@ -719,10 +863,10 @@ impl Range {
         let root = control.root;
         let mut projection = self.projection(control, None, self.axis);
         match &self.model {
-            Model::Bar(scroll) => overflow_attrs(&mut projection, scroll.overflow()),
-            Model::Area(scrolls) => {
+            Model::Bar(bar) => overflow_attrs(&mut projection, bar.current.overflow()),
+            Model::Area(axes) => {
                 projection.semantics.orientation = None;
-                overflow_attrs(&mut projection, combined_edges(scrolls));
+                overflow_attrs(&mut projection, combined_edges(axes));
             }
             _ => {}
         }
@@ -801,7 +945,17 @@ impl Range {
                     );
                 }
             }
-            Model::Bar(scroll) => {
+            Model::Bar(bar) => {
+                let viewport = control.part(VIEWPORT);
+                if let Some(viewport) = viewport {
+                    self.project_viewport(
+                        projector,
+                        tree,
+                        control,
+                        viewport,
+                        bar.current.overflow(),
+                    );
+                }
                 self.project_bar(
                     projector,
                     tree,
@@ -811,16 +965,16 @@ impl Range {
                         track: TRACK,
                         thumb: THUMB,
                     },
-                    *scroll,
-                    scalar(&control.accepted),
+                    bar.current,
+                    viewport
+                        .is_none()
+                        .then(|| scalar(&control.accepted))
+                        .flatten(),
                 );
             }
-            Model::Area(scrolls) => {
+            Model::Area(axes) => {
                 if let Some(viewport) = control.part(VIEWPORT) {
-                    let mut projection = self.projection(control, Some(viewport), self.axis);
-                    projection.semantics.orientation = None;
-                    overflow_attrs(&mut projection, combined_edges(scrolls));
-                    projector.project(tree, control.spec, viewport, Some(VIEWPORT), projection);
+                    self.project_viewport(projector, tree, control, viewport, combined_edges(axes));
                 }
                 for (index, &axis) in AXES.iter().enumerate() {
                     self.project_bar(
@@ -832,12 +986,26 @@ impl Range {
                             track: AREA_TRACKS[index],
                             thumb: AREA_THUMBS[index],
                         },
-                        scrolls[index],
+                        axes[index],
                         None,
                     );
                 }
             }
         }
+    }
+
+    fn project_viewport(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+        viewport: NodeId,
+        overflow: [bool; 2],
+    ) {
+        let mut projection = self.projection(control, Some(viewport), self.axis);
+        projection.semantics.orientation = None;
+        overflow_attrs(&mut projection, overflow);
+        projector.project(tree, control.spec, viewport, Some(VIEWPORT), projection);
     }
 
     fn reversed(&self, tree: &UiTree, track: NodeId) -> bool {
@@ -941,12 +1109,10 @@ impl Range {
         let axis = parts.axis;
         let track = control.part(parts.track);
         let thumb = control.part(parts.thumb);
-        let area = matches!(self.model, Model::Area(_));
-        let visible = scroll.limit != 0.0 && (track.is_some() || thumb.is_some());
+        let viewport = control.part(VIEWPORT);
+        let visible = viewport.is_none() || scroll.limit != 0.0;
         if let Some(track) = track {
-            if area {
-                tree.set_control_hidden(track, !visible);
-            }
+            tree.set_control_hidden(track, !visible);
             self.project_part(
                 projector,
                 tree,
@@ -959,9 +1125,7 @@ impl Range {
             );
         }
         if let Some(thumb) = thumb {
-            if area {
-                tree.set_control_hidden(thumb, !visible);
-            }
+            tree.set_control_hidden(thumb, !visible);
             let numeric = scroll
                 .domain(self.step)
                 .numeric(accepted.unwrap_or(scroll.offset));
@@ -977,17 +1141,17 @@ impl Range {
             );
         }
 
-        let bounds = if area {
+        let bounds = if let Some(viewport) = viewport {
             let bar = track.or(thumb);
-            bar.and_then(|bar| area_track_bounds(tree, control.part(VIEWPORT)?, bar, axis))
+            bar.and_then(|bar| area_track_bounds(tree, viewport, bar, axis))
         } else {
             track.and_then(|track| tree.bounds(track))
         };
         if let Some(rect) = bounds {
-            if let Some(track) = track.filter(|_| area && visible) {
+            if let Some(track) = track.filter(|_| viewport.is_some() && visible) {
                 set_bounds(tree, track, rect);
             }
-            if let Some(thumb) = thumb.filter(|_| !area || visible) {
+            if let Some(thumb) = thumb.filter(|_| visible) {
                 let fraction = scroll.domain(self.step).fraction(scroll.offset);
                 place_thumb(
                     tree,
@@ -1103,11 +1267,9 @@ impl Range {
             Model::Split(split) => split
                 .domain(self.step)
                 .numeric(scalar(value).unwrap_or(0.5)),
-            Model::Bar(scroll) => scroll
-                .domain(self.step)
-                .numeric(scalar(value).unwrap_or_default()),
-            Model::Area(scrolls) => {
-                let scroll = scrolls[axis_index(target.axis)];
+            Model::Bar(bar) => bar.current.domain(self.step).numeric(bar.current.offset),
+            Model::Area(axes) => {
+                let scroll = axes[axis_index(target.axis)];
                 scroll.domain(self.step).numeric(scroll.offset)
             }
         })
@@ -1158,10 +1320,8 @@ impl Range {
                 fraction
             }),
             Model::Split(split) => drag.base + if split.backwards { -fraction } else { fraction },
-            Model::Bar(scroll) => scroll.domain(self.step).at(fraction),
-            Model::Area(scrolls) => scrolls[axis_index(target.axis)]
-                .domain(self.step)
-                .at(fraction),
+            Model::Bar(bar) => bar.current.domain(self.step).at(fraction),
+            Model::Area(axes) => axes[axis_index(target.axis)].domain(self.step).at(fraction),
         };
         self.adjust(control, target, value)
     }
@@ -1178,8 +1338,8 @@ impl Range {
         use NavDirection::{Down, Left, Right, Up};
         let numeric = self.numeric(target, control.displayed_value())?;
         let scroll = match &self.model {
-            Model::Bar(scroll) => Some(*scroll),
-            Model::Area(scrolls) => Some(scrolls[axis_index(target.axis)]),
+            Model::Bar(bar) => Some(bar.current),
+            Model::Area(axes) => Some(axes[axis_index(target.axis)]),
             _ => None,
         };
         if let Some(scroll) = scroll
@@ -1277,6 +1437,39 @@ fn overflow_attrs(projection: &mut Projection, [start, end]: [bool; 2]) {
 fn combined_edges(scrolls: &[Scroll; 2]) -> [bool; 2] {
     let [horizontal, vertical] = scrolls.map(Scroll::overflow);
     [horizontal[0] || vertical[0], horizontal[1] || vertical[1]]
+}
+
+fn prepare_scroll_parts(
+    tree: &mut UiTree,
+    viewport: Option<NodeId>,
+    track: Option<NodeId>,
+    thumb: Option<NodeId>,
+) {
+    for bar in track.into_iter().chain(thumb) {
+        if viewport.is_some() || Some(bar) == thumb {
+            absolute(tree, bar);
+        }
+        tree.set_wheel_scroll_target(bar, viewport);
+    }
+}
+
+fn project_scroll_opacity(tree: &mut UiTree, node: NodeId, opacity: f32) {
+    let filter = if opacity > 0.0 {
+        PointerFilter::Pass
+    } else {
+        PointerFilter::IgnoreTree
+    };
+    if tree
+        .style(node)
+        .is_some_and(|style| style.opacity != opacity || style.pointer_filter != filter)
+    {
+        let _ = tree.node_mut(node).and_then(|mut node| {
+            node.edit_style(|style| {
+                style.opacity = opacity;
+                style.pointer_filter = filter;
+            })
+        });
+    }
 }
 
 fn absolute(tree: &mut UiTree, node: NodeId) {
@@ -1479,6 +1672,27 @@ impl BaseRuntime {
             .filter(|draft| draft.phase != crate::DraftPhase::AwaitingReceipt)
             .map_or(&control.accepted, |draft| &draft.value);
         range.sync(tree, control.root, &control.parts, value);
+        if range
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.fading(tree.reduced_motion()))
+        {
+            self.timed.insert(id);
+            tree.request_anim_frame(control.root);
+        } else {
+            self.timed.remove(&id);
+        }
+    }
+
+    pub(super) fn advance_range(&mut self, tree: &mut UiTree, id: ControlId, elapsed: Duration) {
+        if let Behavior::Range(range) = &mut self.controls[id].behavior
+            && let Some(overlay) = &mut range.overlay
+        {
+            for idle in &mut overlay.idle {
+                *idle = idle.saturating_add(elapsed).min(SCROLL_HIDDEN);
+            }
+            self.project(tree, id);
+        }
     }
 
     /// Synchronizes the range parts after the presenter lays out or scrolls the surface.
@@ -1534,7 +1748,7 @@ impl BaseRuntime {
             }
             InputEvent::DoubleTap { .. } => self.reset_split(input),
             InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. } => {
-                self.sync_scrolled_areas(input);
+                self.sync_scrolled_viewports(input);
                 false
             }
             _ if !input.composing => self.route_range_key(input),
@@ -1552,11 +1766,12 @@ impl BaseRuntime {
         consumed
     }
 
-    fn sync_scrolled_areas(&mut self, input: &mut RoutedInput<'_>) {
+    fn sync_scrolled_viewports(&mut self, input: &mut RoutedInput<'_>) {
         let mut ancestor = input.target;
         while let Some(node) = ancestor {
             if let Some(id) = self.control(node)
-                && matches!(&self.controls[id].behavior, Behavior::Range(range) if matches!(range.model, Model::Area(_)))
+                && matches!(self.controls[id].behavior, Behavior::Range(_))
+                && self.controls[id].part(VIEWPORT).is_some()
             {
                 self.project(input.tree, id);
             }
@@ -1586,7 +1801,7 @@ impl BaseRuntime {
         let Some(numeric) = range.numeric(target, control.displayed_value()) else {
             return false;
         };
-        let area = matches!(range.model, Model::Area(_));
+        let viewport_scroll = control.part(VIEWPORT).is_some();
         let split = matches!(range.model, Model::Split(_));
         if range.drag.is_some()
             || control.draft.is_some()
@@ -1644,7 +1859,7 @@ impl BaseRuntime {
             };
             Some(capture.target)
         } else {
-            if !self.claim_range_edit(input, pointer, target.node, area) {
+            if !self.claim_range_edit(input, pointer, target.node, viewport_scroll) {
                 return false;
             }
             None
@@ -1678,7 +1893,7 @@ impl BaseRuntime {
         input: &mut RoutedInput<'_>,
         pointer: PointerId,
         target: NodeId,
-        area: bool,
+        viewport_scroll: bool,
     ) -> bool {
         if !input.tree.capture_controller_edit_pointer(PointerCapture {
             id: pointer,
@@ -1689,7 +1904,7 @@ impl BaseRuntime {
         }) {
             return false;
         }
-        if area
+        if viewport_scroll
             || self
                 .handle(
                     input.tree,
@@ -1771,7 +1986,7 @@ impl BaseRuntime {
         let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
             return;
         };
-        let area = matches!(range.model, Model::Area(_));
+        let viewport_scroll = control.part(VIEWPORT).is_some();
         if next != drag.target {
             let eligible = input.tree.can_interact_for_seat(
                 input.surface,
@@ -1794,12 +2009,12 @@ impl BaseRuntime {
             drag.point = point;
             range.drag = Some(drag);
         }
-        if area {
+        if viewport_scroll {
             let target = Target {
                 node: drag.target,
                 axis: drag.axis,
             };
-            self.write_area_scroll(input.tree, id, target, &value);
+            self.write_viewport_scroll(input.tree, id, target, &value);
             self.project(input.tree, id);
         } else {
             self.handle(
@@ -1850,11 +2065,11 @@ impl BaseRuntime {
                 node: drag.target,
                 axis: drag.axis,
             };
-            self.write_area_scroll(tree, id, target, &UiValue::F64(drag.base));
+            self.write_viewport_scroll(tree, id, target, &UiValue::F64(drag.base));
         }
     }
 
-    fn write_area_scroll(
+    fn write_viewport_scroll(
         &self,
         tree: &mut UiTree,
         id: ControlId,
@@ -1862,10 +2077,6 @@ impl BaseRuntime {
         value: &UiValue,
     ) -> bool {
         let control = &self.controls[id];
-        if !matches!(&control.behavior, Behavior::Range(range) if matches!(range.model, Model::Area(_)))
-        {
-            return false;
-        }
         let (Some(viewport), Some(value)) = (control.part(VIEWPORT), scalar(value)) else {
             return false;
         };
@@ -1916,7 +2127,7 @@ impl BaseRuntime {
         {
             return None;
         }
-        if self.write_area_scroll(tree, id, target, &value) {
+        if self.write_viewport_scroll(tree, id, target, &value) {
             let key = EditKey {
                 control: id,
                 generation: control.generation,

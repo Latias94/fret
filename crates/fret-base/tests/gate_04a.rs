@@ -280,7 +280,7 @@ fn invalid_candidates_preserve_the_previous_mount_focus_and_part_index() {
     let _ = ui.runtime.take_delta();
     for (part, candidate) in [
         ("trigger", source.replace("part=trigger", "part=trim")),
-        ("panel", source.replace("part=panel", "part=trim")),
+        ("tab", source.replace("part=tab", "part=trim")),
         ("input", source.replace("part=input", "part=trim")),
     ] {
         let error = ui
@@ -1314,4 +1314,42 @@ fn flushing_a_removed_root_retires_controls_before_broadcasting_the_final_delta(
     assert!(ui.runtime.state(control).is_none());
     assert!(ui.runtime.part_owner(editor).is_none());
     ui.flush();
+}
+
+#[test]
+fn drag_number_formats_units_and_steps_through_pointer_keyboard_and_scrub() {
+    let source = skin(LOCAL)
+        .replace("default-value=10", "default-value=10.0")
+        .replace("min=0 max=100 step=2", "min=0 max=100 step=2 precision=2 unit=mm hide-scrub-cursor=#true")
+        .replace("box id=rail part=handle", "button id=less part=decrease width=24 height=30\n                button id=more part=increase width=24 height=30\n                box id=rail part=handle");
+    let mut ui = Harness::new(&source, defaults());
+    assert_eq!(ui.text(), "10.00 mm");
+    let center = |ui: &Harness, key| {
+        let rect = ui.tree.bounds(ui.node(key)).unwrap();
+        [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0]
+    };
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let point = center(&ui, "more");
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    ui.dispatch(InputEvent::PointerUp { id, button, point });
+    assert_eq!(ui.text(), "12.00 mm");
+
+    ui.focus("less", SeatId::PRIMARY);
+    ui.dispatch(key(KeyCode::Enter));
+    assert_eq!(ui.text(), "10.00 mm");
+    ui.focus("etch", SeatId::PRIMARY);
+    ui.dispatch(key(KeyCode::Arrow(NavDirection::Down)));
+    assert_eq!(ui.text(), "8.00 mm");
+    ui.type_number("1.234 + 2 mm");
+    ui.dispatch(key(KeyCode::Enter));
+    assert_eq!(ui.text(), "3.23 mm");
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(3.234));
+
+    ui.layout();
+    let point = center(&ui, "rail");
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    assert!(ui.tree.pointer_lock_hides_cursor(id));
+    ui.dispatch(InputEvent::PointerCancel { id });
+    assert!(!ui.tree.pointer_lock_hides_cursor(id));
 }

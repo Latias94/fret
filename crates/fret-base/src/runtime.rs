@@ -23,7 +23,9 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintError, DataStore, PathId, UiBlueprint, UiValue,
-    patch::{MountDelta, MountOptions, MountedBlueprint, SubtreeBindings, patch_blueprint},
+    patch::{
+        InstanceId, MountDelta, MountOptions, MountedBlueprint, SubtreeBindings, patch_blueprint,
+    },
     store::StoreId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -145,6 +147,7 @@ pub struct BaseRuntime {
     projector: Option<ControlProjector>,
     controls: SlotMap<ControlId, ControlState>,
     roots: FxHashMap<NodeId, ControlId>,
+    mount_controls: FxHashMap<InstanceId, FxHashSet<ControlId>>,
     owners: FxHashMap<NodeId, PartOwner>,
     frame: u64,
     in_flight_writes: SmallVec<[InFlightWrite; 4]>,
@@ -154,9 +157,11 @@ pub struct BaseRuntime {
     timed: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     tabs_lifecycle: FxHashSet<ControlId>,
+    tab_close_presses: FxHashMap<PointerId, (ControlId, NodeId, u64)>,
     radials: FxHashMap<PointerId, ControlId>,
     range_drags: FxHashMap<PointerId, ControlId>,
     ranges: FxHashSet<ControlId>,
+    pooled_trees: FxHashSet<ControlId>,
     menu_radio_groups: FxHashMap<menus::RadioGroupId, menus::RadioGroup>,
     delta: BaseDelta,
 }
@@ -266,23 +271,10 @@ impl BaseRuntime {
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
         self.sync_tabs_mount(mount, store);
-        let missing = |tree: &UiTree, mount: &MountedBlueprint| {
-            mount.root() != NodeId::default()
-                && [mount.root(), mount.presenting_surface()]
-                    .into_iter()
-                    .any(|node| node != NodeId::default() && tree.kind(node).is_none())
-        };
         loop {
             let retired = match mount.flush(tree, store) {
                 Ok(_) => None,
-                Err(error) if missing(tree, mount) => {
-                    let delta = mount.unmount(tree, store);
-                    if mount.root() != NodeId::default() {
-                        return Err(error);
-                    }
-                    Some(delta)
-                }
-                Err(error) => return Err(error),
+                Err(error) => Some(retire_missing_mount(tree, store, mount).ok_or(error)?),
             };
             let was_retired = retired.is_some();
             let delta = retired.unwrap_or_else(|| mount.take_delta(store));
@@ -290,7 +282,9 @@ impl BaseRuntime {
             if delta != MountDelta::default() {
                 receive(tree, store, mount, &delta);
             }
-            if was_retired || (!self.sync_tabs_mount(mount, store) && !missing(tree, mount)) {
+            if was_retired
+                || (!self.sync_tabs_mount(mount, store) && !mount_root_missing(tree, mount))
+            {
                 break;
             }
         }
@@ -355,15 +349,29 @@ impl BaseRuntime {
         let mut parts_dirty = FxHashSet::default();
         let mut removed = SmallVec::<[PartBinding; 8]>::new();
         let mut added = SmallVec::<[PartBinding; 8]>::new();
+        let instance = mount.root_instance();
         for &node in delta.removed.iter().chain(&delta.parts_changed) {
             if let Some(id) = self.control(node) {
                 let current = registry::mounted_spec(mount, node);
                 if current.is_none_or(|spec| spec.kind != self.controls[id].spec.kind)
                     || tree.kind(node).is_none()
                 {
+                    if let Some(controls) = self.mount_controls.get_mut(&instance) {
+                        controls.remove(&id);
+                    }
                     self.retire(tree, store, id, &mut removed);
                     candidates.extend(tree.children(node));
                 }
+            }
+        }
+        if mount.root() == NodeId::default()
+            && let Some(controls) = self.mount_controls.remove(&instance)
+        {
+            // An observer may already have drained the mount's final delta.
+            let mut controls: SmallVec<[_; 8]> = controls.into_iter().collect();
+            controls.sort_unstable();
+            for id in controls {
+                self.retire(tree, store, id, &mut removed);
             }
         }
         for &node in &delta.parts_changed {
@@ -383,6 +391,7 @@ impl BaseRuntime {
                 registry::mounted_spec(mount, node).filter(|_| tree.kind(node).is_some())
             {
                 let id = self.ensure_control(node, spec);
+                self.mount_controls.entry(instance).or_default().insert(id);
                 affected.insert(id);
             }
         }
@@ -491,10 +500,8 @@ impl BaseRuntime {
             control
                 .behavior
                 .configure(|prop| mount.active_prop(store, root, prop).unwrap_or_default());
-            if parts_dirty.contains(&id)
-                && let Behavior::Tabs(tabs) = &mut control.behavior
-            {
-                tabs.sync_parts(tree, root, &control.parts, &control.keys);
+            if let Behavior::Tabs(tabs) = &mut control.behavior {
+                tabs.sync_parts(tree, root, mount, store, &control.parts, &control.keys);
             }
             match control.behavior {
                 Behavior::Range(_) => {
@@ -566,6 +573,10 @@ impl BaseRuntime {
         if owner.part == INPUT {
             let _ = tree.cancel_text_editing(node);
         }
+        if owner.part == registry::TAB {
+            self.tab_close_presses
+                .retain(|_, &mut (_, header, _)| header != node);
+        }
         let control = &mut self.controls[owner.control];
         control.parts.retain(|binding| binding.node != node);
         control.keys.remove(&node);
@@ -596,6 +607,10 @@ impl BaseRuntime {
         self.ranges.remove(&id);
         self.indicators.remove(&id);
         self.tabs_lifecycle.remove(&id);
+        if matches!(self.controls[id].behavior, Behavior::Tabs(_)) {
+            self.tab_close_presses
+                .retain(|_, &mut (owner, _, _)| owner != id);
+        }
         let Some(control) = self.controls.remove(id) else {
             return;
         };
@@ -688,6 +703,15 @@ impl BaseRuntime {
         self.sync_form(tree, id);
     }
 
+    pub(crate) fn has_timed_controls(&self) -> bool {
+        !self.timed.is_empty()
+    }
+
+    /// The most recent frame advanced by the runtime.
+    pub fn frame_counter(&self) -> u64 {
+        self.frame
+    }
+
     /// Supplies elapsed interaction time in addition to the frame number used for receipt settlement.
     pub fn advance(
         &mut self,
@@ -696,6 +720,10 @@ impl BaseRuntime {
         frame: u64,
         elapsed: Duration,
     ) {
+        if self.owner.is_none() {
+            self.frame = self.frame.max(frame);
+            return;
+        }
         if !self.owns(tree, store) || frame <= self.frame {
             return;
         }
@@ -708,6 +736,7 @@ impl BaseRuntime {
                 continue;
             };
             match control.behavior {
+                Behavior::Range(_) => self.advance_range(tree, id, elapsed),
                 Behavior::Tabs(_) => self.advance_tabs(tree, id, elapsed),
                 Behavior::Disclosure(_) => self.advance_disclosure(tree, id, elapsed),
                 Behavior::Choices(_) => self.advance_choices(tree, store, id, elapsed),
@@ -758,6 +787,26 @@ impl BaseRuntime {
             tx: tx.0,
         })
     }
+}
+
+fn mount_root_missing(tree: &UiTree, mount: &MountedBlueprint) -> bool {
+    mount.root() != NodeId::default()
+        && mount.tree_id() == tree.id()
+        && [mount.root(), mount.presenting_surface()]
+            .into_iter()
+            .any(|node| node != NodeId::default() && tree.kind(node).is_none())
+}
+
+pub(crate) fn retire_missing_mount(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    mount: &mut MountedBlueprint,
+) -> Option<MountDelta> {
+    if !mount_root_missing(tree, mount) {
+        return None;
+    }
+    let delta = mount.unmount(tree, store);
+    (mount.root() == NodeId::default()).then_some(delta)
 }
 
 pub(crate) fn authored_order(

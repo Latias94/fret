@@ -1,6 +1,8 @@
 //! Geometry for virtualized lists, grids, and trees.
 
-use std::ops::Range;
+use std::{collections::HashMap, hash::Hash, ops::Range};
+
+use fret_core::{NodeId, NodeKind, NodeStyle, TreeId, UiTree, semantics::SemanticsRole};
 
 /// A prefix-sum tree of positive finite band sizes. Updates recompute sums
 /// from children, preserving small bands when a large band shrinks.
@@ -481,5 +483,166 @@ impl VirtualAxis {
 
     fn items_at(&self, band: usize) -> usize {
         band.saturating_mul(self.lanes).min(self.items)
+    }
+}
+
+/// Lifecycle of a retained row slot. Rebinding is where callers replace per-key content,
+/// subscriptions, and transient state. Selection and other durable state stay keyed externally.
+#[derive(Debug)]
+pub enum PoolChange<'a, K> {
+    Bind {
+        key: &'a K,
+        node: NodeId,
+        previous: Option<&'a K>,
+    },
+    Remove {
+        key: &'a K,
+        node: NodeId,
+    },
+}
+
+/// Owns the row slots for one tree. The caller attaches and lays out slots under its container.
+#[derive(Debug)]
+pub struct NodePool<K> {
+    live: HashMap<K, NodeId>,
+    incoming: HashMap<K, usize>,
+    ordered: Vec<Option<K>>,
+    spare: Vec<(K, NodeId)>,
+    tree: Option<TreeId>,
+}
+
+impl<K> Default for NodePool<K> {
+    fn default() -> Self {
+        Self {
+            live: HashMap::new(),
+            incoming: HashMap::new(),
+            ordered: Vec::new(),
+            spare: Vec::new(),
+            tree: None,
+        }
+    }
+}
+
+impl<K: Eq + Hash> NodePool<K> {
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
+    pub fn get(&self, key: &K) -> Option<NodeId> {
+        self.live.get(key).copied()
+    }
+
+    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.live.values().copied()
+    }
+
+    /// Publishes the role and set position of a resident item and returns its node.
+    /// Pass the zero-based index and full parent count after reconciling, including for
+    /// surviving keys. Use `None` for slots outside that set, such as list headers.
+    /// The caller publishes the parent count on the container's `size_of_set`.
+    /// For a slot that itself contains a collection, `child_count` is its full size.
+    pub fn set_item_semantics(
+        &self,
+        tree: &mut UiTree,
+        key: &K,
+        role: SemanticsRole,
+        position: Option<(usize, usize)>,
+        child_count: Option<usize>,
+    ) -> Option<NodeId> {
+        if self.tree != Some(tree.id()) {
+            return None;
+        }
+        let node = self.get(key).filter(|&node| tree.kind(node).is_some())?;
+        let position = position
+            .filter(|&(index, parent_count)| index < parent_count)
+            .map(|(index, _)| index + 1);
+        let current = tree.authored_semantics(node);
+        if !current.is_some_and(|sem| {
+            (sem.role, sem.position_in_set, sem.size_of_set) == (role, position, child_count)
+        }) {
+            let mut sem = current.cloned().unwrap_or_default();
+            sem.role = role;
+            sem.position_in_set = position;
+            sem.size_of_set = child_count;
+            tree.node_mut(node)
+                .and_then(|mut node| node.set_semantics(Some(sem)))
+                .unwrap_or_default();
+        }
+        Some(node)
+    }
+
+    /// Keeps surviving keys, recycles leaving slots, then removes excess slots from the tree.
+    /// New keys bind in order of first occurrence. A surviving key retains its content,
+    /// even if the pool was previously reconciled with a different factory.
+    pub fn reconcile(
+        &mut self,
+        tree: &mut UiTree,
+        keys: impl IntoIterator<Item = K>,
+        change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
+    ) {
+        if !self.use_tree(tree) {
+            return;
+        }
+        self.reconcile_slots(tree, keys, change);
+    }
+
+    fn use_tree(&mut self, tree: &UiTree) -> bool {
+        *self.tree.get_or_insert(tree.id()) == tree.id()
+    }
+
+    fn reconcile_slots(
+        &mut self,
+        tree: &mut UiTree,
+        keys: impl IntoIterator<Item = K>,
+        mut change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
+    ) {
+        for key in keys {
+            self.incoming.entry(key).or_insert_with(|| {
+                let index = self.ordered.len();
+                self.ordered.push(None);
+                index
+            });
+        }
+        let leaving = self.live.extract_if(|key, node| {
+            tree.kind(*node).is_none() || self.incoming.remove(key).is_none()
+        });
+        self.spare.extend(leaving);
+        self.spare.retain(|(key, node)| {
+            let exists = tree.kind(*node).is_some();
+            if !exists {
+                change(tree, PoolChange::Remove { key, node: *node });
+            }
+            exists
+        });
+        tree.reset_interactive_subtrees(self.spare.iter().map(|(_, node)| *node));
+        for (key, index) in self.incoming.drain() {
+            self.ordered[index] = Some(key);
+        }
+        for key in self.ordered.drain(..).flatten() {
+            let (previous, node) = match self.spare.pop() {
+                Some((old, node)) => {
+                    tree.rotate_semantic_ids(node);
+                    (Some(old), node)
+                }
+                None => (None, tree.spawn(NodeKind::Box, NodeStyle::default())),
+            };
+            change(
+                tree,
+                PoolChange::Bind {
+                    key: &key,
+                    node,
+                    previous: previous.as_ref(),
+                },
+            );
+            self.live.insert(key, node);
+        }
+        for (key, node) in self.spare.drain(..) {
+            change(tree, PoolChange::Remove { key: &key, node });
+            let _ = tree.remove_subtree(node);
+        }
     }
 }

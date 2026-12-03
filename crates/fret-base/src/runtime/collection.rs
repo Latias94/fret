@@ -602,7 +602,7 @@ impl Collection {
     }
 }
 
-fn selected_keys(value: &UiValue) -> impl Iterator<Item = &str> {
+pub(super) fn selected_keys(value: &UiValue) -> impl Iterator<Item = &str> {
     let keys = match value {
         UiValue::List(keys) => keys,
         _ => std::slice::from_ref(value),

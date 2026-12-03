@@ -19,8 +19,8 @@ pub use fret_base::WriteRejection;
 pub use inspector::{InspectorController, InspectorPin};
 pub use skin::{InspectorAction, InspectorParts, InspectorSkinError};
 pub use transaction::{
-    DocumentEdit, DocumentId, EditHistory, EditReceipt, EditValue, HistorySink, InspectorTargets,
-    ReflectedSink, TargetEdit, TargetId, TargetRef, TransactionSink,
+    DocumentEdit, DocumentId, EditHistory, EditReceipt, EditValue, HistoryEntry, HistorySink,
+    InspectorTargets, MergeMode, ReflectedSink, TargetEdit, TargetId, TargetRef, TransactionSink,
 };
 pub use view::{
     ChannelView, Consensus, FieldDraft, FieldView, GroupId, InspectorView, KeyframeMark,

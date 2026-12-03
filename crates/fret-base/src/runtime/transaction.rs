@@ -7,6 +7,7 @@ use fret_data::{DataStore, PathId, PathOrigin, UiValue, patch::MountedBlueprint}
 use super::BaseRuntime;
 use crate::{
     ControlId, DraftPhase, EditKey, PortDelta, ValuePort, WriteIssue, WriteOutcome, WriteRejection,
+    controls::Behavior,
     registry::INPUT,
     write::{Draft, InFlightWrite},
 };
@@ -485,6 +486,9 @@ impl BaseRuntime {
             let _ = tree.cancel_text_editing(input);
         }
         if changed {
+            let root = control.root;
+            let selection =
+                matches!(control.behavior, Behavior::TreeView(_)).then(|| control.accepted.clone());
             let _ = tree.emit_cue(
                 control.root,
                 CueTrigger::ValueChange,
@@ -492,12 +496,24 @@ impl BaseRuntime {
                 key.seat,
                 [0.0; 2],
             );
+            if let Some(selection) = selection {
+                self.emit_control_action(
+                    tree,
+                    key.control,
+                    root,
+                    tree.interaction_root(root),
+                    key.seat,
+                    source,
+                    "select",
+                    Some(selection),
+                );
+            }
         }
         self.collection_accepted(tree, key);
         self.menu_value_accepted(tree, key, source);
         if let Some(switch) = self.finish_menu_write(tree, key, closed) {
             self.project(tree, key.control);
-            self.finish_bar_switch(tree, store, switch, true);
+            self.finish_menu_switch(tree, store, switch, true);
         }
     }
 

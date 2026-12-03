@@ -1,18 +1,20 @@
 use fret_core::{
     FocusMode, NodeId, NodeKind, PseudoState, UiTree,
     input::ControlKeys,
+    layout::Length,
     semantics::{SemanticsActions, SemanticsNumeric},
 };
 use fret_data::UiValue;
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     ControlProjector, ControlState, DraftPhase,
     projector::{Projection, activation},
-    registry::{HANDLE, INPUT},
+    registry::{DECREASE, HANDLE, INCREASE, INPUT, NUMBER_FEEDBACK, NUMBER_FILL},
     write::Draft,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct DragNumber {
     min: f64,
     max: f64,
@@ -24,6 +26,9 @@ pub(crate) struct DragNumber {
     integer: bool,
     logarithmic: bool,
     relative: bool,
+    pub hide_scrub_cursor: bool,
+    precision: Option<usize>,
+    unit: SmolStr,
 }
 
 impl Default for DragNumber {
@@ -39,6 +44,9 @@ impl Default for DragNumber {
             integer: false,
             logarithmic: false,
             relative: true,
+            hide_scrub_cursor: false,
+            precision: None,
+            unit: SmolStr::default(),
         }
     }
 }
@@ -78,10 +86,15 @@ impl DragNumber {
             integer: prop("integer") == UiValue::Bool(true),
             logarithmic: prop("log-scale") == UiValue::Bool(true),
             relative: prop("relative") != UiValue::Bool(false),
+            hide_scrub_cursor: prop("hide-scrub-cursor") == UiValue::Bool(true),
+            precision: prop("precision")
+                .as_i64()
+                .map(|value| value.clamp(0, 20) as usize),
+            unit: prop("unit").as_str().unwrap_or_default().into(),
         }
     }
 
-    pub fn value(self, value: f64) -> UiValue {
+    pub fn value(&self, value: f64) -> UiValue {
         let value = value.clamp(self.min, self.max);
         if self.integer {
             let [min, max] = self.integer_bounds();
@@ -91,36 +104,37 @@ impl DragNumber {
         }
     }
 
-    fn integer_bounds(self) -> [f64; 2] {
+    fn integer_bounds(&self) -> [f64; 2] {
         [
             self.min.ceil().max(i64::MIN as f64),
             self.max.floor().min(i64::MAX as f64),
         ]
     }
 
-    pub fn valid(self) -> bool {
+    pub fn valid(&self) -> bool {
         let [min, max] = self.integer_bounds();
         (!self.logarithmic || 0.0 < self.min && self.min < self.max)
             && (!self.integer || min <= max)
     }
 
-    pub fn accepts(self, value: &UiValue) -> bool {
+    pub fn accepts(&self, value: &UiValue) -> bool {
         self.valid()
             && (*value == UiValue::Null
                 || scalar(value).is_some_and(|value| !self.logarithmic || value > 0.0))
     }
 
-    pub fn parse(self, text: &str) -> Option<UiValue> {
+    pub fn parse(&self, text: &str) -> Option<UiValue> {
         if !self.valid() {
             return None;
         }
-        let mut arithmetic = Arithmetic(text);
+        let text = text.trim();
+        let mut arithmetic = Arithmetic(text.strip_suffix(self.unit.as_str()).unwrap_or(text));
         let value = arithmetic.sum(0)?;
         (arithmetic.0.trim().is_empty() && (!self.logarithmic || value > 0.0))
             .then(|| self.value(value))
     }
 
-    pub fn scrub_baseline(self, value: &UiValue) -> Option<f64> {
+    pub fn scrub_baseline(&self, value: &UiValue) -> Option<f64> {
         let numeric = self.numeric(value);
         numeric
             .is_valid()
@@ -128,15 +142,15 @@ impl DragNumber {
             .and_then(|value| scalar(&value))
     }
 
-    pub fn relative(self) -> bool {
+    pub fn relative(&self) -> bool {
         self.relative
     }
 
-    pub fn scrub_delta(self, delta_px: f64, fine: bool) -> f64 {
+    pub fn scrub_delta(&self, delta_px: f64, fine: bool) -> f64 {
         delta_px * (self.speed * fine_factor(fine))
     }
 
-    pub fn scrub_value(self, baseline: f64, travel: f64, snap: bool) -> Option<UiValue> {
+    pub fn scrub_value(&self, baseline: f64, travel: f64, snap: bool) -> Option<UiValue> {
         if !self.valid() || !baseline.is_finite() || !travel.is_finite() {
             return None;
         }
@@ -161,7 +175,7 @@ impl DragNumber {
     }
 
     pub fn wheel_value(
-        self,
+        &self,
         current: &UiValue,
         steps: f64,
         fine: bool,
@@ -174,7 +188,7 @@ impl DragNumber {
         self.scrub_value(baseline, steps * (self.step * fine_factor(fine)), snap)
     }
 
-    fn gesture_value(self, baseline: f64, value: f64, snap: bool) -> Option<UiValue> {
+    fn gesture_value(&self, baseline: f64, value: f64, snap: bool) -> Option<UiValue> {
         if value.is_nan() {
             return None;
         }
@@ -197,7 +211,33 @@ impl DragNumber {
         }
     }
 
-    pub fn numeric(self, value: &UiValue) -> SemanticsNumeric {
+    pub fn endpoint(&self, upper: bool) -> Option<UiValue> {
+        let endpoint = if upper { self.max } else { self.min };
+        (self.valid() && endpoint.abs() < f64::MAX).then(|| self.value(endpoint))
+    }
+
+    pub fn step_value(&self, current: &UiValue, steps: f64) -> Option<UiValue> {
+        let baseline = self.scrub_baseline(current)?;
+        Some(self.value(baseline + self.step * steps))
+    }
+
+    pub fn label(&self, value: &UiValue) -> SmolStr {
+        let display = match value {
+            UiValue::I64(value) => format_smolstr!("{value}"),
+            UiValue::F64(value) => match self.precision {
+                Some(precision) => format_smolstr!("{value:.precision$}"),
+                None => format_smolstr!("{value}"),
+            },
+            _ => return SmolStr::default(),
+        };
+        if self.unit.is_empty() {
+            display
+        } else {
+            format_smolstr!("{display} {}", self.unit)
+        }
+    }
+
+    pub fn numeric(&self, value: &UiValue) -> SemanticsNumeric {
         // Numeric action resolution rejects invalid ranges and values.
         let value = if self.accepts(value) {
             scalar(value)
@@ -214,7 +254,7 @@ impl DragNumber {
         }
     }
 
-    pub fn project(self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
+    pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
         let scrubbing = control
             .draft
             .as_ref()
@@ -242,9 +282,50 @@ impl DragNumber {
         if let Some(handle) = control.part(HANDLE) {
             projector.project(tree, control.spec, handle, Some(HANDLE), projection());
         }
+        for part in [DECREASE, INCREASE] {
+            if let Some(node) = control.part(part) {
+                activation(tree, node, FocusMode::All, ControlKeys::empty());
+                let mut projection = projection();
+                if valid && control.writable() {
+                    projection.semantics.actions = SemanticsActions::ACTIVATE;
+                }
+                projector.project(tree, control.spec, node, Some(part), projection);
+            }
+        }
+        if let Some(fill) = control.part(NUMBER_FILL) {
+            let fraction = scalar(control.displayed_value())
+                .filter(|_| self.min < self.max && (self.max - self.min).is_finite())
+                .map_or(0.0, |value| {
+                    (value.clamp(self.min, self.max) - self.min) / (self.max - self.min)
+                });
+            let _ = tree.node_mut(fill).and_then(|mut node| {
+                node.edit_style(|style| style.width = Length::Percent((fraction * 100.0) as f32))
+            });
+        }
+        if let Some(feedback) = control.part(NUMBER_FEEDBACK) {
+            let text = match &control.issue {
+                Some(crate::WriteIssue::Rejected(issue)) => issue.message.as_str(),
+                _ => "",
+            };
+            if !matches!(tree.kind(feedback), Some(NodeKind::Text(current)) if current == text) {
+                let _ = tree
+                    .node_mut(feedback)
+                    .and_then(|mut node| node.set_text(text));
+            }
+        }
         if let Some(input) = control.part(INPUT) {
             self.ensure_editor(tree, input);
-            activation(tree, input, FocusMode::All, ControlKeys::VERTICAL);
+            let keys = if control.draft.is_none() {
+                ControlKeys::VERTICAL
+                    | ControlKeys::PAGE
+                    | ControlKeys::EDGES
+                    | ControlKeys::ALT_UP
+                    | ControlKeys::ALT_DOWN
+                    | ControlKeys::EDITING
+            } else {
+                ControlKeys::empty()
+            };
+            activation(tree, input, FocusMode::All, keys);
             let mut projection = projection();
             if valid {
                 projection.semantics.numeric = Some(numeric);
@@ -261,7 +342,7 @@ impl DragNumber {
                     .as_ref()
                     .filter(|draft| draft.phase != DraftPhase::AwaitingReceipt)
                     .and_then(|draft| draft.text.clone())
-                    .unwrap_or_else(|| label(control.displayed_value()));
+                    .unwrap_or_else(|| self.label(control.displayed_value()));
                 if !matches!(tree.kind(input), Some(NodeKind::Text(current)) if *current == text) {
                     let _ = tree
                         .node_mut(input)
@@ -271,7 +352,7 @@ impl DragNumber {
         }
     }
 
-    fn ensure_editor(self, tree: &mut UiTree, input: NodeId) {
+    fn ensure_editor(&self, tree: &mut UiTree, input: NodeId) {
         if !matches!(tree.kind(input), Some(NodeKind::Text(_))) {
             let _ = tree.node_mut(input).and_then(|mut node| node.set_text(""));
         }
@@ -378,14 +459,6 @@ impl Arithmetic<'_> {
             .filter(|value| value.is_finite())?;
         self.0 = rest;
         Some(value)
-    }
-}
-
-pub(crate) fn label(value: &UiValue) -> smol_str::SmolStr {
-    match value {
-        UiValue::I64(value) => value.to_string().into(),
-        UiValue::F64(value) => value.to_string().into(),
-        _ => Default::default(),
     }
 }
 

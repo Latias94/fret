@@ -1,6 +1,6 @@
 use fret_core::{NodeId, PseudoState as P, UiTree, semantics::SemanticsRole as Role};
 use fret_data::{
-    SandboxTags,
+    SandboxTags, ValueKind,
     patch::{CustomTagSpec, MountedBlueprint},
     schema::{PartSpec, PropSpec, PropType},
 };
@@ -15,9 +15,14 @@ new_key_type! { pub struct ControlId; }
 
 pub(crate) const TRIGGER: PartId = PartId("trigger");
 pub(crate) const STRIP: PartId = PartId("strip");
+pub(crate) const CLOSE: PartId = PartId("close");
+pub(crate) const DECREASE: PartId = PartId("decrease");
+pub(crate) const INCREASE: PartId = PartId("increase");
 pub(crate) const TAB: PartId = PartId("tab");
 pub(crate) const PANEL: PartId = PartId("panel");
 pub(crate) const INPUT: PartId = PartId("input");
+pub(crate) const NUMBER_FILL: PartId = PartId("fill");
+pub(crate) const NUMBER_FEEDBACK: PartId = PartId("feedback");
 pub(crate) const HANDLE: PartId = PartId("handle");
 pub(crate) const ITEM: PartId = PartId("item");
 pub(crate) const CONTENT: PartId = PartId("content");
@@ -96,10 +101,11 @@ const TOGGLE: ControlSpec = ControlSpec {
 };
 
 const TABS_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
-const TABS_PARTS: [ControlPartSpec; 4] = [
+const TABS_PARTS: [ControlPartSpec; 5] = [
     ControlPartSpec::new(STRIP.0, Count::ZeroOrOne),
     ControlPartSpec::new(TAB.0, Count::OneOrMore),
-    ControlPartSpec::new(PANEL.0, Count::OneOrMore),
+    ControlPartSpec::new(PANEL.0, Count::ZeroOrMore),
+    ControlPartSpec::new(CLOSE.0, Count::ZeroOrMore),
     ControlPartSpec::new(INDICATOR.0, Count::ZeroOrOne),
 ];
 const TABS: ControlSpec = ControlSpec {
@@ -107,7 +113,11 @@ const TABS: ControlSpec = ControlSpec {
     kind: ControlKind::Tabs,
     sandbox_tag: SandboxTags::BOX,
     parts: &TABS_PARTS,
-    ports: &value_ports(TABS_VALUE),
+    ports: &[
+        value_ports(TABS_VALUE)[0],
+        value_ports(TABS_VALUE)[1],
+        action_port("close"),
+    ],
     schema_parts: &schema_parts(TABS_PARTS),
     properties: &[
         TABS_VALUE.value_properties()[0],
@@ -134,14 +144,19 @@ const TABS: ControlSpec = ControlSpec {
             SELECTION,
         ),
         project(Some(PANEL), Role::TabPanel, P::INVALID, SELECTION),
+        project(Some(CLOSE), Role::Button, P::empty(), STATUS),
         project(Some(INDICATOR), Role::Box, P::empty(), &[]),
     ],
 };
 
 const NUMBER_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
-const NUMBER_PARTS: [ControlPartSpec; 2] = [
+const NUMBER_PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(INPUT.0, Count::One),
     ControlPartSpec::new(HANDLE.0, Count::ZeroOrOne),
+    ControlPartSpec::new(DECREASE.0, Count::ZeroOrOne),
+    ControlPartSpec::new(INCREASE.0, Count::ZeroOrOne),
+    ControlPartSpec::new(NUMBER_FILL.0, Count::ZeroOrOne),
+    ControlPartSpec::new(NUMBER_FEEDBACK.0, Count::ZeroOrOne),
 ];
 const DRAG_NUMBER: ControlSpec = ControlSpec {
     tag: "drag_number",
@@ -163,11 +178,16 @@ const DRAG_NUMBER: ControlSpec = ControlSpec {
         PropSpec::new("snap-step", PropType::Scalar),
         PropSpec::new("log-scale", PropType::Bool),
         PropSpec::new("relative", PropType::Bool),
+        PropSpec::new("hide-scrub-cursor", PropType::Bool),
+        PropSpec::new("precision", PropType::Value(ValueKind::I64)),
+        PropSpec::new("unit", PropType::Text),
     ],
     projections: &[
         project(None, Role::Box, P::INVALID, NUMBER),
         project(Some(INPUT), Role::SpinButton, P::INVALID, NUMBER),
         project(Some(HANDLE), Role::Box, P::INVALID, NUMBER),
+        project(Some(DECREASE), Role::Button, P::INVALID, NUMBER),
+        project(Some(INCREASE), Role::Button, P::INVALID, NUMBER),
     ],
 };
 

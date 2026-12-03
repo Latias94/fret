@@ -2,17 +2,25 @@ use std::time::Duration;
 
 use fret_base::{
     BandInsert, BaseRuntime, ControlId, ScrollAnchor, SegmentTree, SizeModel, TreeRow, TreeView,
-    TreeViewError, TreeViewSkin, VirtualAxis,
+    TreeViewError, TreeViewSkin, UiSurfaceRuntime, VirtualAxis,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
     PointerButton, PointerId, SeatId, UiAction, UiTree,
     behaviors::RowKey,
     input::{DragKindId, DropZone, InputResponse},
-    layout::{LayoutPass, ViewportMetrics},
+    layout::{LayoutPass, Length, ViewportMetrics},
+    paint::PaintCache,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole},
+    text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue,
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    parse_blueprint,
+    patch::MountedBlueprint,
+};
+use fret_render::DrawList;
 
 const SCENE: &str = r#"
 action inscribe
@@ -51,6 +59,10 @@ struct Scene {
 
 impl Scene {
     fn new() -> Self {
+        Self::from_source(SCENE)
+    }
+
+    fn from_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut runtime = BaseRuntime::default();
@@ -58,7 +70,7 @@ impl Scene {
             .mount(
                 &mut tree,
                 &mut store,
-                parse_blueprint(SCENE).unwrap(),
+                parse_blueprint(source).unwrap(),
                 "SeedLedger",
                 Default::default(),
             )
@@ -149,6 +161,207 @@ impl Scene {
 
 fn row_key(index: usize) -> RowKey {
     format!("specimen-{index}").into()
+}
+
+fn bind_selection(scene: &mut Scene, keys: &[&str]) {
+    let path = scene.store.path("selection");
+    assert!(scene.store.set(
+        path,
+        UiValue::List(keys.iter().copied().map(UiValue::from).collect())
+    ));
+    scene
+        .runtime
+        .flush(&mut scene.tree, &mut scene.store, &mut scene.mount)
+        .unwrap();
+}
+
+#[test]
+fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_source() {
+    let source = SCENE
+        .replace("action inscribe", "action inscribe\naction move_rows")
+        .replace(
+            "row-height=20",
+            "row-height=20 selection-mode=multiple bind:value=\"{selection}\" on-drop=move_rows",
+        );
+    let mut scene = Scene::from_source(&source);
+    let mut branch = TreeRow::new("branch", "Branch");
+    branch.expanded = true;
+    scene.set_rows([
+        branch,
+        child("nested", "Nested", "branch"),
+        TreeRow::new("peer", "Peer"),
+        TreeRow::new("target", "Target"),
+        TreeRow::new("offscreen", "Offscreen"),
+    ]);
+    scene.install_skin(4, Some(DragKindId(7)));
+    bind_selection(
+        &mut scene,
+        &["offscreen", "peer", "stale", "branch", "peer"],
+    );
+    let point = |key| {
+        let rect = scene
+            .tree
+            .bounds(scene.view().row_node(key).unwrap())
+            .unwrap();
+        [rect.x + 52.0, rect.y + rect.height / 2.0]
+    };
+    let selected = point("peer");
+    let unselected = point("nested");
+    let valid = point("target");
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    for (start, expected) in [
+        (selected, &["branch", "peer", "offscreen"][..]),
+        (unselected, &["nested"][..]),
+    ] {
+        scene.dispatch(InputEvent::PointerDown {
+            id,
+            button,
+            point: start,
+        });
+        if start == selected {
+            scene.dispatch(InputEvent::PointerMove {
+                id,
+                point: unselected,
+                delta: [0.0, -20.0],
+            });
+            assert!(scene.tree.drag_session().is_some());
+            assert_eq!(
+                scene.tree.drag_over(),
+                None,
+                "a descendant of another selected source"
+            );
+        }
+        scene.dispatch(InputEvent::PointerMove {
+            id,
+            point: valid,
+            delta: [0.0, 40.0],
+        });
+        let payload = scene.tree.drag_session().unwrap().payload();
+        assert_eq!(payload.handles.len(), expected.len());
+        assert_eq!(
+            payload
+                .handles
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            expected.len()
+        );
+        assert!(scene.tree.drag_over().is_some());
+        scene.dispatch(InputEvent::PointerUp {
+            id,
+            button,
+            point: valid,
+        });
+        let actions = scene.store.drain_actions(&mut scene.tree);
+        let expected: Vec<_> = expected.iter().copied().map(UiValue::from).collect();
+        assert!(actions.iter().any(|action| matches!(action, UiAction::Trigger { action, payload: Some(value), .. }
+            if scene.store.action_interner().resolve(*action) == Some("move_rows")
+                && value.as_object().is_some_and(|fields| fields["sources"].as_list() == Some(expected.as_slice())))), "{actions:?}");
+    }
+}
+
+#[test]
+fn delete_filters_removed_selection_and_falls_back_to_the_live_active_row() {
+    let source = SCENE.replace("action inscribe", "action inscribe\naction remove_rows").replace(
+        "row-height=20", "row-height=20 selection-mode=multiple bind:value=\"{selection}\" on-delete=remove_rows",
+    );
+    let mut scene = Scene::from_source(&source);
+    scene.set_rows([
+        TreeRow::new("gone", "Gone"),
+        TreeRow::new("active", "Active"),
+        TreeRow::new("live", "Live"),
+    ]);
+    scene.install_skin(4, None);
+    let active = scene.view().row_node("active").unwrap();
+    let rect = scene.tree.bounds(active).unwrap();
+    scene.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: [rect.x + 52.0, rect.y + 10.0],
+    });
+    scene.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
+    bind_selection(&mut scene, &["gone", "live"]);
+    scene.set_rows([
+        TreeRow::new("live", "Live"),
+        TreeRow::new("active", "Active"),
+    ]);
+    for expected in ["live", "active"] {
+        assert!(scene.key(KeyCode::Delete).consumed);
+        let actions = scene.store.drain_actions(&mut scene.tree);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { action, payload: Some(value), .. }]
+            if scene.store.action_interner().resolve(*action) == Some("remove_rows") && value.as_list() == Some(&[UiValue::from(expected)])),
+            "{actions:?}"
+        );
+        if expected == "live" {
+            bind_selection(&mut scene, &["gone"]);
+        }
+    }
+    scene.set_rows([]);
+    scene.key(KeyCode::Delete);
+    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+}
+
+#[test]
+fn viewport_sync_retries_the_same_resize_after_an_offscreen_editor_unpins() {
+    let mut scene =
+        Scene::from_source(&SCENE.replace("width=184 height=80", "width=184 height=60"));
+    scene.set_rows((0..10).map(|index| TreeRow::new(row_key(index), "Specimen")));
+    scene.install_skin(4, None);
+    assert!(
+        scene
+            .tree
+            .set_focus_for_seat(scene.mount.root(), SeatId::PRIMARY, scene.root)
+    );
+    assert!(scene.key(KeyCode::Function(2)).consumed);
+    scene.scroll_row(4);
+    assert!(scene.view().row_node(&row_key(0)).is_some());
+    assert!(scene.view().row_node(&row_key(7)).is_none());
+
+    for node in [scene.root, scene.viewport] {
+        scene
+            .tree
+            .node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.height = Length::Px(80.0))
+            .unwrap();
+    }
+    scene.layout();
+    let result = scene
+        .runtime
+        .refresh_tree_view(&mut scene.tree, &mut scene.store, scene.id);
+    assert!(
+        matches!(
+            result,
+            Err(TreeViewError::Pool(
+                fret_data::patch::VirtualRowPoolError::Capacity(4)
+            ))
+        ),
+        "{result:?}"
+    );
+    assert!(scene.key(KeyCode::Escape).consumed);
+    let root = scene.mount.root();
+    UiSurfaceRuntime::new(
+        SurfaceFrame {
+            tree: &mut scene.tree,
+            store: &mut scene.store,
+            text: &mut TextLayoutCache::new(),
+            paint_cache: &mut PaintCache::default(),
+            draw_list: &mut DrawList::default(),
+        },
+        &mut scene.runtime,
+    )
+    .step(
+        SurfaceFrameInput::new(root, ViewportMetrics::new([184.0, 80.0]), 1.0, 0.0),
+        [&mut scene.mount],
+    )
+    .unwrap();
+    assert!(scene.view().row_node(&row_key(0)).is_none());
+    assert!(scene.view().row_node(&row_key(7)).is_some());
 }
 
 #[test]
@@ -458,7 +671,11 @@ fn wheel_refreshes_the_virtual_window_while_the_rename_editor_stays_pinned() {
 
 #[test]
 fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
-    let mut scene = Scene::new();
+    let source = format!(
+        "action move_rows\n{}",
+        SCENE.replace("on-rename=inscribe", "on-rename=inscribe on-drop=move_rows")
+    );
+    let mut scene = Scene::from_source(&source);
     let mut moving = TreeRow::new("moving", "Moving");
     moving.expanded = true;
     scene.set_rows([
@@ -519,10 +736,80 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
         point: inside,
         button: PointerButton::Primary,
     });
-    assert!(scene.store.drain_actions(&mut scene.tree).iter().any(|action| matches!(
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(actions.iter().any(|action| matches!(
         action, UiAction::DragDrop { source: Some(from), target: to, zone: DropZone::Inside, payload, .. }
             if *from == source && *to == target && payload.text.as_deref() == Some("moving")
     )));
+    assert!(actions.iter().any(|action| matches!(
+        action, UiAction::Trigger { action, payload: Some(value), .. }
+            if scene.store.action_interner().resolve(*action) == Some("move_rows")
+                && value.as_object().is_some_and(|fields| fields["target"].as_str() == Some("target")
+                    && fields["sources"].as_list().is_some_and(|keys| keys == [UiValue::from("moving")])
+                    && fields["zone"].as_str() == Some("inside"))
+    )));
+}
+
+#[test]
+fn authored_tree_actions_report_activation_expansion_and_delete() {
+    let source = format!("action choose\naction expand_branch\naction remove_rows\n{}", SCENE.replace(
+        "row-height=20", "row-height=20 activate-on-click=#true on-activate=choose on-expand=expand_branch on-delete=remove_rows"
+    ));
+    let mut scene = Scene::from_source(&source);
+    scene.set_rows([
+        TreeRow::new("forest", "Forest"),
+        child("oak", "Oak", "forest"),
+    ]);
+    scene.install_skin(4, None);
+    let row = scene.view().row_node("forest").unwrap();
+    let bounds = scene.tree.bounds(row).unwrap();
+    let point = [bounds.x + 65.0, bounds.y + bounds.height * 0.5];
+    let _ = scene.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        point,
+        button: PointerButton::Primary,
+    });
+    let _ = scene.dispatch(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        point,
+        button: PointerButton::Primary,
+    });
+    let expand = SemanticActionRequest::new(&scene.tree, row, SemanticsActions::EXPAND, None);
+    assert!(
+        scene
+            .runtime
+            .dispatch_semantic(
+                &mut scene.tree,
+                &mut scene.store,
+                scene.mount.root(),
+                SeatId::PRIMARY,
+                expand
+            )
+            .is_some()
+    );
+    assert!(scene.key(KeyCode::Delete).consumed);
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    let payload = |name| {
+        actions
+            .iter()
+            .find_map(|action| match action {
+                UiAction::Trigger {
+                    action, payload, ..
+                } if scene.store.action_interner().resolve(*action) == Some(name) => {
+                    payload.as_ref()
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(payload("choose").as_str(), Some("forest"));
+    let fields = payload("expand_branch").as_object().unwrap();
+    assert_eq!(fields["key"].as_str(), Some("forest"));
+    assert_eq!(fields["expanded"], UiValue::Bool(true));
+    assert_eq!(
+        payload("remove_rows").as_list().unwrap(),
+        [UiValue::from("forest")]
+    );
 }
 
 #[test]
@@ -546,4 +833,70 @@ fn segment_sums_recover_small_bands_and_virtual_plans_follow_the_end() {
     assert_eq!(plan.window, 4..8);
     assert_eq!(plan.pinned_indices, [0, 2]);
     assert_eq!((plan.scroll_offset, plan.scroll_delta), (8.0, 5.0));
+}
+
+#[test]
+fn authored_outliner_indents_pooled_rows_and_reports_multiple_selection() {
+    let source = SCENE.replace("action inscribe", "action inscribe\naction choose_rows").replace(
+        "row-height=20",
+        "row-height=20 indentation=12 drag-kind=17 selection-mode=multiple on-select=choose_rows",
+    );
+    let mut scene = Scene::from_source(&source);
+    let mut parent = TreeRow::new("forest", "Forest");
+    parent.expanded = true;
+    let mut child = TreeRow::new("spruce", "Spruce");
+    child.parent = Some("forest".into());
+    scene.set_rows([parent, child]);
+    scene.install_skin(4, None);
+    let forest = scene.view().row_node("forest").unwrap();
+    let spruce = scene.view().row_node("spruce").unwrap();
+    let first = scene.tree.bounds(forest).unwrap();
+    let second = scene.tree.bounds(spruce).unwrap();
+    assert_eq!(second.x - first.x, 12.0);
+    assert!(
+        scene
+            .tree
+            .semantic_node(scene.root)
+            .unwrap()
+            .multiselectable
+    );
+
+    let click = |scene: &mut Scene, rect: fret_render::Rect| {
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let point = [rect.x + 50.0, rect.y + 10.0];
+        scene.dispatch(InputEvent::PointerDown { id, button, point });
+        scene.dispatch(InputEvent::PointerUp { id, button, point });
+    };
+    click(&mut scene, first);
+    scene.tree.set_input_modifiers(fret_core::Modifiers {
+        shift: true,
+        ..Default::default()
+    });
+    click(&mut scene, second);
+    let expected = UiValue::List([UiValue::from("forest"), UiValue::from("spruce")].into());
+    assert_eq!(
+        scene.runtime.state(scene.id).unwrap().accepted_value(),
+        &expected
+    );
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(
+        matches!(actions.last(), Some(UiAction::Trigger { action, payload: Some(selection), .. })
+        if scene.store.action_interner().resolve(*action) == Some("choose_rows") && selection == &expected)
+    );
+    let id = PointerId::Mouse;
+    scene.dispatch(InputEvent::PointerDown {
+        id,
+        button: PointerButton::Primary,
+        point: [second.x + 50.0, second.y + 10.0],
+    });
+    scene.dispatch(InputEvent::PointerMove {
+        id,
+        point: [first.x + 50.0, first.y + 10.0],
+        delta: [0.0, -20.0],
+    });
+    assert_eq!(
+        scene.tree.drag_session().unwrap().payload().kind,
+        DragKindId(17)
+    );
 }

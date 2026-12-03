@@ -776,9 +776,14 @@ fn consensus_keeps_null_distinct_and_reports_per_axis_keyframes_and_inheritance(
     );
     assert!(
         history
-            .undo(|edit| ReflectedSink(&mut ui.entries)
-                .apply(edit.reversed())
-                .map(drop))
+            .try_undo(|edits| {
+                let [edit] = edits else {
+                    panic!("expected one document edit")
+                };
+                ReflectedSink(&mut ui.entries)
+                    .apply(edit.reversed())
+                    .map(drop)
+            })
             .unwrap()
     );
     ui.refresh();
@@ -818,9 +823,14 @@ fn keyframe_history_replays_at_the_captured_frame_after_the_playhead_moves() {
 
     assert!(
         history
-            .undo(|edit| ReflectedSink(&mut ui.entries)
-                .apply(edit.reversed())
-                .map(drop))
+            .try_undo(|edits| {
+                let [edit] = edits else {
+                    panic!("expected one document edit")
+                };
+                ReflectedSink(&mut ui.entries)
+                    .apply(edit.reversed())
+                    .map(drop)
+            })
             .unwrap()
     );
     assert_eq!(
@@ -829,7 +839,12 @@ fn keyframe_history_replays_at_the_captured_frame_after_the_playhead_moves() {
     );
     assert!(
         history
-            .redo(|edit| ReflectedSink(&mut ui.entries).apply(edit.clone()).map(drop))
+            .try_redo(|edits| {
+                let [edit] = edits else {
+                    panic!("expected one document edit")
+                };
+                ReflectedSink(&mut ui.entries).apply(edit.clone()).map(drop)
+            })
             .unwrap()
     );
     assert_eq!(
@@ -919,9 +934,14 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
         .unwrap();
     assert!(
         curve_history
-            .undo(|edit| ReflectedSink(&mut ui.entries)
-                .apply(edit.reversed())
-                .map(drop))
+            .try_undo(|edits| {
+                let [edit] = edits else {
+                    panic!("expected one document edit")
+                };
+                ReflectedSink(&mut ui.entries)
+                    .apply(edit.reversed())
+                    .map(drop)
+            })
             .unwrap()
     );
     assert!(curve_history.undo_entry().is_none());
@@ -947,9 +967,14 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
         .unwrap();
     assert!(
         ramp_history
-            .undo(|edit| ReflectedSink(&mut ui.entries)
-                .apply(edit.reversed())
-                .map(drop))
+            .try_undo(|edits| {
+                let [edit] = edits else {
+                    panic!("expected one document edit")
+                };
+                ReflectedSink(&mut ui.entries)
+                    .apply(edit.reversed())
+                    .map(drop)
+            })
             .unwrap()
     );
     assert!(ramp_history.undo_entry().is_none());

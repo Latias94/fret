@@ -252,12 +252,68 @@ impl TransactionSink for ReflectedSink<'_> {
     }
 }
 
-/// A bounded history of applied document commands. A host can store its own command type `T`.
+/// How consecutive entries with the same label, merge mode, and save policy combine.
+/// Use a shared label for transactions that can replay as a single entry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMode {
+    #[default]
+    Disable,
+    /// Keep the first set of commands for undo and the last set for redo. Both sets must
+    /// cover the entire merged edit, such as repeated edits to the same fields and targets.
+    Ends,
+    /// Replay every command, forward for redo and in reverse for undo.
+    All,
+}
+
+/// One recorded transaction. The history assigns `version` when the entry is pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry<T> {
+    pub label: SmolStr,
+    pub commands: Vec<T>,
+    pub version: u64,
+    pub mark_unsaved: bool,
+}
+
+impl<T> HistoryEntry<T> {
+    pub fn new(
+        label: impl Into<SmolStr>,
+        commands: impl IntoIterator<Item = T>,
+        mark_unsaved: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            commands: commands.into_iter().collect(),
+            version: 0,
+            mark_unsaved,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReplayEntry<T> {
+    undo: HistoryEntry<T>,
+    redo: Option<HistoryEntry<T>>,
+    merge: MergeMode,
+    before: u64,
+    after: u64,
+}
+
+impl<T> ReplayEntry<T> {
+    fn redo(&self) -> &HistoryEntry<T> {
+        self.redo.as_ref().unwrap_or(&self.undo)
+    }
+}
+
+/// Document-owned history of already applied, labeled transactions.
 #[derive(Debug)]
 pub struct EditHistory<T> {
-    entries: VecDeque<T>,
+    entries: VecDeque<ReplayEntry<T>>,
     cursor: usize,
     capacity: usize,
+    version: u64,
+    saved_version: u64,
+    revision: u64,
+    saved_revision: u64,
 }
 
 impl<T> Default for EditHistory<T> {
@@ -269,47 +325,185 @@ impl<T> Default for EditHistory<T> {
 impl<T> EditHistory<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
+            capacity,
             entries: VecDeque::new(),
             cursor: 0,
-            capacity,
+            version: 0,
+            saved_version: 0,
+            revision: 0,
+            saved_revision: 0,
         }
     }
 
-    pub fn undo_entry(&self) -> Option<&T> {
-        self.entries.get(self.cursor.checked_sub(1)?)
+    /// Cursor within the retained entries, immediately after the last applied entry.
+    pub fn cursor(&self) -> usize {
+        self.cursor
     }
 
-    pub fn redo_entry(&self) -> Option<&T> {
-        self.entries.get(self.cursor)
+    pub fn undo_len(&self) -> usize {
+        self.cursor
     }
 
+    pub fn redo_len(&self) -> usize {
+        self.entries.len() - self.cursor
+    }
+
+    pub fn undo_entry(&self) -> Option<&HistoryEntry<T>> {
+        let index = self.cursor.checked_sub(1)?;
+        Some(&self.entries.get(index)?.undo)
+    }
+
+    pub fn redo_entry(&self) -> Option<&HistoryEntry<T>> {
+        Some(self.entries.get(self.cursor)?.redo())
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        Some(&self.undo_entry()?.label)
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        Some(&self.redo_entry()?.label)
+    }
+
+    /// Monotonic version of persistent changes, including successful persistent undo and redo.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Version observed the last time the owner saved the document.
+    pub fn saved_version(&self) -> u64 {
+        self.saved_version
+    }
+
+    /// Identity of the current document state, restored by undo and redo.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Identity of the document state captured by the last save.
+    pub fn save_revision(&self) -> u64 {
+        self.saved_revision
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_version = self.version;
+        self.saved_revision = self.revision;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        self.trim();
+    }
+
+    /// Discards replayable entries while preserving the current document's save state.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cursor = 0;
+    }
+
+    /// Records an unlabeled persistent transaction and discards the current redo branch.
     pub fn push(&mut self, edit: T) {
+        self.push_with("", [edit], MergeMode::Disable, true);
+    }
+
+    /// Records commands the owner has already applied. A transient entry (`mark_unsaved ==
+    /// false`) remains undoable without changing the document version or dirty state.
+    /// A persistent entry never merges across the current save point or a redo branch.
+    pub fn push_with(
+        &mut self,
+        label: impl Into<SmolStr>,
+        commands: impl IntoIterator<Item = T>,
+        merge_mode: MergeMode,
+        mark_unsaved: bool,
+    ) {
+        self.push_entry(HistoryEntry::new(label, commands, mark_unsaved), merge_mode);
+    }
+
+    /// Records an already applied entry, assigning its version from this history.
+    pub fn push_entry(&mut self, mut entry: HistoryEntry<T>, merge: MergeMode) {
+        if entry.commands.is_empty() {
+            return;
+        }
+        let before = self.revision;
+        if entry.mark_unsaved {
+            self.version += 1;
+            self.revision = self.version;
+        }
+        entry.version = self.version;
+        let at_tip = self.cursor == self.entries.len();
         self.entries.truncate(self.cursor);
-        if self.capacity != 0 {
-            if self.entries.len() == self.capacity {
-                self.entries.pop_front();
+        if at_tip
+            && merge != MergeMode::Disable
+            && (!entry.mark_unsaved || before != self.saved_revision)
+            && let Some(previous) = self.entries.back_mut().filter(|previous| {
+                previous.undo.label == entry.label
+                    && previous.merge == merge
+                    && previous.undo.mark_unsaved == entry.mark_unsaved
+            })
+        {
+            previous.undo.version = entry.version;
+            match merge {
+                MergeMode::Ends => previous.redo = Some(entry),
+                MergeMode::All | MergeMode::Disable => {
+                    previous.undo.commands.extend(entry.commands)
+                }
             }
-            self.entries.push_back(edit);
-            self.cursor = self.entries.len();
+            previous.after = self.revision;
+        } else if self.capacity != 0 {
+            self.entries.push_back(ReplayEntry {
+                undo: entry,
+                merge,
+                redo: None,
+                before,
+                after: self.revision,
+            });
+            self.cursor += 1;
+            self.trim();
         }
     }
 
-    pub fn undo<E>(&mut self, replay: impl FnOnce(&T) -> Result<(), E>) -> Result<bool, E> {
-        let Some(edit) = self.undo_entry() else {
+    /// Undoes the last group, advancing the history only after a successful application.
+    /// Replay commands in reverse order.
+    /// Returns `Ok(false)` when there is no entry to undo.
+    pub fn try_undo<E>(&mut self, apply: impl FnOnce(&[T]) -> Result<(), E>) -> Result<bool, E> {
+        let Some(index) = self.cursor.checked_sub(1) else {
             return Ok(false);
         };
-        replay(edit)?;
-        self.cursor -= 1;
+        let entry = &self.entries[index];
+        apply(&entry.undo.commands)?;
+        self.replay(index, entry.before);
         Ok(true)
     }
 
-    pub fn redo<E>(&mut self, replay: impl FnOnce(&T) -> Result<(), E>) -> Result<bool, E> {
-        let Some(edit) = self.redo_entry() else {
+    /// Reapplies the last undone group, advancing the history only on success.
+    /// Returns `Ok(false)` when there is no entry to redo.
+    pub fn try_redo<E>(&mut self, apply: impl FnOnce(&[T]) -> Result<(), E>) -> Result<bool, E> {
+        let Some(entry) = self.entries.get(self.cursor) else {
             return Ok(false);
         };
-        replay(edit)?;
-        self.cursor += 1;
+        apply(&entry.redo().commands)?;
+        self.replay(self.cursor + 1, entry.after);
         Ok(true)
+    }
+
+    fn replay(&mut self, cursor: usize, revision: u64) {
+        if self.revision != revision {
+            self.version += 1;
+            self.revision = revision;
+        }
+        self.cursor = cursor;
+    }
+
+    fn trim(&mut self) {
+        let excess = self.entries.len().saturating_sub(self.capacity);
+        let applied = excess.min(self.cursor);
+        self.entries.drain(..applied);
+        self.cursor -= applied;
+        self.entries.truncate(self.capacity);
     }
 
     /// Wraps the host's applying sink and records only successful, nonempty canonical edits.
@@ -336,7 +530,12 @@ impl<T: From<DocumentEdit>> TransactionSink for HistorySink<'_, T> {
     fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
         let receipt = self.sink.apply(edit)?;
         if !receipt.applied.changes.is_empty() {
-            self.history.push(receipt.applied.clone().into());
+            self.history.push_with(
+                receipt.applied.label.clone(),
+                [receipt.applied.clone().into()],
+                MergeMode::Disable,
+                true,
+            );
         }
         Ok(receipt)
     }

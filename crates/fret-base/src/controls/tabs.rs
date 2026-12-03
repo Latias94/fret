@@ -7,7 +7,7 @@ use fret_core::{
     layout::{Length, Position},
     semantics::Orientation,
 };
-use fret_data::UiValue;
+use fret_data::{DataStore, UiValue, patch::MountedBlueprint};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -15,7 +15,7 @@ use smol_str::SmolStr;
 use crate::{
     ControlProjector, ControlState, PartBinding,
     projector::{Projection, activatable, activation},
-    registry::{INDICATOR, PANEL, STRIP, TAB},
+    registry::{CLOSE, INDICATOR, PANEL, STRIP, TAB},
 };
 
 #[derive(Debug)]
@@ -50,6 +50,8 @@ pub(crate) struct Tab {
     pub key: SmolStr,
     pub header: NodeId,
     pub panel: Option<NodeId>,
+    pub close: Option<NodeId>,
+    pub closable: bool,
 }
 
 impl Tabs {
@@ -73,6 +75,8 @@ impl Tabs {
         &mut self,
         tree: &UiTree,
         root: NodeId,
+        mount: &MountedBlueprint,
+        store: &DataStore,
         parts: &[PartBinding],
         keys: &FxHashMap<NodeId, SmolStr>,
     ) {
@@ -88,10 +92,37 @@ impl Tabs {
                 .filter(|part| part.owner.part == TAB)
                 .filter_map(|part| {
                     let key = keys.get(&part.node)?;
+                    let close = parts
+                        .iter()
+                        .find(|close| {
+                            close.owner.part == CLOSE
+                                && (std::iter::successors(tree.parent(close.node), |&node| {
+                                    tree.parent(node)
+                                })
+                                .take_while(|&node| node != root)
+                                .any(|node| node == part.node)
+                                    || mount
+                                        .active_prop(store, close.node, "item-key")
+                                        .and_then(|value| value.as_str().map(SmolStr::new))
+                                        .as_ref()
+                                        == Some(key))
+                        })
+                        .map(|close| close.node);
+                    let closable = match mount.active_prop(store, part.node, "closable") {
+                        Some(UiValue::Bool(value)) => value,
+                        _ => {
+                            close.is_some()
+                                || mount
+                                    .event_action(root, &fret_core::EventKind::named("close"))
+                                    .is_some()
+                        }
+                    };
                     Some(Tab {
                         key: key.clone(),
                         header: part.node,
                         panel: panels.get(key).copied(),
+                        close,
+                        closable,
                     })
                 }),
         );
@@ -180,6 +211,22 @@ impl Tabs {
             } else {
                 FocusMode::Click
             };
+            if let Some(close) = tab.close {
+                activation(tree, close, FocusMode::All, ControlKeys::empty());
+                projector.project(
+                    tree,
+                    control.spec,
+                    close,
+                    Some(CLOSE),
+                    Projection {
+                        semantics: fret_core::semantics::ControlSemantics {
+                            actions: activatable(tab.closable && enabled(tree, tab.header)),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
             activation(tree, tab.header, focus, self.control_keys());
             projector.project(tree, control.spec, tab.header, Some(TAB), projection);
         }

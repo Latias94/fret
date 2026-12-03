@@ -778,3 +778,183 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
         assert_eq!(ui.tree.len(), count);
     }
 }
+
+#[test]
+fn dock_tabs_request_close_from_middle_click_and_close_button() {
+    let source = SOURCE
+        .replace("action file_sample", "action file_sample\naction close_page")
+        .replace("id=seasons default-value", "id=seasons on-close=close_page default-value")
+        .replace("text \"Spring\" id=spring_tab part=tab item-key=spring width=70", "box id=spring_tab part=tab item-key=spring width=70 closable=#true {\n                    text \"Spring\" width=44 pointer-filter=ignore-tree\n                    button id=close_spring part=close width=24 height=24\n                }")
+        .replace("id=autumn_tab part=tab", "id=autumn_tab closable=#false part=tab");
+    let mut ui = Harness::from_source(&source);
+    let mouse = PointerId::Mouse;
+    for (node, button) in [
+        ("spring_tab", PointerButton::Middle),
+        ("close_spring", PointerButton::Primary),
+        ("autumn_tab", PointerButton::Middle),
+    ] {
+        let rect = ui.tree.bounds(ui.node(node)).unwrap();
+        let point = [rect.x + rect.width * 0.25, rect.y + rect.height * 0.5];
+        ui.dispatch(InputEvent::PointerDown {
+            id: mouse,
+            button,
+            point,
+        });
+        ui.dispatch(InputEvent::PointerUp {
+            id: mouse,
+            button,
+            point,
+        });
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        if node == "autumn_tab" {
+            assert!(actions.is_empty());
+        } else {
+            assert!(
+                matches!(actions.as_slice(), [UiAction::Trigger { action, payload: Some(value), .. }]
+                if ui.store.action_interner().resolve(*action) == Some("close_page") && value.as_str() == Some("spring")),
+                "{node}: {actions:?}"
+            );
+        }
+    }
+    assert_eq!(ui.value("seasons").as_str(), Some("spring"));
+}
+
+#[test]
+fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
+    let source = SOURCE
+        .replace(
+            "action file_sample",
+            "action file_sample\naction close_page",
+        )
+        .replace(
+            "id=seasons default-value",
+            "id=seasons on-close=close_page default-value",
+        )
+        .replace("part=tab item-key=", "part=tab closable=#true item-key=");
+    let mut ui = Harness::from_source(&source);
+    let point = |key| {
+        let rect = ui.tree.bounds(ui.node(key)).unwrap();
+        [rect.x + 5.0, rect.y + rect.height / 2.0]
+    };
+    let spring = point("spring_tab");
+    let summer = point("summer_tab");
+    let outside = point("ledger_handle");
+    let id = PointerId::Mouse;
+    let button = PointerButton::Middle;
+    for (start, end) in [(outside, summer), (spring, summer)] {
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            button,
+            point: start,
+        });
+        ui.dispatch(InputEvent::PointerMove {
+            id,
+            point: end,
+            delta: [end[0] - start[0], end[1] - start[1]],
+        });
+        ui.dispatch(InputEvent::PointerUp {
+            id,
+            button,
+            point: end,
+        });
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    }
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        button,
+        point: summer,
+    });
+    ui.dispatch(InputEvent::PointerCancel { id });
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        button,
+        point: summer,
+    });
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        button,
+        point: summer,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        button,
+        point: summer,
+    });
+    assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
+        [UiAction::Trigger { action, payload: Some(value), .. }]
+        if ui.store.action_interner().resolve(*action) == Some("close_page") && value.as_str() == Some("summer")));
+}
+
+#[test]
+fn sibling_menu_groups_switch_through_the_popup_shield() {
+    let source = SOURCE
+        .replace("menu_bar id=bench", "box id=bench")
+        .replace(
+            "menu part=entry id=tools",
+            "menu id=tools menu-group=workbench",
+        )
+        .replace(
+            "menu part=entry id=plants",
+            "menu id=plants menu-group=workbench",
+        );
+    let mut ui = Harness::from_source(&source);
+    assert!(ui.activate("tools_tab"));
+    ui.layout();
+    let rect = ui.tree.bounds(ui.node("plants_tab")).unwrap();
+    ui.dispatch(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point: [rect.x + 1.0, rect.y + rect.height / 2.0],
+        delta: [100.0, 0.0],
+    });
+    assert_eq!(ui.value("tools"), &UiValue::Bool(false));
+    assert_eq!(ui.value("plants"), &UiValue::Bool(true));
+}
+
+#[test]
+fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
+    let source = SOURCE
+        .replace("action file_sample", "action file_sample\naction menu_open")
+        .replace("menu_bar id=bench", "box id=bench")
+        .replace("menu part=entry id=tools width", "menu id=tools menu-group=workbench open=\"{tools_open}\" on-open-change=menu_open width")
+        .replace("menu part=entry id=plants", "menu id=plants menu-group=workbench")
+        .replace("        }\n        context_menu id=context", r#"
+            menu id=seeds menu-group=workbench width=90 {
+                text "Seeds" id=seeds_tab part=trigger width=90 height=26
+                box id=seeds_items part=content width=90 height=26 {
+                    text "Sow" part=item height=26
+                }
+            }
+        }
+        context_menu id=context"#);
+    for next in [Some("seeds_tab"), Some("ledger_handle"), None] {
+        let mut ui = Harness::from_source(&source);
+        assert!(ui.activate("tools_tab"));
+        let opening = ui.open_request("tools", true);
+        ui.acknowledge(opening, true, 1);
+        let hover = |ui: &mut Harness, key| {
+            let rect = ui.tree.bounds(ui.node(key)).unwrap();
+            ui.dispatch(InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                point: [rect.x + 5.0, rect.y + rect.height / 2.0],
+                delta: [10.0, 0.0],
+            });
+        };
+        hover(&mut ui, "plants_tab");
+        let closing = ui.open_request("tools", false);
+        if let Some(key) = next {
+            hover(&mut ui, key);
+        } else {
+            ui.dispatch(InputEvent::PointerLeave {
+                id: PointerId::Mouse,
+            });
+        }
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        ui.acknowledge(closing, false, 2);
+        assert_eq!(ui.value("tools"), &UiValue::Bool(false));
+        assert_eq!(ui.value("plants"), &UiValue::Bool(false));
+        assert_ne!(ui.tree.focused(), Some(ui.node("plants_tab")));
+        assert_eq!(ui.value("seeds"), &UiValue::Bool(next == Some("seeds_tab")));
+    }
+}

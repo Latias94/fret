@@ -4,7 +4,7 @@ use fret_core::{
     ChangeSource, CommandContext, FocusMode, InputEvent, NodeId, PointerId, PseudoState as P,
     SeatId, UiTree,
     behaviors::{Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementTarget},
-    input::{ControlKeys, KeyCode, NavDirection, PointerButton, PointerCapture},
+    input::{ControlKeys, HitFilter, KeyCode, NavDirection, PointerButton, PointerCapture},
     semantics::{HasPopup, Orientation, SemanticsActions as A, SemanticsRole as R},
 };
 use fret_data::{
@@ -61,7 +61,11 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     parts: &POPUP_PARTS,
     schema_parts: &schema_parts(POPUP_PARTS),
     ports: &[OPEN, action_port("open-change"), action_port("select")],
-    properties: &[OPEN.value_properties()[0], OPEN.value_properties()[1]],
+    properties: &[
+        OPEN.value_properties()[0],
+        OPEN.value_properties()[1],
+        PropSpec::new("menu-group", PropType::Text),
+    ],
     projections: &[
         project(None, R::Box, P::INVALID, OPEN_STATE),
         project(
@@ -211,7 +215,10 @@ impl Menus {
     }
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
-        self.group = prop("group").as_str().map(SmolStr::new).unwrap_or_default();
+        self.group = prop(if self.popup() { "menu-group" } else { "group" })
+            .as_str()
+            .map(SmolStr::new)
+            .unwrap_or_default();
         self.deadzone = scalar(&prop("deadzone"))
             .unwrap_or(12.0)
             .clamp(0.0, f64::from(f32::MAX)) as f32;
@@ -346,7 +353,10 @@ impl BaseRuntime {
                     return Some(node);
                 };
                 let child = &self.controls[child];
-                if child.spec.kind == ControlKind::Menu {
+                if matches!(
+                    child.spec.kind,
+                    ControlKind::Menu | ControlKind::ContextMenu
+                ) {
                     child.part(TRIGGER)
                 } else {
                     Some(node)
@@ -894,7 +904,7 @@ impl BaseRuntime {
         tree: &mut UiTree,
         key: EditKey,
         closed: bool,
-    ) -> Option<MenuBarSwitch> {
+    ) -> Option<MenuSwitch> {
         let Behavior::Menus(menu) = &mut self.controls[key.control].behavior else {
             return None;
         };
@@ -910,8 +920,137 @@ impl BaseRuntime {
                 let _ = menu.open.resolve_dismissal(tree, attempt, closed);
                 None
             }
-            MenuCompletion::Switch(switch) => closed.then_some(switch),
+            MenuCompletion::Switch { target, .. } => target.filter(|_| closed),
         }
+    }
+
+    pub(super) fn hover_switch_menu(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        filter: Option<&HitFilter<'_>>,
+    ) {
+        let (pointer, point) = match *event {
+            InputEvent::PointerMove { id, point, .. } if tree.pointer_capture(id).is_none() => {
+                (Some(id), Some(point))
+            }
+            InputEvent::PointerMove { id, .. }
+            | InputEvent::PointerLeave { id }
+            | InputEvent::PointerCancel { id } => (Some(id), None),
+            InputEvent::WindowFocus(false) => (None, None),
+            _ => return,
+        };
+        let mut hovered = pointer.zip(point).and_then(|(pointer, point)| {
+            self.hovered_menu_switch(tree, surface, event.seat(), pointer, point, filter)
+        });
+        for write in &self.in_flight_writes {
+            let id = write.key.control;
+            let control = &mut self.controls[id];
+            if control
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.surface.root == surface)
+                && let Behavior::Menus(menu) = &mut control.behavior
+                && let Some((
+                    key,
+                    MenuCompletion::Switch {
+                        target,
+                        pointer: Some(pending_pointer),
+                    },
+                )) = &mut menu.completion
+                && *key == write.key
+                && pointer.is_none_or(|pointer| *pending_pointer == pointer)
+            {
+                // Keep the close transaction and replace its continuation with the current hit.
+                *target = if hovered
+                    .as_ref()
+                    .is_some_and(|(previous, _)| *previous == id)
+                {
+                    hovered.take().map(|(_, switch)| switch)
+                } else {
+                    None
+                };
+            }
+        }
+        if let Some((previous, switch)) = hovered {
+            self.close_for_menu_switch(tree, store, previous, switch, pointer);
+        }
+    }
+
+    fn hovered_menu_switch(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        pointer: PointerId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+    ) -> Option<(ControlId, MenuSwitch)> {
+        let top = tree
+            .layers()
+            .top_overlay(surface)
+            .filter(|layer| layer.kind == LayerKind::Menu)?;
+        // Find the top-level popup even when one of its submenus is active.
+        let mut active = top;
+        while let Some(parent) = active.parent_layer.and_then(|parent| {
+            tree.layers()
+                .paint_order_in(surface)
+                .find(|layer| layer.root == parent && layer.kind == LayerKind::Menu)
+        }) {
+            active = parent;
+        }
+        let previous = self.part_owner(active.root)?.control;
+        let hit = tree.menu_bar_hit_test(surface, top.root, point, filter)?;
+        let (next, trigger) = self.target(tree, hit)?;
+        if previous == next
+            || self.controls[next].part(TRIGGER) != Some(trigger)
+            || !tree.eligibility(trigger).is_focus_eligible()
+            || !self.controls[next].writable()
+        {
+            return None;
+        }
+        let scope = if let Some(bar) = self.enclosing_menu(tree, self.controls[next].root)
+            && self.controls[bar].spec.kind == ControlKind::MenuBar
+            && self.menu_items(bar).contains(&trigger)
+            && self.enclosing_menu(tree, self.controls[previous].root) == Some(bar)
+        {
+            MenuSwitchScope::Bar(bar)
+        } else if self.same_menu_group(tree, previous, next) {
+            MenuSwitchScope::Group { previous, next }
+        } else {
+            return None;
+        };
+        Some((
+            previous,
+            MenuSwitch {
+                scope,
+                trigger,
+                trigger_identity: tree.semantics_id(trigger),
+                surface,
+                seat,
+                source: pointer.source(),
+            },
+        ))
+    }
+
+    fn same_menu_group(&self, tree: &UiTree, previous: ControlId, next: ControlId) -> bool {
+        let (Some(previous), Some(next)) = (self.controls.get(previous), self.controls.get(next))
+        else {
+            return false;
+        };
+        let (Behavior::Menus(active), Behavior::Menus(candidate)) =
+            (&previous.behavior, &next.behavior)
+        else {
+            return false;
+        };
+        active.popup()
+            && candidate.popup()
+            && !active.group.is_empty()
+            && active.group == candidate.group
+            && tree.parent(previous.root) == tree.parent(next.root)
+            && self.enclosing_menu(tree, previous.root).is_none()
     }
 
     pub(super) fn route_menus(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -965,16 +1104,6 @@ impl BaseRuntime {
                     },
                 )
                 .is_some();
-        }
-        if let InputEvent::PointerMove { .. } = input.event
-            && let Some((id, trigger)) = input.target.and_then(|node| self.target(input.tree, node))
-            && self.controls[id].part(TRIGGER) == Some(trigger)
-            && let Some(bar) = self.enclosing_menu(input.tree, self.controls[id].root)
-            && self.controls[bar].spec.kind == ControlKind::MenuBar
-            && let Some(previous) = self.bar_popup(input.tree, bar).filter(|&open| open != id)
-        {
-            self.switch_bar_menu(input, bar, Some(previous), trigger);
-            return false;
         }
         let Some(claimed) = input.tree.input_control_key() else {
             return false;
@@ -1158,8 +1287,8 @@ impl BaseRuntime {
         previous: Option<ControlId>,
         next: NodeId,
     ) {
-        let switch = MenuBarSwitch {
-            bar,
+        let switch = MenuSwitch {
+            scope: MenuSwitchScope::Bar(bar),
             trigger: next,
             trigger_identity: input.tree.semantics_id(next),
             surface: input.surface,
@@ -1170,57 +1299,85 @@ impl BaseRuntime {
             if self.controls[id].part(TRIGGER) == Some(next) {
                 return;
             }
-            let target = self.controls[id]
-                .part(CONTENT)
-                .unwrap_or(self.controls[id].root);
-            self.write_menu(
-                input.tree,
-                input.store,
-                id,
-                MenuIntent {
-                    surface: switch.surface,
-                    target,
-                    seat: switch.seat,
-                    source: switch.source,
-                    point: None,
-                    open: false,
-                    completion: Some(MenuCompletion::Switch(switch)),
-                },
-            );
+            self.close_for_menu_switch(input.tree, input.store, id, switch, None);
         } else {
-            self.finish_bar_switch(input.tree, input.store, switch, false);
+            self.finish_menu_switch(input.tree, input.store, switch, false);
         }
     }
 
-    pub(super) fn finish_bar_switch(
+    fn close_for_menu_switch(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        switch: MenuBarSwitch,
+        id: ControlId,
+        switch: MenuSwitch,
+        pointer: Option<PointerId>,
+    ) {
+        let target = self.controls[id]
+            .part(CONTENT)
+            .unwrap_or(self.controls[id].root);
+        self.write_menu(
+            tree,
+            store,
+            id,
+            MenuIntent {
+                surface: switch.surface,
+                target,
+                seat: switch.seat,
+                source: switch.source,
+                point: None,
+                open: false,
+                completion: Some(MenuCompletion::Switch {
+                    target: Some(switch),
+                    pointer,
+                }),
+            },
+        );
+    }
+
+    pub(super) fn finish_menu_switch(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        switch: MenuSwitch,
         open: bool,
     ) {
-        let MenuBarSwitch {
-            bar,
+        let MenuSwitch {
+            scope,
             trigger,
             trigger_identity,
             surface,
             seat,
             source,
         } = switch;
-        if self.controls.get(bar).is_none()
+        let valid = match scope {
+            MenuSwitchScope::Bar(bar) => {
+                self.controls.contains_key(bar) && self.menu_items(bar).contains(&trigger)
+            }
+            MenuSwitchScope::Group { previous, next } => {
+                self.same_menu_group(tree, previous, next)
+                    && self.controls[next].part(TRIGGER) == Some(trigger)
+                    && self.controls[next].writable()
+            }
+        };
+        if !valid
             || tree.semantics_id(trigger) != trigger_identity
-            || !self.menu_items(bar).contains(&trigger)
             || !tree.set_focus_for_seat(surface, seat, trigger)
         {
             return;
         }
-        if let Behavior::Menus(menu) = &mut self.controls[bar].behavior {
-            menu.tab_stop = Some(trigger);
+        if let MenuSwitchScope::Bar(bar) = scope {
+            if let Behavior::Menus(menu) = &mut self.controls[bar].behavior {
+                menu.tab_stop = Some(trigger);
+            }
+            self.project(tree, bar);
         }
-        self.project(tree, bar);
         if open
             && let Some(owner) = self.part_owner(trigger)
-            && self.controls[owner.control].spec.kind == ControlKind::Menu
+            && matches!(
+                self.controls[owner.control].spec.kind,
+                ControlKind::Menu | ControlKind::ContextMenu
+            )
         {
             self.write_menu(
                 tree,
@@ -1399,12 +1556,24 @@ struct MenuIntent {
 #[derive(Debug)]
 enum MenuCompletion {
     Dismiss(DismissAttempt),
-    Switch(MenuBarSwitch),
+    Switch {
+        target: Option<MenuSwitch>,
+        pointer: Option<PointerId>,
+    },
 }
 
 #[derive(Debug)]
-pub(super) struct MenuBarSwitch {
-    bar: ControlId,
+enum MenuSwitchScope {
+    Bar(ControlId),
+    Group {
+        previous: ControlId,
+        next: ControlId,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct MenuSwitch {
+    scope: MenuSwitchScope,
     trigger: NodeId,
     trigger_identity: u64,
     surface: NodeId,

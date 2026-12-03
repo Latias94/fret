@@ -719,3 +719,100 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
     assert!(!draws.commands().is_empty());
     assert!(scene.close());
 }
+
+#[test]
+fn host_can_arm_pick_from_a_skin_action_and_consume_only_the_matching_gesture() {
+    let mut scene = Scene::new();
+    scene.open();
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(scene.tools.is_picking());
+    scene.sync();
+    let rect = scene.tree.visual_bounds(scene.leaf).unwrap();
+    let point = [rect.x + 1.0, rect.y + 1.0];
+    let surface = scene.subject.root();
+    let mut send = |event| {
+        scene
+            .tools
+            .pick_input(
+                &mut scene.tree,
+                &mut scene.store,
+                &mut [&mut scene.subject],
+                surface,
+                &event,
+            )
+            .unwrap()
+    };
+    let button = fret_core::PointerButton::Primary;
+    let id = fret_core::PointerId::Mouse;
+    assert!(send(InputEvent::PointerDown { id, button, point }));
+    assert!(!send(InputEvent::PointerUp {
+        id,
+        button: fret_core::PointerButton::Secondary,
+        point
+    }));
+    assert!(send(InputEvent::PointerUp { id, button, point }));
+    assert!(!send(InputEvent::PointerUp { id, button, point }));
+    assert_eq!(scene.tools.selected(), Some(scene.leaf));
+    assert_eq!(scene.tools.view(), Some(DevToolsView::Elements));
+    assert!(!scene.tools.is_picking());
+    assert!(scene.close());
+}
+
+#[test]
+fn picked_pointers_keep_their_paired_releases_across_panel_close() {
+    use fret_core::{PointerButton, PointerId};
+
+    let mut scene = Scene::new();
+    scene.open();
+    scene.sync();
+    let rect = scene.tree.visual_bounds(scene.leaf).unwrap();
+    let point = [rect.x + 1.0, rect.y + 1.0];
+    let send = |scene: &mut Scene, event| {
+        let surface = scene.subject.root();
+        scene
+            .tools
+            .pick_input(
+                &mut scene.tree,
+                &mut scene.store,
+                &mut [&mut scene.subject],
+                surface,
+                &event,
+            )
+            .unwrap()
+    };
+    let button = PointerButton::Primary;
+    for id in [PointerId::Mouse, PointerId::Touch(1), PointerId::Touch(2)] {
+        scene.action(actions::PICK, UiValue::Null);
+        assert!(send(
+            &mut scene,
+            InputEvent::PointerDown { id, button, point }
+        ));
+    }
+    let id = PointerId::Mouse;
+    assert!(send(
+        &mut scene,
+        InputEvent::PointerUp { id, button, point }
+    ));
+    // The presenter handles F12 by closing the panel before forwarding later pointer events.
+    assert!(scene.close());
+    let id = PointerId::Touch(1);
+    assert!(!send(
+        &mut scene,
+        InputEvent::PointerUp {
+            id,
+            button: PointerButton::Secondary,
+            point
+        }
+    ));
+    assert!(send(&mut scene, InputEvent::PointerCancel { id }));
+    assert!(!send(&mut scene, InputEvent::PointerCancel { id }));
+    let id = PointerId::Touch(2);
+    assert!(send(
+        &mut scene,
+        InputEvent::PointerUp { id, button, point }
+    ));
+    assert!(!send(
+        &mut scene,
+        InputEvent::PointerUp { id, button, point }
+    ));
+}

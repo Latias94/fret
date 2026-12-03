@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState};
 use fret_core::{
     EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
@@ -441,6 +443,133 @@ fn scroll_area_uses_the_viewport_offset_for_wheel_drag_keys_and_semantics() {
 }
 
 #[test]
+fn scroll_area_overlay_visibility_preserves_native_scrolling_and_fades() {
+    for visibility in ["always", "hover", "scrolling"] {
+        let source = SCROLL.replace(
+            "id=porthole",
+            &format!("id=porthole visibility={visibility}"),
+        );
+        let mut ui = Surface::new(&source, &[]);
+        let track = ui.node("latitude");
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            f32::from(visibility == "always")
+        );
+        ui.motion([40.0, 175.0], [40.0, 45.0]);
+        ui.layout();
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            f32::from(visibility != "scrolling")
+        );
+        assert!(ui.dispatch(InputEvent::Wheel {
+            id: PointerId::Mouse,
+            point: [40.0, 45.0],
+            delta: [0.0, 30.0],
+            modifiers: Modifiers::default(),
+        }));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 1.0);
+        ui.motion([40.0, 45.0], [40.0, 215.0]);
+        ui.layout();
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 1, Duration::from_millis(700));
+        near(
+            f64::from(ui.tree.style(track).unwrap().opacity),
+            if visibility == "always" { 1.0 } else { 0.5 },
+        );
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 2, Duration::from_millis(100));
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            f32::from(visibility == "always")
+        );
+    }
+}
+
+#[test]
+fn viewport_scrollbar_overlays_the_viewport_and_shares_visibility_behavior() {
+    for visibility in ["always", "hover", "scrolling"] {
+        let source = format!(
+            r#"
+template Orrery {{
+    box width=320 height=220 {{
+        scroll_bar visibility={visibility} width=280 height=140 {{
+            scroll_view id=shelf part=viewport scroll-axis=vertical width=280 height=140 {{
+                box id=chart width=280 height=420 flex-shrink=0
+            }}
+            box id=latitude part=track width=12 {{
+                box id=latitude-grip part=thumb width=8
+            }}
+        }}
+    }}
+}}
+"#
+        );
+        let mut ui = Surface::new(&source, &[]);
+        let viewport = ui.node("shelf");
+        let track = ui.node("latitude");
+        let thumb = ui.node("latitude-grip");
+        let bounds = ui.tree.bounds(viewport).unwrap();
+        let rail = ui.tree.bounds(track).unwrap();
+        near(
+            f64::from(rail.x + rail.width),
+            f64::from(bounds.x + bounds.width),
+        );
+        near(f64::from(rail.height), f64::from(bounds.height));
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            f32::from(visibility == "always")
+        );
+
+        ui.motion([40.0, 175.0], [40.0, 45.0]);
+        ui.layout();
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            f32::from(visibility != "scrolling")
+        );
+        let wheel = |point| InputEvent::Wheel {
+            id: PointerId::Mouse,
+            point,
+            delta: [0.0, 30.0],
+            modifiers: Modifiers::default(),
+        };
+        assert!(ui.dispatch(wheel([40.0, 45.0])));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 1.0);
+        assert!(ui.dispatch(wheel(ui.center("latitude-grip"))));
+        assert_eq!(ui.tree.scroll_offset(viewport)[1], 60.0);
+        assert!(ui.semantic("latitude-grip", SemanticsActions::SET_VALUE, Some(100.0)));
+        assert_eq!(ui.tree.scroll_offset(viewport)[1], 100.0);
+        assert!(ui.actions().is_empty());
+
+        ui.motion([40.0, 45.0], [40.0, 215.0]);
+        ui.layout();
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 1, Duration::from_millis(700));
+        near(
+            f64::from(ui.tree.style(track).unwrap().opacity),
+            if visibility == "always" { 1.0 } else { 0.5 },
+        );
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 2, Duration::from_millis(100));
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            f32::from(visibility == "always")
+        );
+
+        let _ = ui
+            .tree
+            .node_mut(ui.node("chart"))
+            .unwrap()
+            .edit_style(|style| {
+                style.height = fret_core::layout::Length::Px(70.0);
+            });
+        ui.layout();
+        assert_eq!(ui.tree.scroll_limit(viewport)[1], 0.0);
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 0.0);
+        assert_eq!(ui.tree.focus_mode(thumb), fret_core::FocusMode::None);
+    }
+}
+
+#[test]
 fn standalone_scrollbar_uses_virtual_metrics_and_nonoverflowing_axes_are_not_tabbable() {
     let source = SCROLL.replace("width=560 height=420", "width=560 height=70");
     let mut ui = Surface::new(&source, &[]);
@@ -715,4 +844,41 @@ fn number_scrub_can_use_an_absolute_host_transaction() {
     ] if begin == commit),
         "{actions:?}"
     );
+}
+
+#[test]
+fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
+    let rtl = SLIDER
+        .replace("@COLLISION@", "none")
+        .replace("id=beam class", "id=beam direction=rtl class");
+    let ui = Surface::new(&rtl, &[("channels", values(&[20.0, 50.0, 80.0]))]);
+    let rail = ui.tree.bounds(ui.node("groove")).unwrap();
+    let band = ui.tree.bounds(ui.node("band")).unwrap();
+    assert!(ui.center("peg-a")[0] > ui.center("peg-b")[0]);
+    assert!(ui.center("peg-b")[0] > ui.center("peg-c")[0]);
+    near(f64::from(band.x - rail.x), 60.0);
+    near(f64::from(band.width), 180.0);
+
+    let vertical = r#"
+        template Orrery {
+            slider id=beam orientation=vertical default-value=75 min=0 max=100 step=5 width=24 height=100 {
+                box id=groove part=track width=10 height=100 {
+                    box id=band part=fill pointer-filter=ignore-tree
+                }
+                box id=peg-a part=thumb width=12 height=10 position=absolute
+            }
+        }
+    "#;
+    let mut ui = Surface::new(vertical, &[]);
+    let rail = ui.tree.bounds(ui.node("groove")).unwrap();
+    let band = ui.tree.bounds(ui.node("band")).unwrap();
+    near(f64::from(band.y - rail.y), 25.0);
+    near(f64::from(band.height), 75.0);
+    assert_eq!(
+        ui.tree.semantic_node(ui.node("peg-a")).unwrap().orientation,
+        Some(Orientation::Vertical)
+    );
+    ui.focus("peg-a");
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Up), Modifiers::default()));
+    near(ui.state("beam").accepted_value().as_f64().unwrap(), 80.0);
 }
