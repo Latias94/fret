@@ -37,13 +37,15 @@ use crate::{
 };
 
 const ROW_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
-const TREE_PARTS: [ControlPartSpec; 4] = [
+const INDENT: PartId = PartId("indent");
+const TREE_PARTS: [ControlPartSpec; 5] = [
     ControlPartSpec::new(CONTENT.0, Count::One),
     ControlPartSpec::new(ITEM.0, Count::ZeroOrMore),
+    ControlPartSpec::new(INDENT.0, Count::ZeroOrMore),
     ControlPartSpec::new(INPUT.0, Count::ZeroOrMore),
     ControlPartSpec::new(TRIGGER.0, Count::ZeroOrMore),
 ];
-const TREE_SCHEMA: [PartSpec; 4] = schema_parts(TREE_PARTS);
+const TREE_SCHEMA: [PartSpec; 5] = schema_parts(TREE_PARTS);
 const ROW_FIELDS: [&str; 2] = ["row_key", "label"];
 const AUTO_EXPAND: Duration = Duration::from_millis(500);
 const NAV_KEYS: ControlKeys = ControlKeys::HORIZONTAL
@@ -433,6 +435,7 @@ fn push_siblings(pending: &mut Vec<(usize, usize, usize)>, entries: &[Entry], si
 #[derive(Debug, Clone, Copy)]
 struct RowParts {
     item: NodeId,
+    indent: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
 }
@@ -456,9 +459,10 @@ impl RowParts {
             name: ITEM.0,
             requirement: "is required",
         })?;
+        let indent = part(INDENT)?;
         let trigger = part(TRIGGER)?;
         let input = part(INPUT)?;
-        for (role, node) in [(TRIGGER, trigger), (INPUT, input)] {
+        for (role, node) in [(INDENT, indent), (TRIGGER, trigger), (INPUT, input)] {
             if node.is_some_and(|node| !within(tree, node, item)) {
                 return Err(TreeViewError::RowPart {
                     name: role.0,
@@ -478,6 +482,7 @@ impl RowParts {
         }
         Ok(Self {
             item,
+            indent,
             trigger,
             input,
         })
@@ -486,6 +491,7 @@ impl RowParts {
     fn nodes(self) -> impl Iterator<Item = (PartId, NodeId)> {
         [
             (ITEM, Some(self.item)),
+            (INDENT, self.indent),
             (TRIGGER, self.trigger),
             (INPUT, self.input),
         ]
@@ -1123,11 +1129,22 @@ impl Rows {
                 {
                     let _ = self.pool.set_guarded(store, token, path, label);
                 }
+                let depth = model.entries[model.visible[index]].depth;
+                let indent_px = depth as f32 * indentation;
+                if let Some(indent) = parts.indent {
+                    tree.node_mut(indent)?.edit_style(|style| {
+                        style.width = Length::Px(indent_px);
+                        style.flex_shrink = 0.0;
+                    })?;
+                }
                 tree.node_mut(root)?.edit_style(|style| {
                     style.position = Position::Absolute;
                     style.inset.top = Length::Px(axis.prefix(index) as f32);
-                    let depth = model.entries[model.visible[index]].depth;
-                    style.inset.start = Length::Px(depth as f32 * indentation);
+                    style.inset.start = Length::Px(if parts.indent.is_some() {
+                        0.0
+                    } else {
+                        indent_px
+                    });
                     style.inset.end = Length::Px(0.0);
                     style.width = Length::Auto;
                     style.height = Length::Px(row_height);
@@ -1472,15 +1489,14 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return;
         }
-        let mut changed: SmallVec<[_; 4]> = self
-            .pooled_trees
-            .iter()
-            .copied()
-            .filter(|&id| self.tree_view_needs_layout(tree, id))
-            .collect();
-        changed.sort_unstable();
-        for id in changed {
-            let _ = self.refresh_tree_view(tree, store, id);
+        let mut trees: SmallVec<[_; 4]> = self.pooled_trees.iter().copied().collect();
+        trees.sort_unstable();
+        for id in trees {
+            if self.tree_view_needs_layout(tree, id) {
+                let _ = self.refresh_tree_view(tree, store, id);
+            } else if let Some(rows) = self.tree_view_mut(id).and_then(|view| view.rows.as_mut()) {
+                let _ = rows.pool.flush(tree, store);
+            }
         }
     }
 

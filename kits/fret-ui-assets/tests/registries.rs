@@ -734,6 +734,7 @@ fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
         .surface_environment_path(tester.tree.id(), tester.root(), "$env.color-scheme")
         .unwrap();
     assert!(tester.store.set(scheme, text("dark")));
+    attach_outliner(&mut tester, "studio::TreeOutlinerRow");
     register_mono(&mut tester);
     tester.pump(Duration::ZERO).unwrap();
     let trigger = keyed(&tester, "dialog-trigger");

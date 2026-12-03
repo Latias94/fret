@@ -738,7 +738,18 @@ impl Collection {
         if !self.palette() || part == INPUT {
             projection.semantics.active_descendant = active;
         }
-        projection.semantics.actions = activatable(part == TRIGGER);
+        let mut actions = activatable(part == TRIGGER);
+        if part == TRIGGER && self.popup() {
+            actions.set(
+                fret_core::semantics::SemanticsActions::EXPAND,
+                !self.open.presented,
+            );
+            actions.set(
+                fret_core::semantics::SemanticsActions::COLLAPSE,
+                self.open.presented,
+            );
+        }
+        projection.semantics.actions = actions;
         projection.attr("data-query", self.filter_query.clone());
         projection.attr("data-count", self.len().to_string());
         if let Some(value) = control.accepted.as_str() {

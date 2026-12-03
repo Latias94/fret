@@ -267,6 +267,8 @@ impl DragNumber {
             "idle"
         };
         let mut pseudo = control.projected_state();
+        let mixed = *control.displayed_value() == UiValue::Null;
+        pseudo.set(PseudoState::INDETERMINATE, mixed);
         let numeric = self.numeric(&control.accepted);
         let valid = numeric.is_valid();
         if !valid {

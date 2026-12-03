@@ -14,7 +14,7 @@ layer studio-workbench-inspector {
     }
     style ".workbench-input:focus-visible" { border-color $border.focus; ring-width 1; ring-color $border.focus; }
     style ".workbench-input:invalid" { border-color $status.danger; }
-    style ".workbench-input:disabled" { color $text.disabled; }
+    style ".workbench-input:disabled" { color $text.secondary; }
     style ".workbench-section" {
         width "100%"; height $density.section; flex-shrink 0; align-items center; gap $space.sm; padding-x $space.lg;
         bg $surface.section; border-bottom-width 1; border-color $border.default;

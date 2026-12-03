@@ -92,9 +92,12 @@ export template TreeOutlinerRow {
 
     box width="100%" height=$density.row {
         box id=row part=item class=studio-outliner-row focus-mode=accessibility {
-            box id=fold class=studio-outliner-fold {
-                box part=trigger class=studio-outliner-toggle aria-label="Expand or collapse" {
-                    use "icons::Icon" id=chevron path=$icons::icon.chevron-right size=14 color=$text.secondary
+            box flex-shrink=0 align-items=center {
+                box id=indent part=indent flex-shrink=0 pointer-filter=ignore-tree
+                box id=fold class=studio-outliner-fold {
+                    box part=trigger class=studio-outliner-toggle aria-label="Expand or collapse" {
+                        use "icons::Icon" id=chevron path=$icons::icon.chevron-right size=14 color=$text.secondary
+                    }
                 }
             }
             text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree

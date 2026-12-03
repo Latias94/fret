@@ -24,6 +24,11 @@ Before freezing the `.fret` grammar, audit high-frequency CSS/UI enum spellings 
 1. **Did-You-Mean & CSS-Habit Diagnostics**:
    - Emit structured diagnostic codes (e.g., `E001_KDL_BARE_BOOL`, `E012_INVALID_ENUM`, `E021_UNKNOWN_PROP`, `E031_DISALLOWED_CSS_COMBINATOR`) with edit-distance suggestions AND curated CSS/HTML habit hints (`>` / `+` / `~` / `::before`, `true`/`false`/`null` -> `#true`/`#false`/`#null`, `16px` -> `16` or `"16px"`, `#18181b` -> `"#18181b"`, `pointer-events` -> `pointer-filter`, `overflow: hidden` -> `clip-children #true`).
    - Specifically for `E031_DISALLOWED_CSS_COMBINATOR`, emit concrete O(1) rewrite guidance pointing authors and AI to Fret's three canonical cross-level patterns (`provide`/`consume`, `:checked`/`data-*` state projection, or semantic `part` in a `ControlSpec`).
+   - **Skin Contract Lints (Zero-Runtime Static Guardrails from `ControlSpec`)**: leverage `ControlSpec`'s authoritative `parts`, `ports`, and `projections` metadata inside `fret check` to catch silent skin wiring mistakes at edit/CI time:
+     - `W101_UNSTYLED_CONTROL_STATE` / dead-pseudo lint (e.g., styling `:focus-visible` on `select`'s `part=option` when `SELECT` keeps focus on `part=trigger` and projects `[data-active="true"]` onto active options, with an exact `fix:` hint).
+     - `W102_ACTION_WITHOUT_PART` (e.g., binding `on-rename` on `tree_view` whose row template omits `part=input`, or `on-close` on `tabs` omitting `part=close`).
+     - `W103_CONTROL_PART_AFFORDANCE` (e.g., `drag_number` `part=input` authored as plain `text` instead of `text_input` when styling `:indeterminate` without a `placeholder`).
+   - **Declarative `tree_view` Row Template Ergonomics**: support optional declarative `row-template=<TemplateName>` directly on `tree_view` (reducing mandatory Rust `set_tree_view_skin` boilerplate so multi-surface mounts like Dual views cannot silently render blank outliners).
 2. **AI-Optimized Machine Output (`--format=compact` & `--format=json`)**:
    - `--format=compact` prints one token-lean, zero-ANSI line per issue:
      `path:line:col [CODE] message | fix: <exact suggestion>`

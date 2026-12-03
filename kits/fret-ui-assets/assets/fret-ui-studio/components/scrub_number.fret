@@ -86,8 +86,8 @@ layer studio-scrub {
     style ".studio-scrub-input:invalid" { border-color $status.danger; }
     style ".studio-scrub-input:invalid:focus-visible" { border-color $status.danger; }
     style ".studio-scrub-input.joined:invalid:focus-visible" { border-color $status.danger; }
-    style ".studio-scrub-input:indeterminate" { color $text.secondary; }
-    style ".studio-scrub-input:disabled" { color $text.disabled; }
+    style ".studio-scrub-input:indeterminate" { color $text.secondary; placeholder-color $text.secondary; }
+    style ".studio-scrub-input:disabled" { color $text.disabled; placeholder-color $text.disabled; }
     style ".studio-scrub-feedback" { color $status.danger; font-family $font.ui; font-size $font.size-sm; }
 }
 
@@ -122,8 +122,8 @@ export template "ScrubNumber" {
                 text id=handle part=handle class=studio-scrub-handle class:compact="{compact}" value="{label}" \
                     class:axis-x="{axis == 'x'}" class:axis-y="{axis == 'y'}" class:axis-z="{axis == 'z'}" class:axis-w="{axis == 'w'}"
             }
-            text id=input part=input class=studio-scrub-input class:compact="{compact}" class:joined="{joined}" aria-label="{accessible_name}" \
-                labelled-by="{label_ref}" described-by="{reason_ref}"
+            text_input id=input part=input class=studio-scrub-input class:compact="{compact}" class:joined="{joined}" aria-label="{accessible_name}" \
+                placeholder="{target == null ? '—' : ''}" labelled-by="{label_ref}" described-by="{reason_ref}"
         }
         if "{feedback}" id=with-feedback {
             text "" id=feedback part=feedback class=studio-scrub-feedback

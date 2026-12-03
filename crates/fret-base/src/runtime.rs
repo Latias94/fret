@@ -282,9 +282,18 @@ impl BaseRuntime {
             if delta != MountDelta::default() {
                 receive(tree, store, mount, &delta);
             }
-            if was_retired
-                || (!self.sync_tabs_mount(mount, store) && !mount_root_missing(tree, mount))
-            {
+            if was_retired {
+                break;
+            }
+            if !self.sync_tabs_mount(mount, store) && !mount_root_missing(tree, mount) {
+                if tree.has_dirty_visuals() {
+                    let _ = mount.flush(tree, store)?;
+                    let follow = mount.take_delta(store);
+                    if follow != MountDelta::default() {
+                        self.reconcile(tree, store, mount, &follow);
+                        receive(tree, store, mount, &follow);
+                    }
+                }
                 break;
             }
         }
