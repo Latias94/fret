@@ -39,6 +39,23 @@ pub enum ControlEvent {
     Cancel,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemanticDispatch {
+    pub handled: bool,
+    pub edit_key: Option<EditKey>,
+    pub consumed_activate: bool,
+}
+
+impl SemanticDispatch {
+    fn from_edit(edit_key: Option<EditKey>) -> Self {
+        Self {
+            handled: edit_key.is_some(),
+            edit_key,
+            consumed_activate: false,
+        }
+    }
+}
+
 enum NumberTextOutcome {
     Edited,
     Committed,
@@ -69,6 +86,8 @@ pub(super) struct RoutedInput<'a> {
     pub ime_commit: bool,
     pub confirmed_field_edit: bool,
     pub capture_before: Option<PointerCapture>,
+    pub hit_filter: Option<&'a HitFilter<'a>>,
+    pub defer_dismissals: bool,
 }
 
 impl RoutedInput<'_> {
@@ -208,7 +227,8 @@ impl BaseRuntime {
                 }
                 Behavior::Collection(_) => {
                     return self
-                        .activate_collection(tree, store, surface, id, target, seat, source);
+                        .activate_collection(tree, store, surface, id, target, seat, source, false)
+                        .edit_key;
                 }
                 Behavior::Disclosure(_) => {
                     return self
@@ -329,6 +349,7 @@ impl BaseRuntime {
             snapshot,
             &mut response,
             options.hit_filter,
+            false,
         );
         response
     }
@@ -405,7 +426,25 @@ impl BaseRuntime {
         snapshot: ControlInputSnapshot,
         response: &mut InputResponse,
     ) {
-        self.route_input_with_hit_filter(tree, store, surface, event, snapshot, response, None);
+        self.route_input_with_hit_filter(
+            tree, store, surface, event, snapshot, response, None, false,
+        );
+    }
+
+    /// Routes control input while leaving managed layer dismissal decisions to the host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_host_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        snapshot: ControlInputSnapshot,
+        response: &mut InputResponse,
+    ) {
+        self.route_input_with_hit_filter(
+            tree, store, surface, event, snapshot, response, None, true,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,6 +457,7 @@ impl BaseRuntime {
         snapshot: ControlInputSnapshot,
         response: &mut InputResponse,
         filter: Option<&HitFilter<'_>>,
+        defer_dismissals: bool,
     ) {
         if response.ime_owned || response.suppressed || !self.owns(tree, store) {
             return;
@@ -515,6 +555,8 @@ impl BaseRuntime {
             ime_commit,
             confirmed_field_edit,
             capture_before,
+            hit_filter: filter,
+            defer_dismissals,
         };
         let text_edit = self.route_text_field(&mut input);
         input.confirmed_field_edit |= text_edit;
@@ -576,6 +618,7 @@ impl BaseRuntime {
             && !confirmed_field_edit
             && !routed
             && let Some(target) = tree.input_activation()
+            && !self.is_authored_palette_option(tree, target)
         {
             response.consumed |= self
                 .handle(
@@ -591,16 +634,15 @@ impl BaseRuntime {
                 )
                 .is_some();
         }
-        let attempts: smallvec::SmallVec<[_; 4]> = tree.take_matching_dismiss_attempts(|attempt| {
-            self.part_owner(attempt.root).is_some_and(|owner| {
-                matches!(
-                    self.controls[owner.control].behavior,
-                    Behavior::Menus(_) | Behavior::Layers(_)
-                )
-            })
-        });
-        for attempt in attempts {
-            response.consumed |= self.dismiss_attempt(tree, store, attempt);
+        if !defer_dismissals {
+            let attempts = tree.take_matching_dismiss_attempts(|attempt| {
+                self.part_owner(attempt.root).is_some_and(|owner| {
+                    matches!(self.controls[owner.control].behavior, Behavior::Menus(_))
+                })
+            });
+            for attempt in attempts {
+                response.consumed |= self.dismiss_attempt(tree, store, attempt);
+            }
         }
         self.settle_logical_focus(tree);
         if let Some(lock) = tree.take_pointer_lock_request() {
@@ -643,20 +685,96 @@ impl BaseRuntime {
         seat: SeatId,
         request: SemanticActionRequest,
     ) -> Option<EditKey> {
+        self.dispatch_semantic_detailed(tree, store, surface, seat, request)
+            .edit_key
+    }
+
+    pub fn dispatch_semantic_detailed(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        seat: SeatId,
+        request: SemanticActionRequest,
+    ) -> SemanticDispatch {
         let target = request.target;
-        if request.semantics_id != tree.semantics_id(target)
+        if !self.owns(tree, store)
+            || request.semantics_id != tree.semantics_id(target)
             || !tree.semantic_action_allowed(surface, target, request.action)
         {
-            return None;
+            return SemanticDispatch::default();
         }
-        if matches!(
-            request.action,
-            SemanticsActions::EXPAND | SemanticsActions::COLLAPSE
-        ) && let Some((id, _)) = self.target(tree, target)
-            && matches!(self.controls[id].behavior, Behavior::TreeView(_))
-        {
-            return self.semantic_tree_view(tree, store, surface, seat, request);
+        if request.action == SemanticsActions::SHOW_CONTEXT_MENU {
+            return SemanticDispatch {
+                handled: self.show_context_menu(tree, store, surface, seat, request),
+                ..Default::default()
+            };
         }
+        if let Some((id, owner)) = self.target(tree, target) {
+            match (request.action, self.controls[id].spec.kind) {
+                (SemanticsActions::ACTIVATE, ControlKind::HoldButton) => {
+                    let (handled, edit_key) = self.confirm_hold(
+                        tree,
+                        id,
+                        surface,
+                        owner,
+                        seat,
+                        ChangeSource::Programmatic,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key,
+                        consumed_activate: handled,
+                    };
+                }
+                (SemanticsActions::ACTIVATE, _)
+                    if self.collection(id).is_some()
+                        && tree.can_interact_for_seat(
+                            surface,
+                            seat,
+                            owner,
+                            Interaction::Activate,
+                        ) =>
+                {
+                    return self.activate_collection(
+                        tree,
+                        store,
+                        surface,
+                        id,
+                        owner,
+                        seat,
+                        ChangeSource::Programmatic,
+                        true,
+                    );
+                }
+                (SemanticsActions::EDIT_TEXT, _) => {
+                    return SemanticDispatch {
+                        handled: self.semantic_collection_edit(tree, surface, seat, id, target),
+                        ..Default::default()
+                    };
+                }
+                (SemanticsActions::EXPAND | SemanticsActions::COLLAPSE, ControlKind::TreeView) => {
+                    return SemanticDispatch::from_edit(
+                        self.semantic_tree_view(tree, store, surface, seat, request),
+                    );
+                }
+                _ => {}
+            }
+        }
+        SemanticDispatch::from_edit(
+            self.dispatch_semantic_edit(tree, store, surface, seat, request),
+        )
+    }
+
+    fn dispatch_semantic_edit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        seat: SeatId,
+        request: SemanticActionRequest,
+    ) -> Option<EditKey> {
+        let target = request.target;
         let event = match request.action {
             SemanticsActions::ACTIVATE | SemanticsActions::EXPAND | SemanticsActions::COLLAPSE => {
                 ControlEvent::Activate

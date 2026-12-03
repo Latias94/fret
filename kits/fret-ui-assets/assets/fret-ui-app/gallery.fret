@@ -384,7 +384,7 @@ export template GalleryCommandPalette {
         slot results {
             for id=showcase-palette-results item=command in="{showcase.palette_results}" key=id {
                 if "{contains(lower(command.label), lower(trim(search_query)))}" id=showcase-palette-match {
-                    button id=showcase-palette-result class=app-command-result width="100%" align-items=center justify-content=space-between \
+                    button id=showcase-palette-result part=option item-key="{command.id}" class=app-command-result width="100%" align-items=center justify-content=space-between \
                         disabled="{command.disabled}" aria-label="{command.label}" on-click="showcase.palette.pick" arg="{command.id}" {
                         text id=showcase-palette-label value="{command.label}" color="{command.disabled ? $text.disabled : $text.primary}" pointer-filter=ignore-tree
                         text id=showcase-palette-shortcut value="{command.shortcut}" color="{command.disabled ? $text.disabled : $text.secondary}" \

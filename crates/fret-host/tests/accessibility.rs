@@ -4,14 +4,17 @@ use fret_core::EventKind;
 use std::sync::Arc;
 
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId as AccessId, TreeId, TreeUpdate};
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_base::BaseRuntime;
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
     UiAction, UiTree, UiValue, WriteBinding,
-    behaviors::{Layer, LayerKind},
+    behaviors::{Layer, LayerKind, PlacementTarget},
+    layout::{Length, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNode, SemanticsNumeric},
     text::{Blob, GenericFamily, TextLayoutCache},
 };
+use fret_data::{DataStore, frame::SurfaceFrameInput, parse_blueprint, patch::MountedBlueprint};
 use fret_host::{
     a11y::{Accessibility, GraftTarget},
     dock::SurfaceId,
@@ -242,6 +245,430 @@ impl HostApp for SemanticHost {
         }
         self.claim
     }
+}
+
+struct HostedAccessibility {
+    ui: HostedSurface,
+    mount: MountedBlueprint,
+    bridge: Accessibility,
+    text: TextLayoutCache,
+}
+
+impl HostedAccessibility {
+    fn new(body: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut controls = BaseRuntime::default();
+        let source = format!("template Surface {{ box flex-direction=column {{ {body} }} }}");
+        let mount = controls
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(&source).unwrap(),
+                "Surface",
+                Default::default(),
+            )
+            .unwrap();
+        let root = mount.root();
+        let mut text = TextLayoutCache::new();
+        assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        Self {
+            ui: HostedSurface::new(tree, store, controls, root),
+            mount,
+            bridge,
+            text,
+        }
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.ui.tree.key(node) == Some(key))
+            .unwrap()
+    }
+
+    fn frame_input(&self, seconds: f32) -> SurfaceFrameInput {
+        SurfaceFrameInput::new(
+            self.ui.root,
+            ViewportMetrics::new([320.0, 240.0]),
+            1.0,
+            seconds,
+        )
+    }
+
+    fn tick(&mut self, seconds: f32) {
+        self.ui
+            .step(self.frame_input(seconds), &mut self.text, [&mut self.mount])
+            .unwrap();
+    }
+
+    fn publish(&mut self) -> TreeUpdate {
+        self.ui
+            .layout(self.frame_input(0.0).render_surface(), &mut self.text);
+        update(
+            &mut self.bridge,
+            &self.ui.tree,
+            self.ui.root,
+            &mut self.text,
+        )
+    }
+
+    #[track_caller]
+    fn send(&mut self, id: NodeId, action: Action, data: Option<ActionData>) {
+        let mut app = SemanticHost::default();
+        assert!(
+            self.ui.accessibility_action(
+                SurfaceId::ROOT,
+                &mut app,
+                &self.bridge,
+                request(id, action, data),
+            ),
+            "{action:?} was not handled for {id:?}; host requests: {:?}",
+            app.requests
+        );
+    }
+
+    fn assert_trigger(&mut self, target: NodeId, name: &str, argument: Option<&str>) {
+        let actions = self.ui.tree.drain_actions().collect::<Vec<_>>();
+        let [
+            UiAction::Trigger {
+                source,
+                action,
+                payload,
+                source_kind: ChangeSource::Programmatic,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected one {name} trigger, got {actions:?}");
+        };
+        assert_eq!(*source, target);
+        assert_eq!(self.ui.store.action_interner().resolve(*action), Some(name));
+        assert_eq!(payload.as_ref().and_then(UiValue::as_str), argument);
+    }
+}
+
+struct IgnoreAccessibilityChanges;
+
+impl TreeChangeHandler for IgnoreAccessibilityChanges {
+    fn node_added(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+    fn node_removed(&mut self, _: &NodeRef) {}
+}
+
+#[test]
+fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
+    let mut surface = HostedAccessibility::new(
+        r#"
+        hold_button id=hold hold-ms=250 on-press=seal {
+            box id=trigger part=trigger width=100 height=34 aria-label="Seal"
+        }
+        "#,
+    );
+    let trigger = surface.node("trigger");
+    let hold = surface.node("hold");
+    surface.tick(0.0);
+    let snapshot = surface.publish();
+    assert!(node(&snapshot, access_id(trigger)).supports_action(Action::Click));
+    assert!(!surface.ui.tree.has_anim_frame_request());
+
+    surface.send(trigger, Action::Click, None);
+    assert_eq!(
+        surface.ui.tree.state_attr(trigger, "data-state"),
+        Some("holding")
+    );
+    assert!(surface.ui.tree.take_anim_frame_request());
+    assert!(surface.ui.tree.pending_actions().is_empty());
+
+    surface.tick(0.125);
+    assert!(surface.ui.tree.take_anim_frame_request());
+    surface.tick(0.125);
+    assert_eq!(
+        surface.ui.tree.state_attr(trigger, "data-state"),
+        Some("ready")
+    );
+    assert!(surface.ui.tree.pending_actions().is_empty());
+    surface.publish();
+
+    surface.send(trigger, Action::Click, None);
+    surface.assert_trigger(hold, "seal", None);
+    assert_eq!(
+        surface.ui.tree.state_attr(trigger, "data-state"),
+        Some("idle")
+    );
+    surface.tick(0.25);
+    assert!(!surface.ui.tree.has_anim_frame_request());
+    assert!(surface.ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
+    for kind in ["combobox", "autocomplete"] {
+        let mut surface = HostedAccessibility::new(&format!(
+            r#"
+            {kind} {{
+                text_input id=editor part=input width=160 height=24 aria-label="Tree species"
+                box id=popup part=content width=160 flex-direction=column {{
+                    text "Cedar" id=cedar part=option item-key=cedar height=24
+                    text "Maple" id=maple part=option item-key=maple height=24
+                }}
+            }}
+            "#,
+        ));
+        let editor = surface.node("editor");
+        let popup = surface.node("popup");
+        let cedar = surface.node("cedar");
+        let maple = surface.node("maple");
+        let mut consumer = Tree::new(surface.publish(), true);
+        let published = |consumer: &Tree, id| {
+            consumer
+                .state()
+                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+                .is_some()
+        };
+        let editor_node = consumer
+            .state()
+            .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+            .unwrap();
+        assert_eq!(
+            editor_node.role(),
+            accesskit::Role::EditableComboBox,
+            "{kind}"
+        );
+        assert_eq!(editor_node.data().is_expanded(), Some(false), "{kind}");
+        assert!(editor_node.active_descendant().is_none(), "{kind}");
+        assert!(
+            editor_node.data().supports_action(Action::SetValue),
+            "{kind}"
+        );
+        assert!(!published(&consumer, popup), "{kind}");
+
+        surface.send(
+            editor,
+            Action::SetValue,
+            Some(ActionData::Value("Cedar".into())),
+        );
+        consumer.update_and_process_changes(surface.publish(), &mut IgnoreAccessibilityChanges);
+        let assert_results = |consumer: &Tree, value: &str, active, filtered| {
+            let editor_node = consumer
+                .state()
+                .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+                .unwrap();
+            assert_eq!(editor_node.value().as_deref(), Some(value), "{kind}");
+            assert_eq!(editor_node.data().is_expanded(), Some(true), "{kind}");
+            let list = editor_node.controls().next().unwrap();
+            assert_eq!(list.locate().0, access_id(popup), "{kind}");
+            assert_eq!(list.role(), accesskit::Role::ListBox, "{kind}");
+            let option = editor_node.active_descendant().unwrap();
+            assert_eq!(option.locate().0, access_id(active), "{kind}");
+            assert_eq!(option.role(), accesskit::Role::ListBoxOption, "{kind}");
+            assert!(!published(consumer, filtered), "{kind}");
+        };
+        assert_results(&consumer, "Cedar", cedar, maple);
+
+        let editor_node = consumer
+            .state()
+            .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+            .unwrap();
+        assert!(
+            editor_node
+                .data()
+                .supports_action(Action::ReplaceSelectedText)
+        );
+        let end = editor_node.data().text_selection().unwrap().focus;
+        let selection = accesskit::TextSelection {
+            anchor: accesskit::TextPosition {
+                character_index: 0,
+                ..end
+            },
+            focus: end,
+        };
+        surface.send(
+            editor,
+            Action::SetTextSelection,
+            Some(ActionData::SetTextSelection(selection)),
+        );
+        surface.send(
+            editor,
+            Action::ReplaceSelectedText,
+            Some(ActionData::Value("Maple".into())),
+        );
+        consumer.update_and_process_changes(surface.publish(), &mut IgnoreAccessibilityChanges);
+        assert_results(&consumer, "Maple", maple, cedar);
+    }
+}
+
+#[test]
+fn native_select_click_delivers_the_closing_trigger_and_option_actions_once() {
+    let mut surface = HostedAccessibility::new(
+        r#"
+        select id=select default-value=one {
+            button "Options" id=trigger part=trigger width=100 height=24 on-click=toggle_options
+            box part=content width=100 flex-direction=column {
+                button "One" part=option item-key=one height=24
+                button "Two" id=two part=option item-key=two height=24 on-click=pick_two
+            }
+        }
+        "#,
+    );
+    let trigger = surface.node("trigger");
+    let option = surface.node("two");
+    surface.publish();
+    surface.send(trigger, Action::Click, None);
+    surface.assert_trigger(trigger, "toggle_options", None);
+    assert!(
+        surface
+            .ui
+            .tree
+            .layers()
+            .top_overlay(surface.ui.root)
+            .is_some()
+    );
+    surface.publish();
+    surface.send(trigger, Action::Click, None);
+    surface.assert_trigger(trigger, "toggle_options", None);
+    assert!(
+        surface
+            .ui
+            .tree
+            .layers()
+            .top_overlay(surface.ui.root)
+            .is_none()
+    );
+
+    surface.publish();
+    surface.send(trigger, Action::Click, None);
+    surface.assert_trigger(trigger, "toggle_options", None);
+    surface.publish();
+    surface.send(option, Action::Click, None);
+    surface.assert_trigger(option, "pick_two", None);
+    assert!(
+        surface
+            .ui
+            .tree
+            .layers()
+            .top_overlay(surface.ui.root)
+            .is_none()
+    );
+    let control = surface.ui.controls.control(surface.node("select")).unwrap();
+    assert_eq!(
+        surface
+            .ui
+            .controls
+            .state(control)
+            .unwrap()
+            .accepted_value()
+            .as_str(),
+        Some("two")
+    );
+}
+
+#[test]
+fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
+    let mut surface = HostedAccessibility::new(
+        r#"
+        listbox id=list default-value=one {
+            box part=content width=100 flex-direction=column {
+                button "One" part=option item-key=one height=24
+                button "Two" id=two part=option item-key=two height=24 on-click=pick_two
+            }
+        }
+        "#,
+    );
+    let option = surface.node("two");
+    surface.publish();
+    surface.send(option, Action::Click, None);
+    surface.assert_trigger(option, "pick_two", None);
+    let snapshot = surface.publish();
+    assert_eq!(node(&snapshot, access_id(option)).is_selected(), Some(true));
+}
+
+#[test]
+fn native_custom_palette_option_click_delivers_the_authored_action_once() {
+    let mut surface = HostedAccessibility::new(
+        r#"
+        command_palette id=palette authored-results=#true {
+            button "Commands" id=trigger part=trigger width=100 height=24
+            box part=content width=160 flex-direction=column {
+                text_input part=input width=160 height=24
+                box part=results {
+                    button "Run" id=run part=option item-key=run on-click=pick_command arg=run height=24
+                }
+            }
+        }
+        "#,
+    );
+    let trigger = surface.node("trigger");
+    let option = surface.node("run");
+    surface.publish();
+    surface.send(trigger, Action::Click, None);
+    let snapshot = surface.publish();
+    assert!(node(&snapshot, access_id(option)).supports_action(Action::Click));
+    surface.send(option, Action::Click, None);
+    surface.assert_trigger(option, "pick_command", Some("run"));
+}
+
+#[test]
+fn native_show_context_menu_opens_and_relocates_the_same_menu() {
+    let mut surface = HostedAccessibility::new(
+        r#"
+        box id=spacer height=24 flex-shrink=0;
+        context_menu width=180 height=40 {
+            box id=trigger part=trigger width=180 height=40 aria-label="Scene"
+            box id=menu part=content width=110 height=32 {
+                box part=entry aria-label="Rename" width=110 height=32
+            }
+        }
+        "#,
+    );
+    let trigger = surface.node("trigger");
+    let menu = surface.node("menu");
+    let spacer = surface.node("spacer");
+    let placement = |ui: &HostedSurface| {
+        let mut menus = ui
+            .tree
+            .surface_layers(ui.root)
+            .filter(|layer| layer.kind == LayerKind::Menu);
+        let layer = menus.next().unwrap();
+        assert_eq!(layer.root, menu);
+        assert!(menus.next().is_none());
+        layer.placement_target
+    };
+    let anchor = |ui: &HostedSurface| {
+        let bounds = ui.tree.bounds(trigger).unwrap();
+        Some(PlacementTarget::Point([bounds.x, bounds.y + bounds.height]))
+    };
+    let snapshot = surface.publish();
+    assert!(node(&snapshot, access_id(trigger)).supports_action(Action::ShowContextMenu));
+    assert!(
+        surface
+            .ui
+            .tree
+            .layers()
+            .top_overlay(surface.ui.root)
+            .is_none()
+    );
+    let original_anchor = anchor(&surface.ui);
+    surface.send(trigger, Action::ShowContextMenu, None);
+    assert_eq!(placement(&surface.ui), original_anchor);
+
+    surface
+        .ui
+        .tree
+        .node_mut(spacer)
+        .unwrap()
+        .edit_style(|style| style.height = Length::Px(64.0))
+        .unwrap();
+    surface.tick(0.0);
+    surface.publish();
+    let new_anchor = anchor(&surface.ui);
+    assert_ne!(new_anchor, original_anchor);
+    assert_eq!(placement(&surface.ui), original_anchor);
+    surface.send(trigger, Action::ShowContextMenu, None);
+    assert_eq!(placement(&surface.ui), new_anchor);
 }
 
 #[test]

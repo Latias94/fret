@@ -37,6 +37,8 @@ records! {
         pub outside_press: OutsidePressPolicy, pub dismiss_on_wheel: bool,
         /// Waits for a dismissal receipt before closing a non-modal overlay.
         pub managed_dismissal: bool,
+        /// Optional owner of the authored `open` binding for direct dismissal receipts.
+        pub dismiss_open_target: Option<NodeId>,
         pub click_through_dismiss: bool,
         /// Optional first focus target within a popover, menu, or modal.
         pub initial_focus: Option<NodeId>,
@@ -137,6 +139,7 @@ impl Layer {
             outside_press: OutsidePressPolicy::Intentional,
             dismiss_on_wheel: false,
             managed_dismissal: false,
+            dismiss_open_target: None,
             click_through_dismiss: false,
             initial_focus: None,
             initial_focus_or_root: false,
@@ -1022,12 +1025,10 @@ impl UiTree {
             self.restore_layer_focus(recoveries, |tree, id| !inside(tree, id));
         }
     }
-    pub(crate) fn close_layers_in_except(&mut self, root: NodeId, keep: Option<NodeId>) {
+    pub(crate) fn close_layers_in(&mut self, root: NodeId, exiting: Option<NodeId>) {
         let inside = |tree: &Self, id| authored_within(tree, id, root);
-        let mut recoveries = self.close_layers_where(keep, LayerClose::Cancel, inside);
-        if let Some(entry) =
-            keep.and_then(|root| self.layers.open.iter().find(|l| l.layer.root == root))
-        {
+        let mut recoveries = self.close_layers_where(exiting, LayerClose::Cancel, inside);
+        if let Some(entry) = exiting.and_then(|root| self.layers.open_layer(root)) {
             let surface = entry.surface;
             let blocking = self.layer_is_blocking(surface, root, true);
             for focus in &entry.return_focus {
@@ -1133,7 +1134,7 @@ impl UiTree {
         if layer.needs_dismiss_receipt() {
             return self.request_dismissal(layer, reason, source, seat);
         }
-        self.commit_dismissal(layer, source, seat, reason == DismissReason::Blur)
+        self.commit_dismissal(layer, source, seat, reason == DismissReason::Blur, false)
     }
 
     fn request_dismissal(
@@ -1184,6 +1185,25 @@ impl UiTree {
     /// Resolves a pending request. Rejection leaves edits, focus, and open state untouched.
     #[must_use]
     pub fn resolve_dismiss_attempt(&mut self, attempt: DismissAttempt, accept: bool) -> bool {
+        self.resolve_dismiss_attempt_inner(attempt, accept, false)
+    }
+
+    /// Resolves a dismissal after a controller has already settled the layer's open port.
+    #[must_use]
+    pub fn resolve_managed_dismiss_attempt(
+        &mut self,
+        attempt: DismissAttempt,
+        accept: bool,
+    ) -> bool {
+        self.resolve_dismiss_attempt_inner(attempt, accept, true)
+    }
+
+    fn resolve_dismiss_attempt_inner(
+        &mut self,
+        attempt: DismissAttempt,
+        accept: bool,
+        port_settled: bool,
+    ) -> bool {
         let Some(entry) = self.layers.open_layer_mut(attempt.root) else {
             return false;
         };
@@ -1222,6 +1242,7 @@ impl UiTree {
             attempt.source,
             attempt.seat,
             attempt.reason == DismissReason::Blur,
+            port_settled,
         )
     }
 
@@ -1231,6 +1252,7 @@ impl UiTree {
         source: ChangeSource,
         seat: SeatId,
         group: bool,
+        port_settled: bool,
     ) -> bool {
         let root = if group {
             self.layers.menu_group(layer.root).unwrap_or(layer.root)
@@ -1247,8 +1269,13 @@ impl UiTree {
             .collect();
         for target in targets {
             let _ = self.trigger_for_seat(target.root, &EventKind::Dismiss, source, seat);
+            let binding_owner = if port_settled && target.root == layer.root {
+                target.root
+            } else {
+                target.dismiss_open_target.unwrap_or(target.root)
+            };
             let _ = self.edit_bound_value(
-                target.root,
+                binding_owner,
                 "open",
                 ValueEdit {
                     mode: EditMode::Absolute(UiValue::Bool(false)),
@@ -1304,6 +1331,7 @@ impl UiTree {
             .open
             .iter()
             .filter(|entry| entry.layer.hide_when_detached)
+            .filter(|entry| changed_subtree.is_some() || !self.layer_is_retiring(entry.layer.root))
             .filter_map(|entry| {
                 let lost_opener = entry.opener_identity.is_some_and(|(opener, identity)| {
                     self.kind(opener).is_none()
@@ -1339,22 +1367,32 @@ impl UiTree {
 
     fn close_layers_where(
         &mut self,
-        keep: Option<NodeId>,
+        exiting: Option<NodeId>,
         editing: LayerClose,
         matches: impl Fn(&Self, NodeId) -> bool,
     ) -> LayerRecoveries {
-        self.close_layer_set(self.layers_to_close(keep, matches), editing, None)
+        self.close_layer_set(self.layers_to_close(exiting, matches), editing, exiting)
+    }
+
+    fn layer_is_retiring(&self, root: NodeId) -> bool {
+        self.layers
+            .links
+            .get(&root)
+            .is_some_and(|link| link.retiring)
     }
 
     fn close_layer_set(
         &mut self,
         mut closing: SmallVec<[NodeId; 4]>,
         editing: LayerClose,
-        completed: Option<NodeId>,
+        normal_exit: Option<NodeId>,
     ) -> LayerRecoveries {
         let mut recoveries = LayerRecoveries::new();
         closing.sort_by_key(|&root| self.layers.logical_ancestors(root).count());
         for root in closing.into_iter().rev() {
+            if normal_exit.is_some() && normal_exit != Some(root) && self.layer_is_retiring(root) {
+                continue;
+            }
             let Some(index) = self
                 .layers
                 .open
@@ -1363,7 +1401,7 @@ impl UiTree {
             else {
                 continue;
             };
-            if completed != Some(root) {
+            if normal_exit != Some(root) {
                 self.invalidate_exit(root);
             }
             self.close_layer_at(index, &mut recoveries, editing);

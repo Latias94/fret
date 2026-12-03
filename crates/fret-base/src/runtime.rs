@@ -56,7 +56,7 @@ use crate::{
 };
 
 use input::RoutedInput;
-pub use input::{ControlEvent, ControlInput, ControlInputSnapshot};
+pub use input::{ControlEvent, ControlInput, ControlInputSnapshot, SemanticDispatch};
 pub use transaction::ControlledPort;
 use transaction::PortValueState;
 
@@ -194,6 +194,7 @@ pub struct BaseRuntime {
     scrubs: FxHashMap<PointerId, ControlId>,
     timed: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
+    anchored_overlays: FxHashSet<ControlId>,
     tabs_lifecycle: FxHashSet<ControlId>,
     tab_close_presses: FxHashMap<PointerId, (ControlId, NodeId, u64)>,
     radials: FxHashMap<PointerId, ControlId>,

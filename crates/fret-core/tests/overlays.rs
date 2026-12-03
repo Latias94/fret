@@ -1465,6 +1465,65 @@ fn opening_menu_sibling_retires_the_active_sibling_during_an_older_exit() {
 }
 
 #[test]
+fn menu_chain_exit_retains_ending_layers_until_they_settle() {
+    for force_remove in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 300.0, 120.0));
+        let first = boxed(&mut tree, None, Rect::new(0.0, 0.0, 50.0, 40.0));
+        let second = boxed(&mut tree, None, Rect::new(60.0, 0.0, 50.0, 40.0));
+        let third = boxed(&mut tree, None, Rect::new(120.0, 0.0, 50.0, 40.0));
+        for (panel, parent, duration, action) in [
+            (first, None, 0.25, ActionId(1)),
+            (second, Some(first), 0.5, ActionId(2)),
+            (third, Some(second), 1.0, ActionId(3)),
+        ] {
+            tree.set_event_actions(panel, &[(EventKind::AnimationEnd, action)]);
+            tree.set_exit_animation(
+                panel,
+                Some(std::sync::Arc::new(Animation {
+                    duration,
+                    ..Animation::default()
+                })),
+            );
+            tree.open_layer(
+                surface,
+                layer(panel, LayerKind::Menu).with(|layer| layer.parent_layer = parent),
+            )
+            .unwrap();
+        }
+        for panel in [third, second, first] {
+            assert!(tree.retire_layer(panel));
+        }
+        for panel in [first, second, third] {
+            assert!(tree.layers().contains(panel));
+            assert!(tree.pseudo_state(panel).contains(PseudoState::EXITING));
+        }
+        if force_remove {
+            assert!(tree.remove_subtree(first));
+            for panel in [first, second, third] {
+                assert!(!tree.layers().contains(panel));
+                assert!(!tree.animation_running(panel));
+            }
+            assert!(actions(&mut tree).is_empty());
+        } else {
+            let _ = tree.tick_animations(0.3);
+            assert!(!tree.layers().contains(first));
+            assert!(tree.layers().contains(second));
+            assert!(tree.layers().contains(third));
+            assert_eq!(actions(&mut tree), [ActionId(1)]);
+            let _ = tree.tick_animations(0.3);
+            assert!(!tree.layers().contains(second));
+            assert!(tree.layers().contains(third));
+            assert_eq!(actions(&mut tree), [ActionId(2)]);
+            let _ = tree.tick_animations(0.5);
+            assert!(!tree.layers().contains(third));
+            assert!(!tree.animation_running(third));
+            assert_eq!(actions(&mut tree), [ActionId(3)]);
+        }
+    }
+}
+
+#[test]
 fn deleted_unkeyed_opener_restores_nearest_focus_in_its_original_scope() {
     let mut tree = UiTree::new();
     let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 320.0, 200.0));

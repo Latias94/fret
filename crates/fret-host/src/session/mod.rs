@@ -250,28 +250,20 @@ impl HostedSurface {
             request.numeric = None;
         }
         let dispatch = |ui: &mut Self| {
-            ui.controls
-                .dispatch_semantic(
-                    &mut ui.tree,
-                    &mut ui.store,
-                    ui.root,
-                    SeatId::PRIMARY,
-                    request,
-                )
-                .is_some()
+            ui.controls.dispatch_semantic_detailed(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                SeatId::PRIMARY,
+                request,
+            )
         };
         match action {
-            SemanticsActions::ACTIVATE
-                if part_owner.is_some_and(|owner| {
-                    matches!(owner.part.0, "trigger" | "option" | "close")
-                        && self.controls.collection(owner.control).is_some()
-                }) =>
-            {
-                dispatch(self)
-            }
             SemanticsActions::ACTIVATE => {
-                let triggered = self.tree.activate_semantic(self.root, target);
-                dispatch(self) || triggered
+                let result = dispatch(self);
+                let triggered =
+                    !result.consumed_activate && self.tree.activate_semantic(self.root, target);
+                result.handled || triggered
             }
             SemanticsActions::EXPAND | SemanticsActions::COLLAPSE => {
                 let event = if action == SemanticsActions::EXPAND {
@@ -281,7 +273,7 @@ impl HostedSurface {
                 };
                 self.tree
                     .trigger(target, &event, ChangeSource::Programmatic)
-                    || dispatch(self)
+                    || dispatch(self).handled
             }
             _ if control.is_none() => request.numeric.is_some_and(|value| {
                 self.tree.edit_semantic_value(
@@ -291,7 +283,7 @@ impl HostedSurface {
                     fret_core::UiValue::F64(value),
                 )
             }),
-            _ => dispatch(self),
+            _ => dispatch(self).handled,
         }
     }
 
@@ -568,7 +560,7 @@ impl HostedSurface {
 
     fn retire_control_gesture(&mut self, event: InputEvent) {
         let before = self.controls.capture_input(&self.tree, &event);
-        self.controls.route_input(
+        self.controls.route_host_input(
             &mut self.tree,
             &mut self.store,
             self.root,

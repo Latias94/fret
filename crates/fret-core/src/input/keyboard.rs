@@ -475,7 +475,19 @@ impl UiTree {
                 } else {
                     let plain = !stroke.modifiers.shortcut();
                     match (&stroke.key, plain, editing) {
-                        (Tab, true, _) => self.tab_focus(root, stroke.modifiers.shift),
+                        (Tab, true, _) => {
+                            if let Some(menu) = self.top_interactive_overlay(root).filter(|menu| {
+                                menu.kind == crate::behaviors::LayerKind::Menu
+                                    && menu.managed_dismissal
+                                    && target
+                                        .is_none_or(|node| self.layer_contains_hit(*menu, node))
+                            }) {
+                                self.input.control_key = Some(menu.root);
+                                true
+                            } else {
+                                self.tab_focus(root, stroke.modifiers.shift)
+                            }
+                        }
                         (Arrow(_), true, None)
                             if target.is_some_and(|id| self.interactive_viewport(id)) =>
                         {

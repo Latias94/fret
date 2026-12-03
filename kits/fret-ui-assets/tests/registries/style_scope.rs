@@ -101,7 +101,7 @@ fn app_select_and_command_results_keep_their_chrome() {
     let tree = &tester.tree;
     for label in ["Export PNG", "Export JPEG"] {
         let [result] = Finder::Label(label)
-            .and(Finder::Role(fret_core::semantics::SemanticsRole::Button))
+            .and(Finder::Role(fret_core::semantics::SemanticsRole::Option))
             .find(&snapshot)
             .try_into()
             .unwrap();

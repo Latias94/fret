@@ -241,6 +241,107 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
 }
 
 #[test]
+fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons() {
+    use accesskit_consumer::{NodeRef, TreeChangeHandler};
+    use fret_core::semantics::SemanticsRole;
+
+    struct IgnoreChanges;
+    impl TreeChangeHandler for IgnoreChanges {
+        fn node_added(&mut self, _: &NodeRef) {}
+        fn node_removed(&mut self, _: &NodeRef) {}
+        fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+    }
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut runtime = BaseRuntime::default();
+    let mount = runtime
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"
+            template Main {
+                box flex-direction=column {
+                    toggle { button "Toggle" part=trigger id=toggle; }
+                    toggle_group { button "Group item" part=item item-key=one id=group; }
+                    button "Plain" id=plain
+                }
+            }
+        "#,
+            )
+            .unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let [toggle, group, plain] =
+        ["toggle", "group", "plain"].map(|key| tree.find_by_key(root, key).unwrap());
+    let mut text = TextLayoutCache::new();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([280.0, 220.0])).with_text(&mut text, 1.0));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let graft = GraftTarget {
+        tree_id: TreeId::ROOT,
+        scale: 1.0,
+    };
+    let [initial]: [_; 1] = bridge
+        .update(&tree, root, &mut text, graft)
+        .try_into()
+        .unwrap();
+    let mut consumer = Tree::new(initial, true);
+    let [toggle_id, group_id, plain_id] =
+        [toggle, group, plain].map(|node| AccessId(tree.semantics_id(node)));
+    let assert_pressed = |consumer: &Tree, pressed| {
+        for (id, expected) in [
+            (toggle_id, Some(pressed)),
+            (group_id, Some(pressed)),
+            (plain_id, None),
+        ] {
+            let node = consumer
+                .state()
+                .node_by_tree_local_id(id, TreeId::ROOT)
+                .unwrap();
+            assert_eq!(node.role(), Role::Button);
+            assert_eq!(node.toggled(), expected);
+        }
+    };
+    assert_pressed(&consumer, Toggled::False);
+    for (pressed, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+        for target in [toggle, group] {
+            let request =
+                SemanticActionRequest::new(&tree, target, SemanticsActions::ACTIVATE, None);
+            assert!(
+                runtime
+                    .dispatch_semantic_detailed(
+                        &mut tree,
+                        &mut store,
+                        root,
+                        SeatId::PRIMARY,
+                        request
+                    )
+                    .handled
+            );
+            let semantics = tree.semantic_node(target).unwrap();
+            assert_eq!(
+                (semantics.role, semantics.pressed),
+                (SemanticsRole::Button, Some(pressed))
+            );
+        }
+        let [delta]: [_; 1] = bridge
+            .update(&tree, root, &mut text, graft)
+            .try_into()
+            .unwrap();
+        assert!(delta.tree.is_none());
+        assert!(!delta.nodes.iter().any(|(id, _)| *id == plain_id));
+        consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+        assert_pressed(&consumer, toggled);
+    }
+}
+
+#[test]
 fn replacement_skin_projects_modal_layers_safe_focus_and_disabled_menu_entries() {
     let mut ui = Cabinet::new();
     ui.activate("inventory_trigger");

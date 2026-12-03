@@ -402,6 +402,10 @@ impl Menus {
             activation(tree, control.root, FocusMode::Click, MENU_KEYS);
         } else if self.kind == ControlKind::MenuBar {
             root.semantics.orientation = Some(Orientation::Horizontal);
+        } else if self.kind == ControlKind::ContextMenu && control.part(TRIGGER).is_none() {
+            root.semantics
+                .actions
+                .set(A::SHOW_CONTEXT_MENU, control.writable());
         } else if self.kind == ControlKind::RadialMenu {
             root.semantics.active_descendant = self.radial_target(
                 tree,
@@ -438,6 +442,10 @@ impl Menus {
             entry.semantics.has_popup = Some(HasPopup::Menu);
             if control.writable() && !disabled(tree, trigger) {
                 entry.semantics.actions = A::ACTIVATE;
+                entry
+                    .semantics
+                    .actions
+                    .set(A::SHOW_CONTEXT_MENU, self.kind == ControlKind::ContextMenu);
             }
             entry.semantics.focus_when_disabled = self.composite_trigger;
             activation(
@@ -1271,6 +1279,7 @@ impl BaseRuntime {
             return None;
         }
         let Some(step) = close.steps.get(close.settled).copied() else {
+            let focus_revision = tree.focus_revision_for_seat(close.seat);
             for step in &close.steps {
                 if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
                     menu.closing = false;
@@ -1296,24 +1305,18 @@ impl BaseRuntime {
                         self.reposition_context_menu(tree, menu, opening);
                     }
                 }
-                Some(MenuAfter::Tab { trigger, backwards }) => {
-                    if let Some(trigger) = trigger {
-                        let _ = tree.set_focus_for_seat(close.surface, close.seat, trigger);
-                    }
-                    let _ = tree.dispatch(
-                        close.surface,
-                        InputEvent::KeyDown {
-                            stroke: fret_core::KeyStroke::logical(
-                                KeyCode::Tab,
-                                fret_core::Modifiers {
-                                    shift: backwards,
-                                    ..Default::default()
-                                },
-                            ),
-                            repeat: false,
-                        },
-                        Default::default(),
-                    );
+                Some(MenuAfter::Tab {
+                    trigger,
+                    backwards,
+                    focus_revision: requested,
+                }) if focus_revision == requested
+                    && tree.window_has_focus(close.surface)
+                    && trigger.is_none_or(|(trigger, identity)| {
+                        tree.semantics_id(trigger) == identity
+                            && tree.set_focus_for_seat(close.surface, close.seat, trigger)
+                    }) =>
+                {
+                    let _ = tree.tab_focus(close.surface, backwards);
                 }
                 _ => {}
             }
@@ -2129,20 +2132,15 @@ impl BaseRuntime {
             return false;
         }
         self.route_context_hold(input);
-        let top = || -> Option<ControlId> {
-            let layer = input.tree.surface_layers(input.surface).rfind(|layer| {
-                layer.kind == LayerKind::Menu
-                    && input.tree.eligibility(layer.root).is_focus_eligible()
-            })?;
-            self.top_menu(input.tree, self.part_owner(layer.root)?.control)
-        };
         if let InputEvent::KeyDown {
             stroke,
             repeat: false,
         } = input.event
             && stroke.key == KeyCode::Tab
             && !stroke.modifiers.shortcut()
-            && let Some(top) = top()
+            && let Some(panel) = input.tree.input_control_key()
+            && let Some(owner) = self.part_owner(panel).filter(|owner| owner.part == CONTENT)
+            && let Some(top) = self.top_menu(input.tree, owner.control)
         {
             self.close_menu(
                 input.tree,
@@ -2154,8 +2152,11 @@ impl BaseRuntime {
                     source,
                     reason: ChangeReason::Blur,
                     after: Some(MenuAfter::Tab {
-                        trigger: self.controls[top].part(TRIGGER),
+                        trigger: self.controls[top]
+                            .part(TRIGGER)
+                            .map(|node| (node, input.tree.semantics_id(node))),
                         backwards: stroke.modifiers.shift,
+                        focus_revision: input.tree.focus_revision_for_seat(seat),
                     }),
                     ..MenuClose::default()
                 },
@@ -2697,8 +2698,12 @@ impl BaseRuntime {
                     && input.target == Some(press.capture)
                     && input.tree.semantics_id(press.trigger) == press.identity
                     && press.panel.is_some()
-                    && let Some(hit) = input.tree.hit_test(input.surface, point)
+                    && let Some(hit) =
+                        input
+                            .tree
+                            .hit_test_with(input.surface, point, input.hit_filter)
                     && let Some((panel, item)) = self.current_menu_item(input.tree, hit)
+                    && release_allows_target(input.tree, point, item, input.hit_filter)
                     && self.menu_bar_for(input.tree, panel) == Some(press.bar)
                 {
                     let seat = input.event.seat();
@@ -3033,16 +3038,10 @@ impl BaseRuntime {
                 return None;
             }
         };
-        let (id, hit) = self
-            .radials
-            .get(&pointer)
-            .copied()
-            .map(|id| (id, None))
-            .or_else(|| {
-                let (id, hit) = self.target(input.tree, input.target?)?;
-                (self.controls.get(id)?.spec.kind == ControlKind::RadialMenu)
-                    .then_some((id, Some(hit)))
-            })?;
+        let id = self.radials.get(&pointer).copied().or_else(|| {
+            let (id, _) = self.target(input.tree, input.target?)?;
+            (self.controls.get(id)?.spec.kind == ControlKind::RadialMenu).then_some(id)
+        })?;
         let Some(control) = self.controls.get_mut(id) else {
             self.radials.remove(&pointer);
             return None;
@@ -3111,28 +3110,23 @@ impl BaseRuntime {
             }
             _ => return None,
         };
-        let explicit = release
-            .then(|| {
-                input
-                    .tree
-                    .input_activation()
-                    .or(hit)
-                    .filter(|node| control.keys.contains_key(node))
-                    .or_else(|| {
-                        let mut node = input.tree.hit_test(surface, point?)?;
-                        while node != root {
-                            if control.keys.contains_key(&node) {
-                                return Some(node);
-                            }
-                            node = input.tree.parent(node)?;
-                        }
-                        None
-                    })
+        let sector_at = |filter: Option<&HitFilter<'_>>| {
+            std::iter::successors(input.tree.hit_test_with(surface, point?, filter), |&node| {
+                input.tree.parent(node)
             })
-            .flatten()
-            .filter(|&node| node != root);
+            .take_while(|&node| node != root)
+            .find(|node| control.keys.contains_key(node))
+        };
+        let explicit = release.then(|| sector_at(input.hit_filter)).flatten();
+        let filtered_sector = release
+            && input.hit_filter.is_some()
+            && explicit.is_none()
+            && sector_at(None).is_some();
         let chosen = explicit
             .or_else(|| {
+                if filtered_sector {
+                    return None;
+                }
                 point.and_then(|point| {
                     let bounds = input.tree.bounds(root)?;
                     let point = input.tree.layout_point(root, point).unwrap_or(point);
@@ -3153,9 +3147,16 @@ impl BaseRuntime {
                 })
             })
             .filter(|&target| {
-                input
-                    .tree
-                    .can_interact_for_seat(surface, seat, target, Interaction::Activate)
+                (!release
+                    || point.is_some_and(|point| {
+                        release_allows_target(input.tree, point, target, input.hit_filter)
+                    }))
+                    && input.tree.can_interact_for_seat(
+                        surface,
+                        seat,
+                        target,
+                        Interaction::Activate,
+                    )
             });
         let active =
             chosen.and_then(|node| radial_aim(input.tree, &control.keys, surface, seat, node));
@@ -3385,14 +3386,28 @@ enum MenuAfter {
         pointer: Option<PointerId>,
     },
     Tab {
-        trigger: Option<NodeId>,
+        trigger: Option<(NodeId, u64)>,
         backwards: bool,
+        focus_revision: u64,
     },
     Reposition {
         menu: ControlId,
         opening: MenuOpening,
         identity: u64,
     },
+}
+
+fn release_allows_target(
+    tree: &UiTree,
+    point: [f32; 2],
+    node: NodeId,
+    filter: Option<&HitFilter<'_>>,
+) -> bool {
+    filter.is_none_or(|filter| {
+        tree.layout_point(node, point)
+            .zip(tree.bounds(node))
+            .is_some_and(|(point, bounds)| filter(node, [point[0] - bounds.x, point[1] - bounds.y]))
+    })
 }
 
 #[derive(Debug)]

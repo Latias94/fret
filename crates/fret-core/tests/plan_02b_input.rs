@@ -270,6 +270,139 @@ fn closing_a_filtered_corridor_clears_its_cached_anchor_hit() {
 }
 
 #[test]
+fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
+    let mut tree = UiTree::new();
+    let surface = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 400.0, 140.0),
+        FocusMode::None,
+    );
+    let underlay = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(400.0);
+            style.height = Length::Px(140.0);
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    tree.append_child(surface, underlay).unwrap();
+    let content = box_at(
+        &mut tree,
+        Some(underlay),
+        Rect::new(0.0, 0.0, 400.0, 360.0),
+        FocusMode::All,
+    );
+    tree.set_event_actions(content, &[(EventKind::Click, ActionId(1))]);
+    let mut parent = None;
+    let mut anchor = None;
+    let mut middle_trigger = None;
+    let mut panels = Vec::new();
+    for _ in 0..3 {
+        let panel = box_at(
+            &mut tree,
+            None,
+            Rect::new(0.0, 0.0, 60.0, 40.0),
+            FocusMode::None,
+        );
+        let trigger = box_at(
+            &mut tree,
+            Some(panel),
+            Rect::new(0.0, 0.0, 60.0, 25.0),
+            FocusMode::All,
+        );
+        tree.open_layer(
+            surface,
+            Layer::new(panel, LayerKind::Menu).with(|layer| {
+                layer.anchor = anchor;
+                layer.parent_layer = parent;
+                layer.dismiss_on_wheel = true;
+                layer.placement = anchor.map(|_| Placement {
+                    side: PlacementSide::Right,
+                    gap: 24.0,
+                    ..Default::default()
+                });
+            }),
+        )
+        .unwrap();
+        middle_trigger = middle_trigger.or(Some(trigger));
+        panels.push(panel);
+        parent = Some(panel);
+        anchor = Some(trigger);
+    }
+    tree.layout(LayoutPass::new(ViewportMetrics::new([400.0, 140.0])));
+    let trigger = middle_trigger.unwrap();
+    let anchor_bounds = tree.visual_bounds(trigger).unwrap();
+    let panel_bounds = tree.visual_bounds(panels[1]).unwrap();
+    let aim = [
+        anchor_bounds.x + anchor_bounds.width - 1.0,
+        anchor_bounds.y + 12.0,
+    ];
+    let gap = [aim[0].midpoint(panel_bounds.x), aim[1]];
+    assert_eq!(tree.hit_test(surface, gap), None);
+    let filter = |node, _| node != content;
+    let blocked = |node, _| node != content && node != underlay;
+    let moved = PointerPhase::Move([0.0; 2]);
+    for (phase, point, filter, target) in [
+        (
+            moved,
+            aim,
+            &filter as &fret_core::input::HitFilter<'_>,
+            Some(trigger),
+        ),
+        (moved, gap, &filter, Some(trigger)),
+        (
+            PointerPhase::Wheel([0.0, 24.0], Modifiers::default()),
+            gap,
+            &blocked,
+            Some(surface),
+        ),
+        (
+            PointerPhase::Wheel([0.0, 24.0], Modifiers::default()),
+            gap,
+            &filter,
+            Some(underlay),
+        ),
+        (
+            PointerPhase::TrackpadScroll([0.0, 16.0], Modifiers::default(), ScrollPhase::Started),
+            gap,
+            &filter,
+            Some(underlay),
+        ),
+    ] {
+        let response = tree.dispatch(
+            surface,
+            phase.at(PointerId::Mouse, point),
+            DispatchOptions {
+                hit_filter: Some(filter),
+                ..Default::default()
+            },
+        );
+        assert_eq!(response.target, target);
+        let expected = match phase {
+            PointerPhase::Wheel(..) if target == Some(underlay) => 24.0,
+            PointerPhase::TrackpadScroll(..) => 40.0,
+            _ => 0.0,
+        };
+        assert_eq!(tree.scroll_offset(underlay)[1], expected);
+        assert!(tree.pointer_hovers(PointerId::Mouse, trigger));
+        assert!(panels.iter().all(|&panel| tree.layers().contains(panel)));
+    }
+    let inside = [panel_bounds.x + 4.0, gap[1]];
+    assert_eq!(
+        mouse(&mut tree, surface, moved, inside).target,
+        Some(tree.children(panels[1])[0])
+    );
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        assert!(mouse(&mut tree, surface, phase, gap).consumed);
+    }
+    assert!(tree.drain_actions().next().is_none());
+}
+
+#[test]
 fn drag_and_explicit_capture_scroll_ancestors_only_on_caller_ticks() {
     for drag in [false, true] {
         let (mut tree, root, content) = scroller();

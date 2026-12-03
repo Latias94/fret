@@ -1,0 +1,222 @@
+use std::sync::Arc;
+
+use fret_base::{BaseRuntime, ControlEvent, ControlInput};
+use fret_core::{
+    ChangeSource, DispatchOptions, Modifiers, NodeId, PointerId, PseudoState, SeatId, UiTree,
+    behaviors::Animation,
+    input::PointerPhase,
+    layout::{LayoutPass, ViewportMetrics},
+};
+use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
+
+const SOURCE: &str = r#"
+template MenuChain {
+    box width=400 height=160 flex-direction=column {
+        menu id=first height=24 flex-shrink=0 {
+            box id=first_trigger part=trigger width=72 height=24 aria-label=File
+            box id=first_panel part=content width=72 height=48 flex-direction=column {
+                menu id=second part=entry {
+                    box id=second_trigger part=trigger width=72 height=24 aria-label=Recent
+                    box id=second_panel part=content width=72 height=48 flex-direction=column {
+                        menu id=third part=entry {
+                            box id=third_trigger part=trigger width=72 height=24 aria-label=Projects
+                            box id=third_panel part=content width=72 height=48 {
+                                menu_item id=leaf part=entry width=72 height=24 aria-label=Open
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scroll_view id=scroller width=400 height=136 scroll-axis=vertical focusable=#false {
+            box id=scroll_content width=400 height=360 flex-shrink=0
+        }
+    }
+}
+"#;
+
+struct MenuChain {
+    tree: UiTree,
+    controls: BaseRuntime,
+    store: DataStore,
+    mount: MountedBlueprint,
+}
+
+impl MenuChain {
+    fn open() -> Self {
+        let mut tree = UiTree::new();
+        let mut controls = BaseRuntime::default();
+        let mut store = DataStore::new();
+        let mount = controls
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(SOURCE).unwrap(),
+                "MenuChain",
+                Default::default(),
+            )
+            .unwrap();
+        let mut chain = Self {
+            tree,
+            controls,
+            store,
+            mount,
+        };
+        chain.layout();
+        for trigger in ["first_trigger", "second_trigger", "third_trigger"] {
+            chain.activate(trigger);
+            chain.layout();
+        }
+        assert!(
+            chain
+                .panels()
+                .iter()
+                .all(|&panel| chain.tree.layers().contains(panel))
+        );
+        chain
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn panels(&self) -> [NodeId; 3] {
+        ["first_panel", "second_panel", "third_panel"].map(|key| self.node(key))
+    }
+
+    fn layout(&mut self) {
+        self.controls
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([400.0, 160.0])));
+        self.controls.sync_layout(&mut self.tree);
+    }
+
+    fn activate(&mut self, key: &str) {
+        let target = self.node(key);
+        let _ = self.controls.handle(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            ControlInput {
+                target,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Keyboard,
+                event: ControlEvent::Activate,
+            },
+        );
+    }
+}
+
+#[test]
+fn selecting_a_leaf_plays_each_exit_while_unmount_terminates_them() {
+    for unmount in [false, true] {
+        let mut chain = MenuChain::open();
+        let [first, second, third] = chain.panels();
+        for (panel, duration) in [(first, 0.25), (second, 0.5), (third, 1.0)] {
+            chain.tree.set_exit_animation(
+                panel,
+                Some(Arc::new(Animation {
+                    duration,
+                    ..Animation::default()
+                })),
+            );
+        }
+        chain.activate("leaf");
+        chain.layout();
+        for panel in [first, second, third] {
+            assert!(chain.tree.layers().contains(panel));
+            assert!(
+                chain
+                    .tree
+                    .pseudo_state(panel)
+                    .contains(PseudoState::EXITING)
+            );
+        }
+        if unmount {
+            chain
+                .controls
+                .unmount(&mut chain.tree, &mut chain.store, &mut chain.mount);
+        } else {
+            for (dt, presented) in [
+                (0.3, [false, true, true]),
+                (0.3, [false, false, true]),
+                (0.5, [false; 3]),
+            ] {
+                let _ = chain.tree.tick_animations(dt);
+                chain.layout();
+                assert_eq!(
+                    [first, second, third].map(|panel| chain.tree.layers().contains(panel)),
+                    presented
+                );
+            }
+        }
+        for panel in [first, second, third] {
+            assert!(!chain.tree.layers().contains(panel));
+            assert!(!chain.tree.animation_running(panel));
+        }
+    }
+}
+
+#[test]
+fn wheel_in_middle_submenu_gap_preserves_the_open_chain() {
+    let mut chain = MenuChain::open();
+    let surface = chain.mount.root();
+    let panels = chain.panels();
+    let mut middle = chain
+        .tree
+        .surface_layers(surface)
+        .find(|layer| layer.root == panels[1])
+        .unwrap();
+    middle.placement.as_mut().unwrap().gap = 28.0;
+    middle.dismiss_on_wheel = true;
+    assert!(chain.tree.update_open_layer(surface, middle).unwrap());
+    chain.layout();
+
+    let trigger = chain.node("second_trigger");
+    let trigger_bounds = chain.tree.visual_bounds(trigger).unwrap();
+    let panel_bounds = chain.tree.visual_bounds(panels[1]).unwrap();
+    let aim = [
+        trigger_bounds.x + trigger_bounds.width - 1.0,
+        trigger_bounds.y + 12.0,
+    ];
+    let gap = [aim[0].midpoint(panel_bounds.x), aim[1]];
+    assert_eq!(chain.tree.hit_test(surface, gap), None);
+    let scroller = chain.node("scroller");
+    let scroll_content = chain.node("scroll_content");
+    let filter = |node, _| node != scroll_content;
+    let options = DispatchOptions {
+        hit_filter: Some(&filter),
+        ..Default::default()
+    };
+    for (phase, point, target) in [
+        (PointerPhase::Move([0.0; 2]), aim, trigger),
+        (PointerPhase::Move([0.0; 2]), gap, trigger),
+        (
+            PointerPhase::Wheel([0.0, 28.0], Modifiers::default()),
+            gap,
+            scroller,
+        ),
+    ] {
+        let response = chain.controls.dispatch(
+            &mut chain.tree,
+            &mut chain.store,
+            surface,
+            phase.at(PointerId::Mouse, point),
+            options,
+        );
+        assert_eq!(response.target, Some(target));
+    }
+    assert_eq!(chain.tree.scroll_offset(scroller), [0.0, 28.0]);
+    chain.layout();
+    assert!(chain.tree.pointer_hovers(PointerId::Mouse, trigger));
+    assert!(
+        panels
+            .iter()
+            .all(|&panel| chain.tree.layers().contains(panel))
+    );
+}

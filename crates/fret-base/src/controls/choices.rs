@@ -787,6 +787,7 @@ impl Choices {
             projection.pseudo.set(P::CHECKED, checked);
             projection.state = Some(if checked { "checked" } else { "unchecked" });
             if self.kind == ControlKind::ToggleGroup {
+                projection.semantics.pressed = Some(checked);
                 projection.attr("data-pressed", if checked { "true" } else { "false" });
             }
             projection.semantics.actions = activatable(
@@ -1420,7 +1421,7 @@ impl BaseRuntime {
         true
     }
 
-    fn confirm_hold(
+    pub(crate) fn confirm_hold(
         &mut self,
         tree: &mut UiTree,
         id: ControlId,

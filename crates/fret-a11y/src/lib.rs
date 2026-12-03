@@ -1061,6 +1061,9 @@ impl Accessibility {
                 return widget(capability, Some(value));
             }
             (Action::Expand | Action::Collapse, None) => return widget(capability, None),
+            (Action::ShowContextMenu, None) if tree.has_control_semantic_action(id, capability) => {
+                return widget(capability, None);
+            }
             (Action::SetScrollOffset, Some(ActionData::SetScrollOffset(point))) => {
                 let scroll = SemanticScroll::Offset([point.x as f32, point.y as f32]);
                 tree.run_semantic_navigation(root, id, capability, Some(scroll))
@@ -1398,21 +1401,7 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     let editable = tree
         .text_edit(id)
         .is_some_and(|edit| edit.config().is_some());
-    let pressed = match semantic.role {
-        SemanticsRole::Button | SemanticsRole::Switch => {
-            match tree.state_attr(id, "data-pressed") {
-                Some("true") => Some(true),
-                Some("false") => Some(false),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    let role = if pressed.is_some() {
-        Role::Button
-    } else {
-        role(semantic, editable)
-    };
+    let role = role(semantic, editable);
     let mut node = Node::new(role);
     let label = semantic.label.as_deref();
     if let Some(label) = label.filter(|_| role != Role::Label) {
@@ -1530,7 +1519,7 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         }
     }
     let toggled = match role {
-        Role::Button if pressed.is_some() => pressed.map(|pressed| {
+        Role::Button if semantic.pressed.is_some() => semantic.pressed.map(|pressed| {
             if pressed {
                 Toggled::True
             } else {

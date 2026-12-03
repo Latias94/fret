@@ -1408,37 +1408,19 @@ fn button_press_state_is_explicit_in_consumer_replay() {
             .set_semantics(Some(semantics))
             .unwrap();
     }
-    let channel = tree.intern_state_attr_channel("toggle");
     tree.node_mut(plain)
         .unwrap()
         .set_semantics(Some(SemanticsNode::new(R::Button)))
         .unwrap();
     let set_pressed = |tree: &mut UiTree, pressed: Option<bool>| {
-        tree.set_state_attr(
-            toggle,
-            channel,
-            "data-pressed",
-            pressed.map(|pressed| if pressed { "true" } else { "false" }),
-        );
         tree.set_control_semantics(
             toggle,
-            pressed.map(|pressed| ControlSemantics {
+            Some(ControlSemantics {
                 role: R::Button,
-                owned: fret_core::PseudoState::CHECKED,
-                state: if pressed {
-                    fret_core::PseudoState::CHECKED
-                } else {
-                    fret_core::PseudoState::empty()
-                },
+                pressed,
                 ..Default::default()
             }),
         );
-        if pressed.is_none() {
-            tree.node_mut(toggle)
-                .unwrap()
-                .set_semantics(Some(SemanticsNode::new(R::Button)))
-                .unwrap();
-        }
     };
     let projected = |consumer: &Tree, id| {
         let node = consumer

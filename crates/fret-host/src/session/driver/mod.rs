@@ -92,7 +92,13 @@ pub(super) fn drain_actions(
     let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
     for attempt in attempts {
         let accept = app.accept_dismiss_attempt(surface, ui, attempt);
-        let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
+        if accept && ui.controls.manages_dismissal(attempt.root) {
+            response.consumed |= ui
+                .controls
+                .dismiss_attempt(&mut ui.tree, &mut ui.store, attempt);
+        } else {
+            let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
+        }
     }
     ui.store
         .resolve_authored_events(&mut ui.tree, |event, action, prompt| {

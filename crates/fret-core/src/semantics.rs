@@ -94,7 +94,7 @@ records! {
     pub struct SemanticsNode {
         pub role: SemanticsRole, pub label: Option<SmolStr>, pub value: Option<SmolStr>,
         pub description: Option<SmolStr>, pub test_id: Option<SmolStr>, pub flags: SemanticsFlags,
-        pub actions: SemanticsActions, pub numeric: Option<SemanticsNumeric>,
+        pub actions: SemanticsActions, pub numeric: Option<SemanticsNumeric>, pub pressed: Option<bool>,
         pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>, pub source_span: Option<SourceSpan>,
         pub live: Option<LiveRegion>,
         pub active_descendant: Option<NodeId>,
@@ -116,7 +116,7 @@ records! {
     pub struct ControlSemantics {
         pub role: SemanticsRole, pub actions: SemanticsActions,
         pub owned: PseudoState, pub state: PseudoState,
-        pub numeric: Option<SemanticsNumeric>, pub orientation: Option<Orientation>,
+        pub numeric: Option<SemanticsNumeric>, pub orientation: Option<Orientation>, pub pressed: Option<bool>,
         pub controls: Vec<NodeId>,
         pub active_descendant: Option<NodeId>, pub has_popup: Option<HasPopup>,
         pub level: Option<usize>, pub position_in_set: Option<usize>, pub size_of_set: Option<usize>,
@@ -333,7 +333,7 @@ impl SemanticsNode {
 
     accessors! {
         pub(crate) fn hash(&self, hash: &mut impl Hasher) -> () = (
-            (self.role, self.flags, self.actions, self.labelled_by, self.described_by, self.source_span),
+            (self.role, self.flags, self.actions, self.pressed, self.labelled_by, self.described_by, self.source_span),
             (&self.label, &self.value, &self.description, &self.test_id, &self.placeholder),
             self.numeric.map(|n| [n.value, n.min, n.max, n.step].map(f64::to_bits)),
             (
@@ -524,7 +524,14 @@ impl UiTree {
 
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
+        pub fn has_control_semantic_action(&self, id: NodeId, action: SemanticsActions) -> bool =
+            self.control_semantics.get(id).is_some_and(|control| control.actions.contains(action));
         pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
+            if action == A::SHOW_CONTEXT_MENU && self.has_control_semantic_action(id, action) {
+                return (self.can_interact_in(root, id, Interaction::Activate)
+                    || self.can_interact_in(root, id, Interaction::Restore))
+                    && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
+            }
             if action.intersects(NAVIGATION_ACTIONS) {
                 return self.semantic_navigation_target(root, id, action).is_some();
             }
@@ -787,6 +794,7 @@ impl UiTree {
             node.role = control.role;
             node.actions = control.actions;
             node.numeric = control.numeric;
+            node.pressed = control.pressed.or(node.pressed);
             node.orientation = control.orientation;
             node.controls.clone_from(&control.controls);
             node.active_descendant = control.active_descendant.or(node.active_descendant);
@@ -845,7 +853,8 @@ impl UiTree {
             input.then_some(A::EDIT_TEXT | A::SET_VALUE),
         ];
         node.actions.extend(defaults.into_iter().flatten());
-        node.actions.remove(NAVIGATION_ACTIONS);
+        node.actions
+            .remove(NAVIGATION_ACTIONS - A::SHOW_CONTEXT_MENU);
         if node.flags.intersects(F::DISABLED | F::HIDDEN) {
             node.actions = A::empty();
             if !node.flags.contains(F::HIDDEN) && self.control_focus_when_disabled(id) {

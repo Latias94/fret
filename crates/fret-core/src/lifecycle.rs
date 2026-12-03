@@ -72,7 +72,7 @@ impl UiTree {
                 if keep.is_some() {
                     self.mark_layer_retiring(root);
                 }
-                self.close_layers_in_except(root, keep);
+                self.close_layers_in(root, keep);
                 self.recover_focus(root);
                 self.retire_node_input(root);
             }
@@ -188,7 +188,7 @@ impl UiTree {
         if previous != next {
             self.close_reparented_layers(root);
         } else if retires_sessions {
-            self.close_layers_in_except(root, None);
+            self.close_layers_in(root, None);
         }
         let focused: SmallVec<[_; 1]> = self
             .focused_seats()

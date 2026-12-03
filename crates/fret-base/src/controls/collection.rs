@@ -2154,6 +2154,20 @@ impl BaseRuntime {
         }
     }
 
+    pub(super) fn is_authored_palette_option(&self, tree: &UiTree, target: NodeId) -> bool {
+        self.target(tree, target)
+            .and_then(|(id, row)| {
+                let collection = self.collection(id)?;
+                let &index = collection.row_nodes.get(&row)?;
+                Some(
+                    collection.authored_palette
+                        && row == target
+                        && collection.bound_node(tree, index) == Some(row),
+                )
+            })
+            .unwrap_or(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn activate_collection(
         &mut self,
@@ -2164,12 +2178,49 @@ impl BaseRuntime {
         target: NodeId,
         seat: SeatId,
         source: ChangeSource,
+        semantic: bool,
+    ) -> crate::SemanticDispatch {
+        let mut consumed_activate = false;
+        let edit_key = self.activate_collection_inner(
+            tree,
+            store,
+            surface,
+            id,
+            target,
+            seat,
+            source,
+            semantic,
+            &mut consumed_activate,
+        );
+        crate::SemanticDispatch {
+            handled: consumed_activate || edit_key.is_some(),
+            edit_key,
+            consumed_activate,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_collection_inner(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        id: ControlId,
+        target: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+        semantic: bool,
+        consumed_activate: &mut bool,
     ) -> Option<EditKey> {
         let control = self.state(id)?;
         let collection = self.collection(id)?;
+        let click = |tree: &mut UiTree| {
+            tree.with_input_origin(surface, seat, |tree| {
+                tree.trigger_for_seat(target, &fret_core::input::EventKind::Click, source, seat)
+            })
+        };
         if collection.parts.close == Some(target) && collection.open.presented {
-            let _ =
-                tree.trigger_for_seat(target, &fret_core::input::EventKind::Click, source, seat);
+            *consumed_activate = click(tree);
             self.close_collection(tree, id, source);
             return self.collection_event_key(id, seat);
         }
@@ -2182,16 +2233,14 @@ impl BaseRuntime {
                 || !matches!(source, ChangeSource::Keyboard | ChangeSource::Gamepad));
         if dismiss || opener && !collection.open.presented {
             if dismiss {
+                if semantic && trigger {
+                    *consumed_activate = click(tree);
+                }
                 self.close_collection(tree, id, source);
             } else if !self.open_collection(tree, surface, id, seat) {
                 return None;
             } else if trigger {
-                let _ = tree.trigger_for_seat(
-                    target,
-                    &fret_core::input::EventKind::Click,
-                    source,
-                    seat,
-                );
+                *consumed_activate = click(tree);
                 self.write_collection_open(tree, id, true, source);
             }
             return self.collection_event_key(id, seat);
@@ -2221,7 +2270,17 @@ impl BaseRuntime {
         let anchor = collection
             .anchor
             .filter(|&anchor| tree.input_modifiers().shift && collection.enabled(anchor));
-        self.choose_collection_item(tree, store, surface, seat, source, id, index, anchor)
+        let palette = collection.palette();
+        let direct_option = collection.bound_node(tree, index) == Some(target);
+        if semantic && !palette && direct_option && collection.enabled_live(tree, index) {
+            *consumed_activate = click(tree);
+        }
+        let edit =
+            self.choose_collection_item(tree, store, surface, seat, source, id, index, anchor);
+        if palette && direct_option && edit.is_some() {
+            *consumed_activate = true;
+        }
+        edit
     }
 
     fn collection_event_key(&self, id: ControlId, seat: SeatId) -> Option<EditKey> {
@@ -2813,11 +2872,48 @@ impl BaseRuntime {
         } else {
             QueryUpdate::Edited
         };
-        if !self.read_collection_editor(input.tree, id, target, update) {
+        self.apply_collection_editor(
+            input.tree,
+            input.surface,
+            input.event.seat(),
+            id,
+            target,
+            update,
+        )
+    }
+
+    pub(super) fn semantic_collection_edit(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        id: ControlId,
+        target: NodeId,
+    ) -> bool {
+        if !self.collection(id).is_some_and(|collection| {
+            collection.editable() && collection.parts.input == Some(target)
+        }) || tree.marked_range_utf16(target).is_some()
+        {
             return false;
         }
-        self.open_collection(input.tree, input.surface, id, input.event.seat());
-        self.project(input.tree, id);
+        self.apply_collection_editor(tree, surface, seat, id, target, QueryUpdate::Committed);
+        true
+    }
+
+    fn apply_collection_editor(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        id: ControlId,
+        target: NodeId,
+        update: QueryUpdate,
+    ) -> bool {
+        if !self.read_collection_editor(tree, id, target, update) {
+            return false;
+        }
+        self.open_collection(tree, surface, id, seat);
+        self.project(tree, id);
         true
     }
 

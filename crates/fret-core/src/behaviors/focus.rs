@@ -297,6 +297,9 @@ impl UiTree {
         pub(crate) fn focus_seats(&self) -> impl Iterator<Item = SeatId> + '_ = self.focus.seats.iter().map(|(seat, _)| seat);
         /// Returns the surface that owns the seat's focus route, even if it has no focused node.
         pub fn focus_surface(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.surface;
+        /// Changes when this seat's focus target changes or is explicitly reselected.
+        pub fn focus_revision_for_seat(&self, seat: SeatId) -> u64 =
+            self.focus.seats.get(seat).map_or(0, |focus| focus.revision);
         pub fn focus_cause(&self) -> FocusCause = self.focus.seats.primary.cause;
         pub fn focus_visible(&self) -> bool = self.focus_visible_for_seat(SeatId::PRIMARY);
         pub fn focus_visible_for_seat(&self, seat: SeatId) -> bool =
@@ -594,6 +597,9 @@ impl UiTree {
             ChangeSource::Programmatic
         };
         let changed = old != id;
+        if changed || matches!(cause, FocusCause::Programmatic | FocusCause::Accessibility) {
+            focus.revision = focus.revision.wrapping_add(1);
+        }
         if changed || cause != FocusCause::Navigated {
             focus.manifold = None;
         }
@@ -800,7 +806,8 @@ impl UiTree {
             (scope, self.focused_in(scope, seat), trap.is_some())
         };
     }
-    pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
+    /// Advances the primary seat's sequential focus without dispatching a key event.
+    pub fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
         let seat = SeatId::PRIMARY;
         let (scope, mut current, trap) = self.navigation(root, seat);
         let eligible = |id| self.can_interact_in(root, id, Interaction::Focus);

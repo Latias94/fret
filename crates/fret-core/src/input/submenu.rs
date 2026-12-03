@@ -110,9 +110,20 @@ pub(super) struct HoverCorridor {
 }
 
 impl UiTree {
-    fn corridor_layer(&self, surface: NodeId) -> Option<Layer> {
-        self.interactive_layers(surface)
-            .rfind(|layer| layer.kind != LayerKind::Persistent)
+    fn corridor_layers(&self, surface: NodeId) -> impl Iterator<Item = Layer> + '_ {
+        let top = self
+            .interactive_layers(surface)
+            .rfind(|layer| layer.kind != LayerKind::Persistent);
+        let group = top.and_then(|layer| self.layers.menu_group(layer.root));
+        std::iter::successors(top, move |layer| {
+            let group = group?;
+            let parent = self.layers.layer(layer.parent_layer?)?;
+            (self.layers.menu_group(parent.root) == Some(group)
+                && self.layer_surface(parent.root) == Some(surface)
+                && self.eligibility(parent.root).is_focus_eligible())
+            .then_some(parent)
+        })
+        .filter(|layer| layer.occlude && (layer.safe_corridor || layer.parent_layer.is_some()))
     }
 
     pub(super) fn is_corridor_menu_anchor(
@@ -132,20 +143,16 @@ impl UiTree {
 
     fn corridor_target(
         &self,
-        surface: NodeId,
+        layer: Layer,
         hit: Option<NodeId>,
-    ) -> Option<(NodeId, NodeId, Rect, Option<PlacementSide>)> {
-        let layer = self.corridor_layer(surface)?;
-        if !layer.occlude || !(layer.safe_corridor || layer.parent_layer.is_some()) {
-            return None;
-        }
+    ) -> Option<(NodeId, Rect, Option<PlacementSide>)> {
         let anchor = layer.placement_anchor()?;
         if hit.is_some_and(|hit| self.is_within(hit, layer.root) || self.is_within(hit, anchor)) {
             return None;
         }
         let bounds = self.visible_rect(layer.root, self.bounds(layer.root)?)?;
         let side = self.layer_placement(layer.root).map(|placed| placed.side);
-        Some((layer.root, anchor, bounds, side))
+        Some((anchor, bounds, side))
     }
 
     pub(super) fn safe_corridor_hover(
@@ -164,36 +171,71 @@ impl UiTree {
             .position(|p| p.root == root && p.id == id)?;
         let position = self.input.pointer_positions[index];
         self.input.pointer_positions[index].corridor = None;
-        let (layer, anchor, bounds, side) = self.corridor_target(root, hit)?;
         let from = from?;
-        let mut geometry = position
-            .corridor
-            .filter(|hover| hover.layer == layer && hover.geometry.is_active())
-            .map(|hover| hover.geometry)
-            .or_else(|| {
-                let over_anchor = if let Some(filter) = filter {
-                    self.input
-                        .hovers
-                        .iter()
-                        .any(|(pointer, path)| *pointer == id && path.contains(&anchor))
-                        || self
-                            .menu_bar_hit_test(root, layer, from, Some(filter))
-                            .is_some_and(|hit| self.is_within(hit, anchor))
-                } else {
-                    self.visible_anchor_bounds(root, anchor)
-                        .is_some_and(|bounds| bounds.contains(from[0], from[1]))
-                };
-                over_anchor.then(|| SafeCorridor::new(from))
-            })?;
-        if !geometry.advance(bounds, side, from, point) {
-            return None;
-        }
+        let (anchor, layer, geometry) = self.corridor_layers(root).find_map(|layer| {
+            let (anchor, bounds, side) = self.corridor_target(layer, hit)?;
+            let mut geometry = position
+                .corridor
+                .filter(|hover| hover.layer == layer.root && hover.geometry.is_active())
+                .map(|hover| hover.geometry)
+                .or_else(|| {
+                    let over_anchor = if let Some(filter) = filter {
+                        self.input
+                            .hovers
+                            .iter()
+                            .any(|(pointer, path)| *pointer == id && path.contains(&anchor))
+                            || self
+                                .menu_bar_hit_test(root, layer.root, from, Some(filter))
+                                .is_some_and(|hit| self.is_within(hit, anchor))
+                    } else {
+                        self.visible_anchor_bounds(root, anchor)
+                            .is_some_and(|bounds| bounds.contains(from[0], from[1]))
+                    };
+                    over_anchor.then(|| SafeCorridor::new(from))
+                })?;
+            geometry
+                .advance(bounds, side, from, point)
+                .then_some((anchor, layer.root, geometry))
+        })?;
         self.input.pointer_positions[index].corridor = Some(HoverCorridor {
             layer,
             geometry,
             raw_hit: hit,
         });
         Some(anchor)
+    }
+
+    pub(super) fn menu_corridor_gap_at(
+        &self,
+        surface: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+        shield: NodeId,
+    ) -> Option<NodeId> {
+        let group = self.layers.menu_group(shield)?;
+        let position = *self
+            .input
+            .pointer_positions
+            .iter()
+            .find(|position| position.root == surface && position.id == pointer)?;
+        let mut hover = position.corridor?;
+        if self.layers.menu_group(hover.layer) != Some(group)
+            || !self.safe_corridor_valid(position, hover)
+            || self.interactive_layers(surface).any(|layer| {
+                self.layers.menu_group(layer.root) == Some(group)
+                    && self.bounds(layer.root).is_some_and(|bounds| {
+                        self.visible_rect(layer.root, bounds)
+                            .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+                    })
+            })
+        {
+            return None;
+        }
+        let (anchor, bounds, side) = self.corridor_target(self.layers.layer(hover.layer)?, None)?;
+        hover
+            .geometry
+            .advance(bounds, side, position.point, point)
+            .then_some(anchor)
     }
 
     /// Probes the active menu's trigger branch when its shield blocks a pointer move.
@@ -263,12 +305,14 @@ impl UiTree {
             return hit;
         };
         let anchor = (|| {
-            let (layer, anchor, bounds, side) = self.corridor_target(position.root, hit)?;
-            (layer == hover.layer
-                && hover
-                    .geometry
-                    .advance(bounds, side, position.point, position.point))
-            .then_some(anchor)
+            let layer = self
+                .corridor_layers(position.root)
+                .find(|layer| layer.root == hover.layer)?;
+            let (anchor, bounds, side) = self.corridor_target(layer, hit)?;
+            hover
+                .geometry
+                .advance(bounds, side, position.point, position.point)
+                .then_some(anchor)
         })();
         if let Some(current) = self
             .input
@@ -338,11 +382,9 @@ impl UiTree {
             && self.active_input_device() == position.id.device()
             && self.capture(position.id).is_none()
             && self.drag_session().is_none()
-            && self.corridor_layer(position.root).is_some_and(|layer| {
-                layer.root == hover.layer
-                    && layer.occlude
-                    && (layer.safe_corridor || layer.parent_layer.is_some())
-            })
+            && self
+                .corridor_layers(position.root)
+                .any(|layer| layer.root == hover.layer)
     }
 
     /// Takes a settled submenu hover after the caller advances time and lays out the tree.

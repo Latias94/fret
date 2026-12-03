@@ -626,7 +626,7 @@ pub(super) fn surface_input_with_origin(
             }
         }
     }
-    ui.controls.route_input(
+    ui.controls.route_host_input(
         &mut ui.tree,
         &mut ui.store,
         ui.root,

@@ -310,7 +310,8 @@ impl UiTree {
         )
     }
 
-    pub(crate) fn placement_viewport(&self, surface: NodeId) -> Option<Rect> {
+    /// Returns the logical viewport used for overlay placement on the surface.
+    pub fn placement_viewport(&self, surface: NodeId) -> Option<Rect> {
         self.layout_view(surface)
             .map(|metrics| Rect::new(0.0, 0.0, metrics.size[0], metrics.size[1]))
             .or_else(|| self.bounds(surface))

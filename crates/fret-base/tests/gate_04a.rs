@@ -1358,7 +1358,8 @@ fn independent_skin_projects_roles_selection_numeric_range_and_focus() {
     let toggle = ui.node("reed");
     let panel = ui.node("seal");
     let toggle = ui.tree.semantic_node(toggle).unwrap();
-    assert_eq!(toggle.role, SemanticsRole::Switch);
+    assert_eq!(toggle.role, SemanticsRole::Button);
+    assert_eq!(toggle.pressed, Some(true));
     assert!(toggle.flags.contains(SemanticsFlags::CHECKED));
     let tab = ui.tree.semantic_node(selected).unwrap();
     assert_eq!(tab.role, SemanticsRole::Tab);

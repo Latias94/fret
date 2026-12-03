@@ -37,6 +37,7 @@ pub(super) struct SeatFocus {
     pub target: Option<NodeId>,
     pub surface: Option<NodeId>,
     pub cause: FocusCause,
+    pub revision: u64,
     pub visible: bool,
     pub engaged: bool,
     pub device: ActiveInputDevice,
@@ -79,6 +80,7 @@ impl FocusSeats {
             focus.history.retain(|old| *old != id);
             focus.remembered.remove(&id);
             if focus.target == Some(id) {
+                focus.revision = focus.revision.wrapping_add(1);
                 focus.target = None;
                 focus.visible = false;
                 focus.engaged = false;

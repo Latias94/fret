@@ -36,7 +36,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
     properties: &VALUE.value_properties(),
     projections: &[
         projection_spec(None, SemanticsRole::Box, STATE, STATUS),
-        projection_spec(Some(TRIGGER), SemanticsRole::Switch, STATE, PRESSED_STATUS),
+        projection_spec(Some(TRIGGER), SemanticsRole::Button, STATE, PRESSED_STATUS),
         projection_spec(
             Some(ICON),
             SemanticsRole::Box,
@@ -86,6 +86,7 @@ pub(crate) fn project(projector: &ControlProjector, tree: &mut UiTree, control: 
         if part.is_some() {
             activation(tree, node, FocusMode::All, ControlKeys::empty());
             projection.semantics.actions = activatable(control.writable());
+            projection.semantics.pressed = Some(pressed);
             projection.attr("data-pressed", if pressed { "true" } else { "false" });
         }
         projector.project(tree, control.spec, node, part, projection);

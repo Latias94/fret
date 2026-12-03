@@ -373,6 +373,110 @@ fn settle_input_lock(
 
 #[cfg(test)]
 #[test]
+fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
+    use crate::session::ClipboardService;
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+    use fret_core::{KeyCode, KeyStroke, UiValue, behaviors::DismissAttempt};
+
+    struct App {
+        accept: bool,
+        checked: usize,
+    }
+    impl HostApp for App {
+        fn accept_dismiss_attempt(
+            &mut self,
+            _: SurfaceId,
+            ui: &HostedSurface,
+            attempt: DismissAttempt,
+        ) -> bool {
+            self.checked += 1;
+            assert_eq!(ui.tree.layer_surface(attempt.root), Some(ui.root));
+            assert_eq!(ui.tree.focused(), ui.tree.find_by_key(ui.root, "editor"));
+            assert!(ui.tree.is_text_editing(ui.tree.focused().unwrap()));
+            self.accept
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let mut store = fret_data::DataStore::new();
+    let mut controls = fret_base::BaseRuntime::default();
+    let mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            fret_data::parse_blueprint(
+                r#"
+            state shown #true
+            template Main {
+                dialog id=dialog bind:open="{shown}" {
+                    button "Open" id=trigger part=trigger;
+                    box id=panel part=content width=180 height=100 {
+                        text_input id=editor width=120 height=30 autofocus=#true;
+                    }
+                }
+            }
+        "#,
+            )
+            .unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let [dialog, panel, editor] =
+        ["dialog", "panel", "editor"].map(|key| tree.find_by_key(root, key).unwrap());
+    let control = controls.control(dialog).unwrap();
+    let path = store
+        .find_path(&mount.namespace().qualify("shown"))
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, store, controls, root);
+    let mut text = TextLayoutCache::new();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([320.0, 240.0])).with_text(&mut text, 1.0));
+    assert!(ui.tree.set_focus_in(root, editor));
+    let stroke = KeyStroke::logical(KeyCode::Escape, Default::default());
+    let escape = InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    };
+    let mut app = App {
+        accept: false,
+        checked: 0,
+    };
+    for accept in [false, true] {
+        app.accept = accept;
+        let mut response = super::super::input::surface_input(&mut ui, &escape, |_| None);
+        assert!(response.consumed);
+        assert_eq!(ui.tree.layer_surface(panel), Some(root));
+        drain_actions(
+            &mut app,
+            &mut ClipboardService::default(),
+            (HostWindowId::PRIMARY, SurfaceId::ROOT),
+            &mut ui,
+            Some(&escape),
+            &mut response,
+            &mut text,
+        );
+        assert_eq!(ui.store.get(path), Some(&UiValue::Bool(!accept)));
+        assert_eq!(
+            ui.controls.state(control).unwrap().accepted_value(),
+            &UiValue::Bool(!accept)
+        );
+        assert_eq!(ui.tree.layer_surface(panel), (!accept).then_some(root));
+        assert_eq!(ui.tree.is_text_editing(editor), !accept);
+        super::super::input::surface_input(
+            &mut ui,
+            &InputEvent::KeyUp {
+                stroke: stroke.clone(),
+            },
+            |_| None,
+        );
+    }
+    assert_eq!(app.checked, 2);
+}
+
+#[cfg(test)]
+#[test]
 fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
     use crate::dock::SurfaceId;
     use crate::session::{ClipboardService, HostCommand, HostedSurface};

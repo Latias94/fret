@@ -528,6 +528,36 @@ fn anchor_clip_restores_but_recycling_retires_the_opening() {
     check_ops(ops, run_anchor);
 }
 
+#[test]
+fn layout_only_viewport_resize_restores_an_open_popover_anchor() {
+    let mut scene = Scene::new(
+        r#"
+        template Main {
+            box width="100%" height="100%" flex-direction=column {
+                box height=130 flex-shrink=0
+                popover id=pop open=#true height=30 flex-shrink=0 {
+                    button "Launch" part=trigger width=80 height=28
+                    box part=content width=100 height=36 { text "Details"; }
+                }
+            }
+        }
+    "#,
+    );
+    let popover = scene.control("pop");
+    assert!(scene.presented(popover));
+    for (height, presented) in [(100.0, false), (360.0, true)] {
+        scene.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([480.0, height])).with_text(&mut scene.text, 1.0),
+        );
+        scene.base.sync_layout(&mut scene.tree);
+        assert_eq!(scene.presented(popover), presented);
+        assert_eq!(
+            scene.base.state(popover).unwrap().accepted_value(),
+            &UiValue::Bool(true)
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum AnchorOp {
     Clip,

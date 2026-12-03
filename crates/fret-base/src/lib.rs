@@ -33,7 +33,7 @@ pub use runtime::tree_view::{
 };
 pub use runtime::{
     BaseDelta, BaseRuntime, ControlEvent, ControlInput, ControlInputSnapshot, ControlState,
-    ControlledPort,
+    ControlledPort, SemanticDispatch,
 };
 pub use spec::{
     ControlKind, ControlMetadata, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality,

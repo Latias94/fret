@@ -702,6 +702,129 @@ fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
 }
 
 #[test]
+fn tab_waits_for_menu_close_receipt_and_does_not_override_new_focus() {
+    let source = SOURCE.replace(
+        "menu id=first part=entry {",
+        r#"menu id=first part=entry open="{first_open}" on-open-change=open_changed {"#,
+    ).replace(
+        "box id=disabled part=item aria-label=\"Recent duplicates\" disabled=#true height=32",
+        "button \"Internal A\" id=inside_a height=18; button \"Internal B\" id=inside_b height=18",
+    );
+    for (backwards, override_focus, expected) in [
+        (false, false, "after"),
+        (true, false, "before"),
+        (false, true, "before"),
+    ] {
+        let mut ui = Ui::new(&source);
+        let root = ui.root();
+        let before = ui.node("before");
+        assert!(ui.tree.set_focus_in(root, before));
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        let open = ui.receipt("first", true);
+        assert!(ui.acknowledge(open, true, 1));
+        let inside = ui.node(if backwards { "inside_b" } else { "inside_a" });
+        assert!(ui.tree.set_focus_in(root, inside));
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Tab,
+                Modifiers {
+                    shift: backwards,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+        let close = ui.receipt("first", false);
+        assert!(ui.open("first_panel"));
+        assert_eq!(ui.tree.focused(), Some(inside));
+        if override_focus {
+            assert!(ui.tree.set_focus_in(root, ui.node("inside_b")));
+        }
+        assert!(ui.acknowledge(close, false, 2));
+        assert!(!ui.open("first_panel"));
+        assert_eq!(ui.tree.focused(), Some(ui.node(expected)));
+    }
+}
+
+#[test]
+fn radial_release_does_not_reelect_a_filtered_sector_by_angle() {
+    for explicit in [true, false] {
+        let mut ui = Ui::new(SOURCE);
+        let root = ui.root();
+        let east = ui.node("east");
+        let [x, y] = ui.center("dial");
+        let point = if explicit {
+            ui.center("east")
+        } else {
+            [x + 60.0, y]
+        };
+        if explicit {
+            assert_eq!(ui.tree.hit_test(root, point), Some(east));
+        }
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        ui.dispatch(InputEvent::PointerDown { id, button, point });
+        assert!(ui.tree.pointer_capture(id).is_some());
+        let filter = |node, _| node != east;
+        ui.base.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            root,
+            InputEvent::PointerUp { id, button, point },
+            fret_core::input::DispatchOptions {
+                hit_filter: Some(&filter),
+                ..Default::default()
+            },
+        );
+        assert_eq!(ui.value("dial"), &UiValue::Null);
+        assert!(ui.tree.pointer_capture(id).is_none());
+    }
+}
+
+#[test]
+fn menubar_drag_release_does_not_pick_up_a_filtered_item() {
+    let source = SOURCE.replace(
+        "id=check part=entry aria-label=\"Remember files\" height=32",
+        "id=check part=entry aria-label=\"Remember files\" height=32 { box id=check_child width=40 height=24; }",
+    );
+    let mut ui = Ui::new(&source);
+    let root = ui.root();
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        button,
+        point: ui.center("first_trigger"),
+    });
+    ui.pump(0);
+    assert_eq!(
+        ui.tree.pointer_capture(id).map(|capture| capture.target),
+        Some(ui.node("first_panel"))
+    );
+    let check = ui.node("check");
+    let point = ui.center("check_child");
+    ui.hover("check");
+    let filter = |node, _| node != check;
+    assert_eq!(
+        ui.tree.hit_test_with(root, point, Some(&filter)),
+        Some(ui.node("check_child"))
+    );
+    ui.base.dispatch(
+        &mut ui.tree,
+        &mut ui.store,
+        root,
+        InputEvent::PointerUp { id, button, point },
+        fret_core::input::DispatchOptions {
+            hit_filter: Some(&filter),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ui.value("check"), &UiValue::Bool(false));
+    assert!(ui.open("first_panel"));
+    assert!(ui.tree.pointer_capture(id).is_none());
+}
+
+#[test]
 fn bar_press_drag_and_context_relocation_never_activate_the_wrong_item() {
     let mut ui = Ui::new(SOURCE);
     let button = PointerButton::Primary;

@@ -812,6 +812,7 @@ impl BaseRuntime {
         let revision = control.revision;
         let key = control.edit_key();
         let issue = control.issue.is_some();
+        let bound = matches!(control.port, crate::ValuePort::TwoWay { .. });
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
@@ -827,6 +828,7 @@ impl BaseRuntime {
             layers.recovery = None;
         }
         let Some(content) = content else {
+            self.anchored_overlays.remove(&id);
             return;
         };
         let surface = tree.interaction_root(root);
@@ -844,7 +846,7 @@ impl BaseRuntime {
             let accepted = key.is_none() && !requested && !issue;
             let accept = accepted && same_opening;
             let committed = if let Some(attempt) = pending.attempt {
-                tree.resolve_dismiss_attempt(attempt, accept) && accept
+                tree.resolve_managed_dismiss_attempt(attempt, accept) && accept
             } else {
                 accept && (!layers.modal() || top_modal(tree, surface) == Some(content))
             };
@@ -886,6 +888,11 @@ impl BaseRuntime {
         {
             layers.retired = true;
         }
+        if requested && !layers.modal() && !layers.retired && trigger.is_some() {
+            self.anchored_overlays.insert(id);
+        } else {
+            self.anchored_overlays.remove(&id);
+        }
         let available = !tree
             .semantic_flags(root)
             .intersects(Flags::HIDDEN | Flags::DISABLED)
@@ -922,7 +929,14 @@ impl BaseRuntime {
             && !layers.anchor_hidden
             && (layers.modal() || anchor_attached)
         {
-            let layer = layers.spec(tree, surface, content, trigger, safe);
+            let mut layer = layers.spec(tree, surface, content, trigger, safe);
+            if layers.modal()
+                && layers.delegate_open
+                && tree.has_node_event(content, &EventKind::Dismiss)
+                && bound
+            {
+                layer.dismiss_open_target = Some(root);
+            }
             if live {
                 let _ = tree.update_open_layer(surface, layer);
             } else {
@@ -1050,26 +1064,28 @@ impl BaseRuntime {
             return;
         }
         self.validate_pending_layer_closes(tree, surface);
+        self.sync_overlay_anchors(tree, Some(surface));
+    }
+
+    pub(super) fn sync_overlay_anchors(&mut self, tree: &mut UiTree, surface: Option<NodeId>) {
         let changed: SmallVec<[ControlId; 4]> = self
-            .controls
+            .anchored_overlays
             .iter()
-            .filter_map(|(id, control)| {
+            .filter_map(|&id| {
+                let control = self.controls.get(id)?;
                 let Behavior::Layers(layers) = &control.behavior else {
                     return None;
                 };
                 let trigger = control.part(TRIGGER)?;
-                if layers.modal()
-                    || !layers.requested_open
-                    || layers.retired
-                    || tree.interaction_root(control.root) != surface
-                {
+                let owner = tree.interaction_root(control.root);
+                if surface.is_some_and(|surface| owner != surface) {
                     return None;
                 }
                 (layers.presented(tree) != layers.opening_generation.is_some()
                     || layers
                         .trigger
                         .is_some_and(|identity| identity != (trigger, tree.semantics_id(trigger)))
-                    || layers.anchor_hidden == anchor_visible(tree, surface, trigger))
+                    || layers.anchor_hidden == anchor_visible(tree, owner, trigger))
                 .then_some(id)
             })
             .collect();
@@ -1079,6 +1095,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn retire_layers(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.anchored_overlays.remove(&id);
         if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
             cancel_swipe(tree, &mut layers.swipe);
             if let Some(node) = layers.touch_target {
@@ -1289,11 +1306,23 @@ impl BaseRuntime {
         } else {
             self.validate_pending_layer_closes(input.tree, input.surface);
         }
-        let attempts = input.tree.take_matching_dismiss_attempts(|attempt| {
-            self.part_owner(attempt.root).is_some_and(|owner| {
-                matches!(self.controls[owner.control].behavior, Behavior::Layers(_))
+        let attempts = if input.defer_dismissals {
+            SmallVec::new()
+        } else {
+            let authored = input
+                .tree
+                .surface_layers(input.surface)
+                .rfind(|layer| {
+                    layer.kind == LayerKind::Modal && layer.dismiss_open_target.is_some()
+                })
+                .map(|layer| layer.root);
+            input.tree.take_matching_dismiss_attempts(|attempt| {
+                Some(attempt.root) != authored
+                    && self.part_owner(attempt.root).is_some_and(|owner| {
+                        matches!(self.controls[owner.control].behavior, Behavior::Layers(_))
+                    })
             })
-        });
+        };
         let mut consumed = false;
         let mut dismissed: SmallVec<[NodeId; 4]> = SmallVec::new();
         for attempt in attempts {
@@ -1720,7 +1749,7 @@ fn anchor_visible(tree: &UiTree, surface: NodeId, anchor: NodeId) -> bool {
         .surface_mapping(surface)
         .map(|mapping| mapping.logical_size())
         .or_else(|| {
-            tree.bounds(surface)
+            tree.placement_viewport(surface)
                 .map(|bounds| [bounds.width, bounds.height])
         })
     {
