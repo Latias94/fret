@@ -21,6 +21,8 @@ layer "base" {
         font-size $font.size-sm
         overflow-wrap anywhere
     }
+    style ".app-field-feedback" { height 18; min-height 18; flex-shrink 0; wrap #false; text-overflow ellipsis; clip-children #true; }
+    style ".app-field-feedback.error-description" { position absolute; opacity 0; pointer-filter ignore-tree; }
     export style ".app-input-group" {
         width "100%"
         min-width 0
@@ -102,12 +104,17 @@ export template Field {
     param label "Text"
     param description ""
     param error ""
-    box id=field part=field class=app-field aria-invalid="{error != ''}" ...rest {
-        text id=field-label part=field-label class=app-field-label value="{label}" visual-from="#field invalid disabled"
-        slot default id=field-control label_ref="#field-label" description_ref="#field-hint" invalid="{error != ''}"
-        if "{description != '' || error != '' || has_slot('error')}" id=field-feedback {
-            text id=field-hint part=description class=app-field-hint value="{error == '' ? description : error}" visual-from="#field invalid disabled"
-            slot error id=field-error
+    param required #false
+    field id=field part=field class=app-field error="{error}" required="{required}" labelled-by="#field-label" ...rest {
+        text id=field-label class=app-field-label value="{label}" when="{label != ''}" visual-from="#field invalid disabled"
+        box id=field-control part=input width="100%" min-width=0 flex-direction=column pointer-filter=ignore-self {
+            slot default id=slot-control label_ref="#field-label" description_ref="{description != '' || error != '' ? '#field-hint' : null}" invalid="{error != ''}"
+        }
+        text id=field-hint part=description class="app-field-hint app-field-feedback" class:error-description="{description == ''}" value="{description != '' ? description : error}" visual-from="#field invalid disabled"
+        box id=field-error part=error class=app-field-feedback flex-direction=column role=alert {
+            slot error id=slot-error {
+                text id=field-error-text part=error-text class="app-field-hint app-field-feedback invalid"
+            }
         }
     }
 }
@@ -152,7 +159,7 @@ export template NumberField {
     param decrease_fallback "Decrease {label}"
     param increase_fallback "Increase {label}"
 
-    use Field id=number-field label="{label}" description="{description}" {
+    use Field id=number-field label="{label}" description="{description}" ...rest {
         drag_number id=number part=number bind:value="{value}" min="{min}" max="{max}" step="{step}" unit="{unit}" focusable=#false flex-direction=column gap=$space.xs {
             use InputGroup id=number-frame {
                 slot prefix {

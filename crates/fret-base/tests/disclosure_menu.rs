@@ -567,43 +567,51 @@ fn nested_drag_number_opens_its_context_menu_only_when_idle() {
     );
     ui.layout();
 
-    assert!(
-        ui.dispatch(InputEvent::PointerDown {
-            id,
-            point,
-            button: PointerButton::Primary
-        })
-        .consumed
-    );
-    assert_eq!(ui.tree.pointer_capture(id).unwrap().target, scrub);
-    assert!(
-        ui.tree.layer_surface(content).is_none(),
-        "scrub press opened the context menu"
-    );
-    assert!(
-        ui.runtime
-            .state(ui.control("quantity"))
-            .unwrap()
-            .draft_phase()
-            .is_some()
-    );
-    assert!(
-        ui.dispatch(InputEvent::PointerDown {
-            id,
-            point,
-            button: secondary
-        })
-        .consumed
-    );
-    assert!(ui.tree.pointer_capture(id).is_none());
-    assert!(
-        ui.runtime
-            .state(ui.control("quantity"))
-            .unwrap()
-            .draft_phase()
-            .is_none()
-    );
-    assert!(ui.tree.layer_surface(content).is_none());
+    let quantity = ui.control("quantity");
+    let initial = ui.value("quantity").clone();
+    for cross_slop in [false, true] {
+        assert!(
+            ui.dispatch(InputEvent::PointerDown {
+                id,
+                point,
+                button: PointerButton::Primary,
+            })
+            .consumed
+        );
+        assert_eq!(ui.tree.pointer_capture(id).unwrap().target, scrub);
+        assert!(ui.tree.layer_surface(content).is_none());
+        assert!(ui.runtime.state(quantity).unwrap().draft_phase().is_none());
+        let mut current = point;
+        if cross_slop {
+            let distance = ui.tree.gesture_slop(id) + 1.0;
+            current[0] += distance;
+            ui.dispatch(InputEvent::PointerMove {
+                id,
+                point: current,
+                delta: [distance, 0.0],
+            });
+            assert!(ui.runtime.state(quantity).unwrap().draft_phase().is_some());
+        }
+        assert!(
+            ui.dispatch(InputEvent::PointerDown {
+                id,
+                point: current,
+                button: secondary
+            })
+            .consumed
+        );
+        assert!(ui.tree.pointer_capture(id).is_none());
+        assert!(ui.runtime.state(quantity).unwrap().draft_phase().is_none());
+        assert!(ui.tree.layer_surface(content).is_none());
+        assert_eq!(ui.value("quantity"), &initial);
+        for button in [PointerButton::Primary, secondary] {
+            ui.dispatch(InputEvent::PointerUp {
+                id,
+                point: current,
+                button,
+            });
+        }
+    }
 }
 
 #[test]

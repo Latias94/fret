@@ -38,6 +38,7 @@ pub struct InspectorController {
     groups: Vec<(GroupId, Vec<SmolStr>)>,
     fields: HashMap<SmolStr, FieldSnapshot>,
     drafts: HashMap<(SmolStr, Option<VectorChannel>), DraftSession>,
+    driven: HashSet<SmolStr>,
     map: MapDrafts,
     generation: u64,
     structure_revision: u64,
@@ -60,6 +61,7 @@ struct DraftSession {
     baseline: Vec<DraftSample>,
     generation: (u64, u64),
     owner: Option<EditOrigin>,
+    origin: Option<EditOrigin>,
     draft: FieldDraft,
 }
 
@@ -134,6 +136,7 @@ impl InspectorController {
         self.groups.clear();
         self.fields.clear();
         self.drafts.clear();
+        self.driven.clear();
         self.map.rows.clear();
         self.list_revisions.clear();
     }
@@ -184,6 +187,16 @@ impl InspectorController {
 
     pub fn filter(&self) -> &str {
         &self.query
+    }
+
+    /// Marks whether the inspected selection's field is driven by an external value source.
+    pub fn set_field_driven(&mut self, path: &str, driven: bool) {
+        if driven {
+            self.driven.insert(path.into());
+            self.drafts.retain(|(draft_path, _), _| draft_path != path);
+        } else {
+            self.driven.remove(path);
+        }
     }
 
     /// A filtered view expands matches without writing the persistent fold preferences.
@@ -243,6 +256,7 @@ impl InspectorController {
         (all || !children.is_empty()).then(|| {
             field.view(
                 self.widgets.resolve(schema, path, &field.meta.kind),
+                self.driven.contains(path),
                 |channel| self.draft(path, channel).cloned(),
                 children,
             )
@@ -380,6 +394,7 @@ impl InspectorController {
             baseline,
             generation: self.row_generation(path),
             owner,
+            origin: owner,
             draft: FieldDraft { mode, issue: None },
         }
     }
@@ -516,7 +531,7 @@ impl InspectorController {
             .fields
             .get(path)
             .ok_or_else(|| rejection("field.unavailable", "The field is unavailable"))?;
-        if field.read_only() {
+        if self.driven.contains(path) || field.read_only() {
             return Err(rejection(
                 "field.read_only",
                 field
@@ -543,12 +558,13 @@ impl InspectorController {
             .ok_or_else(|| rejection("field.widget", "The field has a different widget"))
     }
 
-    pub(crate) fn retire_dead_input(&mut self, is_live: impl Fn(NodeId) -> bool) {
-        for draft in self.drafts.values_mut() {
-            if draft.owner.is_some_and(|owner| !is_live(owner.source)) {
-                draft.owner = None;
-            }
-        }
+    pub(crate) fn retire_dead_input(&mut self, is_live: impl Fn(NodeId) -> bool) -> bool {
+        let previous = self.drafts.len();
+        self.drafts.retain(|(path, _), draft| {
+            draft.generation == row_generation(self.generation, &self.list_revisions, path)
+                && draft.origin.is_none_or(|origin| is_live(origin.source))
+        });
+        previous != self.drafts.len()
     }
 
     pub(crate) fn fields_presence(&self, path: &str) -> Option<Consensus<bool>> {
@@ -563,18 +579,25 @@ impl InspectorController {
     }
 
     pub(crate) fn row_generation(&self, path: &str) -> (u64, u64) {
-        let structure = self
-            .list_revisions
-            .iter()
-            .filter(|(list, _)| {
-                path.strip_prefix(list.as_str())
-                    .is_some_and(|tail| tail.starts_with('['))
-            })
-            .map(|(_, &revision)| revision)
-            .max()
-            .unwrap_or(0);
-        (self.generation, structure)
+        row_generation(self.generation, &self.list_revisions, path)
     }
+}
+
+fn row_generation(
+    generation: u64,
+    list_revisions: &BTreeMap<SmolStr, u64>,
+    path: &str,
+) -> (u64, u64) {
+    let structure = list_revisions
+        .iter()
+        .filter(|(list, _)| {
+            path.strip_prefix(list.as_str())
+                .is_some_and(|tail| tail.starts_with('['))
+        })
+        .map(|(_, &revision)| revision)
+        .max()
+        .unwrap_or(0);
+    (generation, structure)
 }
 
 fn coerce_value(kind: &FieldKind, current: &UiValue, next: UiValue) -> Option<UiValue> {

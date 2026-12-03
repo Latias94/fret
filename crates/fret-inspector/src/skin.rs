@@ -141,38 +141,44 @@ impl InspectorParts {
             return Err(InspectorSkinError::ForeignMount);
         }
         controller.retire_dead_input(|node| mount.is_live_node(node) && tree.kind(node).is_some());
-        let mut projection = Projection {
-            controller,
-            values: Vec::new(),
-            routes: HashMap::new(),
-        };
-        for section in controller.view().sections {
-            projection.row(
-                format_smolstr!("section/{}", section.id.0),
-                "",
-                RowAddress::Section(section.id.clone()),
-                [
-                    ("role", "section".into()),
-                    ("label", section.id.0.as_str().into()),
-                    ("expanded", section.expanded.into()),
-                ],
-            );
-            if section.expanded {
-                for field in &section.fields {
-                    projection.field(field, 0, None);
+        loop {
+            let mut projection = Projection {
+                controller,
+                values: Vec::new(),
+                routes: HashMap::new(),
+            };
+            for section in controller.view().sections {
+                projection.row(
+                    format_smolstr!("section/{}", section.id.0),
+                    "",
+                    RowAddress::Section(section.id.clone()),
+                    [
+                        ("role", "section".into()),
+                        ("label", section.id.0.as_str().into()),
+                        ("expanded", section.expanded.into()),
+                    ],
+                );
+                if section.expanded {
+                    for field in &section.fields {
+                        projection.field(field, 0, None);
+                    }
                 }
             }
+            set_port(store, self.query, controller.filter().into(), "query")?;
+            set_port(
+                store,
+                self.rows,
+                UiValue::List(projection.values.into()),
+                "rows",
+            )?;
+            mount.flush(tree, store)?;
+            self.routes = projection.routes;
+            if !controller
+                .retire_dead_input(|node| mount.is_live_node(node) && tree.kind(node).is_some())
+            {
+                return Ok(());
+            }
         }
-        set_port(store, self.query, controller.filter().into(), "query")?;
-        set_port(
-            store,
-            self.rows,
-            UiValue::List(projection.values.into()),
-            "rows",
-        )?;
-        mount.flush(tree, store)?;
-        self.routes = projection.routes;
-        Ok(())
     }
 
     /// Claim inspector edits before local routing with [`DataStore::drain_actions_intercepting`].
@@ -517,6 +523,7 @@ impl Projection<'_> {
                 ("keyframe", keyframed.into()),
                 ("override", overridden.into()),
                 ("read_only", field.read_only.into()),
+                ("driven", field.driven.into()),
                 ("read_only_reason", text(field.read_only_reason.as_ref())),
                 ("reason", reason(&field.value)),
                 ("error_code", code),

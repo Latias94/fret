@@ -39,6 +39,14 @@ pub enum ControlEvent {
     Cancel,
 }
 
+enum NumberTextOutcome {
+    Edited,
+    Committed,
+    AwaitingReceipt,
+    Rejected,
+    Cancelled,
+}
+
 /// State Base needs from immediately before a host dispatches an input event.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlInputSnapshot {
@@ -136,11 +144,17 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return None;
         }
-        let (id, target) = self.target(tree, input.target)?;
+        let (id, target) = self
+            .text_field_at(tree, input.target)
+            .map(|id| (id, input.target))
+            .or_else(|| self.target(tree, input.target))?;
         let control = &self.controls[id];
         if matches!(input.event, ControlEvent::Cancel) {
             let key = control.edit_key().filter(|key| key.seat == input.seat)?;
             self.cancel_edit(tree, id, false, reason);
+            if let Some(editor) = self.text_field_input(id) {
+                let _ = tree.cancel_text_editing(editor);
+            }
             self.project(tree, id);
             return Some(key);
         }
@@ -166,7 +180,7 @@ impl BaseRuntime {
                         INCREASE => 1.0,
                         _ => return None,
                     };
-                    if control.draft.is_some() {
+                    if number.pressed.is_some() || control.draft.is_some() {
                         return None;
                     }
                     let proposal = drag_number::step(
@@ -219,7 +233,7 @@ impl BaseRuntime {
         if !control.writable()
             || control.port.is_secret(store)
             || control.spec.kind == ControlKind::Field
-                && (self.text_field_at(target) != Some(id)
+                && (self.text_field_at(tree, target) != Some(id)
                     || tree.semantic_flags(target).contains(SemanticsFlags::SECRET))
             || !tree.can_interact_for_seat(surface, input.seat, target, Interaction::Edit)
             || control
@@ -428,7 +442,23 @@ impl BaseRuntime {
             || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
         let mut confirmed_field_edit = false;
         if let Some((id, node)) = editor {
-            if !composing
+            let blurred = tree.focused_for_seat(seat) != Some(node)
+                || !tree.window_has_focus(tree.interaction_root(node));
+            if blurred && self.number_text_pending(id) {
+                match self.update_number_text(tree, store, surface, node, true, ChangeReason::Blur)
+                {
+                    Some(NumberTextOutcome::Rejected) => self.end_blurred_number_edit(tree, id),
+                    None | Some(NumberTextOutcome::Cancelled) => {
+                        self.cancel_edit(tree, id, false, ChangeReason::Blur);
+                        self.project(tree, id);
+                    }
+                    Some(
+                        NumberTextOutcome::Edited
+                        | NumberTextOutcome::Committed
+                        | NumberTextOutcome::AwaitingReceipt,
+                    ) => {}
+                }
+            } else if !composing
                 && escape
                 && self.controls[id]
                     .edit_key()
@@ -438,8 +468,9 @@ impl BaseRuntime {
                 self.project(tree, id);
                 response.consumed = true;
             } else if !composing && confirm && seat == SeatId::PRIMARY {
-                confirmed_field_edit =
-                    self.update_number_text(tree, store, surface, node, true, ChangeReason::Typing);
+                confirmed_field_edit = self
+                    .update_number_text(tree, store, surface, node, true, ChangeReason::Typing)
+                    .is_some();
                 response.consumed |= confirmed_field_edit;
             } else if seat == SeatId::PRIMARY
                 && tree.marked_range_utf16(node).is_none()
@@ -686,28 +717,31 @@ impl BaseRuntime {
         node: NodeId,
         submit: bool,
         reason: ChangeReason,
-    ) -> bool {
-        let Some((id, _)) = self.number_input(node) else {
-            return false;
-        };
+    ) -> Option<NumberTextOutcome> {
+        let (id, _) = self.number_input(node)?;
         let control = &self.controls[id];
         let Behavior::DragNumber(number) = &control.behavior else {
-            return false;
+            return None;
         };
         if !control.writable()
             || !number.valid()
             || control.port.is_secret(store)
             || tree.marked_range_utf16(node).is_some()
             || !tree.can_interact_for_seat(surface, SeatId::PRIMARY, node, Interaction::Edit)
+            || number.pressed.is_some()
             || control.draft.is_some() && control.draft_phase() != Some(DraftPhase::Editing)
         {
-            return false;
+            return None;
         }
-        let Some(text) = committed_text(tree, node, control.draft.as_ref()) else {
-            return false;
-        };
+        let text = committed_text(tree, node, control.draft.as_ref())?;
         if control.draft.is_none() && text == number.label(&control.accepted) {
-            return false;
+            return None;
+        }
+        if reason == ChangeReason::Blur
+            && control.issue().is_some()
+            && control.draft_text() == Some(text.as_str())
+        {
+            return Some(NumberTextOutcome::Rejected);
         }
         let phase = if submit {
             EditPhase::Commit
@@ -724,36 +758,30 @@ impl BaseRuntime {
             control.read_view(),
         )
         .proposal;
-        if self
-            .begin_edit(
-                tree,
-                id,
-                EditOrigin {
-                    target: node,
-                    surface,
-                    seat: SeatId::PRIMARY,
-                    source: ChangeSource::Keyboard,
-                },
-                reason,
-            )
-            .is_none()
-        {
-            return false;
-        }
+        self.begin_edit(
+            tree,
+            id,
+            EditOrigin {
+                target: node,
+                surface,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Keyboard,
+            },
+            reason,
+        )?;
         let control = &mut self.controls[id];
-        let Some(draft) = control.value_state.draft.as_mut() else {
-            return false;
-        };
+        let draft = control.value_state.draft.as_mut()?;
         if draft.reason != ChangeReason::ImeCommit || !submit {
             draft.reason = reason;
         }
         let valid = value.is_some();
         if let Some(proposal) = value {
-            draft.set_absolute(proposal.value);
-            if matches!(&control.value_state.issue, Some(WriteIssue::Rejected(rejection)) if rejection.code == "invalid-number")
+            let changed = draft.text.as_ref() != Some(&text);
+            if matches!(&control.value_state.issue, Some(WriteIssue::Rejected(rejection)) if rejection.code == "invalid-number" || changed)
             {
                 control.value_state.issue = None;
             }
+            draft.set_absolute(proposal.value);
         } else {
             control.value_state.issue = Some(WriteIssue::Rejected(WriteRejection {
                 code: "invalid-number".into(),
@@ -762,12 +790,25 @@ impl BaseRuntime {
         }
         draft.text = Some(text);
         self.start_host_edit(tree, store, id, false);
-        if submit && valid {
-            self.submit(tree, store, id);
-        } else {
+        if !valid || !submit {
             self.project(tree, id);
+            return Some(if valid {
+                NumberTextOutcome::Edited
+            } else {
+                NumberTextOutcome::Rejected
+            });
         }
-        true
+        if self.submit(tree, store, id).is_none() {
+            return Some(NumberTextOutcome::Cancelled);
+        }
+        let control = &self.controls[id];
+        Some(if control.waiting_for_receipt() {
+            NumberTextOutcome::AwaitingReceipt
+        } else if control.issue().is_some() {
+            NumberTextOutcome::Rejected
+        } else {
+            NumberTextOutcome::Committed
+        })
     }
 
     fn route_pointer(
@@ -782,13 +823,24 @@ impl BaseRuntime {
             InputEvent::PointerDown {
                 id: pointer,
                 button: PointerButton::Primary,
-                ..
+                point,
             } => {
+                if self.scrubs.contains_key(&pointer)
+                    && self.captured_scrub(tree, pointer).is_none()
+                {
+                    self.finish_scrub(tree, store, pointer, false, ChangeReason::CaptureLost);
+                }
                 let Some((id, target)) = target.and_then(|target| self.target(tree, target)) else {
                     return false;
                 };
                 let control = &self.controls[id];
-                if control.part(HANDLE) != Some(target)
+                let Behavior::DragNumber(number) = &control.behavior else {
+                    return false;
+                };
+                let shared = number.scrub_input && control.part(INPUT) == Some(target);
+                if !(control.part(HANDLE) == Some(target) || shared)
+                    || number.pressed.is_some()
+                    || self.scrubs.contains_key(&pointer)
                     || control.draft.is_some()
                     || !control.writable()
                     || control.port.is_secret(store)
@@ -801,56 +853,36 @@ impl BaseRuntime {
                     || control
                         .part(INPUT)
                         .is_some_and(|input| tree.marked_range_utf16(input).is_some())
+                    || number.scrub_baseline(&control.accepted).is_none()
                 {
                     return false;
                 }
-                let Behavior::DragNumber(number) = &control.behavior else {
-                    return false;
-                };
-                let step = drag_number::step(
-                    number,
-                    drag_number::Event::Press { pointer, target },
-                    control.read_view(),
-                );
-                let (Some(scrub), Some(proposal), [EffectOp::Capture(capture)]) =
-                    (step.changes, step.proposal, step.effects.as_slice())
-                else {
-                    return false;
-                };
-                if !tree.capture_controller_edit_pointer_with_cursor(
-                    *capture,
-                    if number.hide_scrub_cursor {
-                        PointerLockCursor::Hidden
-                    } else {
-                        PointerLockCursor::Visible
-                    },
-                ) {
+                if !tree.capture_controller_edit_pointer(PointerCapture {
+                    id: pointer,
+                    target,
+                    button: PointerButton::Primary,
+                    pointer_lock: false,
+                    cancel_on_escape: true,
+                }) {
                     return false;
                 }
-                let source = pointer.source();
-                let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
-                self.begin_edit(
-                    tree,
-                    id,
-                    EditOrigin {
+                if let Behavior::DragNumber(number) = &mut self.controls[id].behavior
+                    && let Some(capture) = tree.controller_capture_token(pointer)
+                {
+                    number.pressed = Some(drag_number::Pressed {
+                        pointer,
                         target,
-                        surface,
-                        seat: SeatId::PRIMARY,
-                        source,
-                    },
-                    proposal.reason,
-                );
-                if let Some(draft) = self.controls[id].draft.as_mut() {
-                    draft.scrub = Some(scrub);
-                    draft.mode = proposal.mode;
+                        point,
+                        capture,
+                    });
                 }
                 self.scrubs.insert(pointer, id);
-                self.start_host_edit(tree, store, id, relative);
-                self.project(tree, id);
                 true
             }
             InputEvent::PointerMove {
-                id: pointer, delta, ..
+                id: pointer,
+                delta,
+                point,
             } => {
                 if self.captured_scrub(tree, pointer).is_none() {
                     return self.finish_scrub(
@@ -864,6 +896,26 @@ impl BaseRuntime {
                 let Some(&id) = self.scrubs.get(&pointer) else {
                     return false;
                 };
+                let mut delta = delta[0];
+                if let Behavior::DragNumber(number) = &self.controls[id].behavior
+                    && let Some(press) = number.pressed
+                {
+                    let displacement = [point[0] - press.point[0], point[1] - press.point[1]];
+                    let distance = displacement[0].hypot(displacement[1]);
+                    if !distance.is_finite() || distance <= tree.gesture_slop(pointer) {
+                        return true;
+                    }
+                    if !self.start_scrub(tree, store, surface, id, press) {
+                        return self.finish_scrub(
+                            tree,
+                            store,
+                            pointer,
+                            false,
+                            ChangeReason::CaptureLost,
+                        );
+                    }
+                    delta = displacement[0];
+                }
                 let control = &self.controls[id];
                 let Behavior::DragNumber(number) = &control.behavior else {
                     return false;
@@ -876,7 +928,7 @@ impl BaseRuntime {
                     number,
                     drag_number::Event::Move {
                         scrub,
-                        delta: f64::from(delta[0]),
+                        delta: f64::from(delta),
                         fine: modifiers.shift,
                         snap: modifiers.ctrl,
                     },
@@ -900,7 +952,7 @@ impl BaseRuntime {
                     self.scrubs
                         .keys()
                         .copied()
-                        .filter(|&id| tree.pointer_capture(id).is_none()),
+                        .filter(|&id| self.captured_scrub(tree, id).is_none()),
                 );
                 for pointer in lost {
                     let reason = match event {
@@ -923,20 +975,85 @@ impl BaseRuntime {
         }
     }
 
+    fn start_scrub(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        id: ControlId,
+        press: drag_number::Pressed,
+    ) -> bool {
+        let control = &self.controls[id];
+        let Behavior::DragNumber(number) = &control.behavior else {
+            return false;
+        };
+        let step = drag_number::step(
+            number,
+            drag_number::Event::Press {
+                pointer: press.pointer,
+                target: press.target,
+            },
+            control.read_view(),
+        );
+        let (Some(scrub), Some(proposal), [EffectOp::Capture(capture)]) =
+            (step.changes, step.proposal, step.effects.as_slice())
+        else {
+            return false;
+        };
+        let cursor = if number.hide_scrub_cursor {
+            PointerLockCursor::Hidden
+        } else {
+            PointerLockCursor::Visible
+        };
+        if !tree.capture_controller_edit_pointer_with_cursor(*capture, cursor) {
+            return false;
+        }
+        if self
+            .begin_edit(
+                tree,
+                id,
+                EditOrigin {
+                    target: press.target,
+                    surface,
+                    seat: SeatId::PRIMARY,
+                    source: press.pointer.source(),
+                },
+                proposal.reason,
+            )
+            .is_none()
+        {
+            let _ = tree.release_pointer_capture(press.pointer, press.target);
+            return false;
+        }
+        let control = &mut self.controls[id];
+        let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
+        if let Behavior::DragNumber(number) = &mut control.behavior {
+            number.pressed = None;
+        }
+        if let Some(draft) = control.value_state.draft.as_mut() {
+            draft.scrub = Some(scrub);
+            draft.mode = proposal.mode;
+        }
+        self.start_host_edit(tree, store, id, relative);
+        true
+    }
+
     fn captured_scrub(&self, tree: &UiTree, pointer: PointerId) -> Option<NodeId> {
         let &id = self.scrubs.get(&pointer)?;
-        let target = self
-            .controls
-            .get(id)?
-            .draft
-            .as_ref()?
-            .scrub
-            .as_ref()?
-            .target;
+        let control = self.controls.get(id)?;
+        let Behavior::DragNumber(number) = &control.behavior else {
+            return None;
+        };
+        let target = if let Some(press) = number.pressed.filter(|press| press.pointer == pointer) {
+            (tree.controller_capture_token(pointer) == Some(press.capture))
+                .then_some(press.target)?
+        } else {
+            control.draft.as_ref()?.scrub?.target
+        };
         let owner = self.part_owner(target)?;
         let capture = tree.pointer_capture(pointer)?;
         (owner.control == id
-            && owner.part == HANDLE
+            && (owner.part == HANDLE || number.scrub_input && owner.part == INPUT)
             && capture.target == target
             && capture.button == PointerButton::Primary
             && tree.kind(target).is_some())
@@ -961,7 +1078,7 @@ impl BaseRuntime {
         let Behavior::DragNumber(number) = &control.behavior else {
             return false;
         };
-        if control.draft.is_some() {
+        if number.pressed.is_some() || control.draft.is_some() {
             return false;
         }
         let fine = if stroke.modifiers.shift || stroke.modifiers.alt {
@@ -1019,8 +1136,11 @@ impl BaseRuntime {
             } => (point, modifiers, id),
             _ => return None,
         };
-        let [_, vertical] = event.scroll_delta()?;
-        if vertical == 0.0 {
+        let [horizontal, vertical] = event.scroll_delta()?;
+        if vertical.abs() <= horizontal.abs()
+            || matches!(event, InputEvent::TrackpadScroll { .. })
+                && (modifiers.ctrl || modifiers.shift)
+        {
             return None;
         }
         let raw_target = tree.hit_test_with(surface, point, options.hit_filter)?;
@@ -1032,6 +1152,7 @@ impl BaseRuntime {
         let input = control.part(INPUT)?;
         if (tree.focused() != Some(input) && !(modifiers.shortcut() || modifiers.shift))
             || control.draft_phase().is_some()
+            || number.pressed.is_some()
             || !tree.can_interact_in(surface, target, Interaction::Pointer)
             || tree.wheel_dismissal_pending(surface, pointer, point, options.hit_filter)
         {
@@ -1073,6 +1194,23 @@ impl BaseRuntime {
         let Some(id) = self.scrubs.remove(&pointer) else {
             return false;
         };
+        if !self.controls.contains_key(id) {
+            return false;
+        }
+        if let Behavior::DragNumber(number) = &mut self.controls[id].behavior
+            && let Some(press) = number.pressed.take()
+        {
+            if tree.controller_capture_token(pointer) == Some(press.capture) {
+                let _ = tree.release_pointer_capture(pointer, press.target);
+            }
+            if submit
+                && let Some(input) = self.controls[id].part(INPUT)
+                && tree.set_focus_for_seat(tree.interaction_root(input), SeatId::PRIMARY, input)
+            {
+                tree.set_text_editing(input, true);
+            }
+            return true;
+        }
         if let Some(draft) = self.controls[id].draft.as_mut()
             && let Some(scrub) = draft.scrub.take()
         {
@@ -1093,5 +1231,91 @@ impl BaseRuntime {
             self.project(tree, id);
         }
         true
+    }
+
+    fn number_text_pending(&self, id: ControlId) -> bool {
+        self.controls[id].draft.as_ref().is_some_and(|draft| {
+            draft.scrub.is_none() && draft.text.is_some() && draft.phase == DraftPhase::Editing
+        })
+    }
+
+    fn end_blurred_number_edit(&mut self, tree: &mut UiTree, id: ControlId) {
+        if self.number_text_pending(id) {
+            let issue = self.controls[id].value_state.issue.take();
+            self.cancel_edit(tree, id, false, ChangeReason::Blur);
+            self.controls[id].value_state.issue = issue;
+            self.project(tree, id);
+        }
+    }
+
+    pub(super) fn sync_number_edit(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &self.controls[id];
+        if let Behavior::DragNumber(number) = &control.behavior {
+            let press = number.pressed;
+            let pointers: smallvec::SmallVec<[_; 2]> = self
+                .scrubs
+                .iter()
+                .filter_map(|(&pointer, &owner)| {
+                    (owner == id
+                        && control
+                            .draft
+                            .as_ref()
+                            .and_then(|draft| draft.scrub)
+                            .is_none())
+                    .then_some(pointer)
+                })
+                .filter(|&pointer| {
+                    press.is_none_or(|press| {
+                        self.captured_scrub(tree, pointer).is_none()
+                            || !control.writable()
+                            || !tree.can_interact_in(
+                                tree.interaction_root(press.target),
+                                press.target,
+                                Interaction::Edit,
+                            )
+                    })
+                })
+                .collect();
+            for pointer in pointers {
+                self.scrubs.remove(&pointer);
+                if let Some(press) = press.filter(|press| press.pointer == pointer)
+                    && tree.controller_capture_token(pointer) == Some(press.capture)
+                {
+                    let _ = tree.release_pointer_capture(pointer, press.target);
+                }
+                if let Behavior::DragNumber(number) = &mut self.controls[id].behavior {
+                    number.pressed = None;
+                }
+            }
+        }
+        let control = &self.controls[id];
+        let Some(editor) = control.part(INPUT) else {
+            return;
+        };
+        let Some(draft) = control
+            .draft
+            .as_ref()
+            .filter(|draft| draft.phase == DraftPhase::Editing)
+        else {
+            return;
+        };
+        let surface = tree.interaction_root(editor);
+        if self.number_text_pending(id)
+            && (tree.focused() != Some(editor) || !tree.window_has_focus(surface))
+            && control.issue().is_some()
+        {
+            self.end_blurred_number_edit(tree, id);
+        } else if !control.writable()
+            || !tree.can_interact_in(surface, editor, Interaction::Edit)
+            || draft.scrub.is_some_and(|scrub| {
+                self.captured_scrub(tree, scrub.pointer).is_none()
+                    || !tree.can_interact_in(surface, scrub.target, Interaction::Edit)
+            })
+            || self.number_text_pending(id)
+                && (tree.focused() != Some(editor) || !tree.window_has_focus(surface))
+        {
+            self.cancel_edit(tree, id, false, ChangeReason::CaptureLost);
+            self.project(tree, id);
+        }
     }
 }

@@ -1483,10 +1483,13 @@ fn detaching_the_number_handle_cancels_the_scrub_before_pointer_up() {
             })
             .consumed
         );
+        assert!(ui.state("caliper").edit_key().is_none());
+        let distance = ui.tree.gesture_slop(PointerId::Mouse) + 1.0;
+        let point = [point[0] + distance, point[1]];
         ui.dispatch(InputEvent::PointerMove {
             id: PointerId::Mouse,
             point,
-            delta: [5.0, 0.0],
+            delta: [distance, 0.0],
         });
         let edit = ui.state("caliper").edit_key().unwrap();
         assert_eq!(
@@ -1748,6 +1751,13 @@ fn drag_number_formats_units_and_steps_through_pointer_keyboard_and_scrub() {
     ui.layout();
     let point = center(&ui, "rail");
     ui.dispatch(InputEvent::PointerDown { id, button, point });
+    assert!(!ui.tree.pointer_lock_hides_cursor(id));
+    let distance = ui.tree.gesture_slop(id) + 1.0;
+    ui.dispatch(InputEvent::PointerMove {
+        id,
+        point: [point[0] + distance, point[1]],
+        delta: [distance, 0.0],
+    });
     assert!(ui.tree.pointer_lock_hides_cursor(id));
     ui.dispatch(InputEvent::PointerCancel { id });
     assert!(!ui.tree.pointer_lock_hides_cursor(id));

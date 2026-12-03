@@ -11,6 +11,8 @@ style ".app-scroll-area-viewport[data-padding='xs']" { padding $space.xs; }
 style ".app-scroll-area-viewport[data-padding='sm']" { padding $space.sm; }
 style ".app-scroll-area-viewport[data-padding='md']" { padding $space.md; }
 style ".app-scroll-area-track" { radius $radius.pill; }
+style ".app-scroll-area-track.vertical" { width 8; }
+style ".app-scroll-area-track.horizontal" { height 8; }
 style ".app-scroll-area-track:hover" { bg $border.subtle; }
 style ".app-scroll-area-thumb" {
     bg $text.muted
@@ -30,15 +32,21 @@ export template ScrollArea {
     param content_padding "none"
     param overscroll "contain"
 
-    // A pinned scrollbar owns one axis. The both-axis viewport also accepts keyboard scrolling.
-    scroll_bar id=scroll-area class=app-scroll-area orientation="{orientation == 'horizontal' ? 'horizontal' : 'vertical'}" visibility="{visibility}" ...rest {
+    scroll_area id=scroll-area class=app-scroll-area min-thumb-length=18 visibility="{visibility}" ...rest {
         scroll_view id=scroll-area-viewport part=viewport class=app-scroll-area-viewport focusable="{orientation == 'both'}" \
             scroll-axis="{orientation}" data-padding="{content_padding}" overscroll-behavior="{overscroll}" aria-label="{label}" \
             flex-direction="{orientation == 'horizontal' ? (reverse ? 'row-reverse' : 'row') : (reverse ? 'column-reverse' : 'column')}" {
             slot default id=content
         }
-        box id=scroll-area-track part=track class=app-scroll-area-track aria-label="{label}" {
-            box id=scroll-area-thumb part=thumb class=app-scroll-area-thumb aria-label="{label}"
+        if "{orientation != 'horizontal'}" id=vertical-bar {
+            box id=scroll-area-track part=vertical-track class="app-scroll-area-track vertical" {
+                box id=scroll-area-thumb part=vertical-thumb class=app-scroll-area-thumb aria-label="{label}"
+            }
+        }
+        if "{orientation != 'vertical'}" id=horizontal-bar {
+            box id=scroll-area-horizontal-track part=horizontal-track class="app-scroll-area-track horizontal" {
+                box id=scroll-area-horizontal-thumb part=horizontal-thumb class=app-scroll-area-thumb aria-label="{label}"
+            }
         }
     }
 }

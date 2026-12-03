@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use fret_core::{
-    ChangeSource, CommitPolicy, FocusMode, InputEvent, KeyCode, NodeId, NodeKind, PseudoState as P,
-    SeatId, UiTree,
+    ChangeSource, CommitPolicy, EventKind, FocusMode, InputEvent, KeyCode, NodeId, NodeKind,
+    PseudoState as P, SeatId, UiTree,
     behaviors::Interaction,
     input::ControlKeys,
-    semantics::{SemanticsFlags, SemanticsRole as Role},
+    semantics::{SemanticsFlags, SemanticsProperties, SemanticsRole as Role},
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
@@ -27,6 +29,7 @@ use crate::{
 const SUBMIT: &str = "submit";
 const LABEL: PartId = PartId("label");
 const ERROR: PartId = PartId("error");
+const ERROR_TEXT: PartId = PartId("error-text");
 const STATUS: &[&str] = &[
     "data-dirty",
     "data-touched",
@@ -39,10 +42,11 @@ const STATUS: &[&str] = &[
     "data-error",
     "data-error-code",
 ];
-const FIELD_PARTS: [ControlPartSpec; 3] = [
-    ControlPartSpec::new(INPUT.0, Count::One),
+const FIELD_PARTS: [ControlPartSpec; 4] = [
+    ControlPartSpec::new(INPUT.0, Count::OneOrMore),
     ControlPartSpec::new(LABEL.0, Count::ZeroOrOne),
     ControlPartSpec::new(ERROR.0, Count::ZeroOrOne),
+    ControlPartSpec::new(ERROR_TEXT.0, Count::ZeroOrOne),
 ];
 const FIELDSET_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(LABEL.0, Count::ZeroOrOne)];
 const FORM_PARTS: [ControlPartSpec; 2] = [
@@ -70,7 +74,7 @@ pub(crate) const FIELD: ControlSpec = ControlSpec {
     projections: &[
         project(None, Role::Group, P::INVALID, STATUS),
         project(Some(INPUT), Role::Auto, P::INVALID, STATUS),
-        project(Some(ERROR), Role::Auto, P::empty(), STATUS),
+        project(Some(ERROR), Role::Alert, P::empty(), STATUS),
     ],
     focus_owner: Some(INPUT),
     active_descendant_target: None,
@@ -107,7 +111,7 @@ pub(crate) const FORM: ControlSpec = ControlSpec {
 
 #[derive(Debug)]
 pub(crate) enum FormBehavior {
-    Field(Field),
+    Field(Box<Field>),
     Group(FieldGroup),
 }
 
@@ -143,8 +147,11 @@ pub(crate) struct Field {
     validated_value: Option<Box<FieldValue>>,
     status: FieldStatus,
     submitted: bool,
+    edited: bool,
     input: Option<NodeId>,
     text_port: Option<NodeId>,
+    explicit_submit_editor: Option<NodeId>,
+    baseline: Option<Box<FieldValue>>,
     previous: Option<FieldValue>,
     containers: SmallVec<[ControlId; 2]>,
 }
@@ -198,7 +205,7 @@ impl FieldValue {
 impl FormBehavior {
     pub(crate) fn new(kind: ControlKind) -> Self {
         if kind == ControlKind::Field {
-            Self::Field(Field::default())
+            Self::Field(Box::default())
         } else {
             Self::Group(FieldGroup::default())
         }
@@ -235,11 +242,21 @@ impl FormBehavior {
             Self::Field(field) => (field.status, field.issue.as_ref()),
             Self::Group(group) => (group.status(), None),
         };
-        let label = control.part(LABEL);
+        let label = tree
+            .authored_semantics(control.root)
+            .and_then(|semantics| semantics.labelled_by)
+            .or_else(|| control.part(LABEL));
         let error = control.part(ERROR);
-        let inputs = control.part(INPUT);
+        let inputs = primary_part(tree, control, INPUT);
+        let editor = match self {
+            Self::Field(field) => field
+                .editor_binding
+                .and_then(|(node, nested)| nested.is_none().then_some(node)),
+            Self::Group(_) => None,
+        };
+        let input_projection = editor.filter(|node| *node != control.root).or(inputs);
         for (node, part) in std::iter::once((control.root, None))
-            .chain(inputs.map(|node| (node, Some(INPUT))))
+            .chain(input_projection.map(|node| (node, Some(INPUT))))
             .chain(error.map(|node| (node, Some(ERROR))))
         {
             let mut projection = status.projection();
@@ -252,11 +269,32 @@ impl FormBehavior {
             if part == Some(ERROR) {
                 projection.semantics.inert = issue.is_none();
             } else {
-                projection.semantics.labelled_by = label;
-                projection.semantics.described_by = error.filter(|_| issue.is_some());
+                if tree
+                    .authored_semantics(node)
+                    .and_then(|semantics| semantics.labelled_by)
+                    .is_none()
+                {
+                    projection.semantics.labelled_by = label;
+                }
+                if tree
+                    .authored_semantics(node)
+                    .and_then(|node| node.described_by)
+                    .is_none()
+                {
+                    projection.semantics.described_by = error.filter(|_| issue.is_some());
+                }
+                if let Self::Field(field) = self {
+                    let error_message = error.filter(|_| issue.is_some());
+                    if field.required || error_message.is_some() {
+                        let mut properties = SemanticsProperties::default();
+                        properties.required = field.required.then_some(true);
+                        properties.error_message = error_message;
+                        projection.semantics.properties = Some(Arc::new(properties));
+                    }
+                }
             }
             if part.is_none() {
-                projection.semantics.controls.extend(inputs);
+                projection.semantics.controls.extend(editor.or(inputs));
             }
             if let Some(issue) = issue {
                 projection.attr("data-error", issue.message.clone());
@@ -268,7 +306,7 @@ impl FormBehavior {
             projector.project(tree, control.spec, node, part, projection);
         }
         let feedback = issue.map_or("", |issue| issue.message.as_str());
-        if let Some(error) = error
+        if let Some(error) = control.part(ERROR_TEXT).or(error)
             && matches!(tree.kind(error), Some(NodeKind::Text(text)) if text != feedback)
         {
             let _ = tree
@@ -376,6 +414,22 @@ fn code(value: UiValue, fallback: &'static str) -> SmolStr {
     message(value).unwrap_or_else(|| fallback.into())
 }
 
+fn primary_part(tree: &UiTree, control: &ControlState, part: PartId) -> Option<NodeId> {
+    let mut matches = control
+        .parts
+        .iter()
+        .filter(|binding| binding.owner.part == part);
+    let fallback = matches.next()?.node;
+    if tree.parent(fallback) == Some(control.root) {
+        return Some(fallback);
+    }
+    Some(
+        matches
+            .find(|binding| tree.parent(binding.node) == Some(control.root))
+            .map_or(fallback, |binding| binding.node),
+    )
+}
+
 fn field_issue(field: &Field, issue: Option<WriteRejection>) -> Option<WriteRejection> {
     let missing = field.required && !field.status.filled && !field.status.disabled;
     issue
@@ -385,7 +439,7 @@ fn field_issue(field: &Field, issue: Option<WriteRejection>) -> Option<WriteReje
             _ => None,
         })
         .or_else(|| {
-            (missing && (field.status.dirty || field.submitted)).then(|| WriteRejection {
+            (missing && (field.edited || field.submitted)).then(|| WriteRejection {
                 code: "valueMissing".into(),
                 message: field
                     .required_message
@@ -496,16 +550,24 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
     ) -> bool {
+        let editor = self
+            .field_binding(tree, &self.controls[id])
+            .map(|(editor, _)| editor);
         let control = &mut self.controls[id];
-        let input = control.part(INPUT);
         let Behavior::Form(behavior) = &mut control.behavior else {
             return false;
         };
         let FormBehavior::Field(field) = behavior.as_mut() else {
             return false;
         };
+        field.explicit_submit_editor = editor.filter(|node| {
+            mount
+                .write_binding(*node, "value")
+                .is_some_and(|binding| binding.commit == CommitPolicy::Blur)
+                || mount.event_action(*node, &EventKind::Submit).is_some()
+        });
         // The Field can own the port when the editor has no authored value of its own.
-        let next = input.filter(|&node| {
+        let next = editor.filter(|&node| {
             tree.text_edit(node)
                 .and_then(|edit| edit.config())
                 .is_some()
@@ -529,13 +591,18 @@ impl BaseRuntime {
         }
     }
 
-    pub(super) fn text_field_at(&self, node: NodeId) -> Option<ControlId> {
-        let owner = self.part_owner(node)?;
-        (owner.part == INPUT && self.text_field_input(owner.control) == Some(node))
-            .then_some(owner.control)
+    pub(super) fn text_field_at(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
+        self.field_at(tree, node)
+            .filter(|&id| self.text_field_input(id) == Some(node))
     }
 
     pub(super) fn sync_form(&mut self, tree: &mut UiTree, id: ControlId) {
+        if matches!(
+            self.controls.get(id).map(|control| &control.behavior),
+            Some(Behavior::DragNumber(_))
+        ) {
+            self.sync_number_edit(tree, id);
+        }
         let Some(control) = self.controls.get(id) else {
             return;
         };
@@ -579,13 +646,8 @@ impl BaseRuntime {
                     }
                 }
             }
-        } else if let Some(owner) = tree
-            .parent(control.root)
-            .and_then(|parent| self.part_owner(parent))
-            && owner.part == INPUT
-            && self.controls[owner.control].spec.kind == ControlKind::Field
-        {
-            self.refresh_field(tree, owner.control, false, false);
+        } else if let Some(field) = self.field_at(tree, control.root) {
+            self.refresh_field(tree, field, false, false);
         }
     }
 
@@ -639,16 +701,72 @@ impl BaseRuntime {
         containers
     }
 
-    fn field_binding(&self, tree: &UiTree, input: NodeId) -> (NodeId, Option<&ControlState>) {
-        let nested = tree
-            .children(input)
-            .iter()
-            .filter_map(|&node| self.controls.get(self.control(node)?))
-            .find(|control| control.spec.value_port().is_some());
-        let target = nested
-            .and_then(|control| control.part(INPUT).or_else(|| control.part(TRIGGER)))
-            .unwrap_or(input);
-        (target, nested)
+    fn field_binding(
+        &self,
+        tree: &UiTree,
+        field: &ControlState,
+    ) -> Option<(NodeId, Option<&ControlState>)> {
+        fn direct_editor<'a>(
+            runtime: &'a BaseRuntime,
+            tree: &UiTree,
+            node: NodeId,
+        ) -> Option<(NodeId, Option<&'a ControlState>)> {
+            if tree.layers().contains(node) {
+                return None;
+            }
+            if let Some(control) = runtime
+                .control(node)
+                .and_then(|id| runtime.controls.get(id))
+                && control.spec.value_port().is_some()
+                && control.spec.kind != ControlKind::Field
+            {
+                let target = control
+                    .part(INPUT)
+                    .or_else(|| control.part(PartId("thumb")))
+                    .or_else(|| control.part(TRIGGER))
+                    .unwrap_or(node);
+                return Some((target, Some(control)));
+            }
+            if tree
+                .text_edit(node)
+                .and_then(|edit| edit.config())
+                .is_some()
+            {
+                return Some((node, None));
+            }
+            None
+        }
+
+        fn nested_editor<'a>(
+            runtime: &'a BaseRuntime,
+            tree: &UiTree,
+            node: NodeId,
+        ) -> Option<(NodeId, Option<&'a ControlState>)> {
+            if tree.layers().contains(node)
+                || runtime
+                    .control(node)
+                    .is_some_and(|id| runtime.controls[id].spec.kind == ControlKind::Field)
+            {
+                return None;
+            }
+            direct_editor(runtime, tree, node).or_else(|| {
+                tree.children(node)
+                    .iter()
+                    .find_map(|&child| nested_editor(runtime, tree, child))
+            })
+        }
+
+        let input = primary_part(tree, field, INPUT)?;
+        direct_editor(self, tree, input)
+            .or_else(|| {
+                field
+                    .parts
+                    .iter()
+                    .filter(|binding| binding.owner.part == INPUT && binding.node != input)
+                    .find_map(|binding| direct_editor(self, tree, binding.node))
+            })
+            .or_else(|| nested_editor(self, tree, input))
+            .or(Some((input, None)))
     }
 
     fn observe_field(
@@ -658,14 +776,8 @@ impl BaseRuntime {
     ) -> (Option<FieldValue>, Option<WriteRejection>, bool) {
         let secret = tree.semantic_flags(target).contains(SemanticsFlags::SECRET);
         let value = tree.marked_range_utf16(target).is_none().then(|| {
-            if let Some(draft) = nested
-                .filter(|control| !control.secret && !secret)
-                .and_then(|control| control.draft.as_ref())
-            {
-                draft.text.as_ref().map_or_else(
-                    || FieldValue::Value(draft.value.clone()),
-                    |text| FieldValue::Value(UiValue::from(text.as_str())),
-                )
+            if let Some(control) = nested.filter(|control| !control.secret && !secret) {
+                FieldValue::Value(control.displayed_value().clone())
             } else if let Some(text) = tree
                 .text_edit(target)
                 .filter(|edit| edit.config().is_some())
@@ -675,8 +787,6 @@ impl BaseRuntime {
                 } else {
                     FieldValue::Value(UiValue::from(text.draft()))
                 }
-            } else if let Some(control) = nested.filter(|control| !control.secret && !secret) {
-                FieldValue::Value(control.accepted_value().clone())
             } else {
                 FieldValue::Value(UiValue::Null)
             }
@@ -708,10 +818,10 @@ impl BaseRuntime {
         };
         let root = control.root;
         let binding_generation = control.generation;
-        let input = control.part(INPUT);
+        let input = primary_part(tree, control, INPUT);
         let focused = tree.pseudo_state(root).contains(P::FOCUS_WITHIN);
         let containers = self.form_containers(tree, root);
-        let (editor, nested) = input.map_or((root, None), |input| self.field_binding(tree, input));
+        let (editor, nested) = self.field_binding(tree, control).unwrap_or((root, None));
         let editor_binding = input.map(|_| {
             (
                 editor,
@@ -728,16 +838,21 @@ impl BaseRuntime {
             return;
         };
         let previous = field.status;
-        if field.input != input {
+        let rebound = field.input != input
+            || field.binding_generation != binding_generation
+            || field.editor_binding != editor_binding;
+        if rebound {
             field.status = FieldStatus::default();
             field.previous = None;
+            field.baseline = None;
+            field.submitted = false;
+            field.edited = false;
             field.input = input;
-            field.invalidate_validation();
-        }
-        if field.binding_generation != binding_generation || field.editor_binding != editor_binding
-        {
             field.binding_generation = binding_generation;
             field.editor_binding = editor_binding;
+            field.invalidate_validation();
+        }
+        if previous.disabled != disabled {
             field.invalidate_validation();
         }
         if let Some(value) = value {
@@ -752,9 +867,11 @@ impl BaseRuntime {
             {
                 field.invalidate_validation();
             }
-            if changed {
-                field.status.dirty |= edited || nested_edit;
+            field.edited |= changed && (edited || nested_edit);
+            if field.baseline.is_none() || changed && !field.edited {
+                field.baseline = Some(Box::new(value.clone()));
             }
+            field.status.dirty = field.edited && field.baseline.as_deref() != Some(&value);
             field.status.filled = value.filled();
             field.previous = Some(value);
         }
@@ -777,7 +894,7 @@ impl BaseRuntime {
         let status = field.status;
         let old_containers = (field.containers != containers)
             .then(|| std::mem::replace(&mut field.containers, containers.clone()));
-        if (previous != status || issue_changed)
+        if (rebound || previous != status || issue_changed)
             && let Some(projector) = &self.projector
         {
             let control = &self.controls[id];
@@ -794,6 +911,55 @@ impl BaseRuntime {
         for group in containers {
             self.update_group(tree, group, id, Some(status));
         }
+    }
+
+    /// Clears the form's edits, validation and interaction state, using committed values as the new baseline.
+    pub fn reset_form(&mut self, tree: &mut UiTree, id: ControlId) -> bool {
+        let Some(control) = self.controls.get(id) else {
+            return false;
+        };
+        if self.owner.is_none_or(|owner| owner.0 != tree.id())
+            || control.spec.kind != ControlKind::Form
+        {
+            return false;
+        }
+        let Behavior::Form(behavior) = &control.behavior else {
+            return false;
+        };
+        let FormBehavior::Group(group) = behavior.as_ref() else {
+            return false;
+        };
+        let fields: SmallVec<[_; 8]> = group.fields.keys().copied().collect();
+        let edits: SmallVec<[_; 8]> = self
+            .active_edits
+            .iter()
+            .copied()
+            .filter(|&edit| {
+                self.edit_field(tree, edit)
+                    .is_some_and(|field| fields.contains(&field))
+            })
+            .collect();
+        for edit in edits {
+            self.cancel(tree, edit, false);
+            self.project(tree, edit);
+        }
+        for id in fields {
+            if let Some((editor, _)) = self.field_binding(tree, &self.controls[id]) {
+                let _ = tree.cancel_text_editing(editor);
+            }
+            if let Some((field, _)) = self.live_field(tree, id) {
+                field.baseline = None;
+                field.previous = None;
+                field.submitted = false;
+                field.edited = false;
+                field.status.dirty = false;
+                field.status.touched = false;
+                field.invalidate_validation();
+            }
+            self.refresh_field(tree, id, false, false);
+            self.project(tree, id);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -840,23 +1006,37 @@ impl BaseRuntime {
             return None;
         };
         let root = control.root;
-        let fields: SmallVec<[_; 8]> = group.fields.keys().copied().collect();
-        if !fields.is_empty()
-            && self.active_edits.iter().any(|&id| {
-                self.field_at(tree, self.controls[id].root)
-                    .is_some_and(|field| group.fields.contains_key(&field))
+        let fields: SmallVec<[_; 8]> = group
+            .fields
+            .keys()
+            .copied()
+            .filter(|&id| {
+                self.field_binding(tree, &self.controls[id])
+                    .is_some_and(|(editor, _)| !tree.pseudo_state(editor).contains(P::DISABLED))
             })
-        {
+            .collect();
+        let edits: SmallVec<[_; 4]> = self
+            .active_edits
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.edit_field(tree, id)
+                    .is_some_and(|field| fields.contains(&field))
+            })
+            .collect();
+        for &id in &edits {
+            if matches!(self.controls[id].behavior, Behavior::DragNumber(_)) {
+                self.sync_number_edit(tree, id);
+            }
+        }
+        if edits.iter().any(|id| self.active_edits.contains(id)) {
             return None;
         }
         if fields.iter().any(|id| {
             self.controls
                 .get(*id)
-                .and_then(|field| field.part(INPUT))
-                .is_some_and(|node| {
-                    tree.marked_range_utf16(self.field_binding(tree, node).0)
-                        .is_some()
-                })
+                .and_then(|field| self.field_binding(tree, field))
+                .is_some_and(|(editor, _)| tree.marked_range_utf16(editor).is_some())
         }) {
             return None;
         }
@@ -888,18 +1068,16 @@ impl BaseRuntime {
                 continue;
             }
             invalid = true;
-            if let Some(input) = control.part(INPUT) {
-                let (editor, _) = self.field_binding(tree, input);
-                if tree.focus_mode(editor) != FocusMode::None
-                    && tree.can_interact_for_seat(surface, seat, editor, Interaction::Focus)
+            if let Some((editor, _)) = self.field_binding(tree, control)
+                && tree.focus_mode(editor) != FocusMode::None
+                && tree.can_interact_for_seat(surface, seat, editor, Interaction::Focus)
+            {
+                let order = authored_order(tree, root, editor);
+                if first
+                    .as_ref()
+                    .is_none_or(|(previous, ..)| order < *previous)
                 {
-                    let order = authored_order(tree, root, editor);
-                    if first
-                        .as_ref()
-                        .is_none_or(|(previous, ..)| order < *previous)
-                    {
-                        first = Some((order, editor, field));
-                    }
+                    first = Some((order, editor, field));
                 }
             }
         }
@@ -932,11 +1110,24 @@ impl BaseRuntime {
             .map(|owner| owner.control)
     }
 
+    fn edit_field(&self, tree: &UiTree, edit: ControlId) -> Option<ControlId> {
+        let control = &self.controls[edit];
+        if control.spec.kind == ControlKind::Field {
+            Some(edit)
+        } else {
+            self.field_at(tree, control.root).filter(|&field| {
+                self.field_binding(tree, &self.controls[field])
+                    .and_then(|(_, nested)| nested)
+                    .is_some_and(|nested| nested.root == control.root)
+            })
+        }
+    }
+
     pub(super) fn route_text_field(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let (Some(node), SeatId::PRIMARY) = (input.before, input.event.seat()) else {
             return false;
         };
-        let Some(id) = self.text_field_at(node) else {
+        let Some(id) = self.text_field_at(input.tree, node) else {
             return false;
         };
         let source = input.source();
@@ -1070,6 +1261,13 @@ impl BaseRuntime {
         let FormBehavior::Field(field) = behavior.as_ref() else {
             return false;
         };
+        if !field
+            .editor_binding
+            .is_some_and(|(primary, _)| primary == editor)
+            || field.explicit_submit_editor == Some(editor)
+        {
+            return false;
+        }
         let Some(id) = field.containers.last().copied().filter(|&id| {
             self.controls
                 .get(id)

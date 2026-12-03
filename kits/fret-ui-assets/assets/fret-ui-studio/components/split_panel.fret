@@ -16,11 +16,11 @@ export template "SplitPanel" {
     param orientation "horizontal"
     param min_first 0
     param min_second 0
-    param label "Resize panels"
+    param label "Primary pane"
 
     split_pane id=split-panel part=root class=studio-split-panel orientation="{orientation}" \
-        bind:value="{ratio}" reset-ratio="{reset_ratio}" min-first="{min_first}" min-second="{min_second}" ...rest {
-        box id=first part=first class=studio-split-pane {
+        default-value="{ratio}" reset-ratio="{reset_ratio}" min-first="{min_first}" min-second="{min_second}" ...rest {
+        box id=first part=first class=studio-split-pane role=group aria-label="{label}" {
             slot first id=slot-first
         }
         box id=divider part=handle class="studio-split-divider {orientation}" aria-label="{label}"

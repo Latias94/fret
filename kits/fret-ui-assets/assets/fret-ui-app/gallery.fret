@@ -70,8 +70,6 @@ layer "base" {
     style ".app-gallery-column.stacked" { width "100%"; }
     style ".app-gallery-tools" { min-width 0; align-items center; flex-wrap wrap; gap $space.sm; }
     style ".app-gallery-fields" { width "100%"; min-width 0; flex-direction column; gap $space.md; }
-    style ".app-gallery-form-field" { width "100%"; min-width 0; flex-direction column; gap $space.xs; }
-    style ".app-gallery-form-error:not([data-error])" { display none; }
     style ".app-gallery-row" { min-width 0; align-items center; gap $space.md; }
     style ".app-gallery-grow" { width 0; min-width 0; flex-grow 1; }
     style ".app-gallery-export" { width "100%"; padding $space.sm; border-bottom-width 1; border-color $border.subtle; }
@@ -158,14 +156,12 @@ template WorkspacePage {
                     use FramePanel id=workspace-card {
                         use Form id=workspace-form on_submit="gallery.apply" submit_label="{t('Apply settings', fallback='Apply settings')}" \
                             class=app-gallery-fields label="{t('Project settings', fallback='Project settings')}" {
-                            field id=workspace-name-field required=#true required-message="{t('Enter a project name.', fallback='Enter a project name.')}" class=app-gallery-form-field {
-                                text id=workspace-name-label part=label class=app-field-label value="{t('Project name', fallback='Project name')}"
+                            use Field id=workspace-name-field required=#true required-message="{t('Enter a project name.', fallback='Enter a project name.')}" \
+                                label="{t('Project name', fallback='Project name')}" description="{t('Shown on exported previews.', fallback='Shown on exported previews.')}" {
                                 box width="100%" {
-                                    text_input id=workspace-name part=input class="app-field-control app-input-group" labelled-by="#workspace-name-label" \
-                                        described-by="#workspace-name-hint" bind:value="{project_name}" commit=change
+                                    text_input id=workspace-name part=input class="app-field-control app-input-group" labelled-by="{label_ref}" \
+                                        described-by="{description_ref}" bind:value="{project_name}" commit=change
                                 }
-                                text id=workspace-name-hint class=app-field-hint value="{t('Shown on exported previews.', fallback='Shown on exported previews.')}"
-                                text id=workspace-name-error part=error class=app-gallery-form-error role=alert color=$status.danger-ink font-family=$font.ui font-size=$font.size-sm
                             }
                             box class=app-gallery-row {
                                 box class=app-gallery-grow {
@@ -185,7 +181,9 @@ template WorkspacePage {
                     }
                 }
                 use Card id=editing-staples title="{t('Review settings', fallback='Review settings')}" {
-                    use TextArea value="{workspace_notes}" label="{t('Review notes', fallback='Review notes')}"
+                    use Field id=workspace-notes-field label="" {
+                        use TextArea value="{workspace_notes}" label="{t('Review notes', fallback='Review notes')}"
+                    }
                     use Separator label="{t('Access', fallback='Access')}"
                     use PasswordInput label="{t('Preview password', fallback='Preview password')}" on_submit="gallery.password.submit"
                     use ConfirmDialog open="{confirm_open}" title="Clear review notes?" description="This removes the notes in this workspace." \

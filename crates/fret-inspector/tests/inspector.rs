@@ -2,7 +2,8 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use fret_canvas::{BezierCurve, GradientRamp};
 use fret_core::{
-    ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, SeatId, UiTree,
+    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, SeatId,
+    TransactionId, UiAction, UiTree,
     input::{ContextFallback, ContextLookup, EventKind},
     layout::{LayoutPass, ViewportMetrics},
 };
@@ -92,6 +93,7 @@ struct Entry {
     animated: bool,
     rejects_title: bool,
     rejects_item: bool,
+    weight_locked: bool,
 }
 
 impl Entry {
@@ -125,6 +127,7 @@ impl Entry {
             animated: false,
             rejects_title: false,
             rejects_item: false,
+            weight_locked: false,
         }
     }
 }
@@ -211,6 +214,10 @@ impl UiReflect for Entry {
 
     fn field_override(&self, path: &str) -> Option<Option<UiValue>> {
         (path == "weight").then(|| self.local.clone())
+    }
+
+    fn read_only_reason(&self, path: &str) -> Option<fret_data::reflect::SmolStr> {
+        (self.weight_locked && path == "weight").then(|| "Locked by permissions".into())
     }
 
     fn set_field_override(&mut self, path: &str, value: Option<UiValue>) -> bool {
@@ -698,6 +705,70 @@ fn view_field(ui: &Harness, path: &str) -> fret_inspector::FieldView {
         .flat_map(|section| section.fields)
         .find(|field| field.meta.path == path)
         .unwrap()
+}
+
+#[test]
+fn generic_read_only_reasons_and_driven_fields_project_independently() {
+    let mut ui = Harness::new();
+    ui.entries.0.get_mut(&target(A)).unwrap().weight_locked = true;
+    ui.refresh();
+    let weight = view_field(&ui, "weight");
+    assert!(weight.read_only);
+    assert_eq!(
+        weight.read_only_reason.as_deref(),
+        Some("Locked by permissions")
+    );
+    assert!(!weight.driven);
+    ui.inspector.set_field_driven("weight", true);
+    ui.refresh();
+    assert!(view_field(&ui, "weight").driven);
+    ui.inspector.set_field_driven("weight", false);
+    ui.refresh();
+    assert!(!view_field(&ui, "weight").driven);
+    assert!(view_field(&ui, "weight").read_only);
+}
+
+#[test]
+fn unmounting_an_editor_retires_its_absolute_draft() {
+    let mut ui = Harness::new();
+    let editor = ui.editor("field", "Fabric");
+    let binding = ui.mount.write_binding(editor, "value").unwrap();
+    let mode = EditMode::Absolute("Pending fabric".into());
+    let tx = TransactionId::allocate();
+    let surface = ui.tree.surface_origin(ui.mount.root());
+    for phase in [EditPhase::Begin, EditPhase::Live] {
+        let action = UiAction::SetPath {
+            source: editor,
+            path: binding.path,
+            mode: mode.clone(),
+            phase,
+            reason: fret_core::ChangeReason::Typing,
+            source_kind: ChangeSource::Keyboard,
+            seat: SeatId::PRIMARY,
+            surface,
+            tx,
+            channel: None,
+        };
+        assert_eq!(
+            ui.parts.handle_action(
+                &mut ui.inspector,
+                &ui.tree,
+                &ui.store,
+                &ui.mount,
+                &action,
+                &mut ReflectedSink(&mut ui.entries)
+            ),
+            InspectorAction::Handled
+        );
+    }
+    assert!(ui.inspector.draft("title", None).is_some());
+    ui.inspector.set_filter("Indices");
+    ui.refresh();
+    assert!(!ui.mount.is_live_node(editor));
+    assert!(ui.inspector.draft("title", None).is_none());
+    ui.inspector.set_filter("");
+    ui.refresh();
+    assert_eq!(ui.row("field", "Fabric")["value"], UiValue::from("Cloth"));
 }
 
 #[test]

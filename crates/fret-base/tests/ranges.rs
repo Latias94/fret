@@ -725,7 +725,7 @@ fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract
     let mut ui = Surface::new(&source, &[("calibration", UiValue::F64(20.0))]);
     let start = ui.center("knurl");
     assert!(ui.pointer(PointerButton::Primary, start, true));
-    let key = ui.state("caliper").edit_key().unwrap();
+    assert!(ui.state("caliper").edit_key().is_none());
     let shift = Modifiers {
         shift: true,
         ..Modifiers::default()
@@ -733,6 +733,7 @@ fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract
     let _ = ui.key(KeyCode::Modifier, shift);
     let fine = [start[0] + 24.0, start[1]];
     assert!(ui.motion(start, fine));
+    let key = ui.state("caliper").edit_key().unwrap();
     near(
         ui.state("caliper").draft_value().unwrap().as_f64().unwrap(),
         22.4,
@@ -787,14 +788,17 @@ fn number_release_cancels_when_the_domain_becomes_invalid() {
     );
     let start = ui.center("knurl");
     assert!(ui.pointer(PointerButton::Primary, start, true));
+    let end = [start[0] + 12.0, start[1]];
+    assert!(ui.motion(start, end));
     let key = ui.state("caliper").edit_key().unwrap();
+    let _ = ui.actions();
     let lower = ui.store.path("lower");
     assert!(ui.store.set(lower, UiValue::F64(0.0)));
     ui.runtime
         .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
         .unwrap();
     assert_eq!(ui.state("caliper").edit_key(), Some(key));
-    assert!(ui.pointer(PointerButton::Primary, start, false));
+    assert!(ui.pointer(PointerButton::Primary, end, false));
     assert_eq!(ui.state("caliper").edit_key(), None);
     assert!(
         matches!(ui.actions().as_slice(), [UiAction::SetPath { phase: EditPhase::Cancel, tx, .. }] if tx.0 == key.tx)

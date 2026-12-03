@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use fret_core::{
-    ChangeReason, EditPhase, FocusMode, NodeId, NodeKind, PointerId, PseudoState, UiTree,
+    ChangeReason, EditPhase, FocusMode, NodeId, NodeKind, PointerId, PseudoState, TransactionId,
+    UiTree,
     input::{ControlKeys, PointerButton, PointerCapture},
     layout::Length,
-    semantics::{SemanticsActions, SemanticsNumeric, SemanticsRole as Role},
+    semantics::{SemanticsActions, SemanticsNumeric, SemanticsProperties, SemanticsRole as Role},
 };
 use fret_data::{
     SandboxTags, UiValue, ValueKind,
@@ -58,6 +61,8 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         PropSpec::new("log-scale", PropType::Bool),
         PropSpec::new("relative", PropType::Bool),
         PropSpec::new("hide-scrub-cursor", PropType::Bool),
+        PropSpec::new("allow-empty", PropType::Bool),
+        PropSpec::new("scrub-input", PropType::Bool),
         PropSpec::new("precision", PropType::Value(ValueKind::I64)),
         PropSpec::new("unit", PropType::Text),
     ],
@@ -88,8 +93,19 @@ pub(crate) struct DragNumber {
     logarithmic: bool,
     relative: bool,
     pub hide_scrub_cursor: bool,
+    pub scrub_input: bool,
+    allow_empty: bool,
+    pub pressed: Option<Pressed>,
     precision: Option<usize>,
     unit: SmolStr,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pressed {
+    pub pointer: PointerId,
+    pub target: NodeId,
+    pub point: [f32; 2],
+    pub capture: TransactionId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,7 +170,7 @@ pub(crate) fn step(
             text,
             phase,
             reason,
-        } => (state.parse(text), phase, reason),
+        } => (state.parse(text, view.accepted), phase, reason),
         Event::Press { pointer, target } => {
             if let Some(baseline) = state.scrub_baseline(view.accepted) {
                 output.changes = Some(Scrub {
@@ -231,6 +247,9 @@ impl Default for DragNumber {
             logarithmic: false,
             relative: true,
             hide_scrub_cursor: false,
+            scrub_input: false,
+            allow_empty: false,
+            pressed: None,
             precision: None,
             unit: SmolStr::default(),
         }
@@ -273,6 +292,9 @@ impl DragNumber {
             logarithmic: prop("log-scale") == UiValue::Bool(true),
             relative: prop("relative") != UiValue::Bool(false),
             hide_scrub_cursor: prop("hide-scrub-cursor") == UiValue::Bool(true),
+            scrub_input: prop("scrub-input") == UiValue::Bool(true),
+            allow_empty: prop("allow-empty") == UiValue::Bool(true),
+            pressed: None,
             precision: prop("precision")
                 .as_i64()
                 .map(|value| value.clamp(0, 20) as usize),
@@ -309,11 +331,14 @@ impl DragNumber {
                 || scalar(value).is_some_and(|value| !self.logarithmic || value > 0.0))
     }
 
-    pub fn parse(&self, text: &str) -> Option<UiValue> {
+    pub fn parse(&self, text: &str, accepted: &UiValue) -> Option<UiValue> {
         if !self.valid() {
             return None;
         }
         let text = text.trim();
+        if text.is_empty() {
+            return (self.allow_empty || *accepted == UiValue::Null).then_some(UiValue::Null);
+        }
         let mut arithmetic = Arithmetic(text.strip_suffix(self.unit.as_str()).unwrap_or(text));
         let value = arithmetic.sum(0)?;
         (arithmetic.0.trim().is_empty() && (!self.logarithmic || value > 0.0))
@@ -368,6 +393,7 @@ impl DragNumber {
             return None;
         }
         self.scrub_value(baseline, steps * (self.step * fine_factor(fine)), snap)
+            .filter(|value| scalar(value) != scalar(current))
     }
 
     fn gesture_value(&self, baseline: f64, value: f64, snap: bool) -> Option<UiValue> {
@@ -474,7 +500,7 @@ impl DragNumber {
         }
         for part in [DECREASE, INCREASE] {
             if let Some(node) = control.part(part) {
-                activation(tree, node, FocusMode::All, ControlKeys::empty());
+                activation(tree, node, FocusMode::Click, ControlKeys::empty());
                 let mut projection = number_projection(pseudo, state, scrubbing);
                 if valid && control.writable() {
                     projection.semantics.actions = SemanticsActions::ACTIVATE;
@@ -505,7 +531,13 @@ impl DragNumber {
         }
         if let Some(input) = control.part(INPUT) {
             self.ensure_editor(tree, input);
-            let keys = if control.draft.is_none() {
+            let editable = control.writable()
+                && tree.can_interact_in(
+                    tree.interaction_root(input),
+                    input,
+                    fret_core::behaviors::Interaction::Edit,
+                );
+            let keys = if control.draft.is_none() && editable {
                 ControlKeys::VERTICAL
                     | ControlKeys::PAGE
                     | ControlKeys::EDGES
@@ -521,12 +553,24 @@ impl DragNumber {
                 projection.pseudo.insert(PseudoState::READ_ONLY);
             }
             if valid {
-                projection.semantics.numeric = Some(numeric);
-                if control.writable() {
+                if *control.accepted_value() != UiValue::Null {
+                    projection.semantics.numeric = Some(numeric);
+                }
+                if editable {
                     projection.semantics.actions = SemanticsActions::SET_VALUE
                         | SemanticsActions::INCREMENT
                         | SemanticsActions::DECREMENT;
                 }
+            }
+            let error = control
+                .issue
+                .is_some()
+                .then(|| control.part(NUMBER_FEEDBACK))
+                .flatten();
+            if error.is_some() {
+                let mut props = SemanticsProperties::default();
+                props.error_message = error;
+                projection.semantics.properties = Some(Arc::new(props));
             }
             projector.project(tree, control.spec, input, Some(INPUT), projection);
             if tree.marked_range_utf16(input).is_none() {
@@ -637,6 +681,14 @@ impl Arithmetic<'_> {
     }
 
     fn number(&mut self) -> Option<f64> {
+        if self
+            .0
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pi"))
+        {
+            self.0 = &self.0[2..];
+            return Some(std::f64::consts::PI);
+        }
         let mantissa = self
             .0
             .bytes()

@@ -1,0 +1,481 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{sync::Arc, time::Duration};
+
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{
+    Accessibility, GraftTarget,
+    accesskit::{self, Role, TreeId},
+};
+use fret_base::{CONTROL_TAGS, PartId, PortMode};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, PointerButton, PointerId, UiAction,
+    input::PointerPhase, text::TextLayoutCache,
+};
+use fret_data::{
+    DataStore, UiValue,
+    asset::{
+        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
+        MemoryAssetProvider, load_blueprint,
+    },
+};
+use fret_test::FretTester;
+use fret_ui_assets::BuiltinAssetProvider;
+
+const OFFICIAL: &str = r#"
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/field.fret"
+import "@fret-ui/app/components/form.fret"
+import "@fret-ui/app/components/scroll_area.fret"
+import "@fret-ui/studio/themes/dark.fret" as=studio
+import "@fret-ui/studio/components/split_panel.fret" as=studio
+extern issue string
+state title "Origin"
+action save
+template Main {
+    box width=350 height=380 flex-direction=column gap=10 {
+        use Form on_submit=save {
+            slot label { text "Project settings" id=heading; }
+            use Input label="Title" description="Public title" error="{issue}" value="{title}" required=#true {
+                slot prefix {
+                    toggle id=prefix-toggle default-value=#true disabled=#true {
+                        box part=trigger width=18 height=18
+                    }
+                }
+            }
+        }
+        use ScrollArea orientation=both visibility=always width=220 height=95 {
+            box width=460 height=280 flex-shrink=0
+        }
+        use studio::SplitPanel width=220 height=50 ratio=0.65 {
+            slot first { text "Primary"; }
+            slot second { text "Secondary"; }
+        }
+    }
+}
+"#;
+
+const INDEPENDENT: &str = r##"
+extern issue string
+state title "Origin"
+action save
+template Main {
+    box width=350 height=380 flex-direction=column gap=10 {
+        form id=form on-submit=save flex-direction=column {
+            text "Project settings" id=heading part=label height=20
+            field id=field error="{issue}" required=#true flex-direction=column {
+                text "Title" part=label height=20
+                box part=input height=30 {
+                    text_input id=input bind:value="{title}" described-by="#help" width=180 height=30
+                }
+                text "Public title" id=help height=20
+                text "" id=field-error part=error height=20
+            }
+            button "Submit" id=form-submit part=trigger width=130 height=28
+        }
+        scroll_area id=scroll-area width=220 height=95 {
+            scroll_view part=viewport width=220 height=95 scroll-axis=both {
+                box width=460 height=280 flex-shrink=0
+            }
+            box id=scroll-area-track part=vertical-track width=10 {
+                box part=vertical-thumb width=10
+            }
+            box id=scroll-area-horizontal-track part=horizontal-track height=10 {
+                box part=horizontal-thumb height=10
+            }
+        }
+        split_pane id=split-panel width=220 height=50 default-value=0.65 {
+            box part=first
+            box part=handle id=divider width=4 aria-label="Primary pane"
+            box part=second
+        }
+    }
+}
+"##;
+
+const INSPECTOR: &str = r#"
+import "@fret-ui/studio/themes/dark.fret"
+import "@fret-ui/studio/components/workbench_inspector.fret"
+template Main {
+    use PropertyInspector
+}
+"#;
+
+const APP_EDITORS: &str = r#"
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/field.fret"
+import "@fret-ui/app/components/fieldset.fret"
+import "@fret-ui/app/components/form.fret"
+import "@fret-ui/app/components/password_input.fret"
+import "@fret-ui/app/components/slider.fret"
+import "@fret-ui/app/components/text_area.fret"
+state quantity 2
+state ratio 5
+state notes "Notes"
+template Main {
+    use Form label="Settings" {
+        use Fieldset {
+            use NumberField value="{quantity}" step=1
+            use Slider value="{ratio}" max=10
+            use PasswordInput label="Password"
+            use Field label="" required=#true {
+                use TextArea value="{notes}" label="Notes" height=48
+            }
+        }
+    }
+}
+"#;
+
+fn mount(source: &'static str) -> FretTester {
+    let builtin = BuiltinAssetProvider::new();
+    let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
+    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
+    assets
+        .primary_mut()
+        .insert("family.fret", AssetBytes::Static(source.as_bytes()))
+        .unwrap();
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut assets, &AssetUri::new("family.fret").unwrap()).unwrap()
+    else {
+        panic!("fixture must be embedded");
+    };
+    let mut store = DataStore::new();
+    let issue = store.path("issue");
+    assert!(store.set(issue, "".into()));
+    let tags: Vec<_> = CONTROL_TAGS
+        .iter()
+        .copied()
+        .chain([fret_inspector::InspectorParts::TAG_SPEC])
+        .collect();
+    let mut ui =
+        FretTester::mount_with_store(blueprint, "Main", (350.0, 380.0), &tags, store).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+fn node(ui: &FretTester, key: &str) -> NodeId {
+    ui.tree
+        .find_by_key(ui.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn key(ui: &mut FretTester, key: KeyCode) {
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, Default::default()),
+            repeat: false,
+        })
+        .consumed
+    );
+}
+
+struct IgnoreChanges;
+
+impl TreeChangeHandler for IgnoreChanges {
+    fn node_added(&mut self, _: &NodeRef<'_>) {}
+    fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
+    fn node_removed(&mut self, _: &NodeRef<'_>) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
+}
+
+#[derive(Default)]
+struct Replay {
+    bridge: Accessibility,
+    text: TextLayoutCache,
+    consumer: Option<Tree>,
+}
+
+impl Replay {
+    fn update(&mut self, ui: &FretTester) {
+        self.bridge.set_active(true);
+        for update in self.bridge.update(
+            &ui.tree,
+            ui.root(),
+            &mut self.text,
+            GraftTarget {
+                tree_id: TreeId::ROOT,
+                scale: 1.0,
+            },
+        ) {
+            if let Some(tree) = &mut self.consumer {
+                tree.update_and_process_changes(update, &mut IgnoreChanges);
+            } else {
+                self.consumer = Some(Tree::new(update, true));
+            }
+        }
+    }
+
+    fn node<'a>(&'a self, ui: &FretTester, key: &str) -> NodeRef<'a> {
+        let id = u128::from(ui.tree.semantics_id(node(ui, key)));
+        let mut pending = vec![self.consumer.as_ref().unwrap().state().root()];
+        while let Some(node) = pending.pop() {
+            if u128::from(node.id()) >> 64 == id {
+                return node;
+            }
+            pending.extend(node.children());
+        }
+        panic!("no AccessKit node for {key}");
+    }
+}
+
+#[test]
+fn form_feedback_keeps_an_active_submit_stable_during_consumer_replay() {
+    for source in [OFFICIAL, INDEPENDENT] {
+        let mut ui = mount(source);
+        let mut replay = Replay::default();
+        replay.update(&ui);
+        let form = replay.node(&ui, "form");
+        assert_eq!(form.data().role(), Role::Form);
+        assert_eq!(
+            form.data().labelled_by(),
+            [accesskit::NodeId(
+                ui.tree.semantics_id(node(&ui, "heading"))
+            )]
+        );
+        let input_id = replay.node(&ui, "input").id();
+        assert!(replay.node(&ui, "input").data().is_required());
+        let form = ui.base.control(node(&ui, "form")).unwrap();
+        let save = ui
+            .base
+            .state(form)
+            .unwrap()
+            .part(PartId("trigger"))
+            .unwrap();
+        let bounds = ui.tree.visual_bounds(save).unwrap();
+        let point = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        let issue = ui.store.find_path("issue").unwrap();
+        for (message, submitted) in [("The title is already used", false), ("", true)] {
+            ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+            assert!(ui.store.set(issue, message.into()));
+            ui.pump(Duration::ZERO).unwrap();
+            assert_eq!(ui.tree.visual_bounds(save), Some(bounds));
+            replay.update(&ui);
+            let editor = replay.node(&ui, "input");
+            assert_eq!(editor.id(), input_id);
+            assert!(!editor.data().described_by().is_empty());
+            assert_eq!(
+                editor.data().invalid() == Some(accesskit::Invalid::True),
+                !submitted
+            );
+            assert_eq!(editor.data().error_message().is_none(), submitted);
+            if source == OFFICIAL && !submitted {
+                assert_eq!(replay.node(&ui, "field-error").data().role(), Role::Alert);
+            }
+            ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
+            let actions = ui.take_output().actions;
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|action| matches!(action, UiAction::Trigger { action, .. }
+                if ui.store.action_interner().resolve(*action) == Some("save")))
+                    .count(),
+                usize::from(submitted)
+            );
+        }
+    }
+}
+
+#[test]
+fn app_input_submits_against_the_editor_even_with_a_prefix_control() {
+    let mut ui = mount(OFFICIAL);
+    let input = node(&ui, "input");
+    let root = ui.root();
+    assert!(ui.tree.set_focus_in(root, input));
+    assert!(ui.tree.set_text_selection_utf16(input, [0, 6]));
+    key(&mut ui, KeyCode::Backspace);
+    ui.pump(Duration::ZERO).unwrap();
+
+    let form = ui.base.control(node(&ui, "form")).unwrap();
+    let submit = ui
+        .base
+        .state(form)
+        .unwrap()
+        .part(PartId("trigger"))
+        .unwrap();
+    let bounds = ui.tree.visual_bounds(submit).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        ui.dispatch(phase.at(PointerId::Mouse, point));
+    }
+    assert!(
+        !ui.take_output()
+            .actions
+            .iter()
+            .any(|action| matches!(action, UiAction::Trigger { .. }))
+    );
+    assert_eq!(ui.tree.focused(), Some(input));
+    assert_eq!(
+        ui.tree.state_attr(input, "data-error-code"),
+        Some("valueMissing")
+    );
+}
+
+#[test]
+fn app_custom_field_error_replaces_default_text_in_the_alert() {
+    let ui = mount(
+        r#"
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/field.fret"
+template Main {
+    use Field error="Default error" {
+        text_input id=editor height=24
+        slot error { text "Custom error" id=custom-error; }
+    }
+}
+"#,
+    );
+    let alert = node(&ui, "field-error");
+    let custom = node(&ui, "custom-error");
+    let bounds = ui.tree.bounds(alert).unwrap();
+    let text = ui.tree.bounds(custom).unwrap();
+    assert_eq!(bounds.height, 18.0);
+    assert!(text.y >= bounds.y && text.y < bounds.y + bounds.height);
+    assert_eq!(ui.tree.children(alert), [custom]);
+    let mut replay = Replay::default();
+    replay.update(&ui);
+    assert_eq!(replay.node(&ui, "field-error").data().role(), Role::Alert);
+}
+
+#[test]
+fn dual_axis_and_split_publish_stable_independent_targets() {
+    for source in [OFFICIAL, INDEPENDENT] {
+        let mut ui = mount(source);
+        let horizontal = ui
+            .tree
+            .bounds(node(&ui, "scroll-area-horizontal-track"))
+            .unwrap();
+        let vertical = ui.tree.bounds(node(&ui, "scroll-area-track")).unwrap();
+        assert!(horizontal.x + horizontal.width <= vertical.x);
+        assert!(vertical.y + vertical.height <= horizontal.y);
+
+        if source == OFFICIAL {
+            let viewport = node(&ui, "scroll-area-viewport");
+            let root = ui.root();
+            assert!(ui.tree.set_focus_in(root, viewport));
+            key(&mut ui, KeyCode::PageDown);
+            let [x, y] = ui.tree.scroll_offset(viewport);
+            assert_eq!(x, 0.0);
+            assert!(y > 0.0);
+            ui.dispatch(InputEvent::KeyDown {
+                stroke: KeyStroke::logical(
+                    KeyCode::PageDown,
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                ),
+                repeat: false,
+            });
+            let [x, after_y] = ui.tree.scroll_offset(viewport);
+            assert!(x > 0.0);
+            assert_eq!(after_y, y);
+        }
+
+        let split = ui.base.control(node(&ui, "split-panel")).unwrap();
+        assert_eq!(ui.base.state(split).unwrap().port().mode(), PortMode::Local);
+        let divider = node(&ui, "divider");
+        let root = ui.root();
+        assert!(ui.tree.set_focus_in(root, divider));
+        let mut replay = Replay::default();
+        replay.update(&ui);
+        let id = replay.node(&ui, "divider").id();
+        for accepted in [0.0, 0.65] {
+            key(&mut ui, KeyCode::Enter);
+            ui.pump(Duration::ZERO).unwrap();
+            assert_eq!(
+                ui.base.state(split).unwrap().accepted_value(),
+                &UiValue::F64(accepted)
+            );
+            replay.update(&ui);
+            let node = replay.node(&ui, "divider");
+            assert_eq!(node.id(), id);
+            assert_eq!(node.data().role(), Role::Splitter);
+            assert_eq!(node.data().label(), Some("Primary pane"));
+            assert_eq!(node.data().numeric_value(), Some(accepted));
+        }
+    }
+}
+
+#[test]
+fn app_composite_editors_register_and_text_area_keeps_its_label() {
+    let ui = mount(APP_EDITORS);
+    let mut replay = Replay::default();
+    replay.update(&ui);
+    assert_eq!(replay.node(&ui, "form").data().label(), Some("Settings"));
+    assert_eq!(
+        replay.node(&ui, "number-input").data().role(),
+        Role::SpinButton
+    );
+    assert_eq!(replay.node(&ui, "slider-thumb").data().role(), Role::Slider);
+    assert!(
+        !replay
+            .node(&ui, "password-input")
+            .data()
+            .labelled_by()
+            .is_empty()
+    );
+    let notes = replay.node(&ui, "text-area");
+    assert_eq!(notes.data().role(), Role::MultilineTextInput);
+    assert!(notes.data().is_required());
+    assert!(!notes.data().labelled_by().is_empty());
+    let fieldset = node(&ui, "fieldset");
+    assert_eq!(ui.tree.state_attr(fieldset, "data-filled"), Some("true"));
+}
+
+#[test]
+fn studio_numeric_row_is_focusable_and_distinguishes_driven_from_read_only() {
+    let mut ui = mount(INSPECTOR);
+    let root = node(&ui, "property-inspector");
+    let rows =
+        fret_inspector::InspectorParts::attach(&ui.tree, &ui.store, ui.mounted().unwrap(), root)
+            .unwrap()
+            .rows;
+    let surface = ui.root();
+    let mut replay = Replay::default();
+    for driven in [false, true] {
+        let row = UiValue::Object(Arc::new(
+            [
+                ("id", "mass".into()),
+                ("path", "mass".into()),
+                ("role", "field".into()),
+                ("kind", "float".into()),
+                ("label", "Mass".into()),
+                ("value", 42.0.into()),
+                ("depth", 0.into()),
+                ("keyframe", "unsupported".into()),
+                ("error", "".into()),
+                ("read_only", true.into()),
+                ("read_only_reason", "Locked by permissions".into()),
+                ("driven", driven.into()),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect(),
+        ));
+        assert!(ui.store.set(rows, UiValue::List([row].into())));
+        ui.pump(Duration::ZERO).unwrap();
+        let editor = node(&ui, "input");
+        assert!(ui.tree.set_focus_in(surface, editor));
+        replay.update(&ui);
+        let spin = replay.node(&ui, "input");
+        assert_eq!(spin.data().role(), Role::SpinButton);
+        assert!(spin.data().is_read_only());
+        assert!(!spin.data().is_disabled());
+        assert_eq!(ui.tree.find_by_key(surface, "keyframe").is_some(), driven);
+        if driven {
+            assert_eq!(
+                replay.node(&ui, "keyframe").data().label(),
+                Some("Driven Mass")
+            );
+        }
+    }
+}

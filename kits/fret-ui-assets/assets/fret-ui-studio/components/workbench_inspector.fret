@@ -83,12 +83,12 @@ template InspectorNumber {
     param step 0.01
     param integer #false
 
-    drag_number id=scrub class=workbench-number class:mixed="{mixed}" focusable=#false disabled="{read_only}" bind:value="{target}" \
+    drag_number id=scrub class=workbench-number class:mixed="{mixed}" focusable=#false read-only="{read_only}" bind:value="{target}" \
         min="{mixed ? null : caps.min}" max="{mixed ? null : caps.max}" soft-min="{mixed ? caps.mixed_min : caps.soft_min}" \
         soft-max="{mixed ? caps.mixed_max : caps.soft_max}" drag-speed="{caps.speed ?? 0.01}" step="{step}" integer="{integer}" precision=2 {
         text id=handle part=handle class="workbench-handle {lower(handle)}" value="{handle}"
         text_input id=input part=input class=workbench-number-input class:mixed="{mixed}" \
-            aria-label="{title}" aria-valuetext="{mixed ? '—' : null}" placeholder="{mixed ? '—' : ''}"
+            aria-label="{title}" aria-valuetext="{mixed ? '—' : null}" placeholder="{mixed ? '—' : ''}" read-only="{read_only}"
     }
 }
 
@@ -143,7 +143,7 @@ export template PropertyInspector {
                         use PropertyRow label="{row.label}" label_width="30%" label_max_width=116 label_indent="{min(row.depth, 3) * 8}" \
                             reflow="{row.kind == 'vec4'}" read_only="{row.read_only}" reason="{row.read_only_reason}" \
                             overridden="{row.override == 'overridden' || row.override == 'mixed'}" on_reset=fret.inspector.revert \
-                            keyframe_state="{row.read_only_reason != '' ? 'driven' : row.keyframe == 'keyed-at-playhead' ? 'keyed' : row.keyframe == 'animated-unkeyed' || row.keyframe == 'mixed' ? 'animated' : 'none'}" \
+                            keyframe_state="{row.driven ? 'driven' : row.keyframe == 'keyed-at-playhead' ? 'keyed' : row.keyframe == 'animated-unkeyed' || row.keyframe == 'mixed' ? 'animated' : 'none'}" \
                             on_keyframe="{row.keyframe != 'unsupported' && row.keyframe != 'unavailable' ? 'fret.inspector.keyframe' : null}" action_arg="{row.id}" {
                             slot control {
                                 box class=workbench-value {

@@ -101,6 +101,7 @@ pub(crate) const SLIDER: ControlSpec = ControlSpec {
         PropSpec::new("min", PropType::Scalar),
         PropSpec::new("max", PropType::Scalar),
         STEP,
+        PropSpec::new("large-step", PropType::Scalar),
         ORIENTATION,
         PropSpec::new("collision", PropType::Enum(&["none", "push", "swap"])),
         PropSpec::new("min-steps-between-values", PropType::Scalar),
@@ -284,10 +285,47 @@ struct Slider {
     domain: Domain,
     collision: Collision,
     gap_steps: f64,
+    large_step: f64,
     thumbs: SmallVec<[NodeId; 4]>,
+    pending_focus: Option<SwapFocus>,
+}
+
+#[derive(Debug)]
+struct SwapFocus {
+    key: EditKey,
+    surface: NodeId,
+    original: NodeId,
+    proposed: NodeId,
+    proposal: UiValue,
+    dragging: bool,
 }
 
 impl Slider {
+    fn canonical_thumb(&self, focus: &SwapFocus, accepted: &UiValue) -> Option<NodeId> {
+        let proposed = self
+            .thumbs
+            .iter()
+            .position(|&thumb| thumb == focus.proposed)?;
+        let canonical = self.values(accepted);
+        let mut peers = self.values(&focus.proposal);
+        peers.remove(proposed);
+        let distance = |skip| {
+            canonical
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != skip)
+                .zip(&peers)
+                .map(|((_, actual), expected)| (actual - expected).abs())
+                .sum::<f64>()
+        };
+        let index = (0..canonical.len()).min_by(|&left, &right| {
+            distance(left)
+                .total_cmp(&distance(right))
+                .then_with(|| left.abs_diff(proposed).cmp(&right.abs_diff(proposed)))
+        })?;
+        self.thumbs.get(index).copied()
+    }
+
     fn gap(&self) -> f64 {
         let slots = self.thumbs.len().saturating_sub(1);
         if slots == 0 {
@@ -377,9 +415,9 @@ impl Slider {
             if matches!(self.collision, Collision::Swap) {
                 values.remove(index);
                 active = if value > old_value {
-                    values.partition_point(|peer| *peer < value)
-                } else if value < old_value {
                     values.partition_point(|peer| *peer <= value)
+                } else if value < old_value {
+                    values.partition_point(|peer| *peer < value)
                 } else {
                     index
                 };
@@ -392,7 +430,15 @@ impl Slider {
                 .get(active + 1)
                 .map_or(self.domain.max, |peer| *peer - gap);
             if lower > upper && matches!(self.collision, Collision::Swap) {
-                return Some((self.encode(self.values(previous), previous), index));
+                let mut values = self.values(previous);
+                let lower = index
+                    .checked_sub(1)
+                    .map_or(self.domain.min, |peer| values[peer] + gap);
+                let upper = values
+                    .get(index + 1)
+                    .map_or(self.domain.max, |peer| *peer - gap);
+                values[index] = value.clamp(lower.min(old_value), upper.max(old_value));
+                return Some((self.encode(values, previous), index));
             }
             values[active] = value.clamp(lower.min(upper), upper);
         }
@@ -407,9 +453,35 @@ struct Split {
     reset: f64,
     extent: f64,
     backwards: bool,
+    accepted: Option<(u32, f64)>,
+    collapsed: bool,
+    last_expanded: Option<f64>,
 }
 
 impl Split {
+    fn observe(&mut self, generation: u32, ratio: f64, step: f64) {
+        if self.accepted == Some((generation, ratio)) {
+            return;
+        }
+        if self
+            .accepted
+            .is_some_and(|(previous, _)| previous != generation)
+        {
+            self.last_expanded = None;
+        }
+        self.accepted = Some((generation, ratio));
+        self.collapsed = ratio <= self.domain(step).min;
+        if !self.collapsed {
+            self.last_expanded = Some(ratio);
+        }
+    }
+
+    fn numeric(&self, step: f64, ratio: f64) -> SemanticsNumeric {
+        let domain = self.domain(step);
+        let collapsed = self.collapsed && self.accepted.is_some_and(|(_, value)| value == ratio);
+        domain.numeric(if collapsed { domain.min } else { ratio })
+    }
+
     fn domain(&self, step: f64) -> Domain {
         let mut domain = Domain {
             min: 0.0,
@@ -565,11 +637,14 @@ impl ScrollOverlay {
 struct Drag {
     pointer: PointerId,
     target: NodeId,
+    original_target: NodeId,
     axis: Orientation,
     base: f64,
     grab: f64,
     point: [f32; 2],
     pending_capture: Option<NodeId>,
+    viewport: Option<(NodeId, u64)>,
+    track: NodeId,
 }
 
 impl Drag {
@@ -620,7 +695,9 @@ impl Range {
                     },
                     collision: Collision::None,
                     gap_steps: 0.0,
+                    large_step: 10.0,
                     thumbs: SmallVec::new(),
+                    pending_focus: None,
                 }),
                 Orientation::Horizontal,
                 1.0,
@@ -695,6 +772,9 @@ impl Range {
                     }
                 });
                 slider.domain = Domain { min, max, step };
+                slider.large_step = number("large-step")
+                    .filter(|step| *step > 0.0)
+                    .unwrap_or(step * 10.0);
                 slider.gap_steps = number("min-steps-between-values")
                     .unwrap_or_default()
                     .max(0.0)
@@ -805,10 +885,7 @@ impl Range {
                     }
                 }
                 split.backwards = self.axis == Orientation::Horizontal && rtl(tree, root);
-                let ratio = split
-                    .domain(self.step)
-                    .numeric(scalar(value).unwrap_or(0.5))
-                    .value;
+                let ratio = split.numeric(self.step, scalar(value).unwrap_or(0.5)).value;
                 for (index, (pane, grow)) in [part(FIRST), part(SECOND)]
                     .into_iter()
                     .zip([ratio, 1.0 - ratio])
@@ -961,7 +1038,7 @@ impl Range {
                         HANDLE,
                         handle,
                         self.axis,
-                        Some(split.domain(self.step).numeric(value)),
+                        Some(split.numeric(self.step, value)),
                         None,
                     );
                 }
@@ -1080,7 +1157,7 @@ impl Range {
             Model::Split(_) => {
                 projection.semantics.orientation = Some(AXES[1 - axis_index(axis)]);
                 projection.semantics.controls.extend(control.part(FIRST));
-                keys_for_axis(axis) | ControlKeys::EDGES
+                keys_for_axis(axis) | ControlKeys::EDGES | ControlKeys::ENTER
             }
             Model::Bar(_) | Model::Area(_) => {
                 projection.semantics.controls.extend(control.part(VIEWPORT));
@@ -1164,7 +1241,7 @@ impl Range {
 
         let bounds = if let Some(viewport) = viewport {
             let bar = track.or(thumb);
-            bar.and_then(|bar| area_track_bounds(tree, viewport, bar, axis))
+            bar.and_then(|bar| self.viewport_track(tree, control, viewport, bar, axis))
         } else {
             track.and_then(|track| tree.bounds(track))
         };
@@ -1217,6 +1294,7 @@ impl Range {
         control: &ControlState,
         hit: NodeId,
         point: [f32; 2],
+        surface: NodeId,
     ) -> Option<Target> {
         if let Some(target) = self.target(control, hit) {
             return Some(target);
@@ -1225,15 +1303,30 @@ impl Range {
             Model::Slider(slider) if control.part(TRACK) == Some(hit) => {
                 let axis = self.axis;
                 let coordinate = tree.layout_point(hit, point)?[axis_index(axis)];
+                let values = slider.values(control.displayed_value());
+                let reversed = self.reversed(tree, hit);
                 let node = slider
                     .thumbs
                     .iter()
-                    .copied()
-                    .filter_map(|thumb| {
+                    .enumerate()
+                    .filter_map(|(index, &thumb)| {
+                        let domain = slider.numeric(&values, index);
+                        if domain.min >= domain.max
+                            || !tree.can_interact_in(surface, thumb, Interaction::Edit)
+                        {
+                            return None;
+                        }
                         let [start, length] = segment(tree.bounds(thumb)?, axis);
-                        Some((thumb, (start + length * 0.5 - coordinate).abs()))
+                        let delta = coordinate - (start + length * 0.5);
+                        let upward = if delta == 0.0 {
+                            values[index] < domain.max
+                        } else {
+                            (delta > 0.0) != reversed
+                        };
+                        let directional_order = if upward { usize::MAX - index } else { index };
+                        Some((thumb, delta.abs(), directional_order))
                     })
-                    .min_by(|left, right| left.1.total_cmp(&right.1))?
+                    .min_by(|left, right| left.1.total_cmp(&right.1).then(left.2.cmp(&right.2)))?
                     .0;
                 Some(Target { node, axis })
             }
@@ -1254,6 +1347,36 @@ impl Range {
         }
     }
 
+    fn viewport_track(
+        &self,
+        tree: &UiTree,
+        control: &ControlState,
+        viewport: NodeId,
+        bar: NodeId,
+        axis: Orientation,
+    ) -> Option<Rect> {
+        let bounds = area_track_bounds(tree, viewport, bar, axis)?;
+        let Model::Area(axes) = &self.model else {
+            return Some(bounds);
+        };
+        let other = 1 - axis_index(axis);
+        if axes[other].limit == 0.0 {
+            return Some(bounds);
+        }
+        let corner = control
+            .part(AREA_TRACKS[other])
+            .or_else(|| control.part(AREA_THUMBS[other]))
+            .and_then(|part| area_track_bounds(tree, viewport, part, AXES[other]))
+            .map_or(0.0, |rect| segment(rect, axis)[1]);
+        let [start, length] = segment(bounds, axis);
+        Some(with_segment(
+            bounds,
+            axis,
+            start,
+            (length - corner).max(0.0),
+        ))
+    }
+
     fn geometry(
         &self,
         tree: &UiTree,
@@ -1264,7 +1387,8 @@ impl Range {
         let (start, travel) = match &self.model {
             Model::Split(split) => (0.0, split.extent),
             Model::Area(_) if node == target.node => {
-                let track = area_track_bounds(tree, control.part(VIEWPORT)?, node, target.axis)?;
+                let track =
+                    self.viewport_track(tree, control, control.part(VIEWPORT)?, node, target.axis)?;
                 thumb_travel(tree, target, track)?
             }
             _ => thumb_travel(tree, target, tree.bounds(node)?)?,
@@ -1285,9 +1409,7 @@ impl Range {
                     .position(|&thumb| thumb == target.node)?;
                 slider.numeric(&slider.values(value), index)
             }
-            Model::Split(split) => split
-                .domain(self.step)
-                .numeric(scalar(value).unwrap_or(0.5)),
+            Model::Split(split) => split.numeric(self.step, scalar(value).unwrap_or(0.5)),
             Model::Bar(bar) => bar.current.domain(self.step).numeric(bar.current.offset),
             Model::Area(axes) => {
                 let scroll = axes[axis_index(target.axis)];
@@ -1358,6 +1480,20 @@ impl Range {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
         let numeric = self.numeric(target, control.displayed_value())?;
+        if let Model::Split(split) = &self.model
+            && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+        {
+            let value = if numeric.value > numeric.min {
+                numeric.min
+            } else {
+                split
+                    .last_expanded
+                    .filter(|value| *value > numeric.min)
+                    .or_else(|| (split.reset > numeric.min).then_some(split.reset))
+                    .unwrap_or(numeric.max)
+            };
+            return self.adjust(control, target, value);
+        }
         let scroll = match &self.model {
             Model::Bar(bar) => Some(bar.current),
             Model::Area(axes) => Some(axes[axis_index(target.axis)]),
@@ -1383,8 +1519,8 @@ impl Range {
                     -1.0
                 }
             }
-            (Model::Slider(_), PageUp) => 10.0,
-            (Model::Slider(_), PageDown) => -10.0,
+            (Model::Slider(_), PageUp) => 1.0,
+            (Model::Slider(_), PageDown) => -1.0,
             (Model::Split(split), Arrow(direction)) => {
                 let sign = axis_arrow(target.axis, *direction)?;
                 if split.backwards { -sign } else { sign }
@@ -1394,7 +1530,11 @@ impl Range {
             }
             _ => return None,
         };
-        self.adjust(control, target, numeric.value + numeric.step * sign)
+        let step = match &self.model {
+            Model::Slider(slider) if matches!(key, PageUp | PageDown) || shift => slider.large_step,
+            _ => numeric.step,
+        };
+        self.adjust(control, target, numeric.value + step * sign)
     }
 
     pub fn semantic(
@@ -1683,10 +1823,55 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_range(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(control) = self.controls.get(id)
+            && let Behavior::Range(range) = &control.behavior
+            && let Some(drag) = range.drag
+            && (drag.viewport.is_some()
+                || range.target(control, drag.target).is_none_or(|target| {
+                    target.axis != drag.axis || range.track(control, target) != Some(drag.track)
+                }))
+            && self.captured_range_target(tree, drag.pointer).is_none()
+        {
+            self.cancel_edit(tree, id, false, fret_core::ChangeReason::CaptureLost);
+        }
         let control = &mut self.controls[id];
         let Behavior::Range(range) = &mut control.behavior else {
             return;
         };
+        let draft = control.value_state.draft.as_ref();
+        let has_issue = control.value_state.issue.is_some();
+        if let Model::Slider(slider) = &mut range.model
+            && slider.pending_focus.as_ref().is_some_and(|focus| {
+                draft.is_none_or(|draft| {
+                    draft.key != focus.key || has_issue && draft.phase == crate::DraftPhase::Editing
+                })
+            })
+            && let Some(focus) = slider.pending_focus.take()
+            && control.value_state.generation == focus.key.generation
+        {
+            let accepted =
+                draft.is_none() && !has_issue && !self.delta.cancelled.contains(&focus.key);
+            let focused = if focus.dragging {
+                focus.proposed
+            } else {
+                focus.original
+            };
+            let next = if accepted {
+                slider.canonical_thumb(&focus, &control.value_state.accepted)
+            } else {
+                Some(focus.original)
+            };
+            if let Some(next) = next.filter(|next| *next != focused && slider.thumbs.contains(next))
+                && tree.focused_for_seat(focus.key.seat) == Some(focused)
+            {
+                let _ = tree.set_focus_for_seat(focus.surface, focus.key.seat, next);
+            }
+        }
+        if let Model::Split(split) = &mut range.model
+            && let Some(ratio) = scalar(&control.value_state.accepted)
+        {
+            split.observe(control.value_state.generation, ratio, range.step);
+        }
         let value = control
             .value_state
             .draft
@@ -1752,7 +1937,8 @@ impl BaseRuntime {
                 button: PointerButton::Primary,
             } if self.range_drags.contains_key(&id) => {
                 let release = self.range_drag(id).is_some_and(|drag| {
-                    input.target == Some(drag.capture_target())
+                    self.valid_range_drag(input.tree, self.range_drags[&id], drag)
+                        && input.target == Some(drag.capture_target())
                         && input.capture_before.is_some_and(|capture| {
                             capture.target == drag.capture_target()
                                 && capture.button == PointerButton::Primary
@@ -1817,13 +2003,16 @@ impl BaseRuntime {
         let Behavior::Range(range) = &control.behavior else {
             return false;
         };
-        let Some(target) = range.pick(input.tree, control, hit, point) else {
+        let Some(target) = range.pick(input.tree, control, hit, point, input.surface) else {
             return false;
         };
         let Some(numeric) = range.numeric(target, control.displayed_value()) else {
             return false;
         };
-        let viewport_scroll = control.part(VIEWPORT).is_some();
+        let viewport = control
+            .part(VIEWPORT)
+            .map(|node| (node, input.tree.semantics_id(node)));
+        let viewport_scroll = viewport.is_some();
         let split = matches!(range.model, Model::Split(_));
         if range.drag.is_some()
             || control.draft.is_some()
@@ -1892,16 +2081,21 @@ impl BaseRuntime {
         range.drag = Some(Drag {
             pointer,
             target: target.node,
+            original_target: target.node,
             axis: target.axis,
             base: numeric.value,
             grab,
             point,
             pending_capture,
+            viewport,
+            track: geometry.node,
         });
         self.range_drags.insert(pointer, id);
-        let _ = input
-            .tree
-            .set_focus_for_seat(input.surface, SeatId::PRIMARY, target.node);
+        if !viewport_scroll || pointer != PointerId::Mouse {
+            let _ = input
+                .tree
+                .set_focus_for_seat(input.surface, SeatId::PRIMARY, target.node);
+        }
         if hit != target.node {
             self.preview_range_drag(input, id, point, true);
         } else {
@@ -1963,8 +2157,26 @@ impl BaseRuntime {
     ) -> Option<NodeId> {
         let drag = self.range_drag(pointer)?;
         let capture = tree.pointer_capture(pointer)?;
-        (capture.target == drag.capture_target() && capture.button == PointerButton::Primary)
-            .then_some(drag.target)
+        (capture.target == drag.capture_target()
+            && capture.button == PointerButton::Primary
+            && self.valid_range_drag(tree, self.range_drags[&pointer], drag))
+        .then_some(drag.target)
+    }
+
+    fn valid_range_drag(&self, tree: &UiTree, id: ControlId, drag: Drag) -> bool {
+        let control = &self.controls[id];
+        let Behavior::Range(range) = &control.behavior else {
+            return false;
+        };
+        range.target(control, drag.target).is_some_and(|target| {
+            target.axis == drag.axis && range.track(control, target) == Some(drag.track)
+        }) && control
+            .part(VIEWPORT)
+            .map(|node| (node, tree.semantics_id(node)))
+            == drag.viewport
+            && drag.viewport.is_none_or(|(node, _)| {
+                tree.kind(node).is_some() && tree.scroll_limit(node)[axis_index(drag.axis)] != 0.0
+            })
     }
 
     fn move_range_drag(
@@ -2075,7 +2287,20 @@ impl BaseRuntime {
             };
             self.cancel_edit(input.tree, id, false, reason);
         } else {
-            self.take_range_drag(input.tree, id);
+            if let Some(drag) = self.take_range_drag(input.tree, id)
+                && drag.target != drag.original_target
+                && let Some(draft) = self.controls[id].draft.as_ref()
+            {
+                let focus = SwapFocus {
+                    key: draft.key,
+                    surface: input.surface,
+                    original: drag.original_target,
+                    proposed: drag.target,
+                    proposal: draft.value.clone(),
+                    dragging: true,
+                };
+                self.defer_slider_focus(id, focus);
+            }
             if self.controls[id].draft.is_some()
                 && self.submit(input.tree, input.store, id).is_none()
             {
@@ -2096,7 +2321,16 @@ impl BaseRuntime {
     }
 
     pub(super) fn cancel_range_drag(&mut self, tree: &mut UiTree, id: ControlId) {
-        if let Some(drag) = self.take_range_drag(tree, id) {
+        let Some(drag) = self.take_range_drag(tree, id) else {
+            return;
+        };
+        if drag.target != drag.original_target && tree.focused() == Some(drag.target) {
+            let surface = tree
+                .focus_surface(SeatId::PRIMARY)
+                .unwrap_or_else(|| tree.interaction_root(drag.target));
+            let _ = tree.set_focus_for_seat(surface, SeatId::PRIMARY, drag.original_target);
+        }
+        if drag.viewport.is_some() && self.valid_range_drag(tree, id, drag) {
             let target = Target {
                 node: drag.target,
                 axis: drag.axis,
@@ -2213,18 +2447,51 @@ impl BaseRuntime {
         };
         let shift =
             matches!(input.event, InputEvent::KeyDown { stroke, .. } if stroke.modifiers.shift);
+        if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+            && matches!(input.event, InputEvent::KeyDown { repeat: true, .. })
+        {
+            return false;
+        }
         let Some((next, value)) = range.key_value(input.tree, control, target, &key, shift) else {
             return false;
         };
-        let committed = self
-            .edit_range(input, id, target, value, input.source())
-            .is_some();
-        if committed && next != node {
-            let _ = input
-                .tree
-                .set_focus_for_seat(input.surface, input.event.seat(), next);
+        if next != node
+            && !input.tree.can_interact_for_seat(
+                input.surface,
+                input.event.seat(),
+                next,
+                Interaction::Edit,
+            )
+        {
+            return false;
         }
-        committed
+        let focus_value = (next != node).then(|| value.clone());
+        let Some(edit) = self.edit_range(input, id, target, value, input.source()) else {
+            return false;
+        };
+        if let Some(value) = focus_value {
+            self.defer_slider_focus(
+                id,
+                SwapFocus {
+                    key: edit,
+                    surface: input.surface,
+                    original: node,
+                    proposed: next,
+                    proposal: value,
+                    dragging: false,
+                },
+            );
+            self.project(input.tree, id);
+        }
+        true
+    }
+
+    fn defer_slider_focus(&mut self, id: ControlId, focus: SwapFocus) {
+        if let Behavior::Range(range) = &mut self.controls[id].behavior
+            && let Model::Slider(slider) = &mut range.model
+        {
+            slider.pending_focus = Some(focus);
+        }
     }
 
     fn reset_split(&mut self, input: &mut RoutedInput<'_>) -> bool {

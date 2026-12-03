@@ -1,0 +1,723 @@
+use fret_base::{
+    BaseRuntime, ControlEvent, ControlInput, ControlState, WriteOutcome, WriteRejection,
+};
+use fret_core::{
+    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
+    PointerId, SeatId, UiAction, UiTree,
+    input::{PointerCapture, PointerPhase},
+    layout::{LayoutPass, ViewportMetrics},
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+const FORM: &str = r#"
+state off #false
+state locked #false
+state title "Origin"
+action save
+template Main {
+    form id=form flex-direction=column on-submit=save {
+        fieldset id=group flex-direction=column {
+            field id=field required=#true {
+                box part=input {
+                    text_input id=title bind:value="{title}" commit=blur width=160 height=32 select-all-on-focus=#true
+                }
+            }
+            field id=number-field disabled="{off}" {
+                box part=input {
+                    drag_number id=number default-value=20 min=0 max=100 allow-empty=#true scrub-input=#true read-only="{locked}" {
+                        text_input id=entry part=input width=100 height=32 select-all-on-focus=#true
+                        box id=grip part=handle width=30 height=32
+                    }
+                }
+            }
+        }
+        button "Save" id=save part=trigger width=100 height=32
+    }
+}
+"#;
+
+const RANGES: &str = r#"
+state alternate #false
+state values #null
+template Main {
+    box flex-direction=column gap=12 {
+        slider id=slider default-value="{values}" min=0 max=100 step=1 large-step=15 width=240 height=28 {
+            box id=track part=track width=240 height=24 {
+                box id=low part=thumb width=10 height=12 disabled=#true
+                box id=high part=thumb width=10 height=12
+            }
+        }
+        split_pane id=split default-value=0.6 width=220 height=28 {
+            box part=first
+            box id=divider part=handle width=8
+            box part=second
+        }
+        scroll_area id=area width=220 height=120 {
+            if "{!alternate}" id=old {
+                scroll_view id=old-view part=viewport scroll-axis=both width=220 height=120 {
+                    box width=520 height=360 flex-shrink=0
+                }
+            }
+            if "{alternate}" id=new {
+                scroll_view id=new-view part=viewport scroll-axis=both width=220 height=120 {
+                    box width=520 height=360 flex-shrink=0
+                }
+            }
+            box id=horizontal part=horizontal-track height=10 {
+                box part=horizontal-thumb id=hthumb height=10
+            }
+            box id=vertical part=vertical-track width=12 {
+                box part=vertical-thumb id=vthumb width=12
+            }
+        }
+    }
+}
+"#;
+
+struct Ui {
+    tree: UiTree,
+    store: DataStore,
+    base: BaseRuntime,
+    mount: MountedBlueprint,
+    text: TextLayoutCache,
+}
+
+impl Ui {
+    fn new(source: &str) -> Self {
+        let mut base = BaseRuntime::default();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mount = base
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        let mut ui = Self {
+            tree,
+            store,
+            base,
+            mount,
+            text: TextLayoutCache::new(),
+        };
+        ui.layout();
+        ui
+    }
+
+    fn layout(&mut self) {
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([320.0, 260.0])).with_text(&mut self.text, 1.0),
+        );
+        self.base.sync_range_layout(&mut self.tree);
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.tree.find_by_key(self.mount.root(), key).unwrap()
+    }
+
+    fn state(&self, key: &str) -> &ControlState {
+        self.base
+            .state(self.base.control(self.node(key)).unwrap())
+            .unwrap()
+    }
+
+    fn set(&mut self, name: &str, value: UiValue) {
+        let path = self
+            .store
+            .find_path(&self.mount.namespace().qualify(name))
+            .unwrap();
+        assert!(self.store.set(path, value));
+        self.base
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+        self.layout();
+    }
+
+    fn dispatch(&mut self, event: InputEvent) {
+        self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event,
+            Default::default(),
+        );
+    }
+
+    fn pointer(&mut self, phase: PointerPhase, id: PointerId, point: [f32; 2]) {
+        self.dispatch(phase.at(id, point));
+    }
+
+    fn key(&mut self, key: KeyCode, shift: bool) {
+        self.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                key,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+    }
+
+    fn center(&self, key: &str) -> [f32; 2] {
+        let rect = self.tree.visual_bounds(self.node(key)).unwrap();
+        [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0]
+    }
+
+    fn focus(&mut self, key: &str) {
+        let node = self.node(key);
+        assert!(self.tree.set_focus_in(self.mount.root(), node));
+    }
+
+    fn replace_text(&mut self, key: &str, text: &str) {
+        self.focus(key);
+        let node = self.node(key);
+        self.tree.set_text_editing(node, true);
+        let len = self
+            .tree
+            .text_edit(node)
+            .unwrap()
+            .draft()
+            .encode_utf16()
+            .count();
+        assert!(self.tree.set_text_selection_utf16(node, [0, len]));
+        if text.is_empty() {
+            self.key(KeyCode::Backspace, false);
+        } else {
+            self.dispatch(InputEvent::TextCommit(text.into()));
+        }
+    }
+
+    fn submit(&mut self) -> bool {
+        let target = self.node("save");
+        self.base.handle(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            ControlInput {
+                target,
+                source: ChangeSource::Programmatic,
+                seat: SeatId::PRIMARY,
+                event: ControlEvent::Activate,
+            },
+        );
+        self.store
+            .drain_actions(&mut self.tree)
+            .iter()
+            .any(|action| matches!(action, UiAction::Trigger { .. }))
+    }
+
+    fn click_submit(&mut self) -> bool {
+        let point = self.center("save");
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            self.pointer(phase, PointerId::Mouse, point);
+        }
+        self.store.drain_actions(&mut self.tree).iter().any(|action| {
+            matches!(action, UiAction::Trigger { action, .. } if self.store.action_interner().resolve(*action) == Some("save"))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UiOp {
+    Press,
+    Move(u8),
+    Release,
+    Cancel,
+}
+
+fn check_scrub(pointer: PointerId, surface: &str, ops: &[UiOp]) -> Result<(), &'static str> {
+    let mut ui = Ui::new(FORM);
+    let origin = ui.center(surface);
+    let mut position = 0.0;
+    let mut pressed = false;
+    let mut scrubbing = false;
+    let mut accepted = 20.0;
+    let mut travel = 0.0;
+    for &op in ops {
+        match op {
+            UiOp::Press if !pressed => {
+                ui.pointer(PointerPhase::Down(PointerButton::Primary), pointer, origin);
+                pressed = true;
+                position = 0.0;
+                travel = 0.0;
+            }
+            UiOp::Move(next) if pressed => {
+                let next = f32::from(next);
+                ui.pointer(
+                    PointerPhase::Move([next - position, 0.0]),
+                    pointer,
+                    [origin[0] + next, origin[1]],
+                );
+                if scrubbing {
+                    travel += f64::from(next - position);
+                } else if next > ui.tree.gesture_slop(pointer) {
+                    scrubbing = true;
+                    travel = f64::from(next);
+                }
+                position = next;
+            }
+            UiOp::Release if pressed => {
+                ui.pointer(
+                    PointerPhase::Up(PointerButton::Primary),
+                    pointer,
+                    [origin[0] + position, origin[1]],
+                );
+                if scrubbing {
+                    accepted = (accepted + travel).clamp(0.0, 100.0);
+                }
+                pressed = false;
+                scrubbing = false;
+            }
+            UiOp::Cancel => {
+                ui.dispatch(InputEvent::PointerCancel { id: pointer });
+                pressed = false;
+                scrubbing = false;
+            }
+            _ => {}
+        }
+        if ui.state("number").edit_key().is_some() != scrubbing {
+            return Err("numeric transaction disagrees with device slop");
+        }
+        if ui
+            .tree
+            .pointer_capture(pointer)
+            .is_some_and(|capture| capture.pointer_lock)
+            != (scrubbing && pointer == PointerId::Mouse)
+        {
+            return Err("pointer lock disagrees with scrub state or device");
+        }
+        if ui.state("number").accepted_value().as_f64().or_else(|| {
+            ui.state("number")
+                .accepted_value()
+                .as_i64()
+                .map(|value| value as f64)
+        }) != Some(accepted)
+        {
+            return Err("accepted value disagrees with completed gesture");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scrub_sequences_shrink_to_the_failing_operations() {
+    use UiOp::{Cancel, Move, Press, Release};
+    for pointer in [PointerId::Mouse, PointerId::Pen(1), PointerId::Touch(2)] {
+        for surface in ["grip", "entry"] {
+            for distance in 0..24 {
+                let mut ops = vec![
+                    Press,
+                    Move(1),
+                    Release,
+                    Press,
+                    Move(distance),
+                    Cancel,
+                    Cancel,
+                    Release,
+                    Press,
+                    Move(distance),
+                    Move(distance + 5),
+                    Release,
+                ];
+                if let Err(reason) = check_scrub(pointer, surface, &ops) {
+                    let mut index = 0;
+                    while index < ops.len() {
+                        let mut smaller = ops.clone();
+                        smaller.remove(index);
+                        if check_scrub(pointer, surface, &smaller) == Err(reason) {
+                            ops = smaller;
+                            index = 0;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    panic!("{pointer:?} {surface}: {reason}, {ops:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn number_press_blocks_steps_and_leaves_a_replacement_capture_intact() {
+    let source = FORM
+        .replace("state locked", "state unit \"kg\"\nstate locked")
+        .replace("min=0 max=100", "min=0 max=100 unit=\"{unit}\"");
+    let mut ui = Ui::new(&source);
+    let pointer = PointerId::Mouse;
+    let point = ui.center("grip");
+    ui.focus("entry");
+    ui.pointer(PointerPhase::Down(PointerButton::Primary), pointer, point);
+    let token = ui.tree.controller_capture_token(pointer).unwrap();
+    ui.key(KeyCode::Arrow(NavDirection::Up), false);
+    ui.pointer(
+        PointerPhase::Wheel([0.0, -1.0], Modifiers::default()),
+        pointer,
+        point,
+    );
+    assert_eq!(ui.state("number").accepted_value(), &UiValue::I64(20));
+    assert!(ui.state("number").edit_key().is_none());
+    assert_eq!(ui.tree.controller_capture_token(pointer), Some(token));
+
+    let grip = ui.node("grip");
+    assert!(ui.tree.capture_controller_edit_pointer(PointerCapture {
+        id: pointer,
+        target: grip,
+        button: PointerButton::Primary,
+        pointer_lock: false,
+        cancel_on_escape: false,
+    }));
+    let replacement = ui.tree.controller_capture_token(pointer).unwrap();
+    assert_ne!(replacement, token);
+    ui.set("unit", "m".into());
+    assert_eq!(ui.tree.controller_capture_token(pointer), Some(replacement));
+    assert!(ui.state("number").edit_key().is_none());
+    ui.pointer(
+        PointerPhase::Move([12.0, 0.0]),
+        pointer,
+        [point[0] + 12.0, point[1]],
+    );
+    assert_eq!(ui.tree.controller_capture_token(pointer), Some(replacement));
+    ui.pointer(PointerPhase::Up(PointerButton::Primary), pointer, point);
+    assert_eq!(ui.state("number").accepted_value(), &UiValue::I64(20));
+}
+
+#[test]
+fn form_blur_reset_and_disabled_draft_use_current_membership() {
+    let mut ui = Ui::new(FORM);
+    ui.replace_text("title", "Changed");
+    ui.key(KeyCode::Enter, false);
+    let title = ui
+        .store
+        .find_path(&ui.mount.namespace().qualify("title"))
+        .unwrap();
+    assert_eq!(ui.store.get(title), Some(&UiValue::from("Origin")));
+    assert!(ui.tree.pending_actions().is_empty());
+    ui.replace_text("title", "Origin");
+    assert_eq!(ui.tree.state_attr(ui.node("field"), "data-dirty"), None);
+
+    ui.replace_text("entry", "2 * pI");
+    ui.key(KeyCode::Tab, false);
+    assert_eq!(
+        ui.state("number").accepted_value(),
+        &UiValue::F64(std::f64::consts::TAU)
+    );
+    ui.replace_text("entry", "");
+    ui.key(KeyCode::Enter, false);
+    assert_eq!(ui.state("number").accepted_value(), &UiValue::Null);
+    ui.replace_text("entry", "1 / 0");
+    ui.set("locked", true.into());
+    assert!(ui.state("number").edit_key().is_none());
+    ui.set("locked", false.into());
+    ui.replace_text("entry", "17");
+    ui.set("off", true.into());
+    assert!(ui.submit());
+
+    let field = ui.base.control(ui.node("field")).unwrap();
+    let validation = ui.base.begin_field_validation(&mut ui.tree, field).unwrap();
+    let form = ui.base.control(ui.node("form")).unwrap();
+    assert!(ui.base.reset_form(&mut ui.tree, form));
+    assert!(!ui.base.resolve_field_validation(
+        &mut ui.tree,
+        validation,
+        Err(WriteRejection {
+            code: "late".into(),
+            message: "Late result".into()
+        })
+    ));
+    for key in ["field", "group", "form"] {
+        for attr in ["data-dirty", "data-touched", "data-validating"] {
+            assert_eq!(ui.tree.state_attr(ui.node(key), attr), None);
+        }
+    }
+}
+
+#[test]
+fn blurred_invalid_number_blocks_submit_and_recovers_focus() {
+    let mut ui = Ui::new(FORM);
+    ui.replace_text("entry", "1 / 0");
+    ui.key(KeyCode::Tab, false);
+    assert_ne!(ui.tree.focused(), Some(ui.node("entry")));
+    assert!(!ui.tree.is_text_editing(ui.node("entry")));
+    assert!(ui.state("number").edit_key().is_none());
+    assert_eq!(
+        ui.tree
+            .state_attr(ui.node("number-field"), "data-error-code"),
+        Some("invalid-number")
+    );
+    assert!(!ui.click_submit());
+    assert_eq!(ui.tree.focused(), Some(ui.node("entry")));
+    assert_eq!(
+        ui.tree
+            .state_attr(ui.node("number-field"), "data-error-code"),
+        Some("invalid-number")
+    );
+}
+
+#[test]
+fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
+    let source = FORM
+        .replace("action save", "action save\naction request")
+        .replace("default-value=20", "value=20 on-change=request");
+    let mut ui = Ui::new(&source);
+    ui.replace_text("entry", "24");
+    ui.key(KeyCode::Tab, false);
+    assert_ne!(ui.tree.focused(), Some(ui.node("entry")));
+    let key = ui.state("number").edit_key().unwrap();
+    assert!(!ui.click_submit());
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "locked".into(),
+            message: "The number is locked".into(),
+        })
+    ));
+    assert!(!ui.tree.is_text_editing(ui.node("entry")));
+    assert!(ui.state("number").edit_key().is_none());
+    assert!(!ui.click_submit());
+    assert_eq!(ui.tree.focused(), Some(ui.node("entry")));
+    assert_eq!(
+        ui.tree
+            .state_attr(ui.node("number-field"), "data-error-code"),
+        Some("locked")
+    );
+}
+
+#[test]
+fn wrapped_field_text_owns_its_port_and_rebaselines_a_pristine_read() {
+    let source = r#"
+state title ""
+action save
+template Main {
+    form id=form flex-direction=column on-submit=save {
+        field id=field bind:value="{title}" commit=change required=#true {
+            box part=input {
+                text_input id=title width=160 height=32
+            }
+        }
+        button "Save" id=save part=trigger width=100 height=32
+    }
+}
+"#;
+    let mut ui = Ui::new(source);
+    ui.set("title", "Loaded".into());
+    assert_eq!(ui.tree.state_attr(ui.node("field"), "data-dirty"), None);
+    assert_eq!(
+        ui.tree.text_edit(ui.node("title")).unwrap().draft(),
+        "Loaded"
+    );
+    ui.replace_text("title", "Edited");
+    assert_eq!(ui.state("field").accepted_value(), &UiValue::from("Edited"));
+    assert_eq!(
+        ui.tree.state_attr(ui.node("field"), "data-dirty"),
+        Some("true")
+    );
+    ui.replace_text("title", "Loaded");
+    assert_eq!(ui.tree.state_attr(ui.node("field"), "data-dirty"), None);
+    ui.replace_text("title", "");
+    assert!(!ui.click_submit());
+    assert_eq!(ui.tree.focused(), Some(ui.node("title")));
+    assert_eq!(
+        ui.tree.state_attr(ui.node("field"), "data-error-code"),
+        Some("valueMissing")
+    );
+}
+
+#[test]
+fn split_stays_collapsed_at_the_resized_minimum_and_restores_its_ratio() {
+    let source = r#"
+state split_width 220
+template Main {
+    split_pane id=split width="{split_width}" height=28 min-first=44 default-value=0.6 {
+        box id=first part=first
+        box id=divider part=handle width=8
+        box part=second
+    }
+}
+"#;
+    let mut ui = Ui::new(source);
+    ui.focus("divider");
+    ui.key(KeyCode::NumpadEnter, false);
+    let collapsed = 44.0 / 212.0;
+    assert_eq!(ui.state("split").accepted_value(), &UiValue::F64(collapsed));
+    ui.set("split_width", 310.into());
+    ui.layout();
+    let first = ui.tree.bounds(ui.node("first")).unwrap();
+    assert!((first.width - 44.0).abs() < 0.1, "{first:?}");
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::NumpadEnter, Modifiers::default()),
+        repeat: true,
+    });
+    assert_eq!(ui.state("split").accepted_value(), &UiValue::F64(collapsed));
+    ui.key(KeyCode::NumpadEnter, false);
+    assert_eq!(ui.state("split").accepted_value(), &UiValue::F64(0.6));
+}
+
+#[test]
+fn ranges_pick_editable_thumb_restore_split_and_retire_old_viewport() {
+    let mut ui = Ui::new(RANGES);
+    ui.set("values", UiValue::List([20.into(), 80.into()].into()));
+    let track = ui.tree.bounds(ui.node("track")).unwrap();
+    let point = [track.x + track.width * 0.3, track.y + track.height / 2.0];
+    ui.pointer(
+        PointerPhase::Down(PointerButton::Primary),
+        PointerId::Mouse,
+        point,
+    );
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        ui.node("high")
+    );
+    ui.pointer(
+        PointerPhase::Up(PointerButton::Primary),
+        PointerId::Mouse,
+        point,
+    );
+    let before = ui.state("slider").accepted_value().as_list().unwrap()[1]
+        .as_f64()
+        .unwrap();
+    ui.key(KeyCode::Arrow(NavDirection::Right), true);
+    assert_eq!(
+        ui.state("slider").accepted_value().as_list().unwrap()[1],
+        UiValue::F64(before + 15.0)
+    );
+
+    ui.focus("divider");
+    ui.key(KeyCode::Enter, false);
+    assert_eq!(ui.state("split").accepted_value(), &UiValue::F64(0.0));
+    ui.key(KeyCode::Enter, false);
+    assert_eq!(ui.state("split").accepted_value(), &UiValue::F64(0.6));
+
+    let horizontal = ui.tree.bounds(ui.node("horizontal")).unwrap();
+    let vertical = ui.tree.bounds(ui.node("vertical")).unwrap();
+    assert!(horizontal.x + horizontal.width <= vertical.x);
+    assert!(vertical.y + vertical.height <= horizontal.y);
+    let old = ui.node("old-view");
+    assert!(ui.tree.set_scroll_offset(old, [0.0, 30.0]));
+    ui.base.sync_range_layout(&mut ui.tree);
+    let thumb = ui.node("vthumb");
+    let point = ui.center("vthumb");
+    ui.pointer(
+        PointerPhase::Down(PointerButton::Primary),
+        PointerId::Mouse,
+        point,
+    );
+    ui.pointer(
+        PointerPhase::Move([0.0, 15.0]),
+        PointerId::Mouse,
+        [point[0], point[1] + 15.0],
+    );
+    assert!(ui.tree.scroll_offset(old)[1] > 30.0);
+    ui.set("alternate", true.into());
+    assert_eq!(ui.node("vthumb"), thumb);
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    let new = ui.node("new-view");
+    assert!(ui.tree.set_scroll_offset(new, [5.0, 11.0]));
+    ui.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
+    ui.pointer(
+        PointerPhase::Up(PointerButton::Primary),
+        PointerId::Mouse,
+        point,
+    );
+    assert_eq!(ui.tree.scroll_offset(new), [5.0, 11.0]);
+}
+
+#[test]
+fn slider_swap_keeps_focus_on_rejection_and_restores_it_on_drag_cancel() {
+    let source = r#"
+state values #null
+action request
+template Main {
+    slider id=slider value="{values}" on-change=request min=0 max=100 step=1 collision=swap width=240 height=28 {
+        box id=track part=track width=240 height=24 {
+            box id=low part=thumb width=10 height=12
+            box id=high part=thumb width=10 height=12
+        }
+    }
+}
+"#;
+    let mut ui = Ui::new(source);
+    let initial = UiValue::List([UiValue::F64(30.0), UiValue::F64(40.0)].into());
+    ui.set("values", initial.clone());
+    ui.focus("low");
+    ui.key(KeyCode::Arrow(NavDirection::Right), true);
+    let key = ui.state("slider").edit_key().unwrap();
+    assert_eq!(ui.tree.focused(), Some(ui.node("low")));
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "locked".into(),
+            message: "The range is locked".into(),
+        }),
+    ));
+    assert_eq!(ui.tree.focused(), Some(ui.node("low")));
+    assert_eq!(ui.state("slider").accepted_value(), &initial);
+
+    let mut ui = Ui::new(source);
+    ui.set("values", initial.clone());
+    ui.focus("low");
+    ui.key(KeyCode::Arrow(NavDirection::Right), true);
+    let key = ui.state("slider").edit_key().unwrap();
+    let canonical = UiValue::List([UiValue::F64(40.0), UiValue::F64(46.0)].into());
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: canonical.clone(),
+            revision: 20,
+        }
+    ));
+    assert_eq!(ui.state("slider").accepted_value(), &canonical);
+    assert_eq!(ui.tree.focused(), Some(ui.node("high")));
+
+    let local = source.replace(
+        "value=\"{values}\" on-change=request",
+        "default-value=\"{values}\"",
+    );
+    let mut ui = Ui::new(&local);
+    ui.set("values", initial.clone());
+    ui.layout();
+    let point = ui.center("low");
+    ui.pointer(
+        PointerPhase::Down(PointerButton::Primary),
+        PointerId::Mouse,
+        point,
+    );
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        ui.node("low")
+    );
+    ui.pointer(
+        PointerPhase::Move([75.0, 0.0]),
+        PointerId::Mouse,
+        [point[0] + 75.0, point[1]],
+    );
+    assert_eq!(ui.tree.focused(), Some(ui.node("high")));
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        ui.node("high")
+    );
+    assert!(ui.state("slider").edit_key().is_some());
+    ui.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
+    assert_eq!(ui.tree.focused(), Some(ui.node("low")));
+    assert_eq!(ui.state("slider").accepted_value(), &initial);
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+}

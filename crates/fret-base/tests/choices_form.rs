@@ -589,7 +589,7 @@ template Ticket {
     assert_eq!(ui.attr("subject", "data-valid"), Some("true"));
     ui.key(KeyCode::Backspace);
     assert_eq!(ui.attr("subject", "data-filled"), None);
-    assert_eq!(ui.attr("subject", "data-dirty"), Some("true"));
+    assert_eq!(ui.attr("subject", "data-dirty"), None);
     assert_eq!(ui.attr("subject", "data-touched"), None);
     assert_eq!(ui.attr("subject", "data-error-code"), Some("valueMissing"));
     assert!(

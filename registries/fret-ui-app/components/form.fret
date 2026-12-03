@@ -10,11 +10,15 @@ layer "components" {
 // The submit slot projects one control. Other actions can go in the default slot.
 export template Form {
     param label ""
+    param labelled_by #null
     param on_submit #null
     param submit_label "Submit"
     param disabled #false
 
-    form id=form part=root class=app-form aria-label="{label}" on-submit="{on_submit}" disabled="{disabled}" ...rest {
+    form id=form part=root class=app-form aria-label="{label}" labelled-by="{labelled_by}" on-submit="{on_submit}" disabled="{disabled}" ...rest {
+        if "{has_slot('label')}" id=has-label {
+            slot label id=slot-label merge-props=#true part=label
+        }
         slot default id=slot-fields
         if "{has_slot('submit') || on_submit != null}" id=has-submit {
             slot submit id=slot-submit merge-props=#true part=trigger class=app-form-submit {

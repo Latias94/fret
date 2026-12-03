@@ -107,6 +107,7 @@ pub struct FieldView {
     pub override_state: Consensus<OverrideState>,
     pub read_only: bool,
     pub read_only_reason: Option<SmolStr>,
+    pub driven: bool,
     pub draft: Option<FieldDraft>,
     pub widget: Option<FieldWidget>,
     pub children: Vec<FieldView>,
@@ -206,12 +207,14 @@ impl FieldSnapshot {
     pub(crate) fn view(
         &self,
         widget: Option<&FieldWidget>,
+        driven: bool,
         draft: impl Fn(Option<VectorChannel>) -> Option<FieldDraft>,
         children: Vec<FieldView>,
     ) -> FieldView {
         FieldView {
             meta: self.meta.clone(),
-            read_only: self.read_only(),
+            read_only: driven || self.read_only(),
+            driven,
             read_only_reason: self
                 .samples
                 .iter()
