@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod check;
 mod files;
 mod l10n;
@@ -154,7 +156,9 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
 }
 
 fn standard_tags() -> Vec<CustomTagSpec> {
-    fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
+    fret_base::CONTROL_TAGS
+        .iter()
+        .copied()
         .chain([
             fret_table::DATA_TABLE_TAG,
             fret_grid::DATA_GRID_TAG,

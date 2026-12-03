@@ -1,6 +1,5 @@
 import "field.fret"
 import "overlay_motion.fret"
-import "scroll_area.fret"
 
 style ".app-select" { width "100%"; }
 style ".app-select-trigger" {
@@ -47,6 +46,7 @@ style ".app-select-options" {
     radius $radius.md
     box-shadow $shadow.overlay-recipe
 }
+style ".app-select-scroll" { width "100%"; height "100%"; min-height 0; flex-direction column; }
 style ".app-select-rows" {
     width "100%"
     flex-direction column
@@ -68,6 +68,7 @@ style ".app-select-option:selected" { bg $accent.subtle; }
 style ".app-select-option:hover" { bg $surface.elevated; }
 style ".app-select-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
 style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
+style ".app-select-option[data-active='true']" { ring-color $border.focus; ring-width 1; ring-offset -1; }
 style ".app-select-option:disabled" { cursor auto; }
 
 template AppSelectOption {
@@ -75,7 +76,7 @@ template AppSelectOption {
     param label
     param disabled #false
     box id=select-option part=option class=app-select-option item-key="{key_value}" aria-label="{label}" disabled="{disabled}" {
-        text id=select-option-label class="app-select-label app-select-indent" value="{label}"
+        text id=select-option-label part=option-label class="app-select-label app-select-indent" value="{label}"
     }
 }
 
@@ -86,6 +87,8 @@ export template Select {
     param options #null
     param items #null
     param placeholder "Choose an option"
+    param description ""
+    param error ""
     param max_popup_height 220
 
     tokens {
@@ -94,23 +97,26 @@ export template Select {
         select.count "{(len($select.strings) ?? 0) + (len($select.records) ?? 0)}"
     }
 
-    use Field id=select-field label="{label}" ...rest {
-        dropdown id=select class=app-select bind:value="{value}" focusable=#false {
+    use Field id=select-field label="{label}" description="{description}" error="{error}" ...rest {
+        select id=select class=app-select bind:value="{value}" focusable=#false {
             button id=select-trigger part=trigger class="app-input-group app-select-trigger" class:invalid="{invalid}" \
-                labelled-by="{label_ref}" described-by="{description_ref}" aria-invalid="{invalid}" placeholder="{placeholder}" \
+                labelled-by="{label_ref}" described-by="{description != '' || invalid || has_slot('error') ? description_ref : value == null || $select.count == 0 ? '#select-placeholder' : '#select-value'}" aria-invalid="{invalid}" placeholder="{placeholder}" \
                 disabled="{$select.count == 0}" {
-                text id=select-value part=label class="app-select-caption app-select-label app-select-indent" \
-                    class:placeholder="{value == null || $select.count == 0}"
+                text id=select-value part=value-label class="app-select-caption app-select-label app-select-indent" \
+                    when="{value != null && $select.count > 0}"
+                text id=select-placeholder class="app-select-caption app-select-label app-select-indent placeholder" \
+                    value="{placeholder}" when="{value == null || $select.count == 0}"
                 icon "m6 9 6 6 6-6" stroke-width=1.5 class=app-select-chevron
             }
 
-            box id=select-options part=popup class="app-select-options app-overlay-motion app-overlay-motion-anchored" \
+            box id=select-options part=content class="app-select-options app-overlay-motion app-overlay-motion-anchored" \
                 labelled-by="{label_ref}" placement-size="match-anchor-width fit-available-main" \
                 height="{$select.count * ($control.row-height ?? 28) + 2 * $space.xs + 2}" max-height="{max_popup_height}" {
-                use ScrollArea id=select-scroll part=options-scroll label="{label}" visibility=hover overscroll=contain {
+                scroll_view id=scroll-area-viewport class=app-select-scroll focusable=#false scroll-axis=vertical \
+                    overscroll-behavior=contain aria-label="{label}" {
                     box id=select-rows class=app-select-rows {
                         for id=select-options-by-value item=option in="{$select.strings}" key=self {
-                            use AppSelectOption id=legacy-option key_value="{option}" label="{option}"
+                            use AppSelectOption id=string-option key_value="{option}" label="{option}"
                         }
                         for id=select-options-by-id item=item in="{$select.records}" key=id {
                             // Keep option eligibility current while the popup is parked.

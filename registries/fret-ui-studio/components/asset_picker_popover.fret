@@ -72,7 +72,7 @@ layer studio-asset-picker {
 export template AssetPickerPopover {
     param open
     param query
-    param rows #null
+    param empty: bool = #false
     param label: string = "Asset"
     param reference: string = ""
     param can_clear: bool = #true
@@ -94,23 +94,26 @@ export template AssetPickerPopover {
                 button id=asset-picker-clear part=clear class=studio-asset-picker-clear disabled="{!can_clear}" \
                     label="×" aria-label="Clear {label}" on-click="{on_clear}"
             }
-            scroll_view id=asset-picker-viewport part=viewport width="100%" height=168 focusable=#false \
-                flex-direction=column overscroll-behavior=contain {
-                if "{rows == null || len(rows) == 0}" id=asset-picker-is-empty {
-                    text "No matching assets" id=asset-picker-empty part=empty class=studio-asset-picker-empty
-                }
-                tree_view id=asset-picker-results part=results width="100%" model="{rows}" row-height=24 \
-                    overscan=1 indentation=0 selection-mode=single aria-label="Matching assets" \
-                    activate-on-click=#true on-activate="{on_pick}" {
-                    box display=none {
-                        box part=row class=studio-asset-picker-row {
-                            box part=fold width=0
-                            text part=label class=studio-asset-picker-label
-                        }
-                        box part=selected-row class=studio-asset-picker-row
+            tree_view id=asset-picker-results part=results width="100%" row-height=24 \
+                indentation=0 selection-mode=single aria-label="Matching assets" \
+                activate-on-click=#true on-activate="{on_pick}" {
+                scroll_view id=asset-picker-viewport part=viewport width="100%" height=168 focusable=#false \
+                    flex-direction=column overscroll-behavior=contain {
+                    if "{empty}" id=asset-picker-is-empty {
+                        text "No matching assets" id=asset-picker-empty part=empty class=studio-asset-picker-empty
                     }
+                    host_slot id=asset-picker-content part=content width="100%" flex-direction=column
                 }
             }
         }
+    }
+}
+
+export template AssetPickerRow {
+    state row_key ""
+    state label ""
+
+    box part=item class=studio-asset-picker-row {
+        text part=label class=studio-asset-picker-label value="{label}"
     }
 }

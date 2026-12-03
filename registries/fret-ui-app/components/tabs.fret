@@ -65,7 +65,7 @@ export template Tabs {
     param selected
     param label "Tabs"
     param indicator_duration 160
-    base_tabs id=tabs part=root class=app-tabs bind:value="{selected}" \
+    tabs id=tabs part=root class=app-tabs bind:value="{selected}" \
         indicator-duration="{indicator_duration}" when="{(len(items) ?? 0) > 0}" ...rest {
         box id=tabs-list part=strip class=app-tabs-list aria-label="{label}" {
             slot tabs id=slot-tabs {

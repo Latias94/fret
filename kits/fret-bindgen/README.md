@@ -16,7 +16,7 @@ assert!(generated.dependencies.is_empty());
 
 `generate` accepts an inline document or a blueprint from `fret_data::asset::load_blueprint`. `generate_with_provider` also loads imports and returns `Ok(None)` while a source is pending. For a build script, write `Generated::code` to `OUT_DIR` for `include!`, and map the sorted, unique `Generated::dependencies` back to files for `cargo:rerun-if-changed`. Dependencies include the root and all transitive source documents, not referenced images, shaders, or sounds; their logical URIs are independent of the CLI's on-disk roots.
 
-The compiler recognizes core tags by default. Set `Options::custom_tags` to the descriptors used by your runtime, such as `fret_base::CONTROL_TAGS` or `fret_widgets::WIDGET_TAGS` plus any table and grid tags.
+The compiler recognizes core tags by default. Set `Options::custom_tags` to the descriptors used by your runtime, such as `fret_base::CONTROL_TAGS` plus any table and grid tags.
 
 ## Generated API
 

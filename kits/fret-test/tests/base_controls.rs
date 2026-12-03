@@ -1,46 +1,45 @@
-#![cfg(feature = "base-controls")]
-
 use std::time::Duration;
 
-use fret_core::{InputEvent, NodeId, PointerButton, PointerId, semantics::SemanticsRole};
+use fret_base::{CONTROL_TAGS, ControlKind, PartId};
+use fret_core::{
+    InputEvent, NodeId, PointerButton, PointerId, input::PointerPhase, semantics::SemanticsRole,
+};
 use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_test::FretTester;
-use fret_widgets::{WIDGET_TAGS, WidgetKind};
 
-fn mount() -> FretTester {
-    let widgets: Vec<_> = WIDGET_TAGS
-        .iter()
-        .copied()
-        .filter(|spec| spec.tag != "drag_number")
-        .collect();
-    let tags: Vec<_> = fret_base::control_tags_with(&widgets).collect();
-    let mut ui = FretTester::mount_with_options(
-        parse_blueprint(
-            r#"
+const SOURCE: &str = r#"
             template Main {
                 scroll_view id=scroll width=180 height=64 flex-direction=column {
                     drag_number id=number default-value=10 step=2 width=160 height=32 flex-shrink=0 {
                         text_input id=editor part=input aria-label="Quantity" width=96 height=32
                         box id=handle part=handle width=48 height=32
                     }
-                    toggle id=widget aria-label="Enable" width=60 height=32 flex-shrink=0
+                    toggle id=toggle width=60 height=32 flex-shrink=0 {
+                        box part=trigger aria-label="Enable" width=60 height=32
+                    }
                     box width=160 height=128 flex-shrink=0
+                    host_slot id=external
                 }
             }
-            "#,
-        )
-        .unwrap(),
+            "#;
+
+fn mount_unpumped() -> FretTester {
+    FretTester::mount_with_options(
+        parse_blueprint(SOURCE).unwrap(),
         "Main",
         (180.0, 100.0),
-        &tags,
+        CONTROL_TAGS,
         DataStore::new(),
         MountOptions {
             track_changes: true,
             ..Default::default()
         },
     )
-    .unwrap();
-    ui.enable_base_controls().unwrap();
+    .unwrap()
+}
+
+fn mount() -> FretTester {
+    let mut ui = mount_unpumped();
     ui.pump(Duration::ZERO).unwrap();
     ui
 }
@@ -58,18 +57,19 @@ fn center(ui: &FretTester, key: &str) -> [f32; 2] {
 }
 
 #[test]
-fn only_base_attaches_to_its_drag_number_descriptor() {
+fn canonical_descriptors_attach_on_mount() {
     let ui = mount();
+    for (key, kind) in [
+        ("number", ControlKind::DragNumber),
+        ("toggle", ControlKind::Toggle),
+    ] {
+        let control = ui.base.control(node(&ui, key)).unwrap();
+        assert_eq!(ui.base.state(control).unwrap().spec().kind, kind);
+    }
     let editor = node(&ui, "editor");
-    assert_eq!(ui.widgets.kind(node(&ui, "number")), None);
-    assert_ne!(ui.widgets.kind(editor), Some(WidgetKind::DragNumber));
     assert_eq!(
         ui.tree.semantic_node(editor).unwrap().role,
         SemanticsRole::SpinButton
-    );
-    assert_eq!(
-        ui.widgets.kind(node(&ui, "widget")),
-        Some(WidgetKind::Toggle)
     );
 }
 
@@ -119,9 +119,68 @@ fn base_press_guard_preserves_ime_composition() {
 }
 
 #[test]
-fn removed_root_delivers_one_final_delta_to_the_caller_and_detaches_widgets() {
+fn drag_number_reports_pointer_lock_on_press_and_unlock_on_release() {
     let mut ui = mount();
-    let widget = node(&ui, "widget");
+    let point = center(&ui, "handle");
+    let mouse = PointerId::Mouse;
+    let primary = PointerButton::Primary;
+    for (phase, lock) in [
+        (PointerPhase::Down(primary), Some(true)),
+        (PointerPhase::Move([0.0, 0.0]), None),
+        (PointerPhase::Up(primary), Some(false)),
+        (PointerPhase::Move([0.0, 0.0]), None),
+    ] {
+        assert_eq!(ui.dispatch_raw(phase.at(mouse, point)).pointer_lock, lock);
+    }
+}
+
+#[test]
+fn replacing_a_part_before_the_first_pump_detaches_its_previous_owner() {
+    let mut ui = mount_unpumped();
+    let previous = node(&ui, "handle");
+    let owner = ui.base.part_owner(previous).unwrap();
+    let replacement = SOURCE.replace("id=handle", "id=replacement-handle");
+    ui.reload(parse_blueprint(&replacement).unwrap()).unwrap();
+
+    let handle = node(&ui, "replacement-handle");
+    assert_ne!(handle, previous);
+    assert!(ui.tree.kind(previous).is_none());
+    assert_eq!(ui.base.part_owner(previous), None);
+    assert_eq!(ui.base.part_owner(handle), Some(owner));
+    assert_eq!(
+        ui.base.state(owner.control).unwrap().part(PartId("handle")),
+        Some(handle)
+    );
+}
+
+#[test]
+fn removing_the_root_before_the_first_drain_reports_the_host_slot() {
+    for pump_first in [false, true] {
+        let mut ui = mount_unpumped();
+        let external = node(&ui, "external");
+        assert!(ui.mounted().unwrap().is_host_container(external));
+        let toggle = node(&ui, "toggle");
+        if pump_first {
+            ui.pump(Duration::ZERO).unwrap();
+        }
+        assert!(ui.tree.remove_subtree(ui.root()));
+        if pump_first {
+            ui.pump(Duration::ZERO).unwrap();
+        }
+
+        let delta = ui.take_delta().unwrap();
+        assert!(delta.removed.contains(&external));
+        assert!(delta.spawned.is_empty());
+        assert_eq!(ui.base.control(toggle), None);
+        assert_eq!(ui.take_delta().unwrap(), Default::default());
+    }
+}
+
+#[test]
+fn removed_root_delivers_one_final_delta_to_the_caller_and_detaches_controls() {
+    let mut ui = mount();
+    assert!(!ui.take_delta().unwrap().spawned.is_empty());
+    let toggle = node(&ui, "toggle");
     let mut expected: Vec<_> = ui.mounted().unwrap().live_nodes().collect();
     expected.sort_unstable();
     assert!(ui.tree.remove_subtree(ui.root()));
@@ -137,5 +196,39 @@ fn removed_root_delivers_one_final_delta_to_the_caller_and_detaches_widgets() {
         .unwrap();
     }
     assert_eq!(calls, 1);
-    assert_eq!(ui.widgets.kind(widget), None);
+    assert_eq!(ui.base.control(toggle), None);
+}
+
+#[test]
+fn reload_reconciles_controls_before_the_next_frame_and_preserves_mount_changes() {
+    let mut ui = mount();
+    let previous = node(&ui, "toggle");
+    let _ = ui.take_delta();
+    ui.reload(
+        parse_blueprint(
+            r#"
+            template Main {
+                scroll_view id=scroll {
+                    checkbox id=replacement default-value=#true {
+                        box id=check part=trigger aria-label="Enable"
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let replacement = node(&ui, "replacement");
+    let check = node(&ui, "check");
+    assert!(ui.base.control(previous).is_none());
+    assert!(ui.base.control(replacement).is_some());
+    assert_eq!(
+        ui.tree.semantic_node(check).unwrap().role,
+        SemanticsRole::CheckBox
+    );
+    let delta = ui.take_delta().unwrap();
+    assert!(delta.removed.contains(&previous));
+    assert!(delta.spawned.contains(&replacement));
+    assert_eq!(ui.take_delta().unwrap(), Default::default());
 }

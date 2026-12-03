@@ -20,11 +20,11 @@ export template "SplitPanel" {
 
     split_pane id=split-panel part=root class=studio-split-panel orientation="{orientation}" \
         bind:value="{ratio}" reset-ratio="{reset_ratio}" min-first="{min_first}" min-second="{min_second}" ...rest {
-        box id=first part=pane class=studio-split-pane {
+        box id=first part=first class=studio-split-pane {
             slot first id=slot-first
         }
-        box id=divider part=divider class="studio-split-divider {orientation}" aria-label="{label}"
-        box id=second part=pane class=studio-split-pane {
+        box id=divider part=handle class="studio-split-divider {orientation}" aria-label="{label}"
+        box id=second part=second class=studio-split-pane {
             slot second id=slot-second
         }
     }

@@ -113,7 +113,7 @@ template AppMenuItems {
 
     for item=item in="{items}" key=id id=menu-items {
         if "{len(item.items) > 0}" id=menu-submenu-item {
-            base_menu id=menu-submenu-entry part=entry disabled="{item.disabled == true}" {
+            menu id=menu-submenu-entry part=entry disabled="{item.disabled == true}" {
                 box id=menu-submenu part=trigger class=app-menu-option aria-label="{item.label}" {
                     use AppMenuCaption item="{item}" submenu=#true
                 }
@@ -142,7 +142,7 @@ export template Menu {
     param trigger_label "Open menu"
     param on_select #null
     param on_dismiss #null
-    base_menu id=menu part=root class=app-menu ...rest {
+    menu id=menu part=root class=app-menu ...rest {
         box id=menu-trigger part=trigger class="app-button app-button-text app-menu-trigger" variant=outline aria-label="{trigger_label}" {
             slot trigger id=slot-trigger {
                 text id=menu-trigger-label class=app-menu-label value="{trigger_label}" pointer-filter=ignore-tree

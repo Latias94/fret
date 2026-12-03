@@ -32,11 +32,17 @@ palettes under the same aliases in each `theme` block. The trusted root selects 
 from `$env.color-scheme`; the two control heights remain independent. See [the same-window
 fixture](coexistence.fret).
 
-Compile with `fret_widgets::WIDGET_TAGS` and mount with `MountOptions::track_changes` so the hosted
-surface or `UiSurfaceRuntime` attaches the authored `part` nodes to controllers. App's `Field`
+Compile with `fret_base::CONTROL_TAGS` and mount with `MountOptions::track_changes`. Attach the
+mount to `fret_base::BaseRuntime` and step it with `fret_base::UiSurfaceRuntime`. App's `Field`
 wires semantic links through scoped slots. `Input` and `NumberField` project their editors and
 affixes into an `InputGroup` frame, while sliders and numeric steppers write to their value
 bindings. Studio's `PropertyRow` takes a shared `label_width` and a scoped `control` slot.
+
+Attach the `TreeOutlinerRow` template as a `TreeViewSkin` and supply your tree model through
+`BaseRuntime::set_tree_view_rows`. Refresh the pooled row skin after input that changes row styles.
+Asset picker results use `AssetPickerRow` with the same protocol. `AssetPickerPopover` defaults
+to hiding its empty message. To show it, bind `empty` to whether the same result set passed to
+`set_tree_view_rows` is empty, and update both when the search results change.
 
 Route value edits through `DataStore`, handle application actions with the payload carried by
 `UiAction::Trigger`, and drain `UiCue` separately. Registry actions are namespaced. Feedback
@@ -50,7 +56,7 @@ delta from an explicit `MountedBlueprint::unmount` when it returns. Populate the
 tiles from your model and leave the preview row or tile slots empty when the kit supplies nodes.
 The [app](fret-ui-app/gallery.fret) and [studio](fret-ui-studio/gallery.fret) galleries demonstrate
 arguments and slots. Their sample host paths are initialized in the
-[registry harness](../kits/fret-grid/tests/registries.rs).
+[registry harness](../kits/fret-ui-assets/tests/registries.rs).
 
 Keep one panel per file and declare its host paths with `extern`. Generate the panel's Rust
 paths and actions in `build.rs` with `fret-bindgen`, then validate the project with
@@ -66,7 +72,7 @@ for repeatable font selection. The subset is distributed under the SIL Open Font
 CPU checks. Enable `registry-goldens` for the comparisons on a native `wgpu` adapter.
 
 ```bash
-cargo test --manifest-path kits/Cargo.toml -p fret-grid --test registries
+cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test registries
 cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries
 FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries goldens
 ```

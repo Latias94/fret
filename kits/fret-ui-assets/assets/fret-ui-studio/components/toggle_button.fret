@@ -17,11 +17,13 @@ export template "ToggleButton" {
     param action_arg #null
     param disabled: bool = #false
 
-    toggle id=toggle-button part=button class="studio-icon-button studio-toggle-button" aria-label="{label}" tooltip="{label}" \
-        bind:checked="{checked}" on-click="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
-        slot default id=slot-icon {
-            use "icons::Icon" path="{icon}" part=icon pointer-filter=ignore-tree \
-                color="{disabled ? $text.disabled : $self.checked == true ? $accent.primary : $text.secondary}"
+    toggle id=toggle-button-control part=button bind:value="{checked}" disabled="{disabled}" ...rest {
+        button id=toggle-button part=trigger class="studio-icon-button studio-toggle-button" aria-label="{label}" tooltip="{label}" \
+            on-click="{on_click}" arg="{action_arg}" {
+            slot default id=slot-icon {
+                use "icons::Icon" path="{icon}" part=icon pointer-filter=ignore-tree \
+                    color="{disabled ? $text.disabled : checked == true ? $accent.primary : $text.secondary}"
+            }
         }
     }
 }

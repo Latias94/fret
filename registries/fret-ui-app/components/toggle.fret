@@ -18,7 +18,7 @@ export template Toggle {
     param disabled #false
     param on_change #null
 
-    base_toggle id=toggle part=root bind:value="{checked}" on-change="{on_change}" disabled="{disabled}" ...rest {
+    toggle id=toggle part=root bind:value="{checked}" on-change="{on_change}" disabled="{disabled}" ...rest {
         box id=toggle-trigger part=trigger class="app-button app-button-text app-toggle" variant=outline size="{size}" aria-label="{label}" {
             text id=toggle-label part=label class="app-button-text app-toggle-caption" variant=outline size="{size}" value="{label}"
         }

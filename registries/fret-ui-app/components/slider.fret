@@ -50,7 +50,7 @@ export template Slider {
     param collision "none"
     param min_steps_between_values 0
     use Field id=slider-field label="{label}" {
-        base_slider id=slider part=control class=app-slider class:vertical="{orientation == 'vertical'}" labelled-by="{label_ref}" \
+        slider id=slider part=control class=app-slider class:vertical="{orientation == 'vertical'}" labelled-by="{label_ref}" \
             bind:value="{value}" min="{min}" max="{max}" step="{step}" orientation="{orientation}" \
             collision="{collision}" min-steps-between-values="{min_steps_between_values}" ...rest {
             box id=slider-track part=track class=app-slider-track class:vertical="{orientation == 'vertical'}" {

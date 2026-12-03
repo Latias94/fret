@@ -49,17 +49,18 @@ layer "components" {
     style ".app-checkbox-glyph:disabled" { color $text.disabled; }
 }
 
-// The effective checked binding also drives the mark when a caller forwards bind:checked.
 export template Checkbox {
     param checked
     param label "Show grid"
     param aria-invalid #false
-    toggle id=checkbox part=control class=app-checkbox role=checkbox labelled-by="#checkbox-label" aria-invalid="{aria-invalid}" bind:checked="{checked}" ...rest {
-        box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{$self.checked != false}" class:invalid="{aria-invalid}" {
-            if "{$self.checked != false}" id=checkbox-mark-visible {
-                icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{$self.checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
+    checkbox id=checkbox-control part=control bind:value="{checked}" ...rest {
+        box id=checkbox part=trigger class=app-checkbox labelled-by="#checkbox-label" aria-invalid="{aria-invalid}" {
+            box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{checked != false}" class:invalid="{aria-invalid}" {
+                if "{checked != false}" id=checkbox-mark-visible {
+                    icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
+                }
             }
+            text id=checkbox-label part=caption class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
         }
-        text id=checkbox-label part=caption class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
     }
 }

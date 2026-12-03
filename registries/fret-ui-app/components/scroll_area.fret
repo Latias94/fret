@@ -38,7 +38,7 @@ export template ScrollArea {
             slot default id=content
         }
         box id=scroll-area-track part=track class=app-scroll-area-track aria-label="{label}" {
-            box id=scroll-area-thumb part=thumb class=app-scroll-area-thumb
+            box id=scroll-area-thumb part=thumb class=app-scroll-area-thumb aria-label="{label}"
         }
     }
 }

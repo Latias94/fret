@@ -21,7 +21,6 @@ use fret_render::{
 };
 use fret_table::DATA_TABLE_TAG;
 use fret_ui_assets::{AssetBundleManifest, AssetKind, BuiltinAssetProvider, PackageManifest};
-use fret_widgets::WIDGET_TAGS;
 
 #[path = "../build/classification.rs"]
 mod classification;
@@ -34,8 +33,17 @@ mod app_live;
 const ICONS: &str = "@fret-ui/icons/index.fret";
 
 fn tags() -> Vec<CustomTagSpec> {
-    fret_base::control_tags_with(WIDGET_TAGS)
-        .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
+    fret_base::CONTROL_TAGS
+        .iter()
+        .copied()
+        .chain([
+            DATA_TABLE_TAG,
+            DATA_GRID_TAG,
+            fret_inspector::InspectorParts::TAG_SPEC,
+            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+            fret_inspector::asset::ASSET_PICKER_TAG,
+        ])
+        .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
         .collect()
 }
 
@@ -628,7 +636,6 @@ fn embedded_app_controls_mount_and_update_live() {
         },
     )
     .unwrap();
-    ui.enable_base_controls().unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let node = |ui: &FretTester, key| ui.tree.find_by_key(ui.root(), key).unwrap();
     let path = |ui: &FretTester, name| {

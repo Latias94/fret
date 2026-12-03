@@ -15,17 +15,18 @@ let gallery = load_blueprint(&mut assets, &uri)?;
 let manifest_json = assets.manifest().to_json()?;
 ```
 
-Import a matching theme alongside the App or Studio catalog. The App catalog uses
-`fret-base` controllers alongside Widgets and the table and grid kits.
+Import a matching theme alongside the App or Studio catalog. Both catalogs use
+`fret-base` controls alongside the table and grid kits.
 
 ```rust
-let tags: Vec<_> = fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
+let tags: Vec<_> = fret_base::CONTROL_TAGS.iter().copied()
     .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
     .collect();
 ```
 
 Pass `&tags` to blueprint compilation and attach `fret_base::BaseRuntime` to the
-change-tracked mount to drive App controls.
+change-tracked mount to drive the controls. Add the inspector and DevTools descriptors
+when loading their Studio skins.
 To substitute assets, use a `CompositeAssetProvider` with a memory or filesystem provider
 first and `BuiltinAssetProvider` as the fallback. Register the same package root in the
 overlay when replacing files in an embedded package.

@@ -9,16 +9,15 @@ use fret_core::{
     observe::SnapshotMode,
     semantics::{SemanticsFlags, SemanticsRole},
 };
-use fret_data::{
-    DataStore, FieldKind, PathPrivacy, UiReflect, UiSchema, UiValue, fret_schema,
-    patch::EnvironmentScope,
+use fret_data::{DataStore, FieldKind, PathPrivacy, UiReflect, UiSchema, UiValue, fret_schema};
+use fret_inspector::{
+    DocumentId, InspectorController, InspectorParts, InspectorTargets, TargetId, TargetRef,
 };
 use fret_render::{
     Affine2d, BackgroundClip, BorderWidths, Color, DrawCmd, GlyphRunSource, PixelSnap,
     PositionedGlyph, QuadPaint, Rect,
 };
 use fret_test::{Finder, FretTester, check_a11y_invariants};
-use fret_widgets::{BuiltInspector, InspectTarget, TargetId};
 use swash::{
     FontRef,
     scale::ScaleContext,
@@ -1092,7 +1091,7 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "studio",
         "light",
         r#"
-        use TreeOutliner width=240 rows="{gallery.outliner}" selection="{gallery.outliner_selection}" expanded="{gallery.outliner_expanded}"
+        use TreeOutliner width=240 selection="{gallery.outliner_selection}"
         use Breadcrumb items="{breadcrumbs}"
     "#,
         store,
@@ -1100,11 +1099,9 @@ fn visual_qa_rtl_presentation_and_mirroring() {
     studio
         .tree
         .set_root_language(Direction::Rtl, Some("ar".into()));
+    super::attach_outliner(&mut studio, "TreeOutlinerRow");
     settle(&mut studio);
-    let row = studio
-        .widgets
-        .tree_row(keyed(&studio, "outline"), "camera")
-        .unwrap();
+    let row = super::outliner(&studio).row_node("camera").unwrap();
     assert!(
         studio
             .tree
@@ -1188,7 +1185,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "app",
             "select-options",
             "select-option-label",
-            LayerKind::Menu,
+            LayerKind::Popover,
             r#"
             box width=220 { use Select label="Profiles" items="{options}" value="{chosen}" max_popup_height=112; }
         "#,
@@ -1689,13 +1686,13 @@ impl UiReflect for InspectorScene {
     }
 }
 
-impl InspectTarget for InspectorScene {
-    fn resolve(&self, id: TargetId) -> Option<&dyn UiReflect> {
-        (id == TargetId(1)).then_some(self)
+impl InspectorTargets for InspectorScene {
+    fn resolve(&self, target: TargetRef) -> Option<&dyn UiReflect> {
+        (target.document == DocumentId(1) && target.target == TargetId(1)).then_some(self)
     }
 
-    fn resolve_mut(&mut self, id: TargetId) -> Option<&mut dyn UiReflect> {
-        (id == TargetId(1)).then_some(self)
+    fn resolve_mut(&mut self, target: TargetRef) -> Option<&mut dyn UiReflect> {
+        (target.document == DocumentId(1) && target.target == TargetId(1)).then_some(self)
     }
 }
 
@@ -1709,96 +1706,97 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             "fixture.fret",
             format!(
                 r#"
-                import "@fret-ui/studio/index.fret"
+                import "@fret-ui/studio/components/workbench_inspector.fret"
                 import "@fret-ui/studio/themes/{theme}.fret"
                 template Fixture {{
                     box width="100%" height="100%" padding=20 align-items=start bg=$surface.base {{
-                        box id=inspector-host width=368 flex-direction=column
+                        box width=368 height=344 flex-direction=column {{
+                            use PropertyInspector
+                        }}
                     }}
                 }}
                 "#
             ),
         );
-        let skin = pack.load("fixture.fret");
-        let mut ui =
-            configure(FretTester::mount(skin.clone(), "Fixture", logical_size(), &tags()).unwrap());
-        let root = ui.root();
-        let host = ui.tree.find_by_key(root, "inspector-host").unwrap();
-        let inspector = BuiltInspector::from_targets_with_environment(
-            &mut ui.tree,
-            &mut ui.store,
-            &mut ui.widgets,
-            &InspectorScene,
-            &[TargetId(1)],
-            skin,
-            EnvironmentScope::Shared(root),
-        )
+        let mut ui = configure(
+            FretTester::mount(
+                pack.load("fixture.fret"),
+                "Fixture",
+                logical_size(),
+                &tags(),
+            )
+            .unwrap(),
+        );
+        let inspector = keyed(&ui, "property-inspector");
+        let mut controller = InspectorController::default();
+        controller.set_selection(DocumentId(1), [TargetId(1)]);
+        controller.refresh(&InspectorScene);
+        ui.with_mount(|tree, store, _, mount| {
+            InspectorParts::attach(tree, store, mount, inspector)
+                .unwrap()
+                .publish(&mut controller, tree, store, mount)
+                .unwrap();
+        })
         .unwrap();
-        ui.tree.append_child(host, inspector.root).unwrap();
         settle(&mut ui);
-        let panel = visual(&ui, inspector.root);
+        let panel = visual(&ui, inspector);
         assert_eq!(panel.width, 368.0, "{theme}");
 
-        let mut value_nodes = Vec::new();
-        for (field, expected) in [
-            ("name", &["Sector 0001"][..]),
-            ("position", &["-1.25", "0.20", "2.75"]),
-            ("size", &["1.40"]),
-            ("tint", &["0.18", "0.37", "0.69", "1.00"]),
-        ] {
-            let editors = inspector.editor_nodes(inspector.field_path(field).unwrap());
-            assert_eq!(editors.len(), expected.len(), "{theme}/{field}");
-            for (&editor, &value) in editors.iter().zip(expected) {
-                assert_eq!(
-                    ui.tree.kind(editor),
-                    Some(&NodeKind::Text(value.into())),
-                    "{theme}/{field}"
-                );
-                assert!(ui.tree.style(editor).unwrap().clips_children());
-            }
-            value_nodes.extend_from_slice(editors);
-        }
-
-        let size = inspector.editor_node("size", None).unwrap();
-        let frame = ui.tree.parent(size).unwrap();
-        let fill = visual(&ui, ui.tree.find_by_key(frame, "fill").unwrap());
-        let frame = ui.tree.box_model(frame).unwrap().padding;
-        let expected_width = frame.width * (1.4 - 0.25) / (2.0 - 0.25);
-        assert!(
-            (fill.width - expected_width).abs() <= 1.0,
-            "{theme}: size fill {fill:?}, expected width {expected_width}"
+        let editor = keyed(&ui, "property-text");
+        assert_eq!(
+            ui.tree.kind(editor),
+            Some(&NodeKind::Text("Sector 0001".into()))
         );
-        assert!(quad(&ui, fill).0.a > 0.0, "{theme}: size fill is invisible");
-        let visible = inspector.editor_node("visible", None).unwrap();
+        let value_nodes = Finder::Role(SemanticsRole::SpinButton).find(&ui.snapshot());
+        assert_eq!(value_nodes.len(), 4);
+        for value in ["-1.25", "0.20", "2.75", "1.40"] {
+            assert!(
+                value_nodes
+                    .iter()
+                    .any(|&node| ui.tree.kind(node) == Some(&NodeKind::Text(value.into()))),
+                "{theme}: missing numeric value {value}"
+            );
+        }
+        let visible = Finder::Label("Visible")
+            .and(Finder::Role(SemanticsRole::CheckBox))
+            .find(&ui.snapshot())[0];
         assert!(
             ui.tree
                 .semantic_flags(visible)
                 .contains(SemanticsFlags::CHECKED)
         );
-        let check = ui.tree.find_by_key(visible, "check").unwrap();
-        assert!(matches!(ui.tree.kind(check), Some(NodeKind::Icon(_))));
+        #[cfg(feature = "registry-goldens")]
+        let check = ui.tree.children(visible)[0];
 
         #[cfg(feature = "registry-goldens")]
         let painted = pixels::capture(&mut gpu, &ui);
         let mut cells = Vec::new();
-        let mut pending = vec![inspector.root];
+        let mut pending = vec![inspector];
         while let Some(node) = pending.pop() {
             pending.extend(ui.tree.children(node).iter().copied());
             let Some(NodeKind::Text(value)) = ui.tree.kind(node) else {
                 continue;
             };
-            if value.is_empty() {
+            if value.is_empty()
+                || ui
+                    .tree
+                    .semantic_flags(node)
+                    .contains(SemanticsFlags::HIDDEN)
+            {
                 continue;
             }
             let mut cell = content(&ui, node);
-            if ui.tree.key(node) == Some("property-label") {
-                // Cap trimming measures the line to the baseline. The label column
+            if !ui.tree.style(node).unwrap().clips_children() {
+                // Cap trimming measures the line to the baseline. The containing row
                 // supplies the vertical space for overshoot and descenders.
                 let column = content(&ui, ui.tree.parent(node).unwrap());
                 cell.y = column.y;
                 cell.height = column.height;
             }
-            assert!(contains_ink(panel, cell), "{theme}/{value}: cell {cell:?}");
+            assert!(
+                contains_ink(panel, cell),
+                "{theme}/{value}: cell {cell:?} outside inspector {panel:?}"
+            );
             let marker = Color::from_srgb8((cells.len() + 1).try_into().unwrap(), 71, 237, 255);
             cells.push((node, value.clone(), cell, marker));
         }
@@ -1870,12 +1868,6 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             for ((_, value, _, _), ratio) in cells.iter().zip(ratios) {
                 assert!(ratio >= 4.5, "{theme}/{value}: ink at {ratio:.2}:1");
             }
-            let unfilled = (fill.x + fill.width + frame.x + frame.width) * 0.5;
-            assert_ne!(
-                pixels::at(&blank, center(fill)),
-                pixels::at(&blank, [unfilled, center(fill)[1]]),
-                "{theme}: bounded size bar has no painted fill"
-            );
         }
     }
 }
@@ -2296,7 +2288,10 @@ mod pixels {
     }
 
     pub(super) fn assert_color_picker(ui: &FretTester, image: &Capture) {
-        use fret_widgets::color::Hsv;
+        use fret_inspector::color::{ColorPicker, ColorPlane};
+
+        let mut picker = ColorPicker::new(Color::from_linear(1.0, 0.0, 0.0, 1.0)).unwrap();
+        picker.set_plane(ColorPlane::Sv);
 
         let plane = super::bounds(ui, "color-picker-sv-material");
         let hue = super::bounds(ui, "color-picker-hue-material");
@@ -2304,15 +2299,13 @@ mod pixels {
         let point = physical_center(super::center(plane));
         let saturation = (point[0] - plane.x) / plane.width;
         let value = 1.0 - (point[1] - plane.y) / plane.height;
-        assert_color(
-            at(image, point),
-            srgb(Hsv::new(0.0, saturation, value).to_color(1.0)),
-        );
+        picker
+            .set_coordinates([0.0, saturation.into(), value.into()])
+            .unwrap();
+        assert_color(at(image, point), srgb(picker.linear()));
         let point = physical_center([hue.x + hue.width / 12.0, super::center(hue)[1]]);
         let degrees = (point[0] - hue.x) / hue.width * 360.0;
-        assert_color(
-            at(image, point),
-            srgb(Hsv::new(degrees, 1.0, 1.0).to_color(1.0)),
-        );
+        picker.set_coordinates([degrees.into(), 1.0, 1.0]).unwrap();
+        assert_color(at(image, point), srgb(picker.linear()));
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Deterministic input, semantics, output, and frame budgets for testing retained Fret UIs.
 //!
 //! GPU captures are opt-in through the `golden` feature.
@@ -8,12 +10,14 @@ use std::{
     time::Duration,
 };
 
+use fret_base::{BaseRuntime, UiSurfaceRuntime};
 use fret_core::{
-    InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree,
     input::{PointerPhase, UiCue},
     layout::{LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
     paint::{PaintCache, extract_draw_list_unobserved},
+    semantics::{SemanticActionRequest, SemanticsActions},
     text::{Blob, GlyphFont, TextLayoutCache},
 };
 use fret_data::{
@@ -25,8 +29,6 @@ use fret_data::{
     },
 };
 use fret_render::DrawList;
-#[cfg(feature = "widgets")]
-use fret_widgets::primitives::Widgets;
 use thiserror::Error;
 
 #[cfg(feature = "golden")]
@@ -101,10 +103,7 @@ impl UiObserver for Observer {
 pub struct FretTester {
     pub tree: UiTree,
     pub store: DataStore,
-    #[cfg(feature = "widgets")]
-    pub widgets: Widgets,
-    #[cfg(feature = "base-controls")]
-    base: Option<(fret_base::BaseRuntime, u64)>,
+    pub base: BaseRuntime,
     root: NodeId,
     viewport: ViewportMetrics,
     scale_factor: f32,
@@ -118,6 +117,7 @@ pub struct FretTester {
     list: DrawList,
     observed: Arc<Mutex<CoreFrameStats>>,
     mounted: Option<MountedBlueprint>,
+    mount_delta: Option<MountDelta>,
     output: Output,
     force_extract: bool,
     framed_store_revision: u64,
@@ -152,10 +152,7 @@ impl FretTester {
         Self {
             tree,
             store,
-            #[cfg(feature = "widgets")]
-            widgets: Widgets::default(),
-            #[cfg(feature = "base-controls")]
-            base: None,
+            base: BaseRuntime::default(),
             root,
             viewport,
             scale_factor: 1.0,
@@ -169,6 +166,7 @@ impl FretTester {
             list: DrawList::new(),
             observed,
             mounted: None,
+            mount_delta: None,
             output: Output::default(),
             force_extract: true,
             framed_store_revision,
@@ -184,7 +182,7 @@ impl FretTester {
         Self::mount_with_store(blueprint, template, size, tags, DataStore::new())
     }
 
-    /// Mounts with preconfigured host paths, asset handles, and locale metadata without tracking deltas.
+    /// Mounts with preconfigured host paths, asset handles, and locale metadata.
     pub fn mount_with_store(
         blueprint: UiBlueprint,
         template: &str,
@@ -202,7 +200,7 @@ impl FretTester {
         )
     }
 
-    /// Mounts with explicit options. Set `track_changes` to use deltas in [`Self::sync_mount`].
+    /// Mounts with explicit options and enables change tracking for control attachment.
     pub fn mount_with_options(
         blueprint: UiBlueprint,
         template: &str,
@@ -217,18 +215,29 @@ impl FretTester {
             options.environment =
                 EnvironmentScope::Initial(SurfaceEnvironment::new(viewport, 1.0, 1.0));
         }
-        let mounted = blueprint
+        let track_changes = options.track_changes;
+        options.track_changes = true;
+        let mut mounted = blueprint
             .compile(tags)?
             .mount(&mut tree, &mut store, template, options)?;
         let mut tester = Self::from_parts(tree, store, mounted.root(), viewport);
+        tester
+            .base
+            .attach(&mut tester.tree, &mut tester.store, &mut mounted)?;
+        // Base has seen the initial nodes. Start tracking their subsequent changes separately.
+        let initial_delta = mounted.take_delta(&mut tester.store);
         tester.mounted = Some(mounted);
+        tester.mount_delta = track_changes.then_some(initial_delta);
         Ok(tester)
     }
 
+    /// Patches the mount in place and reconciles Base before returning.
     pub fn reload(&mut self, blueprint: UiBlueprint) -> Result<(), TestError> {
         let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
         patch_blueprint(&mut self.tree, &mut self.store, mounted, blueprint)?;
         self.root = mounted.root();
+        let (mut runtime, mounted, pending) = self.surface_runtime();
+        Self::flush_runtime(&mut runtime, mounted, pending, None)?;
         Ok(())
     }
 
@@ -243,46 +252,67 @@ impl FretTester {
         self.mounted.as_ref()
     }
 
-    /// Attaches Base controls to a mount created with change tracking and the Base descriptors.
-    #[cfg(feature = "base-controls")]
-    pub fn enable_base_controls(&mut self) -> Result<(), TestError> {
-        if self.base.is_none() {
-            let mount = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
-            let mut base = fret_base::BaseRuntime::default();
-            base.attach(&mut self.tree, &mut self.store, mount)?;
-            self.base = Some((base, 0));
-        }
-        Ok(())
+    /// Configures the mounted surface and its controllers together.
+    pub fn with_mount<R>(
+        &mut self,
+        configure: impl FnOnce(
+            &mut UiTree,
+            &mut DataStore,
+            &mut BaseRuntime,
+            &mut MountedBlueprint,
+        ) -> R,
+    ) -> Result<R, TestError> {
+        let mount = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
+        Ok(configure(
+            &mut self.tree,
+            &mut self.store,
+            &mut self.base,
+            mount,
+        ))
     }
 
     /// Delivers a host receipt for a Base write. Returns false for actions without a pending receipt.
-    #[cfg(feature = "base-controls")]
     pub fn acknowledge_base_write(
         &mut self,
         action: &UiAction,
         outcome: fret_base::WriteOutcome,
     ) -> bool {
-        let Some((base, _)) = &mut self.base else {
-            return false;
-        };
-        base.edit_key_for_action(action).is_some_and(|key| {
-            base.acknowledge_write(&mut self.tree, &mut self.store, key, outcome)
+        self.base.edit_key_for_action(action).is_some_and(|key| {
+            self.base
+                .acknowledge_write(&mut self.tree, &mut self.store, key, outcome)
         })
     }
-    /// Drains the mount's delta, which is empty unless change tracking was enabled.
+
+    /// Reconciles Base and returns the pending authored mount changes.
     pub fn take_delta(&mut self) -> Option<MountDelta> {
-        self.mounted
-            .as_ref()
-            .map(|mount| mount.take_delta(&mut self.store))
+        let mount = self.mounted.as_mut()?;
+        let delta = if [mount.root(), mount.presenting_surface()]
+            .into_iter()
+            .any(|node| node != NodeId::default() && self.tree.kind(node).is_none())
+        {
+            mount.unmount(&mut self.tree, &mut self.store)
+        } else {
+            mount.take_delta(&mut self.store)
+        };
+        self.base
+            .reconcile(&mut self.tree, &mut self.store, mount, &delta);
+        Some(
+            self.mount_delta
+                .as_mut()
+                .map_or_else(MountDelta::default, |pending| {
+                    merge_mount_delta(pending, &delta);
+                    std::mem::take(pending)
+                }),
+        )
     }
 
-    /// Passes current mount changes to an external widget without exposing the harness internals.
+    /// Passes current mount changes to an external controller without exposing the harness internals.
     pub fn sync_mount<R>(
         &mut self,
         sync: impl FnOnce(&mut UiTree, &DataStore, &MountedBlueprint, MountDelta) -> R,
     ) -> Result<R, TestError> {
-        let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
-        let delta = mounted.take_delta(&mut self.store);
+        let delta = self.take_delta().ok_or(TestError::Unmounted)?;
+        let mounted = self.mounted.as_ref().ok_or(TestError::Unmounted)?;
         Ok(sync(&mut self.tree, &self.store, mounted, delta))
     }
     pub fn ime_query(&mut self) -> Option<fret_core::ImeQuery> {
@@ -453,40 +483,45 @@ impl FretTester {
     /// Dispatches through the normal input pipeline without routing or draining actions or cues.
     /// A later [`Self::take_output`] or [`Self::pump`] collects anything not drained by the caller.
     pub fn dispatch_raw(&mut self, event: InputEvent) -> InputResponse {
-        #[cfg(feature = "base-controls")]
-        if let Some((base, _)) = &mut self.base {
-            let before = base.capture_input(&self.tree, &event);
-            let options = Default::default();
-            if let Some(response) = base.pre_dispatch(
-                &mut self.tree,
-                &mut self.store,
-                self.root,
-                &event,
-                options,
-                before,
-            ) {
-                return response;
-            }
-            let mut response =
-                self.widgets
-                    .dispatch(&mut self.tree, self.root, event.clone(), options);
-            base.route_input(
-                &mut self.tree,
-                &mut self.store,
-                self.root,
-                &event,
-                before,
-                &mut response,
-            );
-            return response;
+        let mut response = self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.root,
+            event,
+            Default::default(),
+        );
+        let attempts = self.tree.take_matching_dismiss_attempts(|attempt| {
+            self.base
+                .part_owner(attempt.root)
+                .is_some_and(|owner| self.base.collection(owner.control).is_some())
+        });
+        for attempt in attempts {
+            response.consumed |=
+                self.base
+                    .resolve_collection_dismissal(&mut self.tree, &self.store, attempt, true);
         }
-        #[cfg(feature = "widgets")]
-        let response = self
-            .widgets
-            .dispatch(&mut self.tree, self.root, event, Default::default());
-        #[cfg(not(feature = "widgets"))]
-        let response = self.tree.dispatch(self.root, event, Default::default());
+        response.pointer_lock = self
+            .tree
+            .take_pointer_lock_request()
+            .or(response.pointer_lock);
         response
+    }
+
+    /// Routes a controller-owned accessibility request and collects the resulting output.
+    pub fn run_semantic_action(&mut self, request: SemanticActionRequest) -> bool {
+        // Like input dispatch, activation delivers the authored click and the control behavior.
+        let clicked = request.action == SemanticsActions::ACTIVATE
+            && request.semantics_id == self.tree.semantics_id(request.target)
+            && self.tree.activate_semantic(self.root, request.target);
+        let controlled = self.base.dispatch_semantic(
+            &mut self.tree,
+            &mut self.store,
+            self.root,
+            SeatId::PRIMARY,
+            request,
+        );
+        self.collect_output();
+        clicked || controlled.is_some()
     }
 
     /// Moves the mouse to the center of a matched node, without pressing a button.
@@ -634,65 +669,15 @@ impl FretTester {
         )
         .for_surface(self.surface());
         input.force_extract = self.force_extract;
-        let frame = SurfaceFrame {
-            tree: &mut self.tree,
-            store: &mut self.store,
-            text: &mut self.text,
-            paint_cache: &mut self.paint_cache,
-            draw_list: &mut self.list,
-        };
-        #[cfg(feature = "widgets")]
-        let result = {
-            #[cfg_attr(not(feature = "base-controls"), allow(unused_mut))]
-            let mut runtime = fret_widgets::UiSurfaceRuntime {
-                frame,
-                widgets: &mut self.widgets,
-            };
-            #[cfg(feature = "base-controls")]
-            if let (Some((base, frame_number)), Some(mount)) = (&mut self.base, &mut self.mounted) {
-                *frame_number += 1;
-                base.advance(runtime.frame.tree, runtime.frame.store, *frame_number, dt);
-                let mut receive = receive;
-                base.flush_with_mount_deltas(
-                    runtime.frame.tree,
-                    runtime.frame.store,
-                    mount,
-                    |tree, store, mount, delta| {
-                        runtime.widgets.sync_mount(tree, store, mount, delta);
-                        if let Some(receive) = &mut receive {
-                            receive(tree, store, mount, delta);
-                        }
-                    },
-                )?;
-                let _ = base.take_delta();
-                runtime.flush([mount])?;
-                runtime.finish(input, |input, tree, text| {
-                    input.layout(tree, text);
-                    base.sync_layout(tree);
-                    input.layout(tree, text);
-                    None
-                })
-            } else {
-                finish_widget_frame(runtime, input, self.mounted.as_mut(), receive)?
-            }
-            #[cfg(not(feature = "base-controls"))]
-            finish_widget_frame(runtime, input, self.mounted.as_mut(), receive)?
-        };
-        #[cfg(not(feature = "widgets"))]
-        let result = {
-            let mut frame = frame;
-            frame.flush(self.mounted.iter_mut())?;
-            if let Some(receive) = receive
-                && let Some(mount) = &self.mounted
-            {
-                let delta = mount.take_delta(frame.store);
-                receive(frame.tree, frame.store, mount, &delta);
-            }
-            frame.finish(input, |input, tree, text| {
-                input.layout(tree, text);
-                None
-            })
-        };
+        let (mut runtime, mounted, pending) = self.surface_runtime();
+        input.publish_metrics(runtime.frame.tree, runtime.frame.store);
+        runtime.advance(dt);
+        Self::flush_runtime(&mut runtime, mounted, pending, receive)?;
+        let result = runtime.finish(input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        });
+        let _ = self.base.take_delta();
         self.force_extract = false;
         self.framed_store_revision = self.store.value_revision();
         if let Some(sample) = &mut self.reshape_sample {
@@ -711,6 +696,52 @@ impl FretTester {
             repainted: result.repainted,
             motion_busy: result.motion_busy,
         })
+    }
+
+    fn surface_runtime(
+        &mut self,
+    ) -> (
+        UiSurfaceRuntime<'_>,
+        &mut Option<MountedBlueprint>,
+        &mut Option<MountDelta>,
+    ) {
+        let frame = SurfaceFrame {
+            tree: &mut self.tree,
+            store: &mut self.store,
+            text: &mut self.text,
+            paint_cache: &mut self.paint_cache,
+            draw_list: &mut self.list,
+        };
+        (
+            UiSurfaceRuntime::new(frame, &mut self.base),
+            &mut self.mounted,
+            &mut self.mount_delta,
+        )
+    }
+
+    fn flush_runtime(
+        runtime: &mut UiSurfaceRuntime<'_>,
+        mounted: &mut Option<MountedBlueprint>,
+        pending: &mut Option<MountDelta>,
+        receive: Option<&mut MountReceiver<'_>>,
+    ) -> Result<(), BlueprintError> {
+        let Some(pending) = pending else {
+            return runtime.flush(mounted.iter_mut());
+        };
+        runtime.flush_with_mount_deltas(mounted.iter_mut(), |_, _, _, delta| {
+            merge_mount_delta(pending, delta);
+        })?;
+        if let (Some(receive), Some(mount)) = (receive, mounted.as_ref())
+            && *pending != MountDelta::default()
+        {
+            receive(
+                runtime.frame.tree,
+                runtime.frame.store,
+                mount,
+                &std::mem::take(pending),
+            );
+        }
+        Ok(())
     }
 
     /// Advances at 60 Hz for up to ten seconds of virtual time.
@@ -748,22 +779,30 @@ impl FretTester {
     }
 }
 
-#[cfg(feature = "widgets")]
-fn finish_widget_frame(
-    mut runtime: fret_widgets::UiSurfaceRuntime<'_>,
-    input: SurfaceFrameInput,
-    mount: Option<&mut MountedBlueprint>,
-    receive: Option<&mut MountReceiver<'_>>,
-) -> Result<fret_data::frame::SurfaceFrameResult, BlueprintError> {
-    if let Some(receive) = receive {
-        runtime.flush_with_mount_deltas(mount, receive)?;
-    } else {
-        runtime.flush(mount)?;
+// Base drains the underlying mount tracker. Preserve removals for external
+// controllers, which can acquire a host container before draining its spawn.
+fn merge_mount_delta(pending: &mut MountDelta, delta: &MountDelta) {
+    pending.removed.extend(&delta.removed);
+    for (nodes, incoming) in [
+        (&mut pending.spawned, &delta.spawned),
+        (&mut pending.props_changed, &delta.props_changed),
+        (&mut pending.sessions_reset, &delta.sessions_reset),
+        (&mut pending.parts_changed, &delta.parts_changed),
+        (&mut pending.reordered, &delta.reordered),
+    ] {
+        nodes.retain(|node| delta.removed.binary_search(node).is_err());
+        nodes.extend(incoming);
+        nodes.sort_unstable();
+        nodes.dedup();
     }
-    Ok(runtime.finish(input, |input, tree, text| {
-        input.layout(tree, text);
-        None
-    }))
+    pending.removed.sort_unstable();
+    pending.removed.dedup();
+    pending
+        .props_changed
+        .retain(|node| pending.spawned.binary_search(node).is_err());
+    pending
+        .parts_changed
+        .retain(|node| pending.spawned.binary_search(node).is_err());
 }
 
 fn bundled_text_cache() -> TextLayoutCache {

@@ -25,7 +25,6 @@ fret-grid.workspace = true
 fret-inspector.workspace = true
 fret-table.workspace = true
 fret-ui-assets.workspace = true
-fret-widgets.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror.workspace = true

@@ -15,10 +15,12 @@ style ".studio-outliner-row" {
     border-left-width 2
 }
 style ".studio-outliner-row:rtl" { border-left-width 0; border-right-width 2; }
-style ".studio-outliner-row.hovered" { bg $surface.hover; }
-style ".studio-outliner-row.selected" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-outliner-row.selected.hovered" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-style ".studio-outliner-focus-ring" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-outliner-row:hover" { bg $surface.hover; }
+style ".studio-outliner-row:selected" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-outliner-row:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
+style ".studio-outliner-row:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-outliner-toggle" { width "100%"; height "100%"; align-items center; justify-content center; }
+style ".studio-outliner-toggle:open" { rotation 1.570796; }
 style ".studio-outliner-fold" { width $density.row; height $density.row; flex-shrink 0; align-items center; justify-content center; }
 style ".studio-outliner-label" {
     width 0
@@ -33,12 +35,27 @@ style ".studio-outliner-label" {
     max-lines 1
     text-overflow ellipsis
 }
+style ".studio-outliner-rename" {
+    position absolute
+    inset-start "{$space.sm + $density.row + $space.sm}"
+    inset-end $space.lg
+    inset-top $space.xs
+    inset-bottom $space.xs
+    padding-x $space.xs
+    bg $surface.input
+    color $text.primary
+    border-width 1
+    border-color $border.focus
+    radius $radius.xs
+    font-family $font.ui
+    font-size $font.size-md
+    text-box-trim "cap-alphabetic"
+    vertical-align center
+}
 
 export template "TreeOutliner" {
     param label "Outliner"
-    param rows #null
     param selection
-    param expanded
     param selection_mode "multiple"
     param view_height 120
     param fill: bool = "{view_height == pct(100) || view_height == '100%'}"
@@ -56,27 +73,32 @@ export template "TreeOutliner" {
             text id=title part=title class=studio-panel-title value="{label}"
             slot tools id=slot-tools
         }
-        scroll_view id=rows part=viewport class=studio-outline-scroll \
-            height="{fill ? px(0) : view_height}" flex-grow="{fill ? 1 : 0}" focusable=#false {
-            tree_view id=outline part=outline class=studio-outline-branch labelled-by="#title" \
-                model="{rows}" row-height=$density.row indentation="{$space.xl + $space.sm}" drag-kind="{drag_kind}" \
-                selection-mode="{selection_mode}" bind:selection="{selection}" bind:expanded="{expanded}" \
-                on-select="{on_select}" on-expand="{on_expand}" on-activate="{on_activate}" \
-                on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" {
-                // Keep the style inputs live for recycled rows while the prototype stays hidden.
-                box id=row-styles part=style-prototype display=none {
-                    box id=row part=row class=studio-outliner-row {
-                        box id=fold part=fold class=studio-outliner-fold {
-                            use "icons::Icon" id=chevron part=glyph path=$icons::icon.chevron-right size=14 color=$text.secondary
-                        }
-                        text "" id=label part=label class=studio-outliner-label
-                    }
-                    box id=selected-row part=selected-row class="studio-outliner-row selected"
-                    box id=hover-row part=hover-row class="studio-outliner-row hovered"
-                    box id=selected-hover-row part=selected-hover-row class="studio-outliner-row selected hovered"
-                    box part=focus-ring class=studio-outliner-focus-ring
+        tree_view id=outline part=outline class=studio-outline-branch labelled-by="#title" \
+            height="{fill ? px(0) : view_height}" flex-grow="{fill ? 1 : 0}" min-height=0 \
+            row-height=$density.row indentation="{$space.xl + $space.sm}" drag-kind="{drag_kind}" \
+            selection-mode="{selection_mode}" bind:value="{selection}" \
+            on-select="{on_select}" on-expand="{on_expand}" on-activate="{on_activate}" \
+            on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" {
+            scroll_view id=rows part=viewport class=studio-outline-scroll height="100%" focusable=#false {
+                host_slot id=outliner-content part=content width="100%" flex-direction=column
+            }
+        }
+    }
+}
+
+export template TreeOutlinerRow {
+    state row_key ""
+    state label ""
+
+    box width="100%" height=$density.row {
+        box id=row part=item class=studio-outliner-row focus-mode=accessibility {
+            box id=fold class=studio-outliner-fold {
+                box part=trigger class=studio-outliner-toggle aria-label="Expand or collapse" {
+                    use "icons::Icon" id=chevron path=$icons::icon.chevron-right size=14 color=$text.secondary
                 }
             }
+            text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree
+            text_input id=rename part=input class=studio-outliner-rename aria-label="Object name"
         }
     }
 }

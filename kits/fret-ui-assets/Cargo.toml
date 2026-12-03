@@ -24,11 +24,12 @@ fret-data.workspace = true
 fret-base.workspace = true
 fret-bindgen = { path = "../fret-bindgen" }
 fret-core = { path = "../../crates/fret-core" }
+fret-devtools.workspace = true
 fret-grid = { path = "../fret-grid" }
+fret-inspector.workspace = true
 fret-render = { path = "../../crates/fret-render" }
 fret-table = { path = "../fret-table" }
-fret-test = { workspace = true, features = ["base-controls"] }
-fret-widgets = { path = "../../crates/fret-widgets" }
+fret-test = { workspace = true }
 swash = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

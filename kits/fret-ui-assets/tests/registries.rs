@@ -30,7 +30,6 @@ use fret_table::{DATA_TABLE_TAG, Tables};
 #[cfg(feature = "registry-goldens")]
 use fret_test::golden::{GoldenRenderer, GoldenTolerance, match_golden};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
-use fret_widgets::WIDGET_TAGS;
 
 #[path = "registries/accessibility.rs"]
 mod accessibility;
@@ -50,8 +49,17 @@ mod style_scope;
 mod visual_qa;
 
 fn tags() -> Vec<CustomTagSpec> {
-    fret_base::control_tags_with(WIDGET_TAGS)
-        .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
+    fret_base::CONTROL_TAGS
+        .iter()
+        .copied()
+        .chain([
+            DATA_TABLE_TAG,
+            DATA_GRID_TAG,
+            fret_inspector::InspectorParts::TAG_SPEC,
+            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+            fret_inspector::asset::ASSET_PICKER_TAG,
+        ])
+        .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
         .collect()
 }
 
@@ -87,11 +95,99 @@ fn mount_registry_blueprint(
     )
     .unwrap();
     if registry == "app" {
-        tester.enable_base_controls().unwrap();
         register_app_fonts(&mut tester);
     }
     tester
 }
+fn accept_write(
+    ui: &mut FretTester,
+    source: NodeId,
+    path: fret_core::PathId,
+    expected: impl Into<UiValue>,
+) {
+    let output = ui.take_output();
+    let commits: Vec<_> = output
+        .actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: fret_core::EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .collect();
+    let [
+        action @ UiAction::SetPath {
+            source: actual_source,
+            path: actual_path,
+            mode: fret_core::EditMode::Absolute(value),
+            phase: fret_core::EditPhase::Commit,
+            ..
+        },
+    ] = commits.as_slice()
+    else {
+        panic!(
+            "expected a single committed write, got {:?}",
+            output.actions
+        );
+    };
+    assert_eq!((*actual_source, *actual_path), (source, path));
+    assert_eq!(*value, expected.into());
+    assert!(ui.store.set(path, value.clone()));
+    let revision = ui.store.revision(path).unwrap();
+    let acknowledged = ui.acknowledge_base_write(
+        action,
+        fret_base::WriteOutcome::Accepted {
+            canonical: value.clone(),
+            revision,
+        },
+    );
+    assert_eq!(acknowledged, output.actions.len() > 1);
+    ui.pump(Duration::ZERO).unwrap();
+}
+
+fn attach_outliner(ui: &mut FretTester, template: &str) {
+    let outline = keyed(ui, "outline");
+    ui.with_mount(|tree, store, base, mount| {
+        let id = base.control(outline).unwrap();
+        let rows: Vec<_> = store
+            .get(store.find_path("gallery.outliner").unwrap())
+            .and_then(UiValue::as_list)
+            .unwrap()
+            .iter()
+            .map(|value| {
+                let UiValue::Object(fields) = value else {
+                    panic!("expected an outliner row")
+                };
+                let key = fields["id"].as_str().unwrap();
+                let mut row = fret_base::TreeRow::new(key, fields["label"].as_str().unwrap());
+                row.parent = fields["parent"].as_str().map(Into::into);
+                row.expanded = key == "scene";
+                row
+            })
+            .collect();
+        base.set_tree_view_rows(tree, store, id, rows).unwrap();
+        base.set_tree_view_skin(
+            tree,
+            store,
+            mount,
+            id,
+            fret_base::TreeViewSkin::new(Arc::clone(mount.module()), template, 16),
+        )
+        .unwrap();
+    })
+    .unwrap();
+}
+
+fn outliner(ui: &FretTester) -> &fret_base::TreeView {
+    ui.base
+        .tree_view(ui.base.control(keyed(ui, "outline")).unwrap())
+        .unwrap()
+}
+
 const MONO: &[u8] = include_bytes!("../../fret-test/tests/fixtures/FiraMono-subset.ttf");
 const INTER: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf");
 const JETBRAINS_MONO: &[u8] =
@@ -1289,9 +1385,17 @@ fn prepare_gallery(
         },
     )
     .unwrap();
+    if tester.tree.find_by_key(tester.root(), "outline").is_some() {
+        let module = tester.mounted().unwrap().module();
+        let template = if module.is_entry_template("ui::TreeOutlinerRow") {
+            "ui::TreeOutlinerRow"
+        } else {
+            "TreeOutlinerRow"
+        };
+        attach_outliner(&mut tester, template);
+    }
     register_mono(&mut tester);
     if app {
-        tester.enable_base_controls().unwrap();
         register_app_fonts(&mut tester);
     }
     if rtl {
@@ -1866,8 +1970,8 @@ fn app_high_contrast_separates_slider_fill_track_and_card() {
 }
 
 #[test]
-fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
-    use fret_core::{EditMode, EditPhase, semantics::SemanticsFlags};
+fn official_checkbox_and_switch_parts_follow_the_shared_value() {
+    use fret_core::semantics::SemanticsFlags;
 
     let mut pack = Pack::read("app");
     pack.replace(
@@ -1877,17 +1981,15 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
         import "@fret-ui/app/themes/light.fret"
         template Fixture {
             box width=240 height=200 flex-direction=column {
-                use Checkbox id=check checked="{default_value}" bind:checked="{winner}"
-                use Switch id=sw checked="{default_value}" bind:checked="{winner}"
+                use Checkbox id=check checked="{winner}"
+                use Switch id=sw checked="{winner}"
             }
         }
     "#
         .into(),
     );
     let mut store = DataStore::new();
-    let a = store.path("default_value");
     let b = store.path("winner");
-    assert!(store.set(a, UiValue::Bool(false)));
     assert!(store.set(b, UiValue::Bool(true)));
     let source = pack.load("winner.fret");
     let mut tester = FretTester::mount_with_options(
@@ -1905,6 +2007,7 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
     tester.pump(Duration::ZERO).unwrap();
     let checkbox = keyed(&tester, "checkbox");
     let switch = keyed(&tester, "switch");
+    let switch_control = keyed(&tester, "switch-control");
     let indicator = keyed(&tester, "checkbox-mark");
     let thumb = keyed(&tester, "switch-thumb");
     let rest_x = tester.tree.bounds(thumb).unwrap().x;
@@ -1930,7 +2033,7 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
             tester
                 .mounted()
                 .unwrap()
-                .write_binding(control, "checked")
+                .write_binding(tester.tree.parent(control).unwrap(), "value")
                 .unwrap()
                 .path,
             b
@@ -1938,13 +2041,7 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
     }
 
     tester.click(&Finder::Key("switch"), true).unwrap();
-    assert!(
-        matches!(tester.take_output().actions.as_slice(), [UiAction::SetPath {
-        source, path, mode: EditMode::Absolute(UiValue::Bool(false)), phase: EditPhase::Commit, ..
-    }] if (*source, *path) == (switch, b))
-    );
-    // The host owns the action's path and can publish its accepted result independently of A.
-    assert!(tester.store.set(b, UiValue::Bool(false)));
+    accept_write(&mut tester, switch_control, b, false);
     tester.pump(Duration::from_millis(60)).unwrap();
     assert!(
         Finder::Key("checkbox-glyph")
@@ -1963,7 +2060,6 @@ fn official_checkbox_and_switch_parts_follow_the_forwarded_winner() {
         tester.tree.style(thumb).unwrap().background,
         token(&tester, "$text.muted")
     );
-    assert_eq!(tester.store.get(a), Some(&UiValue::Bool(false)));
     for control in [checkbox, switch] {
         assert!(
             !tester
@@ -2031,6 +2127,7 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
         },
     )
     .unwrap();
+    attach_outliner(&mut ui, "studio::TreeOutlinerRow");
     ui.tree
         .commands_mut()
         .register(CommandDescriptor::new(open_palette, "Open command palette"));
@@ -2044,7 +2141,7 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
     );
     ui.pump(Duration::ZERO).unwrap();
     let root = ui.root();
-    let row = keyed(&ui, "camera");
+    let row = outliner(&ui).row_node("camera").unwrap();
     let clear = keyed(&ui, "clear");
     let panel = ui.tree.find_by_key(root, "command-palette-panel").unwrap();
     ui.tree.set_command_entity(row, Some(text("camera")));
@@ -2234,11 +2331,26 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
         .click(&Finder::Label("Increase Samples"), true)
         .unwrap();
     tester.pump(Duration::ZERO).unwrap();
-    assert_eq!(tester.store.get(samples), Some(&UiValue::I64(9)));
+    assert_eq!(
+        tester.store.get(samples).and_then(UiValue::as_f64),
+        Some(9.0)
+    );
     let number = Finder::Key("number-input").and(Finder::Role(SemanticsRole::SpinButton));
     let [number_node] = number.find(&tester.snapshot()).try_into().unwrap();
     tester.click(&number, true).unwrap();
-    tester.dispatch(InputEvent::TextCommit("999".into()));
+    let len = tester
+        .tree
+        .text_edit(number_node)
+        .unwrap()
+        .draft()
+        .encode_utf16()
+        .count();
+    assert!(tester.tree.set_text_selection_utf16(number_node, [0, len]));
+    assert!(
+        tester
+            .dispatch(InputEvent::TextCommit("bad".into()))
+            .consumed
+    );
     tester.pump(Duration::ZERO).unwrap();
     assert!(
         tester
@@ -2246,7 +2358,10 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
             .pseudo_state(number_node)
             .contains(PseudoState::INVALID)
     );
-    assert_eq!(tester.store.get(samples), Some(&UiValue::I64(9)));
+    assert_eq!(
+        tester.store.get(samples).and_then(UiValue::as_f64),
+        Some(9.0)
+    );
     key(&mut tester, KeyCode::Escape);
 
     let quality = mounted_path(&tester, "quality");
@@ -2375,14 +2490,23 @@ fn studio_scrub_routes_edits_through_the_real_numeric_control() {
             .pseudo_state(field)
             .contains(PseudoState::FOCUS_VISIBLE)
     );
-    tester.dispatch(InputEvent::TextCommit("7".into()));
+    let len = tester
+        .tree
+        .text_edit(field)
+        .unwrap()
+        .draft()
+        .encode_utf16()
+        .count();
+    assert!(tester.tree.set_text_selection_utf16(field, [0, len]));
+    assert!(tester.dispatch(InputEvent::TextCommit("7".into())).consumed);
     key(&mut tester, KeyCode::Enter);
     let exposure = mounted_path(&tester, "studio_exposure");
-    let output = tester.take_output();
-    assert!(output.actions.iter().any(
-        |action| matches!(action, UiAction::SetPath { source, path, .. }
-        if *source == field && *path == exposure)
-    ));
+    tester.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        tester.store.get(exposure).and_then(UiValue::as_f64),
+        Some(7.0)
+    );
+    assert!(tester.take_output().actions.is_empty());
     check_a11y_invariants(&tester.snapshot()).unwrap();
 }
 
@@ -2513,7 +2637,7 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
 
 #[test]
 fn app_select_scrolls_records_and_skips_disabled_options() {
-    use fret_core::{EditMode, NavDirection, semantics::SemanticsFlags};
+    use fret_core::{NavDirection, semantics::SemanticsFlags};
 
     let mut pack = Pack::read("app");
     pack.replace(
@@ -2580,7 +2704,11 @@ fn app_select_scrolls_records_and_skips_disabled_options() {
         .find(&snapshot)
         .try_into()
         .unwrap();
-    assert_eq!(ui.tree.focused(), Some(first));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    assert_eq!(
+        ui.tree.semantic_node(trigger).unwrap().active_descendant,
+        Some(first)
+    );
     assert!(
         ui.tree
             .semantic_flags(disabled)
@@ -2594,12 +2722,14 @@ fn app_select_scrolls_records_and_skips_disabled_options() {
     );
     assert!((x - option_x).abs() <= 1.0, "{x} vs {option_x}");
     key(&mut ui, KeyCode::Arrow(NavDirection::Down));
-    assert_eq!(ui.tree.focused(), Some(next));
-    key(&mut ui, KeyCode::Enter);
-    assert!(
-        matches!(ui.take_output().actions.as_slice(), [UiAction::SetPath { path, mode: EditMode::Absolute(value), .. }]
-        if *path == chosen && value.as_str() == Some("p2"))
+    assert_eq!(
+        ui.tree.semantic_node(trigger).unwrap().active_descendant,
+        Some(next)
     );
+    key(&mut ui, KeyCode::Enter);
+    let control = keyed(&ui, "select");
+    accept_write(&mut ui, control, chosen, "p2");
+    assert!(!ui.tree.pseudo_state(trigger).contains(PseudoState::OPEN));
 }
 
 #[test]
@@ -2674,10 +2804,9 @@ fn studio_outliner_indentation_follows_the_theme_spacing() {
         false,
     );
     let indent = |tester: &FretTester| {
-        let outline = keyed(tester, "outline");
         let [root, child] = ["scene", "camera"].map(|key| {
-            let row = tester.widgets.tree_row(outline, key).unwrap();
-            let label = tester.widgets.tree_row_parts(row).unwrap().label.unwrap();
+            let row = outliner(tester).row_node(key).unwrap();
+            let label = tester.tree.find_by_key(row, "label").unwrap();
             tester.tree.visual_bounds(label).unwrap().x
         });
         child - root
@@ -2694,26 +2823,33 @@ fn studio_outliner_indentation_follows_the_theme_spacing() {
 }
 
 #[test]
-fn studio_outliner_applies_hover_prototypes_to_resident_rows() {
+fn studio_outliner_applies_hover_styles_to_resident_rows() {
     let mut pack = Pack::read("studio");
     let mut tester = mount_gallery(
         revision(&mut pack, "dark", STUDIO_SIZE, "", false),
         STUDIO_SIZE,
         false,
     );
-    let outline = keyed(&tester, "outline");
     let [normal, selected] =
-        ["scene", "camera"].map(|key| tester.widgets.tree_row(outline, key).unwrap());
+        ["scene", "camera"].map(|key| outliner(&tester).row_node(key).unwrap());
+    let motion = |tester: &mut FretTester, point| {
+        tester.dispatch(PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, point));
+        let outline = tester.base.control(keyed(tester, "outline")).unwrap();
+        tester
+            .base
+            .refresh_tree_view(&mut tester.tree, &mut tester.store, outline)
+            .unwrap();
+        tester.pump(Duration::ZERO).unwrap();
+    };
     let cursor_at = |tester: &mut FretTester, row| {
         let bounds = tester.tree.visual_bounds(row).unwrap();
-        tester.dispatch(PointerPhase::Move([0.0, 0.0]).at(
-            PointerId::Mouse,
+        motion(
+            tester,
             [
                 bounds.x + bounds.width * 0.5,
                 bounds.y + bounds.height * 0.5,
             ],
-        ));
-        tester.pump(Duration::ZERO).unwrap();
+        );
     };
     let fill_of = |tester: &FretTester, row| tester.tree.style(row).unwrap().background;
     let unselected_fill = fill_of(&tester, normal);
@@ -2721,7 +2857,13 @@ fn studio_outliner_applies_hover_prototypes_to_resident_rows() {
     assert_eq!(fill_of(&tester, selected), selected_fill);
 
     cursor_at(&mut tester, normal);
-    assert_eq!(fill_of(&tester, normal), token(&tester, "$surface.hover"));
+    assert_eq!(
+        fill_of(&tester, normal),
+        token(&tester, "$surface.hover"),
+        "normal row state {:?}, bounds {:?}",
+        tester.tree.pseudo_state(normal),
+        tester.tree.visual_bounds(normal)
+    );
     cursor_at(&mut tester, selected);
     assert_eq!(fill_of(&tester, normal), unselected_fill);
     let (fill, _, paint) = visual_qa::quad(&tester, tester.tree.visual_bounds(selected).unwrap());
@@ -2734,9 +2876,73 @@ fn studio_outliner_applies_hover_prototypes_to_resident_rows() {
     let state = tester.tree.pseudo_state(selected);
     assert!(state.contains(PseudoState::SELECTED));
 
-    tester.dispatch(PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, [1.0, 1.0]));
-    tester.pump(Duration::ZERO).unwrap();
+    motion(&mut tester, [1.0, 1.0]);
     assert_eq!(fill_of(&tester, selected), selected_fill);
+}
+
+#[test]
+fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
+    use fret_core::semantics::SemanticsFlags;
+
+    let mut store = gallery_data();
+    let selection = store.path("gallery.outliner_selection");
+    let mut ui = mount_studio_component(
+        "components/tree_outliner",
+        r#"use TreeOutliner selection="{gallery.outliner_selection}" on_rename="scene.rename""#,
+        store,
+    );
+    attach_outliner(&mut ui, "TreeOutlinerRow");
+    ui.pump(Duration::ZERO).unwrap();
+
+    let outline = keyed(&ui, "outline");
+    let row = outliner(&ui).row_node("camera").unwrap();
+    let label = ui.tree.find_by_key(row, "label").unwrap();
+    let editor = ui.tree.find_by_key(row, "rename").unwrap();
+    let row_bounds = ui.tree.bounds(row).unwrap();
+    let label_bounds = ui.tree.bounds(label).unwrap();
+    assert!(
+        ui.tree
+            .semantic_flags(editor)
+            .contains(SemanticsFlags::HIDDEN)
+    );
+    assert!(ui.tree.set_focus_in(ui.root(), outline));
+    key(&mut ui, KeyCode::Function(2));
+    ui.pump(Duration::ZERO).unwrap();
+
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert!(ui.tree.is_text_editing(editor));
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "Camera Rig");
+    let editor_bounds = ui.tree.bounds(editor).unwrap();
+    assert!(editor_bounds.width > 0.0 && editor_bounds.height > 0.0);
+    assert!(editor_bounds.y >= row_bounds.y);
+    assert!(editor_bounds.y + editor_bounds.height <= row_bounds.y + row_bounds.height);
+    assert_eq!(ui.tree.bounds(row), Some(row_bounds));
+    assert_eq!(ui.tree.bounds(label), Some(label_bounds));
+
+    assert!(
+        ui.dispatch(InputEvent::TextCommit("Main camera".into()))
+            .consumed
+    );
+    key(&mut ui, KeyCode::Enter);
+    ui.pump(Duration::ZERO).unwrap();
+    let actions = ui.take_output().actions;
+    assert_trigger(&ui, &actions, editor, "scene.rename");
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(UiValue::Object(fields)), .. }]
+        if fields["key"].as_str() == Some("camera") && fields["label"].as_str() == Some("Main camera"))
+    );
+    assert_eq!(ui.tree.focused(), Some(outline));
+    assert!(
+        ui.tree
+            .semantic_flags(editor)
+            .contains(SemanticsFlags::HIDDEN)
+    );
+    assert_eq!(ui.tree.bounds(row), Some(row_bounds));
+    assert_eq!(ui.tree.bounds(label), Some(label_bounds));
+    assert_eq!(
+        ui.store.get(selection).unwrap().as_list().unwrap(),
+        &[text("camera")]
+    );
 }
 
 fn mount_studio_component(component: &str, body: &str, store: DataStore) -> FretTester {
@@ -2769,6 +2975,75 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
     .unwrap();
     tester.pump(Duration::ZERO).unwrap();
     tester
+}
+
+#[test]
+fn studio_asset_picker_empty_message_follows_the_host_results() {
+    for bind_empty in [false, true] {
+        let mut store = DataStore::new();
+        let open = store.path("picker_open");
+        let query = store.path("asset_query");
+        let empty = store.path("results_empty");
+        assert!(store.set(open, true.into()));
+        assert!(store.set(query, text("")));
+        assert!(store.set(empty, false.into()));
+        let component = r#"use AssetPickerPopover open="{picker_open}" query="{asset_query}""#;
+        let body = if bind_empty {
+            format!(r#"{component} empty="{{results_empty}}""#)
+        } else {
+            component.to_owned()
+        };
+        let mut ui = mount_studio_component("components/asset_picker_popover", &body, store);
+        let results = keyed(&ui, "asset-picker-results");
+        let control = ui.base.control(results).unwrap();
+        ui.with_mount(|tree, store, base, mount| {
+            base.set_tree_view_rows(
+                tree,
+                store,
+                control,
+                [fret_base::TreeRow::new("mesh", "Mesh")],
+            )
+            .unwrap();
+            base.set_tree_view_skin(
+                tree,
+                store,
+                mount,
+                control,
+                fret_base::TreeViewSkin::new(Arc::clone(mount.module()), "AssetPickerRow", 8),
+            )
+            .unwrap();
+        })
+        .unwrap();
+        ui.pump(Duration::ZERO).unwrap();
+
+        let row = ui
+            .base
+            .tree_view(control)
+            .unwrap()
+            .row_node("mesh")
+            .unwrap();
+        assert_eq!(
+            ui.tree.semantic_node(row).unwrap().label.as_deref(),
+            Some("Mesh")
+        );
+        let message = Finder::Key("asset-picker-empty");
+        assert!(message.find(&ui.snapshot()).is_empty());
+        if bind_empty {
+            ui.base
+                .set_tree_view_rows(&mut ui.tree, &mut ui.store, control, [])
+                .unwrap();
+            assert!(ui.store.set(empty, true.into()));
+            ui.pump(Duration::ZERO).unwrap();
+            assert!(
+                ui.base
+                    .tree_view(control)
+                    .unwrap()
+                    .row_node("mesh")
+                    .is_none()
+            );
+            assert_eq!(message.find(&ui.snapshot()).len(), 1);
+        }
+    }
 }
 
 #[test]
@@ -3320,7 +3595,7 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
         r#"
         use Breadcrumb items="{path}" on_select="asset.folder"
         use IconButton label="Reset camera" icon=$icons::icon.reset on_click="camera.reset"
-        use ToggleButton label="Snap orbit" icon=$icons::icon.pin bind:checked="{snap_enabled}"
+        use ToggleButton label="Snap orbit" icon=$icons::icon.pin checked="{snap_enabled}"
         "#,
         store,
     );
@@ -3378,17 +3653,75 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
                 && id.as_str() == Some("root")
     ));
     tester.click(&Finder::Label("Snap orbit"), true).unwrap();
-    assert!(matches!(tester.take_output().actions.as_slice(),
-        [UiAction::SetPath { path, mode: fret_core::EditMode::Absolute(UiValue::Bool(true)), .. }]
-            if *path == checked
-    ));
-    assert!(tester.store.set(checked, true.into()));
+    let control = keyed(&tester, "toggle-button-control");
+    accept_write(&mut tester, control, checked, true);
     tester.hover(&Finder::Key("segment"), true).unwrap();
     tester.pump_until_settled().unwrap();
     assert_eq!(
         tester.tree.style(snap).unwrap().background,
         token(&tester, "$accent.subtle")
     );
+}
+
+#[test]
+fn studio_toggle_button_click_action_accompanies_each_activation() {
+    use fret_core::{
+        EditMode, EditPhase,
+        semantics::{SemanticActionRequest, SemanticsActions},
+    };
+
+    for activation in ["pointer", "keyboard", "semantics"] {
+        let mut store = DataStore::new();
+        let checked = store.path("checked");
+        assert!(store.set(checked, false.into()));
+        let mut ui = mount_studio_component(
+            "index",
+            r#"use ToggleButton label="Snap orbit" icon=$icons::icon.pin checked="{checked}" on_click="camera.snap" action_arg="orbit""#,
+            store,
+        );
+        let control = keyed(&ui, "toggle-button-control");
+        let trigger = keyed(&ui, "toggle-button");
+        match activation {
+            "pointer" => ui.click(&Finder::Key("toggle-button"), true).unwrap(),
+            "keyboard" => {
+                assert!(ui.tree.set_focus_in(ui.root(), trigger));
+                key(&mut ui, KeyCode::Enter);
+            }
+            _ => assert!(ui.run_semantic_action(SemanticActionRequest {
+                target: trigger,
+                action: SemanticsActions::ACTIVATE,
+                semantics_id: ui.tree.semantics_id(trigger),
+                numeric: None,
+            })),
+        }
+        let actions = ui.take_output().actions;
+        let clicks: Vec<_> = actions
+            .iter()
+            .filter(|action| matches!(action, UiAction::Trigger { .. }))
+            .collect();
+        assert!(
+            matches!(clicks.as_slice(), [UiAction::Trigger { source, action, payload: Some(payload), .. }]
+            if *source == trigger && ui.store.action_interner().resolve(*action) == Some("camera.snap") && payload.as_str() == Some("orbit")),
+            "{activation}: {actions:?}"
+        );
+        let edits: Vec<_> = actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    UiAction::SetPath {
+                        phase: EditPhase::Commit,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(edits.as_slice(), [UiAction::SetPath { source, path, mode: EditMode::Absolute(UiValue::Bool(true)), .. }]
+            if *source == control && *path == checked),
+            "{activation}: {actions:?}"
+        );
+    }
 }
 
 #[test]

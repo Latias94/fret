@@ -2,14 +2,13 @@
 
 use std::time::Duration;
 
-use super::mount_registry_fixture;
+use super::{accept_write, mount_registry_fixture};
 use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{self, Action, Live, Orientation, Role, Toggled, TreeId, TreeUpdate},
 };
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PathId, UiAction,
-    UiValue,
+    ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, UiAction, UiValue,
     input::{Modifiers, NavDirection, PointerButton, PointerId, PointerPhase},
     semantics::SemanticsRole,
     text::TextLayoutCache,
@@ -47,51 +46,6 @@ fn key(ui: &mut FretTester, key: KeyCode, modifiers: Modifiers) {
         stroke: KeyStroke::logical(key, modifiers),
         repeat: false,
     });
-}
-
-fn accept_write(ui: &mut FretTester, source: NodeId, path: PathId, expected: impl Into<UiValue>) {
-    let output = ui.take_output();
-    let commits: Vec<_> = output
-        .actions
-        .iter()
-        .filter(|action| {
-            matches!(
-                action,
-                UiAction::SetPath {
-                    phase: EditPhase::Commit,
-                    ..
-                }
-            )
-        })
-        .collect();
-    let [
-        action @ UiAction::SetPath {
-            source: actual_source,
-            path: actual_path,
-            mode: EditMode::Absolute(value),
-            phase: EditPhase::Commit,
-            ..
-        },
-    ] = commits.as_slice()
-    else {
-        panic!(
-            "expected a single committed write, got {:?}",
-            output.actions
-        );
-    };
-    assert_eq!((*actual_source, *actual_path), (source, path));
-    assert_eq!(*value, expected.into());
-    assert!(ui.store.set(path, value.clone()));
-    let revision = ui.store.revision(path).unwrap();
-    let acknowledged = ui.acknowledge_base_write(
-        action,
-        fret_base::WriteOutcome::Accepted {
-            canonical: value.clone(),
-            revision,
-        },
-    );
-    assert_eq!(acknowledged, output.actions.len() > 1);
-    ui.pump(Duration::ZERO).unwrap();
 }
 
 pub(super) fn bridge() -> Accessibility {

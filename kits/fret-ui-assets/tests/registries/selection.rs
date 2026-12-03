@@ -9,7 +9,7 @@ use fret_core::{
 use fret_data::{DataStore, UiValue};
 use fret_test::{Finder, FretTester};
 
-use super::mount_registry_fixture;
+use super::{mount_registry_fixture, token};
 
 const SELECT: &str = r#"
 import "themes/light.fret"
@@ -96,15 +96,8 @@ fn key(ui: &mut FretTester, key: KeyCode, modifiers: Modifiers) {
     );
 }
 
-fn alt_down(ui: &mut FretTester) {
-    key(
-        ui,
-        KeyCode::Arrow(NavDirection::Down),
-        Modifiers {
-            alt: true,
-            ..Default::default()
-        },
-    );
+fn open_select(ui: &mut FretTester) {
+    key(ui, KeyCode::Arrow(NavDirection::Down), Modifiers::default());
     ui.pump(Duration::ZERO).unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
 }
@@ -112,6 +105,10 @@ fn alt_down(ui: &mut FretTester) {
 fn assert_select_exiting(ui: &FretTester, trigger: NodeId, popup: NodeId) {
     assert!(ui.tree.layers().contains(popup));
     assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
+    assert_select_closed(ui, trigger, popup);
+}
+
+fn assert_select_closed(ui: &FretTester, trigger: NodeId, popup: NodeId) {
     assert!(
         ui.tree
             .semantic_flags(popup)
@@ -149,9 +146,13 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         let popup = keyed(&ui, "select-options");
         let viewport = keyed(&ui, "scroll-area-viewport");
         assert!(ui.tree.set_focus_in(ui.root(), trigger));
-        alt_down(&mut ui);
+        open_select(&mut ui);
         let balanced = option(&ui, "Balanced");
-        assert_eq!(ui.tree.focused(), Some(balanced));
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().active_descendant,
+            Some(balanced)
+        );
         assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
         assert_eq!(
             ui.tree.visual_bounds(trigger).unwrap().width,
@@ -181,31 +182,59 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
                 .semantic_flags(disabled)
                 .contains(SemanticsFlags::DISABLED)
         );
+        let draft = option(&ui, "Draft");
+        let ring = |ui: &FretTester, node| {
+            ui.tree
+                .style(node)
+                .unwrap()
+                .decoration
+                .filter(|d| d.ring_width > 0.0)
+        };
+        assert!(ring(&ui, draft).is_none());
         key(
             &mut ui,
             KeyCode::Arrow(NavDirection::Down),
             Modifiers::default(),
         );
-        assert_eq!(ui.tree.focused(), Some(option(&ui, "Draft")));
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().active_descendant,
+            Some(draft)
+        );
+        ui.pump(Duration::ZERO).unwrap();
+        assert_eq!(
+            ring(&ui, draft).unwrap().ring_color,
+            token(&ui, "$border.focus")
+        );
         key(
             &mut ui,
             KeyCode::Character("h".into()),
             Modifiers::default(),
         );
         let high = option(&ui, "High");
-        assert_eq!(ui.tree.focused(), Some(high));
-        assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
-        key(
-            &mut ui,
-            KeyCode::Arrow(NavDirection::Up),
-            Modifiers {
-                alt: true,
-                ..Default::default()
-            },
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().active_descendant,
+            Some(high)
         );
+        ui.pump(Duration::ZERO).unwrap();
+        assert!(ring(&ui, draft).is_none());
+        assert_eq!(
+            ring(&ui, high).unwrap().ring_color,
+            token(&ui, "$border.focus")
+        );
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert_eq!(
+            ui.store.get(chosen).and_then(UiValue::as_str),
+            Some("balanced")
+        );
+        assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
+        key(&mut ui, KeyCode::Escape, Modifiers::default());
         assert_select_exiting(&ui, trigger, popup);
-        alt_down(&mut ui);
-        assert_eq!(ui.tree.focused(), Some(balanced));
+        open_select(&mut ui);
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().active_descendant,
+            Some(balanced)
+        );
         key(&mut ui, KeyCode::Escape, Modifiers::default());
         assert_select_exiting(&ui, trigger, popup);
         ui.pump(Duration::from_millis(120)).unwrap();
@@ -228,14 +257,11 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     let trigger = keyed(&ui, "select-trigger");
     let label = keyed(&ui, "select-value");
     let popup = keyed(&ui, "select-options");
-    let announce = |ui: &FretTester, text: &str| {
-        assert_eq!(
-            ui.tree.semantic_node(trigger).unwrap().value.as_deref(),
-            Some(text)
-        );
-        assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text(text.into())));
-    };
-    announce(&ui, "High");
+    assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text("High".into())));
+    assert_eq!(
+        ui.tree.semantic_node(trigger).unwrap().described_by,
+        Some(label)
+    );
     assert!(ui.tree.set_focus_in(ui.root(), trigger));
     for rows in [
         vec![blocked, fresh, ("high", "High", true)],
@@ -243,28 +269,34 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     ] {
         set_presets(&mut ui.store, rows);
         ui.pump(Duration::ZERO).unwrap();
-        announce(&ui, "Balanced");
-        alt_down(&mut ui);
+        assert_eq!(ui.store.get(chosen).and_then(UiValue::as_str), Some("high"));
+        open_select(&mut ui);
         let fallback = option(&ui, "Balanced");
-        assert_eq!(ui.tree.focused(), Some(fallback));
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().active_descendant,
+            Some(fallback)
+        );
         assert!(
-            ui.tree
+            !ui.tree
                 .semantic_flags(fallback)
-                .contains(SemanticsFlags::SELECTED)
+                .contains(SemanticsFlags::DISABLED)
         );
         key(&mut ui, KeyCode::Escape, Modifiers::default());
         assert_eq!(ui.tree.focused(), Some(trigger));
         assert!(ui.take_output().actions.is_empty());
         ui.pump(Duration::from_millis(120)).unwrap();
     }
-    alt_down(&mut ui);
+    open_select(&mut ui);
     key(&mut ui, KeyCode::Enter, Modifiers::default());
-    assert_select_exiting(&ui, trigger, popup);
-    assert!(matches!(
-        ui.take_output().actions.as_slice(),
-        [UiAction::SetPath { path, mode: EditMode::Absolute(value), .. }]
-            if *path == chosen && value.as_str() == Some("balanced")
-    ));
+    let control = keyed(&ui, "select");
+    super::accept_write(&mut ui, control, chosen, "balanced");
+    assert!(
+        ui.tree
+            .semantic_flags(popup)
+            .contains(SemanticsFlags::HIDDEN)
+    );
+    assert_eq!(ui.tree.focused(), Some(trigger));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,7 +325,8 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         tree_id: TreeId::ROOT,
         scale: 1.0,
     };
-    for (expanded, action) in [(false, Action::Expand), (true, Action::Collapse)] {
+    for expanded in [false, true] {
+        let action = Action::Click;
         let projected = a11y.update(&ui.tree, root, &mut text, target);
         let projected_node = |id| {
             projected
@@ -305,7 +338,10 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         let node = projected_node(trigger_id);
         assert_eq!(node.role(), Role::ComboBox);
         assert_eq!(node.has_popup(), Some(HasPopup::Listbox));
-        assert_eq!(node.value(), Some("High"));
+        assert_eq!(
+            node.described_by(),
+            &[AccessId(ui.tree.semantics_id(keyed(&ui, "select-value")))]
+        );
         assert_eq!(node.is_expanded(), Some(expanded));
         assert!(node.supports_action(action));
         if expanded {
@@ -313,9 +349,7 @@ fn select_projects_and_handles_native_accesskit_expansion() {
             assert_eq!(projected_node(popup_id).role(), Role::ListBox);
             assert_eq!(
                 node.active_descendant(),
-                ui.tree
-                    .focused()
-                    .map(|id| AccessId(ui.tree.semantics_id(id)))
+                Some(AccessId(ui.tree.semantics_id(option(&ui, "High"))))
             );
         }
         let ActionResult::Widget(request) = a11y.action(
@@ -329,9 +363,9 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         ) else {
             panic!("native select action was unavailable");
         };
-        assert!(ui.widgets.run_semantic_action(&mut ui.tree, root, request));
+        assert!(ui.run_semantic_action(request));
         if expanded {
-            assert_select_exiting(&ui, trigger, popup);
+            assert_select_closed(&ui, trigger, popup);
             let delta = a11y.update(&ui.tree, root, &mut text, target);
             let collapsed = delta
                 .iter()
@@ -340,22 +374,16 @@ fn select_projects_and_handles_native_accesskit_expansion() {
                 .unwrap();
             assert_eq!(collapsed.is_expanded(), Some(false));
             assert!(collapsed.controls().is_empty());
-            assert!(collapsed.supports_action(Action::Expand));
+            assert!(collapsed.supports_action(Action::Click));
         }
+        ui.pump(Duration::ZERO).unwrap();
         ui.pump(Duration::from_millis(120)).unwrap();
         assert_eq!(ui.tree.layers().contains(popup), !expanded);
     }
 
-    alt_down(&mut ui);
+    open_select(&mut ui);
     ui.tree.set_reduced_motion(true);
-    key(
-        &mut ui,
-        KeyCode::Arrow(NavDirection::Up),
-        Modifiers {
-            alt: true,
-            ..Default::default()
-        },
-    );
+    key(&mut ui, KeyCode::Escape, Modifiers::default());
     assert!(!ui.tree.layers().contains(popup));
     assert!(!ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
     assert_eq!(ui.tree.focused(), Some(trigger));

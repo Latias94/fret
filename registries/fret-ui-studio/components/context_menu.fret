@@ -112,6 +112,16 @@ template "StudioMenuCaption" {
     }
 }
 
+template StudioMenuCheck {
+    param item
+    param on_select
+    state checked: bool = "{item.checked == true}"
+    menu_item_checkbox id=check part=entry class=studio-context-option item-key="{item.id}" \
+        aria-label="{item.label}" disabled="{item.disabled == true}" bind:value="{checked}" on-click="{on_select}" arg="{item.id}" {
+        use "StudioMenuCaption" item="{item}"
+    }
+}
+
 template "StudioMenuItems" {
     param items
     param on_select
@@ -122,13 +132,10 @@ template "StudioMenuItems" {
             box id=separator part=separator class=studio-context-separator role=separator
         }
         else-if "{native_menu && item.checked != null}" id=check-item {
-            box id=check part=check class=studio-context-option item-key="{item.id}" focusable=#true \
-                aria-label="{item.label}" disabled="{item.disabled == true}" checked="{item.checked}" on-change="{on_select}" arg="{item.id}" {
-                use "StudioMenuCaption" item="{item}"
-            }
+            use StudioMenuCheck id=menu-check item="{item}" on_select="{on_select}"
         }
         else-if "{native_menu}" id=native-option {
-            box id=option part=option class=studio-context-option item-key="{item.id}" focusable=#true \
+            box id=option part=item class=studio-context-option item-key="{item.id}" focusable=#true \
                 aria-label="{item.label}" disabled="{item.disabled == true}" on-select="{on_select}" arg="{item.id}" {
                 use "StudioMenuCaption" item="{item}"
             }
@@ -158,7 +165,7 @@ export template "ContextMenu" {
             button id=menu-trigger part=trigger class=studio-menu-trigger aria-label="{label}" {
                 slot trigger id=slot-trigger
             }
-            box id=context-panel part=popup class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
+            box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
                 use "StudioMenuItems" items="{items}" on_select="{on_select}" native_menu=#true
             }
         }

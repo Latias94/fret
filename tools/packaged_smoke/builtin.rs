@@ -1,21 +1,21 @@
-use std::path::Path;
+#![forbid(unsafe_code)]
+
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use fret_core::{
     NodeId, NodeKind, UiAction, UiTree, layout::ViewportMetrics, semantics::SemanticsRole,
-    text::TextLayoutCache,
 };
 use fret_data::{
-    ColorScheme, DataStore, SurfaceEnvironment,
+    ColorScheme, DataStore, SurfaceEnvironment, UiValue,
     asset::{
         AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
         PackageRoots, load_blueprint,
     },
-    frame::SurfaceFrameInput,
-    patch::{EnvironmentScope, MountOptions, MountedBlueprint},
+    patch::{EnvironmentScope, MountOptions},
 };
 use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSection, RowKey};
-use fret_host::session::HostedSurface;
 use fret_table::{ColumnDef, DATA_TABLE_TAG, Row, Tables};
+use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
 const SOURCE: &[u8] = br#"
@@ -57,16 +57,9 @@ fn find(tree: &UiTree, root: NodeId, name: &str, predicate: impl Fn(NodeId) -> b
     panic!("expected {name} in packaged UI");
 }
 
-fn step(
-    surface: &mut HostedSurface,
-    input: SurfaceFrameInput,
-    text: &mut TextLayoutCache,
-    mount: &mut MountedBlueprint,
-    tables: &mut Tables,
-    grids: &mut GridMounts,
-) {
+fn step(surface: &mut FretTester, tables: &mut Tables, grids: &mut GridMounts) {
     surface
-        .step_with_mount_deltas(input, text, [mount], |tree, store, mount, delta| {
+        .pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
             tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});
             assert!(
                 grids
@@ -88,47 +81,44 @@ fn main() {
     let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
         panic!("built-in assets should be available synchronously");
     };
-    let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let open = store.key("settings_open");
     let row_height = store.key("row_height");
     let tile_width = store.key("tile_width");
+    let dock_tabs = store.path("gallery.dock_tabs");
     assert!(store.set_typed(open, false));
     assert!(store.set_typed(row_height, 24.0_f64));
     assert!(store.set_typed(tile_width, 72.0_f64));
+    let scene_tab = UiValue::Object(Arc::new(BTreeMap::from([
+        ("id".into(), UiValue::from("scene")),
+        ("label".into(), UiValue::from("Scene")),
+    ])));
+    assert!(store.set(dock_tabs, UiValue::List([scene_tab].into())));
     let viewport = ViewportMetrics::new([960., 640.]);
     let mut environment = SurfaceEnvironment::new(viewport, 1., 1.);
     environment.color_scheme = Some(ColorScheme::Dark);
-    let tags: Vec<_> = fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
+    let tags: Vec<_> = fret_base::CONTROL_TAGS
+        .iter()
+        .copied()
         .chain([DATA_TABLE_TAG, DATA_GRID_TAG])
         .collect();
-    let module = blueprint.compile(&tags).unwrap();
-    let mut mount = module
-        .mount(
-            &mut tree,
-            &mut store,
-            "Root",
-            MountOptions {
-                track_changes: true,
-                environment: EnvironmentScope::Initial(environment),
-                ..MountOptions::default()
-            },
-        )
-        .unwrap();
-    let root = mount.root();
-    let mut surface = HostedSurface::new(tree, store, Default::default(), root);
-    let mut text = TextLayoutCache::new();
-    let input = SurfaceFrameInput::new(root, viewport, 1., 0.);
+    let mut surface = FretTester::mount_with_options(
+        blueprint,
+        "Root",
+        (960., 640.),
+        &tags,
+        store,
+        MountOptions {
+            track_changes: true,
+            environment: EnvironmentScope::Initial(environment),
+            ..MountOptions::default()
+        },
+    )
+    .unwrap();
+    let root = surface.root();
     let mut tables = Tables::default();
     let mut grids = GridMounts::default();
-    step(
-        &mut surface,
-        input,
-        &mut text,
-        &mut mount,
-        &mut tables,
-        &mut grids,
-    );
+    step(&mut surface, &mut tables, &mut grids);
 
     let keyed = |key| {
         find(&surface.tree, root, key, |node| {
@@ -136,7 +126,7 @@ fn main() {
         })
     };
     let studio = keyed("studio-gallery");
-    assert_eq!(mount.part(studio), Some("workspace"));
+    assert_eq!(surface.mounted().unwrap().part(studio), Some("workspace"));
     let icon = surface.tree.children(keyed("icon-holder"))[0];
     assert!(
         matches!(surface.tree.kind(icon), Some(NodeKind::Icon(icon)) if !icon.paths().is_empty())
@@ -148,14 +138,7 @@ fn main() {
     ));
     assert!(settings_open);
     assert!(surface.store.set_typed(open, true));
-    step(
-        &mut surface,
-        input,
-        &mut text,
-        &mut mount,
-        &mut tables,
-        &mut grids,
-    );
+    step(&mut surface, &mut tables, &mut grids);
     let dialog = find(&surface.tree, root, "dialog-panel", |node| {
         surface.tree.key(node) == Some("dialog-panel")
     });
@@ -166,10 +149,10 @@ fn main() {
     );
 
     let table = find(&surface.tree, root, "data_table", |node| {
-        mount.tag(node) == Some(DATA_TABLE_TAG.tag)
+        surface.mounted().unwrap().tag(node) == Some(DATA_TABLE_TAG.tag)
     });
     let grid = find(&surface.tree, root, "data_grid", |node| {
-        mount.tag(node) == Some(DATA_GRID_TAG.tag)
+        surface.mounted().unwrap().tag(node) == Some(DATA_GRID_TAG.tag)
     });
     let controller = &mut tables.get_mut(table).unwrap().table;
     assert_eq!(controller.row_height(), 24.);
@@ -194,14 +177,7 @@ fn main() {
     assert_eq!(tiles.lanes(), 4);
     assert!(surface.store.set_typed(row_height, 30.0));
     assert!(surface.store.set_typed(tile_width, 96.0));
-    step(
-        &mut surface,
-        input,
-        &mut text,
-        &mut mount,
-        &mut tables,
-        &mut grids,
-    );
+    step(&mut surface, &mut tables, &mut grids);
     assert_eq!(tables.get(table).unwrap().table.row_height(), 30.);
     let tiles = grids.get(grid).unwrap();
     assert_eq!(tiles.lanes(), 3);

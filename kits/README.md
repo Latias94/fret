@@ -17,7 +17,7 @@ caller-owned views.
 
 ## Virtualization
 
-Both kits use `fret_widgets::virtual_list::VirtualAxis` for fractional sizes, lanes, sticky headers,
+Both kits use `fret_base::VirtualAxis` for fractional sizes, lanes, sticky headers,
 pinned indices, and scroll anchors. Row keys and selection follow `fret_core::behaviors`; recycled
 nodes follow the same input, focus, and semantics lifecycle as the rest of the retained tree.
 
@@ -39,12 +39,11 @@ thread-local allocation counter that installs a process-global allocator.
 The opt-in `golden` feature uses a native offscreen `wgpu` adapter. Tests with this feature need a
 hardware or software adapter. `FRET_UPDATE_GOLDENS=1` recaptures PNG fixtures explicitly. On a
 pixel mismatch, `match_golden` saves the expected, actual, and difference images to a diagnostics
-directory. Enable `widgets` to include the optional built-in widget driver.
+directory. The harness always drives the Base controls attached to its mounts.
 
 The standalone DragNumber and CurveEditor tests use the same public input, semantic, and
-material APIs available to external widget authors. The `golden`-only build renders CurveEditor
-without a `fret-widgets` dependency. The CPU-only build exercises the external controllers and
-their session behavior.
+material APIs available to external widget authors. The CPU-only build exercises the external controllers and
+their session behavior. The `golden` feature adds CurveEditor rendering checks.
 
 ```bash
 cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test

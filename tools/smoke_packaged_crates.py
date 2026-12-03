@@ -16,7 +16,7 @@ import tempfile
 from check_package import workspace_members
 
 KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test", "fret-ui-assets"}
-DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-ui-assets", "fret-widgets")
+DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-test", "fret-ui-assets")
 ACTIONS = {
     "app": {
         "FretUiAppCommandExportJpeg", "FretUiAppCommandExportPng", "GalleryApply",

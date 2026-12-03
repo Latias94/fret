@@ -141,12 +141,14 @@ template "LogSeverityFilter" {
     param checked
     param counts #null
 
-    toggle id=severity-toggle part=filter class="studio-console-control studio-console-filter" \
-        aria-label="Show {label}" described-by="#totals" bind:checked="{checked}" ...rest {
-        text value="{label}" class=studio-console-control-text \
-            color="{$self.checked ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
-        text id=totals part=severity-count class=studio-console-meta display="{counts != null ? 'flex' : 'none'}" \
-            value="{counts.raw}/{counts.groups}" aria-label="{counts.raw} entries in {counts.groups} groups" pointer-filter=ignore-tree
+    toggle id=severity-control part=filter bind:value="{checked}" ...rest {
+        box id=severity-toggle part=trigger class="studio-console-control studio-console-filter" \
+            aria-label="Show {label}" described-by="#totals" {
+            text value="{label}" class=studio-console-control-text \
+                color="{checked ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
+            text id=totals part=severity-count class=studio-console-meta display="{counts != null ? 'flex' : 'none'}" \
+                value="{counts.raw}/{counts.groups}" aria-label="{counts.raw} entries in {counts.groups} groups" pointer-filter=ignore-tree
+        }
     }
 }
 
@@ -222,10 +224,11 @@ export template "LogConsole" {
                 use "LogSeverityFilter" id=error label="Errors" checked="{error}" counts="{severity_counts.error}"
                 use "LogSeverityFilter" id=success label="Success" checked="{success}" counts="{severity_counts.success}"
                 if "{collapsible}" id=collapse-control {
-                    toggle id=collapse part=collapse class="studio-console-control studio-console-filter" \
-                        aria-label="Collapse repeated messages" bind:checked="{collapse}" {
-                        text value="Collapse" class=studio-console-control-text \
-                            color="{$self.checked ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
+                    toggle id=collapse-control part=collapse bind:value="{collapse}" {
+                        box id=collapse part=trigger class="studio-console-control studio-console-filter" aria-label="Collapse repeated messages" {
+                            text value="Collapse" class=studio-console-control-text \
+                                color="{collapse ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
+                        }
                     }
                 }
             }

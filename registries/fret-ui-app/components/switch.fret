@@ -61,14 +61,15 @@ layer "components" {
     style ".app-switch-thumb:disabled" { bg $text.disabled; box-shadow none; }
 }
 
-// Bind checked to a boolean. The thumb uses the effective binding after forwarding.
 export template Switch {
     param checked
     param label "Auto-save"
-    toggle id=switch part=control class=app-switch role=switch labelled-by="#switch-label" bind:checked="{checked}" ...rest {
-        text id=switch-label part=caption class=app-switch-label value="{label}" pointer-filter=ignore-tree
-        box id=switch-track part=track class=app-switch-track class:checked="{$self.checked == true}" {
-            box id=switch-thumb part=thumb class=app-switch-thumb class:checked="{$self.checked == true}"
+    switch id=switch-control part=control bind:value="{checked}" ...rest {
+        box id=switch part=trigger class=app-switch labelled-by="#switch-label" {
+            text id=switch-label part=caption class=app-switch-label value="{label}" pointer-filter=ignore-tree
+            box id=switch-track part=track class=app-switch-track class:checked="{checked == true}" {
+                box id=switch-thumb part=thumb class=app-switch-thumb class:checked="{checked == true}"
+            }
         }
     }
 }

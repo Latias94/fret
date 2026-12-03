@@ -83,9 +83,9 @@ template InspectorNumber {
     param step 0.01
     param integer #false
 
-    base_drag_number id=scrub class=workbench-number class:mixed="{mixed}" focusable=#false disabled="{read_only}" bind:value="{target}" \
+    drag_number id=scrub class=workbench-number class:mixed="{mixed}" focusable=#false disabled="{read_only}" bind:value="{target}" \
         min="{mixed ? null : caps.min}" max="{mixed ? null : caps.max}" soft-min="{mixed ? caps.mixed_min : caps.soft_min}" \
-        soft-max="{mixed ? caps.mixed_max : caps.soft_max}" drag-speed="{caps.speed ?? 0.01}" step="{step}" integer="{integer}" {
+        soft-max="{mixed ? caps.mixed_max : caps.soft_max}" drag-speed="{caps.speed ?? 0.01}" step="{step}" integer="{integer}" precision=2 {
         text id=handle part=handle class="workbench-handle {lower(handle)}" value="{handle}"
         text_input id=input part=input class=workbench-number-input class:mixed="{mixed}" \
             aria-label="{title}" aria-valuetext="{mixed ? '—' : null}" placeholder="{mixed ? '—' : ''}"

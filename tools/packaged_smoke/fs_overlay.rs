@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     fs,
     path::Path,
@@ -57,7 +59,9 @@ fn main() {
     assert!(reload.watches(&button));
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let tags: Vec<_> = fret_base::control_tags_with(fret_widgets::WIDGET_TAGS)
+    let tags: Vec<_> = fret_base::CONTROL_TAGS
+        .iter()
+        .copied()
         .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
         .collect();
     let mut mount = source
