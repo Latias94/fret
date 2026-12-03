@@ -37,7 +37,7 @@ export template Dialog {
             box id=dialog-panel part=content class="app-overlay-surface app-dialog-panel app-overlay-motion" \
                 width="{min(416, max(0, $env.vw - 2 * $space.lg))}" on-dismiss="{on_dismiss ?? on_close}" \
                 role="{role}" labelled-by="#dialog-title" described-by="#dialog-description" {
-                box part=panel flex-direction=column gap=$space.sm {
+                box part=panel flex-direction=column gap=$space.md {
                 text id=dialog-title part=title class=app-overlay-title value="{title}"
                 text id=dialog-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
                 slot body id=body

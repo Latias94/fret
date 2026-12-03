@@ -3,7 +3,7 @@ use std::time::Duration;
 use fret_core::{
     ChangeReason, EditPhase, FocusMode, NodeId, PointerFilter, PointerId, PseudoState, SeatId,
     UiTree,
-    behaviors::{FocusScope, Interaction, KeepLifecycle, LogicalFocusRow},
+    behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow},
     input::{ControlKeys, KeyCode},
     layout::{Length, Position},
     semantics::{Orientation, SemanticsRole as Role},
@@ -557,7 +557,7 @@ impl Tabs {
 }
 
 pub(crate) fn enabled(tree: &UiTree, node: NodeId) -> bool {
-    tree.can_interact_in(tree.interaction_root(node), node, Interaction::Restore)
+    tree.is_available(node)
 }
 
 #[derive(Debug, Default)]

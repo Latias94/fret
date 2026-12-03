@@ -291,7 +291,7 @@ general_properties! {
         "clip-children", "disabled", "dismiss-on-backdrop", "dismiss-on-blur", "dismiss-on-escape", "dismiss-on-wheel",
         "draggable", "drop-allow-ui-descendant",
         "focusable", "hide-when-detached", "interactive-tooltip", "isolate-layer", "mirror-rtl", "open", "read-only", "safe-corridor",
-        "secret", "selected", "sloppy-outside-press", "stop-propagation", "stop-scroll", "trap-pointer", "wrap", "when", "closable", "expanded",
+        "secret", "selected", "sloppy-outside-press", "stop-propagation", "stop-scroll", "trap-pointer", "wrap", "when", "closable", "dirty", "expanded",
     ],
     Text => [
         "anchor", "aria-errormessage", "aria-keyshortcuts", "aria-label", "aria-valuetext", "box-shadow", "class", "clear-text", "clip-path", "described-by", "drag-preview", "fallback", "filter", "font-family",

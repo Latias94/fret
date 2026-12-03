@@ -545,10 +545,9 @@ impl Choices {
                     .map(|(_, key)| UiValue::from(key))
                     .collect();
                 if selected.is_empty() && !self.allow_empty {
-                    let surface = tree.interaction_root(control.root);
-                    let first = self.items(control).find(|(node, _)| {
-                        tree.can_interact_in(surface, *node, Interaction::Restore)
-                    });
+                    let first = self
+                        .items(control)
+                        .find(|(node, _)| tree.is_available(*node));
                     if let Some((_, key)) = first.or_else(|| self.items(control).next()) {
                         selected.push(UiValue::from(key));
                     }
@@ -1065,8 +1064,7 @@ impl BaseRuntime {
         }
         let radio = choices.kind == ControlKind::RadioGroup;
         let preferred = if radio {
-            let surface = tree.interaction_root(root);
-            let eligible = |node| tree.can_interact_in(surface, node, Interaction::Restore);
+            let eligible = |node| tree.is_available(node);
             let selected = control.accepted_value().as_str();
             choices
                 .items(control)

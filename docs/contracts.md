@@ -99,9 +99,9 @@ See [ADR-0013](./adr/0013-retained-lifecycle.md), [ADR-0014](./adr/0014-keyed-vi
   retires input and accessibility immediately. Reopening resumes from the current
   sample and invalidates the retiring `transition_epoch`. Placement supplies the
   animation pivot, including when a popup flips. [ADR-0013](./adr/0013-retained-lifecycle.md)
-- **Semantic state and actions**: The AccessKit bridge reads an explicit optional
-  pressed state from a toggle's `data-pressed` and publishes a button with a toggled
-  state. Editable comboboxes project `EditableComboBox`; string `SetValue` and
+- **Semantic state and actions**: Toggle controls publish `Role::Button` with an
+  explicit `pressed: Option<bool>` semantic property, which the AccessKit bridge
+  projects as `Toggled::True` or `Toggled::False` while keeping plain buttons unset. Editable comboboxes project `EditableComboBox`; string `SetValue` and
   `ReplaceSelectedText` go through the text editor and notify the controller to
   refresh results. `SpinButton` can publish `aria-valuetext` alongside its numeric
   value. Table nodes publish `column_count` from retained collection metadata.

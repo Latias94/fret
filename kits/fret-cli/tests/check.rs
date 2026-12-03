@@ -52,7 +52,7 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
             "toggle",
             "bool",
             "trigger",
-            "switch",
+            "button",
             "checked",
             "data-state",
         ),
@@ -81,7 +81,7 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
         if name == "tabs" {
             assert_eq!(
                 tag["keyed_parts"],
-                serde_json::json!(["tab", "panel", "close"])
+                serde_json::json!(["tab", "panel", "close", "dirty-indicator"])
             );
             assert_eq!(tag["parked_input_keepalive"].as_bool(), Some(true));
         }

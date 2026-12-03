@@ -287,7 +287,9 @@ impl UiTree {
         };
         pub(crate) fn surface_ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ =
             successors(Some(id), |&node| self.state_parent(node));
-        pub(crate) fn is_available(&self, id: NodeId) -> bool = self.surface_ancestors(id)
+        /// Returns whether `id` and its routed ancestors are mounted, painted, non-exiting,
+        /// and eligible independent of transient modal-layer occlusion.
+        pub fn is_available(&self, id: NodeId) -> bool = self.surface_ancestors(id)
             .all(|node| self.available_style(node).is_some());
         /// Returns the system keyboard and accessibility focus.
         pub fn focused(&self) -> Option<NodeId> = self.focused_for_seat(SeatId::PRIMARY);

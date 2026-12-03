@@ -26,7 +26,7 @@ export template ConfirmDialog {
         box id=dialog-panel part=content class="app-overlay-surface app-overlay-motion app-dialog-panel" \
             width="{min(416, $env.vw - 2 * $space.lg)}" on-dismiss="{on_cancel}" \
             labelled-by="#dialog-title" described-by="#dialog-description" {
-            box part=panel flex-direction=column gap=$space.sm {
+            box part=panel flex-direction=column gap=$space.md {
             text id=dialog-title part=title class=app-overlay-title value="{title}"
             text id=dialog-description part=description class=app-overlay-description value="{description == '' ? title : description}"
             slot body id=confirm-dialog-body
@@ -70,7 +70,7 @@ export template AlertDialog {
         }
         box id=alert-dialog-panel part=content class="app-overlay-surface app-overlay-motion app-dialog-panel" \
             width="{min(416, $env.vw - 2 * $space.lg)}" labelled-by="#alert-dialog-title" described-by="#alert-dialog-description" {
-            box part=panel flex-direction=column gap=$space.sm {
+            box part=panel flex-direction=column gap=$space.md {
             text id=alert-dialog-title part=title class=app-overlay-title value="{title}"
             text id=alert-dialog-description part=description class=app-overlay-description value="{description == '' ? title : description}"
             slot body id=alert-dialog-body
