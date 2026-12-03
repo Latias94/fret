@@ -702,6 +702,10 @@ fn number_text_settles_one_frame_and_restores_on_late_rejection() {
     ui.type_number("0070");
     assert!(ui.dispatch(key(KeyCode::Enter)).consumed);
     let edit = ui.state("caliper").edit_key().unwrap();
+    let rejection = WriteRejection {
+        code: "locked".into(),
+        message: "Number is locked".into(),
+    };
     ui.runtime.tick(&mut ui.tree, 0);
     assert_eq!(
         ui.state("caliper").draft_phase(),
@@ -716,15 +720,169 @@ fn number_text_settles_one_frame_and_restores_on_late_rejection() {
     assert_eq!(ui.state("caliper").draft_text(), Some("0070"));
     assert_eq!(ui.text(), "10");
     assert_eq!(ui.tree.text_edit(ui.node("etch")).unwrap().draft(), "10");
-    assert!(ui.acknowledge(
-        edit,
-        WriteOutcome::Rejected(WriteRejection {
-            code: "locked".into(),
-            message: "Number is locked".into()
+    assert!(ui.acknowledge(edit, WriteOutcome::Rejected(rejection.clone())));
+    let state = ui.state("caliper");
+    assert_eq!(state.draft_phase(), Some(DraftPhase::Editing));
+    assert_eq!(state.issue(), Some(&WriteIssue::Rejected(rejection)));
+    assert_ne!(state.edit_key(), Some(edit));
+    assert_eq!(ui.text(), "0070");
+}
+
+#[test]
+fn late_controlled_receipt_can_settle_the_original_edit_after_an_external_change() {
+    let mut ui = Harness::new(&skin(CONTROLLED), defaults());
+    ui.type_number("0070");
+    assert!(ui.dispatch(key(KeyCode::Enter)).consumed);
+    let [action] = ui.store.drain_actions(&mut ui.tree).try_into().unwrap();
+    let edit = ui.runtime.edit_key_for_action(&action).unwrap();
+    ui.runtime.tick(&mut ui.tree, 1);
+    assert_eq!(ui.text(), "10");
+
+    ui.set("remote_caliper", UiValue::F64(19.0));
+    ui.flush();
+    ui.runtime.tick(&mut ui.tree, 2);
+    let state = ui.state("caliper");
+    assert_eq!(state.edit_key(), Some(edit));
+    assert_eq!(state.draft_phase(), Some(DraftPhase::AwaitingReceipt));
+    assert_eq!(state.draft_text(), Some("0070"));
+    assert_eq!(ui.text(), "19");
+    assert!(matches!(
+        state.issue(),
+        Some(WriteIssue::Conflict {
+            current: UiValue::F64(19.0),
+            ..
         })
     ));
-    assert_eq!(ui.state("caliper").draft_phase(), Some(DraftPhase::Editing));
-    assert_eq!(ui.text(), "0070");
+
+    let outcome = WriteOutcome::Accepted {
+        canonical: UiValue::F64(42.0),
+        revision: 8,
+    };
+    assert!(ui.acknowledge(edit, outcome.clone()));
+    assert_eq!(ui.text(), "42");
+    assert_eq!(ui.state("caliper").change_source(), ChangeSource::Keyboard);
+    assert!(ui.state("caliper").issue().is_none());
+    assert!(ui.state("caliper").edit_key().is_none());
+
+    ui.type_number("56");
+    let next = ui.state("caliper").edit_key().unwrap();
+    assert_ne!(edit, next);
+    assert!(!ui.acknowledge(edit, outcome));
+    assert_eq!(ui.state("caliper").edit_key(), Some(next));
+    assert_eq!(ui.text(), "56");
+}
+
+#[test]
+fn canonical_echo_at_a_different_store_revision_keeps_the_receipt_attribution() {
+    let mut ui = Harness::new(&skin(TWO_WAY), defaults());
+    ui.type_number("0070");
+    assert!(ui.dispatch(key(KeyCode::Enter)).consumed);
+    let edit = ui.state("caliper").edit_key().unwrap();
+    assert!(ui.acknowledge(
+        edit,
+        WriteOutcome::Accepted {
+            canonical: UiValue::F64(42.0),
+            revision: 17,
+        }
+    ));
+    ui.runtime.tick(&mut ui.tree, 1);
+    ui.flush();
+    assert_eq!(ui.text(), "42");
+    ui.type_number("50");
+    let next = ui.state("caliper").edit_key().unwrap();
+    let _ = ui.runtime.take_delta();
+    ui.set("remote_caliper", UiValue::F64(42.0));
+    ui.flush();
+    let state = ui.state("caliper");
+    assert_eq!(state.edit_key(), Some(next));
+    assert_eq!(state.revision(), 17);
+    assert_eq!(state.change_source(), ChangeSource::Keyboard);
+    assert!(state.issue().is_none());
+    assert_eq!(ui.text(), "50");
+    assert!(ui.runtime.take_delta().ports.is_empty());
+}
+
+#[test]
+fn cancelling_a_mount_retires_its_queued_request_and_receipt_only() {
+    let source = skin(CONTROLLED);
+    let mut ui = Harness::new(&source, defaults());
+    let other_mount = ui
+        .runtime
+        .mount(
+            &mut ui.tree,
+            &mut ui.store,
+            parse_blueprint(&source).unwrap(),
+            "PaperMachine",
+            Default::default(),
+        )
+        .unwrap();
+    let other_trigger = ui.tree.find_by_key(other_mount.root(), "reed").unwrap();
+    let abandoned = ui.commit("reed", UiValue::Bool(true));
+    let retained = ui
+        .runtime
+        .handle(
+            &mut ui.tree,
+            &mut ui.store,
+            other_mount.root(),
+            ControlInput {
+                target: other_trigger,
+                source: ChangeSource::Gamepad,
+                seat: SeatId(2),
+                event: ControlEvent::Commit(UiValue::Bool(true)),
+            },
+        )
+        .unwrap();
+    ui.focus("etch", SeatId::PRIMARY);
+    let input = ui.node("etch");
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "87".into(),
+            selection_utf16: None,
+        })
+        .consumed
+    );
+    assert!(ui.tree.marked_range_utf16(input).is_some());
+    assert!(ui.state("caliper").edit_key().is_none());
+    let _ = ui.runtime.take_delta();
+    ui.runtime.cancel_mount_edits(&mut ui.tree, &ui.mount);
+    assert!(ui.state("relay").edit_key().is_none());
+    assert!(ui.tree.marked_range_utf16(input).is_none());
+    assert!(!ui.tree.is_text_editing(input));
+    assert_eq!(ui.text(), "10");
+    assert_eq!(
+        ui.runtime.state(retained.control).unwrap().edit_key(),
+        Some(retained)
+    );
+    assert_eq!(ui.runtime.take_delta().cancelled, [abandoned]);
+    let [request] = ui.store.drain_actions(&mut ui.tree).try_into().unwrap();
+    assert_eq!(ui.runtime.edit_key_for_action(&request), Some(retained));
+    let receipt = WriteOutcome::Accepted {
+        canonical: UiValue::Bool(true),
+        revision: 2,
+    };
+    assert!(!ui.acknowledge(abandoned, receipt.clone()));
+    assert!(ui.acknowledge(retained, receipt));
+    assert_eq!(ui.state("relay").accepted_value(), &UiValue::Bool(false));
+}
+
+#[test]
+fn hard_reset_restores_implicit_control_defaults_from_the_current_mount() {
+    let mut ports = LOCAL;
+    ports[2] = r#"default-value="{remote_caliper}""#;
+    let mut ui = Harness::new(&skin(ports), defaults());
+    ui.commit("reed", UiValue::Bool(true));
+    ui.commit("etch", 70.0.into());
+    assert_eq!(ui.state("relay").accepted_value(), &true.into());
+    assert_eq!(ui.text(), "70");
+
+    ui.set("remote_caliper", 42.0.into());
+    ui.runtime
+        .hard_reset_mount_state(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    ui.flush();
+    assert_eq!(ui.state("relay").accepted_value(), &false.into());
+    assert_eq!(ui.text(), "42");
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
 }
 
 #[test]

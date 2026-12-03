@@ -136,7 +136,7 @@ impl Live {
         let shader = gpu.prepare_shader(&mut assets)?;
         let view = gpu.load_page(&mut assets, page)?;
         let (material, glow) = gpu.install_shader(shader);
-        gpu.install_page(sprite.texture, view);
+        gpu.install_page(sprite.texture, view)?;
         let mut hud = Hud::new(blueprint, text, material, sprite)?;
         hud.set_glow(glow);
         Ok(Self {
@@ -220,7 +220,7 @@ impl Live {
             self.hud.set_fonts(fonts);
         }
         if let Some((sprite, view)) = atlas {
-            self.gpu.install_page(sprite.texture, view);
+            self.gpu.install_page(sprite.texture, view)?;
             self.hud.set_sprite(sprite);
         }
         self.pending = Changes::default();

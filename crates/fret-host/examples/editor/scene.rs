@@ -160,14 +160,16 @@ impl SceneGpu {
             COLOR_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let descriptor = ExternalTextureDesc::from_texture(
-            color,
+        let view = color.create_view(&Default::default());
+        let descriptor = ExternalTextureDesc::new(
+            view.clone(),
             ColorTransfer::Linear,
             AlphaMode::Straight,
             fret_wgpu::TextureSamplerDesc::LINEAR,
         );
-        let view = descriptor.view.clone();
-        renderer.register_external_texture(TEXTURE, descriptor);
+        renderer
+            .register_external_texture(TEXTURE, descriptor)
+            .expect("register the editor scene color texture");
         let depth = texture(
             device,
             "Editor scene depth",

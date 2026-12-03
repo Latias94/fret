@@ -26,18 +26,20 @@ fn straight_alpha_srgb_sprite_upload_filters_linear_premultiplied_texels() {
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..TextureSamplerDesc::LINEAR
     };
-    renderer.register_external_texture(
-        texture,
-        fret_wgpu::upload_srgb_sprite(
-            &device,
-            &queue,
-            Some("Straight-alpha fringe fixture"),
-            [2, 1],
-            &[&base, &mip],
-            sampler,
+    renderer
+        .register_external_texture(
+            texture,
+            fret_wgpu::upload_srgb_sprite(
+                &device,
+                &queue,
+                Some("Straight-alpha fringe fixture"),
+                [2, 1],
+                &[&base, &mip],
+                sampler,
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+        .unwrap();
     let mut list = DrawList::new();
     list.push_sprite(
         Rect::new(0.0, 0.0, 9.0, 3.0),
@@ -119,10 +121,12 @@ fn sprite_fit_uses_atlas_region_extent_and_crops_cover_at_the_destination() {
     });
     put(&queue, &atlas, bytemuck::cast_slice(&texels));
     let id = TextureId(12);
-    renderer.register_external_texture(
-        id,
-        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
-    );
+    renderer
+        .register_external_texture(
+            id,
+            texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+        )
+        .unwrap();
     let uv = UvRect {
         u0: 1.0 / 12.0,
         v0: 0.25,
@@ -181,7 +185,11 @@ fn sprite_fit_uses_atlas_region_extent_and_crops_cover_at_the_destination() {
         wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
     );
     put(&queue, &replacement, bytemuck::cast_slice(&[WHITE; 64]));
-    assert!(renderer.update_external_texture(id, texture_desc(&replacement)));
+    assert!(
+        renderer
+            .update_external_texture(id, texture_desc(&replacement))
+            .unwrap()
+    );
     assert_no_upload(
         renderer
             .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -220,10 +228,12 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let id = TextureId(1);
-    renderer.register_external_texture(
-        id,
-        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
-    );
+    renderer
+        .register_external_texture(
+            id,
+            texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+        )
+        .unwrap();
     let uv = UvRect {
         u0: 2.0 / 16.0,
         v0: 2.0 / 16.0,
@@ -287,7 +297,9 @@ fn contained_nine_slice_keeps_mip_gradients_at_zero_left_and_top_edges() {
     let mut state = renderer.create_pass_state();
     let id = TextureId(1);
     let atlas = tiled_texture(&device, &queue, [255, 255, 0, 255]);
-    renderer.register_external_texture(id, texture_desc(&atlas));
+    renderer
+        .register_external_texture(id, texture_desc(&atlas))
+        .unwrap();
     let paint = fret_render::TexturePaint {
         nine_slice: Some(NineSliceInsets {
             left: 0.0,
@@ -356,10 +368,12 @@ fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let texture = TextureId(1);
-    renderer.register_external_texture(
-        texture,
-        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
-    );
+    renderer
+        .register_external_texture(
+            texture,
+            texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+        )
+        .unwrap();
     let mut list = DrawList::new();
     for (y, nine_slice) in [
         (
@@ -437,10 +451,12 @@ fn sprite_tiles_and_radial_sweeps_match_cpu_uv_mapping() {
         std::array::from_fn(|index| [(index % 8) as u8 * 32, (index / 8) as u8 * 32, 128, 255]);
     put(&queue, &atlas, bytemuck::cast_slice(&texels));
     let id = TextureId(1);
-    renderer.register_external_texture(
-        id,
-        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
-    );
+    renderer
+        .register_external_texture(
+            id,
+            texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+        )
+        .unwrap();
     let uv = UvRect {
         u0: 0.125,
         v0: 0.125,
@@ -564,7 +580,9 @@ fn sprites_and_external_views_repeat_and_blend_mips_without_reuploading_geometry
     };
     let original = tiled_texture(&device, &queue, BLUE);
     let descriptor = |texture| texture_desc(texture).with(|desc| desc.sampler = sampler);
-    renderer.register_external_texture(id, descriptor(&original));
+    renderer
+        .register_external_texture(id, descriptor(&original))
+        .unwrap();
 
     let mut list = DrawList::new();
     for (top, use_sprite) in [(0.0, true), (64.0, false)] {
@@ -616,20 +634,28 @@ fn sprites_and_external_views_repeat_and_blend_mips_without_reuploading_geometry
     }
 
     let replacement = tiled_texture(&device, &queue, GREEN);
-    assert!(renderer.update_external_texture(id, descriptor(&replacement)));
+    assert!(
+        renderer
+            .update_external_texture(id, descriptor(&replacement))
+            .unwrap()
+    );
     let updated = capture(&renderer, &state);
     for top in [0, 64] {
         let [red, _, blue, alpha] = at(&pixels, 94, top + 2);
         assert_eq!(at(&updated, 94, top + 2), [red, blue, 0, alpha]);
     }
 
-    assert!(renderer.update_external_texture(
-        id,
-        descriptor(&replacement).with(|desc| {
-            desc.sampler.address_mode_u = wgpu::AddressMode::ClampToEdge;
-            desc.sampler.mipmap_filter = wgpu::MipmapFilterMode::Nearest;
-        })
-    ));
+    assert!(
+        renderer
+            .update_external_texture(
+                id,
+                descriptor(&replacement).with(|desc| {
+                    desc.sampler.address_mode_u = wgpu::AddressMode::ClampToEdge;
+                    desc.sampler.mipmap_filter = wgpu::MipmapFilterMode::Nearest;
+                })
+            )
+            .unwrap()
+    );
     let clamped = capture(&renderer, &state);
     for top in [0, 64] {
         assert_eq!(at(&clamped, 36, top + 4), GREEN);
@@ -741,7 +767,9 @@ fn nine_slice_tile_border_seam_keeps_mip0_without_dpdx_spike() {
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     };
-    renderer.register_external_texture(id, texture_desc(&texture).with(|d| d.sampler = sampler));
+    renderer
+        .register_external_texture(id, texture_desc(&texture).with(|d| d.sampler = sampler))
+        .unwrap();
 
     let mut list = DrawList::new();
     // 34x34 with 1px borders leaves a 32px center tiling a 30px center (2px truncated wrap right

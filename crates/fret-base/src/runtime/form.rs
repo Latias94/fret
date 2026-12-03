@@ -1,25 +1,27 @@
 use fret_core::{
-    ChangeSource, FocusMode, InputEvent, KeyCode, NodeId, NodeKind, PseudoState as P, SeatId,
-    UiTree,
+    ChangeSource, CommitPolicy, FocusMode, InputEvent, KeyCode, NodeId, NodeKind, PseudoState as P,
+    SeatId, UiTree,
     behaviors::Interaction,
     input::ControlKeys,
     semantics::{SemanticsFlags, SemanticsRole as Role},
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
+    patch::MountedBlueprint,
     schema::{PropSpec, PropType},
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{BaseRuntime, authored_order, input::RoutedInput};
+use super::{BaseRuntime, ControlEvent, ControlInput, authored_order, input::RoutedInput};
 use crate::{
-    ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec, ControlState, EditKey,
-    PartCardinality as Count, PartId, WriteIssue, WriteRejection,
+    ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
+    ControlState, EditKey, PartCardinality as Count, PartId, PortKind, ValuePort, WriteIssue,
+    WriteRejection,
     controls::Behavior,
     projector::{Projection, activatable, activation},
-    registry::{INPUT, TRIGGER, action_port, project, schema_parts},
+    registry::{INPUT, TRIGGER, action_port, project, schema_parts, value_ports},
 };
 
 const SUBMIT: &str = "submit";
@@ -46,15 +48,18 @@ const FORM_PARTS: [ControlPartSpec; 2] = [
     ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne),
     ControlPartSpec::new(LABEL.0, Count::ZeroOrOne),
 ];
+const TEXT_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
 
 pub(crate) const FIELD: ControlSpec = ControlSpec {
     tag: "field",
     kind: ControlKind::Field,
     sandbox_tag: SandboxTags::BOX,
     parts: &FIELD_PARTS,
-    ports: &[],
+    ports: &value_ports(TEXT_VALUE),
     schema_parts: &schema_parts(FIELD_PARTS),
     properties: &[
+        TEXT_VALUE.value_properties()[0],
+        TEXT_VALUE.value_properties()[1],
         PropSpec::new("required", PropType::Bool),
         PropSpec::new("required-message", PropType::Text),
         PropSpec::new("valid", PropType::Bool),
@@ -72,6 +77,7 @@ pub(crate) const FIELDSET: ControlSpec = ControlSpec {
     tag: "fieldset",
     kind: ControlKind::Fieldset,
     parts: &FIELDSET_PARTS,
+    ports: &[],
     schema_parts: &schema_parts(FIELDSET_PARTS),
     properties: &[],
     projections: &[project(None, Role::Group, P::INVALID, STATUS)],
@@ -107,6 +113,7 @@ pub(crate) struct Field {
     status: FieldStatus,
     submitted: bool,
     input: Option<NodeId>,
+    text_port: Option<NodeId>,
     previous: Option<FieldValue>,
     containers: SmallVec<[ControlId; 2]>,
 }
@@ -175,8 +182,9 @@ impl FormBehavior {
         UiValue::Null
     }
 
-    pub(crate) fn accepts(&self, _value: &UiValue) -> bool {
-        false
+    pub(crate) fn accepts(&self, value: &UiValue) -> bool {
+        matches!(self, Self::Field(field) if field.text_port.is_some())
+            && matches!(value, UiValue::Str(_) | UiValue::Null)
     }
 
     pub(crate) fn project(
@@ -197,6 +205,12 @@ impl FormBehavior {
             .chain(error.map(|node| (node, Some(ERROR))))
         {
             let mut projection = status.projection();
+            if matches!(self, Self::Field(field) if field.text_port == Some(node)) {
+                projection.pseudo.set(
+                    P::READ_ONLY,
+                    !control.writable() || control.waiting_for_receipt(),
+                );
+            }
             if part != Some(ERROR) {
                 projection.semantics.labelled_by = label;
                 projection.semantics.described_by = error.filter(|_| issue.is_some());
@@ -335,13 +349,80 @@ fn field_issue(field: &Field, issue: Option<WriteRejection>) -> Option<WriteReje
 }
 
 impl BaseRuntime {
+    pub(super) fn configure_text_field(
+        &mut self,
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+        id: ControlId,
+    ) -> bool {
+        let control = &mut self.controls[id];
+        let input = control.part(INPUT);
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return false;
+        };
+        let FormBehavior::Field(field) = behavior.as_mut() else {
+            return false;
+        };
+        // The Field can own the port when the editor has no authored value of its own.
+        let next = input.filter(|&node| {
+            tree.text_edit(node)
+                .and_then(|edit| edit.config())
+                .is_some()
+                && !tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
+                && mount.property_source(node, "value").is_none()
+                && mount.write_binding(node, "value").is_none()
+                && ["value", "default-value"]
+                    .into_iter()
+                    .any(|prop| mount.property_source(control.root, prop).is_some())
+        });
+        std::mem::replace(&mut field.text_port, next) != next
+    }
+
+    pub(super) fn text_field_input(&self, id: ControlId) -> Option<NodeId> {
+        match &self.controls.get(id)?.behavior {
+            Behavior::Form(behavior) => match behavior.as_ref() {
+                FormBehavior::Field(field) => field.text_port,
+                FormBehavior::Group(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn text_field_at(&self, node: NodeId) -> Option<ControlId> {
+        let owner = self.part_owner(node)?;
+        (owner.part == INPUT && self.text_field_input(owner.control) == Some(node))
+            .then_some(owner.control)
+    }
+
     pub(super) fn sync_form(&mut self, tree: &mut UiTree, id: ControlId) {
         let Some(control) = self.controls.get(id) else {
             return;
         };
         if let Behavior::Form(behavior) = &control.behavior {
             match behavior.as_ref() {
-                FormBehavior::Field(_) => self.refresh_field(tree, id, false, false),
+                FormBehavior::Field(field) => {
+                    if let Some(input) = field.text_port
+                        && tree.marked_range_utf16(input).is_none()
+                        && !tree.semantic_flags(input).contains(SemanticsFlags::SECRET)
+                    {
+                        let text = control.displayed_value().as_str().unwrap_or_default();
+                        if matches!(tree.kind(input), Some(NodeKind::Text(current)) if current != text)
+                        {
+                            let _ = tree
+                                .node_mut(input)
+                                .and_then(|mut node| node.set_text(text));
+                        }
+                        if tree.focused() == Some(input)
+                            && tree.window_has_focus(tree.interaction_root(input))
+                            && control.writable()
+                            && !control.waiting_for_receipt()
+                            && !tree.is_text_editing(input)
+                        {
+                            tree.set_text_editing(input, true);
+                        }
+                    }
+                    self.refresh_field(tree, id, false, false);
+                }
                 FormBehavior::Group(group) => {
                     let disabled = tree.pseudo_state(control.root).contains(P::DISABLED);
                     if group.disabled != disabled {
@@ -435,7 +516,15 @@ impl BaseRuntime {
     ) -> (Option<FieldValue>, Option<WriteRejection>, bool) {
         let secret = tree.semantic_flags(target).contains(SemanticsFlags::SECRET);
         let value = tree.marked_range_utf16(target).is_none().then(|| {
-            if let Some(text) = tree
+            if let Some(draft) = nested
+                .filter(|control| !control.secret && !secret)
+                .and_then(|control| control.draft.as_ref())
+            {
+                draft.text.as_ref().map_or_else(
+                    || FieldValue::Value(draft.value.clone()),
+                    |text| FieldValue::Text(text.clone()),
+                )
+            } else if let Some(text) = tree
                 .text_edit(target)
                 .filter(|edit| edit.config().is_some())
             {
@@ -445,12 +534,7 @@ impl BaseRuntime {
                     FieldValue::Text(text.draft().into())
                 }
             } else if let Some(control) = nested.filter(|control| !control.secret && !secret) {
-                FieldValue::Value(
-                    control
-                        .draft_value()
-                        .unwrap_or_else(|| control.accepted_value())
-                        .clone(),
-                )
+                FieldValue::Value(control.accepted_value().clone())
             } else {
                 FieldValue::Value(UiValue::Null)
             }
@@ -486,7 +570,8 @@ impl BaseRuntime {
         let containers = self.form_containers(tree, root);
         let (editor, nested) = input.map_or((root, None), |input| self.field_binding(tree, input));
         let disabled = tree.pseudo_state(editor).contains(P::DISABLED);
-        let (value, issue, nested_edit) = Self::observe_field(tree, editor, nested);
+        let managed = self.text_field_input(id).map(|_| control);
+        let (value, issue, nested_edit) = Self::observe_field(tree, editor, managed.or(nested));
         let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
             return;
         };
@@ -669,6 +754,90 @@ impl BaseRuntime {
                 owner.part == INPUT && self.controls[owner.control].spec.kind == ControlKind::Field
             })
             .map(|owner| owner.control)
+    }
+
+    pub(super) fn route_text_field(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let (Some(node), SeatId::PRIMARY) = (input.before, input.event.seat()) else {
+            return false;
+        };
+        let Some(id) = self.text_field_at(node) else {
+            return false;
+        };
+        let source = input.source();
+        let tree = &mut *input.tree;
+        if tree.marked_range_utf16(node).is_some()
+            || tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
+        {
+            return false;
+        }
+        let control = &self.controls[id];
+        let phase = control.draft_phase();
+        let blurred = tree.focused() != Some(node);
+        let editing = tree.is_text_editing(node);
+        let enter = !input.composing
+            && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+            if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter));
+        let escape = !input.composing
+            && (matches!(input.event, InputEvent::Cancel { .. })
+                || matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+                if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut()));
+        if escape && !editing && phase.is_some() {
+            self.cancel(tree, id, false);
+            self.project(tree, id);
+            return true;
+        }
+        if control.waiting_for_receipt() {
+            return enter;
+        }
+        if !control.writable() || control.port.is_secret(input.store) {
+            return false;
+        }
+        let policy = match control.port {
+            ValuePort::TwoWay { write, .. } => Some(write.commit),
+            _ => None,
+        };
+        if blurred && policy == Some(CommitPolicy::Enter) {
+            self.cancel(tree, id, false);
+            self.project(tree, id);
+            return false;
+        }
+        let Some(text) = tree.text_edit(node).map(|edit| edit.draft()) else {
+            return false;
+        };
+        let current = control
+            .draft_value()
+            .unwrap_or_else(|| control.accepted_value());
+        let changed = current.as_str().unwrap_or_default() != text;
+        let confirm = enter && !editing;
+        let submit = match policy {
+            Some(CommitPolicy::Change) => changed || phase.is_some() && confirm,
+            Some(CommitPolicy::Blur) => blurred,
+            _ => confirm || blurred,
+        };
+        if !changed && !(submit && phase.is_some()) {
+            if confirm && !blurred && policy == Some(CommitPolicy::Blur) {
+                tree.set_text_editing(node, true);
+            }
+            return enter && phase.is_some();
+        }
+        let value = UiValue::from(text);
+        let event = if submit {
+            ControlEvent::Commit(value)
+        } else {
+            ControlEvent::Preview(value)
+        };
+        self.handle(
+            tree,
+            input.store,
+            input.surface,
+            ControlInput {
+                target: node,
+                source,
+                seat: SeatId::PRIMARY,
+                event,
+            },
+        );
+        enter && (confirm || phase.is_some())
     }
 
     pub(super) fn route_form(&mut self, input: &mut RoutedInput<'_>) -> bool {

@@ -16,7 +16,7 @@ use accesskit::{
     TreeInfo, TreeUpdate,
 };
 use fret_core::{
-    NodeEligibility, NodeId, UiTree,
+    NodeEligibility, NodeId, SeatId, UiTree,
     behaviors::{Interaction, LayerKind},
     semantics::{
         A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveRegion,
@@ -242,6 +242,45 @@ struct PublishedNode {
     contents: Option<AccessId>,
     scroll: Option<(AccessId, Node)>,
 }
+
+struct FocusGuard<'a> {
+    tree: &'a UiTree,
+    scope: &'a ProjectionScope,
+    published: &'a HashMap<NodeId, PublishedNode>,
+}
+
+impl FocusGuard<'_> {
+    fn requested(tree: &UiTree, root: NodeId) -> Option<NodeId> {
+        tree.focused_for_seat(SeatId::PRIMARY)
+            .filter(|_| tree.focus_surface(SeatId::PRIMARY) == Some(root))
+    }
+
+    fn resolve(&self, requested: Option<NodeId>, window_active: bool) -> AccessId {
+        let Some(target) = requested.filter(|_| window_active) else {
+            return ROOT;
+        };
+        let mut candidate = None;
+        // A disabled node or unpublished edge rules out focus farther down this route.
+        for id in ancestors(self.tree, target) {
+            let published = self.published.get(&id).filter(|node| {
+                self.tree.kind(id).is_some()
+                    && node.id == access_id(self.tree, id)
+                    && node.parent == self.scope.parent(self.tree, id)
+                    && NodeEligibility::semantics_allow_interaction(node.flags)
+            });
+            if let Some(node) = published {
+                candidate.get_or_insert(node.id);
+            } else {
+                candidate = None;
+            }
+            if self.scope.root_set.contains(&id) {
+                return candidate.unwrap_or(ROOT);
+            }
+        }
+        ROOT
+    }
+}
+
 /// Selects the AccessKit tree and logical-to-device scale of the presented surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraftTarget {
@@ -261,6 +300,7 @@ pub struct Accessibility {
     source_tree: Option<fret_core::TreeId>,
     scope: Option<(NodeId, TreeId)>,
     roots: Vec<NodeId>,
+    requested_focus: Option<NodeId>,
     focus: Option<AccessId>,
     window_active: bool,
     scale: f64,
@@ -343,7 +383,12 @@ impl Accessibility {
                 };
             updates = self.update(tree, root, text, target).into_iter();
             let first = updates.next().unwrap_or_else(|| {
-                update(target.tree_id, false, self.focus(tree, root), Vec::new())
+                update(
+                    target.tree_id,
+                    false,
+                    self.focus.unwrap_or(ROOT),
+                    Vec::new(),
+                )
             });
             if first.tree_id != target.tree_id {
                 retry_announcements = checkpoint;
@@ -389,7 +434,7 @@ impl Accessibility {
             && (!self.presents(tree, root, tree_id)
                 || self.scale != scale
                 || self.origin != origin
-                || self.focus != Some(self.focus(tree, root))
+                || self.requested_focus != FocusGuard::requested(tree, root)
                 || self.window_active != tree.window_has_focus(root)
                 || self.published_announcements
                 || self
@@ -458,7 +503,7 @@ impl Accessibility {
         };
         let mut nodes = self.project(pass, text, changes.into_iter().flatten(), snapshot);
 
-        let focus = self.focus(tree, root);
+        let requested_focus = FocusGuard::requested(tree, root);
         let window_active = tree.window_has_focus(root);
         let mapping_changed = initial || self.scale != scale || self.origin != origin;
         let native = tree_id == TreeId::ROOT;
@@ -517,6 +562,12 @@ impl Accessibility {
             };
             nodes.push((ROOT, envelope(role, children, scale, origin)));
         }
+        let focus = FocusGuard {
+            tree,
+            scope: &scope,
+            published: &self.nodes,
+        }
+        .resolve(requested_focus, window_active);
         if !nodes.is_empty() || self.focus != Some(focus) {
             updates.push(update(tree_id, initial, focus, nodes));
         }
@@ -527,22 +578,13 @@ impl Accessibility {
         updates.extend(graft_after);
         self.scope = Some((root, tree_id));
         self.source_tree = Some(tree.id());
+        self.requested_focus = requested_focus;
         self.focus = Some(focus);
         self.window_active = window_active;
         self.roots = scope.roots;
         self.scale = scale;
         self.origin = origin;
         updates
-    }
-
-    fn focus(&self, tree: &UiTree, root: NodeId) -> AccessId {
-        if !tree.window_has_focus(root) {
-            return ROOT;
-        }
-        tree.focused()
-            .and_then(|id| self.nodes.get(&id))
-            .filter(|node| NodeEligibility::semantics_allow_interaction(node.flags))
-            .map_or(ROOT, |node| node.id)
     }
 
     fn project(

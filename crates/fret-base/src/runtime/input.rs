@@ -4,13 +4,13 @@ use fret_core::{
     input::{
         DispatchOptions, InputResponse, KeyCode, PointerButton, PointerCapture, PointerLockCursor,
     },
-    semantics::{SemanticActionRequest, SemanticsActions},
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
 use fret_data::{DataStore, UiValue};
 
 use super::BaseRuntime;
 use crate::{
-    ControlId, DraftPhase, EditKey, WriteIssue, WriteRejection,
+    ControlId, ControlKind, DraftPhase, EditKey, WriteIssue, WriteRejection,
     controls::{
         Behavior,
         drag_number::{committed_text, scalar},
@@ -187,6 +187,9 @@ impl BaseRuntime {
         control.spec.value_port()?;
         if !control.writable()
             || control.port.is_secret(store)
+            || control.spec.kind == ControlKind::Field
+                && (self.text_field_at(target) != Some(id)
+                    || tree.semantic_flags(target).contains(SemanticsFlags::SECRET))
             || !tree.can_interact_for_seat(surface, input.seat, target, Interaction::Edit)
             || control
                 .part(INPUT)
@@ -218,9 +221,7 @@ impl BaseRuntime {
         if let Some(value) = value
             && let Some(draft) = self.controls[id].draft.as_mut()
         {
-            draft.mode = EditMode::Absolute(value.clone());
-            draft.value = value;
-            draft.text = None;
+            draft.set_absolute(value);
         }
         if submit {
             self.submit(tree, store, id)
@@ -269,6 +270,7 @@ impl BaseRuntime {
             InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. }
         ) && let Some((id, node)) = snapshot.focus.and_then(|node| self.number_input(node))
             && self.controls[id].writable()
+            && !self.controls[id].waiting_for_receipt()
             && !tree.is_text_editing(node)
         {
             tree.set_text_editing(node, true);
@@ -377,7 +379,10 @@ impl BaseRuntime {
             confirmed_field_edit,
             capture_before,
         };
-        let routed = self.route_tabs_close(&mut input)
+        let text_edit = self.route_text_field(&mut input);
+        input.confirmed_field_edit |= text_edit;
+        let routed = text_edit
+            | self.route_tabs_close(&mut input)
             | self.route_number_key(&mut input)
             | self.route_choices(&mut input)
             | self.route_form(&mut input)
@@ -388,6 +393,7 @@ impl BaseRuntime {
             | self.route_layers(&mut input)
             | self.route_feedback(&mut input)
             | self.route_tree_view(&mut input);
+        let confirmed_field_edit = input.confirmed_field_edit;
         response.consumed |= routed;
         if let Some(target) = tree.input_control_key() {
             let key = match event {
@@ -607,10 +613,9 @@ impl BaseRuntime {
         let Some(draft) = control.draft.as_mut() else {
             return false;
         };
-        draft.text = Some(text);
-        if let Some(value) = value.clone() {
-            draft.mode = EditMode::Absolute(value.clone());
-            draft.value = value;
+        let valid = value.is_some();
+        if let Some(value) = value {
+            draft.set_absolute(value);
             if matches!(&control.issue, Some(WriteIssue::Rejected(rejection)) if rejection.code == "invalid-number")
             {
                 control.issue = None;
@@ -621,8 +626,9 @@ impl BaseRuntime {
                 message: "Enter a finite number".into(),
             }));
         }
+        draft.text = Some(text);
         self.start_host_edit(tree, store, id, false);
-        if submit && value.is_some() {
+        if submit && valid {
             self.submit(tree, store, id);
         } else {
             self.project(tree, id);
@@ -729,14 +735,14 @@ impl BaseRuntime {
                     scrub.travel + number.scrub_delta(f64::from(delta[0]), modifiers.shift);
                 if let Some(value) = number.scrub_value(scrub.baseline, travel, modifiers.ctrl) {
                     scrub.travel = travel;
-                    draft.mode = if number.relative() {
-                        EditMode::RelativeDelta(
+                    if number.relative() {
+                        draft.mode = EditMode::RelativeDelta(
                             scalar(&value).unwrap_or(scrub.baseline) - scrub.baseline,
-                        )
+                        );
+                        draft.value = value;
                     } else {
-                        EditMode::Absolute(value.clone())
-                    };
-                    draft.value = value;
+                        draft.set_absolute(value);
+                    }
                     self.project(tree, id);
                 }
                 true

@@ -476,11 +476,36 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 0);
 
     ui.patch(SOURCE);
-    assert!(ui.tables.get(ui.id).is_some());
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table.table.set_rows(vec![Row::new("last")]).unwrap();
+    table
+        .table
+        .set_columns(vec![ColumnDef::new("name", 40.0)])
+        .unwrap();
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    let last_row = table.row_node(&self::row("last")).unwrap();
+    let last_cell = table.cell_node(&self::cell("last", "name")).unwrap();
+    let cell_identity = ui.tree.semantics_id(last_cell);
+    ui.tree.detach_subtree(last_cell).unwrap();
+
     let final_delta = ui.mounted.unmount(&mut ui.tree, &mut ui.store);
-    ui.tables
-        .apply_delta(&mut ui.tree, &ui.store, None, &final_delta, |_, _| {});
+    assert!(final_delta.removed.contains(&ui.id));
+    assert!(ui.tables.get(ui.id).is_some());
+    assert!(ui.tree.kind(last_row).is_none());
+    assert!(ui.tree.kind(last_cell).is_some());
+    let mut retired = Vec::new();
+    for _ in 0..2 {
+        ui.tables
+            .apply_delta(&mut ui.tree, &ui.store, None, &final_delta, |tree, node| {
+                retired.push((node, tree.kind(node).is_some()));
+            });
+    }
+    assert_eq!(retired, [(last_cell, true), (last_row, false)]);
     assert!(ui.tables.get(ui.id).is_none());
+    assert!(ui.tree.node_for_semantics_id(cell_identity).is_none());
     assert!(ui.tree.is_empty());
 }
 

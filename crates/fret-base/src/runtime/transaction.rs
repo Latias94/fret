@@ -2,25 +2,316 @@ use fret_core::{
     ChangeSource, EditMode, EditPhase, NodeId, SeatId, TransactionId, UiAction, UiTree,
     input::CueTrigger,
 };
-use fret_data::{DataStore, PathId, PathOrigin, UiValue, patch::MountedBlueprint};
+use fret_data::{BlueprintError, DataStore, PathId, UiValue, patch::MountedBlueprint};
+use smallvec::SmallVec;
 
-use super::BaseRuntime;
+use super::{BaseRuntime, ControlState};
 use crate::{
-    ControlId, DraftPhase, EditKey, PortDelta, ValuePort, WriteIssue, WriteOutcome, WriteRejection,
+    ControlId, ControlKind, DraftPhase, EditKey, LocalSlotId, PortDelta, PortMode, ValuePort,
+    WriteIssue, WriteOutcome, WriteRejection,
     controls::Behavior,
+    port::WriteRoute,
     registry::INPUT,
     write::{Draft, InFlightWrite},
 };
 
+/// Drives one control's retained value and its entries in the sparse write queue.
+struct ControlledPort<'a> {
+    id: ControlId,
+    control: &'a mut ControlState,
+    writes: &'a mut SmallVec<[InFlightWrite; 4]>,
+}
+
+enum Observation {
+    Unchanged,
+    External {
+        value: UiValue,
+        revision: u64,
+    },
+    Accepted {
+        key: EditKey,
+        value: UiValue,
+        revision: u64,
+    },
+}
+
+enum Submission {
+    Accepted { value: UiValue, revision: u64 },
+    Rejected(WriteRejection),
+    Pending,
+}
+
+impl ControlledPort<'_> {
+    fn begin(
+        &mut self,
+        tree: &UiTree,
+        target: NodeId,
+        surface: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+    ) -> Option<EditKey> {
+        if let Some(draft) = &self.control.draft {
+            return (draft.key.seat == seat && draft.phase == DraftPhase::Editing)
+                .then_some(draft.key);
+        }
+        let key = EditKey {
+            control: self.id,
+            generation: self.control.generation,
+            seat,
+            tx: TransactionId::allocate().0,
+        };
+        let value = self.control.accepted.clone();
+        self.control.draft = Some(Draft {
+            key,
+            target,
+            control_identity: tree.semantics_id(self.control.root),
+            target_identity: tree.semantics_id(target),
+            surface: tree.surface_origin(surface),
+            source,
+            mode: EditMode::Absolute(value.clone()),
+            value,
+            phase: DraftPhase::Editing,
+            text: None,
+            scrub: None,
+            host_target: None,
+        });
+        Some(key)
+    }
+
+    fn emit_begin(&mut self, tree: &mut UiTree, store: &DataStore, path: PathId, relative: bool) {
+        let Some(draft) = self.control.draft.as_mut() else {
+            return;
+        };
+        if draft.host_target.is_some() || draft.phase != DraftPhase::Editing {
+            return;
+        }
+        let target = store
+            .vector_projection(path)
+            .map_or((path, None), |(path, channel)| (path, Some(channel)));
+        draft.host_target = Some(target);
+        let mode = if relative {
+            EditMode::RelativeDelta(0.0)
+        } else {
+            EditMode::Absolute(self.control.accepted.clone())
+        };
+        tree.emit_action(path_action(
+            self.control.root,
+            target,
+            draft,
+            mode,
+            EditPhase::Begin,
+        ));
+    }
+
+    fn submit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        route: WriteRoute,
+        frame: u64,
+    ) -> Option<(EditKey, Submission)> {
+        let draft = self.control.draft.as_ref()?;
+        if draft.phase != DraftPhase::Editing
+            || !draft.matches_nodes(tree, self.control.root)
+            || !self.control.writable()
+            || self.control.port.is_secret(store)
+            || !self.control.behavior.accepts(&draft.value)
+            || self
+                .control
+                .part(INPUT)
+                .is_some_and(|node| tree.marked_range_utf16(node).is_some())
+        {
+            return None;
+        }
+        let key = draft.key;
+        let value = draft.value.clone();
+        let action = match route {
+            WriteRoute::Local => {
+                let revision = self.control.revision.wrapping_add(1);
+                return Some((key, Submission::Accepted { value, revision }));
+            }
+            WriteRoute::LocalPath(path) => {
+                let result = store.commit_local_value(path, value.clone()).map_or_else(
+                    || {
+                        Submission::Rejected(WriteRejection {
+                            code: "local-write".into(),
+                            message: "The local path rejected this value".into(),
+                        })
+                    },
+                    |revision| Submission::Accepted { value, revision },
+                );
+                return Some((key, result));
+            }
+            WriteRoute::HostPath(path) => {
+                self.emit_begin(tree, store, path, false);
+                let draft = self.control.draft.as_ref()?;
+                path_action(
+                    self.control.root,
+                    draft.host_target?,
+                    draft,
+                    draft.mode.clone(),
+                    EditPhase::Commit,
+                )
+            }
+            WriteRoute::Request(action) => UiAction::Trigger {
+                source: self.control.root,
+                action,
+                payload: Some(value.clone()),
+                source_kind: draft.source,
+                seat: key.seat,
+                surface: draft.surface,
+                tx: TransactionId(key.tx),
+                point: None,
+                command_context: None,
+            },
+        };
+        self.control.draft.as_mut()?.phase = DraftPhase::Settling;
+        self.control.issue = None;
+        self.writes.push(InFlightWrite {
+            key,
+            expected: value,
+            submitted_frame: frame,
+            acknowledged_revision: None,
+        });
+        tree.emit_action(action);
+        tree.request_anim_frame(self.control.root);
+        Some((key, Submission::Pending))
+    }
+
+    fn observe(&mut self, value: UiValue, revision: Option<u64>, reset: bool) -> Observation {
+        let control = &mut *self.control;
+        if !reset && control.observed == value && control.observed_revision == revision {
+            return Observation::Unchanged;
+        }
+        let previous = std::mem::replace(&mut control.observed, value.clone());
+        control.observed_revision = revision;
+        if reset {
+            return Observation::External {
+                value,
+                revision: revision.unwrap_or_default(),
+            };
+        }
+
+        let already_accepted = control.accepted == value;
+        let mut echo = false;
+        let mut superseded = false;
+        self.writes.retain(|write| {
+            let Some(acknowledged) = write
+                .acknowledged_revision
+                .filter(|_| write.key.control == self.id)
+            else {
+                return true;
+            };
+            let matches = write.expected == value
+                && (already_accepted || revision.is_none_or(|actual| actual == acknowledged));
+            let passed = revision.is_some_and(|actual| actual >= acknowledged);
+            echo |= matches;
+            superseded |= passed;
+            !matches && !passed
+        });
+        if echo || already_accepted || previous == value && !superseded {
+            return Observation::Unchanged;
+        }
+
+        let revision = revision.unwrap_or_else(|| control.revision.wrapping_add(1));
+        if let Some(key) = control.edit_key() {
+            let matching_proposal = self.writes.iter().any(|write| {
+                write.key == key && write.acknowledged_revision.is_none() && write.expected == value
+            });
+            if matching_proposal {
+                // A request port can be acknowledged by its matching readback. A host binding
+                // uses a typed receipt so a store write alone cannot complete the transaction.
+                return if control.port.mode() == PortMode::Controlled {
+                    Observation::Accepted {
+                        key,
+                        value,
+                        revision,
+                    }
+                } else {
+                    Observation::Unchanged
+                };
+            }
+            control.issue = Some(WriteIssue::Conflict {
+                current: value.clone(),
+                revision,
+            });
+        }
+        Observation::External { value, revision }
+    }
+
+    fn pending(&self, tree: &UiTree, key: EditKey) -> bool {
+        self.control.draft.as_ref().is_some_and(|draft| {
+            draft.key == key
+                && draft.phase != DraftPhase::Editing
+                && draft.matches_nodes(tree, self.control.root)
+        }) && self
+            .writes
+            .iter()
+            .any(|write| write.key == key && write.acknowledged_revision.is_none())
+    }
+
+    fn accept(
+        &mut self,
+        tree: &UiTree,
+        key: EditKey,
+        value: &UiValue,
+        revision: u64,
+        readback: bool,
+    ) -> Option<ChangeSource> {
+        let draft = self
+            .control
+            .draft
+            .take_if(|draft| draft.key == key && draft.matches_nodes(tree, self.control.root))?;
+        self.writes.retain(|write| write.key != key);
+        self.control.issue = None;
+        if readback {
+            let earlier_readback = self
+                .writes
+                .iter()
+                .any(|write| write.key.control == self.id && write.acknowledged_revision.is_some());
+            if self.control.observed != *value
+                || earlier_readback && self.control.observed_revision != Some(revision)
+            {
+                self.writes.push(InFlightWrite {
+                    key,
+                    expected: value.clone(),
+                    submitted_frame: 0,
+                    acknowledged_revision: Some(revision),
+                });
+            }
+        }
+        Some(draft.source)
+    }
+
+    fn reject(&mut self, key: EditKey, issue: WriteIssue) {
+        self.writes.retain(|write| write.key != key);
+        if let Some(draft) = self.control.draft.as_mut()
+            && draft.phase != DraftPhase::Editing
+        {
+            draft.reopen();
+        }
+        self.control.issue = Some(issue);
+    }
+
+    fn cancel(&mut self, invalidate: bool) -> Option<Draft> {
+        if invalidate {
+            self.control.generation = self.control.generation.wrapping_add(1);
+            self.writes.retain(|write| write.key.control != self.id);
+        }
+        let draft = self.control.draft.take()?;
+        self.control.issue = None;
+        self.writes.retain(|write| write.key != draft.key);
+        Some(draft)
+    }
+}
+
 impl BaseRuntime {
-    fn transactional_path(&self, store: &DataStore, path: PathId) -> bool {
-        store.origin(path) == Some(PathOrigin::Host)
-            || self.transactional_row_source.is_some_and(|source| {
-                let path = store.vector_projection(path).map_or(path, |(base, _)| base);
-                store
-                    .row_projection(path)
-                    .is_some_and(|(list, ..)| list == source)
-            })
+    fn controlled_port(&mut self, id: ControlId) -> Option<ControlledPort<'_>> {
+        Some(ControlledPort {
+            id,
+            control: self.controls.get_mut(id)?,
+            writes: &mut self.in_flight_writes,
+        })
     }
 
     pub(super) fn sync_port(
@@ -30,15 +321,26 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
     ) {
-        let control = &self.controls[id];
-        let root = control.root;
-        let Some(spec) = control.spec.value_port() else {
+        let Some(spec) = self.controls[id].spec.value_port() else {
             return;
         };
-        let next = ValuePort::resolve(mount, root, id, spec);
+        let editor_changed = self.configure_text_field(tree, mount, id);
+        let control = &self.controls[id];
+        let root = control.root;
+        let unbound_field =
+            control.spec.kind == ControlKind::Field && self.text_field_input(id).is_none();
+        if unbound_field && !editor_changed {
+            return;
+        }
+        let next = if unbound_field {
+            ValuePort::Local(LocalSlotId(id))
+        } else {
+            ValuePort::resolve(mount, root, id, spec)
+        };
         let initial = !control.initialized;
-        let changed = initial || control.port != next;
-        if changed && !initial {
+        let port_changed = control.port != next;
+        let changed = initial || port_changed || editor_changed;
+        if port_changed && !initial {
             let previous = &control.port;
             let delta = if previous.mode() == next.mode() {
                 PortDelta::PathChanged {
@@ -56,6 +358,8 @@ impl BaseRuntime {
                 }
             };
             self.delta.ports.push(delta);
+        }
+        if changed && !initial {
             self.cancel(tree, id, true);
         }
         let revision = next.revision(store);
@@ -72,7 +376,7 @@ impl BaseRuntime {
         control.port = next;
         control.initialized = true;
         let privacy_changed = std::mem::replace(&mut control.secret, secret) != secret;
-        let value = if secret {
+        let value = if secret || unbound_field {
             UiValue::Null
         } else if matches!(control.port, ValuePort::Local(_)) {
             if !changed {
@@ -93,76 +397,23 @@ impl BaseRuntime {
                 .active_prop(store, root, spec.name)
                 .unwrap_or_default()
         };
-        if !changed
-            && !privacy_changed
-            && control.observed == value
-            && control.observed_revision == revision
-        {
-            return;
-        }
-        let previous = std::mem::replace(&mut control.observed, value.clone());
-        control.observed_revision = revision;
-        if changed || privacy_changed {
-            self.publish_value(
-                id,
+        match self.controlled_port(id).expect("attached control").observe(
+            value,
+            revision,
+            changed || privacy_changed,
+        ) {
+            Observation::Unchanged => {}
+            Observation::External { value, revision } => {
+                self.publish_value(id, value, revision, ChangeSource::Programmatic);
+            }
+            Observation::Accepted {
+                key,
                 value,
-                revision.unwrap_or_default(),
-                ChangeSource::Programmatic,
-            );
-            return;
-        }
-        let readback = self
-            .in_flight_writes
-            .iter()
-            .find(|write| {
-                write.key.control == id
-                    && write.expected == value
-                    && write
-                        .acknowledged_revision
-                        .is_some_and(|expected| revision.is_none_or(|actual| actual == expected))
-            })
-            .map(|write| write.key);
-        let mut superseded = false;
-        self.in_flight_writes.retain(|write| {
-            if write.key.control != id {
-                return true;
-            }
-            let passed = write
-                .acknowledged_revision
-                .is_some_and(|expected| revision.is_some_and(|actual| actual >= expected));
-            superseded |= passed;
-            Some(write.key) != readback && !passed
-        });
-        if readback.is_some() || previous == value && (!superseded || control.accepted == value) {
-            return;
-        }
-        let pending = control.edit_key().and_then(|key| {
-            self.in_flight_writes
-                .iter()
-                .find(|write| write.key == key && write.acknowledged_revision.is_none())
-        });
-        let awaits_host_receipt =
-            matches!(control.port, ValuePort::TwoWay { .. }) && pending.is_some();
-        let revision = revision.unwrap_or_else(|| self.controls[id].revision.wrapping_add(1));
-        if let Some(write) = pending.filter(|write| write.expected == value) {
-            if !awaits_host_receipt {
-                let (key, source) = (write.key, write.source);
-                self.in_flight_writes.retain(|write| write.key != key);
-                self.accept(tree, store, key, value, revision, source);
-            }
-            return;
-        }
-        if self.controls[id].draft.is_some() {
-            if !awaits_host_receipt && self.controls[id].draft_phase() != Some(DraftPhase::Editing)
-            {
-                self.reopen_after_outcome(tree, id);
-            }
-            self.controls[id].issue = Some(WriteIssue::Conflict {
-                current: value.clone(),
                 revision,
-            });
+            } => {
+                self.accept(tree, store, key, value, revision, false);
+            }
         }
-        self.publish_value(id, value, revision, ChangeSource::Programmatic);
     }
 
     pub(super) fn begin(
@@ -174,31 +425,9 @@ impl BaseRuntime {
         seat: SeatId,
         source: ChangeSource,
     ) -> Option<EditKey> {
-        let control = self.controls.get_mut(id)?;
-        if let Some(draft) = &control.draft {
-            return (draft.key.seat == seat && draft.phase == DraftPhase::Editing)
-                .then_some(draft.key);
-        }
-        let key = EditKey {
-            control: id,
-            generation: control.generation,
-            seat,
-            tx: TransactionId::allocate().0,
-        };
-        let value = control.accepted.clone();
-        let draft = Draft {
-            key,
-            target,
-            surface: tree.surface_origin(surface),
-            source,
-            mode: EditMode::Absolute(value.clone()),
-            value,
-            phase: DraftPhase::Editing,
-            text: None,
-            scrub: None,
-            host_target: None,
-        };
-        control.draft = Some(draft);
+        let key = self
+            .controlled_port(id)?
+            .begin(tree, target, surface, seat, source)?;
         self.active_edits.insert(id);
         Some(key)
     }
@@ -210,33 +439,12 @@ impl BaseRuntime {
         id: ControlId,
         relative: bool,
     ) {
-        let ValuePort::TwoWay { write, .. } = self.controls[id].port else {
-            return;
-        };
-        if !self.transactional_path(store, write.path) {
-            return;
-        }
-        let control = &mut self.controls[id];
-        let Some(draft) = &mut control.draft else {
-            return;
-        };
-        if draft.host_target.is_none() {
-            let target = store
-                .vector_projection(write.path)
-                .map_or((write.path, None), |(path, channel)| (path, Some(channel)));
-            draft.host_target = Some(target);
-            let mode = if relative {
-                EditMode::RelativeDelta(0.0)
-            } else {
-                EditMode::Absolute(control.accepted.clone())
-            };
-            tree.emit_action(path_action(
-                control.root,
-                target,
-                draft,
-                mode,
-                EditPhase::Begin,
-            ));
+        if let Some(WriteRoute::HostPath(path)) = self.controls[id]
+            .port
+            .write_route(store, self.transactional_row_source)
+            && let Some(mut port) = self.controlled_port(id)
+        {
+            port.emit_begin(tree, store, path, relative);
         }
     }
 
@@ -246,82 +454,30 @@ impl BaseRuntime {
         store: &mut DataStore,
         id: ControlId,
     ) -> Option<EditKey> {
-        let port = &self.controls.get(id)?.port;
-        let writes_locally = matches!(port, ValuePort::TwoWay { write, .. }
-            if port.writes_locally(store) && !self.transactional_path(store, write.path));
-        let control = &mut self.controls[id];
-        let draft = control.draft.as_mut()?;
-        if draft.phase != DraftPhase::Editing
-            || control.port.is_secret(store)
-            || !control.behavior.accepts(&draft.value)
-        {
-            return None;
-        }
-        if let Some(input) = control.part(INPUT)
-            && tree.marked_range_utf16(input).is_some()
-        {
-            return None;
-        }
-        let draft = control.draft.as_mut()?;
-        let key = draft.key;
-        let source = draft.source;
-        let value = draft.value.clone();
-        match control.port {
-            ValuePort::Local(_) => {
-                let revision = control.revision.wrapping_add(1);
-                self.accept(tree, store, key, value, revision, source);
-            }
-            ValuePort::TwoWay { write, .. } if writes_locally => {
-                if let Some(revision) = store.commit_local_value(write.path, value.clone()) {
-                    self.accept_with_readback(tree, store, key, value, revision, source);
-                } else {
-                    control.issue = Some(WriteIssue::Rejected(WriteRejection {
-                        code: "local-write".into(),
-                        message: "The local path rejected this value".into(),
-                    }));
-                    self.finish_menu_write(tree, key, false);
-                }
-            }
-            _ => {
-                self.start_host_edit(tree, store, id, false);
-                let control = &mut self.controls[id];
-                let draft = control.draft.as_mut()?;
-                let action = match control.port {
-                    ValuePort::TwoWay { .. } => path_action(
-                        control.root,
-                        draft.host_target?,
-                        draft,
-                        draft.mode.clone(),
-                        EditPhase::Commit,
-                    ),
-                    ValuePort::Controlled {
-                        request: Some(action),
-                        ..
-                    } => UiAction::Trigger {
-                        source: control.root,
-                        action,
-                        payload: Some(value.clone()),
-                        source_kind: source,
-                        seat: key.seat,
-                        surface: draft.surface,
-                        tx: TransactionId(key.tx),
-                        point: None,
-                        command_context: None,
-                    },
-                    _ => return None,
-                };
-                draft.phase = DraftPhase::Settling;
-                control.issue = None;
-                tree.emit_action(action);
-                self.in_flight_writes.push(InFlightWrite {
+        let route = self
+            .controls
+            .get(id)?
+            .port
+            .write_route(store, self.transactional_row_source)?;
+        let frame = self.frame;
+        let (key, submission) = self
+            .controlled_port(id)?
+            .submit(tree, store, route, frame)?;
+        match submission {
+            Submission::Accepted { value, revision } => {
+                self.accept(
+                    tree,
+                    store,
                     key,
-                    source,
-                    expected: value,
-                    submitted_frame: self.frame,
-                    acknowledged_revision: None,
-                });
-                tree.request_anim_frame(control.root);
+                    value,
+                    revision,
+                    matches!(route, WriteRoute::LocalPath(_)),
+                );
             }
+            Submission::Rejected(rejection) => {
+                self.reject(tree, key, WriteIssue::Rejected(rejection))
+            }
+            Submission::Pending => {}
         }
         self.project(tree, id);
         Some(key)
@@ -354,48 +510,33 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return false;
         }
-        let Some(control) = self.controls.get(key.control) else {
+        let Some(port) = self.controlled_port(key.control) else {
             return false;
         };
-        if control.edit_key() != Some(key)
-            || tree.kind(control.root).is_none()
-            || control.port.is_secret(store)
-        {
+        if port.control.port.is_secret(store) || !port.pending(tree, key) {
             return false;
         }
-        let Some(index) = self
-            .in_flight_writes
-            .iter()
-            .position(|write| write.key == key && write.acknowledged_revision.is_none())
-        else {
-            return false;
-        };
         match outcome {
             WriteOutcome::Accepted {
                 canonical,
                 revision,
-            } if control.behavior.accepts(&canonical) => {
-                self.accept_with_readback(
-                    tree,
-                    store,
-                    key,
-                    canonical,
-                    revision,
-                    self.in_flight_writes[index].source,
-                );
+            } if port.control.behavior.accepts(&canonical) => {
+                self.accept(tree, store, key, canonical, revision, true);
             }
             WriteOutcome::Rejected(rejection) => {
-                self.in_flight_writes.remove(index);
-                self.reopen_after_outcome(tree, key.control);
-                self.controls[key.control].issue = Some(WriteIssue::Rejected(rejection));
+                self.reject(tree, key, WriteIssue::Rejected(rejection))
             }
-            WriteOutcome::Conflict { current, revision } if control.behavior.accepts(&current) => {
-                self.in_flight_writes.remove(index);
-                self.reopen_after_outcome(tree, key.control);
-                self.controls[key.control].issue = Some(WriteIssue::Conflict {
-                    current: current.clone(),
-                    revision,
-                });
+            WriteOutcome::Conflict { current, revision }
+                if port.control.behavior.accepts(&current) =>
+            {
+                self.reject(
+                    tree,
+                    key,
+                    WriteIssue::Conflict {
+                        current: current.clone(),
+                        revision,
+                    },
+                );
                 self.publish_value(key.control, current, revision, ChangeSource::Programmatic);
             }
             _ => return false,
@@ -413,59 +554,22 @@ impl BaseRuntime {
         self.frame = frame;
         for index in 0..self.in_flight_writes.len() {
             let write = &self.in_flight_writes[index];
-            if write.acknowledged_revision.is_none()
-                && frame > write.submitted_frame
-                && let Some(draft) = self
-                    .controls
-                    .get_mut(write.key.control)
-                    .and_then(|control| control.draft.as_mut())
-                && draft.key == write.key
-                && draft.phase == DraftPhase::Settling
+            if let Some(draft) = self
+                .controls
+                .get_mut(write.key.control)
+                .and_then(|control| control.draft.as_mut())
+                && write.advance(draft, frame)
             {
-                draft.phase = DraftPhase::AwaitingReceipt;
                 self.project(tree, write.key.control);
             }
         }
     }
 
-    fn reopen_after_outcome(&mut self, tree: &mut UiTree, id: ControlId) {
-        if let Some(draft) = self.controls[id].draft.as_mut() {
-            let key = draft.key;
-            self.in_flight_writes.retain(|write| write.key != key);
-            draft.key.tx = TransactionId::allocate().0;
-            draft.phase = DraftPhase::Editing;
-            draft.host_target = None;
+    fn reject(&mut self, tree: &mut UiTree, key: EditKey, issue: WriteIssue) {
+        if let Some(mut port) = self.controlled_port(key.control) {
+            port.reject(key, issue);
             self.finish_menu_write(tree, key, false);
         }
-    }
-
-    fn accept_with_readback(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        key: EditKey,
-        value: UiValue,
-        revision: u64,
-        source: ChangeSource,
-    ) {
-        self.in_flight_writes.retain(|write| write.key != key);
-        let control = &self.controls[key.control];
-        let earlier_readback = self
-            .in_flight_writes
-            .iter()
-            .any(|write| write.key.control == key.control && write.acknowledged_revision.is_some());
-        if control.observed != value
-            || earlier_readback && control.observed_revision != Some(revision)
-        {
-            self.in_flight_writes.push(InFlightWrite {
-                key,
-                source,
-                expected: value.clone(),
-                submitted_frame: self.frame,
-                acknowledged_revision: Some(revision),
-            });
-        }
-        self.accept(tree, store, key, value, revision, source);
     }
 
     fn accept(
@@ -475,14 +579,18 @@ impl BaseRuntime {
         key: EditKey,
         value: UiValue,
         revision: u64,
-        source: ChangeSource,
+        readback: bool,
     ) {
+        let Some(source) = self
+            .controlled_port(key.control)
+            .and_then(|mut port| port.accept(tree, key, &value, revision, readback))
+        else {
+            return;
+        };
         let closed = value == UiValue::Bool(false);
         self.active_edits.remove(&key.control);
         let changed = self.publish_value(key.control, value, revision, source);
-        let control = &mut self.controls[key.control];
-        control.draft = None;
-        control.issue = None;
+        let control = &self.controls[key.control];
         if let Some(input) = control.part(INPUT) {
             let _ = tree.cancel_text_editing(input);
         }
@@ -545,22 +653,118 @@ impl BaseRuntime {
         true
     }
 
-    pub(super) fn cancel(&mut self, tree: &mut UiTree, id: ControlId, invalidate: bool) {
-        self.cancel_range_drag(tree, id);
-        let Some(control) = self.controls.get_mut(id) else {
+    /// Cancels edits and restores authored state and local value ports for this mount.
+    /// Deliver the mount's delta through the usual reconciliation path before presenting it.
+    pub fn hard_reset_mount_state(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &mut MountedBlueprint,
+    ) -> Result<(), BlueprintError> {
+        let attached = self.owns(tree, store) && mount.tracks_changes(store);
+        if attached {
+            self.cancel_mount_edits(tree, mount);
+        }
+        mount.hard_reset_state(tree, store)?;
+        if !attached {
+            return Ok(());
+        }
+        let Some(controls) = self.mount_controls.get(&mount.root_instance()) else {
+            return Ok(());
+        };
+        let mut local: SmallVec<[_; 8]> = controls
+            .ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let control = &self.controls[id];
+                control.spec.value_port().is_some()
+                    && control.port.mode() == PortMode::Local
+                    && mount.is_live_node(control.root)
+            })
+            .collect();
+        local.sort_unstable();
+        for id in local {
+            self.controls[id].initialized = false;
+            self.sync_port(tree, store, mount, id);
+            self.project(tree, id);
+        }
+        Ok(())
+    }
+
+    /// Cancels controller edits and invalidates pending receipts before resetting this mount.
+    pub fn cancel_mount_edits(&mut self, tree: &mut UiTree, mount: &MountedBlueprint) {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) || mount.tree_id() != tree.id() {
+            return;
+        }
+        let Some(controls) = self.mount_controls.get(&mount.root_instance()) else {
             return;
         };
-        if invalidate {
-            control.generation = control.generation.wrapping_add(1);
-            self.in_flight_writes
-                .retain(|write| write.key.control != id);
+        let focused_input = tree.focused().filter(|&node| {
+            self.part_owner(node)
+                .is_some_and(|owner| owner.part == INPUT && controls.ids.contains(&owner.control))
+        });
+        let tree_views: SmallVec<[_; 4]> = self
+            .pooled_trees
+            .intersection(&controls.ids)
+            .copied()
+            .collect();
+        let mut affected: SmallVec<[_; 8]> = self
+            .active_edits
+            .intersection(&controls.ids)
+            .copied()
+            .collect();
+        affected.extend(self.in_flight_writes.iter().filter_map(|write| {
+            controls
+                .ids
+                .contains(&write.key.control)
+                .then_some(write.key.control)
+        }));
+        affected.extend(
+            self.range_drags
+                .values()
+                .copied()
+                .filter(|id| controls.ids.contains(id)),
+        );
+        affected.sort_unstable();
+        affected.dedup();
+        if !affected.is_empty() {
+            tree.retain_actions(|action| {
+                matches!(
+                    action,
+                    UiAction::SetPath {
+                        phase: EditPhase::Cancel,
+                        ..
+                    }
+                ) || self
+                    .edit_key_for_action(action)
+                    .is_none_or(|key| affected.binary_search(&key.control).is_err())
+            });
         }
-        let Some(draft) = control.draft.take() else {
+        for id in affected {
+            self.cancel(tree, id, true);
+            self.project(tree, id);
+        }
+        for id in tree_views {
+            self.cancel_tree_rename(tree, id, true);
+            self.project(tree, id);
+        }
+        // Preedit can already be active before a controller draft is created.
+        if let Some(input) = focused_input {
+            let _ = tree.cancel_text_editing(input);
+        }
+    }
+
+    pub(super) fn cancel(&mut self, tree: &mut UiTree, id: ControlId, invalidate: bool) {
+        self.cancel_range_drag(tree, id);
+        let Some(draft) = self
+            .controlled_port(id)
+            .and_then(|mut port| port.cancel(invalidate))
+        else {
             return;
         };
         self.active_edits.remove(&id);
-        control.issue = None;
-        self.in_flight_writes.retain(|write| write.key != draft.key);
+        let control = &self.controls[id];
         self.delta.cancelled.push(draft.key);
         if let Some(scrub) = &draft.scrub {
             self.scrubs.remove(&scrub.pointer);

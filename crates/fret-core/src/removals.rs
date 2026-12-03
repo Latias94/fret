@@ -44,10 +44,19 @@ pub(crate) struct Removals {
 impl Removals {
     fn subscribe(&self, tree: TreeId) -> RemovalCursor {
         let next = Arc::new(AtomicU64::new(self.start + self.nodes.len() as u64));
-        self.readers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::downgrade(&next));
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        if readers.len() == readers.capacity() {
+            // Reclaim abandoned positions even when the tree never removes a node.
+            readers.retain(|reader| reader.strong_count() != 0);
+            if readers.len() <= readers.capacity() / 4 {
+                readers.shrink_to_fit();
+            }
+            // Leave headroom after collecting only a few positions so churn near
+            // capacity does not repeatedly scan the live registry.
+            let headroom = readers.len() / 2 + 1;
+            readers.reserve(headroom);
+        }
+        readers.push(Arc::downgrade(&next));
         RemovalCursor {
             tree,
             next,
@@ -89,6 +98,16 @@ impl UiTree {
         self.removals.subscribe(self.id())
     }
 
+    /// Number of removal positions retained in the registry, including dropped cursors
+    /// awaiting compaction. Reading this diagnostic does not sweep the registry.
+    pub fn removal_subscriber_slots(&self) -> usize {
+        self.removals
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /// Reads unseen removals without waiting. A cursor from another tree yields no items.
     /// If history expired, the cursor advances to the end and the caller must prune its own cache.
     pub fn drain_removals<'a>(
@@ -115,5 +134,47 @@ impl UiTree {
             .inspect(|_| {
                 cursor.next.fetch_add(1, Ordering::Relaxed);
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_tree_reclaims_dropped_cursors_during_subscription_churn() {
+        let tree = UiTree::new();
+        let persistent = tree.removal_cursor();
+        for _ in 0..800 {
+            drop(tree.removal_cursor());
+            assert!(tree.removal_subscriber_slots() <= 4);
+            let readers = tree.removals.readers.lock().unwrap();
+            assert_eq!(
+                readers
+                    .iter()
+                    .filter(|reader| reader.strong_count() != 0)
+                    .count(),
+                1
+            );
+        }
+        assert!(persistent.is_live());
+    }
+
+    #[test]
+    fn a_nearly_full_live_registry_gets_headroom_after_sweeping() {
+        let tree = UiTree::new();
+        let mut cursors = Vec::new();
+        loop {
+            cursors.push(tree.removal_cursor());
+            let readers = tree.removals.readers.lock().unwrap();
+            if readers.len() >= 32 && readers.len() == readers.capacity() {
+                break;
+            }
+        }
+        drop(cursors.pop());
+        cursors.push(tree.removal_cursor());
+        let readers = tree.removals.readers.lock().unwrap();
+        assert_eq!(readers.len(), cursors.len());
+        assert!(readers.capacity() - readers.len() >= cursors.len() / 4);
     }
 }

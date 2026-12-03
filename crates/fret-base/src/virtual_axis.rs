@@ -503,13 +503,33 @@ pub enum PoolChange<'a, K> {
     },
 }
 
+/// The binding of a physical [`NodePool`] slot when deferred work was captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeSlotToken {
+    tree: TreeId,
+    node: NodeId,
+    generation: u64,
+}
+
+impl NodeSlotToken {
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NodeSlot {
+    node: NodeId,
+    generation: u64,
+}
+
 /// Owns the row slots for one tree. The caller attaches and lays out slots under its container.
 #[derive(Debug)]
 pub struct NodePool<K> {
-    live: HashMap<K, NodeId>,
+    live: HashMap<K, NodeSlot>,
     incoming: HashMap<K, usize>,
     ordered: Vec<Option<K>>,
-    spare: Vec<(K, NodeId)>,
+    spare: Vec<(K, NodeSlot)>,
     tree: Option<TreeId>,
 }
 
@@ -535,11 +555,30 @@ impl<K: Eq + Hash> NodePool<K> {
     }
 
     pub fn get(&self, key: &K) -> Option<NodeId> {
-        self.live.get(key).copied()
+        Some(self.live.get(key)?.node)
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.live.values().copied()
+        self.live.values().map(|slot| slot.node)
+    }
+
+    /// Capture this with the logical key when scheduling dwell, edits, or a deferred drop.
+    pub fn slot_token(&self, key: &K) -> Option<NodeSlotToken> {
+        let slot = self.live.get(key)?;
+        Some(NodeSlotToken {
+            tree: self.tree?,
+            node: slot.node,
+            generation: slot.generation,
+        })
+    }
+
+    /// Returns the still-live node for a captured binding. For work spanning multiple
+    /// slots, resolve each endpoint before applying any effects.
+    pub fn resolve_slot(&self, tree: &UiTree, key: &K, token: NodeSlotToken) -> Option<NodeId> {
+        (tree.id() == token.tree
+            && self.slot_token(key) == Some(token)
+            && tree.kind(token.node).is_some())
+        .then_some(token.node)
     }
 
     /// Publishes the role and set position of a resident item and returns its node.
@@ -609,40 +648,53 @@ impl<K: Eq + Hash> NodePool<K> {
                 index
             });
         }
-        let leaving = self.live.extract_if(|key, node| {
-            tree.kind(*node).is_none() || self.incoming.remove(key).is_none()
+        let leaving = self.live.extract_if(|key, slot| {
+            tree.kind(slot.node).is_none() || self.incoming.remove(key).is_none()
         });
         self.spare.extend(leaving);
-        self.spare.retain(|(key, node)| {
-            let exists = tree.kind(*node).is_some();
-            if !exists {
-                change(tree, PoolChange::Remove { key, node: *node });
+        self.spare.retain(|(key, slot)| {
+            let node = slot.node;
+            let exists = tree.kind(node).is_some();
+            if exists && slot.generation < u64::MAX {
+                return true;
             }
-            exists
+            change(tree, PoolChange::Remove { key, node });
+            if exists {
+                let _ = tree.remove_subtree(node);
+            }
+            false
         });
-        tree.reset_interactive_subtrees(self.spare.iter().map(|(_, node)| *node));
+        tree.reset_interactive_subtrees(self.spare.iter().map(|(_, slot)| slot.node));
         for (key, index) in self.incoming.drain() {
             self.ordered[index] = Some(key);
         }
         for key in self.ordered.drain(..).flatten() {
-            let (previous, node) = match self.spare.pop() {
-                Some((old, node)) => {
-                    tree.rotate_semantic_ids(node);
-                    (Some(old), node)
+            let (previous, slot) = match self.spare.pop() {
+                Some((old, mut slot)) => {
+                    tree.rotate_semantic_ids(slot.node);
+                    slot.generation += 1;
+                    (Some(old), slot)
                 }
-                None => (None, tree.spawn(NodeKind::Box, NodeStyle::default())),
+                None => (
+                    None,
+                    NodeSlot {
+                        node: tree.spawn(NodeKind::Box, NodeStyle::default()),
+                        generation: 0,
+                    },
+                ),
             };
             change(
                 tree,
                 PoolChange::Bind {
                     key: &key,
-                    node,
+                    node: slot.node,
                     previous: previous.as_ref(),
                 },
             );
-            self.live.insert(key, node);
+            self.live.insert(key, slot);
         }
-        for (key, node) in self.spare.drain(..) {
+        for (key, slot) in self.spare.drain(..) {
+            let node = slot.node;
             change(tree, PoolChange::Remove { key: &key, node });
             let _ = tree.remove_subtree(node);
         }

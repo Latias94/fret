@@ -49,12 +49,6 @@ impl TargetConversion {
             1
         };
         let texture = color_texture(device, "Fret Vello layer", size, format, levels);
-        let view = texture.create_view(&Default::default());
-        let attachment = if levels == 1 {
-            view.clone()
-        } else {
-            mip_view(&texture, 0)
-        };
         let transfer = if options.linear_output() {
             ColorTransfer::Linear
         } else {
@@ -68,6 +62,18 @@ impl TargetConversion {
             },
             ..TextureSamplerDesc::LINEAR
         };
+        let view = texture.create_view(&Default::default());
+        let attachment = if levels == 1 {
+            view.clone()
+        } else {
+            mip_view(&texture, 0)
+        };
+        let sampled = ExternalTextureDesc::from_default_view(
+            view,
+            transfer,
+            AlphaMode::Premultiplied,
+            sampler,
+        );
         let depth = options.depth.then(|| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -106,7 +112,7 @@ impl TargetConversion {
             }
         }
         LayerTarget {
-            texture: ExternalTextureDesc::new(view, transfer, AlphaMode::Premultiplied, sampler),
+            texture: sampled,
             resolve: Arc::new(ResolveTarget {
                 attachment,
                 group,
@@ -154,7 +160,7 @@ impl TargetConversion {
         target: &LayerTarget,
         extent: [u32; 2],
     ) {
-        let format = target.texture.view.texture().format();
+        let format = target.texture.texture().format();
         let output = match target.texture.transfer {
             ColorTransfer::Linear => OutputPass::Linear,
             ColorTransfer::Srgb => OutputPass::Pad,

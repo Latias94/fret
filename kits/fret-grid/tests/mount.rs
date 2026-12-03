@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeKind, NodeStyle, PseudoState, UiTree, UiValue};
+use fret_core::{NodeKind, NodeStyle, PseudoState, RemovalLagged, UiTree, UiValue};
 use fret_data::{
     DataStore,
     expr::CompiledExpr,
@@ -29,6 +29,7 @@ fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
     let source = r#"template Main {
         data_grid id=first tile-width=20 tile-height=20
         data_grid id=second tile-width=20 tile-height=20
+        data_grid id=survivor tile-width=20 tile-height=20
     }"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -38,7 +39,7 @@ fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
         .unwrap()
         .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
         .unwrap();
-    let [first, second] = tree.children(mount.root()).try_into().unwrap();
+    let [first, second, survivor] = tree.children(mount.root()).try_into().unwrap();
     let delta = mount.take_delta(&mut store);
     let mut grids = GridMounts::default();
     assert!(
@@ -47,7 +48,7 @@ fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
             .is_empty()
     );
 
-    let [first_slot, second_slot] = [first, second].map(|root| {
+    let [first_slot, second_slot, survivor_slot] = [first, second, survivor].map(|root| {
         let grid = grids.get_mut(root).unwrap();
         grid.set_viewport([60.0, 40.0]).unwrap();
         grid.set_sections(vec![GridSection {
@@ -72,17 +73,37 @@ fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
     grids.prune(&mut tree, |_, slot| removed.push(slot));
     assert_eq!(removed, [first_slot]);
 
+    let mut witness = tree.removal_cursor();
     assert!(tree.remove_subtree(second));
     // Advance the bounded removal log past the second grid before the next prune.
     for _ in 0..5000 {
         let unrelated = tree.spawn(NodeKind::Box, NodeStyle::default());
         assert!(tree.remove_subtree(unrelated));
     }
+    assert!(matches!(
+        tree.drain_removals(&mut witness),
+        Err(RemovalLagged)
+    ));
     grids.prune(&mut tree, |_, slot| removed.push(slot));
     assert!(grids.get(second).is_none());
     assert_eq!(removed, [first_slot, second_slot]);
     assert!(tree.kind(first_slot).is_none());
     assert!(tree.kind(second_slot).is_none());
+    assert_eq!(
+        grids
+            .get(survivor)
+            .unwrap()
+            .node(&GridSlot::Item("asset".into())),
+        Some(survivor_slot)
+    );
+    assert!(tree.kind(survivor_slot).is_some());
+
+    assert!(tree.remove_subtree(survivor));
+    grids.prune(&mut tree, |_, slot| removed.push(slot));
+    grids.prune(&mut tree, |_, slot| removed.push(slot));
+    assert_eq!(removed, [first_slot, second_slot, survivor_slot]);
+    assert!(grids.get(survivor).is_none());
+    assert!(tree.kind(survivor_slot).is_none());
 }
 
 #[test]

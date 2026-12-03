@@ -1042,7 +1042,17 @@ fn resizing_the_attachment_requires_a_new_backdrop_capture() {
     list.push(DrawCmd::PopLayer);
     list.push(blur(panel, 3.0, 1.0));
     renderer
-        .prepare(&mut state, &queue, &list, TARGET, screen(1.0))
+        .prepare(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            UiSurface::ScreenOverlay {
+                width: (SIDE - 1) as f32,
+                height: SIDE as f32,
+                scale_factor: 1.0,
+            },
+        )
         .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer
@@ -1061,6 +1071,9 @@ fn resizing_the_attachment_requires_a_new_backdrop_capture() {
     });
     drop(encoder);
 
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, screen(1.0))
+        .unwrap();
     let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
     assert_eq!(at(&pixels, 32, 32), [0, 255, 0, 255]);
 }
@@ -1170,7 +1183,9 @@ fn texture_batches_preserve_overlap_while_identity_and_equal_transforms_coalesce
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
     put(&queue, &tex, &[0, 0, 255, 255]);
-    renderer.register_external_texture(TextureId(1), texture_desc(&tex));
+    renderer
+        .register_external_texture(TextureId(1), texture_desc(&tex))
+        .unwrap();
     let mut list = DrawList::new();
     let cell = |x| Rect::new(x, 16.0, 12.0, 12.0);
     list.push(quad(cell(4.0), RED));

@@ -357,6 +357,9 @@ impl Grid {
 
     /// Resolves the item during a local or detached Fret drag without moving it.
     pub fn drag_item(&self, session: &DragSession) -> Option<&GridItem> {
+        if !session.is_live() {
+            return None;
+        }
         self.item(self.drag_key(session.payload())?)
     }
 

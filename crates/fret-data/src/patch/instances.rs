@@ -66,6 +66,12 @@ impl Instances {
         self.values.get(&instance)?.get(name).copied()
     }
 
+    pub fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
+        self.values
+            .values()
+            .flat_map(|values| values.values().map(|&(_, path)| path))
+    }
+
     pub fn insert(
         &mut self,
         instance: InstanceId,

@@ -9,8 +9,8 @@ use fret_core::{
     behaviors::{Layer, LayerKind, Tooltip},
     layout::{Display, LayoutDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics},
     semantics::{
-        HasPopup, LiveRegion, Orientation, SemanticsActions as A, SemanticsFlags as F,
-        SemanticsNode, SemanticsRole as R,
+        A11yChange, ControlSemantics, HasPopup, LiveRegion, Orientation, SemanticsActions as A,
+        SemanticsFlags as F, SemanticsNode, SemanticsRole as R,
     },
     text::TextLayoutCache,
 };
@@ -89,6 +89,217 @@ fn box_node(tree: &mut UiTree, parent: Option<NodeId>) -> NodeId {
         tree.append_child(parent, node).unwrap();
     }
     node
+}
+
+fn replay(consumer: &mut Tree, update: TreeUpdate) {
+    let (id, tree_id) = (update.focus, update.tree_id);
+    consumer.update_and_process_changes(update, &mut IgnoreChanges);
+    let state = consumer.state();
+    let mut node = state.node_by_tree_local_id(id, tree_id).unwrap();
+    let mut path = std::collections::HashSet::new();
+    while let Some(parent) = node.parent() {
+        assert!(path.insert(node.id()), "cyclic focus ancestry");
+        assert!(parent.child_ids().any(|child| child == node.id()));
+        node = parent;
+    }
+    assert_eq!(node.id(), state.root_id());
+}
+
+#[test]
+fn focus_moves_between_nested_projections_without_changing_the_focused_node() {
+    let mut tree = UiTree::new();
+    let outer = box_node(&mut tree, None);
+    let inner = box_node(&mut tree, Some(outer));
+    let target = tree
+        .spawn_child(
+            inner,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+
+    assert!(tree.set_focus_in(outer, target));
+    let mut outer_projection = Projection::new(TreeId::ROOT);
+    let mut inner_projection = Projection::new(TreeId::ROOT);
+    let mut outer_consumer = Tree::new(outer_projection.update(&mut tree, outer), true);
+    let mut inner_consumer = Tree::new(inner_projection.update(&mut tree, inner), true);
+    let focus = |consumer: &Tree| consumer.state().focus().unwrap().locate().0;
+    assert_eq!(focus(&outer_consumer), access_id(target));
+    assert_eq!(focus(&inner_consumer), ROOT);
+
+    for surface in [inner, outer] {
+        assert!(tree.set_focus_in(surface, target));
+        assert_eq!(tree.focused(), Some(target));
+        let outer_update = outer_projection.update(&mut tree, outer);
+        let inner_update = inner_projection.update(&mut tree, inner);
+        assert!(outer_update.nodes.is_empty() && inner_update.nodes.is_empty());
+        replay(&mut outer_consumer, outer_update);
+        replay(&mut inner_consumer, inner_update);
+        let mut expected = [ROOT, ROOT];
+        expected[usize::from(surface == inner)] = access_id(target);
+        assert_eq!([focus(&outer_consumer), focus(&inner_consumer)], expected);
+    }
+}
+
+#[test]
+fn projected_focus_falls_back_through_eligible_containers_before_emission() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let group = box_node(&mut tree, Some(root));
+    let target = tree
+        .spawn_child(
+            group,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    assert!(tree.set_focus_in(root, target));
+    let tree_id = TreeId(Uuid::from_u128(1));
+    let mut projection = Projection::new(tree_id);
+    let [window, subtree, focus]: [_; 3] = projection.updates(&mut tree, root).try_into().unwrap();
+    let graft = node(&window, ROOT).children()[0];
+    assert_eq!(node(&window, graft).tree_id(), Some(tree_id));
+    assert_eq!((window.tree_id, window.focus), (TreeId::ROOT, ROOT));
+    assert_eq!(
+        (subtree.tree_id, subtree.focus),
+        (tree_id, access_id(target))
+    );
+    assert_eq!((focus.tree_id, focus.focus), (TreeId::ROOT, graft));
+    let mut consumer = Tree::new(window, true);
+    replay(&mut consumer, subtree);
+    assert_eq!(
+        consumer.state().focus().unwrap().locate(),
+        (ROOT, TreeId::ROOT)
+    );
+    replay(&mut consumer, focus);
+    assert_eq!(
+        consumer.state().focus().unwrap().locate(),
+        (access_id(target), tree_id)
+    );
+
+    for (disabled, expected) in [
+        (target, access_id(group)),
+        (group, access_id(root)),
+        (root, ROOT),
+    ] {
+        tree.set_control_semantics(
+            disabled,
+            Some(ControlSemantics {
+                aria_disabled: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(tree.focused(), Some(target));
+        let update = projection.update(&mut tree, root);
+        assert_eq!((update.tree_id, update.focus), (tree_id, expected));
+        replay(&mut consumer, update);
+        assert_eq!(
+            consumer.state().focus().unwrap().locate(),
+            (expected, tree_id)
+        );
+        assert!(projection.updates(&mut tree, root).is_empty());
+
+        tree.set_control_semantics(disabled, None);
+        replay(&mut consumer, projection.update(&mut tree, root));
+        assert_eq!(
+            consumer.state().focus().unwrap().locate(),
+            (access_id(target), tree_id)
+        );
+    }
+}
+
+#[test]
+fn attaching_a_layer_to_the_projection_dirties_its_authored_parent() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let group = box_node(&mut tree, Some(root));
+    let popup = box_node(&mut tree, Some(group));
+    let target = tree
+        .spawn_child(
+            popup,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    assert!(tree.set_focus_in(root, target));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let mut stream = tree.subscribe_a11y();
+
+    tree.open_layer(root, Layer::new(popup, LayerKind::Popover))
+        .unwrap();
+    assert!(
+        stream
+            .pull(&tree)
+            .unwrap()
+            .any(|change| change == (group, A11yChange::Full))
+    );
+    let delta = projection.update(&mut tree, root);
+    assert_eq!(delta.focus, access_id(target));
+    assert!(node(&delta, access_id(group)).children().is_empty());
+    assert_eq!(node(&delta, ROOT).children(), [root, popup].map(access_id));
+    replay(&mut consumer, delta);
+}
+
+#[test]
+fn incremental_consumer_retires_nodes_and_reaches_focus_after_a_removal_storm() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let removed = box_node(&mut tree, Some(root));
+    let survivors = box_node(&mut tree, Some(root));
+    let focusable = NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All);
+    let old_focus = tree
+        .spawn_child(removed, NodeKind::Box, focusable.clone())
+        .unwrap();
+    let focus_after_storm = tree
+        .spawn_child(survivors, NodeKind::Box, focusable)
+        .unwrap();
+    let mut storm = vec![old_focus];
+    storm.extend((0..4096).map(|_| box_node(&mut tree, Some(removed))));
+    let moved = box_node(&mut tree, Some(removed));
+    assert!(tree.set_focus_in(root, old_focus));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let mut stream = tree.subscribe_a11y();
+
+    tree.append_child(survivors, moved).unwrap();
+    tree.reorder_children(survivors, &[moved, focus_after_storm])
+        .unwrap();
+    let dirty: Vec<_> = stream.pull(&tree).unwrap().collect();
+    for parent in [removed, survivors] {
+        assert!(dirty.contains(&(parent, A11yChange::Full)));
+    }
+    let delta = projection.update(&mut tree, root);
+    assert!(delta.tree.is_none());
+    assert_eq!(
+        node(&delta, access_id(survivors)).children(),
+        [moved, focus_after_storm].map(access_id)
+    );
+    replay(&mut consumer, delta);
+
+    assert_eq!(tree.remove_children(removed), Ok(storm.len()));
+    assert!(stream.pull(&tree).is_err());
+    assert_eq!(tree.focused(), Some(focus_after_storm));
+    let recovery = projection.update(&mut tree, root);
+    assert!(recovery.tree.is_none());
+    assert_eq!(recovery.focus, access_id(focus_after_storm));
+    replay(&mut consumer, recovery);
+    let lookup = |id| {
+        consumer
+            .state()
+            .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+    };
+    assert!(storm.into_iter().all(|id| lookup(id).is_none()));
+    assert!(lookup(removed).unwrap().children().next().is_none());
+    assert_eq!(
+        lookup(moved).unwrap().parent().unwrap().locate().0,
+        access_id(survivors)
+    );
+    assert_eq!(
+        consumer.state().focus().unwrap().locate().0,
+        access_id(focus_after_storm)
+    );
+    assert!(projection.updates(&mut tree, root).is_empty());
 }
 
 #[test]

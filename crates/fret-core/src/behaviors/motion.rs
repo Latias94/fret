@@ -179,6 +179,7 @@ records! {
     #[derive(Default)]
     pub(crate) struct MotionState {
         reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId>,
+        frame_epoch: Option<u64>,
         marker_after: Option<NodeId>, starting: BTreeSet<NodeId>,
         pub(crate) text_effect_time: Duration,
         pub(crate) flips: flip::LayoutTransitions,
@@ -1839,6 +1840,17 @@ impl UiTree {
         });
         self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
     }
+    /// Advances motion on the first presentation of a caller-supplied frame epoch.
+    /// Epochs increase independently for each tree. Repeated or older epochs leave time unchanged.
+    #[must_use]
+    pub fn tick_animations_for_frame(&mut self, epoch: u64, delta_seconds: f32) -> bool {
+        if self.motion.frame_epoch.is_some_and(|last| epoch <= last) {
+            return self.has_active_animations();
+        }
+        self.motion.frame_epoch = Some(epoch);
+        self.tick_animations(delta_seconds)
+    }
+
     /// Advances motion and input, and reports ongoing work or frame changes.
     #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {

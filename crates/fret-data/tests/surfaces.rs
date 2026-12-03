@@ -410,6 +410,84 @@ fn steady_surface_frames_and_environment_publication_do_not_allocate() {
 }
 
 #[test]
+fn presenting_two_roots_advances_motion_once_per_tree_and_epoch() {
+    use fret_core::{
+        NodeStyle,
+        behaviors::{Curve, MotionProperty, TransitionSpec},
+        layout::Length,
+        paint::PaintCache,
+    };
+    use fret_data::frame::SurfaceFrame;
+    use fret_render::DrawList;
+
+    let animated_root = |tree: &mut UiTree| {
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.background = Color::WHITE;
+                style.width = Length::Percent(100.0);
+                style.height = Length::Percent(100.0);
+            }),
+        );
+        tree.set_transitions(
+            root,
+            &[(
+                MotionProperty::Opacity,
+                TransitionSpec {
+                    duration: 1.0,
+                    curve: Curve::Linear,
+                },
+            )],
+        );
+        assert!(
+            tree.node_mut(root)
+                .unwrap()
+                .apply_property("opacity", &0.0.into())
+        );
+        root
+    };
+    let mut shared = UiTree::new();
+    let mut independent = UiTree::new();
+    let roots = [
+        animated_root(&mut shared),
+        animated_root(&mut shared),
+        animated_root(&mut independent),
+    ];
+    let mut store = DataStore::new();
+    let mut text = TextLayoutCache::new();
+    let mut surfaces = roots.map(|_| (PaintCache::new(), DrawList::new()));
+    for (epoch, opacity) in [(0, 0.75), (1, 0.5)] {
+        let mut present = |tree: &mut UiTree, index: usize| {
+            let root = roots[index];
+            let viewport = ViewportMetrics::new([40.0 + 20.0 * index as f32, 20.0]);
+            let input = SurfaceFrameInput::new(root, viewport, 1.0, 0.25).with_frame_epoch(epoch);
+            let (paint_cache, draw_list) = &mut surfaces[index];
+            let result = SurfaceFrame {
+                tree,
+                store: &mut store,
+                text: &mut text,
+                paint_cache,
+                draw_list,
+            }
+            .step(input, [], |_| {})
+            .unwrap();
+            assert!(result.repainted);
+            assert_eq!(
+                tree.style(root).unwrap().opacity,
+                opacity,
+                "root {index}, epoch {epoch}"
+            );
+            assert_eq!(tree.bounds(root).unwrap().width, viewport.size[0]);
+            assert!(!draw_list.commands().is_empty());
+        };
+        present(&mut shared, 0);
+        present(&mut independent, 2);
+        present(&mut shared, 1);
+        assert_eq!(shared.style(roots[0]).unwrap().opacity, opacity);
+    }
+}
+
+#[test]
 fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
     let program = parse_blueprint(
         r#"

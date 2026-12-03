@@ -875,6 +875,13 @@ struct InstanceLocals<'a> {
     computed: SmallVec<[(&'a Entry, PathId); 2]>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StateDefaults {
+    New,
+    Refresh,
+    Reset,
+}
+
 #[derive(Debug, Default)]
 struct Context<'a> {
     outer: Option<&'a Self>,
@@ -980,6 +987,7 @@ pub(super) struct Expansion<'a> {
     pub(super) instances: Instances,
     pub(super) previous_instances: Option<&'a Instances>,
     pub(super) root_theme: ThemeScope,
+    pub(super) state_defaults: StateDefaults,
 }
 impl Expansion<'_> {
     fn instance(
@@ -1054,30 +1062,38 @@ impl Expansion<'_> {
             let previous = self
                 .previous_instances
                 .and_then(|previous| previous.get(instance, name));
+            // A hard reset has already cleared the values under these same declarations.
+            let resetting = self.state_defaults == StateDefaults::Reset;
             let previous = previous.filter(|(old, path)| {
-                if let Some(kind) = authored {
-                    self.store
-                        .get(*path)
-                        .is_some_and(|value| kind.accepts(ValueKind::from(value)))
-                } else {
-                    *old == kind || node.text("type") == Some("any")
-                }
+                self.store.is_local_state(*path)
+                    && if let Some(kind) = authored.filter(|_| !resetting) {
+                        self.store
+                            .get(*path)
+                            .is_some_and(|value| kind.accepts(ValueKind::from(value)))
+                    } else {
+                        *old == kind || node.text("type") == Some("any")
+                    }
             });
             let path = if let Some((_, path)) = previous {
                 path
             } else {
                 let qualified =
                     format_smolstr!("instance.{}.{}.{name}", instance.0, crate::store::next_id());
-                let path = self.program.intern(
+                self.program.intern(
                     self.store,
                     Some(self.namespace),
                     &qualified,
                     PathOrigin::Local,
                     node.span,
-                )?;
-                locals.defaults.push((entry, path));
-                path
+                )?
             };
+            if previous.is_none()
+                || resetting
+                || self.state_defaults == StateDefaults::Refresh
+                    && self.store.privacy(path) != Some(PathPrivacy::Secret)
+            {
+                locals.defaults.push((entry, path));
+            }
             self.store.set_local_kind(path, authored);
             self.instances.insert(instance, name.into(), kind, path);
             locals.values.push((name, Expr::Direct(path)));
@@ -1096,20 +1112,32 @@ impl Expansion<'_> {
         }
         for &(entry, path) in &locals.defaults {
             let expr = self.bind(scope, entry)?;
-            if expr
-                .dependencies()
-                .any(|path| self.scoped_tokens.contains(&path))
+            if self.state_defaults != StateDefaults::Reset
+                && !self.store.needs_state_default(path, &expr)
             {
-                self.settle_theme_tokens()?;
+                continue;
+            }
+            if expr.dependencies().next().is_some() {
                 self.store.settle(None)?;
             }
             let value = self.evaluate(&expr, entry.span)?;
-            entry.span.ensure(
-                self.store.can_set_value(path, &value),
-                "incompatible state default",
-            )?;
-            let _ = self.store.set(path, value);
+            self.publish_state_default(path, expr, value, entry.span)?;
         }
+        Ok(())
+    }
+
+    fn publish_state_default(
+        &mut self,
+        path: PathId,
+        expr: Expr,
+        value: UiValue,
+        span: Span,
+    ) -> Checked<()> {
+        span.ensure(
+            self.store.can_set_value(path, &value),
+            "incompatible state default",
+        )?;
+        self.store.initialize_state(path, expr, value);
         Ok(())
     }
 
@@ -1399,10 +1427,15 @@ impl Expansion<'_> {
         pub(super) fn install(&mut self, previous: &Definitions, writes: &FxHashSet<SmolStr>) -> Checked<Definitions> = {
             let program = self.program;
             let mut next = Definitions::default();
-            for &id in &previous.externs { self.store.release_extern(id); }
-            for (name, &(contract, span)) in &program.externs {
-                let id = self.store.register_extern(name, contract).map_err(|_| invalid(span, format!("incompatible extern `{name}`")))?;
-                next.externs.push(id);
+            let reset = self.state_defaults == StateDefaults::Reset;
+            if reset {
+                next.externs.clone_from(&previous.externs);
+            } else {
+                for &id in &previous.externs { self.store.release_extern(id); }
+                for (name, &(contract, span)) in &program.externs {
+                    let id = self.store.register_extern(name, contract).map_err(|_| invalid(span, format!("incompatible extern `{name}`")))?;
+                    next.externs.push(id);
+                }
             }
             let scope = Scope::default();
             let mut first_computed = None;
@@ -1424,25 +1457,34 @@ impl Expansion<'_> {
                     defaults.push((path, entry, writes.contains(name)));
                 }
             }
-            for &id in previous.state.difference(&next.state) { self.store.reset_source(id); }
+            if reset {
+                for &id in &previous.state { self.store.reset_source(id); }
+            } else {
+                for &id in previous.state.difference(&next.state) { self.store.reset_source(id); }
+            }
             changes.extend(previous.computed.difference(&next.computed).map(|&id| (id, None)));
             self.store
                 .replace_computed_internal(changes)
                 .map_err(|error| invalid(first_computed.unwrap_or_default(), error.to_string()))?;
-            defaults.retain(|&(path, _, write)| write || !self.store.is_initialized(path)
-                || self.store.get(path).is_some_and(|value| !self.store.can_set_value(path, value)));
             let mut expressions = Vec::new();
-            for (path, entry, _) in defaults {
-                let Some(value) = entry.literal() else { expressions.push((path, entry)); continue; };
-                entry.span.ensure(self.store.can_set_value(path, &value), "incompatible state default")?;
-                let _ = self.store.set(path, value);
+            for (path, entry, write) in defaults {
+                let force = reset || write;
+                if !reset && let Some(value) = entry.literal() {
+                    let expr = Expr::literal(value.clone());
+                    if force || self.store.needs_state_default(path, &expr) {
+                        self.publish_state_default(path, expr, value, entry.span)?;
+                    }
+                } else {
+                    expressions.push((path, entry, force));
+                }
             }
-            for (path, entry) in expressions {
-                self.store.settle(Some(&next.computed))?;
+            for (path, entry, force) in expressions {
                 let expr = self.bind(&scope, entry)?;
-                let value = self.evaluate(&expr, entry.span)?;
-                entry.span.ensure(self.store.can_set_value(path, &value), "incompatible state default")?;
-                let _ = self.store.set(path, value);
+                if force || self.store.needs_state_default(path, &expr) {
+                    self.store.settle(Some(&next.computed))?;
+                    let value = self.evaluate(&expr, entry.span)?;
+                    self.publish_state_default(path, expr, value, entry.span)?;
+                }
             }
             Ok(next)
         };
@@ -2470,6 +2512,7 @@ impl<'a> Expansion<'a> {
             instances: Instances::default(),
             previous_instances: None,
             root_theme: ThemeScope::default(),
+            state_defaults: StateDefaults::New,
         }
     }
 }

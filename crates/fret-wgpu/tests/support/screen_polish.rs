@@ -134,7 +134,9 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
     );
     put(&queue, &backing, &[255; 4]);
     let texture = TextureId(1);
-    renderer.register_external_texture(texture, texture_desc(&backing));
+    renderer
+        .register_external_texture(texture, texture_desc(&backing))
+        .unwrap();
     let icon = Icon::new([IconPath::new("M3 3H21V21H3Z", IconStyle::Fill)]);
     let mut capture = |scale_factor, offset: f32| {
         let extent = SIDE as f32 / scale_factor;

@@ -157,6 +157,23 @@ pub enum RenderError {
     UnbalancedDrawList,
     #[error("texture {0:?} is not registered")]
     MissingTexture(TextureId),
+    #[error("external texture {id:?}: {reason}")]
+    InvalidExternalTexture { id: TextureId, reason: &'static str },
+    #[error(
+        "cannot bind external texture {id:?}. Supply a live, filterable 2D view from the renderer's device with TEXTURE_BINDING usage. {error}"
+    )]
+    ExternalTextureBinding {
+        id: TextureId,
+        #[source]
+        error: wgpu::Error,
+    },
+    #[error(
+        "external texture validation is asynchronous on this backend. Use the async texture API"
+    )]
+    AsyncTextureValidation,
+    #[cfg(feature = "vello")]
+    #[error("texture transaction was rolled back after a staging error. Drop its encoder")]
+    TextureTransactionAborted,
     #[error("custom material {0:?} is not registered for this pass target")]
     MissingMaterial(MaterialId),
     #[error("custom material {0:?} requires a bind group at group {1}")]
@@ -215,6 +232,22 @@ pub enum RenderError {
         "backdrop source must be a copyable single-sampled 2D texture matching the pass extent and format"
     )]
     InvalidBackdropSource,
+    #[error(
+        "backdrop blur requires a full attachment viewport with depth range 0..1. Render each sub-viewport to a separate target, then composite it into the larger attachment"
+    )]
+    UnsupportedBackdropViewport,
+    #[error(
+        "the prepared surface's logical extent times its scale must match the backdrop attachment size. Prepare the surface for that physical extent or use a separate target"
+    )]
+    BackdropExtentMismatch,
+    #[error("backdrop blur requires the prepared surface's screen projection. Use render_screen")]
+    UnsupportedBackdropProjection,
+    #[error("backdrop scissor must fit within the attachment")]
+    InvalidBackdropScissor,
+    #[error(
+        "backdrop scissor differs from the prepass. Supply the same scissor to prepare_layers_with_viewport and UiRenderPass::with_scissor"
+    )]
+    BackdropScissorMismatch,
     #[error("record prepare_layers before rendering a frame with isolated layers or backdrop blur")]
     LayersNotPrepared,
     #[error("a world-space surface requires an explicit projection")]

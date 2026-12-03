@@ -1,6 +1,6 @@
 use super::{
-    HostEnvironment, HostedSurface, NativePopup, anchor_bounds, measurement_coordinates,
-    popup_dismissals, popup_frame,
+    HostEnvironment, HostedSurface, InTreePopups, NativePopup, anchor_bounds,
+    measurement_coordinates, popup_dismissals, popup_frame, present_popup,
 };
 use crate::dock::{
     ActiveDocumentPane, DockPlacement, Dockspace, HostWindowId, PresentationOutcome,
@@ -10,10 +10,14 @@ use crate::session::{
     HostApp, HostError, SurfaceCoordinates, UiSurfaceRuntime, driver::suspend_surface, frame_input,
 };
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
+use fret_core::input::PointerPhase;
 use fret_core::layout::{AvailableSpace, Display, Length, Size};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
-use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
+use fret_core::{
+    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PointerButton,
+    PointerId, UiTree,
+};
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
 use fret_data::{BlueprintError, DataStore, parse_blueprint};
 use fret_render::{Color, Rect, UiSurface};
@@ -96,6 +100,7 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
         anchor: root,
         placement,
         working_area: None,
+        fallback_root: root,
     };
     let frame = request
         .measure(
@@ -190,6 +195,7 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
         anchor: root,
         placement: Placement::default(),
         working_area: None,
+        fallback_root: root,
     };
     let area = Rect::new(0.0, 0.0, 500.0, 300.0);
     let anchor = Rect::new(40.0, 30.0, 20.0, 10.0);
@@ -287,6 +293,173 @@ fn anchor_must_stay_visible_on_the_original_surface() {
         })
         .unwrap();
     assert_eq!(anchor_bounds(&ui, anchor), None);
+}
+
+#[test]
+fn unavailable_global_origin_opens_an_anchored_owner_layer_without_a_window() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let anchor = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(64.0);
+                style.height = Length::Px(28.0);
+                style.focus_mode = FocusMode::All;
+            }),
+        )
+        .unwrap();
+    let fallback_root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(120.0);
+            style.height = Length::Px(40.0);
+        }),
+    );
+    let popup_focus = tree
+        .spawn_child(
+            fallback_root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Percent(100.0);
+                style.height = Length::Percent(100.0);
+                style.focus_mode = FocusMode::All;
+                style.autofocus = true;
+            }),
+        )
+        .unwrap();
+    let request = NativePopup {
+        owner: HostWindowId::PRIMARY,
+        surface: SurfaceId(4),
+        anchor,
+        placement: Placement {
+            gap: 6.0,
+            ..Placement::default()
+        },
+        working_area: None,
+        fallback_root,
+    };
+    let mut state = (
+        HostedSurface::new(tree, Default::default(), Default::default(), root),
+        InTreePopups::default(),
+    );
+    let mut text = TextLayoutCache::new();
+    let screen = UiSurface::ScreenOverlay {
+        width: 320.0,
+        height: 240.0,
+        scale_factor: 1.0,
+    };
+    let mut window_creations = 0;
+    let mut open = |state: &mut (HostedSurface, InTreePopups), origin| {
+        present_popup(
+            state,
+            origin,
+            |_, _| {
+                window_creations += 1;
+                Ok(())
+            },
+            |(ui, popups)| popups.open(ui, request),
+        )
+        .unwrap();
+    };
+
+    state
+        .0
+        .step(frame_input(root, screen, 0.0), &mut text, None)
+        .unwrap();
+    assert!(state.0.tree.set_focus_in(root, anchor));
+
+    let escape = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
+        repeat: false,
+    };
+    let outside = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [300.0, 200.0]);
+    for (index, dismiss) in [escape, outside, InputEvent::WindowFocus(false)]
+        .into_iter()
+        .enumerate()
+    {
+        let _ = state
+            .0
+            .tree
+            .dispatch(root, InputEvent::WindowFocus(true), Default::default());
+        open(&mut state, None);
+        let (ui, popups) = &mut state;
+        ui.step(frame_input(root, screen, 0.0), &mut text, None)
+            .unwrap();
+        assert!(popups.contains(ui, request.surface));
+        assert_eq!(ui.tree.layer_surface(fallback_root), Some(root));
+        let anchor_bounds = ui.tree.visual_bounds(anchor).unwrap();
+        let rect = ui.tree.visual_bounds(fallback_root).unwrap();
+        assert_eq!(rect.x, anchor_bounds.x);
+        assert_eq!(rect.y, anchor_bounds.y + anchor_bounds.height + 6.0);
+        assert_eq!(
+            ui.tree.hit_test(root, [rect.x + 1.0, rect.y + 1.0]),
+            Some(popup_focus)
+        );
+        assert_eq!(ui.tree.focused(), Some(popup_focus));
+        if index == 0 {
+            ui.tree
+                .node_mut(anchor)
+                .unwrap()
+                .edit_style(|style| style.height = Length::Px(36.0))
+                .unwrap();
+            ui.step(frame_input(root, screen, 0.0), &mut text, None)
+                .unwrap();
+            assert_eq!(
+                ui.tree.visual_bounds(fallback_root).unwrap().y,
+                rect.y + 8.0
+            );
+        }
+
+        let _ = ui.tree.dispatch(root, dismiss, Default::default());
+        assert!(!popups.contains(ui, request.surface));
+        assert_eq!(ui.tree.layer_surface(fallback_root), None);
+        assert_eq!(ui.tree.focused(), Some(anchor));
+    }
+
+    let _ = state
+        .0
+        .tree
+        .dispatch(root, InputEvent::WindowFocus(true), Default::default());
+    open(&mut state, None);
+    assert!(state.1.close(&mut state.0, request.surface));
+    assert_eq!(state.0.tree.focused(), Some(anchor));
+
+    open(&mut state, None);
+    assert!(state.1.close_all(Some(&mut state.0)));
+    assert_eq!(state.0.tree.focused(), Some(anchor));
+
+    struct InterceptBlur;
+    impl HostApp for InterceptBlur {
+        fn intercept_input(
+            &mut self,
+            _: SurfaceId,
+            _: &mut HostedSurface,
+            event: &InputEvent,
+        ) -> bool {
+            matches!(event, InputEvent::WindowFocus(false))
+        }
+    }
+
+    open(&mut state, None);
+    let (ui, popups) = &mut state;
+    ui.step(frame_input(root, screen, 0.0), &mut text, None)
+        .unwrap();
+    let blur = InputEvent::WindowFocus(false);
+    let intercepted = InterceptBlur.intercept_input(SurfaceId::ROOT, ui, &blur);
+    if !intercepted {
+        let _ = ui.tree.dispatch(root, blur, Default::default());
+    }
+    assert!(intercepted && ui.tree.window_has_focus(root));
+    assert!(popups.contains(ui, request.surface));
+    assert!(!popups.sync_owner(Some(ui), true, None));
+    assert!(!popups.sync_owner(Some(ui), true, Some(true)));
+    assert!(popups.sync_owner(Some(ui), true, Some(false)));
+    assert!(!popups.contains(ui, request.surface));
+    assert_eq!(ui.tree.layer_surface(fallback_root), None);
+    assert_eq!(ui.tree.focused(), Some(anchor));
+    assert_eq!(window_creations, 0);
 }
 
 #[test]

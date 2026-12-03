@@ -10,7 +10,7 @@ mod target;
 use fret_render::UvRect;
 use rustc_hash::FxHashMap;
 
-use crate::ExternalTextureDesc;
+use crate::{ExternalTextureDesc, RenderError};
 use target::{LayerTarget, TargetConversion};
 pub use vello_gpu;
 
@@ -70,6 +70,8 @@ pub enum VelloLayerError {
     Aborted,
     #[error(transparent)]
     Render(#[from] vello_gpu::RenderError),
+    #[error(transparent)]
+    Texture(#[from] RenderError),
 }
 
 #[derive(Debug)]
@@ -83,7 +85,7 @@ struct CachedLayer {
 impl CachedLayer {
     fn uv_rect(&self) -> UvRect {
         let [width, height] = self.size.map(f32::from);
-        let backing = self.target.texture.view.texture();
+        let backing = self.target.texture.texture();
         UvRect {
             u1: width / backing.width() as f32,
             v1: height / backing.height() as f32,
@@ -236,7 +238,7 @@ impl<'a> VelloPrepass<'a> {
             return Ok(false);
         }
         let previous = self.layer(id);
-        let old_backing = previous.map(|layer| layer.target.texture.view.texture().size());
+        let old_backing = previous.map(|layer| layer.target.texture.texture().size());
         let backing = target::backing_size(size, old_backing, limit);
         // Two extents of the same layer encoded together need separate uniform storage.
         let reused_in_encoder = self.pending.contains_key(&id);
@@ -338,33 +340,53 @@ impl<'a> VelloPrepass<'a> {
 
     /// Passes each final view replacement (`Some`) or eviction (`None`) to a scoped UI texture
     /// registry. The caller maps Vello IDs to UI texture IDs and publishes the registry after
-    /// successful submission. Dropping the registry guard must restore its prior bindings.
+    /// successful submission. On a staging error, drop the encoder and registry transaction.
     ///
     /// Same-view redraws need no registry update. The returned batch can only be acknowledged
     /// or dropped, so the staged entries cannot change while encoding the UI pass.
     pub fn stage_registry(
         self,
-        mut stage: impl FnMut(VelloLayerId, Option<ExternalTextureDesc>),
+        mut stage: impl FnMut(VelloLayerId, Option<ExternalTextureDesc>) -> Result<(), RenderError>,
     ) -> Result<VelloStagedPrepass<'a>, VelloLayerError> {
+        for (id, desc) in self.registry_changes()? {
+            stage(id, desc)?;
+        }
+        Ok(VelloStagedPrepass(self))
+    }
+
+    /// Stages the final view changes with an async texture registry, including on browser WebGPU.
+    pub async fn stage_registry_async(
+        self,
+        mut stage: impl AsyncFnMut(VelloLayerId, Option<ExternalTextureDesc>) -> Result<(), RenderError>,
+    ) -> Result<VelloStagedPrepass<'a>, VelloLayerError> {
+        for (id, desc) in self.registry_changes()? {
+            stage(id, desc).await?;
+        }
+        Ok(VelloStagedPrepass(self))
+    }
+
+    fn registry_changes(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = (VelloLayerId, Option<ExternalTextureDesc>)> + '_,
+        VelloLayerError,
+    > {
         if self.aborted {
             return Err(VelloLayerError::Aborted);
         }
-        for (&id, candidate) in &self.pending {
-            match candidate {
+        Ok(self
+            .pending
+            .iter()
+            .filter_map(|(&id, candidate)| match candidate {
                 Some(layer) => {
                     let desc = &layer.target.texture;
-                    if self
-                        .renderer
+                    self.renderer
                         .external_texture(id)
-                        .is_none_or(|old| old.view != desc.view)
-                    {
-                        stage(id, Some(desc.clone()));
-                    }
+                        .is_none_or(|old| old.view() != desc.view())
+                        .then(|| (id, Some(desc.clone())))
                 }
-                None => stage(id, None),
-            }
-        }
-        Ok(VelloStagedPrepass(self))
+                None => Some((id, None)),
+            }))
     }
 
     /// Commits this batch after successful submission. An aborted batch has nothing to commit.

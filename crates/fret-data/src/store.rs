@@ -75,6 +75,14 @@ impl LocalKind {
     }
 }
 
+impl FlushStats {
+    pub(crate) fn accumulate(&mut self, follow: Self) {
+        self.derived_evaluated += follow.derived_evaluated;
+        self.bindings_evaluated += follow.bindings_evaluated;
+        self.bindings_patched += follow.bindings_patched;
+    }
+}
+
 struct MountRuntime {
     tree: TreeId,
     namespace: MountId,
@@ -141,6 +149,7 @@ data_records! {
     [Clone, Default] struct PathState {
         computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
         initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>,
+        state_default: Option<Arc<Expr>>, state_edited: bool,
     }
     [] struct Binding {
         node: NodeId, prop: SmolStr, expr: BindingExpr, selector: Option<(PathId, ValueKey)>,
@@ -586,6 +595,11 @@ struct PublishedSurfaceEnvironment {
     preferences_published: bool,
 }
 
+struct SurfaceRemovals {
+    cursor: RemovalCursor,
+    surfaces: usize,
+}
+
 /// Dense, interned values and their reactive graph.
 pub struct DataStore {
     id: StoreId,
@@ -594,7 +608,7 @@ pub struct DataStore {
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     input_stamps: FxHashMap<TreeId, TreeInput>,
     surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
-    surface_removals: FxHashMap<TreeId, RemovalCursor>,
+    surface_removals: FxHashMap<TreeId, SurfaceRemovals>,
     local_edits: FxHashMap<PathId, LocalEdit>,
     retiring_projections: FxHashMap<TreeId, FxHashSet<PathId>>,
     pub(crate) events: FxHashMap<(TreeId, NodeId), RegisteredEvents>,
@@ -747,7 +761,11 @@ impl DataStore {
         }
         self.surface_removals
             .entry(owner)
-            .or_insert_with(|| tree.removal_cursor());
+            .or_insert_with(|| SurfaceRemovals {
+                cursor: tree.removal_cursor(),
+                surfaces: 0,
+            })
+            .surfaces += 1;
         // The surface and authored field name identify the token in `surface_env`.
         // Anonymous slots keep it outside the global path-name table.
         let paths = SURFACE_ENV_NAMES.map(|_| {
@@ -777,6 +795,12 @@ impl DataStore {
 
     pub(crate) fn remove_surface_environment(&mut self, tree: TreeId, surface: NodeId) {
         if let Some(published) = self.surface_env.remove(&(tree, surface)) {
+            if let Some(removals) = self.surface_removals.get_mut(&tree) {
+                removals.surfaces -= 1;
+                if removals.surfaces == 0 {
+                    self.surface_removals.remove(&tree);
+                }
+            }
             for path in published.paths {
                 self.reset_source(path);
                 self.state.topology.1.remove(&path);
@@ -789,10 +813,10 @@ impl DataStore {
 
     fn prune_surface_environments(&mut self, tree: &UiTree) {
         let owner = tree.id();
-        let Some(cursor) = self.surface_removals.get_mut(&owner) else {
+        let Some(removals) = self.surface_removals.get_mut(&owner) else {
             return;
         };
-        let gone: SmallVec<[_; 4]> = match tree.drain_removals(cursor) {
+        let gone: SmallVec<[_; 4]> = match tree.drain_removals(&mut removals.cursor) {
             Ok(removed) => removed
                 .filter(|&surface| self.surface_env.contains_key(&(owner, surface)))
                 .collect(),
@@ -897,6 +921,8 @@ impl DataStore {
         pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
+        pub(crate) fn is_local_state(&self, path: PathId) -> bool =
+            self.slot(path).is_some_and(|slot| slot.origin == Local && slot.computed.is_none());
         fn writable_slot(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot|
             matches!(slot.origin, Host | Local) && slot.computed.is_none() && slot.secret.is_none()
                 && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only));
@@ -947,7 +973,10 @@ impl DataStore {
         pub(crate) fn reset_source(&mut self, path: PathId) -> () = {
             let Some(index) = self.state.interner.index(path) else { return; };
             self.touch(path);
-            self.state.paths[index].initialized = false;
+            let slot = &mut self.state.paths[index];
+            slot.initialized = false;
+            slot.state_default = None;
+            slot.state_edited = false;
             self.write(path, Null);
         };
         pub(crate) fn set_local_kind(&mut self, path: PathId, kind: Option<LocalKind>) -> () = {
@@ -992,6 +1021,41 @@ impl DataStore {
             id
         };
     }
+
+    pub(crate) fn needs_state_default(&self, path: PathId, expr: &Expr) -> bool {
+        let Some(slot) = self.slot(path) else {
+            return false;
+        };
+        !slot.initialized
+            || !slot.state_edited && slot.state_default.as_deref().is_some_and(|old| old != expr)
+            || self
+                .get(path)
+                .is_some_and(|value| !self.can_set_value(path, value))
+    }
+
+    pub(crate) fn initialize_state(&mut self, path: PathId, expr: Expr, value: UiValue) {
+        let index = self
+            .state
+            .interner
+            .index(path)
+            .expect("authored state slot");
+        self.touch(path);
+        let slot = &mut self.state.paths[index];
+        if slot.state_default.as_deref() != Some(&expr) {
+            slot.state_default = Some(Arc::new(expr));
+        }
+        slot.initialized = true;
+        slot.state_edited = false;
+        self.write(path, value);
+    }
+
+    pub(crate) fn restore_pooled_default(&mut self, path: PathId, value: UiValue) {
+        if let Some(index) = self.state.interner.index(path) {
+            self.state.paths[index].state_edited = false;
+            self.write(path, value);
+        }
+    }
+
     fn init_path_slot(&mut self, path: PathId, index: usize, slot: PathState, value: UiValue) {
         if index == self.state.values.len() {
             self.state.values.push(value);
@@ -1382,7 +1446,14 @@ impl DataStore {
         let Some(row) = rows.get(index) else {
             return false;
         };
-        let Ok(Some(edited)) = edit_row_field(row, &projection.field, value) else {
+        let Ok(edited) = edit_row_field(row, &projection.field, value) else {
+            return false;
+        };
+        let Some(edited) = edited else {
+            let base = self.state.row_source_path(projection.list);
+            if let Some(index) = self.state.interner.index(base) {
+                self.mark_state_edited(base, index);
+            }
             return false;
         };
         let rekeyed = self.state.rows[&projection.list]
@@ -1399,6 +1470,7 @@ impl DataStore {
             .index(projection.list)
             .expect("live row list");
         self.touch(projection.list);
+        self.mark_state_edited(projection.list, slot);
         let UiValue::List(rows) = &mut self.state.values[slot] else {
             return false;
         };
@@ -1435,11 +1507,21 @@ impl DataStore {
     }; }
 
     fn publish_source(&mut self, path: PathId, index: usize, value: UiValue) -> bool {
+        self.mark_state_edited(path, index);
         if !self.state.paths[index].initialized {
             self.touch(path);
             self.state.paths[index].initialized = true;
         }
         self.write(path, value)
+    }
+
+    fn mark_state_edited(&mut self, path: PathId, index: usize) {
+        let slot = &self.state.paths[index];
+        if slot.state_default.is_some() && !slot.state_edited {
+            // An explicit write owns the slot even when equality cuts off notifications.
+            self.touch(path);
+            self.state.paths[index].state_edited = true;
+        }
     }
     accessors! {
         /// Validates the proposed graph before changing any values, edges, or queued work.
@@ -1693,17 +1775,15 @@ impl DataStore {
         /// Settles shared derived values and patches pending bindings for this tree.
         pub fn flush(&mut self, tree: &mut UiTree) -> FlushStats = {
             let derived = self.evaluate_derived(tree);
-            let mut stats = self.flush_bindings(tree, derived, None);
-            if stats.bindings_patched != 0 && self.has_deferred_derived() {
+            let (mut stats, mut revealed) = self.flush_bindings(tree, derived, None);
+            while revealed {
                 let derived = self.evaluate_derived(tree);
-                let caught_up = self.flush_bindings(tree, derived, None);
-                stats.derived_evaluated += caught_up.derived_evaluated;
-                stats.bindings_evaluated += caught_up.bindings_evaluated;
-                stats.bindings_patched += caught_up.bindings_patched;
+                let (caught_up, next) = self.flush_bindings(tree, derived, None);
+                stats.accumulate(caught_up);
+                revealed = next;
             }
             stats
         };
-        pub(crate) fn has_deferred_derived(&self) -> bool = !self.state.derived_work.is_empty();
     }
 
     /// Sets the fallback locale used when there is no application localizer.
@@ -1839,11 +1919,11 @@ impl DataStore {
             self.state.derived_work.extend(deferred);
             Ok(count)
         };
-        pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> FlushStats = {
+        pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> (FlushStats, bool) = {
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
-            let Some(bindings) = self.trees.get_mut(&tree.id()) else { return stats };
+            let Some(bindings) = self.trees.get_mut(&tree.id()) else { return (stats, false) };
             bindings.prune(tree);
-            if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return stats; }
+            if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return (stats, false); }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
             subs.settle_selection(self.state.value_slots());
@@ -1864,6 +1944,7 @@ impl DataStore {
                 }
             }
             let mut promoted = SmallVec::<[_; 2]>::new();
+            let mut revealed = false;
             let mut apply = |work: &mut Vec<BindingId>| {
                 work.retain(|&id| {
                     let Some(binding) = subs.bindings.get_mut(id) else { return false };
@@ -1897,11 +1978,15 @@ impl DataStore {
                     {
                         return false;
                     }
+                    let was_hidden = matches!(binding.prop.as_str(), "display" | "aria-hidden")
+                        && !tree.eligibility(binding.node).is_painted();
                     let patch = |tree: &mut UiTree| mount.as_deref()
                         .and_then(|mount| mount.changes.patch_style_binding(tree, binding.node, &binding.prop, &value))
                         .unwrap_or_else(|| tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value)));
                     let patched = if layout_feedback { tree.with_layout_feedback(patch) } else { patch(tree) };
                     stats.bindings_patched += usize::from(patched);
+                    // A reader earlier in the work queue may have parked before its branch opened.
+                    revealed |= was_hidden && patched && tree.eligibility(binding.node).is_painted();
                     if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
                     if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
                         if let Some(mount) = mount {
@@ -1925,7 +2010,7 @@ impl DataStore {
                     stats.bindings_patched += usize::from(tree.node_mut(node).is_ok_and(|mut node| node.apply_property("vertex-count", count)));
                 }
             }
-            stats
+            (stats, revealed)
         };
         pub(crate) fn sync_localizer(&mut self) -> () = {
             let state = &mut self.state;
@@ -2029,6 +2114,16 @@ impl DataStore {
         tree.retain_actions(
             |action| !matches!(action, UiAction::SetPath { path, .. } if belongs(*path)),
         );
+    }
+
+    pub(crate) fn cancel_mount_edits(&mut self, tree: &mut UiTree, owns: impl Fn(NodeId) -> bool) {
+        let tree_id = tree.id();
+        self.local_edits
+            .retain(|_, edit| edit.owner.0 != tree_id || !owns(edit.owner.1));
+        tree.retain_actions(|action| match action {
+            UiAction::SetPath { source, phase, .. } if owns(*source) => *phase == EditPhase::Cancel,
+            _ => true,
+        });
     }
 
     fn route_local_edit(
@@ -2789,6 +2884,51 @@ fn collect_row_fields(
 mod tests {
     use super::*;
     use crate::{blueprint::parse_blueprint, patch::mount_blueprint};
+
+    #[test]
+    fn lagged_surface_removals_and_tree_retirement_release_owned_state() {
+        use fret_core::{NodeStyle, layout::ViewportMetrics};
+
+        let mut store = DataStore::new();
+        let mut tree = UiTree::new();
+        let owner = tree.id();
+        let [gone, kept] = [(); 2].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+        let environment = SurfaceEnvironment::new(ViewportMetrics::new([100.0; 2]), 1.0, 1.0);
+        store.set_surface_metrics(&tree, gone, environment);
+        store.set_surface_metrics(&tree, kept, environment);
+        let path = |store: &DataStore, root| {
+            store
+                .surface_environment_path(owner, root, "$env.dpi")
+                .unwrap()
+        };
+        let [retired, alive] = [path(&store, gone), path(&store, kept)];
+        tree.set_reduced_motion(true);
+        store.flush(&mut tree);
+        assert!(store.input_stamps[&owner].lifetime.is_live());
+
+        let mut probe = tree.removal_cursor();
+        assert!(tree.remove_subtree(gone));
+        for _ in 0..4_100 {
+            let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+            assert!(tree.remove_subtree(node));
+        }
+        assert!(tree.drain_removals(&mut probe).is_err());
+        store.flush(&mut tree);
+        assert_eq!(
+            store.surface_environment_path(owner, gone, "$env.dpi"),
+            None
+        );
+        assert_eq!(store.get(retired), None);
+        assert_eq!(store.get(alive), Some(&UiValue::F64(1.0)));
+
+        assert!(tree.remove_subtree(kept));
+        store.flush(&mut tree);
+        assert_eq!(store.get(alive), None);
+        assert!(!store.surface_removals.contains_key(&owner));
+        store.remove_tree(owner);
+        assert!(!store.input_stamps.contains_key(&owner));
+        assert!(probe.is_live());
+    }
 
     #[test]
     fn retiring_mounts_removes_structural_readers_even_without_bindings() {

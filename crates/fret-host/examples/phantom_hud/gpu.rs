@@ -49,7 +49,7 @@ impl Gpu {
                 &[&sprite.rgba],
                 TextureSamplerDesc::LINEAR,
             )?;
-            renderer.register_external_texture(sprite.id, texture);
+            renderer.register_external_texture(sprite.id, texture)?;
         }
         let ui = renderer.create_pass_state();
         let target = PassTargetKey::new(format)

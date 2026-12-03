@@ -496,6 +496,19 @@ struct SmokeRun {
     mode: SmokeMode,
     step: Rc<Cell<Smoke>>,
     popup_closed: Rc<Cell<bool>>,
+    popup_fallback: Option<NodeId>,
+    popup_in_owner: Cell<bool>,
+}
+
+fn smoke_popup_content(tree: &mut UiTree) -> NodeId {
+    tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(920.0);
+            style.height = Length::Px(72.0);
+            style.background = Color::from_srgb8(40, 82, 100, 255);
+        }),
+    )
 }
 
 struct Editor {
@@ -789,6 +802,7 @@ impl Editor {
                             anchor: self.console.rows.panel,
                             placement: Placement::default(),
                             working_area: None,
+                            fallback_root: smoke.popup_fallback?,
                         })),
                     )
                 } else {
@@ -797,6 +811,11 @@ impl Editor {
             }
             (Smoke::OpeningPopup { offset }, OVERFLOW, window)
                 if window != PRIMARY && window != self.console_window && stats.draw_calls > 0 =>
+            {
+                (Smoke::Returning { offset }, Some(dock_back()))
+            }
+            (Smoke::OpeningPopup { offset }, CONSOLE, window)
+                if window != PRIMARY && smoke.popup_in_owner.get() && stats.draw_calls > 0 =>
             {
                 (Smoke::Returning { offset }, Some(dock_back()))
             }
@@ -930,6 +949,14 @@ impl HostApp for Editor {
             }
             CONSOLE => {
                 report(self.prepare_console(ui));
+                if let Some(smoke) = &self.smoke
+                    && matches!(smoke.step.get(), Smoke::OpeningPopup { .. })
+                    && smoke
+                        .popup_fallback
+                        .is_some_and(|root| ui.tree.layer_surface(root) == Some(ui.root))
+                {
+                    smoke.popup_in_owner.set(true);
+                }
             }
             PREVIEW => {
                 report(self.prepare_preview(ui));
@@ -1077,6 +1104,15 @@ impl HostApp for Editor {
             }
             CONSOLE => {
                 report(self.console_actions(ui, event, response, &mut commands));
+                if let Some(smoke) = &self.smoke
+                    && smoke.popup_in_owner.get()
+                    && matches!(smoke.step.get(), Smoke::Returning { .. })
+                    && smoke
+                        .popup_fallback
+                        .is_some_and(|root| !ui.tree.layers().contains(root))
+                {
+                    smoke.popup_closed.set(true);
+                }
             }
             OVERFLOW => {
                 if let Some(smoke) = &self.smoke
@@ -1177,6 +1213,21 @@ impl HostApp for Editor {
         match id {
             CONSOLE => self.parked_console.take(),
             PREVIEW => self.parked_preview.take(),
+            OVERFLOW
+                if self
+                    .smoke
+                    .as_ref()
+                    .is_some_and(|smoke| smoke.mode == SmokeMode::Commands) =>
+            {
+                let mut tree = UiTree::new();
+                let root = smoke_popup_content(&mut tree);
+                Some(HostedSurface::new(
+                    tree,
+                    DataStore::new(),
+                    Default::default(),
+                    root,
+                ))
+            }
             _ => None,
         }
     }
@@ -1461,7 +1512,9 @@ pub(super) fn run() -> Result<()> {
         return headless::run(enforce, dump_dir);
     }
     let mut text = editor_fonts(true);
-    let (mut editor, primary, console, preview) = Editor::new(&mut text)?;
+    let (mut editor, primary, mut console, preview) = Editor::new(&mut text)?;
+    let popup_fallback =
+        (mode == Some(SmokeMode::Commands)).then(|| smoke_popup_content(&mut console.tree));
     let mut host = HostSession::new(config("Fret Editor", SIZE), primary);
     *host.text_cache_mut() = text;
     if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
@@ -1470,36 +1523,13 @@ pub(super) fn run() -> Result<()> {
     if !host.add_tab(PREVIEW, preview, KeepLifecycle::Keep) {
         return Err("could not register the Preview tab".into());
     }
-    if mode == Some(SmokeMode::Commands) {
-        let mut tree = UiTree::new();
-        let root = tree.spawn(
-            NodeKind::Box,
-            NodeStyle::default().with(|style| {
-                style.width = Length::Px(920.0);
-                style.height = Length::Px(72.0);
-                style.background = Color::from_srgb8(40, 82, 100, 255);
-            }),
-        );
-        let popup = HostedSurface::new(tree, DataStore::new(), Default::default(), root);
-        if !host.add_tab(OVERFLOW, popup, KeepLifecycle::Destroy) {
-            return Err("could not register the native smoke popup".into());
-        }
-    }
-    let mut saved = docking::initial_layout();
-    if mode == Some(SmokeMode::Commands)
-        && let fret_host::dock::SavedPaneLayout::Tabs { panels, .. } = &mut saved.windows[0].layout
-    {
-        panels.push("smoke-popup".to_owned());
-    }
-    host.restore_workspace(
-        &saved,
-        |key| docking::panel_id(key).or_else(|| (key == "smoke-popup").then_some(OVERFLOW)),
-        &[],
-    )?;
+    host.restore_workspace(&docking::initial_layout(), docking::panel_id, &[])?;
     let smoke = mode.map(|mode| SmokeRun {
         mode,
         step: Rc::new(Cell::new(Smoke::Scene)),
         popup_closed: Rc::new(Cell::new(false)),
+        popup_fallback,
+        popup_in_owner: Cell::new(false),
     });
     editor.smoke = smoke.clone();
     host.run(editor)?;

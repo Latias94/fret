@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use fret_base::BaseRuntime;
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
     InputEvent, KeyCode, NodeId, PointerButton, PointerId, PseudoState, SurfaceOrigin, TreeError,
@@ -50,6 +51,7 @@ pub mod actions {
     pub const TOGGLE_BRANCH: &str = "fret.devtools.toggle-branch";
     pub const TOGGLE_PSEUDO: &str = "fret.devtools.toggle-pseudo";
     pub const TOGGLE_OVERLAY: &str = "fret.devtools.toggle-overlay";
+    pub const HARD_RESET_STATE: &str = "fret.devtools.hard-reset-state";
     pub const SELECT_PATH: &str = "fret.devtools.select-path";
     pub const STORE_PAGE: &str = "fret.devtools.store-page";
     pub const APPLY_DRAFT: &str = "fret.devtools.apply-draft";
@@ -102,6 +104,10 @@ pub enum DevToolsAction {
     Forward,
     Handled,
     Closed,
+    /// Run [`DevTools::hard_reset_state`] for the identified mount.
+    HardResetState {
+        mount: NodeId,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -447,6 +453,24 @@ impl DevTools {
         session.select(tree, store, mounts, node)
     }
 
+    /// Cancels edits and restores authored local state for a mount on the inspected surface.
+    /// Pass the surface's Base runtime. Flush the mount through the regular frame path
+    /// to deliver the reset delta to attached controllers.
+    pub fn hard_reset_state(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        controls: &mut BaseRuntime,
+        mount: &mut MountedBlueprint,
+    ) -> Result<(), DevToolsError> {
+        let session = self.session.as_ref().ok_or(DevToolsError::Closed)?;
+        session.check_owner(tree, store)?;
+        if !session.is_subject_mount(tree, mount) {
+            return Err(DevToolsError::ForeignElement);
+        }
+        Ok(controls.hard_reset_mount_state(tree, store, mount)?)
+    }
+
     /// Previews enabled selector bits and preserves the actual focus and input state.
     pub fn force_pseudo(
         &mut self,
@@ -569,7 +593,7 @@ impl DevTools {
         }
         session.refresh_preview(tree, store, mounts)?;
         let model = match session.view {
-            DevToolsView::Elements => session.project_elements(tree, store)?,
+            DevToolsView::Elements => session.project_elements(tree, store, mounts)?,
             DevToolsView::Cascade => session.project_cascade(tree, store, mounts),
             DevToolsView::Store => session.project_store(store, tree),
             DevToolsView::Events => views::events(&session.events, session.event_filter, store),
@@ -613,7 +637,8 @@ impl DevTools {
         }
     }
 
-    /// Routes diagnostic triggers immediately after `DataStore::drain_actions`.
+    /// Routes diagnostic triggers. Apply reset requests with the remaining actions queued
+    /// so resetting a mount can retire its pending writes before application delivery.
     pub fn handle_action(
         &mut self,
         tree: &mut UiTree,
@@ -685,6 +710,13 @@ impl DevTools {
                 }
             }
             Some(actions::TOGGLE_OVERLAY) => session.toggle_overlay(text),
+            Some(actions::HARD_RESET_STATE) => {
+                if *surface == tree.surface_origin(session.surface)
+                    && let Some(mount) = session.selected_mount(tree, mounts)
+                {
+                    return Ok(DevToolsAction::HardResetState { mount });
+                }
+            }
             Some(actions::SELECT_PATH) if session.view == DevToolsView::Store => {
                 if let Some(path) = views::payload_path(payload.as_ref()) {
                     session.select_path(tree, store, path);
@@ -758,6 +790,21 @@ impl Session {
         } else {
             Err(DevToolsError::ForeignOwner)
         }
+    }
+
+    fn is_subject_mount(&self, tree: &UiTree, mount: &MountedBlueprint) -> bool {
+        mount.tree_id() == self.tree && is_subject(tree, self.surface, mount.root())
+    }
+
+    fn selected_mount(&self, tree: &UiTree, mounts: &[&mut MountedBlueprint]) -> Option<NodeId> {
+        let node = self
+            .selected
+            .filter(|&node| is_subject(tree, self.surface, node))?;
+        mounts.iter().find_map(|mount| {
+            ((mount.root() == node || mount.is_live_node(node))
+                && self.is_subject_mount(tree, mount))
+            .then_some(mount.root())
+        })
     }
 
     fn select(
@@ -881,6 +928,7 @@ impl Session {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mounts: &[&mut MountedBlueprint],
     ) -> Result<UiValue, DevToolsError> {
         let revision = self
             .observed()
@@ -894,7 +942,11 @@ impl Session {
             .sync(tree, self.surface, self.selected, revision, query);
         self.rows
             .sync(tree, store, self.elements.rows(), reset_scroll)?;
-        Ok(views::elements(self, tree))
+        Ok(views::elements(
+            self,
+            tree,
+            self.selected_mount(tree, mounts).is_some(),
+        ))
     }
 }
 

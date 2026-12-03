@@ -445,7 +445,7 @@ fn context_points_follow_the_mouse_and_the_visible_keyboard_and_semantic_edge() 
 }
 
 #[test]
-fn detachment_tracks_the_opening_entity_even_with_a_separate_placement_anchor() {
+fn recycling_a_row_retires_a_popup_with_a_separate_placement_anchor() {
     let mut tree = UiTree::new();
     let fixed = |width, height| {
         NodeStyle::default().with(|style| {
@@ -454,30 +454,174 @@ fn detachment_tracks_the_opening_entity_even_with_a_separate_placement_anchor() 
         })
     };
     let root = tree.spawn(NodeKind::Box, fixed(240.0, 180.0));
-    let opener = tree
+    let row = tree
         .spawn_child(root, NodeKind::Box, fixed(90.0, 60.0))
         .unwrap();
+    let opener = tree
+        .spawn_child(
+            row,
+            NodeKind::Box,
+            fixed(80.0, 50.0).with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
     let anchor = tree
-        .spawn_child(root, NodeKind::Box, fixed(40.0, 40.0))
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            fixed(40.0, 40.0).with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
         .unwrap();
     let popup = tree.spawn(NodeKind::Box, fixed(60.0, 30.0));
-    tree.open_layer(
-        root,
-        layer(popup, LayerKind::Menu).with(|layer| {
-            layer.anchor = Some(opener);
-            layer.placement_target = Some(PlacementTarget::Anchor(anchor));
-            layer.hide_when_detached = true;
-        }),
-    )
-    .unwrap();
+    let item = tree
+        .spawn_child(
+            popup,
+            NodeKind::Box,
+            fixed(40.0, 20.0).with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    assert!(tree.set_focus_in(root, opener));
+    let old_identity = tree.semantics_id(opener);
+    let context = std::sync::Arc::new(
+        tree.capture_command_context(root, SeatId::PRIMARY, Some(opener))
+            .unwrap(),
+    );
+    let layer = layer(popup, LayerKind::Menu).with(|layer| {
+        layer.placement_target = Some(PlacementTarget::Anchor(anchor));
+        layer.hide_when_detached = true;
+    });
+    tree.open_layer_with_command_context(root, layer, context.clone())
+        .unwrap();
     tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 180.0])));
     assert!(tree.layer_placement(popup).is_some());
+    assert_eq!(tree.focused(), Some(item));
+    let opening = tree
+        .layer_command_context(popup, SeatId::PRIMARY)
+        .unwrap()
+        .clone();
     let anchor_bounds = tree.visual_bounds(anchor);
     let anchor_identity = tree.semantics_id(anchor);
-    tree.rotate_semantic_ids(opener);
+
+    tree.reset_interactive_subtrees([row]);
     assert!(!tree.layers().contains(popup));
+    assert_eq!(tree.focused(), Some(anchor));
+    tree.rotate_semantic_ids(row);
+    assert_eq!(tree.parent(opener), Some(row));
+    assert_ne!(tree.semantics_id(opener), old_identity);
+    assert!(!opening.is_valid_in(&tree));
+    assert!(!context.is_valid_in(&tree));
+    for hide_when_detached in [true, false] {
+        let layer = layer.with(|layer| layer.hide_when_detached = hide_when_detached);
+        assert_eq!(
+            tree.open_layer_with_command_context(root, layer, context.clone()),
+            Err(fret_core::TreeError::InvalidLayer)
+        );
+    }
     assert_eq!(tree.visual_bounds(anchor), anchor_bounds);
     assert_eq!(tree.semantics_id(anchor), anchor_identity);
+}
+
+#[test]
+fn a_removed_opener_cannot_open_an_overlay_that_ignores_detachment() {
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 80.0, 80.0));
+    let opener = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 40.0, 24.0));
+    let popup = boxed(&mut tree, None, Rect::new(0.0, 0.0, 40.0, 24.0));
+    let context = std::sync::Arc::new(
+        tree.capture_command_context(root, SeatId::PRIMARY, Some(opener))
+            .unwrap(),
+    );
+    assert!(tree.remove_subtree(opener));
+    assert_eq!(
+        tree.open_layer_with_command_context(root, layer(popup, LayerKind::Menu), context),
+        Err(fret_core::TreeError::InvalidLayer)
+    );
+    assert!(!tree.layers().contains(popup));
+}
+
+#[test]
+fn removing_an_overlay_anchor_recovers_focus_outside_the_removed_subtree() {
+    for (hide_when_detached, bulk_removal) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut tree = UiTree::new();
+        let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+        let parent = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 80.0, 24.0));
+        tree.node_mut(parent)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = fret_core::FocusMode::None)
+            .unwrap();
+        let opener = boxed(&mut tree, Some(parent), Rect::new(0.0, 0.0, 40.0, 24.0));
+        let disabled = boxed(&mut tree, Some(root), Rect::new(40.0, 0.0, 28.0, 24.0));
+        let fallback = boxed(&mut tree, Some(root), Rect::new(72.0, 0.0, 40.0, 24.0));
+        let popup = boxed(&mut tree, None, Rect::new(0.0, 24.0, 100.0, 80.0));
+        tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
+        assert!(tree.set_focus_in(root, opener));
+        tree.open_layer(
+            root,
+            layer(popup, LayerKind::Menu).with(|layer| {
+                layer.anchor = Some(opener);
+                layer.initial_focus = Some(popup);
+                layer.hide_when_detached = hide_when_detached;
+            }),
+        )
+        .unwrap();
+        assert_eq!(tree.focused(), Some(popup));
+
+        if bulk_removal {
+            assert_eq!(tree.remove_children(parent), Ok(1));
+        } else {
+            assert!(tree.remove_subtree(opener));
+        }
+        assert!(!tree.layers().contains(popup));
+        assert_eq!(tree.kind(opener), None);
+        assert_eq!(tree.focused(), Some(fallback));
+    }
+}
+
+#[test]
+fn live_anchor_clipping_and_detachment_follow_layer_policy() {
+    for (hide_when_detached, detach) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut tree = UiTree::new();
+        let (root, anchor, popup) =
+            placement_fixture(&mut tree, Rect::new(20.0, 25.0, 40.0, 20.0), [60.0, 30.0]);
+        let pass = || LayoutPass::new(ViewportMetrics::new([240.0, 180.0]));
+        tree.open_layer(
+            root,
+            layer(popup, LayerKind::Popover).with(|layer| {
+                layer.anchor = Some(anchor);
+                layer.placement = Some(Placement::default());
+                layer.hide_when_detached = hide_when_detached;
+            }),
+        )
+        .unwrap();
+        tree.layout(pass());
+        let placed = tree.layer_placement(popup).unwrap();
+
+        if detach {
+            tree.detach_subtree(anchor).unwrap();
+            tree.layout(pass());
+            if !hide_when_detached {
+                assert_eq!(tree.layer_placement(popup), Some(placed));
+            }
+        } else {
+            tree.node_mut(anchor)
+                .unwrap()
+                .set_transform(Transform2d {
+                    translate: [240.0, 0.0],
+                    ..Default::default()
+                })
+                .unwrap();
+            tree.reconcile_pointer_hover(root);
+        }
+        assert!(tree.kind(anchor).is_some());
+        assert_eq!(tree.parent(anchor), (!detach).then_some(root));
+        assert_eq!(
+            tree.layer_surface(popup),
+            (!hide_when_detached).then_some(root)
+        );
+        assert_eq!(tree.layer_placement(popup).is_some(), !hide_when_detached);
+    }
 }
 
 #[test]

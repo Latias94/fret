@@ -5,6 +5,7 @@ use std::sync::{Arc, PoisonError};
 use fret_render::{BlendMode, ColorTransfer, Homography2d, Rect};
 
 use super::layers::RecordTarget;
+use super::snap::screen_plane;
 use super::uniforms::Globals;
 use super::{
     BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, RenderError, TextureLease,
@@ -115,12 +116,12 @@ fn retain<T: ?Sized>(list: &mut Vec<Arc<T>>, resource: Arc<T>) {
 }
 
 impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
-    pub fn new(pass: &'pass mut wgpu::RenderPass<'encoder>, [width, height]: [u32; 2]) -> Self {
+    pub fn new(pass: &'pass mut wgpu::RenderPass<'encoder>, size: [u32; 2]) -> Self {
         Self {
             pass,
-            size: [width, height],
-            scissor: [0, 0, width, height],
-            viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
+            size,
+            scissor: full_scissor(size),
+            viewport: full_viewport(size),
             blend_constant: wgpu::Color::TRANSPARENT,
             stencil_reference: 0,
             retained: PassResources::default(),
@@ -130,6 +131,7 @@ impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
     }
 
     /// Supplies the scissor already set by the caller. Fret intersects with and restores it.
+    /// A backdrop prepass must use the same scissor.
     #[must_use]
     pub fn with_scissor(mut self, scissor: [u32; 4]) -> Self {
         self.scissor = scissor;
@@ -138,6 +140,7 @@ impl<'pass, 'encoder> UiRenderPass<'pass, 'encoder> {
 
     /// Supplies the caller's already-set `[x, y, width, height, min_depth, max_depth]`.
     /// Render-slot scissors are computed in this viewport, which is restored after each callback.
+    /// Render backdrop blur in a separate full attachment for each sub-viewport.
     #[must_use]
     pub fn with_viewport(mut self, viewport: [f32; 6]) -> Self {
         self.viewport = viewport;
@@ -184,6 +187,45 @@ fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
     let right = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
     let bottom = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
     (right > x && bottom > y).then(|| [x, y, right - x, bottom - y])
+}
+
+pub(super) fn full_scissor([width, height]: [u32; 2]) -> [u32; 4] {
+    [0, 0, width, height]
+}
+
+pub(super) fn full_viewport([width, height]: [u32; 2]) -> [f32; 6] {
+    [0.0, 0.0, width as f32, height as f32, 0.0, 1.0]
+}
+
+pub(super) fn validate_backdrop_viewport(
+    size: [u32; 2],
+    viewport: [f32; 6],
+    [x, y, width, height]: [u32; 4],
+) -> Result<(), RenderError> {
+    if viewport != full_viewport(size) {
+        return Err(RenderError::UnsupportedBackdropViewport);
+    }
+    if x.checked_add(width).is_none_or(|right| right > size[0])
+        || y.checked_add(height).is_none_or(|bottom| bottom > size[1])
+    {
+        return Err(RenderError::InvalidBackdropScissor);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_backdrop_extent(
+    size: [u32; 2],
+    prepared_size: [f32; 2],
+) -> Result<(), RenderError> {
+    if size
+        .into_iter()
+        .zip(prepared_size)
+        .all(|(pixels, expected)| (expected.floor()..=expected.ceil()).contains(&(pixels as f32)))
+    {
+        Ok(())
+    } else {
+        Err(RenderError::BackdropExtentMismatch)
+    }
 }
 
 pub(super) fn screen_projection((width, height): (f32, f32), target: PassTargetKey) -> Matrix {
@@ -281,23 +323,35 @@ impl WgpuUiRenderer {
         let Some(frame) = &state.prepared else {
             return Ok(());
         };
+        let screen = screen_projection(frame.signature.logical_size, frame.signature.target);
         let projection = match projection {
             Some(matrix) => matrix,
             None if frame.signature.world_space => return Err(RenderError::ProjectionRequired),
-            None => screen_projection(frame.signature.logical_size, frame.signature.target),
+            None => screen,
         };
         if state.resources.is_empty() {
             return Ok(());
         }
-        if state
-            .backdrop
-            .as_ref()
-            .is_some_and(|backdrop| !backdrop.is_prepared_for(attachment_size))
-            || state.layers.as_ref().is_some_and(|layers| !layers.ready)
-        {
+        if let Some(backdrop) = &state.backdrop {
+            validate_backdrop_viewport(attachment_size, pass.viewport, pass.scissor)?;
+            if screen_plane(projection) != screen_plane(screen) {
+                return Err(RenderError::UnsupportedBackdropProjection);
+            }
+            backdrop.check_prepared_for(attachment_size, pass.scissor)?;
+            validate_backdrop_extent(attachment_size, frame.viewport_size)?;
+        }
+        if state.layers.as_ref().is_some_and(|layers| !layers.ready) {
             return Err(RenderError::LayersNotPrepared);
         }
         self.validate_attachment_size(attachment_size)?;
+        if state.backdrop.is_some() {
+            // wgpu cannot report the pass's dynamic state. Apply the validated region so the
+            // composite uses the same window coordinates as the capture.
+            let [x, y, width, height, min, max] = pass.viewport;
+            pass.pass.set_viewport(x, y, width, height, min, max);
+            let [x, y, width, height] = pass.scissor;
+            pass.pass.set_scissor_rect(x, y, width, height);
+        }
         let target = RecordTarget::root(state, frame, attachment_size, projection);
         self.record_batches_with_slots(state, pass, target, 0..state.resources.len(), callback)
     }
@@ -597,6 +651,27 @@ impl WgpuUiRenderer {
 
 #[cfg(test)]
 #[test]
+fn backdrop_viewport_requires_full_attachment_and_bounded_scissor() {
+    let size = [100, 80];
+    let full = full_viewport(size);
+    assert!(validate_backdrop_viewport(size, full, [9, 8, 91, 72]).is_ok());
+    assert!(matches!(
+        validate_backdrop_viewport(size, [4.0, 6.0, 96.0, 74.0, 0.0, 1.0], full_scissor(size)),
+        Err(RenderError::UnsupportedBackdropViewport)
+    ));
+    assert!(matches!(
+        validate_backdrop_viewport(size, full, [u32::MAX, 0, 1, 1]),
+        Err(RenderError::InvalidBackdropScissor)
+    ));
+    assert!(validate_backdrop_extent(size, [99.99999, 80.00001]).is_ok());
+    assert!(matches!(
+        validate_backdrop_extent(size, [80.0, 80.0]),
+        Err(RenderError::BackdropExtentMismatch)
+    ));
+}
+
+#[cfg(test)]
+#[test]
 fn w2a_slot_scissor_uses_transformed_bounds_and_restores_caller_extent() {
     let bounds = Rect::new(4.0, 2.0, 32.0, 40.0);
     let visible = Bounds::from_rect(Rect::new(12.0, 12.0, 24.0, 20.0));
@@ -667,16 +742,18 @@ mod tests {
         let owner = Arc::new(());
         let lease = Arc::downgrade(&owner);
         let id = TextureId(1);
-        renderer.register_external_texture(
-            id,
-            ExternalTextureDesc::from_texture(
-                input,
-                ColorTransfer::Linear,
-                AlphaMode::Straight,
-                TextureSamplerDesc::LINEAR,
+        renderer
+            .register_external_texture(
+                id,
+                ExternalTextureDesc::from_texture(
+                    input,
+                    ColorTransfer::Linear,
+                    AlphaMode::Straight,
+                    TextureSamplerDesc::LINEAR,
+                )
+                .with_owner(owner),
             )
-            .with_owner(owner),
-        );
+            .unwrap();
         let bounds = Rect::new(4.0, 4.0, 32.0, 32.0);
         let mut list = DrawList::new();
         list.push_external_texture(bounds, id, UvRect::FULL, Color::WHITE, Default::default());

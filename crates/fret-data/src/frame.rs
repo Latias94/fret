@@ -17,6 +17,7 @@ pub struct SurfaceFrameInput {
     pub viewport: ViewportMetrics,
     surface: UiSurface,
     mapping: Option<SurfaceMapping>,
+    frame_epoch: Option<u64>,
     pub delta_seconds: f32,
     pub root_sizing: RootSizing,
     pub force_extract: bool,
@@ -34,10 +35,20 @@ impl SurfaceFrameInput {
                 scale_factor: scale,
             },
             mapping: None,
+            frame_epoch: None,
             delta_seconds,
             root_sizing: RootSizing::Surface,
             force_extract: false,
         }
+    }
+
+    /// Identifies a logical frame shared by several presenting roots in one tree.
+    /// Pass the same epoch to each root and advance it on each new frame. Without an
+    /// explicit epoch, each surface step advances its tree, suitable for a single root.
+    #[must_use]
+    pub fn with_frame_epoch(mut self, epoch: u64) -> Self {
+        self.frame_epoch = Some(epoch);
+        self
     }
 
     /// Matches geometry and glyph density to the actual render surface.
@@ -174,7 +185,12 @@ impl SurfaceFrame<'_> {
             &mut TextLayoutCache,
         ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        let motion_busy = self.tree.tick_animations(input.delta_seconds);
+        let motion_busy = if let Some(epoch) = input.frame_epoch {
+            self.tree
+                .tick_animations_for_frame(epoch, input.delta_seconds)
+        } else {
+            self.tree.tick_animations(input.delta_seconds)
+        };
         let overlay = layout(input, self.tree, self.text);
         self.tree.reconcile_active_pointer_hover();
         let repainted = input.force_extract

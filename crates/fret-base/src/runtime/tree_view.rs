@@ -22,7 +22,8 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    BaseRuntime, ControlEvent, ControlInput, ControlState, RoutedInput, collection::selected_keys,
+    BaseRuntime, ControlEvent, ControlInput, ControlState, RoutedInput,
+    collection::{ItemFocusRequest, selected_keys},
     presenting_root, rtl, within,
 };
 use crate::{
@@ -370,6 +371,11 @@ impl Model {
         Some(&self.entries[*self.indices.get(key)?])
     }
 
+    fn focus_index(&self, key: &str) -> Option<usize> {
+        let entry = self.get(key).filter(|entry| !entry.row.disabled)?;
+        Some(entry.visible?.index)
+    }
+
     fn rebuild(&mut self) {
         let filtering = !self.query.is_empty();
         self.visible.clear();
@@ -578,6 +584,8 @@ struct Rename {
     editor: NodeId,
     token: SlotToken,
     seat: SeatId,
+    surface: NodeId,
+    presenting: NodeId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,6 +624,7 @@ pub struct TreeView {
     indentation: f32,
     drag_kind: Option<DragKindId>,
     active: FxHashMap<SeatId, RowKey>,
+    focus_request: Option<ItemFocusRequest>,
     selection_anchor: FxHashMap<SeatId, RowKey>,
     multiple: bool,
     activate_on_click: bool,
@@ -635,6 +644,7 @@ impl TreeView {
             indentation: 0.0,
             drag_kind: None,
             active: FxHashMap::default(),
+            focus_request: None,
             selection_anchor: FxHashMap::default(),
             multiple: false,
             activate_on_click: false,
@@ -896,6 +906,32 @@ impl TreeView {
             })
     }
 
+    fn rename_binding_is_live(&self, tree: &UiTree, rename: &Rename) -> bool {
+        self.slot_token(&rename.key) == Some(rename.token)
+            && self
+                .rows
+                .as_ref()
+                .and_then(|rows| rows.bound_parts(tree, &rename.key))
+                .and_then(|parts| parts.input)
+                == Some(rename.editor)
+            && self
+                .row_mount(&rename.key)
+                .is_some_and(|mount| within(tree, rename.editor, mount.root()))
+    }
+
+    fn rename_is_current(&self, tree: &UiTree, root: NodeId, rename: &Rename) -> bool {
+        self.model.focus_index(&rename.key).is_some()
+            && rename.presenting == presenting_root(tree, root)
+            && tree.focused_for_seat(rename.seat) == Some(rename.editor)
+            && tree.can_interact_for_seat(
+                rename.surface,
+                rename.seat,
+                rename.editor,
+                Interaction::Edit,
+            )
+            && self.rename_binding_is_live(tree, rename)
+    }
+
     pub(crate) fn project(
         &self,
         projector: &ControlProjector,
@@ -1043,6 +1079,42 @@ impl Rows {
         self.host.measure(tree, Some(self.canvas), row_height)
     }
 
+    fn reveal_offset(
+        &self,
+        tree: &UiTree,
+        axis: &VirtualAxis,
+        row_height: f32,
+        index: usize,
+    ) -> Option<(f64, f64)> {
+        let (native, extent, origin) = self.viewport(tree, row_height);
+        let offset = axis.scroll_to_index(
+            index,
+            ScrollAlign::Nearest,
+            self.pending_scroll.unwrap_or(native),
+            extent,
+        )?;
+        Some((offset, origin))
+    }
+
+    fn scroll_to(&self, tree: &mut UiTree, offset: f64, origin: f64) -> bool {
+        let viewport = self.host.viewport;
+        let mut requested = tree.scroll_offset(viewport);
+        requested[1] = (offset + origin).max(0.0) as f32;
+        if tree.scroll_offset(viewport) != requested {
+            let _ = tree.set_scroll_offset(viewport, requested);
+        }
+        tree.scroll_offset(viewport) == requested
+    }
+
+    fn bound_parts(&self, tree: &UiTree, key: &RowKey) -> Option<RowParts> {
+        let root = self.pool.row_mount(key)?.root();
+        let parts = *self.live.get(key)?;
+        (tree.parent(root) == Some(self.canvas)
+            && tree.kind(parts.item).is_some()
+            && within(tree, parts.item, root))
+        .then_some(parts)
+    }
+
     fn probe_empty(
         &mut self,
         tree: &mut UiTree,
@@ -1076,18 +1148,13 @@ impl Rows {
         let (native, extent, origin) = viewport;
         let requested = self.pending_scroll.unwrap_or(native);
         let frame = axis.begin_frame(requested, extent, ScrollAnchor::Start);
-        let pin = |key: &str| {
-            model
-                .get(key)
-                .and_then(|entry| entry.visible.map(|row| row.index))
-        };
         let mut pins = SmallVec::<[usize; 2]>::new();
-        pins.extend(rename.and_then(|rename| pin(&rename.key)));
+        pins.extend(rename.and_then(|rename| model.focus_index(&rename.key)));
         pins.extend(
             self.live
                 .iter()
                 .filter(|(_, parts)| tree.drag_source_active(parts.item))
-                .filter_map(|(key, _)| pin(key)),
+                .filter_map(|(key, _)| model.focus_index(key)),
         );
         let plan = axis.plan(&frame, self.skin.overscan, &[], &[]);
         pins.retain(|index| !plan.visible.contains(index));
@@ -1194,14 +1261,8 @@ impl Rows {
             self.dirty = false;
         }
         if self.pending_scroll.is_some() || native > axis.scroll_limit(extent) {
-            let viewport = self.host.viewport;
-            let mut offset = tree.scroll_offset(viewport);
-            offset[1] = (plan.scroll_offset + origin).max(0.0) as f32;
-            if tree.scroll_offset(viewport) != offset {
-                let _ = tree.set_scroll_offset(viewport, offset);
-            }
             self.pending_scroll =
-                (tree.scroll_offset(viewport) != offset).then_some(plan.scroll_offset);
+                (!self.scroll_to(tree, plan.scroll_offset, origin)).then_some(plan.scroll_offset);
         }
         self.sticky = model
             .visible
@@ -1504,6 +1565,45 @@ impl BaseRuntime {
         Ok(changed)
     }
 
+    /// Focuses the tree container and requests a reveal of an eligible logical row.
+    /// The row becomes the active descendant when [`Self::refresh_tree_view`] binds it.
+    pub fn focus_tree_item(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        key: &str,
+        seat: SeatId,
+    ) -> bool {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return false;
+        }
+        let Some(control) = self.controls.get_mut(id) else {
+            return false;
+        };
+        let Behavior::TreeView(view) = &mut control.behavior else {
+            return false;
+        };
+        let (Some(index), Ok(axis), Some(rows)) =
+            (view.model.focus_index(key), view.axis(), &view.rows)
+        else {
+            return false;
+        };
+        if view.rename.is_some() {
+            return false;
+        }
+        let Some(request) = ItemFocusRequest::begin(tree, surface, control.root, seat, key.into())
+        else {
+            return false;
+        };
+        if let Some((offset, origin)) = rows.reveal_offset(tree, &axis, view.row_height, index) {
+            rows.scroll_to(tree, offset, origin);
+        }
+        view.focus_request = Some(request);
+        tree.request_anim_frame(surface);
+        true
+    }
+
     /// Enters the same inline editor as F2, for a row addressed by a host command.
     pub fn rename_tree_row(
         &mut self,
@@ -1514,17 +1614,19 @@ impl BaseRuntime {
         key: &str,
         seat: SeatId,
     ) -> bool {
-        if !self.owns(tree, store) {
-            return false;
-        }
-        let Some(info) = self.tree_view(id).and_then(|view| view.row_info(key)) else {
+        let Some(control) = self.state(id) else {
             return false;
         };
-        if info.row.disabled {
+        if !self.owns(tree, store)
+            || seat != SeatId::PRIMARY
+            || control.secret
+            || !control.actions.contains_key(&("rename", control.root))
+            || !self.focus_tree_item(tree, surface, id, key, seat)
+            || self.refresh_tree_view(tree, store, id).is_err()
+        {
             return false;
         }
-        self.set_tree_active(tree, store, id, seat, info.index);
-        self.begin_tree_rename(tree, store, surface, id, seat)
+        self.start_tree_rename(tree, surface, id, key, seat)
     }
 
     /// Updates the resident rows after layout, resize, scrolling, or an external value update.
@@ -1544,11 +1646,12 @@ impl BaseRuntime {
             self.try_tree_view_skin(tree, store, id, pending.host, pending.skin.clone());
         }
         let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
-        if view.rename.as_ref().is_some_and(|rename| {
-            view.row_info(&rename.key)
-                .is_none_or(|info| info.row.disabled)
-                || !view.accepts_slot_token(rename.token)
-        }) {
+        let root = self.controls[id].root;
+        if view
+            .rename
+            .as_ref()
+            .is_some_and(|rename| !view.rename_is_current(tree, root, rename))
+        {
             self.cancel_tree_rename(tree, id, true);
         }
         let control = self
@@ -1558,8 +1661,22 @@ impl BaseRuntime {
         let Behavior::TreeView(view) = &mut control.behavior else {
             return Err(TreeViewError::Unavailable);
         };
+        let reveal = view
+            .focus_request
+            .as_ref()
+            .filter(|request| request.is_current(tree, root))
+            .and_then(|request| view.model.focus_index(&request.key));
+        if reveal.is_none() {
+            view.focus_request = None;
+        }
         let axis = view.axis()?;
         if let Some(rows) = &mut view.rows {
+            let previous_scroll = rows.pending_scroll;
+            if let Some(index) = reveal {
+                rows.pending_scroll = rows
+                    .reveal_offset(tree, &axis, view.row_height, index)
+                    .map(|(offset, _)| offset);
+            }
             let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
             let drag_kind = view.drag_kind.or(rows.skin.drag_kind);
             if rows.drag_kind != drag_kind {
@@ -1570,14 +1687,17 @@ impl BaseRuntime {
                 rows.drag = None;
                 rows.drag_kind = drag_kind;
             }
-            rows.sync(
+            if let Err(error) = rows.sync(
                 tree,
                 store,
                 &view.model,
                 &axis,
                 [view.row_height, view.indentation],
                 view.rename.as_ref(),
-            )?;
+            ) {
+                rows.pending_scroll = previous_scroll;
+                return Err(error);
+            }
             for node in previous
                 .into_iter()
                 .filter(|node| !rows.by_node.contains_key(node))
@@ -1590,6 +1710,11 @@ impl BaseRuntime {
                         .nodes()
                         .map(|(part, node)| (node, PartOwner { control: id, part })),
                 );
+            }
+            if let Some(request) = view.focus_request.take_if(|request| {
+                request.is_current(tree, root) && rows.bound_parts(tree, &request.key).is_some()
+            }) {
+                view.active.insert(request.seat, request.key);
             }
         }
         self.update_tree_hover(tree, id);
@@ -1608,11 +1733,16 @@ impl BaseRuntime {
 
     fn tree_view_needs_layout(&self, tree: &UiTree, id: ControlId) -> bool {
         self.tree_view(id).is_some_and(|view| {
-            view.pending_skin
-                .as_ref()
-                .is_some_and(|pending| pending.should_retry(tree, view.row_height))
+            view.focus_request.is_some()
+                || view.rename.as_ref().is_some_and(|rename| {
+                    !view.rename_is_current(tree, self.controls[id].root, rename)
+                })
+                || view
+                    .pending_skin
+                    .as_ref()
+                    .is_some_and(|pending| pending.should_retry(tree, view.row_height))
                 || view.rows.as_ref().is_some_and(|rows| {
-                    rows.last_viewport != Some(rows.viewport(tree, view.row_height))
+                    rows.dirty || rows.last_viewport != Some(rows.viewport(tree, view.row_height))
                 })
         })
     }
@@ -1700,6 +1830,7 @@ impl BaseRuntime {
         self.cancel_tree_rename(tree, id, false);
         if let Some(view) = self.tree_view_mut(id) {
             view.pending_skin = None;
+            view.focus_request = None;
             view.hover = None;
             view.dwell = Duration::ZERO;
             if let Some(rows) = view.rows.take() {
@@ -1729,7 +1860,9 @@ impl BaseRuntime {
             return None;
         }
         let key = if target == control.root {
-            if matches!(
+            if view.focus_request.as_ref().is_some_and(|request| {
+                request.seat == seat && request.is_current(tree, control.root)
+            }) || matches!(
                 source,
                 ChangeSource::Mouse | ChangeSource::Touch | ChangeSource::Pen | ChangeSource::Ray3D
             ) {
@@ -1766,6 +1899,7 @@ impl BaseRuntime {
                 let Behavior::TreeView(view) = &mut control.behavior else {
                     return None;
                 };
+                view.focus_request = None;
                 view.active.insert(seat, key.clone());
                 let value = view.select_value(
                     &control.accepted,
@@ -1881,6 +2015,15 @@ impl BaseRuntime {
     }
 
     pub(super) fn route_tree_view(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let seat = input.event.seat();
+        if let Some((id, before)) = input.before.and_then(|node| self.target(input.tree, node))
+            && let Some(view) = self.tree_view_mut(id)
+            && view.focus_request.as_ref().is_some_and(|request| {
+                request.seat == seat && !request.is_current(input.tree, before)
+            })
+        {
+            view.focus_request = None;
+        }
         if matches!(
             input.event,
             InputEvent::PointerMove { .. }
@@ -1907,7 +2050,6 @@ impl BaseRuntime {
             }
             return false;
         }
-        let seat = input.event.seat();
         if let Some((id, before)) = input.before.and_then(|node| self.target(input.tree, node))
             && self
                 .tree_view(id)
@@ -1955,6 +2097,7 @@ impl BaseRuntime {
                 let root = self.controls[id].root;
                 let _ = input.tree.set_focus_for_seat(input.surface, seat, root);
                 if let Some(view) = self.tree_view_mut(id) {
+                    view.focus_request = None;
                     view.active.insert(seat, key);
                 }
                 self.arm_tree_drag(input.tree, id, node, pointer);
@@ -2018,7 +2161,14 @@ impl BaseRuntime {
         let Some(view) = self.tree_view(id) else {
             return false;
         };
-        let Some(entry) = view.active_entry(&self.controls[id].accepted, seat) else {
+        let control = &self.controls[id];
+        let entry = view
+            .focus_request
+            .as_ref()
+            .filter(|request| request.seat == seat && request.is_current(input.tree, control.root))
+            .and_then(|request| view.model.get(&request.key))
+            .or_else(|| view.active_entry(&control.accepted, seat));
+        let Some(entry) = entry else {
             return false;
         };
         let Some(current) = entry.visible else {
@@ -2073,37 +2223,12 @@ impl BaseRuntime {
             }
             _ => return false,
         };
-        if let Some(index) = next {
-            self.set_tree_active(input.tree, input.store, id, seat, index);
+        if let Some(key) = next.and_then(|index| view.model.key(index)).cloned()
+            && self.focus_tree_item(input.tree, input.surface, id, &key, seat)
+        {
+            let _ = self.refresh_tree_view(input.tree, input.store, id);
         }
         true
-    }
-
-    fn set_tree_active(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        id: ControlId,
-        seat: SeatId,
-        index: usize,
-    ) {
-        let Some(view) = self.tree_view_mut(id) else {
-            return;
-        };
-        let (Some(key), Ok(axis)) = (view.model.key(index).cloned(), view.axis()) else {
-            return;
-        };
-        view.active.insert(seat, key);
-        if let Some(rows) = &mut view.rows {
-            let (offset, extent, _) = rows.viewport(tree, view.row_height);
-            rows.pending_scroll = axis.scroll_to_index(
-                index,
-                ScrollAlign::Nearest,
-                rows.pending_scroll.unwrap_or(offset),
-                extent,
-            );
-        }
-        let _ = self.refresh_tree_view(tree, store, id);
     }
 
     fn begin_tree_rename(
@@ -2120,36 +2245,47 @@ impl BaseRuntime {
         let Some(view) = self.tree_view(id) else {
             return false;
         };
-        if seat != SeatId::PRIMARY
-            || view.rename.is_some()
-            || control.secret
-            || !control.actions.contains_key(&("rename", control.root))
-        {
-            return false;
-        }
-        let Some(entry) = view.active_entry(&control.accepted, seat) else {
-            return false;
-        };
-        let (Some(visible), key, label) = (
-            entry.visible,
-            entry.row.key.clone(),
-            entry.row.label.clone(),
-        ) else {
+        let key = view
+            .focus_request
+            .as_ref()
+            .filter(|request| request.seat == seat && request.is_current(tree, control.root))
+            .map(|request| &request.key)
+            .or_else(|| {
+                view.active_entry(&control.accepted, seat)
+                    .map(|entry| &entry.row.key)
+            });
+        let Some(key) = key.cloned() else {
             return false;
         };
-        self.set_tree_active(tree, store, id, seat, visible.index);
+        self.rename_tree_row(tree, store, surface, id, &key, seat)
+    }
+
+    fn start_tree_rename(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        key: &str,
+        seat: SeatId,
+    ) -> bool {
         let Some(view) = self.tree_view(id) else {
+            return false;
+        };
+        let Some(row) = view
+            .row(key)
+            .filter(|row| view.active.get(&seat) == Some(&row.key))
+        else {
             return false;
         };
         let Some(editor) = view
             .rows
             .as_ref()
-            .and_then(|rows| rows.live.get(&key))
+            .and_then(|rows| rows.bound_parts(tree, &row.key))
             .and_then(|parts| parts.input)
         else {
             return false;
         };
-        let Some(token) = view.slot_token(&key) else {
+        let Some(token) = view.slot_token(&row.key) else {
             return false;
         };
         if tree.semantic_flags(editor).contains(SemanticsFlags::SECRET) {
@@ -2168,13 +2304,17 @@ impl BaseRuntime {
         activation(tree, editor, FocusMode::All, ControlKeys::empty());
         let _ = tree
             .node_mut(editor)
-            .and_then(|mut node| node.set_text(label.as_str()));
+            .and_then(|mut node| node.set_text(row.label.as_str()));
+        let key = row.key.clone();
+        let presenting = presenting_root(tree, self.controls[id].root);
         if let Some(view) = self.tree_view_mut(id) {
             view.rename = Some(Rename {
                 key,
                 editor,
                 token,
                 seat,
+                surface,
+                presenting,
             });
         }
         self.project(tree, id);
@@ -2186,15 +2326,34 @@ impl BaseRuntime {
         true
     }
 
-    fn cancel_tree_rename(&mut self, tree: &mut UiTree, id: ControlId, restore_focus: bool) {
-        let Some(rename) = self.tree_view_mut(id).and_then(|view| view.rename.take()) else {
+    pub(super) fn cancel_tree_rename(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        restore_focus: bool,
+    ) {
+        let Some(view) = self.tree_view_mut(id) else {
             return;
         };
-        let _ = tree.cancel_text_editing(rename.editor);
-        if restore_focus && let Some(control) = self.state(id) {
-            let surface = presenting_root(tree, control.root);
-            let _ = tree.set_focus_for_seat(surface, rename.seat, control.root);
+        let Some(rename) = view.rename.take() else {
+            return;
+        };
+        view.invalidate_rows();
+        let live = view.rename_binding_is_live(tree, &rename);
+        if live {
+            let _ = tree.cancel_text_editing(rename.editor);
         }
+        let root = self.controls[id].root;
+        if restore_focus
+            && rename.presenting == presenting_root(tree, root)
+            && tree.window_has_focus(rename.surface)
+            && tree
+                .focused_for_seat(rename.seat)
+                .is_none_or(|node| live && node == rename.editor)
+        {
+            let _ = tree.set_focus_for_seat(rename.surface, rename.seat, root);
+        }
+        tree.request_anim_frame(rename.surface);
     }
 
     fn commit_tree_rename(
@@ -2215,7 +2374,8 @@ impl BaseRuntime {
             return;
         };
         if !control.secret
-            && view.accepts_slot_token(rename.token)
+            && surface == rename.surface
+            && view.rename_is_current(tree, control.root, rename)
             && !tree
                 .semantic_flags(rename.editor)
                 .contains(SemanticsFlags::SECRET)
@@ -2291,6 +2451,10 @@ impl BaseRuntime {
         tree.kind(source).is_some()
             && drag.source == source
             && view.accepts_slot_token(drag.token)
+            && view
+                .row_key(source)
+                .is_some_and(|key| view.model.focus_index(key).is_some())
+            && view.model.focus_index(to).is_some()
             && payload.text == drag.payload.text
             && payload.handles == drag.payload.handles
             && drag.allows(&view.model, to, zone)
@@ -2516,7 +2680,11 @@ impl BaseRuntime {
         let Some(hover) = view.hover.filter(|hover| hover.zone == DropZone::Inside) else {
             return;
         };
-        let Some(key) = view.row_key(hover.node).cloned() else {
+        let Some(key) = view
+            .row_key(hover.node)
+            .filter(|key| view.slot_token(key) == Some(hover.target))
+            .cloned()
+        else {
             return;
         };
         if !view.model.query.is_empty()

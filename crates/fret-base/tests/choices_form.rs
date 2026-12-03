@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_base::{
-    BaseRuntime, ControlAttachErrorKind, ControlEvent, ControlInput, DraftPhase, WriteOutcome,
-    WriteRejection,
+    BaseRuntime, ControlAttachErrorKind, ControlEvent, ControlInput, DraftPhase, WriteIssue,
+    WriteOutcome, WriteRejection,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
@@ -597,6 +597,122 @@ template Ticket {
             .flags
             .contains(SemanticsFlags::INVALID)
     );
+}
+
+const TEXT_FIELD: &str = r#"
+action rename
+template Ticket {
+    field id=subject @PORT@ required=#true {
+        text_input id=subject-input part=input width=180 height=34 select-all-on-focus=#true
+        text "" id=subject-error part=error
+    }
+}
+"#;
+
+#[test]
+fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
+    for (port, local) in [
+        ("default-value=Initial", true),
+        (r#"bind:value="{subject}" commit=enter"#, false),
+    ] {
+        let mut ui = Harness::new(&TEXT_FIELD.replace("@PORT@", port), "Ticket");
+        if !local {
+            ui.set("subject", "Initial".into());
+        }
+        ui.focus("subject-input");
+        assert!(
+            ui.dispatch(InputEvent::TextCommit("Proposal".into()))
+                .consumed
+        );
+        let state = ui.control("subject");
+        assert_eq!(state.accepted_value().as_str(), Some("Initial"));
+        assert_eq!(
+            state.draft_value().and_then(UiValue::as_str),
+            Some("Proposal")
+        );
+        let edit = state.edit_key().unwrap();
+        ui.key(KeyCode::Enter);
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        if local {
+            assert!(actions.is_empty());
+            assert_eq!(
+                ui.control("subject").accepted_value().as_str(),
+                Some("Proposal")
+            );
+        } else {
+            assert!(matches!(actions.as_slice(), [
+                UiAction::SetPath { phase: EditPhase::Begin, tx, .. },
+                commit @ UiAction::SetPath { phase: EditPhase::Commit, tx: commit_tx, mode: EditMode::Absolute(text), .. },
+            ] if tx == commit_tx && text.as_str() == Some("Proposal") && ui.runtime.edit_key_for_action(commit) == Some(edit)));
+            assert!(ui.runtime.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                edit,
+                WriteOutcome::Accepted {
+                    canonical: "Canonical".into(),
+                    revision: 9
+                },
+            ));
+            assert!(
+                matches!(ui.tree.kind(ui.node("subject-input")), Some(NodeKind::Text(text)) if text == "Canonical")
+            );
+            ui.set("subject", "Canonical".into());
+            assert_eq!(
+                ui.control("subject").change_source(),
+                ChangeSource::Keyboard
+            );
+        }
+        assert!(ui.control("subject").draft_value().is_none());
+    }
+}
+
+#[test]
+fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
+    let source = TEXT_FIELD.replace("@PORT@", r#"value="{subject}" on-change=rename"#);
+    let mut ui = Harness::new(&source, "Ticket");
+    ui.set("subject", "Initial".into());
+    ui.focus("subject-input");
+    let input = ui.node("subject-input");
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "草稿".into(),
+            selection_utf16: None
+        })
+        .consumed
+    );
+    ui.key(KeyCode::Enter);
+    assert!(ui.tree.pending_actions().is_empty());
+    assert!(ui.dispatch(InputEvent::TextCommit("草稿".into())).consumed);
+    ui.key(KeyCode::Enter);
+    let [request] = ui.store.drain_actions(&mut ui.tree).try_into().unwrap();
+    let edit = ui.runtime.edit_key_for_action(&request).unwrap();
+    assert!(
+        matches!(request, UiAction::Trigger { payload: Some(value), source_kind: ChangeSource::Keyboard, .. } if value.as_str() == Some("草稿"))
+    );
+    ui.advance(1, 0);
+    assert_eq!(ui.control("subject").edit_key(), Some(edit));
+    assert_eq!(
+        ui.control("subject").draft_phase(),
+        Some(DraftPhase::AwaitingReceipt)
+    );
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "Initial");
+    let rejection = WriteRejection {
+        code: "duplicate".into(),
+        message: "Title already used".into(),
+    };
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        edit,
+        WriteOutcome::Rejected(rejection.clone()),
+    ));
+    assert_eq!(
+        ui.control("subject").issue(),
+        Some(&WriteIssue::Rejected(rejection))
+    );
+    assert_eq!(ui.attr("subject", "data-error-code"), Some("duplicate"));
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "草稿");
+    assert_eq!(ui.tree.focused(), Some(input));
 }
 
 #[test]

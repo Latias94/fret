@@ -182,8 +182,10 @@ impl UiTree {
             .map_or(root, |parent| self.routed_root(parent));
         let retires_sessions =
             previous != next || new_parent.is_some_and(|id| !self.is_available(id));
-        if retires_sessions {
-            self.close_layers_in(root);
+        if previous != next {
+            self.close_reparented_layers(root);
+        } else if retires_sessions {
+            self.close_layers_in_except(root, None);
         }
         let focused: SmallVec<[_; 1]> = self
             .focused_seats()
@@ -223,6 +225,9 @@ impl UiTree {
                     self.focus_layer(surface, scope, seat, |_, _| true);
                 }
             }
+        }
+        if previous != next {
+            self.retire_detached_layers(Some(root));
         }
     }
 

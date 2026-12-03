@@ -46,3 +46,7 @@ pub use tree::{
     PseudoChange, PseudoState, Transform2d, TreeError, TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};
+
+/// Per-node extension state keyed by the full, generational [`NodeId`].
+/// Use one map per [`UiTree`] and prune it with that tree's [`RemovalCursor`].
+pub type NodeStateMap<T> = slotmap::SecondaryMap<NodeId, T>;

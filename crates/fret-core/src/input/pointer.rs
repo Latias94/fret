@@ -44,6 +44,9 @@ impl UiTree {
     accessors! {
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
+        /// Iterates active captures whose targets remain eligible on their captured surfaces.
+        pub fn eligible_pointer_captures(&self) -> impl Iterator<Item = PointerCapture> + '_ =
+            self.input.captures.iter().copied().filter(|&capture| self.capture_available(capture)).map(|capture| capture.spec);
         /// Whether an active lock for this pointer asks the platform to hide the cursor.
         pub fn pointer_lock_hides_cursor(&self, id: PointerId) -> bool = self.capture(id)
             .is_some_and(|capture| capture.spec.pointer_lock && capture.lock_cursor == PointerLockCursor::Hidden);
@@ -249,6 +252,16 @@ impl UiTree {
             },
             false,
         );
+    }
+
+    /// Cancels the text, pointer-edit capture, and path transactions owned by one node.
+    pub fn cancel_node_edits(&mut self, id: NodeId) {
+        let _ = self.cancel_text_editing(id);
+        self.cancel_captures(
+            |_, capture| capture.spec.target == id && capture.mode != CaptureMode::Pointer,
+            false,
+        );
+        self.cancel_path_edits(id);
     }
 
     fn cancel_secondary_gesture(&mut self, root: NodeId, id: PointerId) -> bool {

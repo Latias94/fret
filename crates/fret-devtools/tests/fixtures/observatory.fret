@@ -34,6 +34,7 @@ template Observatory {
         box part=elements {
             text_input id=search-nodes bind:value="{element_query}" commit=change aria-label="Find nodes" height=20
             button "Toggle hover" id=force-hover on-click=fret.devtools.toggle-pseudo arg=hover
+            button "Hard Reset State" id=reset-state on-click=fret.devtools.hard-reset-state disabled="{!elements.can_reset_state}"
             host_slot id=visible-rows part=element-rows scroll-axis=vertical width=220 height=60
         }
         box part=cascade {

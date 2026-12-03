@@ -159,8 +159,8 @@ fn host_vello_eviction_removes_the_layer_and_its_texture_registration() {
         .stage_registry(|id, desc| registry.stage(TextureId(id.0), desc))
         .unwrap();
     let submission = gpu.queue.submit([encoder.finish()]);
+    registry.submitted(&submission).unwrap();
     staged.submitted(&submission);
-    registry.submitted(&submission);
     assert_eq!(gpu.renderer.external_texture_count(), 1);
     assert!(layers.external_texture(VelloLayerId(TILE.0)).is_some());
 
@@ -209,7 +209,7 @@ impl HostApp for Engine {
             TextureSamplerDesc::LINEAR,
         )
         .unwrap();
-        gpu.renderer.register_external_texture(TILE, desc);
+        gpu.renderer.register_external_texture(TILE, desc).unwrap();
     }
 }
 

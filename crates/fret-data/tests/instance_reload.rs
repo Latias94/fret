@@ -1,6 +1,6 @@
 use fret_core::{InputEvent, NodeId, UiTree};
 use fret_data::patch::{MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint};
-use fret_data::{DataStore, UiBlueprint, UiValue, parse_blueprint};
+use fret_data::{DataStore, PathPrivacy, UiBlueprint, UiValue, parse_blueprint};
 use fret_render::Color;
 
 #[test]
@@ -174,4 +174,234 @@ fn tightening_state_resets_only_the_incompatible_live_value() {
         mount.get_local(&store, instance, "compatible"),
         Some(&"keep".into())
     );
+}
+
+#[test]
+fn reload_refreshes_changed_defaults_only_while_they_are_untouched() {
+    let source = r#"
+        extern seed i64
+        state heading "{seed + 1}"
+        state preserved 7
+        template Item {
+            state amount: int = "{seed + 2}"
+            text "{amount}"
+        }
+        template Main {
+            use Item id=untouched
+            use Item id=edited
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let seed = store.key::<i64>("seed");
+    assert!(store.set_typed(seed, 10));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [first, second]: [NodeId; 2] = tree.children(mount.root()).try_into().unwrap();
+    let untouched = mount.instance(first).unwrap();
+    let edited = mount.instance(second).unwrap();
+    let heading = store
+        .find_path(&mount.namespace().qualify("heading"))
+        .unwrap();
+    let preserved = store
+        .find_path(&mount.namespace().qualify("preserved"))
+        .unwrap();
+    assert_eq!(
+        mount.get_local(&store, untouched, "amount"),
+        Some(&12_i64.into())
+    );
+    assert!(mount.set_local(&mut store, edited, "amount", 42_i64.into()));
+    assert!(mount.set_local(&mut store, edited, "amount", 12_i64.into()));
+    assert!(!store.set(preserved, 7_i64.into()));
+
+    assert!(store.set_typed(seed, 20));
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(source).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.get(heading), Some(&11_i64.into()));
+    assert_eq!(
+        mount.get_local(&store, untouched, "amount"),
+        Some(&12_i64.into())
+    );
+
+    let revised = source
+        .replace("seed + 1", "seed + 3")
+        .replace("seed + 2", "seed + 4")
+        .replace("preserved 7", "preserved 8");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mount.root()), [first, second]);
+    assert_eq!(store.get(heading), Some(&23_i64.into()));
+    assert_eq!(store.get(preserved), Some(&7_i64.into()));
+    assert_eq!(
+        mount.get_local(&store, untouched, "amount"),
+        Some(&24_i64.into())
+    );
+    assert_eq!(
+        mount.get_local(&store, edited, "amount"),
+        Some(&12_i64.into())
+    );
+}
+
+#[test]
+fn reload_keeps_compatible_secret_instance_state_private() {
+    let source = r#"
+        template Main {
+            state credential: string = "initial"
+            text "{credential ?? 'redacted'}"
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let instance = mount.root_instance();
+    let path = mount.local_path(instance, "credential").unwrap();
+    assert!(store.set_privacy(path, PathPrivacy::Secret));
+    let revised = source.replace("initial", "revised");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(mount.local_path(instance, "credential"), Some(path));
+    assert_eq!(store.get(path), Some(&"initial".into()));
+    assert_eq!(store.privacy(path), Some(PathPrivacy::Secret));
+    assert_eq!(store.public_value(path), None);
+    let label = tree.children(mount.root())[0];
+    assert_eq!(
+        tree.kind(label),
+        Some(&fret_core::NodeKind::Text("redacted".into()))
+    );
+}
+
+#[test]
+fn hard_reset_reinitializes_only_the_selected_mount_and_cancels_its_edit() {
+    use fret_core::{ChangeSource, EditMode, EditPhase};
+
+    let source = r#"
+        extern seed i64
+        state count "{count ?? 0}"
+        state step "{count + seed}"
+        state ordered "{later ?? 1}"
+        state later 2
+        template Main {
+            state amount: int = "{amount ?? step}"
+            state note: string = "{seed} note"
+            text_input id=editor bind:value="{note}" commit=enter
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let seed = store.key::<i64>("seed");
+    assert!(store.set_typed(seed, 3));
+    let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let [mut selected, peer] = [(); 2].map(|_| {
+        module
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                MountOptions {
+                    track_changes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    });
+    let [count, peer_count] = [&selected, &peer].map(|mount| {
+        store
+            .find_path(&mount.namespace().qualify("count"))
+            .unwrap()
+    });
+    let step = store
+        .find_path(&selected.namespace().qualify("step"))
+        .unwrap();
+    let ordered = store
+        .find_path(&selected.namespace().qualify("ordered"))
+        .unwrap();
+    assert!(store.set(count, 100_i64.into()));
+    assert!(store.set(step, 50_i64.into()));
+    assert!(store.set(peer_count, 200_i64.into()));
+    let root = selected.root();
+    let editor = tree.children(root)[0];
+    let instance = selected.root_instance();
+    let note = selected.local_path(instance, "note").unwrap();
+    let amount = selected.local_path(instance, "amount").unwrap();
+    assert!(store.set(amount, 10_i64.into()));
+    assert!(peer.set_local(
+        &mut store,
+        peer.root_instance(),
+        "note",
+        "peer value".into()
+    ));
+    assert!(tree.set_focus_in(root, editor));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::ImePreedit {
+                text: "編集中".into(),
+                selection_utf16: None
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    assert!(tree.marked_range_utf16(editor).is_some());
+    tree.emit_path_edit(
+        editor,
+        note,
+        EditMode::Absolute("delayed".into()),
+        EditPhase::Commit,
+        ChangeSource::Keyboard,
+    );
+    let _ = selected.take_delta(&mut store);
+    let _ = peer.take_delta(&mut store);
+    assert!(store.set_typed(seed, 7));
+    let host_revision = store.revision(seed.id());
+
+    selected.hard_reset_state(&mut tree, &mut store).unwrap();
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(tree.children(root), [editor]);
+    assert_eq!(tree.marked_range_utf16(editor), None);
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), "7 note");
+    assert_eq!(selected.take_delta(&mut store).sessions_reset, [editor]);
+    assert!(peer.take_delta(&mut store).sessions_reset.is_empty());
+    assert_eq!(store.get(note), Some(&"7 note".into()));
+    assert_eq!(store.get(count), Some(&0_i64.into()));
+    assert_eq!(store.get(step), Some(&7_i64.into()));
+    assert_eq!(store.get(ordered), Some(&1_i64.into()));
+    assert_eq!(selected.local_path(instance, "amount"), Some(amount));
+    assert_eq!(store.get(amount), Some(&7_i64.into()));
+    assert_eq!(store.get(peer_count), Some(&200_i64.into()));
+    assert_eq!(
+        peer.get_local(&store, peer.root_instance(), "note"),
+        Some(&"peer value".into())
+    );
+    assert_eq!(store.revision(seed.id()), host_revision);
+    assert_eq!(store.get_typed(seed), Some(7));
 }

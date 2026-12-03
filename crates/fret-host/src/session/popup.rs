@@ -1,9 +1,9 @@
 use std::iter::successors;
 
-use fret_core::NodeId;
-use fret_core::behaviors::{Placement, compute_placement};
+use fret_core::behaviors::{Layer, LayerKind, Placement, compute_placement};
 use fret_core::layout::RootSizing;
 use fret_core::semantics::SemanticsFlags;
+use fret_core::{NodeId, TreeId};
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -18,16 +18,19 @@ use super::{
 };
 use crate::dock::{DockPlacement, HostWindowId, SurfaceId, SurfaceRole};
 
-/// Presents an application-supplied popup surface in a borderless native window.
-/// It closes when its owner minimizes or focus leaves the owner and its popups.
+/// Presents a popup in a borderless window when global positioning is available.
+/// Otherwise, presents an anchored popover in the owner's active surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativePopup {
     pub owner: HostWindowId,
     pub surface: SurfaceId,
     pub anchor: NodeId,
     pub placement: Placement,
-    /// Overrides the platform working area in desktop physical pixels.
+    /// Overrides the native popup's working area in desktop physical pixels.
     pub working_area: Option<Rect>,
+    /// Detached or parked popup content in the owner's active `UiTree`.
+    /// Its actions and layout use the owner surface. The app retains the subtree for reuse.
+    pub fallback_root: NodeId,
 }
 
 impl NativePopup {
@@ -92,7 +95,6 @@ struct Target {
     monitor_bounds: Rect,
     area: Rect,
     scale: f32,
-    positioned: bool,
 }
 
 #[derive(Debug)]
@@ -104,19 +106,118 @@ pub(super) struct PopupWindow {
     pub(super) dpi_resize_pending: bool,
 }
 
+#[derive(Debug)]
+struct InTreePopup {
+    surface: SurfaceId,
+    tree: TreeId,
+    root: NodeId,
+}
+
+impl InTreePopup {
+    fn is_presented(&self, ui: &HostedSurface) -> bool {
+        self.tree == ui.tree.id() && ui.tree.layer_surface(self.root) == Some(ui.root)
+    }
+
+    fn close(self, ui: &mut HostedSurface) -> bool {
+        self.is_presented(ui) && ui.tree.close_layer(self.root)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct InTreePopups(Vec<InTreePopup>);
+
+impl InTreePopups {
+    fn open(&mut self, ui: &mut HostedSurface, request: NativePopup) -> Result<(), HostError> {
+        self.prune(ui);
+        let root = request.fallback_root;
+        if anchor_bounds(ui, request.anchor).is_none()
+            || ui.tree.layers().contains(root)
+            || ui.tree.parent(root).is_some() && !ui.tree.layers().is_layer_root(root)
+        {
+            return Err(HostError::PopupUnavailable);
+        }
+        let layer = Layer::new(root, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(request.anchor);
+            layer.placement = Some(request.placement);
+            layer.hide_when_detached = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
+        });
+        ui.tree
+            .open_layer(ui.root, layer)
+            .map_err(|_| HostError::PopupUnavailable)?;
+        self.0.push(InTreePopup {
+            surface: request.surface,
+            tree: ui.tree.id(),
+            root,
+        });
+        Ok(())
+    }
+
+    fn contains(&self, ui: &HostedSurface, surface: SurfaceId) -> bool {
+        self.0
+            .iter()
+            .any(|popup| popup.surface == surface && popup.is_presented(ui))
+    }
+
+    fn close(&mut self, ui: &mut HostedSurface, surface: SurfaceId) -> bool {
+        self.prune(ui);
+        self.0
+            .iter()
+            .position(|popup| popup.surface == surface)
+            .is_some_and(|index| self.0.remove(index).close(ui))
+    }
+
+    pub(super) fn close_all(&mut self, ui: Option<&mut HostedSurface>) -> bool {
+        let Some(ui) = ui else {
+            self.0.clear();
+            return false;
+        };
+        let mut closed = false;
+        for popup in self.0.drain(..).rev() {
+            closed |= popup.close(ui);
+        }
+        closed
+    }
+
+    fn prune(&mut self, ui: &HostedSurface) {
+        self.0.retain(|popup| popup.is_presented(ui));
+    }
+
+    fn sync_owner(
+        &mut self,
+        ui: Option<&mut HostedSurface>,
+        available: bool,
+        native_focus: Option<bool>,
+    ) -> bool {
+        match ui {
+            Some(ui) if available && native_focus != Some(false) => {
+                self.prune(ui);
+                false
+            }
+            ui => self.close_all(ui),
+        }
+    }
+}
+
 impl<A: HostApp> Driver<A> {
     pub(super) fn open_popup(
         &mut self,
         event_loop: &ActiveEventLoop,
         request: NativePopup,
     ) -> Result<(), HostError> {
-        let host = &mut self.session;
+        let host = &self.session;
         if host.dock.window(request.surface).is_some()
             || host.windows.values().any(|window| {
                 window
                     .popup
                     .as_ref()
                     .is_some_and(|popup| popup.request.surface == request.surface)
+                    || window
+                        .active
+                        .and_then(|id| host.surfaces.get(&id))
+                        .is_some_and(|(ui, _)| window.in_tree_popups.contains(ui, request.surface))
             })
         {
             return Err(HostError::Dock);
@@ -127,6 +228,38 @@ impl<A: HostApp> Driver<A> {
             .filter(|owner| !owner.retiring && owner.window.is_minimized() != Some(true))
             .ok_or(HostError::PopupUnavailable)?;
         let owner_surface = owner.active.ok_or(HostError::PopupUnavailable)?;
+        // Wayland reports an unavailable client origin for top-level windows.
+        let origin = owner.window.inner_position().ok();
+        present_popup(
+            self,
+            origin,
+            |driver, origin| {
+                driver.open_positioned_popup(event_loop, request, owner_surface, origin)
+            },
+            |driver| driver.open_in_tree_popup(request),
+        )
+    }
+
+    fn open_in_tree_popup(&mut self, request: NativePopup) -> Result<(), HostError> {
+        let (window, _, ui, _) = self
+            .session
+            .active_mut(request.owner)
+            .ok_or(HostError::PopupUnavailable)?;
+        window.in_tree_popups.open(ui, request)?;
+        window.window.request_redraw();
+        self.check_popup_lifetimes = true;
+        Ok(())
+    }
+
+    fn open_positioned_popup(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: NativePopup,
+        owner_surface: SurfaceId,
+        origin: PhysicalPosition<i32>,
+    ) -> Result<(), HostError> {
+        let host = &mut self.session;
+        let owner = &host.windows[&request.owner];
         let owner_ui = &host
             .surfaces
             .get(&owner_surface)
@@ -135,6 +268,7 @@ impl<A: HostApp> Driver<A> {
         let target = popup_target(
             owner,
             owner_ui,
+            origin,
             request,
             None,
             #[cfg(target_os = "linux")]
@@ -183,7 +317,6 @@ impl<A: HostApp> Driver<A> {
                 Some((
                     popup_attributes(
                         frame,
-                        target.positioned,
                         #[cfg(target_os = "windows")]
                         &owner_window,
                     ),
@@ -230,6 +363,16 @@ impl<A: HostApp> Driver<A> {
         });
         if let Some(id) = id {
             self.close_popup_at(event_loop, id);
+            return;
+        }
+        let host = &mut self.session;
+        for window in host.windows.values_mut().filter(|window| !window.retiring) {
+            if let Some((_, ui)) = window.active_surface(&mut host.surfaces)
+                && window.in_tree_popups.close(ui, surface)
+            {
+                window.window.request_redraw();
+                break;
+            }
         }
     }
 
@@ -256,6 +399,9 @@ impl<A: HostApp> Driver<A> {
     }
 
     pub(super) fn dismiss_inactive_popups(&mut self, event_loop: &ActiveEventLoop) {
+        for window in self.session.windows.values_mut() {
+            sync_in_tree_popups(window, &mut self.session.surfaces, true);
+        }
         let windows = &self.session.windows;
         let popups: Vec<_> = windows
             .iter()
@@ -280,6 +426,9 @@ impl<A: HostApp> Driver<A> {
     }
 
     pub(super) fn sync_popups(&mut self, event_loop: &ActiveEventLoop, owner: HostWindowId) {
+        if let Some(window) = self.session.windows.get_mut(&owner) {
+            sync_in_tree_popups(window, &mut self.session.surfaces, false);
+        }
         let popups: Vec<_> = self
             .session
             .windows
@@ -352,6 +501,10 @@ impl<A: HostApp> Driver<A> {
         let target = popup_target(
             owner,
             owner_ui,
+            owner
+                .window
+                .inner_position()
+                .map_err(|_| HostError::PopupUnavailable)?,
             popup.request,
             Some(&popup.target),
             #[cfg(target_os = "linux")]
@@ -421,7 +574,7 @@ impl<A: HostApp> Driver<A> {
         if target.scale != popup.target.scale || target.area != popup.target.area {
             window.extracted = None;
         }
-        if target.positioned && frame.position != popup.frame.position {
+        if frame.position != popup.frame.position {
             window.window.set_outer_position(frame.position);
         }
         let size_after_dpi = popup.dpi_resize_pending.then(|| window.window.inner_size());
@@ -435,6 +588,37 @@ impl<A: HostApp> Driver<A> {
         popup.frame = frame;
         popup.dpi_resize_pending = false;
         Ok(())
+    }
+}
+
+fn present_popup<T>(
+    owner: &mut T,
+    origin: Option<PhysicalPosition<i32>>,
+    native: impl FnOnce(&mut T, PhysicalPosition<i32>) -> Result<(), HostError>,
+    in_tree: impl FnOnce(&mut T) -> Result<(), HostError>,
+) -> Result<(), HostError> {
+    match origin {
+        Some(origin) => native(owner, origin),
+        None => in_tree(owner),
+    }
+}
+
+fn sync_in_tree_popups(
+    window: &mut NativeWindow,
+    surfaces: &mut super::Surfaces,
+    dismiss_on_blur: bool,
+) {
+    if window.in_tree_popups.0.is_empty() {
+        return;
+    }
+    let owner_available = !window.retiring && window.window.is_minimized() != Some(true);
+    let native_focus = dismiss_on_blur.then(|| window.window.has_focus());
+    let ui = window.active_surface(surfaces).map(|(_, ui)| ui);
+    if window
+        .in_tree_popups
+        .sync_owner(ui, owner_available, native_focus)
+    {
+        window.window.request_redraw();
     }
 }
 
@@ -487,18 +671,16 @@ fn popup_frame(
 fn popup_target(
     owner: &NativeWindow,
     ui: &HostedSurface,
+    origin: PhysicalPosition<i32>,
     request: NativePopup,
     previous: Option<&Target>,
     #[cfg(target_os = "linux")] x11: Option<&super::files::X11Connection>,
 ) -> Option<Target> {
     let anchor = anchor_bounds(ui, request.anchor)?;
-    let origin = owner.window.inner_position().ok();
-    let positioned = origin.is_some();
     let monitor = owner
         .window
         .current_monitor()
         .or_else(|| owner.window.available_monitors().next())?;
-    let origin = origin.unwrap_or_else(|| monitor.position());
     let anchor = owner
         .coordinates
         .mapping()
@@ -525,7 +707,7 @@ fn popup_target(
             &monitor,
             center,
             #[cfg(target_os = "linux")]
-            x11.filter(|_| positioned),
+            x11,
         )
         .and_then(|area| area.intersection(monitor_bounds))
         .unwrap_or(monitor_bounds)
@@ -536,7 +718,6 @@ fn popup_target(
         scale: (monitor.scale_factor() * owner.coordinates.zoom()) as f32,
         monitor,
         monitor_bounds,
-        positioned,
     })
 }
 
@@ -571,21 +752,16 @@ fn monitor_bounds(monitor: &MonitorHandle) -> Rect {
 
 fn popup_attributes(
     frame: Frame,
-    positioned: bool,
     #[cfg(target_os = "windows")] owner: &Window,
 ) -> WindowAttributes {
     let attributes = Window::default_attributes()
         .with_visible(false)
-        .with_active(!positioned)
+        .with_active(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
-        .with_inner_size(frame.size);
-    let attributes = if positioned {
-        attributes.with_position(frame.position)
-    } else {
-        attributes
-    };
+        .with_inner_size(frame.size)
+        .with_position(frame.position);
     #[cfg(target_os = "windows")]
     {
         use winit::platform::windows::WindowAttributesExtWindows;

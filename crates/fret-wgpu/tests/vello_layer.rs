@@ -60,9 +60,9 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
     assert_eq!(desc.transfer, ColorTransfer::Srgb);
     assert_eq!(desc.alpha, AlphaMode::Premultiplied);
     assert_eq!(desc.sampler, fret_wgpu::TextureSamplerDesc::LINEAR);
-    assert_eq!(desc.view.texture().width(), SIDE);
-    let original_view = desc.view.clone();
-    ui.register_external_texture(TEXTURE, desc.clone());
+    assert_eq!(desc.texture().width(), SIDE);
+    let original_view = desc.view().unwrap().clone();
+    ui.register_external_texture(TEXTURE, desc.clone()).unwrap();
 
     let mut overlay = ui.create_pass_state();
     ui.prepare(
@@ -127,14 +127,20 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
                 .render(&mut encoder, ID, 1, &scene, &bindings, Default::default())
                 .unwrap()
         );
-        assert_eq!(prepass.external_texture(ID).unwrap().view, original_view);
+        assert_eq!(
+            *prepass.external_texture(ID).unwrap().view().unwrap(),
+            original_view
+        );
         assert!(
             !prepass
                 .render(&mut encoder, ID, 2, &scene, &bindings, Default::default())
                 .unwrap()
         );
     }
-    assert_eq!(layers.external_texture(ID).unwrap().view, original_view);
+    assert_eq!(
+        *layers.external_texture(ID).unwrap().view().unwrap(),
+        original_view
+    );
 
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut prepass = layers.begin_prepass();
@@ -143,7 +149,10 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
             .render(&mut encoder, ID, 2, &scene, &bindings, Default::default())
             .unwrap()
     );
-    assert_eq!(prepass.external_texture(ID).unwrap().view, original_view);
+    assert_eq!(
+        *prepass.external_texture(ID).unwrap().view().unwrap(),
+        original_view
+    );
     let mut offscreen = ui.create_pass_state();
     ui.prepare(
         &mut offscreen,
@@ -184,9 +193,9 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
             view_changed,
         );
         let desc = prepass.external_texture(ID).unwrap();
-        assert_eq!(desc.view != last_view, view_changed);
-        assert_eq!(desc.view.texture().width(), backing);
-        last_view = desc.view.clone();
+        assert_eq!(*desc.view().unwrap() != last_view, view_changed);
+        assert_eq!(desc.texture().width(), backing);
+        last_view = desc.view().unwrap().clone();
         let uv = prepass.uv_rect(ID).unwrap();
         assert_eq!(uv.u1, f32::from(side) / backing as f32);
         assert_eq!(uv.u1, uv.v1);
@@ -197,7 +206,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
             .stage_registry(|id, candidate| {
                 assert_eq!(id, ID);
                 assert!(view_changed);
-                registry.stage(TEXTURE, candidate);
+                registry.stage(TEXTURE, candidate)
             })
             .unwrap();
         registry
@@ -207,10 +216,10 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
             record_composite(&device, &mut encoder, &registry, &offscreen, ortho, None);
         let submission = queue.submit([encoder.finish()]);
         staged.submitted(&submission);
-        registry.submitted(&submission);
+        registry.submitted(&submission).unwrap();
         let committed = layers.external_texture(ID).unwrap();
-        assert_eq!(committed.view, last_view);
-        assert_eq!(committed.view.texture().height(), backing);
+        assert_eq!(*committed.view().unwrap(), last_view);
+        assert_eq!(committed.texture().height(), backing);
         assert_eq!(layers.uv_rect(ID), Some(uv));
         assert_pixels(
             &device,
@@ -265,7 +274,12 @@ fn vello_prepass_preserves_pending_layers_on_invalid_size() {
             .render(&mut encoder, ID, 1, &scene, &bindings, Default::default())
             .unwrap()
     );
-    let view = prepass.external_texture(ID).unwrap().view.clone();
+    let view = prepass
+        .external_texture(ID)
+        .unwrap()
+        .view()
+        .unwrap()
+        .clone();
 
     let invalid = Scene::new(0, 16);
     assert!(matches!(
@@ -276,7 +290,7 @@ fn vello_prepass_preserves_pending_layers_on_invalid_size() {
             ..
         })
     ));
-    assert_eq!(prepass.external_texture(ID).unwrap().view, view);
+    assert_eq!(*prepass.external_texture(ID).unwrap().view().unwrap(), view);
 
     let second = VelloLayerId(2);
     assert!(
@@ -293,7 +307,7 @@ fn vello_prepass_preserves_pending_layers_on_invalid_size() {
     );
     let submission = queue.submit([encoder.finish()]);
     prepass.submitted(&submission);
-    assert_eq!(layers.external_texture(ID).unwrap().view, view);
+    assert_eq!(*layers.external_texture(ID).unwrap().view().unwrap(), view);
     assert!(layers.external_texture(second).is_some());
 }
 
@@ -332,7 +346,8 @@ fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
                 .render(&mut encoder, id, 1, scene, &bindings, Default::default())
                 .unwrap()
         );
-        ui.register_external_texture(texture, prepass.external_texture(id).unwrap().clone());
+        ui.register_external_texture(texture, prepass.external_texture(id).unwrap().clone())
+            .unwrap();
         list.push_external_texture(
             Rect::new(x, 0.0, SIZE / 2.0, SIZE / 2.0),
             texture,
@@ -342,8 +357,12 @@ fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
         );
     }
     assert_ne!(
-        prepass.external_texture(ID).unwrap().view,
-        prepass.external_texture(gradient_id).unwrap().view
+        *prepass.external_texture(ID).unwrap().view().unwrap(),
+        *prepass
+            .external_texture(gradient_id)
+            .unwrap()
+            .view()
+            .unwrap()
     );
     group.reset();
     assert!(
@@ -427,8 +446,8 @@ fn vello_prepass_discards_pending_layers_on_render_error() {
                 .unwrap()
         );
         let desc = prepass.external_texture(ID).unwrap();
-        let original = desc.view.clone();
-        ui.register_external_texture(TEXTURE, desc.clone());
+        let original = desc.view().unwrap().clone();
+        ui.register_external_texture(TEXTURE, desc.clone()).unwrap();
         prepass.submitted(&queue.submit([encoder.finish()]));
         original
     };
@@ -476,7 +495,10 @@ fn vello_prepass_discards_pending_layers_on_render_error() {
                 Err(VelloLayerError::Render(vello_gpu::RenderError::MissingTextureBinding(id)))
                     if id == image_id
             ));
-            assert_eq!(prepass.external_texture(ID).unwrap().view, original);
+            assert_eq!(
+                *prepass.external_texture(ID).unwrap().view().unwrap(),
+                original
+            );
             assert!(prepass.external_texture(VelloLayerId(2)).is_none());
             assert!(!prepass.remove(ID));
             assert!(matches!(
@@ -487,6 +509,7 @@ fn vello_prepass_discards_pending_layers_on_render_error() {
         let staged = prepass.stage_registry(|id, _| {
             assert!(!fail);
             assert_eq!(id, VelloLayerId(2));
+            Ok(())
         });
         match (fail, staged) {
             (false, Ok(staged)) => drop(staged),
@@ -495,7 +518,10 @@ fn vello_prepass_discards_pending_layers_on_render_error() {
         }
         drop(encoder);
 
-        assert_eq!(layers.external_texture(ID).unwrap().view, original);
+        assert_eq!(
+            *layers.external_texture(ID).unwrap().view().unwrap(),
+            original
+        );
         assert!(layers.external_texture(VelloLayerId(2)).is_none());
         let mut encoder = device.create_command_encoder(&Default::default());
         let pixels = record_composite(
@@ -575,14 +601,14 @@ fn vello_prepass_evictions_commit_with_the_batch() {
     let staged = prepass
         .stage_registry(|id, desc| {
             assert_eq!(id, ID);
-            registry.stage(TEXTURE, desc);
+            registry.stage(TEXTURE, desc)
         })
         .unwrap();
     let index = queue.submit([encoder.finish()]);
     staged.submitted(&index);
-    registry.submitted(&index);
+    registry.submitted(&index).unwrap();
     assert!(layers.external_texture(canceled).is_none());
-    let original_view = layers.external_texture(ID).unwrap().view.clone();
+    let original_view = layers.external_texture(ID).unwrap().view().unwrap().clone();
 
     {
         let mut prepass = layers.begin_prepass();
@@ -595,13 +621,16 @@ fn vello_prepass_evictions_commit_with_the_batch() {
             .stage_registry(|id, desc| {
                 assert_eq!(id, ID);
                 assert!(desc.is_none());
-                registry.stage(TEXTURE, desc);
+                registry.stage(TEXTURE, desc)
             })
             .unwrap();
         assert_eq!(registry.external_texture_count(), 0);
         drop(staged);
     }
-    assert_eq!(layers.external_texture(ID).unwrap().view, original_view);
+    assert_eq!(
+        *layers.external_texture(ID).unwrap().view().unwrap(),
+        original_view
+    );
     assert_eq!(ui.external_texture_count(), 1);
 
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -612,7 +641,10 @@ fn vello_prepass_evictions_commit_with_the_batch() {
             .render(&mut encoder, ID, 1, &scene, &bindings, Default::default())
             .unwrap()
     );
-    assert_ne!(prepass.external_texture(ID).unwrap().view, original_view);
+    assert_ne!(
+        *prepass.external_texture(ID).unwrap().view().unwrap(),
+        original_view
+    );
     let mut registry = ui.texture_transaction();
     let owner = std::sync::Arc::new(());
     let lease = std::sync::Arc::downgrade(&owner);
@@ -620,12 +652,12 @@ fn vello_prepass_evictions_commit_with_the_batch() {
         .stage_registry(|id, desc| {
             assert_eq!(id, ID);
             assert!(desc.is_some());
-            registry.stage(TEXTURE, desc.map(|desc| desc.with_owner(owner.clone())));
+            registry.stage(TEXTURE, desc.map(|desc| desc.with_owner(owner.clone())))
         })
         .unwrap();
     let index = queue.submit([encoder.finish()]);
     staged.submitted(&index);
-    registry.submitted(&index);
+    registry.submitted(&index).unwrap();
 
     drop(owner);
     assert!(lease.strong_count() > 0);
@@ -636,12 +668,12 @@ fn vello_prepass_evictions_commit_with_the_batch() {
         .stage_registry(|id, desc| {
             assert_eq!(id, ID);
             assert!(desc.is_none());
-            registry.stage(TEXTURE, desc);
+            registry.stage(TEXTURE, desc)
         })
         .unwrap();
     let index = queue.submit([]);
     staged.submitted(&index);
-    registry.submitted(&index);
+    registry.submitted(&index).unwrap();
     assert!(layers.external_texture(ID).is_none());
     assert_eq!(ui.external_texture_count(), 0);
     assert!(lease.upgrade().is_none());
@@ -665,14 +697,19 @@ fn vello_registry_keeps_prepared_slots_isolated_until_submission() {
             .render(&mut encoder, ID, 1, &small, &bindings, Default::default())
             .unwrap()
     );
-    let first_view = prepass.external_texture(ID).unwrap().view.clone();
+    let first_view = prepass
+        .external_texture(ID)
+        .unwrap()
+        .view()
+        .unwrap()
+        .clone();
     let mut registry = ui.texture_transaction();
     let staged = prepass
         .stage_registry(|_, desc| registry.stage(TEXTURE, desc))
         .unwrap();
     let index = queue.submit([encoder.finish()]);
     staged.submitted(&index);
-    registry.submitted(&index);
+    registry.submitted(&index).unwrap();
 
     let mut list = DrawList::new();
     list.push(layer_draw(
@@ -729,13 +766,19 @@ fn vello_registry_keeps_prepared_slots_isolated_until_submission() {
         if submit {
             let index = queue.submit([encoder.finish()]);
             staged.submitted(&index);
-            registry.submitted(&index);
+            registry.submitted(&index).unwrap();
             assert_pixels(&device, &index, &candidate, &[(32, 32, red)]);
             assert_pixels(&device, &index, &committed, &[(32, 32, green)]);
-            assert_ne!(layers.external_texture(ID).unwrap().view, first_view);
+            assert_ne!(
+                *layers.external_texture(ID).unwrap().view().unwrap(),
+                first_view
+            );
         } else {
             drop((staged, registry, encoder));
-            assert_eq!(layers.external_texture(ID).unwrap().view, first_view);
+            assert_eq!(
+                *layers.external_texture(ID).unwrap().view().unwrap(),
+                first_view
+            );
         }
 
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -763,7 +806,12 @@ fn vello_layer_clear_and_reset_return_retired_ids_and_allow_reuse() {
                 .render(&mut encoder, ID, 1, &scene, &bindings, Default::default())
                 .unwrap()
         );
-        let view = prepass.external_texture(ID).unwrap().view.clone();
+        let view = prepass
+            .external_texture(ID)
+            .unwrap()
+            .view()
+            .unwrap()
+            .clone();
         assert_ne!(last_view.as_ref(), Some(&view));
         last_view = Some(view);
         prepass.submitted(&queue.submit([encoder.finish()]));
@@ -817,31 +865,34 @@ fn vello_layer_srgb_and_hdr_outputs_keep_premultiplied_color_with_depth() {
                 .unwrap()
         );
         let desc = prepass.external_texture(id).unwrap();
-        assert_eq!(desc.view.texture().format(), wgpu_format);
+        assert_eq!(desc.texture().format(), wgpu_format);
         assert_eq!(desc.transfer, ColorTransfer::Linear);
         assert_eq!(desc.alpha, AlphaMode::Premultiplied);
-        assert_eq!(desc.view.texture().mip_level_count(), 1);
+        assert_eq!(desc.texture().mip_level_count(), 1);
         list.push(layer_draw(
             TextureId(id.0),
             Rect::new(x, 0.0, SIZE / 2.0, SIZE),
             prepass.uv_rect(id).unwrap(),
         ));
     }
+    let mut registry = ui.texture_transaction();
     let staged = prepass
-        .stage_registry(|id, desc| ui.register_external_texture(TextureId(id.0), desc.unwrap()))
+        .stage_registry(|id, desc| registry.stage(TextureId(id.0), desc))
         .unwrap();
-    let mut state = ui.create_pass_state();
-    ui.prepare(&mut state, &queue, &list, TARGET, offscreen_surface())
+    let mut state = registry.create_pass_state();
+    registry
+        .prepare(&mut state, &queue, &list, TARGET, offscreen_surface())
         .unwrap();
     let pixels = record_composite(
         &device,
         &mut encoder,
-        &ui,
+        &registry,
         &state,
         ortho_projection(SIZE, SIZE),
         None,
     );
     let submission = queue.submit([encoder.finish()]);
+    registry.submitted(&submission).unwrap();
     staged.submitted(&submission);
     assert_pixels(
         &device,
@@ -883,7 +934,7 @@ fn vello_layer_mips_average_linear_color_and_extend_the_padding() {
                 .unwrap()
         );
         let desc = prepass.external_texture(id).unwrap();
-        assert_eq!(desc.view.texture().mip_level_count(), 7);
+        assert_eq!(desc.texture().mip_level_count(), 7);
         assert_eq!(desc.sampler.mipmap_filter, wgpu::MipmapFilterMode::Linear);
         list.push(layer_draw(
             TextureId(id.0),
@@ -891,34 +942,37 @@ fn vello_layer_mips_average_linear_color_and_extend_the_padding() {
             prepass.uv_rect(id).unwrap(),
         ));
     }
+    let mut registry = ui.texture_transaction();
     let staged = prepass
-        .stage_registry(|id, desc| ui.register_external_texture(TextureId(id.0), desc.unwrap()))
+        .stage_registry(|id, desc| registry.stage(TextureId(id.0), desc))
         .unwrap();
-    let mut state = ui.create_pass_state();
-    ui.prepare(
-        &mut state,
-        &queue,
-        &list,
-        WORLD_TARGET,
-        UiSurface::WorldSpace3D {
-            width: SIZE,
-            height: SIZE,
-            pixels_per_unit: 1.0,
-            raster_scale: 1.0,
-            model_matrix: glam::Mat4::from_scale(glam::vec3(2.0 / SIZE, 2.0 / SIZE, 1.0))
-                .to_cols_array_2d(),
-        },
-    )
-    .unwrap();
+    let mut state = registry.create_pass_state();
+    registry
+        .prepare(
+            &mut state,
+            &queue,
+            &list,
+            WORLD_TARGET,
+            UiSurface::WorldSpace3D {
+                width: SIZE,
+                height: SIZE,
+                pixels_per_unit: 1.0,
+                raster_scale: 1.0,
+                model_matrix: glam::Mat4::from_scale(glam::vec3(2.0 / SIZE, 2.0 / SIZE, 1.0))
+                    .to_cols_array_2d(),
+            },
+        )
+        .unwrap();
     let pixels = record_composite(
         &device,
         &mut encoder,
-        &ui,
+        &registry,
         &state,
         glam::Mat4::IDENTITY.to_cols_array_2d(),
         Some(1.0),
     );
     let submission = queue.submit([encoder.finish()]);
+    registry.submitted(&submission).unwrap();
     staged.submitted(&submission);
     assert_pixels(
         &device,

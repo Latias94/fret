@@ -80,7 +80,14 @@ pub(super) struct OpenLayer {
 struct ReturnFocus {
     seat: SeatId,
     surface: Option<NodeId>,
-    target: Option<NodeId>,
+    target: Option<(NodeId, u64)>,
+}
+
+impl ReturnFocus {
+    fn live_target(self, tree: &UiTree) -> Option<NodeId> {
+        let (id, identity) = self.target?;
+        (tree.kind(id).is_some() && tree.semantics_id(id) == identity).then_some(id)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -165,8 +172,8 @@ impl LayerStack {
             Some((entry.surface, entry.layer.position()?.1))
         };
         pub(super) fn open_layer(&self, root: NodeId) -> Option<&OpenLayer> = self.open.iter().find(|entry| entry.layer.root == root);
-        pub(super) fn return_target(&self, root: NodeId, seat: SeatId) -> Option<NodeId> =
-            self.open_layer(root)?.return_focus.iter().find(|focus| focus.seat == seat)?.target;
+        pub(super) fn return_target(&self, tree: &UiTree, root: NodeId, seat: SeatId) -> Option<NodeId> =
+            self.open_layer(root)?.return_focus.iter().find(|focus| focus.seat == seat)?.live_target(tree);
         pub(super) fn open_layer_mut(&mut self, root: NodeId) -> Option<&mut OpenLayer> = self.open.iter_mut().find(|entry| entry.layer.root == root);
         pub(crate) fn layer(&self, root: NodeId) -> Option<Layer> = self.open.iter().find(|entry| entry.layer.root == root).map(|entry| entry.layer);
         pub(crate) fn menu_group(&self, root: NodeId) -> Option<NodeId> = self.open.iter().find(|entry| entry.layer.root == root && entry.layer.kind == LayerKind::Menu).map(|entry| entry.menu_group);
@@ -250,6 +257,9 @@ impl UiTree {
         };
         let position = layer.position();
         if self.surface_ancestors(surface).any(|node| node == id)
+            || layer
+                .anchor
+                .is_some_and(|anchor| self.kind(anchor).is_none())
             || layer.placement.is_some() && position.is_none()
             || position.is_some_and(|(target, _)| match target {
                 PlacementTarget::Anchor(anchor) => !valid_anchor(anchor),
@@ -338,6 +348,25 @@ impl UiTree {
             };
         }
         let menu_group = self.validate_layer(surface, layer)?;
+        let next_opener = self.layers.next_command_openers.remove(&id);
+        let opener = opener.or_else(|| {
+            next_opener.filter(|opener| opener.surface_origin() == self.surface_origin(surface))
+        });
+        let opener_identity = opener
+            .as_deref()
+            .and_then(CommandContext::target_identity)
+            .or_else(|| {
+                layer
+                    .opener()
+                    .map(|opener| (opener, self.semantics_id(opener)))
+            });
+        if opener_identity.is_some_and(|(opener, identity)| {
+            self.kind(opener).is_none()
+                || self.semantics_id(opener) != identity
+                || layer.hide_when_detached && !self.anchor_presents_on(surface, opener)
+        }) {
+            return Err(TreeError::InvalidLayer);
+        }
         if reopening {
             self.close_exiting_layer_for_reopen(id);
         }
@@ -366,13 +395,11 @@ impl UiTree {
             .map(|&seat| ReturnFocus {
                 seat,
                 surface: self.focus_surface(seat),
-                target: self.focused_for_seat(seat),
+                target: self
+                    .focused_for_seat(seat)
+                    .map(|id| (id, self.semantics_id(id))),
             })
             .collect();
-        let next_opener = self.layers.next_command_openers.remove(&id);
-        let opener = opener.or_else(|| {
-            next_opener.filter(|opener| opener.surface_origin() == self.surface_origin(surface))
-        });
         let open_generation = next_identity();
         let command_seat = opener.as_ref().map(|opener| opener.seat());
         let mut command_openings = SmallVec::new();
@@ -408,9 +435,7 @@ impl UiTree {
             return_focus,
             menu_group,
             dismiss_attempt: None,
-            opener_identity: layer
-                .opener()
-                .map(|opener| (opener, self.semantics_id(opener))),
+            opener_identity,
             command_seat,
             command_openings,
             measured: None,
@@ -426,8 +451,12 @@ impl UiTree {
         if position.is_some() {
             self.reparent_layer_layout(id, None);
             self.mark_dirty(id, DirtyFlags::LAYOUT);
-        } else if was_parked && let Some(parent) = self.parent(id) {
-            self.reparent_layer_layout(id, Some(parent));
+        } else if let Some(parent) = self.parent(id) {
+            if was_parked {
+                self.reparent_layer_layout(id, Some(parent));
+            } else {
+                self.mark_semantics(parent);
+            }
         }
         if self.layout.retire_surface(id) {
             self.mark_dirty(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
@@ -503,8 +532,10 @@ impl UiTree {
             .return_focus
             .iter()
             .filter_map(|focus| {
-                (self.focused_for_seat(focus.seat) == focus.target
-                    && self.focus_surface(focus.seat) == focus.surface)
+                let focused = self
+                    .focused_for_seat(focus.seat)
+                    .map(|id| (id, self.semantics_id(id)));
+                (focused == focus.target && self.focus_surface(focus.seat) == focus.surface)
                     .then_some(focus.seat)
             })
             .collect();
@@ -682,7 +713,7 @@ impl UiTree {
                 })
         };
         let displaced = |tree: &Self, focus: ReturnFocus| {
-            [focus.target, focus.surface]
+            [focus.live_target(tree), focus.surface]
                 .into_iter()
                 .flatten()
                 .any(|id| tree.is_within(id, root))
@@ -745,7 +776,8 @@ impl UiTree {
                 continue;
             }
             let surface = surface.unwrap_or(fallback);
-            if let Some(id) = target
+            let live_target = recovery.focus.live_target(self);
+            if let Some(id) = live_target
                 .filter(|&id| self.is_restorable_focus(surface, seat, id, &|id| allowed(self, id)))
                 && self.focus_in(surface, seat, Some(id), FocusCause::Restored)
             {
@@ -756,6 +788,8 @@ impl UiTree {
                 .find_map(|root| self.layer_input_scope(root).map(|scope| (root, scope)));
             if let Some((surface, scope)) = active {
                 self.focus_layer(surface, scope, seat, &allowed);
+            } else if let Some((id, _)) = target {
+                self.restore_focus(fallback, seat, id, id, |tree, node| !allowed(tree, node));
             }
         }
     }
@@ -776,16 +810,26 @@ impl UiTree {
             .is_some_and(|layer| layer.root == root)
     }
 
-    pub(crate) fn close_layers_in(&mut self, root: NodeId) {
-        self.close_layers_in_except(root, None);
+    pub(crate) fn close_reparented_layers(&mut self, root: NodeId) {
+        let inside = |tree: &Self, id| authored_within(tree, id, root);
+        let moved: SmallVec<[_; 4]> = self
+            .layers
+            .open
+            .iter()
+            .filter_map(|entry| {
+                (inside(self, entry.layer.root) || inside(self, entry.surface))
+                    .then_some(entry.layer.root)
+            })
+            .collect();
+        if !moved.is_empty() {
+            let recoveries =
+                self.close_layers_where(None, LayerClose::Cancel, |_, id| moved.contains(&id));
+            self.restore_layer_focus(recoveries, |tree, id| !inside(tree, id));
+        }
     }
     pub(crate) fn close_layers_in_except(&mut self, root: NodeId, keep: Option<NodeId>) {
-        let inside =
-            |tree: &Self, id| successors(Some(id), |&id| tree.parent(id)).any(|id| id == root);
+        let inside = |tree: &Self, id| authored_within(tree, id, root);
         let mut recoveries = self.close_layers_where(keep, LayerClose::Cancel, inside);
-        for recovery in &mut recoveries {
-            recovery.focus.target = recovery.focus.target.filter(|&id| !inside(self, id));
-        }
         if let Some(entry) =
             keep.and_then(|root| self.layers.open.iter().find(|l| l.layer.root == root))
         {
@@ -799,10 +843,13 @@ impl UiTree {
                 if !idle && !focused.is_some_and(|id| self.is_within(id, root)) {
                     continue;
                 }
-                let target = focus.target.filter(|&id| !inside(self, id));
-                let focus = ReturnFocus { target, ..focus };
                 if let Some(recovery) = recoveries.iter_mut().find(|r| r.focus.seat == focus.seat) {
-                    if recovery.focus.target.is_none() && target.is_some() {
+                    if recovery
+                        .focus
+                        .live_target(self)
+                        .is_none_or(|id| inside(self, id))
+                        && focus.live_target(self).is_some_and(|id| !inside(self, id))
+                    {
                         recovery.focus = focus;
                     }
                 } else {
@@ -1005,31 +1052,41 @@ impl UiTree {
         changed
     }
 
-    pub(crate) fn retire_detached_layers(&mut self, rebound: Option<NodeId>) {
+    pub(crate) fn retire_detached_layers(&mut self, changed_subtree: Option<NodeId>) {
         let detached: SmallVec<[_; 4]> = self
             .layers
             .open
             .iter()
             .filter(|entry| entry.layer.hide_when_detached)
             .filter_map(|entry| {
-                let (opener, identity) = entry.opener_identity?;
-                let lost_identity = self.semantics_id(opener) != identity
-                    || !self.anchor_presents_on(entry.surface, opener);
-                let lost_visibility = rebound.is_none()
+                let lost_opener = entry.opener_identity.is_some_and(|(opener, identity)| {
+                    self.kind(opener).is_none()
+                        || self.semantics_id(opener) != identity
+                        || !self.anchor_presents_on(entry.surface, opener)
+                });
+                let check_visibility = changed_subtree.is_none()
                     && (entry.placed.is_some()
                         || entry.measured.is_some()
-                        || entry.layer.position().is_none())
-                    && entry.layer.placement_anchor().is_some_and(|anchor| {
+                        || entry.layer.position().is_none());
+                let anchor = entry.layer.placement_anchor();
+                let lost_anchor = anchor.is_some_and(|anchor| {
+                    if check_visibility {
                         self.visible_anchor_bounds(entry.surface, anchor).is_none()
-                    });
-                (lost_identity || lost_visibility).then_some(entry.layer.root)
+                    } else {
+                        !self.anchor_presents_on(entry.surface, anchor)
+                    }
+                });
+                let detached = entry.layer.anchor.is_some_and(|opener| {
+                    Some(opener) != anchor && !self.anchor_presents_on(entry.surface, opener)
+                });
+                (lost_opener || lost_anchor || detached).then_some(entry.layer.root)
             })
             .collect();
         if !detached.is_empty() {
             let recoveries =
                 self.close_layers_where(None, LayerClose::Cancel, |_, id| detached.contains(&id));
             self.restore_layer_focus(recoveries, |tree, id| {
-                rebound.is_none_or(|root| !tree.is_within(id, root))
+                changed_subtree.is_none_or(|root| !tree.is_within(id, root))
             });
         }
     }
@@ -1091,10 +1148,7 @@ impl UiTree {
                         Some(entry.layer.root),
                         entry.layer.anchor,
                         entry.layer.placement_anchor(),
-                        entry
-                            .opener_identity
-                            .filter(|_| entry.layer.hide_when_detached)
-                            .map(|(opener, _)| opener),
+                        entry.opener_identity.map(|(opener, _)| opener),
                         entry.layer.parent_layer,
                         Some(entry.surface),
                     ]
@@ -1104,9 +1158,7 @@ impl UiTree {
                         matches(self, id)
                             || closing.iter().any(|&root| {
                                 self.is_within(id, root)
-                                    || id == entry.layer.root
-                                        && successors(self.parent(id), |&node| self.parent(node))
-                                            .any(|node| node == root)
+                                    || id == entry.layer.root && authored_within(self, id, root)
                             })
                     })
                 {
@@ -1140,11 +1192,17 @@ impl UiTree {
                     pending.extend_from_slice(self.children(id));
                 }
             }
-            pending.extend(self.layers.paint_order().filter_map(|layer| {
-                ([layer.anchor, layer.placement_anchor(), layer.parent_layer]
-                    .into_iter()
-                    .flatten()
-                    .any(|node| reset.contains(&node))
+            pending.extend(self.layers.open.iter().filter_map(|entry| {
+                let layer = entry.layer;
+                ([
+                    layer.anchor,
+                    layer.placement_anchor(),
+                    layer.parent_layer,
+                    entry.opener_identity.map(|(opener, _)| opener),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|node| reset.contains(&node))
                     && !reset.contains(&layer.root))
                 .then_some(layer.root)
             }));
@@ -1207,7 +1265,11 @@ impl UiTree {
                 .take_while(|id| reset.contains(id))
                 .last()
                 .unwrap_or(id);
-            self.restore_focus(surface, seat, id, unavailable, |id| reset.contains(&id));
+            self.restore_focus(surface, seat, id, unavailable, |_, id| reset.contains(&id));
         }
     }
+}
+
+fn authored_within(tree: &UiTree, id: NodeId, root: NodeId) -> bool {
+    successors(Some(id), |&node| tree.parent(node)).any(|node| node == root)
 }

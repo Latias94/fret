@@ -2118,6 +2118,46 @@ mod tests {
     };
 
     #[test]
+    fn lagged_removals_prune_text_placeholders_and_isolates() {
+        let mut tree = UiTree::new();
+        let mut text = TextLayoutCache::new();
+        text.register_font_bytes(font_test_data::AHEM);
+        let [retired, kept] = [(); 2].map(|_| {
+            let node = tree.spawn(NodeKind::Text("label".into()), NodeStyle::default());
+            assert!(text.set_bidi_isolates(&mut tree, node, std::slice::from_ref(&(0..5))));
+            let key = (tree.id(), node);
+            let style = TextStyle::default();
+            text.shape_glyph_runs(key, "label", style.resolved(16.0), None, 1.0);
+            text.shape(
+                key,
+                "hint".into(),
+                style.resolved(16.0),
+                (None, 1.0),
+                TextPresentation::default(),
+                (ShapePurpose::Placeholder, false),
+            );
+            assert!(text.entries.get(key).is_some());
+            assert!(text.placeholders.get(key).is_some());
+            node
+        });
+        let mut probe = tree.removal_cursor();
+        assert!(tree.remove_subtree(retired));
+        for _ in 0..4_100 {
+            let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+            assert!(tree.remove_subtree(node));
+        }
+        assert!(tree.drain_removals(&mut probe).is_err());
+        text.prune_removed(&tree);
+        let isolates = &text.trees[&tree.id()].isolates;
+        assert!(text.entries.get((tree.id(), retired)).is_none());
+        assert!(text.placeholders.get((tree.id(), retired)).is_none());
+        assert!(!isolates.contains_key(&retired));
+        assert!(text.entries.get((tree.id(), kept)).is_some());
+        assert!(text.placeholders.get((tree.id(), kept)).is_some());
+        assert!(isolates.contains_key(&kept));
+    }
+
+    #[test]
     fn registered_fonts_shape_ui_and_monospace_stacks_without_system_fonts() {
         let mut cache = TextLayoutCache::new();
         assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);

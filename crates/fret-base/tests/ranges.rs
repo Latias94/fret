@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use fret_base::{BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState, PartId};
+use fret_base::{
+    BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState, PartId, WriteOutcome,
+};
 use fret_core::{
     EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
     PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, UiAction, UiTree,
@@ -243,6 +245,52 @@ fn near(actual: f64, expected: f64) {
 }
 
 #[test]
+fn slider_projects_the_canonical_receipt_before_store_readback() {
+    let mut ui = Surface::new(
+        &SLIDER.replace("@COLLISION@", "none"),
+        &[("channels", values(&[20.0, 50.0, 80.0]))],
+    );
+    assert!(ui.semantic("peg-a", SemanticsActions::SET_VALUE, Some(30.0)));
+    let edit = ui.state("beam").edit_key().unwrap();
+    assert_eq!(
+        ui.state("beam").displayed_value(),
+        &values(&[30.0, 50.0, 80.0])
+    );
+    let canonical = values(&[25.0, 50.0, 80.0]);
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        edit,
+        WriteOutcome::Accepted {
+            canonical: canonical.clone(),
+            revision: 7
+        },
+    ));
+    ui.runtime.tick(&mut ui.tree, 1);
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.state("beam").displayed_value(), &canonical);
+    assert_eq!(
+        ui.tree
+            .semantic_node(ui.node("peg-a"))
+            .unwrap()
+            .numeric
+            .unwrap()
+            .value,
+        25.0
+    );
+    let _ = ui.runtime.take_delta();
+    let channels = ui.store.path("channels");
+    assert!(ui.store.set(channels, canonical));
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert!(ui.runtime.take_delta().ports.is_empty());
+    assert_eq!(ui.state("beam").revision(), 7);
+}
+
+#[test]
 fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
     for (mode, expected, active) in [
         ("none", [40.0, 50.0, 80.0], "peg-a"),
@@ -294,6 +342,20 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
         ] if begin.0 == key.tx && commit == begin && value == &values(&expected)),
             "{mode}: {actions:?}"
         );
+        let canonical = values(&expected);
+        assert!(
+            ui.runtime.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: canonical.clone(),
+                    revision: 7,
+                }
+            ),
+            "{mode}"
+        );
+        assert_eq!(ui.state("beam").accepted_value(), &canonical);
     }
 }
 

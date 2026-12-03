@@ -26,7 +26,7 @@ use super::files::FileDrag;
 use super::gpu::gpu_error;
 use super::input::{TouchPositions, TrackpadHandoff, cursor_icon, ime_input};
 use super::key::input_modifiers;
-use super::popup::PopupWindow;
+use super::popup::{InTreePopups, PopupWindow};
 #[cfg(feature = "backend-cpu")]
 use super::{HostBackend, SharedCpuContext};
 use super::{
@@ -396,6 +396,7 @@ records! {
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
+        pub(super) in_tree_popups: InTreePopups,
         pub(super) extracted: Option<SurfacePaintIdentity>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
         pub(super) pending: Option<(SurfaceId, Option<PresentationTicket>)>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -432,6 +433,7 @@ impl NativeWindow {
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
                 popup: None,
+                in_tree_popups: InTreePopups::default(),
                 frame: None, extracted: None, retiring: false, active: None, pending: None,
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 focused_at: None,
@@ -475,7 +477,9 @@ impl NativeWindow {
             }
             return self.active;
         }
-        if let Some((_, ui)) = self.active_surface(surfaces) {
+        let mut previous_ui = self.active_surface(surfaces).map(|(_, ui)| ui);
+        self.in_tree_popups.close_all(previous_ui.as_deref_mut());
+        if let Some(ui) = previous_ui {
             self.caret_clock.tick(ui, now);
         } else {
             self.caret_clock = CaretClock::new(now);

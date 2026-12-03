@@ -336,7 +336,12 @@ impl UiTree {
             rule.align = rule.align.mirrored();
         }
         let anchor = match target {
-            PlacementTarget::Anchor(anchor) => self.visual_bounds(anchor)?,
+            PlacementTarget::Anchor(anchor) => {
+                if !self.anchor_presents_on(entry.surface, anchor) {
+                    return None;
+                }
+                self.visual_bounds(anchor)?
+            }
             PlacementTarget::Point([x, y]) => Rect::new(x, y, 0.0, 0.0),
             PlacementTarget::ViewportCenter => Rect::new(
                 viewport.x + viewport.width * 0.5,

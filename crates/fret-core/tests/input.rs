@@ -145,29 +145,40 @@ fn a_modal_with_a_nested_focus_trap_owns_the_keyboard_and_restores_focus() {
 }
 
 #[test]
-fn detaching_a_branch_closes_layers_inside_it_and_layers_anchored_to_it() {
-    let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let attached = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let anchored = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let anchor = child(&mut tree, branch, Rect::new(0.0, 0.0, 10.0, 10.0));
-    tree.append_child(root, branch).unwrap();
-    tree.append_child(branch, attached).unwrap();
-    for (layer, anchor) in [(attached, None), (anchored, Some(anchor))] {
-        tree.open_layer(
-            root,
-            Layer::new(layer, LayerKind::Popover).with(|layer| {
-                layer.anchor = anchor;
-            }),
-        )
-        .unwrap();
+fn detaching_a_branch_retires_layers_inside_it_and_respects_anchor_policy() {
+    for hide_when_detached in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let attached = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let anchored = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let anchor = child(&mut tree, branch, Rect::new(0.0, 0.0, 10.0, 10.0));
+        tree.node_mut(root)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
+        tree.append_child(root, branch).unwrap();
+        tree.append_child(branch, attached).unwrap();
+        for (layer, anchor) in [(attached, None), (anchored, Some(anchor))] {
+            tree.open_layer(
+                root,
+                Layer::new(layer, LayerKind::Popover).with(|layer| {
+                    layer.anchor = anchor;
+                    layer.hide_when_detached = hide_when_detached;
+                }),
+            )
+            .unwrap();
+        }
+        assert_eq!(tree.layers().paint_order().count(), 2);
+        tree.detach_subtree(branch).unwrap();
+        assert_eq!(tree.parent(branch), None);
+        assert_eq!(tree.parent(attached), Some(branch));
+        assert!(!tree.layers().contains(attached));
+        assert_eq!(
+            tree.layer_surface(anchored),
+            (!hide_when_detached).then_some(root)
+        );
     }
-    assert_eq!(tree.layers().paint_order().count(), 2);
-    tree.detach_subtree(branch).unwrap();
-    assert_eq!(tree.parent(branch), None);
-    assert_eq!(tree.parent(attached), Some(branch));
-    assert!(tree.layers().paint_order().next().is_none());
 }
 
 fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {

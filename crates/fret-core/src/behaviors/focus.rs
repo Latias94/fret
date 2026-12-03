@@ -117,7 +117,8 @@ impl UiTree {
         pub fn focused_seats(&self) -> impl Iterator<Item = (SeatId, NodeId)> + '_ =
             self.focus.seats.iter().filter_map(|(seat, focus)| Some((seat, focus.target?)));
         pub(crate) fn focus_seats(&self) -> impl Iterator<Item = SeatId> + '_ = self.focus.seats.iter().map(|(seat, _)| seat);
-        pub(crate) fn focus_surface(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.surface;
+        /// Returns the surface that owns the seat's focus route, even if it has no focused node.
+        pub fn focus_surface(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.surface;
         pub fn focus_cause(&self) -> FocusCause = self.focus.seats.primary.cause;
         pub fn focus_visible(&self) -> bool = self.focus_visible_for_seat(SeatId::PRIMARY);
         pub fn focus_visible_for_seat(&self, seat: SeatId) -> bool =
@@ -632,7 +633,7 @@ impl UiTree {
             }
             current = self
                 .layers
-                .return_target(popover, seat)
+                .return_target(self, popover, seat)
                 .filter(|&id| self.is_within(id, scope));
         }
         let next = self.tab_candidate(scope, current, backwards, trap, seat, &eligible);
@@ -669,7 +670,7 @@ impl UiTree {
             let root = self
                 .focus_surface(seat)
                 .unwrap_or_else(|| self.interaction_root(old));
-            self.restore_focus(root, seat, old, unavailable, |_| false);
+            self.restore_focus(root, seat, old, unavailable, |_, _| false);
         }
     }
     /// Restores focus after a batch of interaction resets, skipping the reset targets.
@@ -683,7 +684,7 @@ impl UiTree {
             let root = self
                 .focus_surface(seat)
                 .unwrap_or_else(|| self.interaction_root(old));
-            self.restore_focus(root, seat, old, old, reset);
+            self.restore_focus(root, seat, old, old, |_, id| reset(id));
         }
     }
 
@@ -707,11 +708,11 @@ impl UiTree {
         seat: SeatId,
         old: NodeId,
         unavailable: NodeId,
-        reset: impl Fn(NodeId) -> bool,
+        reset: impl Fn(&Self, NodeId) -> bool,
     ) {
         let return_focus = self.scope_return_targets(old, unavailable).find(|&target| {
             self.is_restorable_focus(root, seat, target, &|id| {
-                !reset(id) && !self.is_within(id, unavailable)
+                !reset(self, id) && !self.is_within(id, unavailable)
             })
         });
         if let Some(target) = return_focus {
@@ -743,7 +744,7 @@ impl UiTree {
         for (scope, rule) in scopes {
             let allowed = |id| {
                 self.kind(id).is_some()
-                    && !reset(id)
+                    && !reset(self, id)
                     && !self.is_within(id, unavailable)
                     && exhausted_scope.is_none_or(|old| !self.is_within(id, old))
                     && self.is_within(id, scope)

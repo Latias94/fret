@@ -261,7 +261,9 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
     put(&queue, &backing, &[255, 255, 0, 255]);
-    renderer.register_external_texture(TextureId(1), texture_desc(&backing));
+    renderer
+        .register_external_texture(TextureId(1), texture_desc(&backing))
+        .unwrap();
     // This sprite only overlaps the out-of-clip portion of the ring.
     list.push(sprite(1, Rect::new(77.0, 34.0, 1.0, 4.0), Color::WHITE));
     let panel = Rect::new(84.0, 27.0, 10.0, 22.0);

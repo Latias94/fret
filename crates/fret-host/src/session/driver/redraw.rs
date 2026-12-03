@@ -530,7 +530,7 @@ impl<A: HostApp> Driver<A> {
         let prepass = prepass
             .stage_registry(|layer, desc| registry.stage(fret_render::TextureId(layer.0), desc))?;
         #[cfg(feature = "vello")]
-        let renderer = &mut *registry;
+        let renderer = &mut registry;
         #[cfg(not(feature = "vello"))]
         let renderer = &mut gpu.renderer;
         let result = step_window_frame(
@@ -618,8 +618,8 @@ impl<A: HostApp> Driver<A> {
         }
         #[cfg(feature = "vello")]
         {
+            registry.submitted(&_submission)?;
             prepass.submitted(&_submission);
-            registry.submitted(&_submission);
         }
         if window
             .pending
@@ -853,6 +853,7 @@ impl<A: HostApp> Driver<A> {
     pub(super) fn wait(&mut self, event_loop: &ActiveEventLoop) {
         self.flush_mouse_motion(event_loop);
         // A popup can gain focus in the same event batch that its owner loses it.
+        // Use native focus here even if the app intercepted the focus event.
         if std::mem::take(&mut self.check_popup_lifetimes) {
             self.dismiss_inactive_popups(event_loop);
         }

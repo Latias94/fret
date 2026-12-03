@@ -8,6 +8,9 @@ use fret_render::{
 use wgpu::{Color, LoadOp, TextureUsages as Usage};
 
 use super::instances::{ImageInstance, unit_opacity};
+use super::record::{
+    full_scissor, full_viewport, validate_backdrop_extent, validate_backdrop_viewport,
+};
 use super::snap::screen_plane;
 use super::{
     BackdropSource, BatchKey, BatchResources, Bounds, ClipState, Geometry, IDENTITY, Matrix,
@@ -67,6 +70,7 @@ pub(super) struct RecordTarget {
     pub(super) key: PassTargetKey,
     pub(super) view_proj: Matrix,
     pub(super) pixels: PixelRegion,
+    pub(super) scissor: [u32; 4],
     pub(super) hdr_white_scale: f32,
     pub(super) target_encoding: ColorTransfer,
     pub(super) is_layer: bool,
@@ -87,6 +91,7 @@ impl RecordTarget {
                 .world_from_pixels()
                 .map_or_else(|| screen_plane(projection), |world| mul(projection, world)),
             pixels: PixelRegion::attachment(size),
+            scissor: full_scissor(size),
             hdr_white_scale: state.hdr_white_scale,
             target_encoding: state.target_encoding,
             is_layer: false,
@@ -104,6 +109,7 @@ impl RecordTarget {
             key,
             view_proj: mul(projection, translation),
             pixels,
+            scissor: full_scissor(pixels.size),
             hdr_white_scale: 1.0,
             target_encoding: ColorTransfer::Linear,
             is_layer: true,
@@ -569,6 +575,8 @@ impl LayerState {
 impl WgpuUiRenderer {
     /// Records isolated-layer and optional backdrop pre-passes before the main UI pass.
     /// Supply the main attachment's physical size and submit the pre-pass and UI in order.
+    /// This uses the full attachment and scissor. For a narrower backdrop scissor, use
+    /// [`Self::prepare_layers_with_viewport`].
     /// A `DstIn` layer masks earlier draws across its parent layer's full pixel footprint.
     /// At the root it masks only its declared bounds plus visible overflow, rounded to pixels.
     /// Ancestor clips still apply. Transparent source pixels, including an entirely empty mask,
@@ -585,6 +593,31 @@ impl WgpuUiRenderer {
         attachment_size: [u32; 2],
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
+        self.prepare_layers_with_viewport(
+            state,
+            encoder,
+            attachment_size,
+            full_viewport(attachment_size),
+            full_scissor(attachment_size),
+            source,
+        )
+    }
+
+    /// Records pre-passes using the viewport and scissor supplied to [`UiRenderPass`].
+    /// Backdrop blur needs a full attachment viewport and the prepared screen projection.
+    /// For a sub-viewport, render the scene and UI into a separate attachment of that size
+    /// with a zero-origin viewport, then composite that attachment at the desired offset.
+    /// For a full viewport with a narrower scissor, supply the same physical scissor to
+    /// [`UiRenderPass::with_scissor`]. Only backdrop replay uses this scissor in the pre-pass.
+    pub fn prepare_layers_with_viewport(
+        &self,
+        state: &mut UiPassState,
+        encoder: &mut wgpu::CommandEncoder,
+        attachment_size: [u32; 2],
+        viewport: [f32; 6],
+        scissor: [u32; 4],
+        source: BackdropSource<'_>,
+    ) -> Result<(), RenderError> {
         self.check_recording_state(state)?;
         if state.layers.is_none() && state.backdrop.is_none() {
             return Ok(());
@@ -599,6 +632,10 @@ impl WgpuUiRenderer {
             return Ok(());
         };
         self.validate_attachment_size(attachment_size)?;
+        if state.backdrop.is_some() {
+            validate_backdrop_viewport(attachment_size, viewport, scissor)?;
+            validate_backdrop_extent(attachment_size, frame.viewport_size)?;
+        }
         let scale = frame.signature.scale;
         let layer_target = self.isolated_layer_target();
         let layer_count = state
@@ -736,7 +773,7 @@ impl WgpuUiRenderer {
             }
         }
         if state.backdrop.is_some() {
-            self.prepare_root_backdrop(state, encoder, attachment_size, source)?;
+            self.prepare_root_backdrop(state, encoder, attachment_size, scissor, source)?;
         }
         if let Some(layers) = &mut state.layers {
             layers.ready = true;
@@ -896,11 +933,12 @@ impl WgpuUiRenderer {
         let [width, height] = target.pixels.size;
         if target.is_layer {
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, width, height);
         }
+        let [x, y, width, height] = target.scissor;
+        pass.set_scissor_rect(x, y, width, height);
         self.record_batches(
             state,
-            &mut UiRenderPass::new(&mut pass, target.pixels.size),
+            &mut UiRenderPass::new(&mut pass, target.pixels.size).with_scissor(target.scissor),
             target,
             batches,
         )

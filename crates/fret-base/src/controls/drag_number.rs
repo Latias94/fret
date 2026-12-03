@@ -8,7 +8,7 @@ use fret_data::UiValue;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
-    ControlProjector, ControlState, DraftPhase,
+    ControlProjector, ControlState,
     projector::{Projection, activation},
     registry::{DECREASE, HANDLE, INCREASE, INPUT, NUMBER_FEEDBACK, NUMBER_FILL},
     write::Draft,
@@ -329,6 +329,9 @@ impl DragNumber {
             };
             activation(tree, input, FocusMode::All, keys);
             let mut projection = projection();
+            if control.waiting_for_receipt() {
+                projection.pseudo.insert(PseudoState::READ_ONLY);
+            }
             if valid {
                 projection.semantics.numeric = Some(numeric);
                 if control.writable() {
@@ -340,9 +343,7 @@ impl DragNumber {
             projector.project(tree, control.spec, input, Some(INPUT), projection);
             if tree.marked_range_utf16(input).is_none() {
                 let text = control
-                    .draft
-                    .as_ref()
-                    .filter(|draft| draft.phase != DraftPhase::AwaitingReceipt)
+                    .preview_draft()
                     .and_then(|draft| draft.text.clone())
                     .unwrap_or_else(|| self.label(control.displayed_value()));
                 if !matches!(tree.kind(input), Some(NodeKind::Text(current)) if *current == text) {

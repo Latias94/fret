@@ -45,6 +45,14 @@ pub enum PortMode {
     TwoWay,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WriteRoute {
+    Local,
+    LocalPath(PathId),
+    HostPath(PathId),
+    Request(ActionId),
+}
+
 impl ValuePort {
     pub fn mode(&self) -> PortMode {
         match self {
@@ -67,6 +75,32 @@ impl ValuePort {
 
     pub(crate) fn writes_locally(&self, store: &DataStore) -> bool {
         matches!(self, Self::TwoWay { write, .. } if store.origin(write.path) == Some(PathOrigin::Local))
+    }
+
+    pub(crate) fn write_route(
+        &self,
+        store: &DataStore,
+        transactional_row_source: Option<PathId>,
+    ) -> Option<WriteRoute> {
+        match *self {
+            Self::Local(_) => Some(WriteRoute::Local),
+            Self::Controlled { request, .. } => request.map(WriteRoute::Request),
+            Self::TwoWay { write, .. } => {
+                let path = write.path;
+                let base = store.vector_projection(path).map_or(path, |(base, _)| base);
+                let transactional_row = transactional_row_source.is_some_and(|source| {
+                    store
+                        .row_projection(base)
+                        .is_some_and(|(list, ..)| list == source)
+                });
+                match store.origin(path) {
+                    _ if transactional_row => Some(WriteRoute::HostPath(path)),
+                    Some(PathOrigin::Host) => Some(WriteRoute::HostPath(path)),
+                    Some(PathOrigin::Local) => Some(WriteRoute::LocalPath(path)),
+                    _ => None,
+                }
+            }
+        }
     }
 
     pub(crate) fn is_secret(&self, store: &DataStore) -> bool {

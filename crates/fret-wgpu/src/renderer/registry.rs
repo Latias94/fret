@@ -1,19 +1,40 @@
 //! Revision-tracked registrations for textures, samplers, and custom materials.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, PoisonError},
+    task::{Context, Poll, Waker},
+};
 
-use fret_render::{MaterialId, TextureId};
+use fret_render::{ColorTransfer, MaterialId, TextureId};
+use wgpu::{ErrorFilter, TextureDimension, TextureFormat, TextureUsages};
 
 use super::resources::{TextureBinding, texture_binding};
 use super::{
-    ExternalTextureDesc, Material, MaterialDesc, PassTargetKey, TextureSlot, WgpuUiRenderer,
+    ExternalTextureDesc, Material, MaterialDesc, PassTargetKey, RenderError, TextureSlot,
+    WgpuUiRenderer,
 };
 
 impl WgpuUiRenderer {
     /// Registers or replaces a filterable 2D view for a viewport or sprite atlas.
-    pub fn register_external_texture(&mut self, id: TextureId, desc: ExternalTextureDesc) {
-        let flags = desc.sample_flags();
-        let binding = self.create_texture_binding(desc);
+    /// Supply resources created on this renderer's device and wgpu instance.
+    /// A rejected replacement preserves the published binding and lease. On browser WebGPU,
+    /// use [`Self::register_external_texture_async`] to wait for validation.
+    pub fn register_external_texture(
+        &mut self,
+        id: TextureId,
+        desc: ExternalTextureDesc,
+    ) -> Result<(), RenderError> {
+        immediate_texture_validation(self.register_external_texture_async(id, desc))
+    }
+
+    /// Registers a view after awaiting wgpu validation, including on browser WebGPU.
+    pub async fn register_external_texture_async(
+        &mut self,
+        id: TextureId,
+        desc: ExternalTextureDesc,
+    ) -> Result<(), RenderError> {
+        let (flags, binding) = self.validate_external_texture(id, desc).await?;
         if let Some(slot) = self.textures.get(&id).filter(|slot| slot.flags == flags) {
             slot.replace_binding(binding);
         } else {
@@ -21,32 +42,84 @@ impl WgpuUiRenderer {
             self.textures
                 .insert(id, Arc::new(TextureSlot::new(revision, flags, binding)));
         }
+        Ok(())
     }
 
-    pub(super) fn create_texture_binding(&mut self, desc: ExternalTextureDesc) -> TextureBinding {
-        let sampler = desc
+    pub(super) async fn validate_external_texture(
+        &mut self,
+        id: TextureId,
+        desc: ExternalTextureDesc,
+    ) -> Result<(u32, TextureBinding), RenderError> {
+        let texture = desc.texture();
+        check_texture_properties(
+            texture.dimension(),
+            texture.sample_count(),
+            texture.usage(),
+            desc.view_format(),
+            desc.transfer,
+        )
+        .map_err(|reason| RenderError::InvalidExternalTexture { id, reason })?;
+
+        // The backing texture and deferred descriptor identify the intended view. Keep both
+        // creation and binding within the scopes so either can fail before publication.
+        let memory = self.device.push_error_scope(ErrorFilter::OutOfMemory);
+        let internal = self.device.push_error_scope(ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(ErrorFilter::Validation);
+        let sampler_desc = desc
             .sampler
             .normalized(self.capabilities.anisotropic_filtering);
         let sampler = self
             .samplers
-            .entry(sampler)
-            .or_insert_with(|| sampler.create(&self.device));
-        TextureBinding {
-            group: texture_binding(&self.device, &self.textures_layout, sampler, &desc.view),
-            owner: desc.owner,
+            .get(&sampler_desc)
+            .cloned()
+            .unwrap_or_else(|| sampler_desc.create(&self.device));
+        let group = texture_binding(
+            &self.device,
+            &self.textures_layout,
+            &sampler,
+            &desc.resolve_view(),
+        );
+        // Pop every scope before yielding. A pending validation must leave the caller's
+        // error stack intact even when the future is canceled.
+        let validation = validation.pop();
+        let internal = internal.pop();
+        let memory = memory.pop();
+        if let Some(error) = validation.await.or(internal.await).or(memory.await) {
+            return Err(RenderError::ExternalTextureBinding { id, error });
         }
+        self.samplers.entry(sampler_desc).or_insert(sampler);
+        Ok((
+            desc.sample_flags(),
+            TextureBinding {
+                group,
+                owner: desc.owner,
+            },
+        ))
     }
 
     /// Replaces a registered view. A view or sampler update reaches prepared states that share
     /// the current registration. Changing transfer or alpha starts a new binding for future
-    /// prepares because those modes are part of the instance data.
-    #[must_use]
-    pub fn update_external_texture(&mut self, id: TextureId, desc: ExternalTextureDesc) -> bool {
+    /// prepares because those modes are part of the instance data. Returns `Ok(false)` if the
+    /// texture is absent. On browser WebGPU, use [`Self::update_external_texture_async`].
+    pub fn update_external_texture(
+        &mut self,
+        id: TextureId,
+        desc: ExternalTextureDesc,
+    ) -> Result<bool, RenderError> {
+        immediate_texture_validation(self.update_external_texture_async(id, desc))
+    }
+
+    /// Replaces a registered view after awaiting wgpu validation, including on browser WebGPU.
+    pub async fn update_external_texture_async(
+        &mut self,
+        id: TextureId,
+        desc: ExternalTextureDesc,
+    ) -> Result<bool, RenderError> {
         if !self.textures.contains_key(&id) {
-            return false;
+            return Ok(false);
         }
-        self.register_external_texture(id, desc);
-        true
+        self.register_external_texture_async(id, desc).await?;
+        Ok(true)
     }
 
     /// Removes the registry entry. Previously prepared states may still draw it.
@@ -179,5 +252,77 @@ impl WgpuUiRenderer {
             .checked_add(1)
             .expect("resource revisions exhausted");
         self.registration_serial
+    }
+}
+
+pub(super) fn immediate_texture_validation<T>(
+    operation: impl Future<Output = Result<T, RenderError>>,
+) -> Result<T, RenderError> {
+    match std::pin::pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(RenderError::AsyncTextureValidation),
+    }
+}
+
+fn check_texture_properties(
+    dimension: TextureDimension,
+    samples: u32,
+    usage: TextureUsages,
+    view_format: Option<TextureFormat>,
+    transfer: ColorTransfer,
+) -> Result<(), &'static str> {
+    if dimension != TextureDimension::D2 || samples != 1 {
+        return Err("use a single-sample 2D backing texture");
+    }
+    if !usage.contains(TextureUsages::TEXTURE_BINDING) {
+        return Err("create the backing texture with TEXTURE_BINDING usage");
+    }
+    if transfer == ColorTransfer::Srgb {
+        let Some(format) = view_format else {
+            return Err(
+                "use ExternalTextureDesc::from_texture or from_texture_view to declare sRGB samples",
+            );
+        };
+        if format.is_srgb() {
+            return Err("sRGB views already decode their samples. Use ColorTransfer::Linear");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_texture_requires_a_single_sample_2d_sampleable_backing() {
+        let check = |dimension, samples, usage| {
+            check_texture_properties(dimension, samples, usage, None, ColorTransfer::Linear)
+        };
+        let sampled = TextureUsages::TEXTURE_BINDING;
+        assert!(check(TextureDimension::D2, 1, sampled).is_ok());
+        assert!(check(TextureDimension::D3, 1, sampled).is_err());
+        assert!(check(TextureDimension::D2, 4, sampled).is_err());
+        assert!(check(TextureDimension::D2, 1, TextureUsages::RENDER_ATTACHMENT).is_err());
+    }
+
+    #[test]
+    fn encoded_samples_require_a_known_nonlinear_input_to_the_shader() {
+        let check = |format, transfer| {
+            check_texture_properties(
+                TextureDimension::D2,
+                1,
+                TextureUsages::TEXTURE_BINDING,
+                format,
+                transfer,
+            )
+        };
+        let unorm = Some(TextureFormat::Rgba8Unorm);
+        let srgb = Some(TextureFormat::Rgba8UnormSrgb);
+        assert!(check(unorm, ColorTransfer::Srgb).is_ok());
+        assert!(check(srgb, ColorTransfer::Srgb).is_err());
+        assert!(check(None, ColorTransfer::Srgb).is_err());
+        assert!(check(srgb, ColorTransfer::Linear).is_ok());
+        assert!(check(None, ColorTransfer::Linear).is_ok());
     }
 }

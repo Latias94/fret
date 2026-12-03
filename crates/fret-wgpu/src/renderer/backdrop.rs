@@ -328,7 +328,7 @@ pub(super) struct BackdropState {
     captures: Vec<Option<Capture>>,
     active_count: usize,
     prepass_pins: Vec<Arc<()>>,
-    attachment_size: Option<[u32; 2]>,
+    prepared_region: Option<([u32; 2], [u32; 4])>,
 }
 
 impl BackdropState {
@@ -440,11 +440,23 @@ impl BackdropState {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.attachment_size = None;
+        self.prepared_region = None;
     }
 
-    pub(super) fn is_prepared_for(&self, attachment_size: [u32; 2]) -> bool {
-        self.attachment_size == Some(attachment_size)
+    pub(super) fn check_prepared_for(
+        &self,
+        size: [u32; 2],
+        scissor: [u32; 4],
+    ) -> Result<(), RenderError> {
+        match self.prepared_region {
+            Some((prepared_size, prepared_scissor)) if prepared_size == size => {
+                if prepared_scissor != scissor {
+                    return Err(RenderError::BackdropScissorMismatch);
+                }
+                Ok(())
+            }
+            _ => Err(RenderError::LayersNotPrepared),
+        }
     }
 
     pub(super) fn count(&self) -> usize {
@@ -959,6 +971,7 @@ impl WgpuUiRenderer {
         state: &mut UiPassState,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
+        scissor: [u32; 4],
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared backdrop");
@@ -966,6 +979,7 @@ impl WgpuUiRenderer {
         let projection = screen_projection(frame.signature.logical_size, frame.signature.target);
         let target = RecordTarget {
             key,
+            scissor,
             ..RecordTarget::root(state, frame, size, projection)
         };
         let backdrop = state.backdrop.as_mut().expect("backdrop state");
@@ -993,7 +1007,7 @@ impl WgpuUiRenderer {
             .seeds
             .retain(|_, seed| std::mem::take(&mut seed.used) || incomplete);
         result?;
-        backdrop.attachment_size = Some(size);
+        backdrop.prepared_region = Some((size, scissor));
         Ok(())
     }
 

@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    borrow::Cow,
     num::NonZeroU64,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -276,11 +277,12 @@ mod sampler_tests {
     }
 }
 
-/// A filterable 2D view used by an external-texture or sprite draw.
+/// A filterable 2D view or a recipe for creating one during texture registration.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExternalTextureDesc {
-    pub view: wgpu::TextureView,
+    source: TextureSource,
+    view_format: Option<wgpu::TextureFormat>,
     pub transfer: ColorTransfer,
     pub alpha: AlphaMode,
     pub sampler: TextureSamplerDesc,
@@ -288,10 +290,22 @@ pub struct ExternalTextureDesc {
     pub owner: Option<TextureLease>,
 }
 
+#[derive(Debug, Clone)]
+enum TextureSource {
+    View(wgpu::TextureView),
+    Descriptor {
+        texture: wgpu::Texture,
+        view: wgpu::wgt::TextureViewDescriptor<Option<String>>,
+    },
+}
+
 /// A thread-safe caller-owned lease retained through GPU completion on all targets.
 pub type TextureLease = Arc<dyn Any + Send + Sync>;
 
 impl ExternalTextureDesc {
+    /// Wraps a view whose samples are already linear, including hardware-decoded sRGB.
+    /// For [`ColorTransfer::Srgb`], use [`Self::from_texture`] or [`Self::from_texture_view`]
+    /// so registration can verify the view format. wgpu exposes only the backing format here.
     pub fn new(
         view: wgpu::TextureView,
         transfer: ColorTransfer,
@@ -299,11 +313,28 @@ impl ExternalTextureDesc {
         sampler: TextureSamplerDesc,
     ) -> Self {
         Self {
-            view,
+            source: TextureSource::View(view),
+            view_format: None,
             transfer,
             alpha,
             sampler,
             owner: None,
+        }
+    }
+
+    /// Returns the caller-supplied view, if one was supplied at construction.
+    pub fn view(&self) -> Option<&wgpu::TextureView> {
+        match &self.source {
+            TextureSource::View(view) => Some(view),
+            TextureSource::Descriptor { .. } => None,
+        }
+    }
+
+    /// Returns the backing texture for either source.
+    pub fn texture(&self) -> &wgpu::Texture {
+        match &self.source {
+            TextureSource::View(view) => view.texture(),
+            TextureSource::Descriptor { texture, .. } => texture,
         }
     }
 
@@ -317,19 +348,75 @@ impl ExternalTextureDesc {
         self
     }
 
-    /// Samples the default view of an owned texture and retains its backing resource.
+    /// Retains the texture and creates its default sampling view during registration.
     pub fn from_texture(
         texture: wgpu::Texture,
         transfer: ColorTransfer,
         alpha: AlphaMode,
         sampler: TextureSamplerDesc,
     ) -> Self {
-        Self::new(
-            texture.create_view(&Default::default()),
+        Self::described(texture, &Default::default(), transfer, alpha, sampler)
+    }
+
+    /// Copies the descriptor for view creation inside the registration's error scopes.
+    /// Reinterpretations must be listed in the backing texture's `view_formats`.
+    pub fn from_texture_view(
+        texture: &wgpu::Texture,
+        view: &wgpu::TextureViewDescriptor<'_>,
+        transfer: ColorTransfer,
+        alpha: AlphaMode,
+        sampler: TextureSamplerDesc,
+    ) -> Self {
+        Self::described(texture.clone(), view, transfer, alpha, sampler)
+    }
+
+    fn described(
+        texture: wgpu::Texture,
+        view: &wgpu::TextureViewDescriptor<'_>,
+        transfer: ColorTransfer,
+        alpha: AlphaMode,
+        sampler: TextureSamplerDesc,
+    ) -> Self {
+        let view_format = view
+            .format
+            .or_else(|| texture.format().aspect_specific_format(view.aspect));
+        Self {
+            source: TextureSource::Descriptor {
+                texture,
+                view: view.map_label(|label| label.map(str::to_owned)),
+            },
+            view_format,
             transfer,
             alpha,
             sampler,
-        )
+            owner: None,
+        }
+    }
+
+    #[cfg(feature = "vello")]
+    pub(crate) fn from_default_view(
+        view: wgpu::TextureView,
+        transfer: ColorTransfer,
+        alpha: AlphaMode,
+        sampler: TextureSamplerDesc,
+    ) -> Self {
+        Self {
+            view_format: Some(view.texture().format()),
+            ..Self::new(view, transfer, alpha, sampler)
+        }
+    }
+
+    pub(super) fn resolve_view(&self) -> Cow<'_, wgpu::TextureView> {
+        match &self.source {
+            TextureSource::View(view) => Cow::Borrowed(view),
+            TextureSource::Descriptor { texture, view } => {
+                Cow::Owned(texture.create_view(&view.map_label(Option::as_deref)))
+            }
+        }
+    }
+
+    pub(super) fn view_format(&self) -> Option<wgpu::TextureFormat> {
+        self.view_format
     }
 
     pub(super) fn sample_flags(&self) -> u32 {
@@ -365,16 +452,6 @@ impl TextureSlot {
     }
 
     pub(super) fn replace_binding(&self, binding: TextureBinding) {
-        #[cfg(feature = "vello")]
-        if let Some(staged) = &self.staged {
-            let mut pending = staged.lock().unwrap_or_else(PoisonError::into_inner);
-            if pending.is_some() {
-                let old = pending.replace(binding);
-                drop(pending);
-                drop(old);
-                return;
-            }
-        }
         let old = self
             .binding
             .lock()

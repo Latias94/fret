@@ -17,7 +17,7 @@ use crate::{
 
 const PAGE_SIZE: usize = 128;
 
-pub(crate) fn elements(session: &Session, tree: &UiTree) -> UiValue {
+pub(crate) fn elements(session: &Session, tree: &UiTree, can_reset_state: bool) -> UiValue {
     let overlays = session.overlays.toggles;
     let forced = session
         .forced
@@ -26,6 +26,7 @@ pub(crate) fn elements(session: &Session, tree: &UiTree) -> UiValue {
     object([
         ("count", count(session.elements.rows().len())),
         ("selected", node_value(selected)),
+        ("can_reset_state", can_reset_state.into()),
         (
             "selected_label",
             session

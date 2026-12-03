@@ -314,6 +314,14 @@ impl CommandContext {
         self.target
     }
 
+    pub(crate) fn target_identity(&self) -> Option<(NodeId, u64)> {
+        let stamp = self
+            .scope
+            .first()
+            .filter(|stamp| stamp.node == self.target)?;
+        Some((stamp.node, stamp.identity))
+    }
+
     pub fn route(&self) -> CommandRoute {
         self.route
     }

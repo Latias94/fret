@@ -517,6 +517,114 @@ fn an_authored_modal_traps_focus_and_dismisses_through_its_binding() {
 }
 
 #[test]
+fn parked_caption_catches_up_when_its_own_display_binding_reveals_it() {
+    for shared_reader in [false, true] {
+        let source = parse_blueprint(
+            r#"
+            computed caption "message ?? 'empty'"
+            computed display_mode "visible ? 'flex' : 'none'"
+            template Main {
+                box id=branch display="{display_mode}" {
+                    text "{caption}" id=parked
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut peer_tree = UiTree::new();
+        let mut store = DataStore::new();
+        let visible = store.key::<bool>("visible");
+        let message = store.path("message");
+        assert!(store.set_typed(visible, false));
+        assert!(store.set(message, "first".into()));
+        let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+        let branch = tree.find_by_key(mount.root(), "branch").unwrap();
+        let parked = tree.find_by_key(branch, "parked").unwrap();
+        let before = tree.kind(parked).cloned();
+        let caption = store
+            .find_path(&mount.namespace().qualify("caption"))
+            .unwrap();
+        let peer = shared_reader.then(|| {
+            let node = peer_tree.spawn(NodeKind::Text("".into()), Default::default());
+            store.replace_bindings(
+                &peer_tree,
+                node,
+                [(
+                    "value".into(),
+                    fret_data::expr::CompiledExpr::Direct(caption),
+                    None,
+                )],
+            );
+            store.flush(&mut peer_tree);
+            node
+        });
+
+        assert!(store.set(message, "while hidden".into()));
+        let hidden = mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(hidden.derived_evaluated, usize::from(shared_reader));
+        assert_eq!(hidden.bindings_evaluated, 0);
+        assert_eq!(tree.kind(parked), before.as_ref());
+        if let Some(peer) = peer {
+            store.flush(&mut peer_tree);
+            assert_eq!(
+                peer_tree.kind(peer),
+                Some(&NodeKind::Text("while hidden".into()))
+            );
+        }
+
+        assert!(store.set(message, "latest".into()));
+        assert!(store.set_typed(visible, true));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            tree.style(branch).unwrap().display,
+            fret_core::layout::Display::Flex
+        );
+        assert_eq!(tree.kind(parked), Some(&NodeKind::Text("latest".into())));
+        if let Some(peer) = peer {
+            store.flush(&mut peer_tree);
+            assert_eq!(peer_tree.kind(peer), Some(&NodeKind::Text("latest".into())));
+        }
+    }
+}
+
+#[test]
+fn selector_reveal_flushes_parked_derived_values_and_bindings_immediately() {
+    let source = parse_blueprint(
+        r#"
+        style ".branch:not([data-revealed])" { display none; }
+        computed caption "message ?? 'empty'"
+        template Main {
+            box id=branch class=branch { text "{caption}" id=caption; }
+        }
+    "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let message = store.path("message");
+    assert!(store.set(message, "first".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let branch = tree.find_by_key(mount.root(), "branch").unwrap();
+    let label = tree.find_by_key(branch, "caption").unwrap();
+    let channel = tree.intern_state_attr_channel("Reveal");
+
+    assert!(!tree.eligibility(branch).is_painted());
+    assert!(store.set(message, "while hidden".into()));
+    let stats = mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!((stats.derived_evaluated, stats.bindings_evaluated), (0, 0));
+
+    assert!(tree.set_state_attr(branch, channel, "data-revealed", Some("true")));
+    let stats = mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.eligibility(branch).is_painted());
+    assert_eq!(
+        tree.kind(label),
+        Some(&NodeKind::Text("while hidden".into()))
+    );
+    assert_eq!(stats.derived_evaluated, 1);
+}
+
+#[test]
 fn an_edit_projects_back_to_one_dotted_key_row_without_reexpanding_siblings() {
     let source = parse_blueprint(
         r#"

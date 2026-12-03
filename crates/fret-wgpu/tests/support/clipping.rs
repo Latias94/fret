@@ -546,7 +546,9 @@ fn shaped_clip_bounds_cull_quads_and_keep_disjoint_draws_batchable() {
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
     put(&queue, &white, &[255; 4]);
-    renderer.register_external_texture(TextureId(1), texture_desc(&white));
+    renderer
+        .register_external_texture(TextureId(1), texture_desc(&white))
+        .unwrap();
 
     let rotation = (glam::Mat4::from_translation(glam::vec3(32.0, 16.0, 0.0))
         * glam::Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4))
@@ -610,7 +612,9 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
     );
     put(&queue, &white, &[255; 4]);
     let texture = TextureId(1);
-    renderer.register_external_texture(texture, texture_desc(&white));
+    renderer
+        .register_external_texture(texture, texture_desc(&white))
+        .unwrap();
 
     let mut list = DrawList::new();
     let bounds = Rect::new(0.0, 0.0, 14.0, 14.0);
@@ -737,7 +741,9 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
     );
     put(&queue, &white, &[255; 4]);
     let id = TextureId(1);
-    renderer.register_external_texture(id, texture_desc(&white));
+    renderer
+        .register_external_texture(id, texture_desc(&white))
+        .unwrap();
 
     let mut text = TextLayoutCache::new();
     let fonts = text.font_collection_mut();
@@ -892,7 +898,9 @@ fn rounded_sprite_and_external_texture_corners_intersect_parent_clips() {
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
     put(&queue, &white, &[255; 4]);
-    renderer.register_external_texture(TextureId(1), texture_desc(&white));
+    renderer
+        .register_external_texture(TextureId(1), texture_desc(&white))
+        .unwrap();
     let mut list = DrawList::new();
     for (x, external) in [(8.0, false), (68.0, true)] {
         let bounds = Rect::new(x, 8.0, 48.0, 48.0);

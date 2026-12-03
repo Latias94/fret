@@ -34,7 +34,7 @@ pub use spec::{
 };
 pub use surface::UiSurfaceRuntime;
 pub use virtual_axis::{
-    BandInsert, NodePool, PoolChange, ScrollAlign, ScrollAnchor, ScrollFrame, SegmentTree,
-    SizeModel, StickyHeader, VirtualAxis, VirtualAxisError, VirtualPlan,
+    BandInsert, NodePool, NodeSlotToken, PoolChange, ScrollAlign, ScrollAnchor, ScrollFrame,
+    SegmentTree, SizeModel, StickyHeader, VirtualAxis, VirtualAxisError, VirtualPlan,
 };
 pub use write::{DraftPhase, EditKey, WriteIssue, WriteOutcome, WriteRejection};

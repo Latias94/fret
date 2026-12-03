@@ -78,6 +78,7 @@ template HostDevTools {
                 button "Clips" class=tools-button on-click=fret.devtools.toggle-overlay arg=clips
                 button "Dirty" class=tools-button on-click=fret.devtools.toggle-overlay arg=dirty
                 button "Batches" id=batches class=tools-button on-click=fret.devtools.toggle-overlay arg=batches
+                button "Hard Reset State" id=reset-state class=tools-button on-click=fret.devtools.hard-reset-state disabled="{!elements.can_reset_state}"
             }
             host_slot id=element-rows part=element-rows class=tools-scroll scroll-axis=vertical
         }

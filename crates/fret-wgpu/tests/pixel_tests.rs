@@ -601,8 +601,8 @@ fn solid_material(
 }
 
 fn texture_desc(texture: &wgpu::Texture) -> ExternalTextureDesc {
-    ExternalTextureDesc::new(
-        texture.create_view(&Default::default()),
+    ExternalTextureDesc::from_texture(
+        texture.clone(),
         ColorTransfer::Linear,
         AlphaMode::Straight,
         fret_wgpu::TextureSamplerDesc::LINEAR,
@@ -1143,10 +1143,12 @@ fn clipped_ui_and_backdrop_layers_preserve_engine_scissor_and_blend_state() {
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer
-        .prepare_layers(
+        .prepare_layers_with_viewport(
             &mut state,
             &mut encoder,
             [SIDE; 2],
+            [0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0],
+            [16, 16, 32, 32],
             fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
         )
         .unwrap();
@@ -1171,6 +1173,227 @@ fn clipped_ui_and_backdrop_layers_preserve_engine_scissor_and_blend_state() {
     assert_eq!(at(&pixels, 8, 20), [0; 4]);
     assert_eq!(at(&pixels, 40, 32), [64, 0, 0, 255]);
     assert_eq!(at(&pixels, 64, 32), [0; 4]);
+}
+
+#[test]
+fn nonzero_origin_backdrop_uses_a_separate_target() {
+    use fret_wgpu::{BackdropSource, UiRenderPass};
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let size = [64, 64];
+    let origin = wgpu::Origin3d { x: 32, y: 24, z: 0 };
+    let viewport = [origin.x as f32, origin.y as f32, 64.0, 64.0, 0.0, 1.0];
+    let scissor = [origin.x, origin.y, size[0], size[1]];
+    let copy = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    let scene = texture(&device, SIDE, SIDE, FORMAT, copy);
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let row = [[red; SIDE as usize / 2], [blue; SIDE as usize / 2]].concat();
+    put(&queue, &scene, &row.repeat(SIDE as usize).concat());
+
+    let mut list = DrawList::new();
+    list.push(DrawCmd::BackdropBlur {
+        bounds: Rect::new(20.0, 16.0, 24.0, 32.0),
+        corners: Corners::default(),
+        radius: 6.0,
+        opacity: 1.0,
+        saturation: 1.0,
+    });
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let source = BackdropSource::Copy(&scene);
+    assert!(matches!(
+        renderer.prepare_layers_with_viewport(
+            &mut state,
+            &mut encoder,
+            [SIDE; 2],
+            viewport,
+            scissor,
+            source
+        ),
+        Err(RenderError::UnsupportedBackdropViewport)
+    ));
+    renderer
+        .prepare_layers(&mut state, &mut encoder, [SIDE; 2], source)
+        .unwrap();
+    let rejected =
+        record_pixels_from_scene(&device, &mut encoder, TARGET, None, Some(&scene), |pass| {
+            assert!(matches!(
+                renderer.render_with_projection(
+                    &state,
+                    &mut UiRenderPass::new(pass, [SIDE; 2]),
+                    ortho_projection(64.0, 64.0)
+                ),
+                Err(RenderError::UnsupportedBackdropProjection)
+            ));
+            assert!(matches!(
+                renderer.render_screen(
+                    &state,
+                    &mut UiRenderPass::new(pass, [SIDE; 2]).with_scissor(scissor)
+                ),
+                Err(RenderError::BackdropScissorMismatch)
+            ));
+            pass.set_viewport(viewport[0], viewport[1], viewport[2], viewport[3], 0.0, 1.0);
+            pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+            let mut pass = UiRenderPass::new(pass, [SIDE; 2])
+                .with_viewport(viewport)
+                .with_scissor(scissor);
+            assert!(matches!(
+                renderer.render_screen(&state, &mut pass),
+                Err(RenderError::UnsupportedBackdropViewport)
+            ));
+        });
+
+    let surface = UiSurface::Offscreen {
+        width: 64.0,
+        height: 64.0,
+        scale_factor: 1.0,
+    };
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, surface)
+        .unwrap();
+    let pane = texture(
+        &device,
+        size[0],
+        size[1],
+        FORMAT,
+        copy | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let scene_region = wgpu::TexelCopyTextureInfo {
+        origin,
+        ..scene.as_image_copy()
+    };
+    record_backdrop_pane(
+        &mut renderer,
+        &mut state,
+        &mut encoder,
+        scene_region,
+        &pane,
+        wgpu::LoadOp::Load,
+    );
+    let composited =
+        record_pixels_from_scene(&device, &mut encoder, TARGET, None, Some(&scene), |_| {});
+    let submission = queue.submit([encoder.finish()]);
+    let rejected = read_pixels(&device, submission.clone(), &rejected);
+    let composited = read_pixels(&device, submission, &composited);
+    assert_eq!(at(&rejected, 63, 56), red);
+    assert_eq!(at(&rejected, 64, 56), blue);
+    let [r, g, b, a] = at(&composited, 64, 56);
+    assert!((32..224).contains(&r) && (32..224).contains(&b));
+    assert_eq!((g, a), (0, 255));
+    assert_eq!(at(&composited, 40, 56), red);
+    assert_eq!(at(&composited, 88, 56), blue);
+    assert_eq!(at(&composited, 64, 23), blue);
+}
+
+fn record_backdrop_pane(
+    renderer: &mut WgpuUiRenderer,
+    state: &mut UiPassState,
+    encoder: &mut wgpu::CommandEncoder,
+    scene_region: wgpu::TexelCopyTextureInfo<'_>,
+    pane: &wgpu::Texture,
+    load: wgpu::LoadOp<wgpu::Color>,
+) {
+    use fret_wgpu::{BackdropSource, UiRenderPass};
+
+    encoder.copy_texture_to_texture(scene_region, pane.as_image_copy(), pane.size());
+    let size = [pane.width(), pane.height()];
+    renderer
+        .prepare_layers(state, encoder, size, BackdropSource::Copy(pane))
+        .unwrap();
+    let view = pane.create_view(&Default::default());
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    renderer
+        .render_screen(state, &mut UiRenderPass::new(&mut pass, size))
+        .unwrap();
+    drop(pass);
+    encoder.copy_texture_to_texture(pane.as_image_copy(), scene_region, pane.size());
+}
+
+#[test]
+fn backdrop_blur_clamps_at_the_sub_viewport_attachment_edge() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let [width, height] = [64, 64];
+    let origin = wgpu::Origin3d { x: 32, y: 24, z: 0 };
+    let copy = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    let scene = texture(&device, SIDE, SIDE, FORMAT, copy);
+    let pane = texture(
+        &device,
+        width,
+        height,
+        FORMAT,
+        copy | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let mut scene_pixels = vec![red; (SIDE * SIDE) as usize];
+    for y in origin.y..origin.y + height {
+        let start = (y * SIDE + origin.x) as usize;
+        scene_pixels[start..start + width as usize].fill(blue);
+    }
+    put(&queue, &scene, bytemuck::cast_slice(&scene_pixels));
+
+    let mut list = DrawList::new();
+    list.push(DrawCmd::BackdropBlur {
+        bounds: Rect::new(0.0, 0.0, 24.0, 24.0),
+        corners: Corners::default(),
+        radius: 6.0,
+        opacity: 1.0,
+        saturation: 1.0,
+    });
+    let surface = UiSurface::Offscreen {
+        width: width as f32,
+        height: height as f32,
+        scale_factor: 1.0,
+    };
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, surface)
+        .unwrap();
+    assert_eq!(state.backdrop_count(), 1);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let scene_region = wgpu::TexelCopyTextureInfo {
+        origin,
+        ..scene.as_image_copy()
+    };
+    // Clear after capture so a transparent out-of-bounds sample cannot blend into the scene.
+    record_backdrop_pane(
+        &mut renderer,
+        &mut state,
+        &mut encoder,
+        scene_region,
+        &pane,
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+    );
+    let pixels =
+        record_pixels_from_scene(&device, &mut encoder, TARGET, None, Some(&scene), |_| {});
+    let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &pixels);
+    for (x, y) in [(0, 0), (0, 12), (12, 0), (12, 12)] {
+        assert_eq!(
+            at(&pixels, origin.x + x, origin.y + y),
+            blue,
+            "glass pixel ({x}, {y})"
+        );
+    }
+    assert_eq!(at(&pixels, origin.x - 1, origin.y + 12), red);
+    assert_eq!(at(&pixels, origin.x + 12, origin.y - 1), red);
+    assert_eq!(at(&pixels, origin.x + 30, origin.y + 12), [0; 4]);
 }
 
 #[test]
@@ -1232,7 +1455,9 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
     put(&queue, &green, &[0, 255, 0, 255]);
     put(&queue, &blue, &[0, 0, 255, 255]);
     let id = TextureId(1);
-    renderer.register_external_texture(id, texture_desc(&green));
+    renderer
+        .register_external_texture(id, texture_desc(&green))
+        .unwrap();
 
     let font = font_test_data::AHEM;
     let namespace = next_font_namespace();
@@ -1303,7 +1528,11 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
     assert_eq!(stats.instance_upload_bytes, first.instance_upload_bytes);
     assert_eq!(at(&pixels(&renderer, &state), 8, 8), [0, 255, 0, 255]);
 
-    assert!(renderer.update_external_texture(id, texture_desc(&blue)));
+    assert!(
+        renderer
+            .update_external_texture(id, texture_desc(&blue))
+            .unwrap()
+    );
     let stats = renderer
         .prepare(&mut state, &queue, &unrelated, TARGET, SURFACE)
         .unwrap();
@@ -1333,7 +1562,9 @@ fn static_panel_ignores_other_surfaces_texture_updates_and_removal() {
     let blue = texture(&device, 1, 1, FORMAT, usage);
     put(&queue, &green, &[0, 255, 0, 255]);
     put(&queue, &blue, &[0, 0, 255, 255]);
-    renderer.register_external_texture(id, texture_desc(&green));
+    renderer
+        .register_external_texture(id, texture_desc(&green))
+        .unwrap();
     let mut view = DrawList::new();
     view.push(external(
         id.0,
@@ -1366,7 +1597,11 @@ fn static_panel_ignores_other_surfaces_texture_updates_and_removal() {
     let initial = pixels(&renderer, &panel);
     assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
 
-    assert!(renderer.update_external_texture(id, texture_desc(&blue)));
+    assert!(
+        renderer
+            .update_external_texture(id, texture_desc(&blue))
+            .unwrap()
+    );
     assert_no_upload(
         renderer
             .prepare(&mut panel, &queue, &list, TARGET, SURFACE)
@@ -1378,10 +1613,14 @@ fn static_panel_ignores_other_surfaces_texture_updates_and_removal() {
             .unwrap(),
     );
     assert_eq!(at(&pixels(&renderer, &viewport), 8, 8), [0, 0, 255, 255]);
-    assert!(renderer.update_external_texture(
-        id,
-        texture_desc(&blue).with(|desc| desc.alpha = AlphaMode::Premultiplied)
-    ));
+    assert!(
+        renderer
+            .update_external_texture(
+                id,
+                texture_desc(&blue).with(|desc| desc.alpha = AlphaMode::Premultiplied)
+            )
+            .unwrap()
+    );
     assert_no_upload(
         renderer
             .prepare(&mut panel, &queue, &list, TARGET, SURFACE)
@@ -2574,7 +2813,9 @@ fn culled_sprites_and_external_textures_are_revalidated_after_registry_changes()
     let offscreen = Rect::new(256.0, 256.0, 8.0, 8.0);
     for draw in [sprite, external] {
         let id = TextureId(7);
-        renderer.register_external_texture(id, texture_desc(&image));
+        renderer
+            .register_external_texture(id, texture_desc(&image))
+            .unwrap();
         let mut state = renderer.create_pass_state();
         let mut list = DrawList::new();
         list.push(quad(Rect::new(4.0, 4.0, 8.0, 8.0), GREEN));
@@ -2595,10 +2836,14 @@ fn culled_sprites_and_external_textures_are_revalidated_after_registry_changes()
                 .prepare(&mut state, &queue, &list, TARGET, SURFACE)
                 .unwrap(),
         );
-        assert!(renderer.update_external_texture(
-            id,
-            texture_desc(&image).with(|desc| desc.alpha = AlphaMode::Premultiplied)
-        ));
+        assert!(
+            renderer
+                .update_external_texture(
+                    id,
+                    texture_desc(&image).with(|desc| desc.alpha = AlphaMode::Premultiplied)
+                )
+                .unwrap()
+        );
         let updated = renderer
             .prepare(&mut state, &queue, &list, TARGET, SURFACE)
             .unwrap();
@@ -2696,7 +2941,9 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
     put(&queue, &white, &[255; 4]);
-    renderer.register_external_texture(TextureId(1), texture_desc(&white));
+    renderer
+        .register_external_texture(TextureId(1), texture_desc(&white))
+        .unwrap();
     let font = font_test_data::AHEM;
     let mut list = DrawList::new();
     list.push(quad(Rect::new(0.0, 0.0, 16.0, 16.0), color));
@@ -3007,10 +3254,14 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         _ => [0, 255, 0, 255],
     });
     put(&queue, &sprite, bytemuck::cast_slice(&sprite_bytes));
-    renderer.register_external_texture(TextureId(1), texture_desc(&sprite));
+    renderer
+        .register_external_texture(TextureId(1), texture_desc(&sprite))
+        .unwrap();
     let external = texture(&device, 1, 1, FORMAT, usage);
     put(&queue, &external, &[255, 0, 255, 255]);
-    renderer.register_external_texture(TextureId(2), texture_desc(&external));
+    renderer
+        .register_external_texture(TextureId(2), texture_desc(&external))
+        .unwrap();
     let material =
         register_solid_material(&device, &mut renderer, "@test/solid", TARGET, true, true);
 
@@ -3326,13 +3577,15 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
         let id = i as u32;
         let image = texture(&device, 1, 1, format, usage);
         put(&queue, &image, &bytes);
-        renderer.register_external_texture(
-            TextureId(id),
-            texture_desc(&image).with(|desc| {
-                desc.transfer = transfer;
-                desc.alpha = alpha;
-            }),
-        );
+        renderer
+            .register_external_texture(
+                TextureId(id),
+                texture_desc(&image).with(|desc| {
+                    desc.transfer = transfer;
+                    desc.alpha = alpha;
+                }),
+            )
+            .unwrap();
         list.push(external(
             id,
             Rect::new(20.0 * i as f32, 0.0, 16.0, 16.0),
@@ -3346,10 +3599,12 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
         (5, fret_wgpu::TextureSamplerDesc::default(), 0.0),
         (6, fret_wgpu::TextureSamplerDesc::LINEAR, 40.0),
     ] {
-        renderer.register_external_texture(
-            TextureId(id),
-            texture_desc(&gradient).with(|desc| desc.sampler = sampler),
-        );
+        renderer
+            .register_external_texture(
+                TextureId(id),
+                texture_desc(&gradient).with(|desc| desc.sampler = sampler),
+            )
+            .unwrap();
         list.push(external(id, Rect::new(x, 32.0, 32.0, 16.0), Color::WHITE));
     }
     let stats = renderer
@@ -3396,13 +3651,15 @@ fn premultiplied_srgb_samples_clamp_overshoot_and_discard_zero_alpha_rgb() {
     for (id, x, bytes) in [(0, 0.0, [240, 32, 0, 64]), (1, 24.0, [255, 100, 20, 0])] {
         let image = texture(&device, 1, 1, FORMAT, usage);
         put(&queue, &image, &bytes);
-        renderer.register_external_texture(
-            TextureId(id),
-            texture_desc(&image).with(|desc| {
-                desc.transfer = ColorTransfer::Srgb;
-                desc.alpha = AlphaMode::Premultiplied;
-            }),
-        );
+        renderer
+            .register_external_texture(
+                TextureId(id),
+                texture_desc(&image).with(|desc| {
+                    desc.transfer = ColorTransfer::Srgb;
+                    desc.alpha = AlphaMode::Premultiplied;
+                }),
+            )
+            .unwrap();
         let bounds = Rect::new(x, 0.0, 16.0, 16.0);
         list.push(external(id, bounds, Color::WHITE));
         list.push(sprite(id, Rect::new(x, 24.0, 16.0, 16.0), Color::WHITE));
@@ -3440,8 +3697,14 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     let owner = Arc::new(());
     let red_lease = Arc::downgrade(&owner);
     let id = TextureId(1);
-    assert!(!renderer.update_external_texture(id, texture_desc(&red)));
-    renderer.register_external_texture(id, texture_desc(&red).with_owner(owner));
+    assert!(
+        !renderer
+            .update_external_texture(id, texture_desc(&red))
+            .unwrap()
+    );
+    renderer
+        .register_external_texture(id, texture_desc(&red).with_owner(owner))
+        .unwrap();
     let mut list = DrawList::new();
     list.push(external(1, Rect::new(4.0, 4.0, 16.0, 16.0), Color::WHITE));
     let stats = renderer
@@ -3458,7 +3721,11 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
             )
             .unwrap()
     });
-    assert!(renderer.update_external_texture(id, texture_desc(&green)));
+    assert!(
+        renderer
+            .update_external_texture(id, texture_desc(&green))
+            .unwrap()
+    );
     assert_eq!(renderer.external_texture_count(), 1);
     assert!(red_lease.upgrade().is_some());
     let after = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
@@ -3480,7 +3747,11 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
 
     let owner = Arc::new(());
     let discarded_lease = Arc::downgrade(&owner);
-    assert!(renderer.update_external_texture(id, texture_desc(&red).with_owner(owner)));
+    assert!(
+        renderer
+            .update_external_texture(id, texture_desc(&red).with_owner(owner))
+            .unwrap()
+    );
     let mut encoder = device.create_command_encoder(&Default::default());
     record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
@@ -3491,7 +3762,11 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
             )
             .unwrap()
     });
-    assert!(renderer.update_external_texture(id, texture_desc(&green)));
+    assert!(
+        renderer
+            .update_external_texture(id, texture_desc(&green))
+            .unwrap()
+    );
     assert!(discarded_lease.upgrade().is_some());
     drop(encoder.finish());
     assert!(discarded_lease.upgrade().is_none());
@@ -3514,19 +3789,25 @@ fn texture_mode_changes_keep_previous_and_new_prepared_descriptors_coherent() {
     put(&queue, &first, &[128, 0, 0, 128]);
     put(&queue, &second, &[0, 64, 0, 128]);
     let id = TextureId(1);
-    renderer.register_external_texture(id, texture_desc(&first));
+    renderer
+        .register_external_texture(id, texture_desc(&first))
+        .unwrap();
     let mut list = DrawList::new();
     list.push(external(1, Rect::new(4.0, 4.0, 16.0, 16.0), Color::WHITE));
     renderer
         .prepare(&mut older, &queue, &list, TARGET, SURFACE)
         .unwrap();
-    assert!(renderer.update_external_texture(
-        id,
-        texture_desc(&second).with(|desc| {
-            desc.transfer = ColorTransfer::Srgb;
-            desc.alpha = AlphaMode::Premultiplied;
-        })
-    ));
+    assert!(
+        renderer
+            .update_external_texture(
+                id,
+                texture_desc(&second).with(|desc| {
+                    desc.transfer = ColorTransfer::Srgb;
+                    desc.alpha = AlphaMode::Premultiplied;
+                })
+            )
+            .unwrap()
+    );
     renderer
         .prepare(&mut newer, &queue, &list, TARGET, SURFACE)
         .unwrap();
@@ -3556,6 +3837,293 @@ fn texture_mode_changes_keep_previous_and_new_prepared_descriptors_coherent() {
     let [red, green, blue, alpha] = at(&new, 8, 8);
     assert!(green.abs_diff(28) <= 1);
     assert_eq!((red, blue, alpha), (0, 0, 128));
+}
+
+#[test]
+fn rejected_external_texture_replacements_preserve_pixels_sampler_and_lease() {
+    use std::sync::Mutex;
+    use wgpu::TextureUsages as Usage;
+
+    let (adapter, device, queue) = headless_gpu();
+    let uncaptured = Arc::new(Mutex::new(Vec::new()));
+    let errors = Arc::clone(&uncaptured);
+    device.on_uncaptured_error(Arc::new(move |error| errors.lock().unwrap().push(error)));
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let id = TextureId(1);
+    let original = texture(
+        &device,
+        2,
+        1,
+        FORMAT,
+        Usage::COPY_DST | Usage::TEXTURE_BINDING,
+    );
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    put(&queue, &original, &[red, blue].concat());
+    let owner = Arc::new(());
+    let lease = Arc::downgrade(&owner);
+    renderer
+        .register_external_texture(
+            id,
+            texture_desc(&original)
+                .with(|desc| desc.sampler = fret_wgpu::TextureSamplerDesc::default())
+                .with_owner(owner),
+        )
+        .unwrap();
+    let mut list = DrawList::new();
+    list.push(external(
+        id.0,
+        Rect::new(0.0, 0.0, 64.0, 16.0),
+        Color::WHITE,
+    ));
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+
+    let array = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: Usage::TEXTURE_BINDING | Usage::RENDER_ATTACHMENT,
+        view_formats: &[FORMAT.add_srgb_suffix()],
+    });
+    let view = |descriptor, transfer| {
+        ExternalTextureDesc::from_texture_view(
+            &array,
+            &wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                array_layer_count: Some(1),
+                ..descriptor
+            },
+            transfer,
+            AlphaMode::Straight,
+            fret_wgpu::TextureSamplerDesc::LINEAR,
+        )
+    };
+    let render_only = view(
+        wgpu::TextureViewDescriptor {
+            usage: Some(Usage::RENDER_ATTACHMENT),
+            ..Default::default()
+        },
+        ColorTransfer::Linear,
+    );
+    let srgb_view = view(
+        wgpu::TextureViewDescriptor {
+            format: Some(FORMAT.add_srgb_suffix()),
+            ..Default::default()
+        },
+        ColorTransfer::Linear,
+    );
+    let invalid_mip = view(
+        wgpu::TextureViewDescriptor {
+            base_mip_level: 1,
+            mip_level_count: Some(1),
+            ..Default::default()
+        },
+        ColorTransfer::Linear,
+    );
+    let unpermitted_format = ExternalTextureDesc::from_texture_view(
+        &original,
+        &wgpu::TextureViewDescriptor {
+            format: Some(FORMAT.add_srgb_suffix()),
+            ..Default::default()
+        },
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        fret_wgpu::TextureSamplerDesc::LINEAR,
+    );
+    assert!(uncaptured.lock().unwrap().is_empty());
+    let missing_usage = texture(&device, 1, 1, FORMAT, Usage::RENDER_ATTACHMENT);
+    let multisample = sampled_texture(&device, 1, 1, FORMAT, Usage::RENDER_ATTACHMENT, 4);
+    let integer = texture(
+        &device,
+        1,
+        1,
+        wgpu::TextureFormat::Rgba8Uint,
+        Usage::TEXTURE_BINDING,
+    );
+    let destroyed = texture(&device, 1, 1, FORMAT, Usage::TEXTURE_BINDING);
+    let destroyed_view = ExternalTextureDesc::new(
+        destroyed.create_view(&Default::default()),
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        fret_wgpu::TextureSamplerDesc::LINEAR,
+    );
+    destroyed.destroy();
+
+    let attempted_owner = Arc::new(());
+    let attempted_lease = Arc::downgrade(&attempted_owner);
+    assert!(matches!(
+        renderer.register_external_texture(id, texture_desc(&array).with_owner(attempted_owner)),
+        Err(RenderError::ExternalTextureBinding { id: rejected, .. }) if rejected == id
+    ));
+    assert!(attempted_lease.upgrade().is_none());
+    for desc in [
+        render_only,
+        texture_desc(&integer),
+        destroyed_view,
+        invalid_mip,
+        unpermitted_format,
+    ] {
+        assert!(matches!(
+            renderer.update_external_texture(id, desc),
+            Err(RenderError::ExternalTextureBinding { id: rejected, .. }) if rejected == id
+        ));
+    }
+    for desc in [
+        texture_desc(&missing_usage),
+        texture_desc(&multisample),
+        srgb_view
+            .clone()
+            .with(|desc| desc.transfer = ColorTransfer::Srgb),
+    ] {
+        assert!(matches!(
+            renderer.update_external_texture(id, desc),
+            Err(RenderError::InvalidExternalTexture { id: rejected, .. }) if rejected == id
+        ));
+    }
+    assert_eq!(renderer.external_texture_count(), 1);
+    assert!(lease.upgrade().is_some());
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 31, 8), red);
+    assert_eq!(at(&pixels, 32, 8), blue);
+    assert!(lease.upgrade().is_some());
+    assert!(renderer.update_external_texture(id, srgb_view).unwrap());
+    assert!(lease.upgrade().is_none());
+    assert!(uncaptured.lock().unwrap().is_empty(), "{uncaptured:?}");
+}
+
+#[test]
+fn external_texture_registration_rejects_views_from_another_device() {
+    let instance = wgpu::Instance::default();
+    let request_adapter =
+        || pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let adapter = request_adapter();
+    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let foreign_adapter = request_adapter();
+    let (foreign_device, _foreign_queue) =
+        pollster::block_on(foreign_adapter.request_device(&Default::default())).unwrap();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let foreign = texture(
+        &foreign_device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let id = TextureId(1);
+    assert!(matches!(
+        renderer.register_external_texture(id, texture_desc(&foreign)),
+        Err(RenderError::ExternalTextureBinding { id: rejected, .. }) if rejected == id
+    ));
+    assert_eq!(renderer.external_texture_count(), 0);
+}
+
+#[cfg(feature = "vello")]
+#[test]
+fn texture_transaction_rolls_back_all_candidates_after_a_staging_error() {
+    use wgpu::TextureUsages as Usage;
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for (id, x, color) in [(1, 0.0, [255, 0, 0, 255]), (2, 24.0, [0, 0, 255, 255])] {
+        let image = texture(
+            &device,
+            1,
+            1,
+            FORMAT,
+            Usage::TEXTURE_BINDING | Usage::COPY_DST,
+        );
+        put(&queue, &image, &color);
+        renderer
+            .register_external_texture(TextureId(id), texture_desc(&image))
+            .unwrap();
+        list.push(external(id, Rect::new(x, 0.0, 16.0, 16.0), Color::WHITE));
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+
+    let candidate = texture(&device, 1, 1, FORMAT, Usage::TEXTURE_BINDING);
+    let invalid = ExternalTextureDesc::from_texture_view(
+        &candidate,
+        &wgpu::TextureViewDescriptor {
+            base_mip_level: 1,
+            mip_level_count: Some(1),
+            ..Default::default()
+        },
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        fret_wgpu::TextureSamplerDesc::LINEAR,
+    );
+    let owner = Arc::new(());
+    let lease = Arc::downgrade(&owner);
+    let unrelated_submission = queue.submit([]);
+    let mut transaction = renderer.texture_transaction();
+    transaction
+        .stage(
+            TextureId(1),
+            Some(texture_desc(&candidate).with_owner(owner)),
+        )
+        .unwrap();
+    transaction.stage(TextureId(2), None).unwrap();
+    transaction
+        .stage(TextureId(3), Some(texture_desc(&candidate)))
+        .unwrap();
+    assert!(matches!(
+        transaction.stage(TextureId(1), Some(invalid)),
+        Err(RenderError::ExternalTextureBinding {
+            id: TextureId(1),
+            ..
+        })
+    ));
+    assert!(lease.upgrade().is_none());
+    assert_eq!(transaction.external_texture_count(), 2);
+    assert!(matches!(
+        transaction.stage(TextureId(3), None),
+        Err(RenderError::TextureTransactionAborted)
+    ));
+    assert!(matches!(
+        transaction.submitted(&unrelated_submission),
+        Err(RenderError::TextureTransactionAborted)
+    ));
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 32, 8), [0, 0, 255, 255]);
 }
 
 #[test]
@@ -3917,7 +4485,9 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     );
     put(&queue, &image, &[255, 255, 255, 255]);
     for id in [1, 2] {
-        renderer.register_external_texture(TextureId(id), texture_desc(&image));
+        renderer
+            .register_external_texture(TextureId(id), texture_desc(&image))
+            .unwrap();
     }
     assert_eq!(renderer.material_id("@test/breaks"), None);
     let material =

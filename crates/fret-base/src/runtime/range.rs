@@ -27,6 +27,7 @@ use crate::{
     controls::{Behavior, drag_number::scalar},
     projector::Projection,
     registry::{HANDLE, project, schema_parts, value_ports},
+    write::Draft,
 };
 
 const TRACK: PartId = PartId("track");
@@ -1669,7 +1670,7 @@ impl BaseRuntime {
         let value = control
             .draft
             .as_ref()
-            .filter(|draft| draft.phase != crate::DraftPhase::AwaitingReceipt)
+            .and_then(Draft::preview)
             .map_or(&control.accepted, |draft| &draft.value);
         range.sync(tree, control.root, &control.parts, value);
         if range
@@ -1988,12 +1989,16 @@ impl BaseRuntime {
         };
         let viewport_scroll = control.part(VIEWPORT).is_some();
         if next != drag.target {
-            let eligible = input.tree.can_interact_for_seat(
-                input.surface,
-                SeatId::PRIMARY,
-                next,
-                Interaction::Edit,
-            );
+            let eligible = control
+                .draft
+                .as_ref()
+                .is_none_or(|draft| draft.matches_nodes(input.tree, control.root))
+                && input.tree.can_interact_for_seat(
+                    input.surface,
+                    SeatId::PRIMARY,
+                    next,
+                    Interaction::Edit,
+                );
             if !eligible || captured && !input.tree.transfer_pointer_capture(drag.pointer, next) {
                 return;
             }
@@ -2002,6 +2007,7 @@ impl BaseRuntime {
                 .set_focus_for_seat(input.surface, SeatId::PRIMARY, next);
             if let Some(draft) = self.controls[id].draft.as_mut() {
                 draft.target = next;
+                draft.target_identity = input.tree.semantics_id(next);
             }
             drag.target = next;
         }

@@ -102,6 +102,15 @@ struct LinkScope {
 }
 
 impl LinkScope {
+    fn prune(&mut self, members: &SparseSecondaryMap<NodeId, usize>) -> bool {
+        self.sources.retain(|&id| members.contains_key(id));
+        self.targets.retain(|_, ids| {
+            ids.retain(|id| members.contains_key(*id));
+            !ids.is_empty()
+        });
+        !self.sources.is_empty() || !self.targets.is_empty()
+    }
+
     fn queue(&self, changes: &mut MountChanges) {
         for &id in &self.sources {
             if changes
@@ -128,6 +137,11 @@ pub(super) struct LinkIndex {
 }
 
 impl LinkIndex {
+    pub(super) fn begin_rebuild(&mut self) {
+        self.scopes.clear();
+        self.members.clear();
+    }
+
     pub(super) fn register(
         &mut self,
         scope: usize,
@@ -149,7 +163,7 @@ impl LinkIndex {
     }
 
     pub(super) fn finish(&mut self, tree: &UiTree, changes: &mut MountChanges) {
-        self.removals = Some(tree.removal_cursor());
+        self.removals.get_or_insert_with(|| tree.removal_cursor());
         for scope in self.scopes.values() {
             scope.queue(changes);
         }
@@ -164,14 +178,21 @@ impl LinkIndex {
                 let affected: FxHashSet<_> =
                     removed.filter_map(|id| self.members.remove(id)).collect();
                 for scope in affected {
-                    self.scopes[&scope].queue(changes);
+                    let links = self.scopes.get_mut(&scope).expect("registered link scope");
+                    if links.prune(&self.members) {
+                        links.queue(changes);
+                    } else {
+                        self.scopes.remove(&scope);
+                    }
                 }
             }
             Err(_) => {
                 self.members.retain(|id, _| tree.kind(id).is_some());
-                for scope in self.scopes.values() {
+                self.scopes.retain(|_, scope| {
+                    let live = scope.prune(&self.members);
                     scope.queue(changes);
-                }
+                    live
+                });
             }
         }
     }
@@ -414,4 +435,71 @@ fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {
     }
     *slot = value;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::{NodeKind, NodeStyle, RemovalLagged};
+
+    #[test]
+    fn link_scope_removals_prune_readers_and_targets_in_both_paths() {
+        for overflow in [false, true] {
+            let mut tree = UiTree::new();
+            let [old_source, source, old_target, target, retired_scope] =
+                [(); 5].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+            let name = SmolStr::new_static("label");
+            let retired_name = SmolStr::new_static("obsolete");
+            let mut links = LinkIndex::default();
+            links.register(0, old_source, Some(&retired_name), true);
+            links.register(0, source, None, true);
+            links.register(0, old_target, Some(&name), false);
+            links.register(0, target, Some(&name), false);
+            links.register(1, retired_scope, None, true);
+            let mut changes = MountChanges::default();
+            links.finish(&tree, &mut changes);
+            let mut probe = tree.removal_cursor();
+            assert_eq!(links.resolve(&tree, source, Some(&"#label".into())), None);
+            assert!(tree.remove_subtree(old_source));
+            assert!(tree.remove_subtree(old_target));
+            assert!(tree.remove_subtree(retired_scope));
+            if overflow {
+                for _ in 0..4_100 {
+                    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+                    assert!(tree.remove_subtree(node));
+                }
+                assert!(matches!(
+                    tree.drain_removals(&mut probe),
+                    Err(RemovalLagged)
+                ));
+            }
+            links.queue_removals(&tree, &mut changes);
+            assert_eq!(links.members.len(), 2);
+            assert_eq!(links.scopes.len(), 1);
+            assert_eq!(links.scopes[&0].sources, [source]);
+            assert_eq!(links.scopes[&0].targets.len(), 1);
+            assert_eq!(links.scopes[&0].targets[&name].as_slice(), [target]);
+            assert_eq!(
+                links.resolve(&tree, source, Some(&"#label".into())),
+                Some(target)
+            );
+        }
+    }
+
+    #[test]
+    fn finishing_a_rebuild_keeps_the_unread_cursor() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut links = LinkIndex::default();
+        let mut changes = MountChanges::default();
+        links.finish(&tree, &mut changes);
+        assert!(tree.remove_subtree(node));
+        links.begin_rebuild();
+        links.finish(&tree, &mut changes);
+        assert!(
+            tree.drain_removals(links.removals.as_mut().unwrap())
+                .unwrap()
+                .eq([node])
+        );
+    }
 }

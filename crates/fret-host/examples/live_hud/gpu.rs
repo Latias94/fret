@@ -139,7 +139,7 @@ impl Gpu {
         }
         if let Some((id, page, bytes)) = &self.sprite_source {
             let sprite = gpu.prepare_page(page.clone(), bytes.clone())?;
-            gpu.install_page(*id, sprite);
+            gpu.install_page(*id, sprite)?;
         }
         Ok(gpu)
     }
@@ -303,10 +303,11 @@ impl Gpu {
         })
     }
 
-    pub fn install_page(&mut self, id: NonZeroU32, page: PreparedPage) {
+    pub fn install_page(&mut self, id: NonZeroU32, page: PreparedPage) -> Result<()> {
         self.renderer
-            .register_external_texture(TextureId(id.get()), page.texture);
+            .register_external_texture(TextureId(id.get()), page.texture)?;
         self.sprite_source = Some((id, page.page, page.bytes));
+        Ok(())
     }
 
     pub fn draw(

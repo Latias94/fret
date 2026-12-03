@@ -830,6 +830,124 @@ fn logical_keyboard_navigation_and_ime_rename_keep_the_editors_slot() {
 }
 
 #[test]
+fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
+    let mut scene = Scene::new();
+    scene.set_rows((0..16).map(|index| TreeRow::new(row_key(index), format!("Species {index}"))));
+    scene.install_skin(5, None);
+    let first = scene.view().row_node(&row_key(0)).unwrap();
+    let key = row_key(15);
+    assert!(scene.view().row_node(&key).is_none());
+
+    assert!(scene.runtime.focus_tree_item(
+        &mut scene.tree,
+        scene.mount.root(),
+        scene.id,
+        &key,
+        SeatId::PRIMARY,
+    ));
+    assert_eq!(scene.tree.focused(), Some(scene.root));
+    assert!(scene.tree.scroll_offset(scene.viewport)[1] > 0.0);
+    assert!(scene.view().row_node(&key).is_none());
+    assert_eq!(
+        scene
+            .tree
+            .semantic_node(scene.root)
+            .unwrap()
+            .active_descendant,
+        Some(first)
+    );
+
+    scene.refresh();
+    scene.layout();
+    let row = scene.view().row_node(&key).unwrap();
+    assert_eq!(scene.tree.focused(), Some(scene.root));
+    assert_eq!(
+        scene
+            .tree
+            .semantic_node(scene.root)
+            .unwrap()
+            .active_descendant,
+        Some(row)
+    );
+    assert!(scene.key(KeyCode::Function(2)).consumed);
+    let editor = scene.tree.focused().unwrap();
+    assert_eq!(scene.view().row_key(editor), Some(&key));
+    assert!(scene.tree.is_text_editing(editor));
+    assert_eq!(
+        scene
+            .tree
+            .semantic_node(scene.root)
+            .unwrap()
+            .active_descendant,
+        Some(row)
+    );
+}
+
+#[test]
+fn ineligible_offscreen_tree_requests_do_not_activate_a_later_binding() {
+    for change in ["delete", "filter", "disable", "surface"] {
+        let mut scene = Scene::new();
+        let key = row_key(15);
+        let rows = || {
+            (0..16).map(|index| {
+                TreeRow::new(
+                    row_key(index),
+                    if index == 15 { "Requested" } else { "Moss" },
+                )
+            })
+        };
+        scene.set_rows(rows());
+        scene.install_skin(4, None);
+        let surface = scene.mount.root();
+        assert!(scene.runtime.focus_tree_item(
+            &mut scene.tree,
+            surface,
+            scene.id,
+            &key,
+            SeatId::PRIMARY,
+        ));
+        match change {
+            "delete" => scene.set_rows(rows().take(15)),
+            "filter" => scene
+                .runtime
+                .set_tree_view_filter(&mut scene.tree, &mut scene.store, scene.id, "moss")
+                .unwrap(),
+            "disable" => scene.set_rows(rows().map(|mut row| {
+                row.disabled = row.key == key;
+                row
+            })),
+            "surface" => {
+                let next = scene.tree.spawn(NodeKind::Box, NodeStyle::default());
+                scene.tree.append_child(next, surface).unwrap();
+                assert!(scene.tree.set_focus_in(next, scene.root));
+                scene.refresh();
+            }
+            _ => unreachable!(),
+        }
+        if change == "filter" {
+            scene
+                .runtime
+                .set_tree_view_filter(&mut scene.tree, &mut scene.store, scene.id, "")
+                .unwrap();
+        }
+        scene.set_rows(rows());
+        scene.layout();
+        scene.scroll_row(12);
+        let row = scene.view().row_node(&key).unwrap();
+        assert_eq!(scene.tree.focused(), Some(scene.root), "{change}");
+        assert_ne!(
+            scene
+                .tree
+                .semantic_node(scene.root)
+                .unwrap()
+                .active_descendant,
+            Some(row),
+            "{change}"
+        );
+    }
+}
+
+#[test]
 fn wheel_refreshes_the_virtual_window_while_the_rename_editor_stays_pinned() {
     let mut scene = Scene::new();
     scene.set_rows((0..24).map(|index| TreeRow::new(row_key(index), format!("Species {index}"))));
@@ -869,6 +987,25 @@ fn wheel_refreshes_the_virtual_window_while_the_rename_editor_stays_pinned() {
     assert_eq!(scene.view().row_node(&key), Some(row));
     assert_eq!(scene.tree.focused(), Some(editor));
     assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "Cedar");
+
+    assert!(
+        scene
+            .dispatch(InputEvent::ImePreedit {
+                text: "林".into(),
+                selection_utf16: None,
+            })
+            .consumed
+    );
+    scene.set_rows((0..24).map(|index| {
+        let mut row = TreeRow::new(row_key(index), format!("Species {index}"));
+        row.disabled = index == 0;
+        row
+    }));
+    assert!(!scene.view().accepts_slot_token(token));
+    assert_eq!(scene.tree.focused(), Some(scene.root));
+    assert!(scene.tree.marked_range_utf16(editor).is_none());
+    assert!(!scene.tree.is_text_editing(editor));
+    assert!(scene.tree.pending_actions().is_empty());
 }
 
 #[test]
@@ -950,6 +1087,53 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
                     && fields["sources"].as_list().is_some_and(|keys| keys == [UiValue::from("moving")])
                     && fields["zone"].as_str() == Some("inside"))
     )));
+
+    assert!(
+        scene
+            .runtime
+            .set_tree_row_expanded(&mut scene.tree, &mut scene.store, scene.id, "target", false,)
+            .unwrap()
+    );
+    scene.layout();
+    let token = scene.view().slot_token(&"target".into()).unwrap();
+    let _ = scene.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        point: start,
+        button: PointerButton::Primary,
+    });
+    let _ = scene.dispatch(event(inside));
+    assert_eq!(scene.tree.drag_over(), Some((target, DropZone::Inside)));
+    scene.runtime.advance(
+        &mut scene.tree,
+        &mut scene.store,
+        3,
+        Duration::from_millis(499),
+    );
+    let moving = scene.view().row("moving").unwrap().clone();
+    scene.set_rows([
+        moving,
+        child("nested", "Nested", "moving"),
+        TreeRow::new("replacement", "Replacement"),
+        child("replacement-child", "Hidden", "replacement"),
+    ]);
+    assert_eq!(scene.view().row_node("replacement"), Some(target));
+    assert!(!scene.view().accepts_slot_token(token));
+    scene.runtime.advance(
+        &mut scene.tree,
+        &mut scene.store,
+        4,
+        Duration::from_millis(1),
+    );
+    assert!(scene.view().row_info("replacement-child").is_none());
+    let _ = scene.dispatch(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        point: inside,
+        button: PointerButton::Primary,
+    });
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(
+        matches!(actions.as_slice(), [UiAction::DragCancel { source: node, .. }] if *node == source)
+    );
 }
 
 #[test]

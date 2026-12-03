@@ -142,7 +142,12 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     /// Resolves one of the row fields supplied at construction.
     pub fn row_path(&self, key: &K, name: &str) -> Option<PathId> {
         let field = self.fields.iter().position(|field| field == name)?;
-        Some(self.slots[*self.live.get(key)?].fields[field])
+        Some(self.row_field_paths(key)?[field])
+    }
+
+    /// Returns a live row's field paths in the order passed to [`Self::new`].
+    pub fn row_field_paths(&self, key: &K) -> Option<&[PathId]> {
+        Some(&self.slots[*self.live.get(key)?].fields)
     }
 
     pub fn slot_token(&self, key: &K) -> Option<SlotToken> {
@@ -382,7 +387,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             if let Some(key) = slot.current_key.take() {
                 self.live.remove(&key);
             }
-            slot.mount.record_pool_reset(store);
+            slot.mount.record_session_reset(store);
         }
 
         for ((key, values), &(index, rebind)) in window.into_iter().zip(&assignments) {
@@ -554,7 +559,11 @@ impl<K> Slot<K> {
                 .zip(values)
                 .rev()
                 .find_map(|(field, value)| (field == path).then_some(value));
-            let _ = store.set(*path, value.unwrap_or(default).clone());
+            if let Some(value) = value {
+                let _ = store.set(*path, value.clone());
+            } else {
+                store.restore_pooled_default(*path, default.clone());
+            }
         }
     }
 }

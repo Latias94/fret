@@ -700,6 +700,34 @@ fn local_scroll_keeps_both_attached_and_detached_drag_sources_alive() {
 }
 
 #[test]
+fn recycled_slot_revokes_a_detached_drag_even_when_its_key_returns() {
+    let mut grid = responsive(&["drag"]);
+    let (mut tree, root) = surface(&mut grid);
+    let source = node(&grid, "drag");
+    start_drag(&mut tree, root, [5.0, 5.0]);
+    let session = tree.take_drag_session().unwrap();
+    assert_eq!(grid.drag_item(&session), Some(&item("drag")));
+
+    for key in ["replacement", "drag"] {
+        grid.set_sections(vec![GridSection {
+            items: vec![item(key)],
+            ..Default::default()
+        }])
+        .unwrap();
+        layout(&mut grid, &mut tree, root);
+        assert_eq!(node(&grid, key), source);
+        assert!(!session.is_live());
+        assert!(grid.drag_item(&session).is_none());
+    }
+    assert!(tree.resume_drag_session(root, session, [5.0, 5.0]).is_err());
+    tree.flush_drag_events();
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::DragCancel { source: node, .. }] if *node == source
+    ));
+}
+
+#[test]
 fn accepted_drop_resolves_its_source_after_the_slot_has_recycled() {
     let mut grid = responsive(&["drag", "2", "3", "4", "5", "6", "7", "8", "9", "drop"]);
     grid.set_options(GridOptions {

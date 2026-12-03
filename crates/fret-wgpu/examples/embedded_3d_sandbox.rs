@@ -888,7 +888,7 @@ fn surface_extent(device: &wgpu::Device, size: [u32; 2]) -> [u32; 2] {
 }
 
 impl Sandbox {
-    fn new(
+    async fn new(
         adapter: &wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -905,8 +905,12 @@ impl Sandbox {
         )
         .create_view(&Default::default());
         let mut renderer = WgpuUiRenderer::new(&device, adapter)?;
-        renderer.register_external_texture(VIEWPORT, sampled(scene_view.clone()));
-        renderer.register_external_texture(HUD_ATLAS, hud_atlas(&device, &queue));
+        renderer
+            .register_external_texture_async(VIEWPORT, sampled(scene_view.clone()))
+            .await?;
+        renderer
+            .register_external_texture_async(HUD_ATLAS, hud_atlas(&device, &queue))
+            .await?;
         let target = PassTargetKey::new(format);
         let materials = hud_materials(&device, &mut renderer, target, &assets);
         let mut hud = Hud::new(&renderer, assets, materials)?;
@@ -1551,7 +1555,7 @@ mod native {
                 config.usage |= wgpu::TextureUsages::COPY_SRC;
             }
             surface.configure(&device, &config);
-            let sandbox = Sandbox::new(
+            let sandbox = pollster::block_on(Sandbox::new(
                 &adapter,
                 device,
                 queue,
@@ -1559,7 +1563,7 @@ mod native {
                 [width, height],
                 window.scale_factor() as f32,
                 self.assets.take().expect("sandbox assets"),
-            )
+            ))
             .expect("initialize sandbox HUD");
             window.request_redraw();
             self.state = Some(Windowed {
@@ -2085,8 +2089,10 @@ mod native {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let view = target.create_view(&Default::default());
-        let mut sandbox = Sandbox::new(&adapter, device, queue, format, size, 1.0, assets)
-            .expect("initialize sandbox HUD");
+        let mut sandbox = pollster::block_on(Sandbox::new(
+            &adapter, device, queue, format, size, 1.0, assets,
+        ))
+        .expect("initialize sandbox HUD");
         let [hud, world] = sandbox.draw(&view, 0.0);
         assert_eq!(hud.external_textures, 1);
         assert_eq!(hud.sprite_instances, 2);
@@ -2468,6 +2474,7 @@ mod browser {
                     hebrew,
                 },
             )
+            .await
             .map_err(js_error)?;
             if readback {
                 sandbox.pointer_probe = Some(PointerProbe::default());

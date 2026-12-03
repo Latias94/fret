@@ -75,6 +75,9 @@ impl UiTree {
             self.invalidate_recycled_drag_preview(node);
             pending.extend_from_slice(self.children(node));
         }
+        if let Some(parent) = self.route_parent(root) {
+            self.mark_semantics(parent);
+        }
         self.retire_detached_layers(Some(root));
     }
 }

@@ -107,6 +107,7 @@ impl HostedSurface {
         let mut mounts: Vec<_> = app.frame_mounts(surface).collect();
         let actions: Vec<_> = self.tree.drain_actions().collect();
         let mut result = Ok(());
+        let mut resets = Vec::new();
         for action in actions {
             if let Some(tap) = self.inspector.tools.event_tap() {
                 tap.record_action(&self.store, &action);
@@ -119,11 +120,28 @@ impl HostedSurface {
             ) {
                 Ok(DevToolsAction::Forward) => self.tree.emit_action(action),
                 Ok(DevToolsAction::Closed) => self.inspector.clear(),
-                Ok(_) => {}
+                Ok(DevToolsAction::HardResetState { mount }) => resets.push(mount),
+                Ok(DevToolsAction::Handled) => {}
                 Err(error) => {
                     result = result.and(Err(error));
                 }
             }
+        }
+        // Reset sees the restored action queue and can discard superseded writes.
+        for root in resets {
+            let Some(mount) = mounts
+                .iter_mut()
+                .find(|mount| mount.root() == root && mount.tree_id() == origin.tree)
+            else {
+                result = result.and(Err(DevToolsError::MissingSubjectMount));
+                continue;
+            };
+            result = result.and(self.inspector.tools.hard_reset_state(
+                &mut self.tree,
+                &mut self.store,
+                &mut self.controls,
+                mount,
+            ));
         }
         self.tree.request_anim_frame(self.root);
         result
@@ -272,5 +290,205 @@ impl HostInspector {
             self.marks = marks;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fret_base::{CONTROL_TAGS, UiSurfaceRuntime};
+    use fret_core::{
+        ChangeSource, EditMode, EditPhase, EventKind, PointerButton, PointerId, SeatId, UiAction,
+        input::PointerPhase, layout::ViewportMetrics, text::TextLayoutCache,
+    };
+    use fret_data::{
+        BlueprintError, UiValue,
+        frame::SurfaceFrameInput,
+        parse_blueprint,
+        patch::{MountOptions, MountedBlueprint},
+    };
+
+    use super::super::{ClipboardService, driver::drain_actions, input::surface_input};
+    use super::*;
+    use crate::dock::HostWindowId;
+
+    struct App {
+        mount: MountedBlueprint,
+        resets: Vec<NodeId>,
+        actions: Vec<UiAction>,
+    }
+
+    impl HostApp for App {
+        fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+            std::iter::once(&mut self.mount)
+        }
+
+        fn flush_surface_mounts(
+            &mut self,
+            _: SurfaceId,
+            runtime: &mut UiSurfaceRuntime<'_>,
+        ) -> Result<(), BlueprintError> {
+            runtime.flush_with_mount_deltas(std::iter::once(&mut self.mount), |_, _, _, delta| {
+                self.resets.extend_from_slice(&delta.sessions_reset);
+            })
+        }
+
+        fn unhandled_action(&mut self, _: SurfaceId, action: UiAction) {
+            self.actions.push(action);
+        }
+
+        fn on_error(&mut self, _: HostWindowId, error: &str) {
+            panic!("{error}");
+        }
+    }
+
+    #[test]
+    fn hard_reset_cancels_base_capture_and_discards_queued_writes() {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let path = store.path("amount");
+        assert!(store.set(path, 20.0.into()));
+        let mount = parse_blueprint(
+            r#"
+            extern amount f64
+            template Scrubber {
+                box width=120 height=32 {
+                    drag_number id=number bind:value="{amount}" min=0 max=100 width=120 height=32 {
+                        box id=handle part=handle width=60 height=32
+                        text_input part=input width=60 height=32
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Scrubber",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = mount.root();
+        let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+        ui.controls
+            .attach(&mut ui.tree, &mut ui.store, &mount)
+            .unwrap();
+        let mut app = App {
+            mount,
+            resets: Vec::new(),
+            actions: Vec::new(),
+        };
+        let mut text = TextLayoutCache::new();
+        let input = SurfaceFrameInput::new(root, ViewportMetrics::new([640.0, 480.0]), 1.0, 0.0);
+        ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
+            .unwrap();
+
+        let number = ui.tree.find_by_key(root, "number").unwrap();
+        let control = ui.controls.control(number).unwrap();
+        let handle = ui.tree.find_by_key(root, "handle").unwrap();
+        assert_eq!(ui.controls.part_owner(handle).unwrap().control, control);
+        let bounds = ui.tree.bounds(handle).unwrap();
+        let point = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        assert_eq!(ui.tree.hit_test(root, point), Some(handle));
+        let pointer = PointerId::Mouse;
+        let press = PointerPhase::Down(PointerButton::Primary).at(pointer, point);
+        let mut response = surface_input(&mut ui, &press, |_| None);
+        let capture = ui.tree.pointer_capture(pointer).expect("scrubber capture");
+        assert_eq!(capture.target, handle);
+        let mut clipboard = ClipboardService::default();
+        let ids = (HostWindowId::PRIMARY, SurfaceId::ROOT);
+        let _ = drain_actions(
+            &mut app,
+            &mut clipboard,
+            ids,
+            &mut ui,
+            Some(&press),
+            &mut response,
+            &mut text,
+        );
+        let [
+            UiAction::SetPath {
+                phase: EditPhase::Begin,
+                tx,
+                source,
+                ..
+            },
+        ] = app.actions.as_slice()
+        else {
+            panic!("expected one Base edit, got {:?}", app.actions);
+        };
+        let tx = *tx;
+        assert_eq!(*source, number);
+        app.actions.clear();
+
+        ui.inspector
+            .open(&mut ui.tree, &mut ui.store, root)
+            .unwrap();
+        ui.inspector
+            .tools
+            .select(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut [&mut app.mount],
+                Some(number),
+            )
+            .unwrap();
+        ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
+            .unwrap();
+        let reset = ui
+            .tree
+            .find_by_key(ui.inspector.tools.root().unwrap(), "reset-state")
+            .unwrap();
+        assert_eq!(
+            ui.controls.state(control).unwrap().edit_key().unwrap().tx,
+            tx.0
+        );
+        assert_eq!(ui.tree.pointer_capture(pointer), Some(capture));
+
+        let revision = ui.store.value_revision();
+        assert!(
+            ui.tree
+                .trigger(reset, &EventKind::Click, ChangeSource::Mouse)
+        );
+        ui.tree.emit_action(UiAction::SetPath {
+            source: number,
+            path,
+            mode: EditMode::RelativeDelta(8.0),
+            phase: EditPhase::Live,
+            source_kind: ChangeSource::Mouse,
+            seat: SeatId::PRIMARY,
+            surface: ui.surface_origin(),
+            tx,
+            channel: None,
+        });
+        let _ = drain_actions(
+            &mut app,
+            &mut clipboard,
+            ids,
+            &mut ui,
+            None,
+            &mut response,
+            &mut text,
+        );
+        assert!(matches!(app.actions.as_slice(), [UiAction::SetPath {
+            source, path: target, phase: EditPhase::Cancel, tx: cancelled, ..
+        }] if (*source, *target, *cancelled) == (number, path, tx)));
+        assert_eq!(response.pointer_lock, Some(false));
+        assert!(ui.tree.pointer_capture(pointer).is_none());
+        assert!(ui.controls.state(control).unwrap().edit_key().is_none());
+        assert_eq!(ui.store.get(path).and_then(UiValue::as_f64), Some(20.0));
+        assert_eq!(ui.store.value_revision(), revision);
+
+        ui.step_with_app(SurfaceId::ROOT, input, &mut text, &mut app)
+            .unwrap();
+        assert!(app.resets.contains(&number));
     }
 }

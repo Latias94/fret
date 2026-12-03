@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use fret_base::BaseRuntime;
 use fret_canvas::Painter2D;
 use fret_core::{
     ChangeSource, CueId, CueTrigger, EditMode, EditPhase, EventKind, HapticKind, InputEvent,
@@ -20,7 +21,7 @@ use fret_data::{
     ColorScheme, DataStore, PathPrivacy, SurfaceEnvironment, UiValue,
     expr::CompiledExpr,
     parse_blueprint,
-    patch::{MountedBlueprint, mount_blueprint},
+    patch::{EnvironmentScope, MountOptions, MountedBlueprint, mount_blueprint},
     store::InspectedValue,
 };
 use fret_devtools::{
@@ -263,6 +264,155 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     );
     assert_eq!(scene.tools.selected(), Some(scene.leaf));
     assert!(scene.close());
+}
+
+#[test]
+fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let root = tree.spawn(NodeKind::Box, Default::default());
+    let host = store.path("document_id");
+    assert!(store.set(host, 48_i64.into()));
+    let module = parse_blueprint(
+        r#"
+        extern document_id i64
+        state page 1
+        template Document {
+            state note "default"
+            text_input id=note bind:value="{note}" commit=blur width=120 height=24
+        }
+        "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut mount = || {
+        let mount = module
+            .mount(
+                &mut tree,
+                &mut store,
+                "Document",
+                MountOptions {
+                    track_changes: true,
+                    environment: EnvironmentScope::Shared(root),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tree.append_child(root, mount.root()).unwrap();
+        let _ = mount.take_delta(&mut store);
+        mount
+    };
+    let (mut target, mut sibling) = (mount(), mount());
+    for (mount, page, note) in [(&target, 3_i64, "target"), (&sibling, 4_i64, "sibling")] {
+        let path = store.find_path(&mount.namespace().qualify("page")).unwrap();
+        assert!(store.set(path, page.into()));
+        assert!(mount.set_local(&mut store, mount.root_instance(), "note", note.into()));
+    }
+    target.flush(&mut tree, &mut store).unwrap();
+    sibling.flush(&mut tree, &mut store).unwrap();
+    let _ = target.take_delta(&mut store);
+    let _ = sibling.take_delta(&mut store);
+    let target_page = store
+        .find_path(&target.namespace().qualify("page"))
+        .unwrap();
+    let sibling_page = store
+        .find_path(&sibling.namespace().qualify("page"))
+        .unwrap();
+    let field = tree.find_by_key(target.root(), "note").unwrap();
+
+    let mut tools = DevTools::default();
+    tools
+        .open(&mut tree, &mut store, root, root, &skin(SKIN))
+        .unwrap();
+    let reset = tree
+        .find_by_key(tools.root().unwrap(), "reset-state")
+        .unwrap();
+    tools
+        .sync(&mut tree, &mut store, &mut [&mut target, &mut sibling])
+        .unwrap();
+    assert!(
+        tree.semantic_flags(reset)
+            .contains(SemanticsFlags::DISABLED)
+    );
+    tools
+        .select(
+            &mut tree,
+            &mut store,
+            &mut [&mut target, &mut sibling],
+            Some(field),
+        )
+        .unwrap();
+    tools
+        .sync(&mut tree, &mut store, &mut [&mut target, &mut sibling])
+        .unwrap();
+    assert!(
+        !tree
+            .semantic_flags(reset)
+            .contains(SemanticsFlags::DISABLED)
+    );
+
+    tree.layout(LayoutPass::new(viewport()));
+    tree.set_focus(Some(field));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "草稿".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    assert!(tree.marked_range_utf16(field).is_some());
+    assert!(tree.trigger(reset, &EventKind::Click, ChangeSource::Mouse));
+    let [action] = store.drain_actions(&mut tree).try_into().unwrap();
+    assert_eq!(
+        tools
+            .handle_action(
+                &mut tree,
+                &mut store,
+                &mut [&mut sibling, &mut target],
+                &action
+            )
+            .unwrap(),
+        DevToolsAction::HardResetState {
+            mount: target.root()
+        }
+    );
+    assert!(tree.marked_range_utf16(field).is_some());
+
+    tools
+        .hard_reset_state(
+            &mut tree,
+            &mut store,
+            &mut BaseRuntime::default(),
+            &mut target,
+        )
+        .unwrap();
+    assert!(tree.marked_range_utf16(field).is_none());
+    assert_eq!(tree.text_edit(field).unwrap().draft(), "default");
+    assert_eq!(
+        target
+            .get_local(&store, target.root_instance(), "note")
+            .and_then(UiValue::as_str),
+        Some("default")
+    );
+    assert_eq!(
+        sibling
+            .get_local(&store, sibling.root_instance(), "note")
+            .and_then(UiValue::as_str),
+        Some("sibling")
+    );
+    assert_eq!(store.get(target_page).and_then(UiValue::as_i64), Some(1));
+    assert_eq!(store.get(sibling_page).and_then(UiValue::as_i64), Some(4));
+    assert_eq!(store.get(host).and_then(UiValue::as_i64), Some(48));
+    assert!(
+        target
+            .take_delta(&mut store)
+            .sessions_reset
+            .contains(&field)
+    );
+    assert!(sibling.take_delta(&mut store).sessions_reset.is_empty());
+    assert!(store.drain_actions(&mut tree).is_empty());
 }
 
 #[derive(Default)]

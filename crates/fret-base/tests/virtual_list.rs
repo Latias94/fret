@@ -52,6 +52,7 @@ fn recycling_suspends_input_before_binding_the_next_key() {
     let mut pool = NodePool::default();
     pool.reconcile(&mut tree, [1], |_, _| {});
     let node = pool.get(&1).unwrap();
+    let dwell = pool.slot_token(&1).unwrap();
     let child = tree
         .spawn_child(node, NodeKind::Box, NodeStyle::default())
         .unwrap();
@@ -102,6 +103,23 @@ fn recycling_suspends_input_before_binding_the_next_key() {
         assert_eq!(tree.take_pointer_lock_request(), Some(false));
     });
     assert_eq!(pool.get(&2), Some(node));
+
+    let finish_dwell = |tree: &mut UiTree, key, token| {
+        if let Some(target) = pool.resolve_slot(tree, &key, token) {
+            tree.set_pseudo_state(target, fret_core::PseudoState::OPEN, true);
+        }
+    };
+    finish_dwell(&mut tree, 2, dwell);
+    assert!(
+        !tree
+            .pseudo_state(node)
+            .contains(fret_core::PseudoState::OPEN)
+    );
+    finish_dwell(&mut tree, 2, pool.slot_token(&2).unwrap());
+    assert!(
+        tree.pseudo_state(node)
+            .contains(fret_core::PseudoState::OPEN)
+    );
 }
 
 #[test]
@@ -117,6 +135,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
     let mut pool = NodePool::default();
     pool.reconcile(&mut tree, [1], |_, _| {});
     let slot = pool.get(&1).unwrap();
+    let edit = pool.slot_token(&1).unwrap();
     tree.append_child(root, slot).unwrap();
     let scroller = tree.spawn(
         NodeKind::Box,
@@ -188,6 +207,21 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
         assert_eq!(tree.scroll_offset(scroller), [0.0; 2]);
         assert!(tree.pending_actions().is_empty());
     });
+
+    let finish_edit = |tree: &mut UiTree, token, text| {
+        if let Some(slot) = pool.resolve_slot(tree, &2, token) {
+            let scroller = tree.children(slot)[0];
+            let field = tree.children(scroller)[0];
+            tree.node_mut(field).unwrap().set_text(text).unwrap();
+        }
+    };
+    finish_edit(&mut tree, edit, "late draft");
+    assert_eq!(tree.kind(field), Some(&NodeKind::Text("original".into())));
+    finish_edit(&mut tree, pool.slot_token(&2).unwrap(), "current draft");
+    assert_eq!(
+        tree.kind(field),
+        Some(&NodeKind::Text("current draft".into()))
+    );
 }
 
 #[test]
@@ -406,10 +440,18 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
         fret_core::behaviors::SelectionOp::Replace,
     );
     let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut pool = NodePool::default();
-    pool.reconcile(&mut tree, rows[..2].iter().cloned(), |_, _| {});
+    pool.reconcile(&mut tree, rows[..2].iter().cloned(), |tree, change| {
+        let PoolChange::Bind { node, .. } = change else {
+            unreachable!();
+        };
+        tree.append_child(root, node).unwrap();
+    });
     let focus_row = pool.get(&rows[0]).unwrap();
     let recycled = pool.get(&rows[1]).unwrap();
+    let pinned_token = pool.slot_token(&rows[0]).unwrap();
+    let old_token = pool.slot_token(&rows[1]).unwrap();
     let focused = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
@@ -428,6 +470,14 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
     pool.reconcile(&mut tree, keys, |_, _| {});
     assert_eq!(pool.get(&rows[0]), Some(focus_row));
     assert_eq!(pool.get(&rows[2]), Some(recycled));
+    assert_eq!(
+        pool.resolve_slot(&tree, &rows[0], pinned_token),
+        Some(focus_row)
+    );
+    assert_eq!(pool.resolve_slot(&tree, &rows[1], old_token), None);
+    assert_eq!(pool.resolve_slot(&tree, &rows[2], old_token), None);
+    let incoming_token = pool.slot_token(&rows[2]).unwrap();
+    assert!(incoming_token.generation() > old_token.generation());
     assert_eq!(tree.focused(), Some(focused));
     assert_eq!(
         retained_ids.map(|id| tree.node_for_semantics_id(id)),
@@ -443,12 +493,33 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
         assert_eq!(tree.node_for_semantics_id(incoming_id), None);
     });
     assert_eq!(pool.get(&rows[1]), Some(recycled));
+    let returned_token = pool.slot_token(&rows[1]).unwrap();
+    assert!(returned_token.generation() > incoming_token.generation());
+    let capture_drop = |tree: &mut UiTree, from: usize, source, to: usize, target| {
+        pool.resolve_slot(tree, &rows[from], source)?;
+        let target = pool.resolve_slot(tree, &rows[to], target)?;
+        tree.capture_drop_destination(root, target, fret_core::input::DropZone::Inside)
+    };
+    assert!(capture_drop(&mut tree, 0, pinned_token, 1, old_token).is_none());
+    assert!(capture_drop(&mut tree, 1, old_token, 0, pinned_token).is_none());
+    assert!(
+        capture_drop(&mut tree, 0, pinned_token, 1, returned_token)
+            .unwrap()
+            .is_live()
+    );
     let returned_id = tree.semantics_id(recycled);
     assert_ne!(returned_id, old_id);
     assert_ne!(returned_id, incoming_id);
     assert_eq!(tree.node_for_semantics_id(returned_id), Some(recycled));
     pool.reconcile(&mut tree, [rows[0].clone()], |_, _| {});
     assert_eq!(tree.node_for_semantics_id(returned_id), None);
+    assert_eq!(pool.resolve_slot(&tree, &rows[1], returned_token), None);
+    assert_eq!(
+        pool.resolve_slot(&UiTree::new(), &rows[0], pinned_token),
+        None
+    );
+    assert!(tree.remove_subtree(focus_row));
+    assert_eq!(pool.resolve_slot(&tree, &rows[0], pinned_token), None);
 }
 
 #[test]
