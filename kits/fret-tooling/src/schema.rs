@@ -286,27 +286,9 @@ impl ProjectSchema {
         match node.tag.as_str() {
             "template" => {
                 if let Some(name) = qualified(node) {
-                    let params: Vec<_> = node
-                        .children
-                        .iter()
-                        .filter(|child| child.tag == "param")
-                        .map(|param| {
-                            json!({
-                                "name": param.arg(0).and_then(BlueprintEntry::as_str),
-                                "type": param.prop("type").and_then(BlueprintEntry::as_str),
-                                "default": param.arg(1).or_else(|| param.prop("default"))
-                                    .map(|entry| entry_value(blueprint, entry)),
-                            })
-                        })
-                        .collect();
-                    let mut slots = BTreeSet::new();
-                    collect_slots(&node.children, &mut slots);
                     self.templates.insert(
                         key(&name),
-                        json!({
-                            "name": name, "source_uri": source, "namespace": namespace,
-                            "exported": node.exported, "params": params, "slots": slots,
-                        }),
+                        template_entry(blueprint, node, &name, source, namespace),
                     );
                     for child in &node.children {
                         self.declaration(blueprint, child, theme, Some(&name));
@@ -428,7 +410,13 @@ fn uri(blueprint: &UiBlueprint, span: SourceSpan) -> Option<&str> {
 }
 
 fn property(tag: &str, spec: PropSpec) -> Value {
-    let (kind, values) = match spec.kind {
+    let (kind, values) = property_type(spec.kind);
+    let aliases = property_aliases(tag, spec.name).collect::<Vec<_>>();
+    json!({"name": spec.name, "kind": kind, "enum_values": values, "aliases": aliases, "required": spec.required})
+}
+
+pub(crate) fn property_type(kind: PropType) -> (String, &'static [&'static str]) {
+    match kind {
         PropType::Any => ("any".to_owned(), &[][..]),
         PropType::Bool => ("bool".to_owned(), &[][..]),
         PropType::Text => ("text".to_owned(), &[][..]),
@@ -438,9 +426,35 @@ fn property(tag: &str, spec: PropSpec) -> Value {
         PropType::Asset => ("asset".to_owned(), &[][..]),
         PropType::Value(kind) => (format!("{kind:?}").to_ascii_lowercase(), &[][..]),
         PropType::Enum(values) => ("enum".to_owned(), values),
-    };
-    let aliases = property_aliases(tag, spec.name).collect::<Vec<_>>();
-    json!({"name": spec.name, "kind": kind, "enum_values": values, "aliases": aliases, "required": spec.required})
+    }
+}
+
+pub(crate) fn template_entry(
+    blueprint: &UiBlueprint,
+    node: &BlueprintNode,
+    name: &str,
+    source: Option<&str>,
+    namespace: &str,
+) -> Value {
+    let params: Vec<_> = node
+        .children
+        .iter()
+        .filter(|child| child.tag == "param")
+        .map(|param| {
+            json!({
+                "name": param.arg(0).and_then(BlueprintEntry::as_str),
+                "type": param.prop("type").and_then(BlueprintEntry::as_str),
+                "default": param.arg(1).or_else(|| param.prop("default"))
+                    .map(|entry| entry_value(blueprint, entry)),
+            })
+        })
+        .collect();
+    let mut slots = BTreeSet::new();
+    collect_slots(&node.children, &mut slots);
+    json!({
+        "name": name, "source_uri": source, "namespace": namespace,
+        "exported": node.exported, "params": params, "slots": slots,
+    })
 }
 
 fn collect_slots<'a>(nodes: &'a [BlueprintNode], slots: &mut BTreeSet<&'a str>) {
@@ -486,7 +500,7 @@ fn recipe(blueprint: &UiBlueprint, node: &BlueprintNode) -> Value {
     json!({"property": node.tag.as_str(), "entries": entries, "children": children})
 }
 
-fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Value {
+pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Value {
     let result = match &entry.value {
         PropExpr::Literal(value) => {
             let value = match value {

@@ -116,13 +116,14 @@ def check_kits(archive_dir: Path) -> None:
     path = archive_dir / f"{package['name']}-{package['version']}.crate"
     check_archive(path, expected, check_assets=True)
     print(f"Verified {path.name}")
-    for name in ("fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test", "fret-tooling"):
+    licensed = {"fret-lsp", "fret-tooling"}
+    for name in ("fret-bindgen", "fret-cli", "fret-grid", "fret-lsp", "fret-table", "fret-test", "fret-tooling"):
         package = packages[name]
         path = archive_dir / f"{name}-{package['version']}.crate"
-        if path.exists() or name == "fret-tooling":
-            executable = name == "fret-cli"
-            expected = release_files(package) if name == "fret-tooling" else {}
-            if executable:
+        if path.exists() or name in licensed:
+            executable = name in {"fret-cli", "fret-lsp"}
+            expected = release_files(package) if name in licensed else {}
+            if name == "fret-cli":
                 readme = Path(package["manifest_path"]).with_name("README.md")
                 expected["README.md"] = readme.read_bytes()
             check_archive(path, expected, executable=executable)

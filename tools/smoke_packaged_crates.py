@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as ReadTimeout
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,10 +13,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from time import monotonic
 
 from check_package import workspace_members
 
-KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-table", "fret-test", "fret-tooling", "fret-ui-assets"}
+KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-lsp", "fret-table", "fret-test", "fret-tooling", "fret-ui-assets"}
 DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-test", "fret-ui-assets")
 ACTIONS = {
     "app": {
@@ -85,22 +87,26 @@ def workspace(root: Path, core: Path, kits: Path) -> None:
 
 
 def smoke(root: Path, mode: str) -> None:
-    target_dir = os.environ.get("CARGO_TARGET_DIR", str(root / "target"))
+    target_dir = root / os.environ.get("CARGO_TARGET_DIR", "target")
 
-    def cargo(*args: str, capture: bool = False, stdin: str | None = None) -> str | None:
+    def cargo(*args: str, capture: bool = False, stdin: str | bytes | None = None) -> str | None:
         command, *arguments = args
         result = subprocess.run(
             ["cargo", command, "--target-dir", target_dir, *arguments],
-            cwd=root, check=True, text=True, stdout=subprocess.PIPE if capture else None,
+            cwd=root, check=True, text=not isinstance(stdin, bytes), stdout=subprocess.PIPE if capture else None,
             input=stdin,
         )
-        return result.stdout
+        return result.stdout.decode("utf-8") if isinstance(result.stdout, bytes) else result.stdout
 
     assert not (root / "registries").exists()
     cargo("check", "-p", "fret-host", "-p", "fret-tooling")
     docs = cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "docs", "select", capture=True)
     if not docs or "data-active" not in docs or "Minimal skin" not in docs:
         raise ValueError("packaged CLI could not query the shared control schema")
+    cargo("build", "-p", "fret-lsp", "--bin", "fret-lsp")
+    executable = "fret-lsp.exe" if os.name == "nt" else "fret-lsp"
+    verify_lsp(target_dir / "debug" / executable, root)
+    print("Packaged fret-lsp stdio smoke passed", flush=True)
     with tempfile.TemporaryDirectory(prefix="mcp-", dir=root) as sandbox:
         project = Path(sandbox)
         entry = project / "entry.fret"
@@ -131,6 +137,51 @@ def smoke(root: Path, mode: str) -> None:
         cargo("build", "--bin", "fs_overlay")
     else:
         cargo("run", "--bin", "fs_overlay")
+
+
+def verify_lsp(binary: Path, root: Path) -> None:
+    deadline = monotonic() + 15
+    with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
+        [binary], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as server:
+        def send(method: str, **fields) -> None:
+            body = json.dumps({"jsonrpc": "2.0", "method": method, **fields}).encode("utf-8")
+            server.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+            server.stdin.flush()
+
+        def read() -> dict:
+            header = server.stdout.readline()
+            name, _, value = header.partition(b":")
+            if name.lower() != b"content-length" or server.stdout.readline() != b"\r\n":
+                raise ValueError(f"packaged LSP returned an invalid frame header: {header!r}")
+            size = int(value)
+            return json.loads(server.stdout.read(size))
+
+        def response() -> dict:
+            return reader.submit(read).result(timeout=max(0, deadline - monotonic()))
+
+        try:
+            send("initialize", id=1, params={"capabilities": {}})
+            initialized = response()
+            result = initialized.get("result", {})
+            if (initialized.get("id") != 1
+                    or result.get("serverInfo", {}).get("name") != "fret-lsp"
+                    or result.get("capabilities", {}).get("positionEncoding") != "utf-16"):
+                raise ValueError(f"packaged LSP did not initialize: {initialized}")
+            send("initialized", params={})
+            send("shutdown", id=2)
+            shutdown = response()
+            if shutdown != {"jsonrpc": "2.0", "id": 2, "result": None}:
+                raise ValueError(f"packaged LSP did not shut down: {shutdown}")
+            send("exit")
+            status = server.wait(timeout=max(0, deadline - monotonic()))
+            if status != 0:
+                raise ValueError(f"packaged LSP exited with status {status}")
+        except (ReadTimeout, subprocess.TimeoutExpired) as error:
+            raise ValueError("packaged LSP lifecycle exceeded 15 seconds") from error
+        finally:
+            if server.poll() is None:
+                server.kill()
 
 
 def mcp_requests(outside: Path) -> str:

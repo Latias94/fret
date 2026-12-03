@@ -4,6 +4,11 @@ Both editors recognize `.fret` and highlight KDL v2 and Fret syntax. The optiona
 runs over stdio. Install `fret-lsp` separately and put it on the editor's `PATH`, or configure an
 absolute executable path in the editor's user settings.
 
+Build and install it from this checkout with `cargo install --path kits/fret-lsp --locked`.
+Both editors launch the binary with an empty argument list by default. The server checks unsaved
+imports, offers quick fixes and semantic navigation, and formats documents with the same engine
+as `fret fmt`.
+
 ## VS Code
 
 With Node.js and the `code` CLI installed, run these commands from the repository:

@@ -84,6 +84,14 @@ impl Source {
         }
     }
 
+    /// Gives the same source revision a logical name in another asset provider.
+    pub fn with_uri(&self, uri: impl Into<String>) -> Self {
+        Self {
+            uri: Arc::from(uri.into()),
+            ..self.clone()
+        }
+    }
+
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -109,6 +117,16 @@ impl Source {
 
     /// Returns `None` for out-of-range positions or positions inside a surrogate pair.
     pub fn byte_offset(&self, position: Position) -> Option<usize> {
+        self.offset(position, false)
+    }
+
+    /// Clamps a UTF-16 column to the end of its line, as required by LSP.
+    /// Returns `None` for missing lines or positions inside a surrogate pair.
+    pub fn clamped_byte_offset(&self, position: Position) -> Option<usize> {
+        self.offset(position, true)
+    }
+
+    fn offset(&self, position: Position, clamp: bool) -> Option<usize> {
         let bounds = self.lines.get(position.line)?;
         let mut utf16 = 0;
         for (byte, scalar) in self.text[bounds.start..bounds.end].char_indices() {
@@ -116,8 +134,11 @@ impl Source {
                 return Some(bounds.start + byte);
             }
             utf16 += scalar.len_utf16();
+            if utf16 > position.character {
+                return None;
+            }
         }
-        (utf16 == position.character).then_some(bounds.end)
+        (clamp || utf16 == position.character).then_some(bounds.end)
     }
 
     /// Validates the whole batch before returning a new source revision.

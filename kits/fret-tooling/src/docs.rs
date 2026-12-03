@@ -1,7 +1,12 @@
 use std::fmt::Write as _;
 
 use fret_core::semantics::SemanticsRole;
-use fret_data::{PathId, expr::CompiledExpr, patch::CustomTagSpec, schema::PartPlacement};
+use fret_data::{
+    BlueprintEntry, BlueprintNode, PathId, PropExpr, UiBlueprint, UiValue,
+    expr::CompiledExpr,
+    patch::CustomTagSpec,
+    schema::{PartPlacement, PartSpec, canonical_property, property_kind},
+};
 use serde_json::{Value, json};
 
 /// The semantic token contract shared by the official palettes.
@@ -189,8 +194,80 @@ pub fn symbol_docs(
         return Some(format!("{}\n", prop_line(property)?));
     }
     let declarations = schema.authored(query);
-    (!declarations.is_empty())
-        .then(|| serde_json::to_string_pretty(&declarations).unwrap_or_default() + "\n")
+    authored_docs(&declarations)
+}
+
+pub(crate) fn property_docs(tag: &str, name: &str, tags: &[CustomTagSpec]) -> Option<String> {
+    let canonical = canonical_property(tag, name);
+    let (kind, values) = crate::schema::property_type(property_kind(tag, canonical, tags)?);
+    Some(property_line(canonical, &kind, &values.join(", ")))
+}
+
+pub(crate) fn part_docs(tag: &str, part: &PartSpec) -> String {
+    let placement = match part.placement {
+        PartPlacement::Descendant => "descendant".to_owned(),
+        PartPlacement::DescendantOf(parent) => format!("descendant-of part={parent}"),
+        PartPlacement::DirectChild => "direct-child".to_owned(),
+        PartPlacement::DirectChildOrChildOf(parent) => {
+            format!("direct-child-or-child-of part={parent}")
+        }
+    };
+    let max = part
+        .max_count
+        .map_or_else(|| "unbounded".to_owned(), |max| max.to_string());
+    format!(
+        "{} part={} ({placement}, min {}, max {max})",
+        tag, part.name, part.min_count
+    )
+}
+
+pub(crate) fn declaration_docs(
+    blueprint: &UiBlueprint,
+    node: &BlueprintNode,
+    name: &str,
+    source: &str,
+    token: bool,
+) -> Option<String> {
+    if token {
+        return authored_docs(&[json!({
+            "name": format!("${name}"), "source_uri": source,
+            "value": node.arg(0).map(|entry| crate::schema::entry_value(blueprint, entry)),
+        })]);
+    }
+    let kind = node.prop("type").and_then(BlueprintEntry::as_str);
+    let suffix = kind.map_or_else(String::new, |kind| format!(": {kind}"));
+    match node.tag.as_str() {
+        "template" => {
+            let namespace = name
+                .rsplit_once("::")
+                .map_or("", |(namespace, _)| namespace);
+            authored_docs(&[crate::schema::template_entry(
+                blueprint,
+                node,
+                name,
+                Some(source),
+                namespace,
+            )])
+        }
+        "extern" => Some(extern_line(&json!({
+            "name": name, "kind": node.arg(1).and_then(BlueprintEntry::as_str),
+            "writable": !node.prop("read-only").is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))),
+        }))),
+        "state" | "computed" | "param" | "slot" | "for" | "consume" => {
+            Some(format!("{} {name}{suffix}", node.tag))
+        }
+        "style" => Some(format!("style {}", node.arg(0)?.as_str()?)),
+        _ => None,
+    }
+}
+
+fn authored_docs<T: serde::Serialize>(declarations: &[T]) -> Option<String> {
+    if declarations.is_empty() {
+        return None;
+    }
+    serde_json::to_string_pretty(declarations)
+        .ok()
+        .map(|output| output + "\n")
 }
 
 fn extern_line(entry: &Value) -> String {
@@ -208,11 +285,15 @@ fn prop_line(property: &Value) -> Option<String> {
     let values = words(&property["enum_values"]);
     let kind = property["kind"].as_str()?;
     let name = property["name"].as_str()?;
-    Some(if values.is_empty() {
+    Some(property_line(name, kind, &values))
+}
+
+fn property_line(name: &str, kind: &str, values: &str) -> String {
+    if values.is_empty() {
         format!("{name} ({kind})")
     } else {
         format!("{name} ({kind}: {values})")
-    })
+    }
 }
 
 fn words(value: &Value) -> String {

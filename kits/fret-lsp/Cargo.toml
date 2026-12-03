@@ -1,0 +1,28 @@
+[package]
+name = "fret-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/Latias94/fret"
+description = "Semantic language server for Fret UI files."
+readme = "README.md"
+exclude = ["/tests/"]
+
+[dependencies]
+dunce = "1"
+fret-data.workspace = true
+fret-tooling.workspace = true
+fret-ui-assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "sync"] }
+tower-lsp-server = "0.23"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "time"] }
+toml = "0.8"
+
+[lints]
+workspace = true

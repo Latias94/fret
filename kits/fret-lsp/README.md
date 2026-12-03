@@ -1,0 +1,15 @@
+# Fret language server
+
+`fret-lsp` serves `.fret` documents over standard input and output. Run `cargo install fret-lsp`
+or build it from the Fret checkout with `cargo install --path kits/fret-lsp --locked`.
+See the [editor setup instructions](https://github.com/Latias94/fret/tree/main/editors) for VS Code and Zed.
+
+The server uses UTF-16 positions and checks the open buffers before reading workspace files.
+It supports incremental updates, diagnostics for unsaved imports, versioned quick fixes, schema
+completion and hover, cross-file navigation and rename, and the `fret fmt` formatter.
+
+Package imports resolve through workspace-relative mappings in `fret-lock.json` (from `fret add`)
+or `fret-registry.lock.json`. The embedded App, Studio, and Icons packages are available without
+installation. Definition links into an embedded package open a temporary copy in the editor.
+The server keeps these copies for the session and limits rename edits to workspace sources.
+Renaming an import filename requires client support for file operations.

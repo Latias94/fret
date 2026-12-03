@@ -8,6 +8,7 @@ mod lint;
 mod overlay;
 pub mod patch;
 mod schema;
+pub mod semantic;
 mod source;
 
 pub use diagnostics::{Diagnostic, Severity, apply_fixes, check_blueprint, check_error};

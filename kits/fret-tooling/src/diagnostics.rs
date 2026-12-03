@@ -527,14 +527,15 @@ fn palette_tokens(
     let mut cache = BTreeMap::<&str, BTreeSet<String>>::new();
     let mut tokens = BTreeSet::new();
     for dep in &blueprint.dependencies {
-        let Some(package @ ("@fret-ui/app" | "@fret-ui/studio")) = dep.uri.package_id() else {
+        let Some(package) = palette_package(&dep.uri) else {
             continue;
         };
         let names = match cache.entry(package) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let light = palette(provider, package, "light")?;
-                let dark = palette(provider, package, "dark")?;
+                let [light, dark] = palette_uris(package);
+                let light = palette(provider, &light)?;
+                let dark = palette(provider, &dark)?;
                 entry.insert(light.intersection(&dark).cloned().collect())
             }
         };
@@ -549,14 +550,21 @@ fn palette_tokens(
     Ok(tokens)
 }
 
+pub(crate) fn palette_package(uri: &fret_data::asset::AssetUri) -> Option<&str> {
+    uri.package_id()
+        .filter(|package| matches!(*package, "@fret-ui/app" | "@fret-ui/studio"))
+}
+
+pub(crate) fn palette_uris(package: &str) -> [String; 2] {
+    ["light", "dark"].map(|name| format!("{package}/themes/{name}.fret"))
+}
+
 fn palette(
     provider: &mut dyn AssetProvider,
-    package: &str,
-    name: &str,
+    uri: &str,
 ) -> Result<BTreeSet<String>, Box<Diagnostic>> {
-    let uri = format!("{package}/themes/{name}.fret");
-    let fail = |message| Box::new(Diagnostic::unresolved(&uri, message));
-    let bytes = match provider.fetch(&uri) {
+    let fail = |message| Box::new(Diagnostic::unresolved(uri, message));
+    let bytes = match provider.fetch(uri) {
         AssetStatus::Ready { bytes, .. } => bytes,
         AssetStatus::NotFound => return Ok(BTreeSet::new()),
         AssetStatus::Pending => return Err(fail("waiting for palette".into())),

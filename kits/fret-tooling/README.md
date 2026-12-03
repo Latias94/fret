@@ -14,6 +14,10 @@ diagnostics with the CLI. `ProjectSchema` and `symbol_docs` expose the same desc
 and compiled entry contracts. `format_source` checks that the resulting KDL projects
 to the same declarations.
 
+Use `semantic::SemanticIndex` to index authored declarations and imports from `Source` buffers.
+It provides completion, hover, definitions, references, and rename plans in UTF-8 byte spans.
+The editor adapter owns buffer versions, workspace file discovery, and file operations.
+
 `patch::plan_patch_at_version` pins the loaded entry and imports, resolves typed
 `PatchOp` targets against that baseline, and returns the reparsed draft and changed
 source buffers. The caller chooses the writable URIs, validates the draft with its

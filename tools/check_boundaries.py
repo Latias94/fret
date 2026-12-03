@@ -50,6 +50,10 @@ KIT_DEPS: dict[str, set[str]] = {
     "fret-derive": set(),
     "fret-fluent": {"fret-core", "fret-data"},
     "fret-grid": {"fret-base", "fret-core", "fret-data", "fret-render"},
+    "fret-lsp": {
+        "fret-base", "fret-bindgen", "fret-data", "fret-devtools", "fret-grid",
+        "fret-inspector", "fret-table", "fret-tooling", "fret-ui-assets",
+    },
     "fret-table": {"fret-base", "fret-core", "fret-data"},
     "fret-test": {"fret-base", "fret-core", "fret-data", "fret-render", "fret-wgpu"},
     "fret-tooling": {
@@ -68,7 +72,7 @@ HOST_DEPS = {
 HOSTLESS = {
     "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dock", "fret-base", "fret-canvas",
     "fret-inspector", "fret-devtools", "fret-fluent", "fret-grid", "fret-table", "fret-tooling",
-    "fret-ui-assets",
+    "fret-ui-assets", "fret-lsp",
 }
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
@@ -81,7 +85,7 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-canvas": {"wgpu", "winit", "accesskit", "kdl", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-inspector": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-devtools": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
-    "fret-tooling": {"png", "tower-lsp"},
+    "fret-tooling": {"png", "tower-lsp", "tower-lsp-server"},
     "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-a11y": {"wgpu", "winit", "notify", "dockspace", "kdl", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-host": set(PROC_MACRO_DEPS),
@@ -94,6 +98,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-canvas": set(),
     "fret-cpu": {"rustc-hash", "smallvec", "swash"},
     "fret-dock": {"serde", "thiserror"},
+    "fret-lsp": {"dunce", "serde", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
     "fret-tooling": {"serde", "serde_json", "sha2", "thiserror"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }

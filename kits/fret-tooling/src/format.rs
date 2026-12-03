@@ -144,7 +144,7 @@ pub(crate) fn tokens(mut text: &str) -> impl Iterator<Item = Token<'_>> {
     })
 }
 
-fn is_newline(ch: char) -> bool {
+pub(crate) fn is_newline(ch: char) -> bool {
     matches!(
         ch,
         '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
