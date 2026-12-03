@@ -68,16 +68,21 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
                     path,
                     mode,
                     phase,
+                    reason,
                     source_kind,
                     seat,
                     surface,
                     tx,
                     channel: Some(channel),
+                    ..
                 },
             ] = actions.as_slice()
             else {
                 panic!("expected one {expected_phase:?} channel edit, got {actions:?}");
             };
+            if expected_phase == EditPhase::Cancel {
+                assert_eq!(*reason, fret_core::ChangeReason::Escape);
+            }
             assert_eq!(
                 (*source, *path, *channel),
                 (slider, position, VectorChannel::Y)
@@ -272,6 +277,7 @@ fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
                 surface: origin_surface,
                 tx: origin_tx,
                 channel: Some(VectorChannel::Y),
+                ..
             },
         ] = actions.as_slice()
         else {

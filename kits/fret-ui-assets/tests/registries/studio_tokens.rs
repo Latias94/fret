@@ -195,16 +195,11 @@ fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
         "#
         .into(),
     );
-    let mut tags = super::tags();
-    tags.push(fret_data::patch::CustomTagSpec::new(
-        "reflection_inspector",
-        &[],
-    ));
     let mut ui = fret_test::FretTester::mount(
         pack.load("fixture.fret"),
         "PropertyInspector",
         (280.0, 80.0),
-        &tags,
+        &super::tags(),
     )
     .unwrap();
     let mount = ui.mounted().unwrap();

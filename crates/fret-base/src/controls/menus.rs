@@ -18,7 +18,7 @@ use super::{BaseRuntime, RoutedInput, next_roving, rtl};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlProjector, ControlSpec, ControlState, DismissAttempt, EditKey, OverlayOpenState,
-    PartCardinality as Count, PartId, PortKind,
+    PartCardinality as Count, PartId, PortKind, Typeahead,
     controls::{Behavior, drag_number::scalar},
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
@@ -49,7 +49,7 @@ const OPEN_STATE: &[&str] = &["data-state", "data-orientation"];
 const MENU_KEYS: ControlKeys = ControlKeys::VERTICAL
     .union(ControlKeys::HORIZONTAL)
     .union(ControlKeys::EDGES)
-    .union(ControlKeys::TYPEAHEAD);
+    .union(Typeahead::KEYS);
 const BAR_KEYS: ControlKeys = ControlKeys::HORIZONTAL
     .union(ControlKeys::VERTICAL)
     .union(ControlKeys::EDGES);
@@ -61,6 +61,11 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     parts: &POPUP_PARTS,
     schema_parts: &schema_parts(POPUP_PARTS),
     ports: &[OPEN, action_port("open-change"), action_port("select")],
+    focus_owner: Some(TRIGGER),
+    active_descendant_target: None,
+    keyed_parts: &[ITEM],
+    visual_outputs: OPEN_STATE,
+    parked_input_keepalive: false,
     properties: &[
         OPEN.value_properties()[0],
         OPEN.value_properties()[1],
@@ -81,12 +86,12 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
 pub(crate) const CONTEXT_MENU: ControlSpec = ControlSpec {
     tag: "context_menu",
     kind: ControlKind::ContextMenu,
+    focus_owner: Some(ITEM),
     ..MENU
 };
 pub(crate) const MENU_BAR: ControlSpec = ControlSpec {
     tag: "menu_bar",
     kind: ControlKind::MenuBar,
-    sandbox_tag: SandboxTags::BOX,
     parts: &MENU_PARTS,
     schema_parts: &schema_parts(MENU_PARTS),
     ports: &[action_port("select")],
@@ -95,6 +100,8 @@ pub(crate) const MENU_BAR: ControlSpec = ControlSpec {
         project(None, R::MenuBar, P::empty(), OPEN_STATE),
         project(Some(ITEM), R::MenuItem, P::empty(), ITEM_STATE),
     ],
+    focus_owner: Some(ITEM),
+    ..MENU
 };
 pub(crate) const MENU_ITEM: ControlSpec = ControlSpec {
     tag: "menu_item",
@@ -105,6 +112,11 @@ pub(crate) const MENU_ITEM: ControlSpec = ControlSpec {
     ports: &[action_port("select")],
     properties: &[],
     projections: &[project(None, R::MenuItem, P::empty(), ITEM_STATE)],
+    focus_owner: None,
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: ITEM_STATE,
+    parked_input_keepalive: false,
 };
 pub(crate) const MENU_ITEM_CHECKBOX: ControlSpec = ControlSpec {
     tag: "menu_item_checkbox",
@@ -143,6 +155,11 @@ pub(crate) const RADIAL_MENU: ControlSpec = ControlSpec {
     parts: &GROUP_PARTS,
     schema_parts: &schema_parts(GROUP_PARTS),
     ports: &value_ports(RADIAL_VALUE),
+    focus_owner: None,
+    active_descendant_target: Some(ITEM),
+    keyed_parts: &[ITEM],
+    visual_outputs: OPEN_STATE,
+    parked_input_keepalive: false,
     properties: &[
         RADIAL_VALUE.value_properties()[0],
         RADIAL_VALUE.value_properties()[1],
@@ -192,6 +209,7 @@ pub(crate) struct Menus {
     active: Option<NodeId>,
     pointer: Option<PointerId>,
     tab_stop: Option<NodeId>,
+    typeahead: Typeahead,
 }
 
 impl Menus {
@@ -211,6 +229,7 @@ impl Menus {
             active: None,
             pointer: None,
             tab_stop: None,
+            typeahead: Typeahead::default(),
         }
     }
 
@@ -314,7 +333,7 @@ impl Menus {
                         FocusMode::Click
                     }
                 }),
-                BAR_KEYS,
+                BAR_KEYS | Typeahead::KEYS,
             );
             projector.project(tree, control.spec, trigger, Some(TRIGGER), entry);
         }
@@ -331,6 +350,16 @@ impl Menus {
 }
 
 impl BaseRuntime {
+    pub(crate) fn menu_typeahead_active(
+        &self,
+        tree: &UiTree,
+        target: NodeId,
+        now: std::time::Duration,
+    ) -> bool {
+        self.enclosing_menu(tree, target).and_then(|id| self.controls.get(id)).is_some_and(|control| {
+            matches!(&control.behavior, Behavior::Menus(menu) if menu.typeahead.is_active(now))
+        })
+    }
     fn enclosing_menu(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
         std::iter::successors(tree.parent(node), |&node| tree.parent(node)).find_map(|node| {
             let id = self.control(node)?;
@@ -410,6 +439,7 @@ impl BaseRuntime {
             }
             menu.open.retire();
             menu.layer = content;
+            menu.typeahead.clear();
         }
         if let Some(content) = content {
             let was_open = tree.layer_surface(content).is_some()
@@ -424,6 +454,7 @@ impl BaseRuntime {
                 menu.open.set_requested_open(false);
                 menu.open.retire();
                 menu.opening = None;
+                menu.typeahead.clear();
             } else if !was_open {
                 menu.open.set_requested_open(true);
                 menu.open.retire();
@@ -497,7 +528,7 @@ impl BaseRuntime {
                             } else {
                                 FocusMode::Click
                             },
-                            BAR_KEYS,
+                            BAR_KEYS | Typeahead::KEYS,
                         );
                     }
                     continue;
@@ -546,6 +577,7 @@ impl BaseRuntime {
         if let Some(pointer) = menu.pointer.take() {
             let _ = tree.release_pointer_capture(pointer, root);
         }
+        menu.typeahead.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -818,13 +850,30 @@ impl BaseRuntime {
         {
             return None;
         }
-        let key = self.begin(
+        let reason = match &intent.completion {
+            Some(MenuCompletion::Dismiss(attempt)) => match attempt.reason {
+                fret_core::behaviors::DismissReason::Backdrop => {
+                    fret_core::ChangeReason::OutsidePress
+                }
+                fret_core::behaviors::DismissReason::Escape => fret_core::ChangeReason::Escape,
+                fret_core::behaviors::DismissReason::Blur => fret_core::ChangeReason::Blur,
+                fret_core::behaviors::DismissReason::Wheel => fret_core::ChangeReason::Wheel,
+            },
+            _ if control.part(TRIGGER) == Some(intent.target) => {
+                fret_core::ChangeReason::TriggerToggle
+            }
+            _ => fret_core::ChangeReason::Programmatic,
+        };
+        let key = self.begin_edit(
             tree,
             id,
-            intent.target,
-            intent.surface,
-            intent.seat,
-            intent.source,
+            crate::EditOrigin {
+                target: intent.target,
+                surface: intent.surface,
+                seat: intent.seat,
+                source: intent.source,
+            },
+            reason,
         )?;
         let control = &mut self.controls[id];
         let Behavior::Menus(menu) = &mut control.behavior else {
@@ -843,6 +892,7 @@ impl BaseRuntime {
         }
         menu.completion = intent.completion.map(|completion| (key, completion));
         let draft = control.draft.as_mut()?;
+        draft.reason = reason;
         draft.value = UiValue::Bool(intent.open);
         draft.mode = fret_core::EditMode::Absolute(draft.value.clone());
         let submitted = self.submit(tree, store, id);
@@ -1108,10 +1158,13 @@ impl BaseRuntime {
                 )
                 .is_some();
         }
-        let Some(claimed) = input.tree.input_control_key() else {
-            return false;
-        };
-        let Some(key) = input.key() else {
+        let Some(claimed) = Typeahead::input_owner(
+            input.tree,
+            input.surface,
+            input.event,
+            input.before,
+            input.target,
+        ) else {
             return false;
         };
         let Some((id, target)) = self.target(input.tree, claimed) else {
@@ -1122,6 +1175,17 @@ impl BaseRuntime {
             return false;
         };
         let parent = self.enclosing_menu(input.tree, control.root);
+        if let Some(text) = Typeahead::input_text(input.event, input.composing) {
+            let popup = if menu.popup() && control.part(TRIGGER) != Some(target) {
+                Some(id)
+            } else {
+                parent
+            };
+            return self.route_menu_typeahead(input, popup, target, text);
+        }
+        let Some(key) = input.key() else {
+            return false;
+        };
         let bar = if menu.kind == ControlKind::MenuBar {
             Some(id)
         } else {
@@ -1237,38 +1301,54 @@ impl BaseRuntime {
                 )
                 .is_some();
         }
-        let items = self.menu_items(popup);
-        let next = if let KeyCode::Character(query) = &key {
-            let pivot = items
-                .iter()
-                .position(|&node| node == target)
-                .map_or(0, |index| index + 1);
-            let query = query.to_lowercase();
-            items
-                .iter()
-                .cycle()
-                .skip(pivot)
-                .take(items.len())
-                .copied()
-                .find(|&item| {
-                    input
-                        .tree
-                        .semantic_node(item)
-                        .and_then(|node| node.label)
-                        .is_some_and(|label| label.to_lowercase().starts_with(&query))
-                })
-        } else {
-            next_roving(
-                input.tree,
-                input.surface,
-                seat,
-                items,
-                Some(target),
-                &key,
-                Orientation::Vertical,
-            )
-        };
+        let next = next_roving(
+            input.tree,
+            input.surface,
+            seat,
+            self.menu_items(popup),
+            Some(target),
+            &key,
+            Orientation::Vertical,
+        );
         next.is_some_and(|next| input.tree.set_focus_for_seat(input.surface, seat, next))
+    }
+
+    fn route_menu_typeahead(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        popup: Option<ControlId>,
+        target: NodeId,
+        text: &str,
+    ) -> bool {
+        if let Some(popup) = popup.filter(|&id| self.open_menu_content(input.tree, id).is_some())
+            && let Behavior::Menus(menu) = &mut self.controls[popup].behavior
+            && menu.typeahead.push(Typeahead::input_time(input.tree), text)
+        {
+            let items = self.menu_items(popup);
+            let Behavior::Menus(menu) = &self.controls[popup].behavior else {
+                return false;
+            };
+            let seat = input.event.seat();
+            let current = items.iter().position(|&node| node == target);
+            if let Some(index) = menu.typeahead.find(items.len(), current, |index| {
+                let node = items[index];
+                if !input.tree.can_interact_for_seat(
+                    input.surface,
+                    seat,
+                    node,
+                    Interaction::Activate,
+                ) {
+                    return None;
+                }
+                input.tree.semantic_node(node)?.label
+            }) {
+                let _ = input
+                    .tree
+                    .set_focus_for_seat(input.surface, seat, items[index]);
+            }
+            return true;
+        }
+        false
     }
 
     fn bar_popup(&self, tree: &UiTree, bar: ControlId) -> Option<ControlId> {

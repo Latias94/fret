@@ -369,7 +369,7 @@ impl UiTree {
                     || editing.is_some_and(|id| {
                         self.write_binding(id, "value")
                             .is_none_or(|binding| binding.commit != CommitPolicy::Change)
-                            && self.finish_text(id, None, source)
+                            && self.finish_text(id, None, source, super::ChangeReason::Escape)
                     })
                     || (target.is_some_and(|id| self.interactive_viewport(id))
                         && self.focus_in(root, seat, None, crate::behaviors::FocusCause::Navigated))

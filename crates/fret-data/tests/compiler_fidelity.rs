@@ -5,8 +5,13 @@ use fret_data::{
     BlueprintError, DataStore, ValueKind,
     asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
     parse_blueprint,
-    patch::{CustomPropSpec, CustomTagSpec, MountOptions, patch_blueprint},
-    schema::{BUILTIN_TAGS, PartPlacement, PartSpec, PropSpec, PropType, property_kind},
+    patch::{
+        CustomPropSpec, CustomTagSpec, MountOptions, mount_blueprint_with_tags, patch_blueprint,
+    },
+    schema::{
+        BUILTIN_TAGS, ControlMetadata, PartId, PartPlacement, PartSpec, PropSpec, PropType,
+        property_kind,
+    },
 };
 
 const TEST_TAGS: &[CustomTagSpec] = &[
@@ -22,6 +27,76 @@ const TEST_TAGS: &[CustomTagSpec] = &[
         PartSpec::required("divider").with_placement(PartPlacement::DirectChild),
     ]),
 ];
+
+#[test]
+fn control_descriptor_references_must_name_declared_parts() {
+    const INPUT: PartId = PartId("input");
+    const ROW: PartId = PartId("row");
+    const MISSING: PartId = PartId("missing");
+    const TAG: CustomTagSpec = CustomTagSpec::new("picker", &[])
+        .with_parts(&[PartSpec::required("input"), PartSpec::optional("row")]);
+    const METADATA: ControlMetadata = ControlMetadata {
+        focus_owner: Some(INPUT),
+        active_descendant_target: Some(ROW),
+        keyed_parts: &[ROW],
+        visual_outputs: &["data-count"],
+        parked_input_keepalive: true,
+    };
+    let blueprint = parse_blueprint("template Main { picker { box part=input; }; }").unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::default();
+    for (metadata, field) in [
+        (
+            ControlMetadata {
+                focus_owner: Some(MISSING),
+                ..METADATA
+            },
+            "focus_owner",
+        ),
+        (
+            ControlMetadata {
+                active_descendant_target: Some(MISSING),
+                ..METADATA
+            },
+            "active_descendant_target",
+        ),
+        (
+            ControlMetadata {
+                keyed_parts: &[MISSING],
+                ..METADATA
+            },
+            "keyed_parts",
+        ),
+    ] {
+        let tags = [TAG.with_control_behavior(metadata)];
+        let error = blueprint.clone().compile(&tags).unwrap_err();
+        assert!(error.message.contains(field), "{error}");
+        assert!(
+            error.message.contains("undeclared part `missing`"),
+            "{error}"
+        );
+        let mount_error = mount_blueprint_with_tags(
+            &mut tree,
+            &mut store,
+            blueprint.clone(),
+            "Main",
+            None,
+            &tags,
+        )
+        .unwrap_err();
+        assert_eq!(mount_error.message, error.message);
+    }
+
+    let tags = [TAG.with_control_behavior(METADATA)];
+    let mut mount =
+        mount_blueprint_with_tags(&mut tree, &mut store, blueprint, "Main", None, &tags).unwrap();
+    let replacement = parse_blueprint(
+        "template Main { picker { box part=input; box part=row item-key=first; }; }",
+    )
+    .unwrap();
+    patch_blueprint(&mut tree, &mut store, &mut mount, replacement).unwrap();
+    assert_eq!(mount.module().custom_tags()[0].control_metadata(), METADATA);
+}
 
 fn compile_error(source: &str, message: &str, at: &str) -> BlueprintError {
     let error = parse_blueprint(source)

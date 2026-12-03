@@ -118,23 +118,39 @@ impl ProjectSchema {
                         };
                         json!({"name": part.name, "placement": placement, "parent_part": parent,
                         "min_count": part.min_count, "max_count": part.max_count,
-                        "required_when": part.required_when})
+                        "required_when": part.required_when, "paired_key": part.paired_key})
                     })
                     .collect();
-                let ports: Vec<_> = tag.ports().iter().map(|port| {
-                    json!({"name": port.name, "kind": schema_name(port.kind),
+                let ports: Vec<_> = tag
+                    .ports()
+                    .iter()
+                    .map(|port| {
+                        json!({"name": port.name, "kind": schema_name(port.kind),
                         "default_prop": port.default_prop, "request_action": port.request_action})
-                }).collect();
-                let projections: Vec<_> = tag.projections().iter().map(|projection| {
-                    let pseudo_states: Vec<_> = projection.pseudo_states.iter_names()
-                        .map(|(name, _)| name.to_ascii_lowercase().replace('_', "-"))
-                        .collect();
-                    json!({"part": projection.part.map(|part| part.0),
+                    })
+                    .collect();
+                let projections: Vec<_> = tag
+                    .projections()
+                    .iter()
+                    .map(|projection| {
+                        let pseudo_states: Vec<_> = projection
+                            .pseudo_states
+                            .iter_names()
+                            .map(|(name, _)| name.to_ascii_lowercase().replace('_', "-"))
+                            .collect();
+                        json!({"part": projection.part.map(|part| part.0),
                         "role": schema_name(projection.role), "pseudo_states": pseudo_states,
                         "state_attrs": projection.state_attrs})
-                }).collect();
-                json!({"name": tag.tag, "aliases": tag_aliases(tag.tag),
-                    "properties": properties, "parts": parts, "ports": ports, "projections": projections})
+                    })
+                    .collect();
+                let control = tag.control_metadata();
+                let keyed_parts: Vec<_> = control.keyed_parts.iter().map(|part| part.0).collect();
+                json!({"name": tag.tag, "aliases": tag_aliases(tag.tag), "properties": properties,
+                    "parts": parts, "ports": ports, "projections": projections,
+                    "focus_owner": control.focus_owner.map(|part| part.0),
+                    "active_descendant_target": control.active_descendant_target.map(|part| part.0),
+                    "keyed_parts": keyed_parts, "visual_outputs": control.visual_outputs,
+                    "parked_input_keepalive": control.parked_input_keepalive})
             });
         }
         Self {

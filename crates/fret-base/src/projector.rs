@@ -1,26 +1,27 @@
 use fret_core::{
-    AttrChannel, FocusMode, NodeId, PseudoState, UiTree,
+    AttrChannel, FocusMode, NodeId, PseudoState, TreeId, UiTree,
     input::ControlKeys,
     semantics::{ControlSemantics, Orientation, SemanticsActions},
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::{ControlSpec, PartId};
+use crate::{ControlSpec, MountedParts, PartId, ProjectionSpec};
 
 #[derive(Debug)]
 pub struct ControlProjector {
+    tree: TreeId,
     channel: AttrChannel,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Projection {
+pub struct Projection {
     pub pseudo: PseudoState,
     pub state: Option<&'static str>,
     pub active: bool,
     pub scrubbing: bool,
     pub semantics: ControlSemantics,
-    pub(crate) attrs: SmallVec<[(&'static str, SmolStr); 4]>,
+    pub attrs: SmallVec<[(&'static str, SmolStr); 4]>,
 }
 
 impl Projection {
@@ -31,8 +32,13 @@ impl Projection {
 
 impl ControlProjector {
     pub fn new(tree: &mut UiTree) -> Self {
+        Self::with_channel(tree, "fret.base")
+    }
+
+    pub fn with_channel(tree: &mut UiTree, name: &str) -> Self {
         Self {
-            channel: tree.intern_state_attr_channel("fret.base"),
+            tree: tree.id(),
+            channel: tree.intern_state_attr_channel(name),
         }
     }
 
@@ -46,17 +52,45 @@ impl ControlProjector {
         spec: &ControlSpec,
         node: NodeId,
         part: Option<PartId>,
-        mut projection: Projection,
+        projection: Projection,
     ) {
-        let Some(rule) = spec.projections.iter().find(|rule| rule.part == part) else {
-            return;
+        self.apply(tree, spec.projections, node, part, projection);
+    }
+
+    /// Applies the declared rule for the root (`None`) or named part.
+    pub fn project_part(
+        &self,
+        tree: &mut UiTree,
+        parts: &MountedParts,
+        rules: &[ProjectionSpec],
+        node: NodeId,
+        part: Option<PartId>,
+        projection: Projection,
+    ) -> bool {
+        parts.owns_part(tree, node, part) && self.apply(tree, rules, node, part, projection)
+    }
+
+    fn apply(
+        &self,
+        tree: &mut UiTree,
+        rules: &[ProjectionSpec],
+        node: NodeId,
+        part: Option<PartId>,
+        mut projection: Projection,
+    ) -> bool {
+        let Some(rule) = rules.iter().find(|rule| rule.part == part) else {
+            return false;
         };
+        if self.tree != tree.id() || tree.kind(node).is_none() {
+            return false;
+        }
         projection.semantics.role = rule.role;
         projection.semantics.owned = rule.pseudo_states;
         projection.semantics.state = projection.pseudo;
         let orientation = projection.semantics.orientation;
         tree.set_control_semantics(node, Some(projection.semantics));
         let state = tree.pseudo_state(node);
+        tree.retain_state_attr_channel(node, self.channel, rule.state_attrs);
         for &key in rule.state_attrs {
             let value = projection
                 .attrs
@@ -77,23 +111,39 @@ impl ControlProjector {
                 });
             tree.set_state_attr(node, self.channel, key, value);
         }
+        true
+    }
+
+    pub fn configure_activation(
+        &self,
+        tree: &mut UiTree,
+        parts: &MountedParts,
+        node: NodeId,
+        focus: FocusMode,
+        keys: ControlKeys,
+    ) -> bool {
+        if self.tree != tree.id() || !parts.owns(tree, node) {
+            return false;
+        }
+        activation(tree, node, focus, keys);
+        true
     }
 
     pub(crate) fn clear(&self, tree: &mut UiTree, node: NodeId) {
+        if self.tree != tree.id() {
+            return;
+        }
         tree.set_control_semantics(node, None);
         tree.set_control_hidden(node, false);
         tree.clear_state_attr_channel(node, self.channel);
         tree.set_control_activation(node, false);
         tree.set_control_keys(node, ControlKeys::empty());
+        tree.set_control_focus_mode(node, None);
     }
 }
 
 pub(crate) fn activation(tree: &mut UiTree, node: NodeId, focus: FocusMode, keys: ControlKeys) {
-    if tree.focus_mode(node) != focus {
-        let _ = tree
-            .node_mut(node)
-            .and_then(|mut node| node.edit_style(|style| style.focus_mode = focus));
-    }
+    tree.set_control_focus_mode(node, Some(focus));
     tree.set_control_activation(node, true);
     tree.set_control_keys(node, keys);
 }

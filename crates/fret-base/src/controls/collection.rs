@@ -23,7 +23,7 @@ use super::{BaseRuntime, RoutedInput, presenting_root, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
     ControlState, DismissAttempt, EditKey, OverlayOpenState, PartCardinality as Count, PartId,
-    PartOwner, PortKind,
+    PartOwner, PortKind, Typeahead,
     controls::Behavior,
     fuzzy::{FuzzyMatch, fuzzy_match},
     projector::{Projection, activatable, activation},
@@ -107,6 +107,11 @@ pub(crate) const LISTBOX: ControlSpec = ControlSpec {
     ports: &value_ports(VALUE),
     schema_parts: &schema_parts(LIST_PARTS),
     properties: SELECTION_PROPERTIES,
+    focus_owner: None,
+    active_descendant_target: Some(OPTION),
+    keyed_parts: &[OPTION],
+    visual_outputs: STATUS,
+    parked_input_keepalive: false,
     projections: &[
         project(None, Role::ListBox, P::INVALID.union(P::READ_ONLY), STATUS),
         OPTION_PROJECTION,
@@ -122,6 +127,11 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
     ports: &value_ports(VALUE),
     schema_parts: &schema_parts(SELECT_PARTS),
     properties: SELECTION_PROPERTIES,
+    focus_owner: Some(TRIGGER),
+    active_descendant_target: Some(OPTION),
+    keyed_parts: &[OPTION],
+    visual_outputs: STATUS,
+    parked_input_keepalive: false,
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
@@ -139,6 +149,11 @@ pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
     ports: &value_ports(TEXT_VALUE),
     schema_parts: &schema_parts(EDITOR_PARTS),
     properties: &TEXT_VALUE.value_properties(),
+    focus_owner: Some(INPUT),
+    active_descendant_target: Some(OPTION),
+    keyed_parts: &[OPTION],
+    visual_outputs: STATUS,
+    parked_input_keepalive: true,
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
@@ -162,6 +177,11 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
     ports: &[],
     schema_parts: &schema_parts(PALETTE_PARTS),
     properties: &[],
+    focus_owner: Some(INPUT),
+    active_descendant_target: Some(OPTION),
+    keyed_parts: &[OPTION],
+    visual_outputs: STATUS,
+    parked_input_keepalive: false,
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::Button, OPEN, STATUS),
@@ -279,8 +299,7 @@ pub struct Collection {
     active: Option<usize>,
     focus_request: Option<ItemFocusRequest>,
     visible: Option<Vec<usize>>,
-    typeahead: String,
-    typed_at: f64,
+    typeahead: Typeahead,
     open: OverlayOpenState,
     content: Option<NodeId>,
     opening_seat: SeatId,
@@ -294,6 +313,9 @@ pub struct Collection {
 }
 
 impl Collection {
+    pub(crate) fn typeahead_active(&self, now: std::time::Duration) -> bool {
+        self.typeahead.is_active(now)
+    }
     pub(crate) fn new(kind: ControlKind) -> Self {
         Self {
             kind,
@@ -308,8 +330,7 @@ impl Collection {
             active: None,
             focus_request: None,
             visible: None,
-            typeahead: String::new(),
-            typed_at: 0.0,
+            typeahead: Typeahead::default(),
             open: OverlayOpenState::default(),
             content: None,
             opening_seat: SeatId::PRIMARY,
@@ -566,31 +587,29 @@ impl Collection {
             .find(|&index| self.palette() || self.enabled(index))
     }
 
-    fn typeahead(&mut self, now: f64, text: &str) -> Option<usize> {
-        if now - self.typed_at > 0.7 || now < self.typed_at {
-            self.typeahead.clear();
-        }
-        self.typed_at = now;
-        let repeated = self.typeahead == text;
-        if !repeated {
-            self.typeahead.push_str(text);
-        }
-        let len = self.items.len();
-        let start = self.active.map_or(0, |index| {
-            index + usize::from(repeated || self.typeahead == text)
-        });
-        (0..len)
-            .map(|offset| (start + offset) % len)
-            .find(|&index| {
-                let item = &self.items[index];
-                let mut label = item.label.chars().flat_map(char::to_lowercase);
-                !item.disabled
-                    && self
-                        .typeahead
-                        .chars()
-                        .flat_map(char::to_lowercase)
-                        .all(|ch| label.next() == Some(ch))
+    fn enabled_live(&self, tree: &UiTree, index: usize) -> bool {
+        self.enabled(index)
+            && self
+                .bound_node(tree, index)
+                .is_none_or(|node| !tree.pseudo_state(node).contains(P::DISABLED))
+    }
+
+    fn typeahead_match(&self, tree: &UiTree, seat: SeatId) -> Option<usize> {
+        let current = self
+            .focus_request
+            .as_ref()
+            .filter(|request| request.seat == seat)
+            .and_then(|_| self.pending_focus_index(tree))
+            .or(self.active)
+            .and_then(|index| self.position(index));
+        self.typeahead
+            .find(self.len(), current, |position| {
+                let index = self.visible_index(position)?;
+                let item = self.items.get(index)?;
+                self.enabled_live(tree, index)
+                    .then_some(item.label.as_str())
             })
+            .and_then(|position| self.visible_index(position))
     }
 
     fn proposed_value(
@@ -957,7 +976,7 @@ impl Collection {
         if self.editable() {
             return ControlKeys::VERTICAL | ControlKeys::ENTER | ControlKeys::EDITING;
         }
-        let mut keys = ControlKeys::VERTICAL | ControlKeys::EDGES | ControlKeys::TYPEAHEAD;
+        let mut keys = ControlKeys::VERTICAL | ControlKeys::EDGES | Typeahead::KEYS;
         if self.multiple {
             keys |= ControlKeys::SELECT_ALL;
         }
@@ -1171,17 +1190,17 @@ impl BaseRuntime {
         if collection
             .selection_stamp
             .as_ref()
-            .is_none_or(|old| !same_selection(old, &control.accepted))
+            .is_none_or(|old| !same_selection(old, &control.value_state.accepted))
         {
             collection.selected.clear();
             collection
                 .selected
-                .extend(selected_keys(&control.accepted).map(SmolStr::new));
-            collection.selection_stamp = Some(control.accepted.clone());
+                .extend(selected_keys(&control.value_state.accepted).map(SmolStr::new));
+            collection.selection_stamp = Some(control.value_state.accepted.clone());
         }
         if !collection.palette() && !collection.querying {
             collection.inline_input_value = if collection.editable() {
-                collection.value_label(&control.accepted)
+                collection.value_label(&control.value_state.accepted)
             } else {
                 SmolStr::default()
             };
@@ -1202,7 +1221,7 @@ impl BaseRuntime {
             })
         {
             collection.active = collection
-                .selected_index(&control.accepted)
+                .selected_index(&control.value_state.accepted)
                 .filter(|&index| collection.position(index).is_some())
                 .or_else(|| collection.initial_active());
         }
@@ -1529,7 +1548,7 @@ impl BaseRuntime {
         };
         if collection.position(index).is_none()
             || collection.popup() && !collection.open.presented
-            || !collection.palette() && !collection.enabled(index)
+            || !collection.palette() && !collection.enabled_live(tree, index)
             || input.is_some_and(|node| tree.marked_range_utf16(node).is_some())
         {
             return None;
@@ -1556,7 +1575,7 @@ impl BaseRuntime {
             return None;
         }
         let target = input.or(trigger).unwrap_or(control.root);
-        let value = collection.proposed_value(&control.accepted, index, extend)?;
+        let value = collection.proposed_value(&control.value_state.accepted, index, extend)?;
         self.submit_collection_value(tree, store, surface, id, target, seat, source, value)
     }
 
@@ -1579,8 +1598,23 @@ impl BaseRuntime {
         {
             return None;
         }
-        self.begin(tree, id, target, surface, seat, source)?;
+        let reason = match source {
+            ChangeSource::Keyboard | ChangeSource::Gamepad => fret_core::ChangeReason::StepKey,
+            _ => fret_core::ChangeReason::TriggerToggle,
+        };
+        self.begin_edit(
+            tree,
+            id,
+            crate::EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
+            reason,
+        )?;
         let draft = self.controls[id].draft.as_mut()?;
+        draft.reason = reason;
         draft.mode = EditMode::Absolute(value.clone());
         draft.value = value;
         self.submit(tree, store, id)
@@ -1695,6 +1729,18 @@ impl BaseRuntime {
                 self.open_collection(input.tree, input.surface, id, seat);
             }
             return false;
+        }
+        if !editable
+            && Typeahead::input_owner(
+                input.tree,
+                input.surface,
+                input.event,
+                input.before,
+                input.target,
+            ) == Some(target)
+            && let Some(text) = Typeahead::input_text(input.event, input.composing)
+        {
+            return self.route_collection_typeahead(input, id, text);
         }
         let (key, modifiers, repeat) = match input.event {
             InputEvent::KeyDown { stroke, repeat } => (&stroke.key, stroke.modifiers, *repeat),
@@ -1824,19 +1870,36 @@ impl BaseRuntime {
                     value,
                 );
             }
-            KeyCode::Character(text) if !editable && !modifiers.shortcut() => {
-                if popup && !open && !self.open_collection(input.tree, input.surface, id, seat) {
-                    return false;
-                }
-                let now = input.tree.input_time();
-                if let Some(index) = self
-                    .collection_mut(id)
-                    .and_then(|collection| collection.typeahead(now, text))
-                {
-                    self.highlight(input.tree, input.surface, id, index, seat, true);
-                }
-            }
             _ => return false,
+        }
+        true
+    }
+
+    fn route_collection_typeahead(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        text: &str,
+    ) -> bool {
+        let seat = input.event.seat();
+        let now = Typeahead::input_time(input.tree);
+        let Some(collection) = self.collection_mut(id) else {
+            return false;
+        };
+        if !collection.typeahead.push(now, text) {
+            return false;
+        }
+        if collection.popup()
+            && !collection.open.presented
+            && !self.open_collection(input.tree, input.surface, id, seat)
+        {
+            return false;
+        }
+        if let Some(index) = self
+            .collection(id)
+            .and_then(|collection| collection.typeahead_match(input.tree, seat))
+        {
+            self.highlight(input.tree, input.surface, id, index, seat, true);
         }
         true
     }

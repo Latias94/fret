@@ -56,7 +56,9 @@ use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
 use crate::sandbox::{Sandbox, SandboxTags};
-use crate::schema::{ControlPortSpec, PartSpec, ProjectionSpec, PropSpec, PropType};
+use crate::schema::{
+    ControlMetadata, ControlPortSpec, PartSpec, ProjectionSpec, PropSpec, PropType,
+};
 use crate::store::{BindingExpr, Extern};
 use crate::value::{PathInterner, UiValue, ValueKind};
 
@@ -91,12 +93,13 @@ data_records! {
         pub sandbox_tag: SandboxTags,
         properties: &'static [PropSpec], parts: Option<&'static [PartSpec]>,
         ports: &'static [ControlPortSpec], projections: &'static [ProjectionSpec],
+        control_metadata: ControlMetadata,
         default_kind: Option<fn() -> NodeKind>, default_focusable: Option<bool>,
         default_semantics: Option<fn() -> SemanticsNode>, default_overflow: Option<[Overflow; 2]>,
         checked_scope: bool,
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
-    [Clone, Copy] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
+    [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
     /// Coalesced changes since the last delta drain, in node ID order.
     [Default, PartialEq, Eq] pub struct MountDelta {
         pub spawned: Vec<NodeId>, pub props_changed: Vec<NodeId>, pub removed: Vec<NodeId>,
@@ -111,6 +114,7 @@ data_records! {
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
+        conditional_children: bool,
         link_scope: usize, explicit_id: bool, has_links: bool,
         visual: Option<semantics::VisualLink>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
@@ -162,6 +166,31 @@ pub enum EnvironmentScope {
 pub type CustomTagSpec = TagSpec;
 
 impl TagSpec {
+    pub fn is_compatible_with(&self, other: &Self) -> bool {
+        fn same_factory<Output>(
+            left: Option<fn() -> Output>,
+            right: Option<fn() -> Output>,
+        ) -> bool {
+            match (left, right) {
+                (None, None) => true,
+                (Some(left), Some(right)) => std::ptr::fn_addr_eq(left, right),
+                _ => false,
+            }
+        }
+        self.tag == other.tag
+            && self.props == other.props
+            && self.sandbox_tag == other.sandbox_tag
+            && self.properties == other.properties
+            && self.parts == other.parts
+            && self.ports == other.ports
+            && self.projections == other.projections
+            && self.control_metadata == other.control_metadata
+            && same_factory(self.default_kind, other.default_kind)
+            && same_factory(self.default_semantics, other.default_semantics)
+            && self.default_focusable == other.default_focusable
+            && self.default_overflow == other.default_overflow
+            && self.checked_scope == other.checked_scope
+    }
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
         Self {
             tag,
@@ -171,6 +200,7 @@ impl TagSpec {
             parts: None,
             ports: &[],
             projections: &[],
+            control_metadata: ControlMetadata::EMPTY,
             default_kind: None,
             default_focusable: None,
             default_semantics: None,
@@ -207,6 +237,16 @@ impl TagSpec {
 
     pub const fn projections(&self) -> &'static [ProjectionSpec] {
         self.projections
+    }
+
+    /// Declares the behavior associated with the root and the parts in [`Self::with_parts`].
+    pub const fn with_control_behavior(mut self, metadata: ControlMetadata) -> Self {
+        self.control_metadata = metadata;
+        self
+    }
+
+    pub const fn control_metadata(&self) -> ControlMetadata {
+        self.control_metadata
     }
 
     /// Includes the exact kinds and required flags of registered extension properties.

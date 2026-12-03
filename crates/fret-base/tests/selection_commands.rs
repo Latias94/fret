@@ -287,6 +287,15 @@ fn listbox_groups_skip_disabled_and_multiselect_with_typeahead() {
             ui.state(skin).accepted_value(),
             &UiValue::List(["aster".into(), "cedar".into()].into())
         );
+        assert_eq!(ui.state(skin).reason(), fret_core::ChangeReason::StepKey);
+        assert!(ui.pointer(cypress, true).consumed);
+        assert!(ui.pointer(cypress, false).consumed);
+        assert_eq!(
+            ui.state(skin).reason(),
+            fret_core::ChangeReason::TriggerToggle
+        );
+        assert!(ui.pointer(cypress, true).consumed);
+        assert!(ui.pointer(cypress, false).consumed);
         assert!(
             ui.tree
                 .semantic_flags(cedar)
@@ -409,7 +418,7 @@ fn multiple_select_stays_open_and_an_anchor_click_toggles_it() {
         assert!(ui.tree.semantic_node(popup).unwrap().multiselectable);
         ui.key(KeyCode::Space);
         ui.key(KeyCode::Character("c".into()));
-        ui.key(KeyCode::Space);
+        ui.key(KeyCode::Enter);
         assert_eq!(
             ui.state(skin).accepted_value(),
             &UiValue::List(["aster".into(), "cedar".into()].into())

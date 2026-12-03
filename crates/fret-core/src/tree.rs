@@ -677,7 +677,15 @@ impl UiTree {
         /// Applies a style edit with the same invalidation as [`Self::set_style`].
         pub(crate) fn style_mut(&mut self, id: NodeId, edit: impl FnOnce(&mut NodeStyle)) -> Result<(), TreeError> = {
             let mut style = self.style(id).ok_or(TreeError::MissingNode)?;
+            let authored_focus = style.focus_mode;
+            let effective_focus = self.focus_mode(id);
+            style.focus_mode = effective_focus;
             edit(&mut style);
+            if style.focus_mode == effective_focus {
+                style.focus_mode = authored_focus;
+            } else {
+                self.set_control_focus_mode(id, None);
+            }
             self.write_style(id, style, false)
         };
         /// Updates the fill color with paint-only invalidation.

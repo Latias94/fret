@@ -1,0 +1,217 @@
+use std::time::Duration;
+
+use fret_core::{InputEvent, KeyCode, NodeId, UiTree, input::ControlKeys};
+
+/// Buffered prefix navigation over the caller's ordered, eligible items.
+#[derive(Debug)]
+pub struct Typeahead {
+    query: String,
+    typed_at: Duration,
+    timeout: Duration,
+    start_after_current: bool,
+}
+
+impl Default for Typeahead {
+    fn default() -> Self {
+        Self::with_timeout(Self::DEFAULT_TIMEOUT)
+    }
+}
+
+impl Typeahead {
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(700);
+
+    pub const fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            query: String::new(),
+            typed_at: Duration::ZERO,
+            timeout,
+            start_after_current: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.query.clear();
+    }
+
+    /// Reports whether the buffer is still active at the injected input time.
+    pub fn is_active(&self, now: Duration) -> bool {
+        !self.query.is_empty()
+            && now
+                .checked_sub(self.typed_at)
+                .is_some_and(|elapsed| elapsed < self.timeout)
+    }
+
+    /// Buffers printable or committed text, returning whether it belongs to typeahead.
+    /// A standalone space only belongs to an existing query.
+    pub fn push(&mut self, now: Duration, text: &str) -> bool {
+        if !self.is_active(now) {
+            self.clear();
+        }
+        if text.is_empty()
+            || text.chars().any(char::is_control)
+            || text == " " && self.query.is_empty()
+        {
+            return false;
+        }
+        let repeated = text != " "
+            && text.chars().count() == 1
+            && self.query.chars().count() == 1
+            && lowercase_chars(&self.query).eq(lowercase_chars(text));
+        self.start_after_current = self.query.is_empty() || repeated;
+        if !repeated {
+            self.query.push_str(text);
+        }
+        self.typed_at = now;
+        true
+    }
+
+    /// Finds the next case-insensitive prefix match, wrapping once. Return `None` from
+    /// `label` for disabled or otherwise ineligible items.
+    pub fn find<Label: AsRef<str>>(
+        &self,
+        len: usize,
+        current: Option<usize>,
+        mut label: impl FnMut(usize) -> Option<Label>,
+    ) -> Option<usize> {
+        if self.query.is_empty() {
+            return None;
+        }
+        let start = current
+            .filter(|&index| index < len)
+            .map_or(0, |index| index + usize::from(self.start_after_current));
+        (start..len).chain(0..start).find(|&index| {
+            label(index).is_some_and(|label| {
+                let mut label = lowercase_chars(label.as_ref());
+                lowercase_chars(&self.query).all(|ch| label.next() == Some(ch))
+            })
+        })
+    }
+
+    pub(crate) const KEYS: ControlKeys = ControlKeys::TYPEAHEAD;
+
+    pub(crate) fn input_time(tree: &UiTree) -> Duration {
+        Duration::try_from_secs_f64(tree.input_time()).unwrap_or(Duration::MAX)
+    }
+
+    pub(crate) fn input_owner(
+        tree: &UiTree,
+        surface: NodeId,
+        event: &InputEvent,
+        before: Option<NodeId>,
+        target: Option<NodeId>,
+    ) -> Option<NodeId> {
+        if matches!(event, InputEvent::TextCommit(_)) {
+            return before.filter(|&node| {
+                target == Some(node)
+                    && tree.window_has_focus(surface)
+                    && !tree.is_text_editing(node)
+            });
+        }
+        tree.input_control_key()
+    }
+
+    /// Resolves printable key strokes and committed text for a non-editing owner.
+    pub fn input_text(event: &InputEvent, composing: bool) -> Option<&str> {
+        if composing {
+            return None;
+        }
+        match event {
+            InputEvent::KeyDown { stroke, .. } if !stroke.modifiers.shortcut() => {
+                match &stroke.key {
+                    KeyCode::Character(text) => Some(text.as_str()),
+                    KeyCode::Space => Some(" "),
+                    _ => None,
+                }
+            }
+            InputEvent::TextCommit(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn lowercase_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::{KeyStroke, Modifiers};
+
+    #[test]
+    fn single_character_cycles_case_insensitively_and_skips_disabled_items() {
+        let labels = [Some("Alpine"), None, Some("Aster")];
+        let mut matcher = Typeahead::default();
+        for (millis, text, current, expected) in [
+            (0, "a", Some(0), 2),
+            (100, "A", Some(2), 0),
+            (200, "a", Some(0), 2),
+        ] {
+            assert!(matcher.push(Duration::from_millis(millis), text));
+            assert_eq!(
+                matcher.find(labels.len(), current, |index| labels[index]),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn space_extends_a_live_query_and_the_injected_timeout_resets_it() {
+        let labels = ["Foo", "Foo Bar", "Foo Baz"];
+        let mut matcher = Typeahead::default();
+        assert!(!matcher.push(Duration::ZERO, " "));
+        assert!(matcher.push(Duration::ZERO, "FOO"));
+        assert!(matcher.push(Duration::from_millis(699), " "));
+        assert_eq!(
+            matcher.find(labels.len(), Some(0), |index| Some(labels[index])),
+            Some(1)
+        );
+        assert!(matcher.push(Duration::from_millis(700), "BaZ"));
+        assert_eq!(
+            matcher.find(labels.len(), Some(1), |index| Some(labels[index])),
+            Some(2)
+        );
+        assert!(!matcher.push(Duration::from_millis(1400), " "));
+        assert!(!matcher.push(Duration::from_millis(1401), "\n"));
+        assert!(matcher.push(Duration::from_millis(1401), "a"));
+        assert!(!matcher.push(Duration::ZERO, " "));
+        assert_eq!(
+            matcher.find(labels.len(), None, |index| Some(labels[index])),
+            None
+        );
+    }
+
+    #[test]
+    fn text_routing_ignores_shortcuts_and_composition() {
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            Modifiers {
+                meta: true,
+                ..Default::default()
+            },
+        ] {
+            for key in [KeyCode::Space, KeyCode::Character("p".into())] {
+                let event = InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(key, modifiers),
+                    repeat: false,
+                };
+                assert_eq!(Typeahead::input_text(&event, false), None);
+            }
+        }
+        let preedit = InputEvent::ImePreedit {
+            text: "林".into(),
+            selection_utf16: None,
+        };
+        assert_eq!(Typeahead::input_text(&preedit, false), None);
+        let commit = InputEvent::TextCommit("林".into());
+        assert_eq!(Typeahead::input_text(&commit, true), None);
+        assert_eq!(Typeahead::input_text(&commit, false), Some("林"));
+    }
+}

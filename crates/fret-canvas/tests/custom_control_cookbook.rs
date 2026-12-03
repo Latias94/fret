@@ -265,6 +265,7 @@ pub(crate) mod fixture {
                     surface,
                     tx,
                     channel,
+                    ..
                 } = action
                 else {
                     panic!("unexpected timeline action {action:?}")

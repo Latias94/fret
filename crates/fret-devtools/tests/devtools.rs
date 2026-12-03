@@ -693,6 +693,7 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
                 path,
                 mode: EditMode::Absolute("private-credential".into()),
                 phase: EditPhase::Live,
+                reason: fret_core::ChangeReason::Typing,
                 source_kind: ChangeSource::Keyboard,
                 seat: SeatId::PRIMARY,
                 surface,

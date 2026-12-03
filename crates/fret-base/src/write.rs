@@ -1,8 +1,10 @@
-use fret_core::{ChangeSource, EditMode, NodeId, SeatId, SurfaceOrigin, TransactionId, UiTree};
+use fret_core::{
+    ChangeReason, ChangeSource, EditMode, NodeId, SeatId, SurfaceOrigin, TransactionId, UiTree,
+};
 use fret_data::{PathId, UiValue, expr::VectorChannel};
 use smol_str::SmolStr;
 
-use crate::{ControlId, ControlState};
+use crate::{ControlId, ControlState, controls::drag_number::Scrub};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EditKey {
@@ -46,6 +48,7 @@ pub(crate) struct Draft {
     pub target_identity: u64,
     pub surface: SurfaceOrigin,
     pub source: ChangeSource,
+    pub reason: ChangeReason,
     pub value: UiValue,
     pub mode: EditMode,
     pub phase: DraftPhase,
@@ -90,14 +93,6 @@ impl ControlState {
             Some(DraftPhase::Settling | DraftPhase::AwaitingReceipt)
         )
     }
-}
-
-#[derive(Debug)]
-pub(crate) struct Scrub {
-    pub pointer: fret_core::PointerId,
-    pub target: fret_core::NodeId,
-    pub baseline: f64,
-    pub travel: f64,
 }
 
 #[derive(Debug)]

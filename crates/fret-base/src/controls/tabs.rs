@@ -1,21 +1,87 @@
 use std::time::Duration;
 
 use fret_core::{
-    FocusMode, NodeId, PointerFilter, PseudoState, SeatId, UiTree,
+    ChangeReason, EditPhase, FocusMode, NodeId, PointerFilter, PseudoState, SeatId, UiTree,
     behaviors::KeepLifecycle,
     input::{ControlKeys, KeyCode},
     layout::{Length, Position},
-    semantics::Orientation,
+    semantics::{Orientation, SemanticsRole as Role},
 };
-use fret_data::{DataStore, UiValue, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, SandboxTags, UiValue,
+    patch::MountedBlueprint,
+    schema::{PropSpec, PropType},
+};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ControlProjector, ControlState, PartBinding,
+    ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
+    ControlState, EditProposal, EffectOp, PartBinding, PartCardinality as Count, PortKind,
+    StepOutput,
     projector::{Projection, activatable, activation},
-    registry::{CLOSE, INDICATOR, PANEL, STRIP, TAB},
+    registry::{
+        CLOSE, INDICATOR, PANEL, STRIP, TAB, action_port, project, schema_parts, value_ports,
+    },
+};
+
+const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
+const PARTS: [ControlPartSpec; 5] = [
+    ControlPartSpec::new(STRIP.0, Count::ZeroOrOne),
+    ControlPartSpec::new(TAB.0, Count::OneOrMore),
+    ControlPartSpec::new(PANEL.0, Count::ZeroOrMore),
+    ControlPartSpec::new(CLOSE.0, Count::ZeroOrMore),
+    ControlPartSpec::new(INDICATOR.0, Count::ZeroOrOne),
+];
+const STATUS: &[&str] = &["data-state", "data-invalid", "data-disabled"];
+const ORIENTED: &[&str] = &["data-orientation", "data-invalid", "data-disabled"];
+const SELECTION: &[&str] = &["data-state", "data-active", "data-invalid", "data-disabled"];
+
+pub(crate) const SPEC: ControlSpec = ControlSpec {
+    tag: "tabs",
+    kind: ControlKind::Tabs,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &PARTS,
+    ports: &[
+        value_ports(VALUE)[0],
+        value_ports(VALUE)[1],
+        action_port("close"),
+    ],
+    schema_parts: &schema_parts(PARTS),
+    properties: &[
+        VALUE.value_properties()[0],
+        VALUE.value_properties()[1],
+        PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"])),
+        PropSpec::new("activation", PropType::Enum(&["automatic", "manual"])),
+        PropSpec::new(
+            "keep-lifecycle",
+            PropType::Enum(&["keep", "release", "destroy"]),
+        ),
+        PropSpec::new(
+            "indicator-space",
+            PropType::Enum(&["layout", "transformed"]),
+        ),
+        PropSpec::new("indicator-duration", PropType::Scalar),
+    ],
+    projections: &[
+        project(None, Role::Tabs, PseudoState::INVALID, ORIENTED),
+        project(Some(STRIP), Role::Tabs, PseudoState::INVALID, ORIENTED),
+        project(
+            Some(TAB),
+            Role::Tab,
+            PseudoState::SELECTED.union(PseudoState::INVALID),
+            SELECTION,
+        ),
+        project(Some(PANEL), Role::TabPanel, PseudoState::INVALID, SELECTION),
+        project(Some(CLOSE), Role::Button, PseudoState::empty(), STATUS),
+        project(Some(INDICATOR), Role::Box, PseudoState::empty(), &[]),
+    ],
+    focus_owner: Some(TAB),
+    active_descendant_target: None,
+    keyed_parts: &[TAB, PANEL, CLOSE],
+    visual_outputs: ORIENTED,
+    parked_input_keepalive: true,
 };
 
 #[derive(Debug)]
@@ -52,6 +118,46 @@ pub(crate) struct Tab {
     pub panel: Option<NodeId>,
     pub close: Option<NodeId>,
     pub closable: bool,
+}
+
+pub(crate) enum Event {
+    Activate(NodeId),
+    Navigate(NodeId),
+}
+
+pub(crate) fn step(
+    state: &Tabs,
+    event: Event,
+    view: ControlReadView<'_>,
+) -> StepOutput<Option<NodeId>> {
+    let (header, navigate) = match event {
+        Event::Activate(header) => (header, false),
+        Event::Navigate(header) => (header, true),
+    };
+    for tab in &state.tabs {
+        if tab.header != header {
+            continue;
+        }
+        let mut result = StepOutput::default();
+        if navigate {
+            result.effects.push(EffectOp::Focus(header));
+            result.changes = Some(header);
+        }
+        if view.writable && (!navigate || state.automatic) {
+            let reason = if navigate {
+                ChangeReason::StepKey
+            } else {
+                ChangeReason::TriggerToggle
+            };
+            result.proposal = Some(EditProposal::absolute(
+                UiValue::from(tab.key.as_str()),
+                EditPhase::Commit,
+                reason,
+            ));
+        }
+        return result;
+    }
+    StepOutput::default()
 }
 
 impl Tabs {

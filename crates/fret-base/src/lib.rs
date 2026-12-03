@@ -3,23 +3,29 @@
 
 mod controls;
 mod fuzzy;
+mod mounted_parts;
 mod overlay;
 mod port;
 mod projector;
 mod registry;
 mod runtime;
 mod spec;
+mod step;
 mod surface;
+mod typeahead;
 mod virtual_axis;
 mod write;
 
+pub use fret_core::ChangeReason;
 pub use fret_data::schema::{ControlAttachError, ControlAttachErrorKind};
 pub use fuzzy::{FuzzyMatch, fuzzy_match};
+pub use mounted_parts::MountedParts;
 pub use overlay::{DismissAttempt, DismissReason, OverlayOpenState};
 pub use port::{LocalSlotId, PortDelta, PortMode, ReadPort, ValuePort};
-pub use projector::ControlProjector;
+pub use projector::{ControlProjector, Projection};
 pub use registry::{CONTROL_SPECS, CONTROL_TAGS, ControlId, PartBinding, PartDelta, PartOwner};
 pub use runtime::collection::{Collection, CollectionItem, CommandMatch};
+pub use runtime::form::{FieldValidationState, ValidationKey};
 pub use runtime::toasts::{Toast, ToastId, ToastPresentation, ToastTimer};
 pub use runtime::tree_view::{
     IndentGuideSpan, IndentGuides, StickyParent, TreeRow, TreeRowInfo, TreeView, TreeViewError,
@@ -27,12 +33,15 @@ pub use runtime::tree_view::{
 };
 pub use runtime::{
     BaseDelta, BaseRuntime, ControlEvent, ControlInput, ControlInputSnapshot, ControlState,
+    ControlledPort,
 };
 pub use spec::{
-    ControlKind, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality, PartId,
-    PartPlacement, PortKind, ProjectionSpec,
+    ControlKind, ControlMetadata, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality,
+    PartId, PartPlacement, PortKind, ProjectionSpec,
 };
+pub use step::{ControlReadView, EditOrigin, EditProposal, EffectOp, StepOutput};
 pub use surface::UiSurfaceRuntime;
+pub use typeahead::Typeahead;
 pub use virtual_axis::{
     BandInsert, NodePool, NodeSlotToken, PoolChange, ScrollAlign, ScrollAnchor, ScrollFrame,
     SegmentTree, SizeModel, StickyHeader, VirtualAxis, VirtualAxisError, VirtualPlan,

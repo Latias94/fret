@@ -1264,7 +1264,15 @@ impl UiTree {
     accessors! {
         fn tab_rank(&self, id: NodeId) -> i32 = self.styles.tab_indices.get(id).copied().filter(|&i| i > 0).unwrap_or(i32::MAX);
         /// Returns the retained focus policy of a node.
-        pub fn focus_mode(&self, id: NodeId) -> FocusMode = self.styles.flags.get(id).map_or(FocusMode::None, |style| style.focus_mode());
+        pub fn focus_mode(&self, id: NodeId) -> FocusMode = self.input.control_focus_modes.get(id).copied()
+            .unwrap_or_else(|| self.styles.flags.get(id).map_or(FocusMode::None, |style| style.focus_mode()));
+        pub fn set_control_focus_mode(&mut self, id: NodeId, mode: Option<FocusMode>) -> () = {
+            if self.kind(id).is_none() || self.input.control_focus_modes.get(id).copied() == mode { return; }
+            let previous = self.focus_mode(id);
+            if let Some(mode) = mode { self.input.control_focus_modes.insert(id, mode); }
+            else { self.input.control_focus_modes.remove(id); }
+            if self.focus_mode(id) != previous { self.mark_semantics(id); }
+        };
         fn can_focus(&self, id: NodeId) -> bool = self.focus_mode(id) == FocusMode::All
             && self.styles.tab_indices.get(id).is_none_or(|&index| index >= 0);
         pub(crate) fn accepts_pointer_focus(&self, id: NodeId) -> bool = self.accepts_focus_cause(id, FocusCause::Pointer);

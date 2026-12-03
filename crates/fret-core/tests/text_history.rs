@@ -426,6 +426,26 @@ fn bind(tree: &mut UiTree, id: NodeId, commit: CommitPolicy) {
     );
 }
 
+#[test]
+fn escape_reports_the_reason_for_a_text_session_cancel() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "original", false);
+    bind(&mut tree, id, CommitPolicy::Session);
+    assert!(tree.set_focus_in(id, id));
+    commit(&mut tree, id, " edited");
+    let _: Vec<_> = tree.drain_actions().collect();
+    press(&mut tree, id, KeyCode::Escape);
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::SetPath {
+            phase: EditPhase::Cancel,
+            reason: fret_core::ChangeReason::Escape,
+            ..
+        }]
+    ));
+    assert_eq!(draft(&tree, id), "original");
+}
+
 fn assert_actions(tree: &mut UiTree, id: NodeId, changes: &[(EditPhase, &str, ChangeSource)]) {
     let actions: Vec<_> = tree.drain_actions().collect();
     assert_eq!(actions.len(), changes.len());

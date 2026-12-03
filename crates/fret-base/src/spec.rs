@@ -1,10 +1,55 @@
+use fret_core::{PseudoState, semantics::SemanticsRole};
 use fret_data::{
     SandboxTags,
     patch::CustomTagSpec,
     schema::{PartSpec, PropSpec},
 };
 
-pub use fret_data::schema::{ControlPortSpec, PartId, PartPlacement, PortKind, ProjectionSpec};
+pub use fret_data::schema::{
+    ControlMetadata, ControlPortSpec, PartId, PartPlacement, PortKind, ProjectionSpec,
+};
+
+pub(crate) const fn schema_parts<const COUNT: usize>(
+    parts: [ControlPartSpec; COUNT],
+) -> [PartSpec; COUNT] {
+    let mut result = [PartSpec::optional(""); COUNT];
+    let mut index = 0;
+    while index < COUNT {
+        result[index] = parts[index].to_part_spec();
+        index += 1;
+    }
+    result
+}
+
+pub(crate) const fn project(
+    part: Option<PartId>,
+    role: SemanticsRole,
+    pseudo_states: PseudoState,
+    state_attrs: &'static [&'static str],
+) -> ProjectionSpec {
+    ProjectionSpec {
+        part,
+        role,
+        pseudo_states,
+        state_attrs,
+    }
+}
+
+pub(crate) const fn action_port(name: &'static str) -> ControlPortSpec {
+    ControlPortSpec {
+        name,
+        kind: PortKind::Action,
+        default_prop: None,
+        request_action: None,
+    }
+}
+
+pub(crate) const fn value_ports(value: ControlPortSpec) -> [ControlPortSpec; 2] {
+    let Some(name) = value.request_action else {
+        panic!("missing request action")
+    };
+    [value, action_port(name)]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -111,17 +156,33 @@ pub struct ControlSpec {
     pub parts: &'static [ControlPartSpec],
     pub ports: &'static [ControlPortSpec],
     pub projections: &'static [ProjectionSpec],
+    pub focus_owner: Option<PartId>,
+    pub active_descendant_target: Option<PartId>,
+    pub keyed_parts: &'static [PartId],
+    pub visual_outputs: &'static [&'static str],
+    pub parked_input_keepalive: bool,
     pub(crate) schema_parts: &'static [PartSpec],
     pub(crate) properties: &'static [PropSpec],
 }
 
 impl ControlSpec {
+    pub const fn control_metadata(&self) -> ControlMetadata {
+        ControlMetadata {
+            focus_owner: self.focus_owner,
+            active_descendant_target: self.active_descendant_target,
+            keyed_parts: self.keyed_parts,
+            visual_outputs: self.visual_outputs,
+            parked_input_keepalive: self.parked_input_keepalive,
+        }
+    }
+
     pub const fn to_custom_tag_spec(&self) -> CustomTagSpec {
         CustomTagSpec::new(self.tag, &[])
             .with_sandbox_tag(self.sandbox_tag)
             .with_parts(self.schema_parts)
             .with_properties(self.properties)
             .with_control_metadata(self.ports, self.projections)
+            .with_control_behavior(self.control_metadata())
     }
 
     pub(crate) fn value_port(&self) -> Option<ControlPortSpec> {

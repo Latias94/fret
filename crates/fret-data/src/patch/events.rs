@@ -337,6 +337,7 @@ impl Prepared {
                             mode: EditMode::Absolute(value),
                             phase: EditPhase::Commit,
                             source_kind: event.source_kind,
+                            reason: fret_core::ChangeReason::Programmatic,
                             seat: event.seat,
                             surface: event.surface,
                             tx: event.tx,

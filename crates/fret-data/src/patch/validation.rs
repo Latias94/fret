@@ -16,8 +16,8 @@ use crate::blueprint::{
 };
 use crate::expr::{CompiledExpr, EvalScratch, PathAccess};
 use crate::schema::{
-    BUILTIN_TAGS, ControlAttachError, ControlAttachErrorKind, PartPlacement, PartSpec, PropType,
-    TagSpec, canonical_property, property_kind,
+    BUILTIN_TAGS, ControlAttachError, ControlAttachErrorKind, PartPlacement, PartSpec, PortKind,
+    PropType, TagSpec, canonical_property, property_kind,
 };
 use crate::{UiValue, ValueKind};
 
@@ -211,6 +211,102 @@ impl<'a> Signature<'a> {
 
 pub(super) fn validate_source(module: &CompiledModule, source: &UiBlueprint) -> Parsed<()> {
     SourceValidation::new(module, source, false)?.declarations()
+}
+
+pub(super) fn validate_control_descriptors(tags: &[TagSpec]) -> Parsed<()> {
+    for (index, tag) in tags.iter().enumerate() {
+        if tags[..index]
+            .iter()
+            .any(|prior| prior.tag == tag.tag && !prior.is_compatible_with(tag))
+        {
+            return fail(
+                Span::default(),
+                format!("conflicting descriptors for tag `{}`", tag.tag),
+            );
+        }
+        let mut projections = FxHashSet::default();
+        for projection in tag.projections() {
+            if !projections.insert(projection.part) {
+                return fail(
+                    Span::default(),
+                    format!(
+                        "`{}` has duplicate projections for {:?}",
+                        tag.tag, projection.part
+                    ),
+                );
+            }
+        }
+        for port in tag
+            .ports()
+            .iter()
+            .filter(|port| port.kind != PortKind::Action)
+        {
+            if let Some(name) = port.default_prop
+                && (name == port.name
+                    || !tag
+                        .property(name)
+                        .zip(tag.property(port.name))
+                        .is_some_and(|(default, value)| default.kind == value.kind))
+            {
+                return fail(
+                    Span::default(),
+                    format!(
+                        "`{}` port `{}` has invalid default_prop `{name}`",
+                        tag.tag, port.name
+                    ),
+                );
+            }
+        }
+        let metadata = tag.control_metadata();
+        let references = [
+            ("focus_owner", metadata.focus_owner),
+            (
+                "active_descendant_target",
+                metadata.active_descendant_target,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, part)| Some((field, part?)))
+        .chain(
+            metadata
+                .keyed_parts
+                .iter()
+                .map(|&part| ("keyed_parts", part)),
+        )
+        .chain(
+            tag.projections()
+                .iter()
+                .filter_map(|projection| Some(("projections", projection.part?))),
+        );
+        for (field, part) in references {
+            if !tag.parts().iter().any(|declared| declared.name == part.0) {
+                return fail(
+                    Span::default(),
+                    format!(
+                        "`{}` control descriptor `{field}` references undeclared part `{}`",
+                        tag.tag, part.0,
+                    ),
+                );
+            }
+        }
+        for part in tag.parts().iter().filter(|part| part.paired_key.is_some()) {
+            let counterpart = part.paired_key.unwrap_or_default();
+            if counterpart == part.name
+                || ![part.name, counterpart]
+                    .into_iter()
+                    .all(|name| metadata.keyed_parts.iter().any(|part| part.0 == name))
+            {
+                return fail(
+                    Span::default(),
+                    format!(
+                        "`{}` has invalid keyed-part pairing `{}` / `{counterpart}`",
+                        tag.tag, part.name
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_properties(module: &CompiledModule) -> Vec<BlueprintError> {
@@ -990,6 +1086,11 @@ impl<'a> SourceValidation<'a> {
             return Ok(());
         };
         let scope = scope.children();
+        if !spec.control_metadata().keyed_parts.is_empty() {
+            let mut keys = PartKeys::new(spec);
+            self.static_part_keys(&node.children, &scope, &mut keys)?;
+            keys.finish(node.span)?;
+        }
         for part in spec.parts().iter().filter(|part| constrained(part)) {
             let query = PartQuery {
                 owner: spec.tag,
@@ -1041,6 +1142,39 @@ impl<'a> SourceValidation<'a> {
                     }
                     .into());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn static_part_keys(
+        &self,
+        nodes: &[Node],
+        scope: &PartScope<'_>,
+        keys: &mut PartKeys,
+    ) -> Parsed<()> {
+        for node in nodes
+            .iter()
+            .filter(|node| projected_content(node) && !scope.skips(node))
+        {
+            if is_flow(&node.tag)
+                || node.prop("when").is_some()
+                || node.entries.iter().any(is_rest_marker)
+            {
+                keys.complete = false;
+                continue;
+            }
+            match self.static_part(node, scope) {
+                Some(UiValue::Str(part)) => {
+                    let item_key = node.prop("item-key");
+                    let key = item_key.map_or_else(|| node.key(), Entry::as_str);
+                    keys.observe(&part, key, item_key.is_none().then_some(""), node.span)?;
+                }
+                None => keys.complete = false,
+                _ => {}
+            }
+            if part_boundary(self.module, &node.tag).is_none() {
+                self.static_part_keys(&node.children, &scope.children(), keys)?;
             }
         }
         Ok(())
@@ -1591,7 +1725,9 @@ fn has_part_constraints(spec: &TagSpec) -> bool {
 }
 
 fn needs_part_validation(spec: &TagSpec) -> bool {
-    has_part_constraints(spec) || !spec.projections().is_empty()
+    has_part_constraints(spec)
+        || !spec.projections().is_empty()
+        || !spec.control_metadata().keyed_parts.is_empty()
 }
 
 fn part_boundary(module: &CompiledModule, tag: &str) -> Option<TagSpec> {
@@ -1608,6 +1744,116 @@ struct PartRequirements {
     owner: TagSpec,
     span: Span,
     parts: SmallVec<[PartCount; 4]>,
+    keys: PartKeys,
+}
+
+struct PartKeys {
+    owner: TagSpec,
+    complete: bool,
+    dynamic: FxHashSet<&'static str>,
+    literals: FxHashMap<&'static str, FxHashSet<SmolStr>>,
+    scoped_keys: FxHashSet<(&'static str, SmolStr, Option<SmolStr>)>,
+}
+
+impl PartKeys {
+    fn new(owner: TagSpec) -> Self {
+        Self {
+            owner,
+            complete: true,
+            dynamic: FxHashSet::default(),
+            literals: FxHashMap::default(),
+            scoped_keys: FxHashSet::default(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        part: &str,
+        key: Option<&str>,
+        scope: Option<&str>,
+        span: Span,
+    ) -> Parsed<()> {
+        let Some(name) = self
+            .owner
+            .control_metadata()
+            .keyed_parts
+            .iter()
+            .find(|name| name.0 == part)
+            .map(|name| name.0)
+        else {
+            return Ok(());
+        };
+        if let Some(key) = key {
+            let literals = self.literals.entry(name).or_default();
+            let key_owned = SmolStr::new(key);
+            if (scope.is_none() && literals.contains(key))
+                || (scope.is_some() && self.scoped_keys.contains(&(name, key_owned.clone(), None)))
+                || !self
+                    .scoped_keys
+                    .insert((name, key_owned.clone(), scope.map(SmolStr::new)))
+            {
+                return fail(
+                    span,
+                    format!(
+                        "`{}` has duplicate key `{key}` on part `{name}`",
+                        self.owner.tag
+                    ),
+                );
+            }
+            literals.insert(key_owned);
+        } else {
+            self.dynamic.insert(name);
+        }
+        Ok(())
+    }
+
+    fn finish(self, span: Span) -> Parsed<()> {
+        if self.complete {
+            for part in self.owner.parts() {
+                let Some(counterpart) = part.paired_key.filter(|name| !self.dynamic.contains(name))
+                else {
+                    continue;
+                };
+                let other = self.literals.get(counterpart);
+                if let Some(key) = self
+                    .literals
+                    .get(part.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&key| other.is_none_or(|other| !other.contains(key)))
+                    .min()
+                {
+                    return fail(
+                        span,
+                        format!(
+                            "`{}` part `{}` has unmatched key `{key}` (expected part `{counterpart}`)",
+                            self.owner.tag, part.name
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mounted_part_key(node: &MountedNode) -> (Option<&str>, Option<&str>) {
+    match node
+        .props
+        .iter()
+        .chain(&node.rules.props)
+        .rfind(|prop| prop.0 == "item-key")
+    {
+        Some(super::Property(_, super::PropertyValue::Literal(value), _)) => (value.as_str(), None),
+        Some(_) => (None, None),
+        None => (
+            node.identity
+                .ordinal
+                .is_none()
+                .then_some(node.identity.key.as_str()),
+            Some(node.identity.group.as_str()),
+        ),
+    }
 }
 
 impl PartRequirements {
@@ -1615,6 +1861,7 @@ impl PartRequirements {
         Self {
             owner: spec,
             span,
+            keys: PartKeys::new(spec),
             parts: spec
                 .parts()
                 .iter()
@@ -1690,7 +1937,7 @@ impl PartRequirements {
                 return missing_part(self.owner.tag, self.span, part.spec, part.count);
             }
         }
-        Ok(())
+        self.keys.finish(self.span)
     }
 }
 
@@ -1700,14 +1947,23 @@ fn validate_parts(
     parent: PartParent<'_>,
     mut enclosing: Option<&mut PartRequirements>,
 ) -> Parsed<()> {
-    for Desired { node, children, .. } in children {
+    for Desired {
+        node,
+        children,
+        conditional_children,
+        ..
+    } in children
+    {
         let name = node.style.part.as_deref();
         let nested = part_boundary(module, &node.tag);
         if let (Some(name), Some(parts)) = (name, enclosing.as_deref_mut()) {
             parts.observe(name, parent, node.span, nested)?;
+            let (key, scope) = mounted_part_key(node);
+            parts.keys.observe(name, key, scope, node.span)?;
         }
         if let Some(spec) = nested {
             let mut parts = PartRequirements::new(spec, node.span);
+            parts.keys.complete = !conditional_children;
             validate_parts(module, children, PartParent::Controller, Some(&mut parts))?;
             parts.finish()?;
         } else {
@@ -1764,6 +2020,7 @@ pub(super) fn validate_part_changes(
     pending.sort_unstable_by_key(|&(id, _, _)| id);
     for (id, spec, span) in pending {
         let mut parts = PartRequirements::new(spec, span);
+        parts.keys.complete = false;
         live.visit(tree.children(id), PartParent::Controller, &mut parts)?;
         parts.finish()?;
     }
@@ -1797,6 +2054,8 @@ impl LiveParts<'_> {
             let nested = part_boundary(self.module, &node.tag);
             if let Some(name) = name {
                 parts.observe(name, parent, node.span, nested)?;
+                let (key, scope) = mounted_part_key(node);
+                parts.keys.observe(name, key, scope, node.span)?;
             }
             if nested.is_none() {
                 let ancestor = PartAncestor {

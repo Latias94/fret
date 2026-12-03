@@ -88,12 +88,37 @@ impl ControlPortSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectionSpec {
     pub part: Option<PartId>,
     pub role: SemanticsRole,
     pub pseudo_states: PseudoState,
     pub state_attrs: &'static [&'static str],
+}
+
+/// Behavioral declarations for a control's root and named parts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ControlMetadata {
+    /// Primary focus owner. `None` means the control root.
+    pub focus_owner: Option<PartId>,
+    /// Part whose instances can be exposed as the active descendant.
+    pub active_descendant_target: Option<PartId>,
+    /// Parts addressed by logical keys, including recycled row parts.
+    pub keyed_parts: &'static [PartId],
+    /// Control-wide or shared state attributes, in addition to per-part outputs.
+    pub visual_outputs: &'static [&'static str],
+    /// Whether the control retains a resident editor while its surrounding UI is parked.
+    pub parked_input_keepalive: bool,
+}
+
+impl ControlMetadata {
+    pub const EMPTY: Self = Self {
+        focus_owner: None,
+        active_descendant_target: None,
+        keyed_parts: &[],
+        visual_outputs: &[],
+        parked_input_keepalive: false,
+    };
 }
 
 pub(crate) fn is_identity_property(name: &str) -> bool {
@@ -130,6 +155,7 @@ pub struct PartSpec {
     pub required_when: Option<&'static str>,
     pub placement: PartPlacement,
     pub live_bindings: bool,
+    pub paired_key: Option<&'static str>,
 }
 
 impl PartSpec {
@@ -149,6 +175,7 @@ impl PartSpec {
             required_when: None,
             placement: PartPlacement::Descendant,
             live_bindings: false,
+            paired_key: None,
         }
     }
 
@@ -173,6 +200,11 @@ impl PartSpec {
     /// Maintains bindings for a hidden part whose values are read by its controller.
     pub const fn with_live_bindings(mut self) -> Self {
         self.live_bindings = true;
+        self
+    }
+
+    pub const fn with_paired_key(mut self, counterpart: &'static str) -> Self {
+        self.paired_key = Some(counterpart);
         self
     }
 }

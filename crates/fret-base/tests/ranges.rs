@@ -745,15 +745,21 @@ fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract
     let snapped = [fine[0] + 4.0, fine[1]];
     assert!(ui.motion(fine, snapped));
     assert_eq!(ui.state("caliper").draft_value(), Some(&UiValue::F64(25.0)));
+    let actions = ui.actions();
+    assert!(
+        matches!(actions.as_slice(), [
+        UiAction::SetPath { phase: EditPhase::Begin, tx: begin, mode: EditMode::RelativeDelta(0.0), .. },
+        UiAction::SetPath { phase: EditPhase::Live, tx: fine, .. },
+        UiAction::SetPath { phase: EditPhase::Live, tx: snapped, mode: EditMode::RelativeDelta(5.0), .. },
+    ] if begin.0 == key.tx && [fine, snapped].into_iter().all(|tx| tx == begin)),
+        "{actions:?}"
+    );
     assert!(ui.pointer(PointerButton::Secondary, snapped, true));
     let _ = ui.pointer(PointerButton::Secondary, snapped, false);
     let _ = ui.pointer(PointerButton::Primary, snapped, false);
     let actions = ui.actions();
     assert!(
-        matches!(actions.as_slice(), [
-        UiAction::SetPath { phase: EditPhase::Begin, tx: begin, mode: EditMode::RelativeDelta(0.0), .. },
-        UiAction::SetPath { phase: EditPhase::Cancel, tx: cancel, .. },
-    ] if begin.0 == key.tx && cancel == begin),
+        matches!(actions.as_slice(), [UiAction::SetPath { phase: EditPhase::Cancel, tx, reason: fret_core::ChangeReason::Programmatic, .. }] if tx.0 == key.tx),
         "{actions:?}"
     );
     assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(20.0));
@@ -763,6 +769,35 @@ fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { .. }]),
         "{actions:?}"
+    );
+}
+
+#[test]
+fn number_release_cancels_when_the_domain_becomes_invalid() {
+    let source = number_source(
+        "bind:value=\"{calibration}\"",
+        "min=\"{lower}\" max=300 log-scale=#true",
+    );
+    let mut ui = Surface::new(
+        &source,
+        &[
+            ("calibration", UiValue::F64(20.0)),
+            ("lower", UiValue::F64(1.0)),
+        ],
+    );
+    let start = ui.center("knurl");
+    assert!(ui.pointer(PointerButton::Primary, start, true));
+    let key = ui.state("caliper").edit_key().unwrap();
+    let lower = ui.store.path("lower");
+    assert!(ui.store.set(lower, UiValue::F64(0.0)));
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.state("caliper").edit_key(), Some(key));
+    assert!(ui.pointer(PointerButton::Primary, start, false));
+    assert_eq!(ui.state("caliper").edit_key(), None);
+    assert!(
+        matches!(ui.actions().as_slice(), [UiAction::SetPath { phase: EditPhase::Cancel, tx, .. }] if tx.0 == key.tx)
     );
 }
 
@@ -877,6 +912,12 @@ fn mixed_number_scrub_applies_one_delta_to_each_selected_baseline() {
             ..
         },
         UiAction::SetPath {
+            phase: EditPhase::Live,
+            tx: live,
+            mode: live_mode,
+            ..
+        },
+        UiAction::SetPath {
             phase: EditPhase::Commit,
             tx: commit,
             mode,
@@ -887,6 +928,8 @@ fn mixed_number_scrub_applies_one_delta_to_each_selected_baseline() {
         panic!("expected one edit transaction, got {actions:?}");
     };
     assert_eq!(begin, commit);
+    assert_eq!(live, commit);
+    assert_eq!(live_mode, mode);
     assert_eq!(mode, &EditMode::RelativeDelta(12.0));
     assert_eq!(mode.apply_to(&UiValue::F64(25.0)), Some(UiValue::F64(37.0)));
     assert_eq!(mode.apply_to(&UiValue::F64(62.0)), Some(UiValue::F64(74.0)));
@@ -905,8 +948,9 @@ fn number_scrub_can_use_an_absolute_host_transaction() {
     assert!(
         matches!(actions.as_slice(), [
         UiAction::SetPath { phase: EditPhase::Begin, tx: begin, mode: EditMode::Absolute(UiValue::F64(20.0)), .. },
+        UiAction::SetPath { phase: EditPhase::Live, tx: live, mode: EditMode::Absolute(UiValue::F64(32.0)), .. },
         UiAction::SetPath { phase: EditPhase::Commit, tx: commit, mode: EditMode::Absolute(UiValue::F64(32.0)), .. },
-    ] if begin == commit),
+    ] if begin == live && live == commit),
         "{actions:?}"
     );
 }

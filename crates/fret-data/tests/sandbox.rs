@@ -1585,6 +1585,7 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
             channel: None,
             path,
             mode: EditMode::Absolute(UiValue::Str("x".repeat(size).into())),
+            reason: fret_core::ChangeReason::Programmatic,
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         };
@@ -1766,6 +1767,7 @@ fn nested_strings_are_bounded_in_action_queue_and_direct_store_routing() {
                 )]
                 .into(),
             )),
+            reason: fret_core::ChangeReason::Programmatic,
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         };

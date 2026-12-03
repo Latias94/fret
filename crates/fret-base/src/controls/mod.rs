@@ -6,7 +6,7 @@ use fret_core::{NodeId, UiTree};
 use fret_data::UiValue;
 
 use crate::{
-    ControlKind, ControlProjector, ControlState,
+    ControlKind, ControlProjector, ControlReadView, ControlState, EditProposal,
     runtime::{
         choices::Choices, collection::Collection, disclosure::Disclosure, form::FormBehavior,
         layers::Layers, menus::Menus, range::Range, toasts::Feedback, tree_view::TreeView,
@@ -116,14 +116,10 @@ impl Behavior {
         }
     }
 
-    pub fn activation(&self, target: NodeId, displayed: &UiValue) -> Option<UiValue> {
+    pub fn activation(&self, target: NodeId, view: ControlReadView<'_>) -> Option<EditProposal> {
         match self {
-            Self::Toggle => Some(toggle::activate(displayed)),
-            Self::Tabs(tabs) => tabs
-                .tabs
-                .iter()
-                .find(|entry| entry.header == target)
-                .map(|entry| UiValue::from(entry.key.as_str())),
+            Self::Toggle => toggle::step((), toggle::Event::Activate, view).proposal,
+            Self::Tabs(tabs) => tabs::step(tabs, tabs::Event::Activate(target), view).proposal,
             _ => None,
         }
     }
@@ -132,7 +128,7 @@ impl Behavior {
         match self {
             Self::Toggle => matches!(value, UiValue::Bool(_) | UiValue::Null),
             Self::Tabs(_) => matches!(value, UiValue::Str(_) | UiValue::Null),
-            Self::DragNumber(_) => *value == UiValue::Null || drag_number::scalar(value).is_some(),
+            Self::DragNumber(number) => number.accepts(value),
             Self::Choices(choices) => choices.accepts(value),
             Self::Form(form) => form.accepts(value),
             Self::Range(range) => range.accepts(value),

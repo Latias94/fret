@@ -4,9 +4,9 @@ use fret_base::{
     WriteOutcome, WriteRejection,
 };
 use fret_core::{
-    ActiveInputDevice, ChangeSource, EditMode, EditPhase, FocusMode, InputEvent, KeyCode,
-    KeyStroke, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState,
-    SeatId, UiAction, UiTree,
+    ActiveInputDevice, ChangeReason, ChangeSource, EditMode, EditPhase, FocusMode, InputEvent,
+    KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId,
+    PseudoState, SeatId, UiAction, UiTree,
     behaviors::{DismissReason, Layer, LayerKind, PlacementTarget},
     layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -613,6 +613,62 @@ fn same_value_store_update_cannot_accept_a_pending_two_way_tab_edit() {
 }
 
 #[test]
+fn late_receipt_retires_the_draft_without_overwriting_a_newer_readback() {
+    let mut ui = Harness::new(&skin(TWO_WAY), defaults());
+    let edit = ui.commit("etch", UiValue::F64(11.0));
+    let path = ui.state("caliper").port().read_path().unwrap();
+    ui.set("remote_caliper", UiValue::F64(11.0));
+    let late_revision = ui.store.revision(path).unwrap();
+    ui.set("remote_caliper", UiValue::F64(12.0));
+    let latest_revision = ui.store.revision(path).unwrap();
+    ui.flush();
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(12.0));
+
+    let receipt = WriteOutcome::Accepted {
+        canonical: UiValue::F64(11.0),
+        revision: late_revision,
+    };
+    let stale = EditKey {
+        generation: edit.generation.wrapping_add(1),
+        ..edit
+    };
+    assert!(!ui.acknowledge(stale, receipt.clone()));
+    assert_eq!(ui.state("caliper").edit_key(), Some(edit));
+    ui.runtime.take_delta();
+    assert!(ui.acknowledge(edit, receipt));
+    ui.flush();
+    let state = ui.state("caliper");
+    assert_eq!(state.accepted_value(), &UiValue::F64(12.0));
+    assert_eq!(state.revision(), latest_revision);
+    assert_eq!(state.reason(), fret_base::ChangeReason::External);
+    assert_eq!(state.edit_key(), None);
+    assert!(state.issue().is_none());
+    assert!(ui.runtime.take_delta().ports.is_empty());
+    ui.set("remote_caliper", UiValue::F64(11.0));
+    ui.flush();
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(11.0));
+}
+
+#[test]
+fn compatible_reload_refreshes_only_unedited_local_defaults() {
+    let mut ui = Harness::new(&skin(LOCAL), defaults());
+    let number = ui.node("caliper");
+    let source = skin(LOCAL).replace("default-value=10", "default-value=12");
+    ui.reload(&source).unwrap();
+    assert_eq!(ui.node("caliper"), number);
+    assert_eq!(ui.text(), "12");
+    ui.commit("etch", UiValue::F64(25.0));
+    let source = source.replace("default-value=12", "default-value=16");
+    ui.reload(&source).unwrap();
+    assert_eq!(ui.node("caliper"), number);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(25.0));
+    ui.runtime
+        .hard_reset_mount_state(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.text(), "16");
+}
+
+#[test]
 fn back_to_back_receipts_preserve_attribution_until_each_readback() {
     let mut ui = Harness::new(&skin(TWO_WAY), defaults());
     let path = ui.state("caliper").port().read_path().unwrap();
@@ -668,6 +724,152 @@ fn back_to_back_receipts_preserve_attribution_until_each_readback() {
         ui.state("caliper").issue(),
         Some(WriteIssue::Conflict { .. })
     ));
+}
+
+#[test]
+fn older_non_echo_readback_cannot_rewind_an_accepted_revision() {
+    let mut ui = Harness::new(&skin(TWO_WAY), defaults());
+    let path = ui.state("caliper").port().read_path().unwrap();
+    let revision = ui.store.revision(path).unwrap() + 2;
+    let canonical = UiValue::F64(30.0);
+    let edit = ui.commit("etch", canonical.clone());
+    assert!(ui.acknowledge(
+        edit,
+        WriteOutcome::Accepted {
+            canonical: canonical.clone(),
+            revision
+        }
+    ));
+    for number in [20.0, 30.0] {
+        ui.set("remote_caliper", UiValue::F64(number));
+        ui.flush();
+        assert_eq!(ui.state("caliper").accepted_value(), &canonical);
+        assert_eq!(ui.state("caliper").revision(), revision);
+        assert_eq!(ui.state("caliper").change_source(), ChangeSource::Keyboard);
+    }
+}
+
+#[test]
+fn unversioned_receipt_does_not_swallow_a_later_independent_value() {
+    let mut ui = Harness::new(&skin(CONTROLLED), defaults());
+    for (revision, number) in [(1, 20.0), (2, 30.0)] {
+        let canonical = UiValue::F64(number);
+        let key = ui.commit("etch", canonical.clone());
+        assert!(ui.acknowledge(
+            key,
+            WriteOutcome::Accepted {
+                canonical,
+                revision
+            }
+        ));
+    }
+    ui.set("remote_caliper", UiValue::F64(20.0));
+    ui.flush();
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(20.0));
+    assert!(ui.runtime.take_delta().ports.iter().any(|delta| matches!(
+        delta,
+        PortDelta::ValueChanged {
+            current: UiValue::F64(20.0),
+            reason: ChangeReason::External,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn rebind_and_unmount_drop_undrained_host_commits() {
+    for unmount in [false, true] {
+        let mut ui = Harness::new(&skin(TWO_WAY), defaults());
+        let edit = ui.commit("etch", UiValue::F64(30.0));
+        assert!(ui.tree.pending_actions().iter().any(|action| matches!(
+            action,
+            UiAction::SetPath {
+                phase: EditPhase::Commit,
+                ..
+            }
+        )));
+        if unmount {
+            ui.runtime
+                .unmount(&mut ui.tree, &mut ui.store, &mut ui.mount);
+        } else {
+            ui.reload(&skin(TWO_WAY).replace("{remote_caliper}", "{alternate}"))
+                .unwrap();
+        }
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::SetPath { tx, phase: EditPhase::Cancel, reason: ChangeReason::Programmatic, .. }] if tx.0 == edit.tx)
+        );
+    }
+}
+
+#[test]
+fn pooled_local_port_reads_the_new_rows_default_after_recycle() {
+    let mut ui = Harness::new(&skin(LOCAL), defaults());
+    let module = parse_blueprint(
+        r#"
+        template Row {
+            state checked #false
+            toggle id=row_toggle default-value="{checked}" {
+                box id=row_trigger part=trigger width=20 height=20
+            }
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(CONTROL_TAGS)
+    .unwrap();
+    let mut pool = fret_data::VirtualRowPool::new(module, "Row", 1, ["checked"]);
+    let container = ui.node("paper");
+    pool.reconcile(
+        &mut ui.tree,
+        &mut ui.store,
+        container,
+        [("old", &[false.into()][..])],
+    )
+    .unwrap();
+    let row = pool.row_mount(&"old").unwrap();
+    ui.runtime.attach(&mut ui.tree, &mut ui.store, row).unwrap();
+    row.take_delta(&mut ui.store);
+    let root = ui.tree.find_by_key(row.root(), "row_toggle").unwrap();
+    let target = ui.tree.find_by_key(root, "row_trigger").unwrap();
+    let id = ui.runtime.control(root).unwrap();
+    let surface = ui.root();
+    assert!(
+        ui.runtime
+            .handle(
+                &mut ui.tree,
+                &mut ui.store,
+                surface,
+                ControlInput {
+                    target,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Keyboard,
+                    event: ControlEvent::Activate
+                }
+            )
+            .is_some()
+    );
+    assert_eq!(
+        ui.runtime.state(id).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    pool.reconcile(
+        &mut ui.tree,
+        &mut ui.store,
+        container,
+        [("new", &[false.into()][..])],
+    )
+    .unwrap();
+    let row = pool.row_mount(&"new").unwrap();
+    let delta = row.take_delta(&mut ui.store);
+    assert!(delta.sessions_reset.contains(&root));
+    ui.runtime
+        .reconcile(&mut ui.tree, &mut ui.store, row, &delta);
+    assert_eq!(ui.runtime.control(root), Some(id));
+    assert_eq!(
+        ui.runtime.state(id).unwrap().accepted_value(),
+        &UiValue::Bool(false)
+    );
 }
 
 #[test]
@@ -955,9 +1157,26 @@ fn drag_number_protects_ime_preedit_and_submits_a_relative_scrub() {
     assert!(ui.tree.marked_range_utf16(editor).is_some());
     assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
     assert_eq!(ui.state("caliper").edit_key(), Some(edit));
+    assert!(
+        ui.dispatch(InputEvent::ImePreedit {
+            text: "".into(),
+            selection_utf16: None
+        })
+        .consumed
+    );
+    assert!(ui.tree.marked_range_utf16(editor).is_none());
     assert!(ui.dispatch(InputEvent::TextCommit("9".into())).consumed);
+    ui.tree.finish_ime_key_sequence(ui.root());
     assert_eq!(ui.text(), "39");
     assert!(ui.dispatch(key(KeyCode::Enter)).consumed);
+    assert!(ui.tree.pending_actions().iter().any(|action| matches!(
+        action,
+        UiAction::SetPath {
+            phase: EditPhase::Commit,
+            reason: ChangeReason::ImeCommit,
+            ..
+        }
+    )));
     assert!(ui.acknowledge(
         edit,
         WriteOutcome::Accepted {
@@ -987,7 +1206,28 @@ fn drag_number_protects_ime_preedit_and_submits_a_relative_scrub() {
     );
     let scrub = ui.state("caliper").edit_key().unwrap();
     let actions = ui.store.drain_actions(&mut ui.tree);
-    assert!(actions.iter().any(|action| matches!(action, UiAction::SetPath { mode: EditMode::RelativeDelta(delta), phase: EditPhase::Commit, tx, .. } if *delta == 10.0 && tx.0 == scrub.tx)));
+    let phases: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            UiAction::SetPath {
+                mode: EditMode::RelativeDelta(delta),
+                phase,
+                reason: fret_core::ChangeReason::Drag,
+                source_kind: ChangeSource::Mouse,
+                tx,
+                ..
+            } if tx.0 == scrub.tx => Some((*phase, *delta)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            (EditPhase::Begin, 0.0),
+            (EditPhase::Live, 10.0),
+            (EditPhase::Commit, 10.0),
+        ]
+    );
     assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(39.0));
 }
 
@@ -1280,7 +1520,7 @@ fn detaching_the_number_handle_cancels_the_scrub_before_pointer_up() {
                 _ => None,
             })
             .collect();
-        assert_eq!(phases, [EditPhase::Begin, EditPhase::Cancel]);
+        assert_eq!(phases, [EditPhase::Cancel]);
     }
 }
 

@@ -575,6 +575,10 @@ fn drawer_swipe_cancel_and_capture_loss_preserve_open_intent() {
         ui.move_pointer(displaced);
         assert!(ui.release(displaced));
         assert!(!ui.open(drawer));
+        assert_eq!(
+            ui.runtime.state(drawer).unwrap().reason(),
+            fret_core::ChangeReason::Drag
+        );
 
         ui.activate(trigger);
         let point = ui.point(handle);
@@ -775,6 +779,10 @@ fn outside_wheel_dismisses_layer_before_editing_drag_number() {
     assert!(ui.dispatch(wheel.clone()));
     assert!(!ui.open(popover));
     assert_eq!(
+        ui.runtime.state(popover).unwrap().reason(),
+        fret_core::ChangeReason::Wheel
+    );
+    assert_eq!(
         ui.runtime.state(number).unwrap().accepted_value(),
         &UiValue::I64(4)
     );
@@ -854,6 +862,10 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
         assert_eq!(ui.tree.semantics_id(back), back_identity);
         assert!(ui.runtime.dismiss_toast(&mut ui.tree, viewport, second));
         ui.activate(ui.part(viewport, "trigger"));
+        assert_eq!(
+            ui.runtime.state(viewport).unwrap().reason(),
+            fret_core::ChangeReason::TriggerToggle
+        );
         ui.advance(1000);
         assert_eq!(ui.toast(viewport, urgent).timer, ToastTimer::Persistent);
         assert_eq!(ui.toast(viewport, actionable).timer, ToastTimer::Persistent);

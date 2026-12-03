@@ -58,13 +58,21 @@ pub(crate) const COLLAPSIBLE: ControlSpec = ControlSpec {
         REVEAL,
     ],
     projections: PROJECTIONS,
+    focus_owner: Some(TRIGGER),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: ATTRS,
+    parked_input_keepalive: false,
 };
 pub(crate) const ACCORDION: ControlSpec = ControlSpec {
     tag: "accordion",
     kind: ControlKind::Accordion,
     sandbox_tag: SandboxTags::BOX,
     parts: &REPEATED,
-    schema_parts: &schema_parts(REPEATED),
+    schema_parts: &[
+        REPEATED[0].to_part_spec().with_paired_key(CONTENT.0),
+        REPEATED[1].to_part_spec().with_paired_key(TRIGGER.0),
+    ],
     ports: &value_ports(VALUES),
     properties: &[
         VALUES.value_properties()[0],
@@ -74,6 +82,8 @@ pub(crate) const ACCORDION: ControlSpec = ControlSpec {
         PropSpec::new("multiple", PropType::Bool),
     ],
     projections: PROJECTIONS,
+    keyed_parts: &[TRIGGER, CONTENT],
+    ..COLLAPSIBLE
 };
 
 #[derive(Debug)]
@@ -275,7 +285,7 @@ impl BaseRuntime {
         {
             let node = part.node;
             let key = control.keys.get(&node).map(smol_str::SmolStr::as_str);
-            let open = disclosure.open(&control.accepted, key);
+            let open = disclosure.open(&control.value_state.accepted, key);
             let reveal = disclosure.panels.entry(node).or_insert(Reveal {
                 progress: f32::from(open),
                 open,
@@ -352,7 +362,7 @@ impl BaseRuntime {
             return None;
         }
         let value = disclosure.proposal(control, target)?;
-        self.handle(
+        self.handle_with_reason(
             tree,
             store,
             surface,
@@ -362,6 +372,7 @@ impl BaseRuntime {
                 source,
                 event: ControlEvent::Commit(value),
             },
+            fret_core::ChangeReason::TriggerToggle,
         )
     }
 

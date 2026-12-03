@@ -463,6 +463,7 @@ mod tests {
             path,
             mode: EditMode::RelativeDelta(8.0),
             phase: EditPhase::Live,
+            reason: fret_core::ChangeReason::Drag,
             source_kind: ChangeSource::Mouse,
             seat: SeatId::PRIMARY,
             surface: ui.surface_origin(),

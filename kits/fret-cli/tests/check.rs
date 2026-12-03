@@ -42,6 +42,11 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
     assert_eq!(trigger["name"], "trigger");
     assert_eq!(trigger["min_count"], 1);
     assert_eq!(trigger["max_count"], 1);
+    assert_eq!(toggle["focus_owner"], "trigger");
+    assert_eq!(toggle.get("active_descendant_target"), Some(&Value::Null));
+    assert_eq!(toggle["keyed_parts"], serde_json::json!([]));
+    assert_eq!(toggle["parked_input_keepalive"].as_bool(), Some(false));
+    assert_eq!(toggle["visual_outputs"][0], "data-state");
     for (name, kind, part, role, pseudo, attr) in [
         (
             "toggle",
@@ -72,6 +77,14 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
         assert_eq!(tag["ports"][0]["request_action"], "change");
         assert_eq!(tag["ports"][1]["name"], "change");
         assert_eq!(tag["ports"][1]["kind"], "action");
+        assert_eq!(tag["focus_owner"], part);
+        if name == "tabs" {
+            assert_eq!(
+                tag["keyed_parts"],
+                serde_json::json!(["tab", "panel", "close"])
+            );
+            assert_eq!(tag["parked_input_keepalive"].as_bool(), Some(true));
+        }
         let projection = tag["projections"]
             .as_array()
             .unwrap()

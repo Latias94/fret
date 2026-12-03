@@ -45,7 +45,7 @@ records! {
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum DismissReason { Backdrop, Escape, Blur }
+    pub enum DismissReason { Backdrop, Escape, Blur, Wheel }
     #[derive(Clone, Copy, PartialEq, Eq)]
     /// A host decision requested by a layer. Each request can be resolved once.
     pub struct DismissAttempt {
@@ -350,6 +350,7 @@ impl UiTree {
                     DismissReason::Escape => layer.dismiss_on_escape,
                     DismissReason::Backdrop => layer.dismiss_on_backdrop,
                     DismissReason::Blur => layer.dismiss_on_blur,
+                    DismissReason::Wheel => layer.dismiss_on_wheel,
                 });
         pub(crate) fn active_modal(&self, surface: NodeId) -> Option<Layer> =
             self.interactive_layers(surface).rfind(|layer| layer.kind == LayerKind::Modal);

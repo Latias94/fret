@@ -89,6 +89,11 @@ pub(crate) const SLIDER: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &SLIDER_PARTS,
     ports: &value_ports(SLIDER_VALUE),
+    focus_owner: Some(THUMB),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: ATTRS,
+    parked_input_keepalive: false,
     schema_parts: &schema_parts(SLIDER_PARTS),
     properties: &[
         SLIDER_VALUE.value_properties()[0],
@@ -120,6 +125,11 @@ pub(crate) const SPLIT_PANE: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &SPLIT_PARTS,
     ports: &value_ports(NUMBER_VALUE),
+    focus_owner: Some(HANDLE),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: ATTRS,
+    parked_input_keepalive: false,
     schema_parts: &schema_parts(SPLIT_PARTS),
     properties: &[
         NUMBER_VALUE.value_properties()[0],
@@ -153,6 +163,11 @@ pub(crate) const SCROLL_BAR: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &SCROLL_PARTS,
     ports: &value_ports(NUMBER_VALUE),
+    focus_owner: Some(THUMB),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: SCROLL_ATTRS,
+    parked_input_keepalive: false,
     schema_parts: &schema_parts(SCROLL_PARTS),
     properties: &[
         NUMBER_VALUE.value_properties()[0],
@@ -185,6 +200,11 @@ pub(crate) const SCROLL_AREA: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &AREA_PARTS,
     ports: &[],
+    focus_owner: Some(VIEWPORT),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: SCROLL_ATTRS,
+    parked_input_keepalive: false,
     schema_parts: &schema_parts(AREA_PARTS),
     properties: &[STEP, MIN_THUMB, SCROLL_VISIBILITY],
     projections: &[
@@ -1668,10 +1688,11 @@ impl BaseRuntime {
             return;
         };
         let value = control
+            .value_state
             .draft
             .as_ref()
             .and_then(Draft::preview)
-            .map_or(&control.accepted, |draft| &draft.value);
+            .map_or(&control.value_state.accepted, |draft| &draft.value);
         range.sync(tree, control.root, &control.parts, value);
         if range
             .overlay
@@ -1907,7 +1928,7 @@ impl BaseRuntime {
         }
         if viewport_scroll
             || self
-                .handle(
+                .handle_with_reason(
                     input.tree,
                     input.store,
                     input.surface,
@@ -1917,6 +1938,7 @@ impl BaseRuntime {
                         seat: SeatId::PRIMARY,
                         event: ControlEvent::Begin,
                     },
+                    fret_core::ChangeReason::Drag,
                 )
                 .is_some()
         {
@@ -2023,7 +2045,7 @@ impl BaseRuntime {
             self.write_viewport_scroll(input.tree, id, target, &value);
             self.project(input.tree, id);
         } else {
-            self.handle(
+            self.handle_with_reason(
                 input.tree,
                 input.store,
                 input.surface,
@@ -2033,6 +2055,7 @@ impl BaseRuntime {
                     seat: SeatId::PRIMARY,
                     event: ControlEvent::Preview(value),
                 },
+                fret_core::ChangeReason::Drag,
             );
         }
     }
@@ -2043,7 +2066,14 @@ impl BaseRuntime {
         };
         if !submit || self.controls[id].port.is_secret(input.store) {
             self.cancel_range_drag(input.tree, id);
-            self.cancel(input.tree, id, false);
+            let reason = if matches!(input.event, InputEvent::Cancel { .. })
+                || matches!(input.event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())
+            {
+                fret_core::ChangeReason::Escape
+            } else {
+                fret_core::ChangeReason::CaptureLost
+            };
+            self.cancel_edit(input.tree, id, false, reason);
         } else {
             self.take_range_drag(input.tree, id);
             if self.controls[id].draft.is_some()
@@ -2109,6 +2139,15 @@ impl BaseRuntime {
             input.event.seat(),
             source,
             value,
+            match input.event {
+                InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. } => {
+                    fret_core::ChangeReason::Wheel
+                }
+                InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } => {
+                    fret_core::ChangeReason::StepKey
+                }
+                _ => fret_core::ChangeReason::Programmatic,
+            },
         )
     }
 
@@ -2123,6 +2162,7 @@ impl BaseRuntime {
         seat: SeatId,
         source: ChangeSource,
         value: UiValue,
+        reason: fret_core::ChangeReason,
     ) -> Option<EditKey> {
         let control = self.controls.get(id)?;
         let Behavior::Range(range) = &control.behavior else {
@@ -2143,7 +2183,7 @@ impl BaseRuntime {
             self.project(tree, id);
             return Some(key);
         }
-        self.handle(
+        self.handle_with_reason(
             tree,
             store,
             surface,
@@ -2153,6 +2193,7 @@ impl BaseRuntime {
                 seat,
                 event: ControlEvent::Commit(value),
             },
+            reason,
         )
     }
 
@@ -2235,6 +2276,7 @@ impl BaseRuntime {
             seat,
             ChangeSource::Programmatic,
             value,
+            fret_core::ChangeReason::Programmatic,
         )
     }
 }

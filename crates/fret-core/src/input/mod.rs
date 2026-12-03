@@ -80,6 +80,14 @@ records! {
     /// Causality source tagging UI actions and mutations (supports Undo/telemetry/modality).
     pub enum ChangeSource { Mouse, Touch, Pen, Ray3D, Gamepad, Keyboard, #[default] Programmatic, Agent, }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    #[non_exhaustive]
+    /// Interaction intent independently of the device that initiated the edit.
+    pub enum ChangeReason {
+        Escape, OutsidePress, TriggerToggle, #[default] Programmatic, Drag, Typing,
+        ImeCommit, StepKey, Wheel, Blur, CaptureLost, External,
+    }
+
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
     /// Edit lifecycle enabling Undo/Redo coalescing across continuous drags (`ADR-0011`).
     pub enum EditPhase { Begin, Live, #[default] Commit, Cancel, }
@@ -164,6 +172,7 @@ records! {
         },
         SetPath {
             source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource,
+            #[serde(default)] reason: ChangeReason,
             seat: SeatId, surface: SurfaceOrigin, tx: TransactionId,
             /// A scalar edit of one component in the canonical vector path.
             channel: Option<VectorChannel>,
@@ -617,7 +626,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]> }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CaptureMode { Pointer, BoundEdit, ControllerEdit }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -638,6 +647,7 @@ records! {
         outside_presses: SmallVec<[pointer::OutsidePress; 2]>,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         control_pointer_focus: SparseSecondaryMap<NodeId, NodeId>,
+        pub(crate) control_focus_modes: SparseSecondaryMap<NodeId, crate::FocusMode>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
         pending_drop_targets: FxHashMap<NodeId, Arc<()>>,
@@ -780,7 +790,12 @@ impl UiTree {
         /// The result of the shortcut claimed by the most recent dispatch, if any.
         pub fn last_shortcut_availability(&self) -> Option<&CommandAvailability> = self.input.shortcut_availability.as_ref();
         pub fn emit_action(&mut self, action: UiAction) -> () = {
-            if self.accepts_action(&action) { self.input.actions.push(action); }
+            self.try_emit_action(action);
+        };
+        pub fn try_emit_action(&mut self, action: UiAction) -> bool = {
+            if !self.accepts_action(&action) { return false; }
+            self.input.actions.push(action);
+            true
         };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = {
             self.flush_drag_events();
@@ -823,12 +838,12 @@ impl UiTree {
                 self.prune_input_node(id);
             }
         };
-        fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
+        fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource, reason: ChangeReason) -> () = {
             let paths = self.input.nodes.get(source).map(|node| {
                 node.bindings.iter().map(|(_, binding)| binding.path).collect::<SmallVec<[_; 2]>>()
             }).unwrap_or_default();
             for path in paths {
-                self.cancel_capture_path_edit(source, path, source_kind);
+                self.cancel_capture_path_edit(source, path, source_kind, reason);
             }
         };
     }
@@ -1095,6 +1110,7 @@ impl UiTree {
             self.remove_wheel_scroll_target(id);
             self.input.nodes.remove(id);
             self.input.control_pointer_focus.remove(id);
+            self.input.control_focus_modes.remove(id);
             self.retire_authored_input(id);
             self.input.drag_sources.remove(&id);
             self.input.drop_targets.remove(&id);
@@ -1255,7 +1271,7 @@ impl UiTree {
                         InputResponse::routed(None, scrolled)
                     } else {
                         self.forget_pointer(id);
-                        let mut response = self.cancel_pointer(id, false);
+                        let mut response = self.cancel_pointer(id, ChangeReason::CaptureLost);
                         self.release_buttons(id);
                         response.consumed |= scrolled;
                         response

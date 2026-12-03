@@ -3406,6 +3406,7 @@ fn extern_contracts_are_global_and_live_until_the_last_mount_releases_them() {
         channel: None,
         path: score.id(),
         mode: EditMode::Absolute(UiValue::I64(32)),
+        reason: fret_core::ChangeReason::Programmatic,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };
@@ -3485,6 +3486,7 @@ fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
         channel: None,
         path: score.id(),
         mode: EditMode::Absolute(UiValue::I64(8)),
+        reason: fret_core::ChangeReason::Programmatic,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };

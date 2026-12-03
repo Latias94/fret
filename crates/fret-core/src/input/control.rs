@@ -102,6 +102,14 @@ impl UiTree {
         }
     }
 
+    pub fn set_control_typeahead_space(&mut self, id: NodeId, active: bool) {
+        if let Some(node) = self.input.nodes.get_mut(id)
+            && node.control_keys.contains(ControlKeys::TYPEAHEAD)
+        {
+            node.control_keys.set(ControlKeys::SPACE, active);
+        }
+    }
+
     pub(super) fn has_control_keys(&self, id: NodeId) -> bool {
         self.input
             .nodes

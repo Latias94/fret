@@ -1,17 +1,78 @@
 use fret_core::{
-    FocusMode, NodeId, NodeKind, PseudoState, UiTree,
-    input::ControlKeys,
+    ChangeReason, EditPhase, FocusMode, NodeId, NodeKind, PointerId, PseudoState, UiTree,
+    input::{ControlKeys, PointerButton, PointerCapture},
     layout::Length,
-    semantics::{SemanticsActions, SemanticsNumeric},
+    semantics::{SemanticsActions, SemanticsNumeric, SemanticsRole as Role},
 };
-use fret_data::UiValue;
+use fret_data::{
+    SandboxTags, UiValue, ValueKind,
+    schema::{PropSpec, PropType},
+};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
-    ControlProjector, ControlState,
+    ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
+    ControlState, EditProposal, EffectOp, PartCardinality as Count, PortKind, StepOutput,
     projector::{Projection, activation},
-    registry::{DECREASE, HANDLE, INCREASE, INPUT, NUMBER_FEEDBACK, NUMBER_FILL},
+    registry::{
+        DECREASE, HANDLE, INCREASE, INPUT, NUMBER_FEEDBACK, NUMBER_FILL,
+        project as projection_spec, schema_parts, value_ports,
+    },
     write::Draft,
+};
+
+const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
+const PARTS: [ControlPartSpec; 6] = [
+    ControlPartSpec::new(INPUT.0, Count::One),
+    ControlPartSpec::new(HANDLE.0, Count::ZeroOrOne),
+    ControlPartSpec::new(DECREASE.0, Count::ZeroOrOne),
+    ControlPartSpec::new(INCREASE.0, Count::ZeroOrOne),
+    ControlPartSpec::new(NUMBER_FILL.0, Count::ZeroOrOne),
+    ControlPartSpec::new(NUMBER_FEEDBACK.0, Count::ZeroOrOne),
+];
+const OUTPUTS: &[&str] = &[
+    "data-state",
+    "data-invalid",
+    "data-disabled",
+    "data-scrubbing",
+];
+
+pub(crate) const SPEC: ControlSpec = ControlSpec {
+    tag: "drag_number",
+    kind: ControlKind::DragNumber,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &PARTS,
+    ports: &value_ports(VALUE),
+    schema_parts: &schema_parts(PARTS),
+    properties: &[
+        VALUE.value_properties()[0],
+        VALUE.value_properties()[1],
+        PropSpec::new("min", PropType::Scalar),
+        PropSpec::new("max", PropType::Scalar),
+        PropSpec::new("step", PropType::Scalar),
+        PropSpec::new("drag-speed", PropType::Scalar),
+        PropSpec::new("integer", PropType::Bool),
+        PropSpec::new("soft-min", PropType::Scalar),
+        PropSpec::new("soft-max", PropType::Scalar),
+        PropSpec::new("snap-step", PropType::Scalar),
+        PropSpec::new("log-scale", PropType::Bool),
+        PropSpec::new("relative", PropType::Bool),
+        PropSpec::new("hide-scrub-cursor", PropType::Bool),
+        PropSpec::new("precision", PropType::Value(ValueKind::I64)),
+        PropSpec::new("unit", PropType::Text),
+    ],
+    projections: &[
+        projection_spec(None, Role::Box, PseudoState::INVALID, OUTPUTS),
+        projection_spec(Some(INPUT), Role::SpinButton, PseudoState::INVALID, OUTPUTS),
+        projection_spec(Some(HANDLE), Role::Box, PseudoState::INVALID, OUTPUTS),
+        projection_spec(Some(DECREASE), Role::Button, PseudoState::INVALID, OUTPUTS),
+        projection_spec(Some(INCREASE), Role::Button, PseudoState::INVALID, OUTPUTS),
+    ],
+    focus_owner: Some(INPUT),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: OUTPUTS,
+    parked_input_keepalive: false,
 };
 
 #[derive(Debug)]
@@ -29,6 +90,131 @@ pub(crate) struct DragNumber {
     pub hide_scrub_cursor: bool,
     precision: Option<usize>,
     unit: SmolStr,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scrub {
+    pub pointer: PointerId,
+    pub target: NodeId,
+    pub baseline: f64,
+    pub travel: f64,
+}
+
+pub(crate) enum Event<'a> {
+    Step(f64),
+    Endpoint(bool),
+    Wheel {
+        steps: f64,
+        fine: bool,
+        snap: bool,
+    },
+    Text {
+        text: &'a str,
+        phase: EditPhase,
+        reason: ChangeReason,
+    },
+    Press {
+        pointer: PointerId,
+        target: NodeId,
+    },
+    Move {
+        scrub: Scrub,
+        delta: f64,
+        fine: bool,
+        snap: bool,
+    },
+}
+
+pub(crate) fn step(
+    state: &DragNumber,
+    event: Event<'_>,
+    view: ControlReadView<'_>,
+) -> StepOutput<Option<Scrub>> {
+    let mut output = StepOutput::default();
+    if !view.writable {
+        return output;
+    }
+    let (value, phase, reason) = match event {
+        Event::Step(steps) => (
+            state.step_value(view.accepted, steps),
+            EditPhase::Commit,
+            ChangeReason::StepKey,
+        ),
+        Event::Endpoint(upper) => (
+            state.endpoint(upper),
+            EditPhase::Commit,
+            ChangeReason::StepKey,
+        ),
+        Event::Wheel { steps, fine, snap } => (
+            state.wheel_value(view.accepted, steps, fine, snap),
+            EditPhase::Commit,
+            ChangeReason::Wheel,
+        ),
+        Event::Text {
+            text,
+            phase,
+            reason,
+        } => (state.parse(text), phase, reason),
+        Event::Press { pointer, target } => {
+            if let Some(baseline) = state.scrub_baseline(view.accepted) {
+                output.changes = Some(Scrub {
+                    pointer,
+                    target,
+                    baseline,
+                    travel: 0.0,
+                });
+                output.effects.push(EffectOp::Capture(PointerCapture {
+                    id: pointer,
+                    button: PointerButton::Primary,
+                    target,
+                    pointer_lock: pointer == PointerId::Mouse,
+                    cancel_on_escape: true,
+                }));
+                let value = view.accepted.clone();
+                output.proposal = if state.relative {
+                    EditProposal::relative(
+                        UiValue::F64(baseline),
+                        0.0,
+                        EditPhase::Begin,
+                        ChangeReason::Drag,
+                    )
+                } else {
+                    Some(EditProposal::absolute(
+                        value,
+                        EditPhase::Begin,
+                        ChangeReason::Drag,
+                    ))
+                };
+            }
+            return output;
+        }
+        Event::Move {
+            mut scrub,
+            delta,
+            fine,
+            snap,
+        } => {
+            scrub.travel += state.scrub_delta(delta, fine);
+            if let Some(value) = state.scrub_value(scrub.baseline, scrub.travel, snap) {
+                output.proposal = if state.relative {
+                    let delta = scalar(&value).unwrap_or(scrub.baseline) - scrub.baseline;
+                    EditProposal::relative(value, delta, EditPhase::Live, ChangeReason::Drag)
+                } else {
+                    Some(EditProposal::absolute(
+                        value,
+                        EditPhase::Live,
+                        ChangeReason::Drag,
+                    ))
+                };
+                output.changes = Some(scrub);
+            }
+            return output;
+        }
+    };
+    if let Some(value) = value {
+        output.proposal = Some(EditProposal::absolute(value, phase, reason));
+    }
+    output
 }
 
 impl Default for DragNumber {
@@ -140,10 +326,6 @@ impl DragNumber {
             .is_valid()
             .then(|| self.value(numeric.value))
             .and_then(|value| scalar(&value))
-    }
-
-    pub fn relative(&self) -> bool {
-        self.relative
     }
 
     pub fn scrub_delta(&self, delta_px: f64, fine: bool) -> f64 {
@@ -274,20 +456,26 @@ impl DragNumber {
         if !valid {
             pseudo.insert(PseudoState::INVALID);
         }
-        let projection = || Projection {
-            pseudo,
-            state: Some(state),
-            scrubbing,
-            ..Default::default()
-        };
-        projector.project(tree, control.spec, control.root, None, projection());
+        projector.project(
+            tree,
+            control.spec,
+            control.root,
+            None,
+            number_projection(pseudo, state, scrubbing),
+        );
         if let Some(handle) = control.part(HANDLE) {
-            projector.project(tree, control.spec, handle, Some(HANDLE), projection());
+            projector.project(
+                tree,
+                control.spec,
+                handle,
+                Some(HANDLE),
+                number_projection(pseudo, state, scrubbing),
+            );
         }
         for part in [DECREASE, INCREASE] {
             if let Some(node) = control.part(part) {
                 activation(tree, node, FocusMode::All, ControlKeys::empty());
-                let mut projection = projection();
+                let mut projection = number_projection(pseudo, state, scrubbing);
                 if valid && control.writable() {
                     projection.semantics.actions = SemanticsActions::ACTIVATE;
                 }
@@ -328,7 +516,7 @@ impl DragNumber {
                 ControlKeys::empty()
             };
             activation(tree, input, FocusMode::All, keys);
-            let mut projection = projection();
+            let mut projection = number_projection(pseudo, state, scrubbing);
             if control.waiting_for_receipt() {
                 projection.pseudo.insert(PseudoState::READ_ONLY);
             }
@@ -366,6 +554,15 @@ impl DragNumber {
         {
             tree.set_text_input(input, Some(Default::default()));
         }
+    }
+}
+
+fn number_projection(pseudo: PseudoState, state: &'static str, scrubbing: bool) -> Projection {
+    Projection {
+        pseudo,
+        state: Some(state),
+        scrubbing,
+        ..Default::default()
     }
 }
 

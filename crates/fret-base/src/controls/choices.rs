@@ -55,6 +55,11 @@ pub(crate) const BUTTON: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(TRIGGER_PARTS),
     properties: &[],
     projections: &[project(Some(TRIGGER), Role::Button, P::empty(), STATUS)],
+    focus_owner: Some(TRIGGER),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: STATUS,
+    parked_input_keepalive: false,
 };
 
 pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
@@ -68,6 +73,7 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
         project(None, Role::Box, P::empty(), HOLD_STATUS),
         project(Some(TRIGGER), Role::Button, P::empty(), HOLD_STATUS),
     ],
+    visual_outputs: HOLD_STATUS,
     ..BUTTON
 };
 
@@ -105,6 +111,8 @@ pub(crate) const CHECKBOX_GROUP: ControlSpec = ControlSpec {
         project(Some(TRIGGER), Role::CheckBox, CHECKED, STATUS),
         project(Some(ITEM), Role::CheckBox, CHECKED, STATUS),
     ],
+    focus_owner: Some(ITEM),
+    keyed_parts: &[ITEM],
     ..CHECKBOX
 };
 
@@ -123,6 +131,9 @@ pub(crate) const RADIO_GROUP: ControlSpec = ControlSpec {
         project(None, Role::RadioGroup, P::INVALID, GROUP_STATUS),
         project(Some(ITEM), Role::RadioButton, ON_OFF, STATUS),
     ],
+    focus_owner: Some(ITEM),
+    keyed_parts: &[ITEM],
+    visual_outputs: GROUP_STATUS,
     ..CHECKBOX
 };
 
@@ -572,7 +583,7 @@ impl BaseRuntime {
             return self.emit_control_action(tree, id, target, surface, seat, source, PRESS, None);
         }
         let value = choices.selection(tree, control, surface, seat, target)?;
-        self.handle(
+        self.handle_with_reason(
             tree,
             store,
             surface,
@@ -582,6 +593,7 @@ impl BaseRuntime {
                 seat,
                 event: ControlEvent::Commit(value),
             },
+            fret_core::ChangeReason::TriggerToggle,
         )
     }
 
@@ -734,8 +746,20 @@ impl BaseRuntime {
         if let Some(next) = next.filter(|node| Some(*node) != focused)
             && tree.navigate_focus_for_seat(surface, seat, next)
             && automatic
+            && let Some(value) = choices.selection(tree, control, surface, seat, next)
         {
-            self.activate_choices(tree, store, surface, id, next, seat, source);
+            self.handle_with_reason(
+                tree,
+                store,
+                surface,
+                ControlInput {
+                    target: next,
+                    source,
+                    seat,
+                    event: ControlEvent::Commit(value),
+                },
+                fret_core::ChangeReason::StepKey,
+            );
         }
         true
     }

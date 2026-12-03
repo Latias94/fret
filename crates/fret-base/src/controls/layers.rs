@@ -110,6 +110,15 @@ const fn overlay_spec(
         ports: OPEN_PORTS,
         properties: PROPERTIES,
         projections,
+        focus_owner: match kind {
+            ControlKind::AlertDialog => Some(SAFE_ACTION),
+            ControlKind::Dialog | ControlKind::Sheet | ControlKind::Drawer => Some(CONTENT),
+            _ => Some(TRIGGER),
+        },
+        active_descendant_target: None,
+        keyed_parts: &[],
+        visual_outputs: ATTRS,
+        parked_input_keepalive: false,
     }
 }
 
@@ -625,7 +634,10 @@ impl BaseRuntime {
         if let Behavior::Layers(layers) = &mut control.behavior {
             let previous = std::mem::replace(&mut layers.safe_focus, safe_focus);
             if let Some((safe, authored)) = safe_focus {
-                if !authored && safe_focus != previous {
+                if authored {
+                    tree.set_control_focus_mode(safe, None);
+                    tree.set_control_activation(safe, true);
+                } else if safe_focus != previous {
                     activation(tree, safe, FocusMode::All, ControlKeys::empty());
                 } else {
                     tree.set_control_activation(safe, true);
@@ -863,6 +875,7 @@ impl BaseRuntime {
                 source,
                 open,
                 attempt: None,
+                reason: fret_core::ChangeReason::TriggerToggle,
             },
         )
     }
@@ -899,6 +912,12 @@ impl BaseRuntime {
                         source: attempt.source,
                         open: false,
                         attempt: Some(attempt),
+                        reason: match attempt.reason {
+                            DismissReason::Backdrop => fret_core::ChangeReason::OutsidePress,
+                            DismissReason::Escape => fret_core::ChangeReason::Escape,
+                            DismissReason::Blur => fret_core::ChangeReason::Blur,
+                            DismissReason::Wheel => fret_core::ChangeReason::Wheel,
+                        },
                     },
                 )
                 .is_none()
@@ -924,16 +943,20 @@ impl BaseRuntime {
         {
             return None;
         }
-        let key = self.begin(
+        let key = self.begin_edit(
             tree,
             request.id,
-            request.target,
-            request.surface,
-            request.seat,
-            request.source,
+            crate::EditOrigin {
+                target: request.target,
+                surface: request.surface,
+                seat: request.seat,
+                source: request.source,
+            },
+            request.reason,
         )?;
         let control = &mut self.controls[request.id];
         let draft = control.draft.as_mut()?;
+        draft.reason = request.reason;
         draft.value = UiValue::Bool(request.open);
         draft.mode = EditMode::Absolute(draft.value.clone());
         if let Behavior::Layers(layers) = &mut control.behavior {
@@ -1020,6 +1043,7 @@ impl BaseRuntime {
                             source,
                             open: false,
                             attempt: None,
+                            reason: fret_core::ChangeReason::Drag,
                         },
                     );
                 }
@@ -1193,6 +1217,7 @@ impl BaseRuntime {
                         source,
                         open: request_open,
                         attempt: None,
+                        reason: fret_core::ChangeReason::Programmatic,
                     },
                 );
             }
@@ -1209,6 +1234,7 @@ struct LayerWrite {
     source: ChangeSource,
     open: bool,
     attempt: Option<DismissAttempt>,
+    reason: fret_core::ChangeReason,
 }
 
 fn hover_focus(

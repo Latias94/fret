@@ -242,6 +242,7 @@ impl CompiledModule {
         custom_tags: &[CustomTagSpec],
         sandbox: Option<Sandbox>,
     ) -> Checked<Self> {
+        super::validation::validate_control_descriptors(custom_tags)?;
         let keyframes = motion::keyframes(&source, sandbox.as_ref())?;
         let layers = layer_order(&source)?;
         let mut program = Self {
@@ -984,6 +985,7 @@ pub(super) struct Expansion<'a> {
     pub(super) bindings: usize,
     pub(super) link_scope: usize,
     pub(super) has_links: bool,
+    conditional_parts: usize,
     pub(super) instances: Instances,
     pub(super) previous_instances: Option<&'a Instances>,
     pub(super) root_theme: ThemeScope,
@@ -1578,6 +1580,9 @@ impl Expansion<'_> {
             self.program
                 .check_limit(SandboxLimit::Depth, depth, node.span)?;
             let tag = node.tag.as_str();
+            if matches!(tag, "if" | "else-if" | "else" | "for") || node.prop("when").is_some() {
+                self.conditional_parts += 1;
+            }
             let continued = match tag {
                 "if" => false,
                 "else-if" | "else" => branch.ok_or_else(|| {
@@ -2282,6 +2287,7 @@ impl Expansion<'_> {
                         .any(|field| name == field.name())
             });
         self.has_links |= has_links;
+        let conditional_before = self.conditional_parts;
         Ok(Desired {
             node: MountedNode {
                 identity,
@@ -2319,6 +2325,7 @@ impl Expansion<'_> {
                 )?
             },
             positional: scope.positional && node.authored_id().is_none(),
+            conditional_children: self.conditional_parts != conditional_before,
             link_scope: scope.link_scope,
             explicit_id: node.authored_id().is_some_and(|id| !id.is_empty()),
             has_links,
@@ -2520,6 +2527,7 @@ impl<'a> Expansion<'a> {
             bindings: 0,
             link_scope: 0,
             has_links: false,
+            conditional_parts: 0,
             instances: Instances::default(),
             previous_instances: None,
             root_theme: ThemeScope::default(),

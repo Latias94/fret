@@ -174,7 +174,7 @@ impl UiTree {
                     .zip(self.bounds(capture.target))
                     .is_some_and(|([x, y], bounds)| bounds.contains(x, y))
             {
-                self.cancel_pointer(id, false);
+                self.cancel_pointer(id, super::ChangeReason::CaptureLost);
             }
             if self.pointer_capture(id).is_none() {
                 let hit = self.reconcile_safe_corridor(position, hit);

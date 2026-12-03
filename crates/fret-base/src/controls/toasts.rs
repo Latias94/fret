@@ -58,6 +58,11 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
     parts: &TOAST_PARTS,
     schema_parts: &schema_parts(TOAST_PARTS),
     ports: &value_ports(EXPANDED),
+    focus_owner: Some(TRIGGER),
+    active_descendant_target: None,
+    keyed_parts: &[ITEM],
+    visual_outputs: TOAST_ATTRS,
+    parked_input_keepalive: false,
     properties: &[
         EXPANDED.value_properties()[0],
         EXPANDED.value_properties()[1],
@@ -81,6 +86,13 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
 };
 
 const METER_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
+const METER_OUTPUTS: &[&str] = &[
+    "data-state",
+    "data-level",
+    "data-threshold",
+    "data-quality",
+    "data-invalid",
+];
 pub(crate) const METER: ControlSpec = ControlSpec {
     tag: "meter",
     kind: ControlKind::Meter,
@@ -97,18 +109,12 @@ pub(crate) const METER: ControlSpec = ControlSpec {
         PropSpec::new("high", PropType::Scalar),
         PropSpec::new("optimum", PropType::Scalar),
     ],
-    projections: &[project(
-        None,
-        Role::Meter,
-        P::INVALID,
-        &[
-            "data-state",
-            "data-level",
-            "data-threshold",
-            "data-quality",
-            "data-invalid",
-        ],
-    )],
+    projections: &[project(None, Role::Meter, P::INVALID, METER_OUTPUTS)],
+    focus_owner: None,
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: METER_OUTPUTS,
+    parked_input_keepalive: false,
 };
 
 /// Identifies an individual toast, independent of the retained node presenting it.
@@ -759,7 +765,7 @@ impl BaseRuntime {
             .map(|binding| binding.node)
             .collect();
         nodes.sort_by_cached_key(|&node| authored_order(tree, root, node));
-        deck.expanded = control.accepted == UiValue::Bool(true);
+        deck.expanded = control.value_state.accepted == UiValue::Bool(true);
         deck.sync_slots(tree, root, &nodes);
         if deck.queue.is_empty() && deck.exiting.is_empty() {
             self.timed.remove(&id);
@@ -804,8 +810,20 @@ impl BaseRuntime {
                 return None;
             }
             let value = UiValue::Bool(!deck.expanded);
-            let _ = self.begin(tree, id, target, surface, seat, source)?;
+            let reason = fret_core::ChangeReason::TriggerToggle;
+            self.begin_edit(
+                tree,
+                id,
+                crate::EditOrigin {
+                    target,
+                    surface,
+                    seat,
+                    source,
+                },
+                reason,
+            )?;
             let draft = self.controls[id].draft.as_mut()?;
+            draft.reason = reason;
             draft.value = value.clone();
             draft.mode = EditMode::Absolute(value);
             return self.submit(tree, store, id);

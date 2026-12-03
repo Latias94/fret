@@ -1,4 +1,4 @@
-use fret_core::{ActionId, ChangeSource, EventKind, WriteBinding};
+use fret_core::{ActionId, ChangeReason, ChangeSource, EventKind, WriteBinding};
 use fret_data::{
     DataStore, PathId, PathOrigin, PathPrivacy, UiValue, patch::MountedBlueprint,
     store::BindingExpr,
@@ -110,30 +110,23 @@ impl ValuePort {
         })
     }
 
-    pub(crate) fn resolve(
+    pub fn resolve(
         mount: &MountedBlueprint,
         root: fret_core::NodeId,
         control: ControlId,
         spec: ControlPortSpec,
     ) -> Self {
-        let read = || {
-            mount
-                .read_binding(root, spec.name)
-                .map_or(ReadPort::Literal, |expr| ReadPort::Binding(expr.clone()))
-        };
+        let read = mount
+            .read_binding(root, spec.name)
+            .cloned()
+            .map_or(ReadPort::Literal, ReadPort::Binding);
         if let Some(write) = mount.write_binding(root, spec.name) {
-            Self::TwoWay {
-                read: read(),
-                write,
-            }
+            Self::TwoWay { read, write }
         } else if mount.property_source(root, spec.name).is_some() {
             let request = spec
                 .request_action
                 .and_then(|name| mount.event_action(root, &EventKind::named(name)));
-            Self::Controlled {
-                read: read(),
-                request,
-            }
+            Self::Controlled { read, request }
         } else {
             Self::Local(LocalSlotId(control))
         }
@@ -166,5 +159,6 @@ pub enum PortDelta {
         current: UiValue,
         revision: u64,
         source: ChangeSource,
+        reason: ChangeReason,
     },
 }

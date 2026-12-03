@@ -16,8 +16,8 @@ use crate::{
     DirtyFlags, EventKind, NodeId, NodeKind, UiTree,
     behaviors::Interaction,
     input::{
-        ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, Modifiers,
-        NavDirection, ShortcutPlatform,
+        ChangeReason, ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke,
+        Modifiers, NavDirection, ShortcutPlatform,
     },
     semantics::SemanticsFlags,
     tree::accessors,
@@ -245,7 +245,7 @@ impl UiTree {
             }))
         };
         #[must_use]
-        pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
+        pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic, ChangeReason::Programmatic);
         pub(crate) fn cancel_text_edits_in(&mut self, root: NodeId) -> () = {
             if self.text_edits.is_empty() { return; }
             let mut pending: smallvec::SmallVec<[_; 16]> = smallvec::smallvec![root];
@@ -260,13 +260,13 @@ impl UiTree {
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if !editing {
             let source = self.active_input_device().source();
-            self.finish_text(id, Some(CommitPolicy::Blur), source);
+            self.finish_text(id, Some(CommitPolicy::Blur), source, ChangeReason::Blur);
         } else {
             self.begin_text(self.interaction_root(id), id);
         }
     }
     pub(crate) fn blur_text(&mut self, id: NodeId, source: ChangeSource) {
-        self.finish_text(id, Some(CommitPolicy::Blur), source);
+        self.finish_text(id, Some(CommitPolicy::Blur), source, ChangeReason::Blur);
         let secret = self.secret_text(id);
         if let Some(edit) = self.text_edits.get_mut(id) {
             edit.reset_reveal();
@@ -306,6 +306,7 @@ impl UiTree {
         id: NodeId,
         commit: Option<CommitPolicy>,
         source: ChangeSource,
+        reason: ChangeReason,
     ) -> bool {
         let binding = self.write_binding(id, "value");
         let discard = commit.is_none()
@@ -321,7 +322,7 @@ impl UiTree {
             return false;
         }
         if !discard && edit.commit_mark(None) {
-            self.publish_text_change(id, source);
+            self.publish_text_change(id, source, ChangeReason::ImeCommit);
         }
         let edit = &mut self.text_edits[id];
         let Some(original) = edit.original.take() else {
@@ -346,7 +347,7 @@ impl UiTree {
                 EditPhase::Commit
             };
             let draft = self.text_edits[id].draft.clone();
-            self.text_action(id, binding, phase, source, draft);
+            self.text_action(id, binding, phase, source, reason, draft);
         }
         if !enabled {
             self.text_edits.remove(id);
@@ -373,7 +374,7 @@ impl UiTree {
                     .as_ref()
                     .is_some_and(|text| *text != edit.draft)
         });
-        pending && self.finish_text(id, None, source)
+        pending && self.finish_text(id, None, source, ChangeReason::Escape)
     }
 
     pub(crate) fn clear_linked_text(&mut self, control: NodeId, source: ChangeSource) -> bool {
@@ -423,10 +424,10 @@ impl UiTree {
             }
             true
         };
-        fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, text: SmolStr) -> () =
-            self.emit_path_edit(id, binding.path, EditMode::Absolute(UiValue::Str(text.into())), phase, source);
+        fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, reason: ChangeReason, text: SmolStr) -> () =
+            self.emit_path_edit_with_reason(id, binding.path, EditMode::Absolute(UiValue::Str(text.into())), phase, source, reason);
     }
-    fn publish_text_change(&mut self, id: NodeId, source: ChangeSource) {
+    fn publish_text_change(&mut self, id: NodeId, source: ChangeSource, reason: ChangeReason) {
         use CommitPolicy::{Change, Session};
         if let Some(binding) = self.write_binding(id, "value") {
             let edit = &mut self.text_edits[id];
@@ -434,16 +435,16 @@ impl UiTree {
                 Change => {
                     let draft = edit.draft.clone();
                     edit.original = Some(draft.clone());
-                    self.text_action(id, binding, EditPhase::Commit, source, draft);
+                    self.text_action(id, binding, EditPhase::Commit, source, reason, draft);
                 }
                 Session => {
                     let draft = edit.draft.clone();
                     if !std::mem::replace(&mut edit.published, true)
                         && let Some(base) = edit.original.clone()
                     {
-                        self.text_action(id, binding, EditPhase::Begin, source, base);
+                        self.text_action(id, binding, EditPhase::Begin, source, reason, base);
                     }
-                    self.text_action(id, binding, EditPhase::Live, source, draft);
+                    self.text_action(id, binding, EditPhase::Live, source, reason, draft);
                 }
                 _ => {}
             }
@@ -482,6 +483,11 @@ impl UiTree {
         };
         let text = single_line_text(edit, text);
         let text = edit.limit_replacement(&range, &text);
+        let reason = if edit.composing() || edit.pending_ime_commit {
+            ChangeReason::ImeCommit
+        } else {
+            ChangeReason::Typing
+        };
         let changed = match edit.marked_range() {
             Some(marked) if marked == range => edit.commit_mark(Some(text)),
             Some(_) => return false,
@@ -490,12 +496,14 @@ impl UiTree {
         edit.pending_ime_commit = false;
         self.sync_text_draft(id);
         if changed {
-            self.publish_text_change(id, source);
+            self.publish_text_change(id, source, reason);
         }
         true
     }
 
     accessors! {
+        pub fn text_commit_is_ime(&self, id: NodeId) -> bool = self.active_text_edit(id)
+            .is_some_and(|edit| edit.composing() || edit.pending_ime_commit);
         pub(super) fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
         pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit|
             edit.is_editing() || edit.selectable || edit.config.is_some() && self.has_presentation_flag(id, SemanticsFlags::READ_ONLY));
@@ -621,7 +629,7 @@ impl UiTree {
         if let Some(changed) = edit.replay_history(direction) {
             self.sync_text_draft(id);
             if changed {
-                self.publish_text_change(id, ChangeSource::Keyboard);
+                self.publish_text_change(id, ChangeSource::Keyboard, ChangeReason::Typing);
             }
         }
         true
@@ -681,7 +689,12 @@ impl UiTree {
                 let handled = self
                     .write_binding(id, "value")
                     .is_some_and(|b| b.commit == CommitPolicy::Blur)
-                    || self.finish_text(id, Some(CommitPolicy::Enter), source);
+                    || self.finish_text(
+                        id,
+                        Some(CommitPolicy::Enter),
+                        source,
+                        ChangeReason::Typing,
+                    );
                 if handled
                     && self.secret_text(id)
                     && let Some(edit) = self.text_edits.get_mut(id)

@@ -1,14 +1,23 @@
+#[path = "controls/choices.rs"]
 pub(crate) mod choices;
+#[path = "controls/collection.rs"]
 pub(crate) mod collection;
+#[path = "controls/disclosure.rs"]
 pub(crate) mod disclosure;
+#[path = "controls/form.rs"]
 pub(crate) mod form;
 mod input;
+#[path = "controls/layers.rs"]
 pub(crate) mod layers;
+#[path = "controls/menus.rs"]
 pub(crate) mod menus;
+#[path = "controls/range.rs"]
 pub(crate) mod range;
 mod tabs;
+#[path = "controls/toasts.rs"]
 pub(crate) mod toasts;
 mod transaction;
+#[path = "controls/tree_view.rs"]
 pub(crate) mod tree_view;
 
 use std::{
@@ -17,8 +26,8 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId, TransactionId,
-    TreeId, UiAction, UiTree,
+    ActionId, ChangeReason, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId,
+    TransactionId, TreeId, UiAction, UiTree,
     behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus},
     input::{ControlKeys, KeyCode, NavDirection},
     layout::{Direction, LayoutDirection},
@@ -38,15 +47,18 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    CONTROL_TAGS, ControlId, ControlProjector, ControlSpec, DraftPhase, EditKey, PartBinding,
-    PartDelta, PartId, PartOwner, PortDelta, ValuePort, WriteIssue,
+    CONTROL_TAGS, ControlId, ControlProjector, ControlReadView, ControlSpec, DraftPhase, EditKey,
+    PartBinding, PartDelta, PartId, PartOwner, PortDelta, ValuePort, WriteIssue,
     controls::Behavior,
+    mounted_parts::{boundary, mounted_spec},
     registry::{self, INPUT},
-    write::{Draft, InFlightWrite},
+    write::InFlightWrite,
 };
 
 use input::RoutedInput;
 pub use input::{ControlEvent, ControlInput, ControlInputSnapshot};
+pub use transaction::ControlledPort;
+use transaction::PortValueState;
 
 #[derive(Debug, Default)]
 pub struct BaseDelta {
@@ -61,21 +73,25 @@ pub struct BaseDelta {
 pub struct ControlState {
     pub(crate) root: NodeId,
     pub(crate) spec: &'static ControlSpec,
-    pub(crate) port: ValuePort,
-    pub(crate) accepted: UiValue,
-    pub(crate) draft: Option<Draft>,
-    pub(crate) issue: Option<WriteIssue>,
+    value_state: PortValueState,
     pub(crate) parts: SmallVec<[PartBinding; 6]>,
     behavior: Behavior,
     keys: FxHashMap<NodeId, SmolStr>,
     actions: FxHashMap<(&'static str, NodeId), ActionId>,
-    observed: UiValue,
-    observed_revision: Option<u64>,
-    revision: u64,
-    source: ChangeSource,
-    generation: u32,
-    initialized: bool,
-    secret: bool,
+}
+
+impl std::ops::Deref for ControlState {
+    type Target = PortValueState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value_state
+    }
+}
+
+impl std::ops::DerefMut for ControlState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value_state
+    }
 }
 
 impl ControlState {
@@ -96,6 +112,18 @@ impl ControlState {
     }
     pub fn change_source(&self) -> ChangeSource {
         self.source
+    }
+    pub fn reason(&self) -> ChangeReason {
+        self.draft
+            .as_ref()
+            .map_or(self.reason, |draft| draft.reason)
+    }
+    pub(crate) fn read_view(&self) -> ControlReadView<'_> {
+        ControlReadView {
+            accepted: &self.accepted,
+            displayed: self.displayed_value(),
+            writable: self.writable(),
+        }
     }
     pub fn draft_phase(&self) -> Option<DraftPhase> {
         self.draft.as_ref().map(|draft| draft.phase)
@@ -228,6 +256,19 @@ impl BaseRuntime {
                 "base controls require a live change-tracked mount in this tree and store",
             ));
         }
+        for descriptor in mount.module().custom_tags() {
+            if let Some(expected) = CONTROL_TAGS.iter().find(|tag| tag.tag == descriptor.tag)
+                && !descriptor.is_compatible_with(expected)
+            {
+                return Err(BlueprintError::new(
+                    Default::default(),
+                    format!(
+                        "conflicting built-in control descriptor for `{}`",
+                        descriptor.tag
+                    ),
+                ));
+            }
+        }
         self.owner = Some((tree.id(), store.id()));
         self.projector
             .get_or_insert_with(|| ControlProjector::new(tree));
@@ -298,7 +339,7 @@ impl BaseRuntime {
                                 .part(registry::CONTENT)
                                 .is_some_and(|content| tree.layers().contains(content))
                         {
-                            self.sync_port(tree, store, mount, id);
+                            self.sync_port(tree, store, mount, id, false);
                             self.project(tree, id);
                         }
                     }
@@ -422,7 +463,7 @@ impl BaseRuntime {
         let instance = mount.root_instance();
         for &node in delta.removed.iter().chain(&delta.parts_changed) {
             if let Some(id) = self.control(node) {
-                let current = registry::mounted_spec(mount, node);
+                let current = mounted_spec(mount, node);
                 if current.is_none_or(|spec| spec.kind != self.controls[id].spec.kind)
                     || tree.kind(node).is_none()
                 {
@@ -457,7 +498,7 @@ impl BaseRuntime {
             );
         }
         for &node in &delta.parts_changed {
-            if self.control(node).is_none() && registry::mounted_spec(mount, node).is_some() {
+            if self.control(node).is_none() && mounted_spec(mount, node).is_some() {
                 candidates.extend(tree.children(node));
             }
         }
@@ -469,9 +510,7 @@ impl BaseRuntime {
         candidates.sort_unstable();
         candidates.dedup();
         for &node in &candidates {
-            if let Some(spec) =
-                registry::mounted_spec(mount, node).filter(|_| tree.kind(node).is_some())
-            {
+            if let Some(spec) = mounted_spec(mount, node).filter(|_| tree.kind(node).is_some()) {
                 let id = self.ensure_control(node, spec);
                 self.mount_controls
                     .entry(instance)
@@ -489,7 +528,7 @@ impl BaseRuntime {
             let previous = self.part_owner(node);
             let part = mount.is_live_node(node).then(|| mount.part(node)).flatten();
             let next = part.and_then(|name| {
-                let control = self.control(registry::boundary(tree, mount, node)?)?;
+                let control = self.control(boundary(tree, mount, node)?)?;
                 let part = self.controls[control]
                     .spec
                     .parts
@@ -524,7 +563,7 @@ impl BaseRuntime {
         for &node in &delta.reordered {
             if let Some(id) = self
                 .control(node)
-                .or_else(|| self.control(registry::boundary(tree, mount, node)?))
+                .or_else(|| self.control(boundary(tree, mount, node)?))
             {
                 parts_dirty.insert(id);
             }
@@ -602,7 +641,7 @@ impl BaseRuntime {
                 Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, mount, id),
                 _ => {}
             }
-            self.sync_port(tree, store, mount, id);
+            self.sync_port(tree, store, mount, id, delta.sessions_reset.contains(&root));
             self.project(tree, id);
         }
     }
@@ -626,21 +665,11 @@ impl BaseRuntime {
             self.controls.insert_with_key(|id| ControlState {
                 root,
                 spec,
-                port: ValuePort::Local(crate::LocalSlotId(id)),
-                accepted: UiValue::Null,
-                draft: None,
-                issue: None,
+                value_state: PortValueState::new(id),
                 parts: SmallVec::new(),
                 behavior: Behavior::new(spec.kind),
                 keys: FxHashMap::default(),
                 actions: FxHashMap::default(),
-                observed: UiValue::Null,
-                observed_revision: None,
-                revision: 0,
-                source: ChangeSource::Programmatic,
-                generation: 0,
-                initialized: false,
-                secret: false,
             })
         })
     }

@@ -1,10 +1,10 @@
 use crate::EventKind;
 
 use super::{
-    ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, CueTrigger, GestureSlop,
-    HoverTracking, InputEvent, InputFilters, InputOrigin, InputPath, InputResponse, PointerButton,
-    PointerCapture, PointerId, PointerInput, PointerLockCursor, PointerPhase, Press, ScrollPhase,
-    capture::TouchScroll, take_by,
+    ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, ChangeReason, CueTrigger,
+    GestureSlop, HoverTracking, InputEvent, InputFilters, InputOrigin, InputPath, InputResponse,
+    PointerButton, PointerCapture, PointerId, PointerInput, PointerLockCursor, PointerPhase, Press,
+    ScrollPhase, capture::TouchScroll, take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -156,6 +156,7 @@ impl UiTree {
     accessors! {
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
+        pub fn controller_capture_token(&self, id: PointerId) -> Option<super::TransactionId> = self.capture(id)?.token;
         /// Reports retained captures with their owning surface, including ineligible captures.
         pub fn pointer_captures(&self) -> impl Iterator<Item = (NodeId, PointerCapture)> + '_ =
             self.input.captures.iter().map(|capture| (capture.surface, capture.spec));
@@ -246,6 +247,7 @@ impl UiTree {
                 mode,
                 lock_cursor,
                 point: self.pointer_point_in(surface, spec.id),
+                token: (mode == CaptureMode::ControllerEdit).then(super::TransactionId::allocate),
             }),
         );
         true
@@ -272,6 +274,7 @@ impl UiTree {
         if old.spec.target != new_target {
             next.press = None;
             next.touch_scroll = None;
+            next.token = next.token.map(|_| super::TransactionId::allocate());
             self.input.captures[index] = next;
             self.set_press_state(old, false);
             if matches!(old.touch_scroll, Some(TouchScroll::Active(_))) {
@@ -353,7 +356,7 @@ impl UiTree {
     pub(crate) fn cancel_presses_in(&mut self, root: NodeId) {
         self.cancel_captures(
             |tree, c| c.press.is_some() && tree.is_within(c.spec.target, root),
-            false,
+            ChangeReason::Programmatic,
         );
     }
 
@@ -365,7 +368,7 @@ impl UiTree {
                         .surface_ancestors(capture.spec.target)
                         .any(|ancestor| ancestor == root)
             },
-            false,
+            ChangeReason::Programmatic,
         );
     }
 
@@ -374,7 +377,7 @@ impl UiTree {
         let _ = self.cancel_text_editing(id);
         self.cancel_captures(
             |_, capture| capture.spec.target == id && capture.mode != CaptureMode::Pointer,
-            false,
+            ChangeReason::Programmatic,
         );
         self.cancel_path_edits(id);
     }
@@ -390,7 +393,7 @@ impl UiTree {
                     .map(|capture| capture.spec.id)
             });
         if let Some(pointer) = pointer {
-            self.cancel_pointer(pointer, false);
+            self.cancel_pointer(pointer, ChangeReason::Programmatic);
             self.suppress(id, PointerButton::Secondary);
         }
         pointer.is_some()
@@ -419,7 +422,7 @@ impl UiTree {
             self.suppress(id, button);
         }
     }
-    pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
+    pub(super) fn cancel_pointer(&mut self, id: PointerId, reason: ChangeReason) -> InputResponse {
         self.input
             .outside_presses
             .retain(|press| press.pointer != id);
@@ -431,15 +434,19 @@ impl UiTree {
             } else if c.touch_scroll.is_none()
                 && c.press.is_none()
                 && c.mode != CaptureMode::ControllerEdit
-                && (!escape || c.spec.cancel_on_escape)
+                && (reason != ChangeReason::Escape || c.spec.cancel_on_escape)
             {
-                self.cancel_bound_edits(c.spec.target, id.source());
+                self.cancel_bound_edits(c.spec.target, id.source(), reason);
             }
             c.spec.target
         });
         InputResponse::routed(target, drag)
     }
-    fn cancel_captures(&mut self, matches: impl Fn(&Self, Capture) -> bool, escape: bool) -> bool {
+    fn cancel_captures(
+        &mut self,
+        matches: impl Fn(&Self, Capture) -> bool,
+        reason: ChangeReason,
+    ) -> bool {
         let mut released = false;
         while let Some(c) = self
             .input
@@ -448,7 +455,7 @@ impl UiTree {
             .find(|c| matches(self, **c))
             .copied()
         {
-            self.cancel_pointer(c.spec.id, escape);
+            self.cancel_pointer(c.spec.id, reason);
             released = true;
         }
         released
@@ -464,7 +471,12 @@ impl UiTree {
             .filter(|capture| capture.surface == root)
             .map(|capture| capture.spec.id)
             .collect();
-        let released = self.cancel_captures(|_, capture| capture.surface == root, escape);
+        let reason = if escape {
+            ChangeReason::Escape
+        } else {
+            ChangeReason::Programmatic
+        };
+        let released = self.cancel_captures(|_, capture| capture.surface == root, reason);
         if !escape {
             for id in captures {
                 self.release_buttons(id);
@@ -513,7 +525,7 @@ impl UiTree {
                     self.set_drag_over(None);
                 }
             }
-            self.cancel_captures(|tree, capture| !tree.capture_available(capture), false);
+            self.cancel_captures(|tree, capture| !tree.capture_available(capture), ChangeReason::CaptureLost);
             self.retire_unavailable_wheel_targets();
         };
         pub(super) fn capture_available(&self, capture: Capture) -> bool = {
@@ -537,7 +549,10 @@ impl UiTree {
             self.set_drag_over(None);
         }
         self.retire_drag_sources(root, subtree);
-        self.cancel_captures(|tree, c| matches(tree, c.spec.target), false);
+        self.cancel_captures(
+            |tree, c| matches(tree, c.spec.target),
+            ChangeReason::Programmatic,
+        );
         self.retire_wheel_targets_in(root, subtree);
         self.clear_file_hover_in(matches);
         self.clear_hovers(Some(root));
@@ -651,7 +666,7 @@ impl UiTree {
             .or(stored.map(|c| c.spec.button));
         let releases = matches!(phase, Up(button) if held.is_none_or(|held| held == button));
         if stored.is_some_and(|capture| !self.capture_available(capture)) {
-            self.cancel_pointer(id, false);
+            self.cancel_pointer(id, ChangeReason::CaptureLost);
             if let Up(button) = phase
                 && releases
             {
@@ -806,7 +821,7 @@ impl UiTree {
             && capture.is_none()
             && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
         {
-            self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
+            self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
             (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
         }
         if capture.is_none() && hit.is_none() && shield.is_some() {
@@ -910,6 +925,7 @@ impl UiTree {
                             mode: CaptureMode::Pointer,
                             lock_cursor: PointerLockCursor::Hidden,
                             point: Some(point),
+                            token: None,
                         }),
                     );
                 }
@@ -1025,6 +1041,7 @@ impl UiTree {
                         mode: CaptureMode::Pointer,
                         lock_cursor: PointerLockCursor::Hidden,
                         point: Some(point),
+                        token: None,
                     }),
                 );
                 if let Some(focus) = text_focus {

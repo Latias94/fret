@@ -318,6 +318,15 @@ impl UiTree {
 
     /// Removes all values owned by `channel` on this node.
     pub fn clear_state_attr_channel(&mut self, id: NodeId, channel: AttrChannel) -> bool {
+        self.retain_state_attr_channel(id, channel, &[])
+    }
+
+    pub fn retain_state_attr_channel(
+        &mut self,
+        id: NodeId,
+        channel: AttrChannel,
+        keep: &[&str],
+    ) -> bool {
         let Some(attrs) = self.state_attrs.get_mut(id) else {
             return false;
         };
@@ -325,7 +334,10 @@ impl UiTree {
         let previous = attrs.len();
         let mut dirty = false;
         attrs.retain(|(key, _, owner)| {
-            let remove = *owner == channel;
+            let remove = *owner == channel
+                && !keep
+                    .iter()
+                    .any(|name| self.state_attr_names.keys.get(*name) == Some(key));
             dirty |= remove && watched.is_some_and(|keys| keys.contains(key));
             !remove
         });

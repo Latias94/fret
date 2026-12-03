@@ -11,7 +11,7 @@ use super::{
 use crate::{
     NodeId, UiTree,
     behaviors::Interaction,
-    input::{ChangeSource, CommitPolicy},
+    input::{ChangeReason, ChangeSource, CommitPolicy},
     tree::{accessors, records},
 };
 
@@ -299,7 +299,12 @@ impl UiTree {
         let commit = self
             .write_binding(id, "value")
             .map_or(CommitPolicy::Blur, |binding| binding.commit);
-        self.finish_text(id, Some(commit), source);
+        let reason = if commit == CommitPolicy::Blur {
+            ChangeReason::Blur
+        } else {
+            ChangeReason::Typing
+        };
+        self.finish_text(id, Some(commit), source, reason);
         if self.focused() == Some(id) {
             self.focus_text(root, id);
         }

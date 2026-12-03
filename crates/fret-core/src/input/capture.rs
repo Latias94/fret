@@ -214,6 +214,7 @@ impl UiTree {
                     mode: CaptureMode::Pointer,
                     lock_cursor: capture.lock_cursor,
                     point: Some(point),
+                    token: None,
                 }),
             );
             return Some(InputResponse::routed(Some(target), true));

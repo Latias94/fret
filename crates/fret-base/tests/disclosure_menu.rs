@@ -4,6 +4,76 @@ use fret_base::{
     BaseRuntime, ControlAttachErrorKind, ControlEvent, ControlId, ControlInput, EditKey,
     WriteOutcome,
 };
+
+#[test]
+fn accordion_rejects_unmatched_and_duplicate_static_keys() {
+    let source = r#"
+        template Main {
+            accordion id=fold {
+                box part=trigger item-key=one
+                box part=content item-key=one
+            }
+        }
+    "#;
+    let mut tree = fret_core::UiTree::new();
+    let mut store = fret_data::DataStore::new();
+    let mut runtime = fret_base::BaseRuntime::default();
+    let mut mount = runtime
+        .mount(
+            &mut tree,
+            &mut store,
+            fret_data::parse_blueprint(source).unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    for (candidate, expected) in [
+        (
+            source.replace("part=content item-key=one", "part=content item-key=two"),
+            "unmatched key",
+        ),
+        (
+            source.replace(
+                "box part=trigger item-key=one",
+                "box part=trigger item-key=one\n                box part=trigger item-key=one",
+            ),
+            "duplicate key",
+        ),
+    ] {
+        let error = runtime
+            .reload(
+                &mut tree,
+                &mut store,
+                &mut mount,
+                fret_data::parse_blueprint(&candidate).unwrap(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(mount.root(), root);
+    }
+    let dynamic = source.replace(
+        "part=content item-key=one",
+        "part=content item-key=\"{dynamic_key}\"",
+    );
+    runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            fret_data::parse_blueprint(&dynamic).unwrap(),
+        )
+        .unwrap();
+    let conditional = source.replace("box part=content item-key=one", "box part=trigger item-key=two\n                box part=content item-key=one when=\"{true}\"\n                box part=content item-key=two when=\"{false}\"");
+    runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            fret_data::parse_blueprint(&conditional).unwrap(),
+        )
+        .unwrap();
+}
 use fret_core::{
     ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
     NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
@@ -382,9 +452,9 @@ fn controlled_menu_bar_completes_arrow_switches_after_the_close_receipt() {
     let opening = ui.open_request("tools", true);
     ui.acknowledge(opening, true, 1);
 
-    for (direction, previous, next, trigger) in [
-        (NavDirection::Right, "tools", "plants", "plants_tab"),
-        (NavDirection::Left, "plants", "tools", "tools_tab"),
+    for (direction, previous, next, trigger, revision) in [
+        (NavDirection::Right, "tools", "plants", "plants_tab", 2),
+        (NavDirection::Left, "plants", "tools", "tools_tab", 4),
     ] {
         let previous_content = ui.node(&format!("{previous}_items"));
         let next_content = ui.node(&format!("{next}_items"));
@@ -395,11 +465,11 @@ fn controlled_menu_bar_completes_arrow_switches_after_the_close_receipt() {
         assert_eq!(ui.tree.layer_surface(previous_content), Some(root));
         assert!(ui.tree.layer_surface(next_content).is_none());
 
-        ui.acknowledge(closing, false, 2);
+        ui.acknowledge(closing, false, revision);
         assert!(ui.tree.layer_surface(previous_content).is_none());
         assert_eq!(ui.tree.focused(), Some(ui.node(trigger)));
         let opening = ui.open_request(next, true);
-        ui.acknowledge(opening, true, 3);
+        ui.acknowledge(opening, true, revision + 1);
         assert_eq!(ui.tree.layer_surface(next_content), Some(root));
         let focused = ui.tree.focused().unwrap();
         assert_eq!(
@@ -604,6 +674,11 @@ fn collapse_restores_focus_before_reveal_ends_and_accordion_links_parts() {
     let content = ui.node("ledger_content");
     assert!(ui.tree.set_focus_in(root, action));
     assert!(ui.activate("ledger_handle"));
+    let ledger = ui.runtime.control(ui.node("ledger")).unwrap();
+    assert_eq!(
+        ui.runtime.state(ledger).unwrap().reason(),
+        fret_core::ChangeReason::TriggerToggle
+    );
     assert_eq!(ui.tree.focused(), Some(trigger));
     let semantics = ui.tree.semantic_node(trigger).unwrap();
     assert!(semantics.flags.contains(SemanticsFlags::COLLAPSED));

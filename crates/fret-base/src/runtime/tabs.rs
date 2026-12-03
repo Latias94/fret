@@ -117,6 +117,7 @@ impl BaseRuntime {
                 .find(|tab| tab.key == key && enabled(tree, tab.header))
         };
         let selection = control
+            .value_state
             .accepted
             .as_str()
             .and_then(available)

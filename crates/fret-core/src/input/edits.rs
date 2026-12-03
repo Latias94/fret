@@ -1,8 +1,8 @@
 use std::sync::{Arc, Weak};
 
 use super::{
-    ChangeSource, CommandContext, EditMode, EditPhase, EventKind, SeatId, SurfaceOrigin,
-    TransactionId, UiAction,
+    ChangeReason, ChangeSource, CommandContext, EditMode, EditPhase, EventKind, SeatId,
+    SurfaceOrigin, TransactionId, UiAction,
 };
 use crate::{NodeId, PathId, UiTree};
 use slotmap::SparseSecondaryMap;
@@ -198,6 +198,25 @@ impl UiTree {
         phase: EditPhase,
         source_kind: ChangeSource,
     ) {
+        self.emit_path_edit_with_reason(
+            source,
+            path,
+            mode,
+            phase,
+            source_kind,
+            ChangeReason::Programmatic,
+        );
+    }
+
+    pub fn emit_path_edit_with_reason(
+        &mut self,
+        source: NodeId,
+        path: PathId,
+        mode: EditMode,
+        phase: EditPhase,
+        source_kind: ChangeSource,
+        reason: ChangeReason,
+    ) {
         let seat = self.event_seat();
         let active = match phase {
             EditPhase::Begin | EditPhase::Live => {
@@ -233,7 +252,7 @@ impl UiTree {
             EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
         });
         let previous = self.input.actions.len();
-        self.emit_edit_from(source, origin, mode, phase, source_kind);
+        self.emit_edit_from(source, origin, mode, phase, source_kind, reason);
         if let Some(baseline) = baseline.filter(|_| self.input.actions.len() != previous)
             && let Some(entry) = self.input.edits.0.entry(source)
         {
@@ -248,6 +267,7 @@ impl UiTree {
         mode: EditMode,
         phase: EditPhase,
         source_kind: ChangeSource,
+        reason: ChangeReason,
     ) {
         let EditOrigin {
             path,
@@ -262,6 +282,7 @@ impl UiTree {
             mode,
             phase,
             source_kind,
+            reason,
             seat,
             surface,
             tx,
@@ -279,6 +300,7 @@ impl UiTree {
                     baseline,
                     EditPhase::Cancel,
                     origin.source_kind,
+                    ChangeReason::Programmatic,
                 );
             }
         }
@@ -289,6 +311,7 @@ impl UiTree {
         source: NodeId,
         path: PathId,
         source_kind: ChangeSource,
+        reason: ChangeReason,
     ) {
         let seat = self.event_seat();
         let edit =
@@ -327,6 +350,7 @@ impl UiTree {
             edit.baseline,
             EditPhase::Cancel,
             source_kind,
+            reason,
         );
     }
 

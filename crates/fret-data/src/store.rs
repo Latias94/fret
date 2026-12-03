@@ -1734,7 +1734,7 @@ impl DataStore {
             };
         /// Routes one action after any host-owned action consumers have inspected it.
         pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
-            let UiAction::SetPath { source, path, mode, phase, source_kind, seat, surface, tx, channel } = action else { return Some(action); };
+            let UiAction::SetPath { source, path, mode, phase, source_kind, reason, seat, surface, tx, channel } = action else { return Some(action); };
             self.reap_dropped_mounts();
             let host = self.origin(path) == Some(Host);
             let retiring_host_edit = host && phase == EditPhase::Cancel
@@ -1759,7 +1759,7 @@ impl DataStore {
                 }
                 _ => {}
             }
-            if host { return Some(UiAction::SetPath { source, path: base, mode, phase, source_kind, seat, surface, tx, channel: selected }); }
+            if host { return Some(UiAction::SetPath { source, path: base, mode, phase, source_kind, reason, seat, surface, tx, channel: selected }); }
             self.route_local_edit(path, (tree, source, seat, tx), phase, mode);
             None
         };

@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec, EditKey,
-    PartCardinality as Count, PartId, PartOwner, PortKind,
+    PartCardinality as Count, PartId, PartOwner, PortKind, Typeahead,
     controls::{Behavior, drag_number::scalar},
     fuzzy::{FuzzyMatch, fuzzy_match},
     projector::{Projection, activation},
@@ -52,7 +52,16 @@ const AUTO_EXPAND: Duration = Duration::from_millis(500);
 const NAV_KEYS: ControlKeys = ControlKeys::HORIZONTAL
     .union(ControlKeys::VERTICAL)
     .union(ControlKeys::EDGES)
-    .union(ControlKeys::F2);
+    .union(ControlKeys::F2)
+    .union(Typeahead::KEYS);
+const ROW_OUTPUTS: &[&str] = &[
+    "data-state",
+    "data-active",
+    "data-disabled",
+    "data-depth",
+    "data-editing",
+    "data-drop-zone",
+];
 
 pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
     tag: "tree_view",
@@ -70,6 +79,11 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
         action_port("drop"),
     ],
     schema_parts: &TREE_SCHEMA,
+    focus_owner: None,
+    active_descendant_target: Some(ITEM),
+    keyed_parts: &[ITEM],
+    visual_outputs: ROW_OUTPUTS,
+    parked_input_keepalive: false,
     properties: &[
         ROW_VALUE.value_properties()[0],
         ROW_VALUE.value_properties()[1],
@@ -90,14 +104,7 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
             PseudoState::SELECTED
                 .union(PseudoState::OPEN)
                 .union(PseudoState::DISABLED),
-            &[
-                "data-state",
-                "data-active",
-                "data-disabled",
-                "data-depth",
-                "data-editing",
-                "data-drop-zone",
-            ],
+            ROW_OUTPUTS,
         ),
         project(
             Some(TRIGGER),
@@ -646,12 +653,16 @@ pub struct TreeView {
     selection_anchor: FxHashMap<SeatId, RowKey>,
     multiple: bool,
     activate_on_click: bool,
+    typeahead: Typeahead,
     rename: Option<Rename>,
     hover: Option<DropHover>,
     dwell: Duration,
 }
 
 impl TreeView {
+    pub(crate) fn typeahead_active(&self, now: std::time::Duration) -> bool {
+        self.typeahead.is_active(now)
+    }
     pub(crate) fn new(_: ControlKind) -> Self {
         Self {
             model: Model::default(),
@@ -666,6 +677,7 @@ impl TreeView {
             selection_anchor: FxHashMap::default(),
             multiple: false,
             activate_on_click: false,
+            typeahead: Typeahead::default(),
             rename: None,
             hover: None,
             dwell: Duration::ZERO,
@@ -936,6 +948,19 @@ impl TreeView {
             .get(&seat)
             .and_then(|key| self.model.visible_ancestor(key))
             .or_else(|| self.default_active_entry(value))
+    }
+
+    fn navigation_entry(
+        &self,
+        tree: &UiTree,
+        control_root: NodeId,
+        accepted: &UiValue,
+        seat: SeatId,
+    ) -> Option<&Entry> {
+        self.focus_request(seat)
+            .filter(|request| request.is_current(tree, control_root))
+            .and_then(|request| self.model.get(&request.key))
+            .or_else(|| self.active_entry(accepted, seat))
     }
 
     fn default_active_entry(&self, value: &UiValue) -> Option<&Entry> {
@@ -1942,6 +1967,7 @@ impl BaseRuntime {
         if let Some(view) = self.tree_view_mut(id) {
             view.pending_skin = None;
             view.focus_requests.clear();
+            view.typeahead.clear();
             view.hover = None;
             view.dwell = Duration::ZERO;
             if let Some(rows) = view.rows.take() {
@@ -2018,7 +2044,7 @@ impl BaseRuntime {
                 view.cancel_focus_request(seat);
                 view.active.insert(seat, key.clone());
                 let value = view.select_value(
-                    &control.accepted,
+                    &control.value_state.accepted,
                     key.clone(),
                     seat,
                     modifiers.shift,
@@ -2221,19 +2247,25 @@ impl BaseRuntime {
             }
             return false;
         }
-        let Some((id, node)) = input
-            .tree
-            .input_control_key()
-            .and_then(|node| self.target(input.tree, node))
-        else {
-            return false;
-        };
-        let Some(key) = input.key() else {
+        let Some((id, node)) = Typeahead::input_owner(
+            input.tree,
+            input.surface,
+            input.event,
+            input.before,
+            input.target,
+        )
+        .and_then(|node| self.target(input.tree, node)) else {
             return false;
         };
         if self.tree_view(id).is_none() {
             return false;
         }
+        if let Some(text) = Typeahead::input_text(input.event, input.composing) {
+            return self.route_tree_typeahead(input, id, text);
+        }
+        let Some(key) = input.key() else {
+            return false;
+        };
         if key == KeyCode::Function(2) {
             return self.begin_tree_rename(input.tree, input.store, input.surface, id, seat);
         }
@@ -2266,6 +2298,40 @@ impl BaseRuntime {
         self.navigate_tree_view(input, id, node, &key)
     }
 
+    fn route_tree_typeahead(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        text: &str,
+    ) -> bool {
+        let Some(view) = self.tree_view_mut(id) else {
+            return false;
+        };
+        if !view.typeahead.push(Typeahead::input_time(input.tree), text) {
+            return false;
+        }
+        let control = &self.controls[id];
+        let Behavior::TreeView(view) = &control.behavior else {
+            return false;
+        };
+        let seat = input.event.seat();
+        let current = view
+            .navigation_entry(input.tree, control.root, control.accepted_value(), seat)
+            .and_then(|entry| entry.visible)
+            .map(|visible| visible.index);
+        let model = &view.model;
+        let next = view.typeahead.find(model.visible.len(), current, |index| {
+            let row = &model.entries[model.visible[index]].row;
+            (!row.disabled).then_some(row.label.as_str())
+        });
+        if let Some(key) = next.and_then(|index| model.key(index)).cloned()
+            && self.focus_tree_item(input.tree, input.surface, id, &key, seat)
+        {
+            let _ = self.refresh_tree_view(input.tree, input.store, id);
+        }
+        true
+    }
+
     fn navigate_tree_view(
         &mut self,
         input: &mut RoutedInput<'_>,
@@ -2278,11 +2344,7 @@ impl BaseRuntime {
             return false;
         };
         let control = &self.controls[id];
-        let entry = view
-            .focus_request(seat)
-            .filter(|request| request.is_current(input.tree, control.root))
-            .and_then(|request| view.model.get(&request.key))
-            .or_else(|| view.active_entry(&control.accepted, seat));
+        let entry = view.navigation_entry(input.tree, control.root, &control.accepted, seat);
         let Some(entry) = entry else {
             return false;
         };
@@ -2678,7 +2740,7 @@ impl BaseRuntime {
         ) else {
             return;
         };
-        let selected: FxHashSet<_> = selected_keys(&control.accepted).collect();
+        let selected: FxHashSet<_> = selected_keys(&control.value_state.accepted).collect();
         let mut keys = SmallVec::<[RowKey; 2]>::new();
         let mut payload = if selected.len() > 1 && selected.contains(key.as_str()) {
             // Multi-row handles index the model at press time. Keep their keys for the lifetime of the drag.

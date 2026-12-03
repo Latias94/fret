@@ -11,6 +11,39 @@ use fret_core::{
     input::PointerCapture,
     layout::{Direction, Display, Length, SafeEdge},
 };
+
+#[test]
+fn legacy_set_path_json_defaults_to_programmatic_reason() {
+    let mut tree = UiTree::new();
+    let source = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let action = UiAction::SetPath {
+        source,
+        surface: tree.surface_origin(source),
+        seat: fret_core::SeatId::PRIMARY,
+        tx: fret_core::TransactionId(1),
+        path: fret_core::PathId(1),
+        channel: None,
+        mode: EditMode::Absolute(UiValue::Bool(true)),
+        phase: EditPhase::Commit,
+        source_kind: ChangeSource::Keyboard,
+        reason: fret_core::ChangeReason::StepKey,
+    };
+    let mut legacy = serde_json::to_value(action).unwrap();
+    assert!(
+        legacy["SetPath"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reason")
+            .is_some()
+    );
+    assert!(matches!(
+        serde_json::from_value::<UiAction>(legacy).unwrap(),
+        UiAction::SetPath {
+            reason: fret_core::ChangeReason::Programmatic,
+            ..
+        }
+    ));
+}
 use fret_data::{
     DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind,
     expr::CompiledExpr,
@@ -408,6 +441,7 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
         path,
         mode: EditMode::Absolute(value),
         phase,
+        reason: fret_core::ChangeReason::Typing,
         source_kind: ChangeSource::Keyboard,
     };
     let host_edit = edit(host.id(), UiValue::I64(42), EditPhase::Live);
@@ -717,6 +751,7 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
         channel: None,
         path: projected,
         mode: EditMode::Absolute("edited".into()),
+        reason: fret_core::ChangeReason::Typing,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Keyboard,
     };
@@ -999,6 +1034,7 @@ fn non_finite_writes_are_rejected_at_every_numeric_leaf() {
         channel: None,
         path,
         mode: EditMode::Absolute(f64::NAN.into()),
+        reason: fret_core::ChangeReason::Programmatic,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Keyboard,
     };
@@ -1251,6 +1287,7 @@ fn asset_paths_have_their_own_origin_and_never_route_ui_writes() {
         channel: None,
         path: asset,
         mode: EditMode::Absolute("wrong".into()),
+        reason: fret_core::ChangeReason::Programmatic,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };

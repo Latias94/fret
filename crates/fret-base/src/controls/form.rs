@@ -33,6 +33,7 @@ const STATUS: &[&str] = &[
     "data-filled",
     "data-valid",
     "data-invalid",
+    "data-validating",
     "data-focused",
     "data-disabled",
     "data-error",
@@ -71,6 +72,11 @@ pub(crate) const FIELD: ControlSpec = ControlSpec {
         project(Some(INPUT), Role::Auto, P::INVALID, STATUS),
         project(Some(ERROR), Role::Auto, P::empty(), STATUS),
     ],
+    focus_owner: Some(INPUT),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: STATUS,
+    parked_input_keepalive: false,
 };
 
 pub(crate) const FIELDSET: ControlSpec = ControlSpec {
@@ -81,6 +87,7 @@ pub(crate) const FIELDSET: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(FIELDSET_PARTS),
     properties: &[],
     projections: &[project(None, Role::Group, P::INVALID, STATUS)],
+    focus_owner: None,
     ..FIELD
 };
 
@@ -94,6 +101,7 @@ pub(crate) const FORM: ControlSpec = ControlSpec {
         project(None, Role::Form, P::INVALID, STATUS),
         project(Some(TRIGGER), Role::Button, P::empty(), &["data-disabled"]),
     ],
+    focus_owner: Some(TRIGGER),
     ..FIELDSET
 };
 
@@ -103,6 +111,24 @@ pub(crate) enum FormBehavior {
     Group(FieldGroup),
 }
 
+/// Identifies one host validation request for a retained field and port binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValidationKey {
+    pub control: ControlId,
+    pub binding_generation: u32,
+    pub validation_generation: u64,
+}
+
+/// The host validation state of the current field value.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum FieldValidationState {
+    #[default]
+    Idle,
+    Pending(ValidationKey),
+    Valid,
+    Invalid(WriteRejection),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Field {
     required: bool,
@@ -110,6 +136,11 @@ pub(crate) struct Field {
     external_valid: Option<bool>,
     external_error: Option<WriteRejection>,
     issue: Option<WriteRejection>,
+    validation: FieldValidationState,
+    binding_generation: u32,
+    editor_binding: Option<(NodeId, Option<(ControlId, u32)>)>,
+    validation_generation: u64,
+    validated_value: Option<Box<FieldValue>>,
     status: FieldStatus,
     submitted: bool,
     input: Option<NodeId>,
@@ -118,10 +149,18 @@ pub(crate) struct Field {
     containers: SmallVec<[ControlId; 2]>,
 }
 
+impl Field {
+    fn invalidate_validation(&mut self) {
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        self.validation = FieldValidationState::Idle;
+        self.validated_value = None;
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FieldGroup {
     fields: FxHashMap<ControlId, FieldStatus>,
-    counts: [usize; 6],
+    counts: [usize; 7],
     disabled: bool,
 }
 
@@ -133,11 +172,11 @@ struct FieldStatus {
     focused: bool,
     disabled: bool,
     valid: Option<bool>,
+    validating: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum FieldValue {
-    Text(SmolStr),
     SecretLength(usize),
     Value(UiValue),
 }
@@ -145,7 +184,6 @@ enum FieldValue {
 impl FieldValue {
     fn filled(&self) -> bool {
         match self {
-            Self::Text(text) => !text.is_empty(),
             Self::SecretLength(length) => *length != 0,
             Self::Value(value) => match value {
                 UiValue::Null | UiValue::Bool(false) => false,
@@ -211,7 +249,9 @@ impl FormBehavior {
                     !control.writable() || control.waiting_for_receipt(),
                 );
             }
-            if part != Some(ERROR) {
+            if part == Some(ERROR) {
+                projection.semantics.inert = issue.is_none();
+            } else {
                 projection.semantics.labelled_by = label;
                 projection.semantics.described_by = error.filter(|_| issue.is_some());
             }
@@ -227,15 +267,13 @@ impl FormBehavior {
             }
             projector.project(tree, control.spec, node, part, projection);
         }
-        if let Some(error) = error {
-            tree.set_control_hidden(error, issue.is_none());
-            if let Some(issue) = issue
-                && matches!(tree.kind(error), Some(NodeKind::Text(text)) if *text != issue.message)
-            {
-                let _ = tree
-                    .node_mut(error)
-                    .and_then(|mut node| node.set_text(issue.message.clone()));
-            }
+        let feedback = issue.map_or("", |issue| issue.message.as_str());
+        if let Some(error) = error
+            && matches!(tree.kind(error), Some(NodeKind::Text(text)) if text != feedback)
+        {
+            let _ = tree
+                .node_mut(error)
+                .and_then(|mut node| node.set_text(feedback));
         }
         if control.spec.kind == ControlKind::Form {
             let submit = control.part(TRIGGER);
@@ -254,7 +292,7 @@ impl FormBehavior {
 }
 
 impl FieldStatus {
-    fn flags(self) -> [bool; 6] {
+    fn flags(self) -> [bool; 7] {
         [
             self.dirty,
             self.touched,
@@ -262,6 +300,7 @@ impl FieldStatus {
             self.focused,
             !self.disabled && self.valid == Some(true),
             !self.disabled && self.valid == Some(false),
+            self.validating,
         ]
     }
 
@@ -274,6 +313,7 @@ impl FieldStatus {
             ("data-filled", self.filled),
             ("data-focused", self.focused),
             ("data-disabled", self.disabled),
+            ("data-validating", self.validating),
         ] {
             if enabled {
                 projection.attr(key, "true");
@@ -306,7 +346,7 @@ impl FieldGroup {
     }
 
     fn status(&self) -> FieldStatus {
-        let [dirty, touched, filled, focused, valid, invalid] = self.counts;
+        let [dirty, touched, filled, focused, valid, invalid, validating] = self.counts;
         FieldStatus {
             dirty: dirty != 0,
             touched: touched != 0,
@@ -320,6 +360,7 @@ impl FieldGroup {
             } else {
                 None
             },
+            validating: validating != 0,
         }
     }
 }
@@ -337,18 +378,118 @@ fn code(value: UiValue, fallback: &'static str) -> SmolStr {
 
 fn field_issue(field: &Field, issue: Option<WriteRejection>) -> Option<WriteRejection> {
     let missing = field.required && !field.status.filled && !field.status.disabled;
-    issue.or_else(|| field.external_error.clone()).or_else(|| {
-        (missing && (field.status.dirty || field.submitted)).then(|| WriteRejection {
-            code: "valueMissing".into(),
-            message: field
-                .required_message
-                .clone()
-                .unwrap_or_else(|| "This field is required.".into()),
+    issue
+        .or_else(|| field.external_error.clone())
+        .or_else(|| match &field.validation {
+            FieldValidationState::Invalid(rejection) => Some(rejection.clone()),
+            _ => None,
         })
-    })
+        .or_else(|| {
+            (missing && (field.status.dirty || field.submitted)).then(|| WriteRejection {
+                code: "valueMissing".into(),
+                message: field
+                    .required_message
+                    .clone()
+                    .unwrap_or_else(|| "This field is required.".into()),
+            })
+        })
 }
 
 impl BaseRuntime {
+    /// Starts host validation for the field's current value. Enabled pending fields block submit.
+    pub fn begin_field_validation(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+    ) -> Option<ValidationKey> {
+        self.live_field(tree, id)?;
+        self.refresh_field(tree, id, false, false);
+        let (field, binding_generation) = self.live_field(tree, id)?;
+        let value = field.previous.clone()?;
+        field.invalidate_validation();
+        let key = ValidationKey {
+            control: id,
+            binding_generation,
+            validation_generation: field.validation_generation,
+        };
+        field.validation = FieldValidationState::Pending(key);
+        field.validated_value = Some(Box::new(value));
+        self.refresh_field(tree, id, false, false);
+        Some(key)
+    }
+
+    /// Applies a host result only while its request is current for this field and binding.
+    pub fn resolve_field_validation(
+        &mut self,
+        tree: &mut UiTree,
+        key: ValidationKey,
+        result: Result<(), WriteRejection>,
+    ) -> bool {
+        let Some((field, generation)) = self.live_field(tree, key.control) else {
+            return false;
+        };
+        if generation != key.binding_generation
+            || field.validation != FieldValidationState::Pending(key)
+        {
+            return false;
+        }
+        self.refresh_field(tree, key.control, false, false);
+        let Some((field, _)) = self.live_field(tree, key.control) else {
+            return false;
+        };
+        if field.validation != FieldValidationState::Pending(key) {
+            return false;
+        }
+        field.validation = match result {
+            Ok(()) => FieldValidationState::Valid,
+            Err(issue) => FieldValidationState::Invalid(issue),
+        };
+        self.refresh_field(tree, key.control, false, false);
+        true
+    }
+
+    /// Returns retained host validation state for a mounted field.
+    pub fn field_validation_state(&self, id: ControlId) -> Option<&FieldValidationState> {
+        let Behavior::Form(behavior) = &self.controls.get(id)?.behavior else {
+            return None;
+        };
+        let FormBehavior::Field(field) = behavior.as_ref() else {
+            return None;
+        };
+        Some(&field.validation)
+    }
+
+    fn live_field(&mut self, tree: &UiTree, id: ControlId) -> Option<(&mut Field, u32)> {
+        let control = self.controls.get_mut(id)?;
+        if self.owner.is_none_or(|owner| owner.0 != tree.id())
+            || tree.kind(control.root).is_none()
+            || tree.pseudo_state(control.root).contains(P::EXITING)
+            || !control
+                .part(INPUT)
+                .is_some_and(|node| tree.kind(node).is_some())
+        {
+            return None;
+        }
+        let generation = control.generation;
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return None;
+        };
+        let FormBehavior::Field(field) = behavior.as_mut() else {
+            return None;
+        };
+        Some((field, generation))
+    }
+
+    /// Clears host validation before the caller projects the changed or cancelled field.
+    pub(super) fn invalidate_field_validation(&mut self, id: ControlId) {
+        if let Some(control) = self.controls.get_mut(id)
+            && let Behavior::Form(behavior) = &mut control.behavior
+            && let FormBehavior::Field(field) = behavior.as_mut()
+        {
+            field.invalidate_validation();
+        }
+    }
+
     pub(super) fn configure_text_field(
         &mut self,
         tree: &UiTree,
@@ -449,6 +590,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn retire_form(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.invalidate_field_validation(id);
         let Some(control) = self.controls.get_mut(id) else {
             return;
         };
@@ -522,7 +664,7 @@ impl BaseRuntime {
             {
                 draft.text.as_ref().map_or_else(
                     || FieldValue::Value(draft.value.clone()),
-                    |text| FieldValue::Text(text.clone()),
+                    |text| FieldValue::Value(UiValue::from(text.as_str())),
                 )
             } else if let Some(text) = tree
                 .text_edit(target)
@@ -531,7 +673,7 @@ impl BaseRuntime {
                 if secret {
                     FieldValue::SecretLength(text.draft().len())
                 } else {
-                    FieldValue::Text(text.draft().into())
+                    FieldValue::Value(UiValue::from(text.draft()))
                 }
             } else if let Some(control) = nested.filter(|control| !control.secret && !secret) {
                 FieldValue::Value(control.accepted_value().clone())
@@ -565,10 +707,17 @@ impl BaseRuntime {
             return;
         };
         let root = control.root;
+        let binding_generation = control.generation;
         let input = control.part(INPUT);
         let focused = tree.pseudo_state(root).contains(P::FOCUS_WITHIN);
         let containers = self.form_containers(tree, root);
         let (editor, nested) = input.map_or((root, None), |input| self.field_binding(tree, input));
+        let editor_binding = input.map(|_| {
+            (
+                editor,
+                nested.and_then(|control| Some((self.control(control.root)?, control.generation))),
+            )
+        });
         let disabled = tree.pseudo_state(editor).contains(P::DISABLED);
         let managed = self.text_field_input(id).map(|_| control);
         let (value, issue, nested_edit) = Self::observe_field(tree, editor, managed.or(nested));
@@ -583,19 +732,36 @@ impl BaseRuntime {
             field.status = FieldStatus::default();
             field.previous = None;
             field.input = input;
+            field.invalidate_validation();
+        }
+        if field.binding_generation != binding_generation || field.editor_binding != editor_binding
+        {
+            field.binding_generation = binding_generation;
+            field.editor_binding = editor_binding;
+            field.invalidate_validation();
         }
         if let Some(value) = value {
-            field.status.dirty |= (edited || nested_edit)
-                && field
-                    .previous
-                    .as_ref()
-                    .is_some_and(|before| *before != value);
+            let changed = field
+                .previous
+                .as_ref()
+                .is_some_and(|before| *before != value);
+            if field
+                .validated_value
+                .as_deref()
+                .is_some_and(|validated| validated != &value)
+            {
+                field.invalidate_validation();
+            }
+            if changed {
+                field.status.dirty |= edited || nested_edit;
+            }
             field.status.filled = value.filled();
             field.previous = Some(value);
         }
         field.status.touched |= blurred || previous.focused && !focused;
         field.status.focused = focused;
         field.status.disabled = disabled;
+        field.status.validating = matches!(field.validation, FieldValidationState::Pending(_));
         let next_issue = field_issue(field, issue);
         let issue_changed = field.issue != next_issue;
         field.issue = next_issue;
@@ -603,6 +769,8 @@ impl BaseRuntime {
             Some(false)
         } else if field.required && !disabled {
             field.status.filled.then_some(true)
+        } else if field.validation == FieldValidationState::Valid {
+            Some(true)
         } else {
             field.external_valid
         };
@@ -693,6 +861,7 @@ impl BaseRuntime {
             return None;
         }
         let mut invalid = false;
+        let mut validating = false;
         let mut first: Option<(SmallVec<[usize; 4]>, NodeId, ControlId)> = None;
         for field in fields {
             if let Some(control) = self.controls.get_mut(field)
@@ -711,7 +880,11 @@ impl BaseRuntime {
             let FormBehavior::Field(state) = behavior.as_ref() else {
                 continue;
             };
-            if state.status.disabled || state.status.valid != Some(false) {
+            if state.status.disabled {
+                continue;
+            }
+            validating |= state.status.validating;
+            if state.status.valid != Some(false) {
                 continue;
             }
             invalid = true;
@@ -744,10 +917,13 @@ impl BaseRuntime {
             }
             return None;
         }
+        if validating {
+            return None;
+        }
         self.emit_control_action(tree, id, target, surface, seat, source, SUBMIT, None)
     }
 
-    fn field_at(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
+    pub(super) fn field_at(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
         std::iter::successors(Some(node), |&node| tree.parent(node))
             .filter_map(|node| self.part_owner(node))
             .find(|owner| {
@@ -782,7 +958,7 @@ impl BaseRuntime {
                 || matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
                 if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut()));
         if escape && !editing && phase.is_some() {
-            self.cancel(tree, id, false);
+            self.cancel_edit(tree, id, false, fret_core::ChangeReason::Escape);
             self.project(tree, id);
             return true;
         }
@@ -797,7 +973,7 @@ impl BaseRuntime {
             _ => None,
         };
         if blurred && policy == Some(CommitPolicy::Enter) {
-            self.cancel(tree, id, false);
+            self.cancel_edit(tree, id, false, fret_core::ChangeReason::Blur);
             self.project(tree, id);
             return false;
         }
@@ -826,7 +1002,14 @@ impl BaseRuntime {
         } else {
             ControlEvent::Preview(value)
         };
-        self.handle(
+        let reason = if blurred {
+            fret_core::ChangeReason::Blur
+        } else if input.ime_commit {
+            fret_core::ChangeReason::ImeCommit
+        } else {
+            fret_core::ChangeReason::Typing
+        };
+        self.handle_with_reason(
             tree,
             input.store,
             input.surface,
@@ -836,6 +1019,7 @@ impl BaseRuntime {
                 seat: SeatId::PRIMARY,
                 event,
             },
+            reason,
         );
         enter && (confirm || phase.is_some())
     }
