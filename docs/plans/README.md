@@ -17,6 +17,7 @@ flowchart TD
   P01 --> P09["09 Optional Pure-CPU Backend & Damage Tracking<br/>(Parallel alongside 07)"]
   P07 --> P10["10 Retire fret-widgets & Unify BaseRuntime<br/>(Gate -> Parallel Caller Migration)"]
   P10 --> P11["11 DX, Grammar Polish, LSP, Open fret add & AI Loop<br/>(Parallel Tracks)"]
+  P10 --> P12["12 State-Machine Hardening, Stateful Oracle Fuzzing & Cookbook<br/>(Parallel alongside 11)"]
 ```
 
 ## Plan Index (By Priority)
@@ -32,8 +33,9 @@ flowchart TD
 | **07** | [07-app-and-studio-design-systems.md](./07-app-and-studio-design-systems.md) | P1 | Parallel (2 disjoint tracks: App + Studio) | Done | ADR-0008, ADR-0010, ADR-0011, ADR-0013 |
 | **08** | [08-stylized-3d-hud-showcase.md](./08-stylized-3d-hud-showcase.md) | P2 | Parallel (can start right after `03`) | Done | ADR-0004, ADR-0007, ADR-0009 |
 | **09** | [09-cpu-software-renderer-backend.md](./09-cpu-software-renderer-backend.md) | P2 | Parallel (independent backend alongside `07`) | Done | ADR-0001, ADR-0004, ADR-0013 |
-| **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | Ready | ADR-0006, ADR-0010, ADR-0013 |
-| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | Parallel tracks (CLI/LSP/AI/Docs) | Ready | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013 |
+| **10** | [10-retire-fret-widgets-and-unify-base.md](./10-retire-fret-widgets-and-unify-base.md) | P0 | Serial gate, then Parallel caller migration | In Progress | ADR-0006, ADR-0010, ADR-0013 |
+| **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | Parallel tracks (CLI/LSP/AI/Docs) | In Progress | ADR-0003, ADR-0008, ADR-0009, ADR-0010, ADR-0013 |
+| **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | Parallel alongside Plan 11 | Ready | ADR-0002, ADR-0005, ADR-0006, ADR-0007, ADR-0010 |
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

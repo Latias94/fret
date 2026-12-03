@@ -61,6 +61,20 @@ reconciles keyed nodes in place and can preserve focus, scroll and drafts. The h
 source bytes and controls when to reload. [Retained runtime ADR](adr/0010-performance-registries-and-non-goals.md) |
 [Hot-reload ADR](adr/0003-fret-kdl-grammar-and-hot-reload.md)
 
+### When to pick something else
+
+Architecture has no free lunch. Every core advantage above comes with a deliberate trade-off:
+
+- **Ad-hoc debug panels and throwaway internal tools**: If you want ten lines of Rust reading and
+  mutating `&mut state` directly with zero data-projection boilerplate, `egui` is a better fit.
+- **Single-language pure-Rust refactoring**: `.fret` ↔ Rust mirrors WGSL ↔ Rust — an intentional
+  boundary that buys 0 ms hot-reload and mod sandboxing at the cost of flattening rich Rust enums
+  and borrows into `UiValue` and generated handles (`fret-bindgen`). If you never need authored
+  assets or live skinning, a pure-Rust UI framework avoids that boundary altogether.
+- **Web-ecosystem SaaS desktop apps**: Teams centered on browser APIs, arbitrary CSS descendant
+  selectors (`:has()`, `::before`), or existing web component ecosystems should stay on their web
+  stack rather than adopting Fret's `O(1)` single-node selector model.
+
 ### Where frame work goes
 
 | Stage | What Fret reuses |
