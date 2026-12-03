@@ -5,6 +5,7 @@ import "@fret-ui/icons/index.fret" as=icons
 layer "components" {
     style ".app-tooltip" { align-items start; pointer-filter ignore-self; }
     style ".app-tooltip.custom-trigger" { align-self start; }
+    style ".app-tooltip-panel" { padding $space.sm; gap 0; pointer-filter ignore-tree; }
     style ".app-hover-card" { min-width 0; align-items start; }
     style ".app-hover-card-panel" { gap $space.sm; padding $space.md; }
 }
@@ -13,15 +14,29 @@ layer "components" {
 export template Tooltip {
     param trigger_label "Help"
     param message ""
-    box id=tooltip part=root class=app-tooltip class:custom-trigger="{has_slot('trigger')}" \
-        tooltip="{has_slot('trigger') ? message : null}" ...rest {
-        slot trigger id=slot-trigger tooltip_text="{message}" {
-            box id=tooltip-trigger part=trigger class="app-button app-button-text" variant=outline size=sm focusable=#true \
-                tooltip="{message}" labelled-by="#tooltip-label" {
-                use icons::Icon path=$icons::icon.info size=14 color=$text.muted pointer-filter=ignore-tree
-                text id=tooltip-label part=label class=app-button-text variant=outline size=sm value="{trigger_label}" pointer-filter=ignore-tree
+    if "{message != ''}" id=tooltip-with-message {
+        tooltip id=tooltip part=root class=app-tooltip class:custom-trigger="{has_slot('trigger')}" \
+            trigger-wrapper="{has_slot('trigger')}" ...rest {
+            if "{has_slot('trigger')}" id=tooltip-custom-trigger {
+                box id=tooltip-anchor part=trigger { slot trigger id=slot-trigger tooltip_text="{message}"; }
             }
+            else { use TooltipTrigger label="{trigger_label}"; }
+            text id=tooltip-panel part=content class="app-overlay-surface app-overlay-description app-tooltip-panel" \
+                max-width="{min(272, $env.vw - 2 * $space.lg)}" value="{message}"
         }
+    }
+    else {
+        box id=tooltip part=root class=app-tooltip class:custom-trigger="{has_slot('trigger')}" ...rest {
+            slot trigger id=slot-trigger tooltip_text="{message}" { use TooltipTrigger label="{trigger_label}"; }
+        }
+    }
+}
+
+template TooltipTrigger {
+    param label
+    box id=tooltip-trigger part=trigger class="app-button app-button-text" variant=outline size=sm focusable=#true labelled-by="#tooltip-label" {
+        use icons::Icon path=$icons::icon.info size=14 color=$text.muted pointer-filter=ignore-tree
+        text id=tooltip-label part=label class=app-button-text variant=outline size=sm value="{label}" pointer-filter=ignore-tree
     }
 }
 

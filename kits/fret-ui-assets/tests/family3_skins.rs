@@ -1,0 +1,944 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::time::Duration;
+
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{
+    Accessibility, GraftTarget,
+    accesskit::{self, Live, Role, TreeId},
+};
+use fret_base::{CONTROL_TAGS, ControlId, PartId, Toast};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, SeatId, UiAction,
+    input::PointerPhase, text::TextLayoutCache,
+};
+use fret_data::{
+    DataStore, UiValue,
+    asset::{
+        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
+        MemoryAssetProvider, load_blueprint,
+    },
+};
+use fret_test::FretTester;
+use fret_ui_assets::BuiltinAssetProvider;
+
+const IMPORTS: &str = r#"
+import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/dialog.fret"
+import "@fret-ui/app/components/confirm_dialog.fret"
+import "@fret-ui/app/components/edge_overlays.fret"
+import "@fret-ui/app/components/popover.fret"
+import "@fret-ui/app/components/tooltip.fret"
+import "@fret-ui/app/components/toast.fret"
+import "@fret-ui/app/components/progress.fret"
+import "@fret-ui/studio/themes/dark.fret" as=studio
+import "@fret-ui/studio/components/color_picker_popover.fret" as=studio
+"#;
+
+fn mount(content: &str, official: bool) -> FretTester {
+    let imports = if official { IMPORTS } else { "" };
+    let source = format!(
+        r#"{imports}
+        state shown #false
+        state level 72
+        state maximum 100
+        state extra #true
+        action delegate_open
+        action dismissed
+        template Main {{
+            box width=520 height=400 flex-direction=column gap=4 {{
+                button "Outside" id=outside width=100 height=24
+                {content}
+            }}
+        }}
+    "#
+    );
+    let builtin = BuiltinAssetProvider::new();
+    let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
+    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
+    assets
+        .primary_mut()
+        .insert(
+            "family3.fret",
+            AssetBytes::Shared(source.into_bytes().into()),
+        )
+        .unwrap();
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut assets, &AssetUri::new("family3.fret").unwrap()).unwrap()
+    else {
+        panic!("fixture must resolve");
+    };
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Main",
+        (520.0, 400.0),
+        CONTROL_TAGS,
+        DataStore::new(),
+    )
+    .unwrap();
+    pump(&mut ui, 0);
+    ui
+}
+
+fn pump(ui: &mut FretTester, millis: u64) {
+    ui.pump(Duration::from_millis(millis)).unwrap();
+}
+
+fn find(ui: &FretTester, key: &str) -> NodeId {
+    ui.tree
+        .find_by_key(ui.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn set(ui: &mut FretTester, path: &str, value: UiValue) {
+    let path = ui
+        .store
+        .find_path(&ui.mounted().unwrap().namespace().qualify(path))
+        .unwrap();
+    assert!(ui.store.set(path, value));
+}
+
+fn controller(ui: &FretTester, key: &str) -> ControlId {
+    ui.base
+        .control(find(ui, key))
+        .unwrap_or_else(|| panic!("missing controller {key}"))
+}
+
+fn part(ui: &FretTester, control: ControlId, part: &'static str) -> NodeId {
+    ui.base.state(control).unwrap().part(PartId(part)).unwrap()
+}
+
+fn key(ui: &mut FretTester, key: KeyCode) {
+    let stroke = KeyStroke::logical(key, Default::default());
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    });
+    ui.dispatch(InputEvent::KeyUp { stroke });
+}
+
+fn point(ui: &FretTester, node: NodeId) -> [f32; 2] {
+    let bounds = ui.tree.visual_bounds(node).unwrap();
+    [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ]
+}
+
+#[derive(Default)]
+struct Changes(Vec<(String, Live)>);
+
+impl TreeChangeHandler for Changes {
+    fn node_added(&mut self, node: &NodeRef<'_>) {
+        if node.live() != Live::Off
+            && let Some(label) = node.label()
+        {
+            self.0.push((label, node.live()));
+        }
+    }
+    fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
+    fn node_removed(&mut self, _: &NodeRef<'_>) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
+}
+
+#[derive(Default)]
+struct Replay {
+    bridge: Accessibility,
+    text: TextLayoutCache,
+    consumer: Option<Tree>,
+    changes: Changes,
+}
+
+impl Replay {
+    fn update(&mut self, ui: &FretTester) {
+        if self.consumer.is_none() {
+            self.bridge.set_active(true);
+        }
+        for update in self.bridge.update(
+            &ui.tree,
+            ui.root(),
+            &mut self.text,
+            GraftTarget {
+                tree_id: TreeId::ROOT,
+                scale: 1.0,
+            },
+        ) {
+            if let Some(tree) = &mut self.consumer {
+                tree.update_and_process_changes(update, &mut self.changes);
+            } else {
+                self.consumer = Some(Tree::new(update, true));
+            }
+        }
+    }
+
+    fn get(&self, ui: &FretTester, node: NodeId) -> Option<NodeRef<'_>> {
+        self.consumer
+            .as_ref()?
+            .state()
+            .node_by_tree_local_id(accesskit::NodeId(ui.tree.semantics_id(node)), TreeId::ROOT)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Overlay {
+    Dialog,
+    Alert,
+    Sheet,
+    Drawer,
+    Popover,
+    Tooltip,
+    HoverCard,
+    ColorPicker,
+}
+
+impl Overlay {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Dialog => "dialog",
+            Self::Alert => "confirm-dialog",
+            Self::Sheet => "sheet",
+            Self::Drawer => "drawer",
+            Self::Popover => "popover",
+            Self::Tooltip => "tooltip",
+            Self::HoverCard => "hover-card",
+            Self::ColorPicker => "color-picker",
+        }
+    }
+
+    fn role(self) -> Role {
+        match self {
+            Self::Alert => Role::AlertDialog,
+            Self::Tooltip => Role::Tooltip,
+            _ => Role::Dialog,
+        }
+    }
+
+    fn source(self, official: bool) -> String {
+        if official {
+            return match self {
+                Self::Dialog => r#"use Dialog open="{shown}" title="Context""#,
+                Self::Alert => r#"use ConfirmDialog open="{shown}" title="Keep this project?""#,
+                Self::Sheet => r#"use Sheet open="{shown}" swipe=#true"#,
+                Self::Drawer => r#"use Drawer open="{shown}""#,
+                Self::Popover => r#"use Popover open="{shown}""#,
+                Self::Tooltip => r#"use Tooltip trigger_label="Help" message="A description""#,
+                Self::HoverCard => r#"use HoverCard title="Context""#,
+                Self::ColorPicker => r#"use studio::ColorPickerPopover open="{shown}""#,
+            }
+            .into();
+        }
+        let tag = match self {
+            Self::Alert => "alert_dialog",
+            Self::HoverCard => "hover_card",
+            _ => self.key(),
+        };
+        let open = if matches!(self, Self::Tooltip | Self::HoverCard) {
+            ""
+        } else {
+            r#"bind:open="{shown}""#
+        };
+        let body = if matches!(self, Self::Tooltip | Self::HoverCard) {
+            ""
+        } else {
+            match self {
+                Self::Alert => "button \"Keep\" part=safe-action",
+                _ => "button \"Close\" part=close",
+            }
+        };
+        format!(
+            r##"{tag} id="{}" {open} {{
+            box {{ button "Help" part=trigger width=110 height=32; }}
+            box {{ box part=content width=170 height=72 flex-direction=column labelled-by="#heading" described-by="#message" {{
+                box {{ text "Context" id=heading; }}
+                text "A description" id=message
+                {body}
+            }}; }}
+        }}"##,
+            self.key()
+        )
+    }
+}
+
+#[test]
+fn both_skins_replay_modal_anchored_and_hover_semantics() {
+    for overlay in [
+        Overlay::Dialog,
+        Overlay::Alert,
+        Overlay::Sheet,
+        Overlay::Drawer,
+        Overlay::Popover,
+        Overlay::Tooltip,
+        Overlay::HoverCard,
+        Overlay::ColorPicker,
+    ] {
+        for official in [true, false] {
+            if !official && matches!(overlay, Overlay::ColorPicker) {
+                continue;
+            }
+            let mut ui = mount(&overlay.source(official), official);
+            let mut replay = Replay::default();
+            replay.update(&ui);
+            let id = controller(&ui, overlay.key());
+            let trigger = part(&ui, id, "trigger");
+            let content = part(&ui, id, "content");
+            assert!(replay.get(&ui, content).is_none(), "{overlay:?}");
+            let label = replay.get(&ui, trigger).unwrap().label();
+            if matches!(overlay, Overlay::Tooltip | Overlay::HoverCard) {
+                let point = point(&ui, trigger);
+                ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
+                pump(&mut ui, 520);
+            } else {
+                let root = ui.root();
+                assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, trigger));
+                key(&mut ui, KeyCode::Enter);
+                pump(&mut ui, 160);
+            }
+            replay.update(&ui);
+            let panel = replay
+                .get(&ui, content)
+                .unwrap_or_else(|| panic!("no {overlay:?} panel, official={official}"));
+            assert_eq!(panel.data().role(), overlay.role());
+            if matches!(overlay, Overlay::Alert) {
+                let safe = part(&ui, id, "safe-action");
+                assert_eq!(ui.tree.focused(), Some(safe));
+                assert!(!panel.data().described_by().is_empty());
+                for phase in [
+                    PointerPhase::Down(PointerButton::Primary),
+                    PointerPhase::Up(PointerButton::Primary),
+                ] {
+                    ui.dispatch(phase.at(PointerId::Mouse, [510.0, 390.0]));
+                }
+                pump(&mut ui, 0);
+                assert!(ui.tree.layers().contains(content));
+            }
+            if matches!(overlay, Overlay::Tooltip) {
+                let anchor = replay.get(&ui, trigger).unwrap();
+                assert_eq!(anchor.label().as_deref(), label.as_deref());
+                assert_eq!(
+                    anchor.data().described_by(),
+                    [accesskit::NodeId(ui.tree.semantics_id(content))]
+                );
+            }
+            key(&mut ui, KeyCode::Escape);
+            pump(&mut ui, 0);
+            replay.update(&ui);
+            assert!(
+                replay.get(&ui, content).is_none(),
+                "{overlay:?} still exposed during exit"
+            );
+        }
+    }
+}
+
+#[test]
+fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
+    for dismiss in [KeyCode::Escape, KeyCode::Tab, KeyCode::Enter] {
+        let mut ui = mount(
+            r#"use Popover open="{shown}" on_open=delegate_open on_dismiss=dismissed {
+                slot body { button "Inside" id=inside autofocus=#true; }
+            }
+            button "Next" id=next width=100 height=24"#,
+            true,
+        );
+        let id = controller(&ui, "popover");
+        let trigger = part(&ui, id, "trigger");
+        let content = part(&ui, id, "content");
+        let root = ui.root();
+        assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, trigger));
+        key(&mut ui, KeyCode::Enter);
+        assert_eq!(ui.take_output().actions.len(), 1);
+        assert!(!ui.tree.layers().contains(content));
+        set(&mut ui, "shown", UiValue::Bool(true));
+        pump(&mut ui, 150);
+        assert!(ui.tree.layers().contains(content));
+        if dismiss == KeyCode::Enter {
+            for phase in [
+                PointerPhase::Down(PointerButton::Primary),
+                PointerPhase::Up(PointerButton::Primary),
+            ] {
+                ui.dispatch(phase.at(PointerId::Mouse, [490.0, 380.0]));
+            }
+        } else {
+            if dismiss == KeyCode::Tab {
+                let inside = find(&ui, "inside");
+                assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, inside));
+            }
+            key(&mut ui, dismiss.clone());
+        }
+        pump(&mut ui, 0);
+        let output = ui.take_output();
+        assert!(
+            matches!(&output.actions[..], [UiAction::Trigger { source, .. }] if *source == content),
+            "{dismiss:?}: {:?}",
+            output.actions
+        );
+        assert!(ui.tree.layers().contains(content));
+        if dismiss == KeyCode::Tab {
+            assert_eq!(ui.tree.focused(), Some(find(&ui, "next")));
+        }
+        let focus = ui.tree.focused();
+        set(&mut ui, "shown", UiValue::Bool(false));
+        pump(&mut ui, 200);
+        pump(&mut ui, 200);
+        assert!(!ui.tree.layers().contains(content));
+        assert!(ui.take_output().actions.is_empty());
+        if dismiss == KeyCode::Tab {
+            assert_eq!(ui.tree.focused(), focus);
+        }
+    }
+}
+
+#[test]
+fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
+    for (component, controller_key) in [
+        ("Dialog open=\"{shown}\"", "dialog"),
+        ("ConfirmDialog open=\"{shown}\"", "confirm-dialog"),
+        ("Popover open=\"{shown}\"", "popover"),
+        ("Tooltip message=\"Helpful\"", "tooltip"),
+        (
+            "studio::ColorPickerPopover open=\"{shown}\"",
+            "color-picker",
+        ),
+    ] {
+        let mut ui = mount(
+            &format!(
+                r#"use {component} {{
+            slot trigger {{
+                button "First" id=first
+                if "{{extra}}" {{ button "Second" id=second; }}
+            }}
+        }}"#
+            ),
+            true,
+        );
+        let id = controller(&ui, controller_key);
+        let trigger = part(&ui, id, "trigger");
+        assert_eq!(ui.tree.focus_mode(trigger), fret_core::FocusMode::None);
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().role,
+            fret_core::semantics::SemanticsRole::Box
+        );
+        find(&ui, "first");
+        find(&ui, "second");
+        set(&mut ui, "extra", UiValue::Bool(false));
+        pump(&mut ui, 0);
+        assert!(ui.tree.find_by_key(ui.root(), "second").is_none());
+        let first = find(&ui, "first");
+        let root = ui.root();
+        assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, first));
+        if controller_key != "tooltip" {
+            key(&mut ui, KeyCode::Enter);
+            pump(&mut ui, 0);
+            assert!(ui.base.overlay_state(&ui.tree, id).unwrap().presented);
+        }
+    }
+}
+
+#[test]
+fn stationary_scroll_anchor_does_not_keep_frames_running() {
+    let mut ui = mount(
+        r#"scroll_view id=scroller width=280 height=120 {
+            box height=300 flex-direction=column flex-shrink=0 {
+                box height=40 flex-shrink=0
+                use Popover open="{shown}"
+            }
+        }"#,
+        true,
+    );
+    let scroll = find(&ui, "scroller");
+    assert!(ui.tree.set_scroll_offset(scroll, [0.0, 20.0]));
+    set(&mut ui, "shown", UiValue::Bool(true));
+    let frame = ui.pump_until_settled().unwrap();
+    assert!(!frame.motion_busy);
+    let id = controller(&ui, "popover");
+    assert!(ui.base.overlay_state(&ui.tree, id).unwrap().presented);
+}
+
+#[test]
+fn empty_tooltip_keeps_the_custom_trigger_parameter() {
+    for message in ["", "Helpful"] {
+        let mut ui = mount(
+            &format!(
+                r#"use Tooltip message="{message}" {{
+            slot trigger {{ button id=custom label="Help: {{tooltip_text}}!"; }}
+        }}"#
+            ),
+            true,
+        );
+        let trigger = find(&ui, "custom");
+        let label = format!("Help: {message}!");
+        assert_eq!(
+            ui.tree.semantic_node(trigger).unwrap().label.as_deref(),
+            Some(label.as_str())
+        );
+        let tooltip = find(&ui, "tooltip");
+        assert_eq!(ui.base.control(tooltip).is_none(), message.is_empty());
+        let point = point(&ui, trigger);
+        ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
+        pump(&mut ui, 500);
+        assert_eq!(
+            ui.tree.surface_layers(ui.root()).next().is_none(),
+            message.is_empty()
+        );
+    }
+}
+
+#[test]
+fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
+    for (source, id) in [
+        (r#"use Dialog open="{shown}" role=alertdialog"#, "dialog"),
+        (
+            r#"use ConfirmDialog open="{shown}" { slot footer { button "Custom action" id=custom; } }"#,
+            "confirm-dialog",
+        ),
+    ] {
+        let mut ui = mount(source, true);
+        set(&mut ui, "shown", UiValue::Bool(true));
+        pump(&mut ui, 150);
+        let content = part(&ui, controller(&ui, id), "content");
+        assert_eq!(
+            ui.tree.semantic_node(content).unwrap().role,
+            fret_core::semantics::SemanticsRole::AlertDialog
+        );
+        let mounted = ui.mounted().unwrap();
+        assert!(
+            ui.tree
+                .children(content)
+                .iter()
+                .any(|&node| mounted.part(node) == Some("panel"))
+        );
+        if id == "confirm-dialog" {
+            find(&ui, "custom");
+            assert!(
+                ui.tree
+                    .find_by_key(ui.root(), "confirm-dialog-cancel")
+                    .is_none()
+            );
+            for phase in [
+                PointerPhase::Down(PointerButton::Primary),
+                PointerPhase::Up(PointerButton::Primary),
+            ] {
+                ui.dispatch(phase.at(PointerId::Mouse, [510.0, 390.0]));
+            }
+            assert!(ui.tree.layers().contains(content));
+        }
+    }
+}
+
+#[test]
+fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency() {
+    let raw = r#"
+        toast_viewport id=toast-viewport flex-direction=column gap=3 {
+            box { button "Expand" part=trigger width=120 height=20; }
+            box flex-direction=column gap=4 {
+                box part=item height=60 { text "" part=message; box { button "Dismiss" part=toast-dismiss; }; }
+                box part=item height=45 { text "" part=message; button "Dismiss" part=toast-dismiss; }
+            }
+        }
+    "#;
+    for (source, official) in [("use ToastViewport", true), (raw, false)] {
+        let mut ui = mount(source, official);
+        let mut replay = Replay::default();
+        replay.update(&ui);
+        let viewport = controller(&ui, "toast-viewport");
+        let first = ui
+            .base
+            .push_toast(
+                &mut ui.tree,
+                viewport,
+                Toast::new("Persistent notification", None),
+            )
+            .unwrap();
+        let mut urgent = Toast::new("Important notification after persistent one", None);
+        urgent.urgent = true;
+        let second = ui.base.push_toast(&mut ui.tree, viewport, urgent).unwrap();
+        pump(&mut ui, 0);
+        replay.update(&ui);
+        assert!(replay.changes.0.contains(&(
+            "Important notification after persistent one".into(),
+            Live::Assertive
+        )));
+        let second_node = ui
+            .base
+            .toast_presentations(viewport)
+            .find(|card| card.id == second)
+            .unwrap()
+            .node
+            .unwrap();
+        assert!(replay.get(&ui, second_node).is_none());
+        let root = ui.root();
+        let expand = part(&ui, viewport, "trigger");
+        assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, expand));
+        key(&mut ui, KeyCode::Enter);
+        pump(&mut ui, 0);
+        replay.update(&ui);
+        let first_node = ui
+            .base
+            .toast_presentations(viewport)
+            .find(|card| card.id == first)
+            .unwrap()
+            .node
+            .unwrap();
+        assert!(replay.get(&ui, second_node).is_some());
+        assert!(
+            ui.tree
+                .visual_bounds(first_node)
+                .unwrap()
+                .intersection(ui.tree.visual_bounds(second_node).unwrap())
+                .is_none()
+        );
+        let old = ui.tree.semantics_id(first_node);
+        let first_dismiss = ui
+            .tree
+            .find_by_key(first_node, "toast-dismiss")
+            .or_else(|| {
+                ui.base
+                    .state(viewport)?
+                    .parts()
+                    .iter()
+                    .find(|binding| {
+                        binding.owner.part == PartId("toast-dismiss")
+                            && std::iter::successors(Some(binding.node), |&node| {
+                                ui.tree.parent(node)
+                            })
+                            .any(|node| node == first_node)
+                    })
+                    .map(|binding| binding.node)
+            })
+            .unwrap();
+        assert!(
+            ui.tree
+                .set_focus_for_seat(root, SeatId::PRIMARY, first_dismiss)
+        );
+        assert!(ui.base.dismiss_toast(&mut ui.tree, viewport, first));
+        pump(&mut ui, 0);
+        replay.update(&ui);
+        assert!(replay.get(&ui, first_node).is_none());
+        let focus = ui.tree.focused().unwrap();
+        assert!(
+            std::iter::successors(Some(focus), |&node| ui.tree.parent(node))
+                .any(|node| node == second_node)
+        );
+        for _ in 0..4 {
+            pump(&mut ui, 60);
+        }
+        replay.update(&ui);
+        assert!(ui.tree.node_for_semantics_id(old).is_none());
+        assert!(replay.get(&ui, second_node).is_some());
+    }
+}
+
+#[test]
+fn first_accesskit_snapshot_includes_urgent_toast_behind_persistent_card() {
+    let mut ui = mount("use ToastViewport", true);
+    let viewport = controller(&ui, "toast-viewport");
+    ui.base
+        .push_toast(&mut ui.tree, viewport, Toast::new("Persistent", None))
+        .unwrap();
+    let mut toast = Toast::new("Urgent before subscription", None);
+    toast.urgent = true;
+    let urgent = ui.base.push_toast(&mut ui.tree, viewport, toast).unwrap();
+    pump(&mut ui, 0);
+    let card = ui
+        .base
+        .toast_presentations(viewport)
+        .find(|entry| entry.id == urgent)
+        .unwrap()
+        .node
+        .unwrap();
+    let mut replay = Replay::default();
+    replay.update(&ui);
+    assert!(replay.get(&ui, card).is_none());
+    let published = ui
+        .tree
+        .children(find(&ui, "toast-viewport"))
+        .iter()
+        .filter_map(|&node| replay.get(&ui, node))
+        .filter(|node| {
+            node.live() == Live::Assertive
+                && node.label().as_deref() == Some("Urgent before subscription")
+        })
+        .count();
+    assert_eq!(published, 1);
+}
+
+#[test]
+fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
+    let mut ui = mount("use ToastViewport", true);
+    let viewport = controller(&ui, "toast-viewport");
+    let first = ui
+        .base
+        .push_toast(&mut ui.tree, viewport, Toast::new("First", None))
+        .unwrap();
+    let second = ui
+        .base
+        .push_toast(&mut ui.tree, viewport, Toast::new("Second", None))
+        .unwrap();
+    pump(&mut ui, 0);
+    let node = |ui: &FretTester, id| {
+        ui.base
+            .toast_presentations(viewport)
+            .find(|card| card.id == id)
+            .unwrap()
+            .node
+            .unwrap()
+    };
+    let exiting = node(&ui, first);
+    let promoted = node(&ui, second);
+    let dismiss = |ui: &FretTester, card| ui.tree.find_by_key(card, "toast-dismiss").unwrap();
+    let root = ui.root();
+    let outside = find(&ui, "outside");
+    assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, outside));
+    let target = dismiss(&ui, exiting);
+    let point = point(&ui, target);
+    ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+    assert_eq!(ui.tree.focused(), Some(target));
+    ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
+    assert_eq!(ui.tree.focused(), Some(dismiss(&ui, promoted)));
+    let check = |ui: &FretTester| {
+        assert!(ui.tree.animation_running(exiting));
+        assert!(
+            ui.tree
+                .visual_bounds(exiting)
+                .unwrap()
+                .intersection(ui.tree.visual_bounds(promoted).unwrap())
+                .is_none()
+        );
+    };
+    pump(&mut ui, 0);
+    check(&ui);
+    let expand = part(&ui, viewport, "trigger");
+    assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, expand));
+    key(&mut ui, KeyCode::Enter);
+    pump(&mut ui, 0);
+    assert_eq!(ui.tree.state_attr(promoted, "data-expanded"), Some("true"));
+    check(&ui);
+}
+
+#[test]
+fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
+    let raw = r##"
+        meter id=meter min=0 max="{maximum}" value="{level}" low=20 high=60 optimum=10 aria-valuetext="72%" labelled-by="#label" {
+            box { text "Limit" id=label; text "" id=reading part=value; }
+            box { box part=fill width=120 height=10; }
+        }
+    "##;
+    for (source, official) in [
+        (
+            r#"use Meter label="Limit" value="{level}" max="{maximum}" low=20 high=60 optimum=10 aria-valuetext="72%""#,
+            true,
+        ),
+        (raw, false),
+    ] {
+        let mut ui = mount(source, official);
+        let root = find(&ui, "meter");
+        let id = controller(&ui, "meter");
+        let fill = part(&ui, id, "fill");
+        let mut replay = Replay::default();
+        replay.update(&ui);
+        let meter = replay.get(&ui, root).unwrap();
+        assert_eq!(meter.data().role(), Role::Meter);
+        assert_eq!(meter.label().as_deref(), Some("Limit"));
+        assert_eq!(meter.data().numeric_value(), Some(72.0));
+        assert_eq!(meter.data().value(), Some("72%"));
+        assert_eq!(
+            ui.tree.state_attr(fill, "data-quality"),
+            Some("least-optimal")
+        );
+        assert_eq!(ui.tree.state_attr(fill, "data-fill"), Some("0.72"));
+        set(&mut ui, "maximum", UiValue::I64(0));
+        pump(&mut ui, 0);
+        replay.update(&ui);
+        let meter = replay.get(&ui, root).unwrap();
+        assert_eq!(meter.data().numeric_value(), None);
+        assert_eq!(meter.data().value(), Some("Unavailable"));
+        assert_eq!(meter.data().invalid(), Some(accesskit::Invalid::True));
+        assert_eq!(
+            ui.tree.state_attr(fill, "data-readout"),
+            Some("Unavailable")
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UiOp {
+    Open,
+    Close,
+    Push,
+    Urgent,
+    Dismiss,
+    Expand,
+    InvalidateMeter,
+    RestoreMeter,
+    Advance,
+}
+
+fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
+    let source = if official {
+        r#"use Dialog open="{shown}"
+        use ToastViewport
+        use Meter value="{level}" max="{maximum}""#
+    } else {
+        r#"dialog id=dialog open="{shown}" {
+            box { box part=content width=160 height=72 { text "Independent panel"; }; }
+        }
+        toast_viewport id=toast-viewport {
+            box { button "Expand" part=trigger; }
+            box flex-direction=column {
+                box part=item { text "" part=message; }
+                box part=item { text "" part=message; }
+            }
+        }
+        meter id=meter value="{level}" max="{maximum}" { box { text "" part=value; }; }"#
+    };
+    let mut ui = mount(source, official);
+    let dialog = controller(&ui, "dialog");
+    let content = part(&ui, dialog, "content");
+    let viewport = controller(&ui, "toast-viewport");
+    let meter = find(&ui, "meter");
+    let expand = part(&ui, viewport, "trigger");
+    let mut replay = Replay::default();
+    let mut queue = std::collections::VecDeque::new();
+    let mut shown = false;
+    let mut valid = true;
+    let mut expanded = false;
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            UiOp::Open | UiOp::Close => {
+                let next = matches!(op, UiOp::Open);
+                if shown != next {
+                    set(&mut ui, "shown", UiValue::Bool(next));
+                    shown = next;
+                }
+            }
+            UiOp::Push | UiOp::Urgent => {
+                let urgent = matches!(op, UiOp::Urgent);
+                let label = format!("Toast {index}");
+                let mut toast = Toast::new(label.as_str(), None);
+                toast.urgent = urgent;
+                if let Some(id) = ui.base.push_toast(&mut ui.tree, viewport, toast) {
+                    queue.push_back((id, urgent, label));
+                }
+            }
+            UiOp::Dismiss => {
+                if let Some((id, _, _)) = queue.pop_front()
+                    && !ui.base.dismiss_toast(&mut ui.tree, viewport, id)
+                {
+                    return Err("accepted toast could not be dismissed");
+                }
+            }
+            UiOp::Expand if !shown && !queue.is_empty() => {
+                let root = ui.root();
+                if !ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, expand) {
+                    return Err("expand trigger could not receive focus");
+                }
+                key(&mut ui, KeyCode::Enter);
+                expanded = !expanded;
+            }
+            UiOp::InvalidateMeter | UiOp::RestoreMeter => {
+                let next = matches!(op, UiOp::RestoreMeter);
+                if valid != next {
+                    set(&mut ui, "maximum", UiValue::I64(if next { 100 } else { 0 }));
+                    valid = next;
+                }
+            }
+            UiOp::Advance | UiOp::Expand => {}
+        }
+        pump(&mut ui, if matches!(op, UiOp::Advance) { 160 } else { 0 });
+        replay.update(&ui);
+        if replay.get(&ui, content).is_some() != shown {
+            return Err("dialog exposure diverged from its accepted open state");
+        }
+        let cards = ui.base.toast_presentations(viewport);
+        if !cards
+            .map(|card| card.id)
+            .eq(queue.iter().map(|entry| entry.0))
+        {
+            return Err("toast queue diverged from accepted enqueues and dismissals");
+        }
+        for (position, card) in ui.base.toast_presentations(viewport).enumerate() {
+            if card.interactive != (card.node.is_some() && (expanded || position == 0)) {
+                return Err("toast activation diverged from expansion and order");
+            }
+        }
+        if !shown {
+            let meter = replay
+                .get(&ui, meter)
+                .ok_or("meter disappeared with the dialog closed")?;
+            if meter.data().numeric_value() != valid.then_some(72.0) {
+                return Err("meter semantic value diverged from range validity");
+            }
+            let live = ui
+                .tree
+                .children(find(&ui, "toast-viewport"))
+                .iter()
+                .filter_map(|&node| replay.get(&ui, node))
+                .filter(|node| node.data().role() == Role::Alert && node.live() == Live::Assertive)
+                .filter_map(|node| node.label())
+                .collect::<Vec<_>>();
+            if !live
+                .iter()
+                .eq(queue.iter().filter(|entry| entry.1).map(|entry| &entry.2))
+            {
+                return Err("assertive exposure diverged from queued urgent toasts");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn both_skins_run_shrinkable_overlay_and_feedback_sequences() {
+    use UiOp::*;
+    let alphabet = [
+        Open,
+        Close,
+        Push,
+        Urgent,
+        Dismiss,
+        Expand,
+        InvalidateMeter,
+        RestoreMeter,
+        Advance,
+    ];
+    let mut ops = vec![
+        Push,
+        Urgent,
+        Open,
+        Close,
+        Open,
+        Close,
+        Dismiss,
+        Expand,
+        InvalidateMeter,
+        Advance,
+    ];
+    let mut seed = 0x3fa1_u32;
+    for _ in 0..80 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ops.push(alphabet[(seed >> 16) as usize % alphabet.len()]);
+    }
+    for official in [true, false] {
+        let mut minimal = ops.clone();
+        let Err(signature) = replay_ops(official, &minimal) else {
+            continue;
+        };
+        let mut granularity = 2;
+        while !minimal.is_empty() {
+            let chunk = minimal.len().div_ceil(granularity);
+            if let Some(shorter) = (0..minimal.len()).step_by(chunk).find_map(|start| {
+                let mut shorter = minimal.clone();
+                shorter.drain(start..(start + chunk).min(minimal.len()));
+                (replay_ops(official, &shorter) == Err(signature)).then_some(shorter)
+            }) {
+                minimal = shorter;
+                granularity = granularity.saturating_sub(1).max(2);
+            } else if granularity >= minimal.len() {
+                break;
+            } else {
+                granularity = (granularity * 2).min(minimal.len());
+            }
+        }
+        panic!("official={official}, {signature}: {minimal:?}");
+    }
+}

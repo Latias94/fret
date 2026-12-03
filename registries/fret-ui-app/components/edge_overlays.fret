@@ -18,12 +18,13 @@ template EdgePanel {
     param description
     param close_label
     param drawer #false
+    param swipe #false
 
     box id=edge-panel part=content class="app-edge-panel app-overlay-surface app-overlay-motion" \
         width="{min(drawer ? 520 : 384, $env.vw - 2 * $space.lg)}" \
         height="{drawer ? null : $env.vh}" max-height="{drawer ? $env.vh - 2 * $space.lg : $env.vh}" \
         labelled-by="#edge-title" described-by="#edge-description" {
-        if "{drawer}" id=edge-drawer-handle {
+        if "{drawer || swipe}" id=edge-drawer-handle {
             box id=drawer-handle part=handle class=app-drawer-handle {
                 box id=drawer-grip class=app-drawer-grip pointer-filter=ignore-tree
             }
@@ -47,13 +48,14 @@ export template Sheet {
     param close_label "Close"
     param on_open_change #null
     param side "right"
+    param swipe #false
 
-    sheet id=sheet side="{side}" bind:open="{open}" on-open-change="{on_open_change}" \
+    sheet id=sheet side="{side}" swipe="{swipe}" bind:open="{open}" on-open-change="{on_open_change}" \
         scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
         slot trigger id=sheet-trigger merge-props=#true part=trigger {
             use Button part=trigger size=sm variant=outline label="{trigger_label}"
         }
-        use EdgePanel id=sheet-panel title="{title}" description="{description}" close_label="{close_label}" {
+        use EdgePanel id=sheet-panel title="{title}" description="{description}" close_label="{close_label}" swipe="{swipe}" {
             slot default { slot default id=sheet-content; }
         }
     }

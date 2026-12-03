@@ -43,8 +43,8 @@ style ".app-progress-fill" {
 }
 style ".app-progress-fill:rtl" { origin-x 1; }
 style ".app-progress-fill.indeterminate" { animation app-progress-travel "900ms" ease-in-out iterations=infinite direction=alternate; }
-style ".app-meter-fill.warning" { bg $status.warning-solid; }
-style ".app-meter-fill.critical" { bg $status.danger-solid; }
+style ".app-meter-fill[data-quality='suboptimal']" { bg $status.warning-solid; }
+style ".app-meter-fill[data-quality='least-optimal']" { bg $status.danger-solid; }
 style ".app-spinner" { align-items center; gap $space.sm; align-self start; pointer-filter ignore-tree; }
 style ".app-spinner-icon" { animation app-spinner-turn "850ms" linear iterations=infinite; }
 
@@ -97,27 +97,19 @@ export template Meter {
     param max 100
     param low "{min}"
     param high "{max}"
-    param optimum "{min + (max - min) / 2}"
+    param optimum #null
     param show_value #true
+    param invalid_reading "Unavailable"
+    param value_text #null
 
-    computed upper "{max(min, max)}"
-    computed lower_threshold "{clamp(low, min, upper)}"
-    computed upper_threshold "{clamp(high, lower_threshold, upper)}"
-    computed reading "{clamp(value, min, upper)}"
-    computed optimal "{clamp(optimum, min, upper)}"
-    computed zone "{reading < lower_threshold ? -1 : (reading > upper_threshold ? 1 : 0)}"
-    computed optimal_zone "{optimal < lower_threshold ? -1 : (optimal > upper_threshold ? 1 : 0)}"
-    computed distance "{abs(zone - optimal_zone)}"
-
-    meter id=meter part=root class=app-progress aria-label="{label}" value="{value}" min="{min}" max="{max}" \
-        low="{low}" high="{high}" optimum="{optimum}" ...rest {
+    meter id=meter part=root class=app-progress labelled-by="#meter-label" value="{value}" min="{min}" max="{max}" \
+        low="{low}" high="{high}" optimum="{optimum}" invalid-reading="{invalid_reading}" value-text="{value_text}" ...rest {
         box id=meter-header class=app-progress-header {
             text id=meter-label part=label class=app-progress-label value="{label}"
-            text id=meter-value part=value class=app-progress-reading value="{reading:.0} / {upper:.0}" when="{show_value}"
+            text "" id=meter-value part=value class=app-progress-reading when="{show_value}"
         }
         box id=meter-track part=track class=app-progress-track {
-            box id=meter-fill part=fill class="app-progress-fill app-meter-fill" class:warning="{distance == 1}" \
-                class:critical="{distance == 2}" scale-x="{upper == min ? 0 : (reading - min) / (upper - min)}"
+            box id=meter-fill part=fill class="app-progress-fill app-meter-fill"
         }
     }
 }

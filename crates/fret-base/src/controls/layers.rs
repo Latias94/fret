@@ -1,8 +1,11 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use fret_core::{
-    ChangeSource, EditMode, FocusMode, InputEvent, KeyCode, NodeId, PointerButton, PointerId,
-    PseudoState as P, SeatId, UiTree,
+    ChangeSource, CommandContext, EditMode, EventKind, FocusMode, InputEvent, KeyCode, NodeId,
+    PointerButton, PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{
         Interaction, Layer, LayerKind, Placement, PlacementAdjustments, PlacementAlign,
         PlacementSide, PlacementTarget, SpringState,
@@ -23,7 +26,7 @@ use super::{BaseRuntime, RoutedInput, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
     ControlState, DismissAttempt, DismissReason, EditKey, OverlayOpenState,
-    PartCardinality as Count, PartId, PortKind,
+    PartCardinality as Count, PartId, PortDelta, PortKind,
     controls::{Behavior, drag_number::scalar},
     projector::{Projection, activatable, activation},
     registry::{CONTENT, HANDLE, TRIGGER, project, schema_parts, value_ports},
@@ -47,6 +50,7 @@ const ATTRS: &[&str] = &[
     "data-swiping",
     "data-swipe-offset",
     "data-swipe-recovering",
+    "data-anchor-hidden",
 ];
 const PROPERTIES: &[PropSpec] = &[
     OPEN.value_properties()[0],
@@ -57,6 +61,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("placement-margin", PropType::Scalar),
     PropSpec::new("dismiss-on-escape", PropType::Bool),
     PropSpec::new("dismiss-on-backdrop", PropType::Bool),
+    PropSpec::new("allow-alert-backdrop", PropType::Bool),
     PropSpec::new("dismiss-on-wheel", PropType::Bool),
     PropSpec::new("sloppy-outside-press", PropType::Bool),
     PropSpec::new("dismiss-on-blur", PropType::Bool),
@@ -65,6 +70,11 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("interactive", PropType::Bool),
     PropSpec::new("follow-cursor", PropType::Bool),
     PropSpec::new("swipe-threshold", PropType::Scalar),
+    PropSpec::new("swipe", PropType::Bool),
+    PropSpec::new("delegate-open", PropType::Bool),
+    PropSpec::new("delegate-close", PropType::Bool),
+    PropSpec::new("delegate-dismiss", PropType::Bool),
+    PropSpec::new("trigger-wrapper", PropType::Bool),
     PropSpec::new("scrim-blur", PropType::Scalar),
 ];
 
@@ -84,7 +94,7 @@ const ALERT_PARTS: [ControlPartSpec; 4] = [
     MODAL_PARTS[2],
     ControlPartSpec {
         placement: fret_data::schema::PartPlacement::DescendantOf(CONTENT.0),
-        ..ControlPartSpec::new(SAFE_ACTION.0, Count::One)
+        ..ControlPartSpec::new(SAFE_ACTION.0, Count::ZeroOrOne)
     },
 ];
 const DRAWER_PARTS: [ControlPartSpec; 4] = [
@@ -124,6 +134,8 @@ const fn overlay_spec(
 
 const ROOT: crate::ProjectionSpec = project(None, Role::Box, P::OPEN.union(P::INVALID), ATTRS);
 const BUTTON: crate::ProjectionSpec = project(Some(TRIGGER), Role::Button, P::OPEN, ATTRS);
+const TRIGGER_WRAPPER: &[crate::ProjectionSpec] =
+    &[project(Some(TRIGGER), Role::Box, P::OPEN, ATTRS)];
 const DISMISS: crate::ProjectionSpec = project(Some(CLOSE), Role::Button, P::empty(), ATTRS);
 const DIALOG_CONTENT: crate::ProjectionSpec = project(
     Some(CONTENT),
@@ -160,13 +172,6 @@ pub(crate) const ALERT_DIALOG: ControlSpec = overlay_spec(
 pub(crate) const SHEET: ControlSpec = overlay_spec(
     "sheet",
     ControlKind::Sheet,
-    &MODAL_PARTS,
-    &schema_parts(MODAL_PARTS),
-    DIALOG_PROJECTIONS,
-);
-pub(crate) const DRAWER: ControlSpec = overlay_spec(
-    "drawer",
-    ControlKind::Drawer,
     &DRAWER_PARTS,
     &schema_parts(DRAWER_PARTS),
     &[
@@ -177,6 +182,11 @@ pub(crate) const DRAWER: ControlSpec = overlay_spec(
         project(Some(HANDLE), Role::Box, P::empty(), ATTRS),
     ],
 );
+pub(crate) const DRAWER: ControlSpec = ControlSpec {
+    tag: "drawer",
+    kind: ControlKind::Drawer,
+    ..SHEET
+};
 pub(crate) const POPOVER: ControlSpec = overlay_spec(
     "popover",
     ControlKind::Popover,
@@ -207,7 +217,7 @@ pub(crate) const HOVER_CARD: ControlSpec = overlay_spec(
 const WARM_GRACE: Duration = Duration::from_millis(400);
 const PATIENT_CLICK: Duration = Duration::from_millis(500);
 const HOVER_JITTER: f32 = 5.0;
-const SWIPE_FLING_SPEED: f32 = 650.0;
+pub(super) const SWIPE_FLING_SPEED: f32 = 650.0;
 const SWIPE_SAMPLE_WINDOW: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +228,7 @@ struct HoverPointer {
     on_trigger: bool,
     on_content: bool,
     corridor: Option<SafeCorridor>,
+    toward_trigger: bool,
 }
 
 impl HoverPointer {
@@ -236,6 +247,7 @@ struct Hover {
     shown_for: Duration,
     automatic: bool,
     suppressed: bool,
+    close_attempted: bool,
 }
 
 impl Hover {
@@ -246,9 +258,9 @@ impl Hover {
     fn update_pointer(
         &mut self,
         input: &RoutedInput<'_>,
-        trigger: NodeId,
-        content: NodeId,
-        interactive: bool,
+        targets: (NodeId, NodeId),
+        nearest: bool,
+        passthrough: bool,
         open: bool,
         delay: Duration,
     ) {
@@ -273,28 +285,47 @@ impl Hover {
         if !point.into_iter().all(f32::is_finite) {
             return;
         }
-        let on_trigger = input
-            .target
-            .is_some_and(|hit| within(input.tree, hit, trigger))
+        let (trigger, content) = targets;
+        let on_trigger = nearest
+            && input
+                .target
+                .is_some_and(|hit| within(input.tree, hit, trigger))
             && input
                 .tree
                 .can_interact_in(input.surface, trigger, Interaction::Pointer);
-        let on_content = interactive
-            && open
-            && input
+        let on_content = open
+            && (input
                 .target
-                .is_some_and(|hit| within(input.tree, hit, content));
+                .is_some_and(|hit| within(input.tree, hit, content))
+                || passthrough
+                    && input.tree.visual_bounds(content).is_some_and(|bounds| {
+                        point[0] >= bounds.x
+                            && point[0] <= bounds.x + bounds.width
+                            && point[1] >= bounds.y
+                            && point[1] <= bounds.y + bounds.height
+                    }));
         let previous = self.pointer.filter(|pointer| pointer.id == id);
-        let corridor = if interactive && open && !on_trigger && !on_content {
+        let toward_trigger = previous.is_some_and(|pointer| {
+            pointer.on_content || pointer.toward_trigger && !pointer.on_trigger
+        });
+        let corridor = if open && !on_trigger && !on_content {
             previous.and_then(|pointer| {
-                let bounds = input.tree.visual_bounds(content)?;
-                let side = input
-                    .tree
-                    .layer_placement(content)
-                    .map(|placed| placed.side);
-                let mut corridor = pointer
-                    .corridor
-                    .or_else(|| pointer.on_trigger.then(|| SafeCorridor::new(pointer.point)))?;
+                let bounds =
+                    input
+                        .tree
+                        .visual_bounds(if toward_trigger { trigger } else { content })?;
+                let side = (!toward_trigger)
+                    .then(|| {
+                        input
+                            .tree
+                            .layer_placement(content)
+                            .map(|placed| placed.side)
+                    })
+                    .flatten();
+                let mut corridor = pointer.corridor.or_else(|| {
+                    (pointer.on_trigger || pointer.on_content)
+                        .then(|| SafeCorridor::new(pointer.point))
+                })?;
                 corridor
                     .advance(bounds, side, pointer.point, point)
                     .then_some(corridor)
@@ -321,6 +352,7 @@ impl Hover {
             on_trigger,
             on_content,
             corridor,
+            toward_trigger,
             origin: stable.map_or(point, |pointer| pointer.origin),
         });
     }
@@ -331,11 +363,14 @@ pub(crate) struct Layers {
     scrim: Color,
     scrim_blur: f32,
     kind: ControlKind,
-    open: OverlayOpenState,
+    requested_open: bool,
     content: Option<NodeId>,
     trigger: Option<(NodeId, u64)>,
     retired: bool,
-    pending_dismissal: Option<(EditKey, DismissAttempt)>,
+    opening_generation: Option<u64>,
+    pending_close: Option<PendingClose>,
+    guarded_revision: Option<u64>,
+    anchor_hidden: bool,
     safe_focus: Option<(NodeId, bool)>,
     placement: Placement,
     dismiss_escape: bool,
@@ -345,13 +380,50 @@ pub(crate) struct Layers {
     sloppy_outside_press: bool,
     follow_cursor: bool,
     interactive: bool,
+    delegate_open: bool,
+    delegate_close: bool,
+    delegate_dismiss: bool,
+    trigger_wrapper: bool,
     delay: Duration,
     warm_group: SmolStr,
     hover: Hover,
     swipe_threshold: f32,
+    swipe_enabled: bool,
+    release: Option<Swipe>,
     swipe: Option<Swipe>,
     touch_target: Option<NodeId>,
     recovery: Option<SpringState>,
+}
+
+#[derive(Debug)]
+struct PendingClose {
+    key: EditKey,
+    opening_generation: Option<u64>,
+    opening_context: Option<Weak<CommandContext>>,
+    content_identity: (NodeId, u64),
+    attempt: Option<DismissAttempt>,
+    previous_source: ChangeSource,
+    previous_reason: fret_core::ChangeReason,
+}
+
+impl PendingClose {
+    fn matches_opening(
+        &self,
+        tree: &UiTree,
+        layers: &Layers,
+        surface: NodeId,
+        content: NodeId,
+    ) -> bool {
+        self.opening_generation == layers.opening_generation
+            && self.content_identity == (content, tree.semantics_id(content))
+            && tree.layer_surface(content) == Some(surface)
+            && layer_live(tree, content)
+            && self.opening_context.as_ref().is_none_or(|opening| {
+                tree.layer_command_context(content, self.key.seat)
+                    .or_else(|| tree.layer_command_context(content, SeatId::PRIMARY))
+                    .is_some_and(|current| opening.as_ptr() == Arc::as_ptr(current))
+            })
+    }
 }
 
 impl Layers {
@@ -360,11 +432,14 @@ impl Layers {
             scrim: Color::TRANSPARENT,
             scrim_blur: 0.0,
             kind,
-            open: OverlayOpenState::default(),
+            requested_open: false,
             content: None,
             trigger: None,
             retired: false,
-            pending_dismissal: None,
+            opening_generation: None,
+            pending_close: None,
+            guarded_revision: None,
+            anchor_hidden: false,
             safe_focus: None,
             placement: Placement::default(),
             dismiss_escape: true,
@@ -374,10 +449,16 @@ impl Layers {
             sloppy_outside_press: false,
             follow_cursor: false,
             interactive: false,
+            delegate_open: false,
+            delegate_close: false,
+            delegate_dismiss: false,
+            trigger_wrapper: false,
             delay: PATIENT_CLICK,
             warm_group: SmolStr::default(),
             hover: Hover::default(),
             swipe_threshold: 48.0,
+            swipe_enabled: false,
+            release: None,
             swipe: None,
             touch_target: None,
             recovery: None,
@@ -412,13 +493,20 @@ impl Layers {
         self.placement.gap = positive("placement-gap", if self.modal() { 0.0 } else { 8.0 });
         self.placement.margin = positive("placement-margin", if self.modal() { 0.0 } else { 4.0 });
         self.dismiss_escape = flag("dismiss-on-escape", true);
-        self.dismiss_backdrop = self.kind != ControlKind::AlertDialog
-            && flag("dismiss-on-backdrop", !self.hover_kind());
+        self.dismiss_backdrop = if self.kind == ControlKind::AlertDialog {
+            flag("allow-alert-backdrop", false)
+        } else {
+            flag("dismiss-on-backdrop", !self.hover_kind())
+        };
         self.dismiss_blur = !self.modal() && flag("dismiss-on-blur", true);
         self.dismiss_wheel =
             self.kind != ControlKind::AlertDialog && flag("dismiss-on-wheel", false);
         self.sloppy_outside_press = flag("sloppy-outside-press", false);
         self.interactive = self.kind != ControlKind::Tooltip || flag("interactive", false);
+        self.delegate_open = flag("delegate-open", false);
+        self.delegate_close = flag("delegate-close", false);
+        self.delegate_dismiss = flag("delegate-dismiss", false);
+        self.trigger_wrapper = flag("trigger-wrapper", false);
         self.follow_cursor = self.hover_kind() && flag("follow-cursor", false);
         self.delay = scalar(&prop("delay-ms"))
             .filter(|&value| value >= 0.0)
@@ -427,6 +515,7 @@ impl Layers {
             .as_str()
             .map_or_else(SmolStr::default, SmolStr::new);
         self.swipe_threshold = positive("swipe-threshold", 48.0).max(1.0);
+        self.swipe_enabled = self.at_edge() && flag("swipe", self.kind == ControlKind::Drawer);
     }
 
     pub fn default_value(&self) -> UiValue {
@@ -455,10 +544,15 @@ impl Layers {
         matches!(self.kind, ControlKind::Sheet | ControlKind::Drawer)
     }
 
+    fn presented(&self, tree: &UiTree) -> bool {
+        self.content.is_some_and(|node| layer_live(tree, node))
+    }
+
     fn swipe_offset(&self) -> Option<f32> {
         self.swipe
             .filter(|swipe| swipe.claimed)
             .map(|swipe| swipe.offset)
+            .or_else(|| self.release.map(|swipe| swipe.offset))
             .or_else(|| self.recovery.map(|spring| spring.pos))
     }
 
@@ -542,7 +636,7 @@ impl Layers {
             layer.occlude = self.interactive;
             layer.safe_corridor = self.kind == ControlKind::Popover;
             layer.managed_dismissal = true;
-            layer.hide_when_detached = anchor.is_some();
+            layer.hide_when_detached = !self.modal() && anchor.is_some();
             layer.dismiss_on_escape = self.dismiss_escape;
             layer.dismiss_on_backdrop = self.dismiss_backdrop;
             layer.dismiss_on_blur = self.dismiss_blur;
@@ -559,23 +653,22 @@ impl Layers {
 
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
         let writable = control.writable();
+        let presented = self.content.is_some_and(|node| layer_live(tree, node));
         let projection = || {
             let mut projection = Projection {
-                pseudo: control.projected_state()
-                    | if self.open.presented {
-                        P::OPEN
-                    } else {
-                        P::empty()
-                    },
-                state: Some(if self.open.requested_open {
+                pseudo: control.projected_state() | if presented { P::OPEN } else { P::empty() },
+                state: Some(if self.requested_open {
                     "open"
                 } else {
                     "closed"
                 }),
                 ..Default::default()
             };
-            if self.open.presented {
+            if presented {
                 projection.attr("data-presented", "true");
+            }
+            if self.anchor_hidden {
+                projection.attr("data-anchor-hidden", "true");
             }
             if self.at_edge() {
                 projection.attr(
@@ -605,16 +698,35 @@ impl Layers {
             let mut next = projection();
             if part == TRIGGER {
                 if self.kind == ControlKind::Tooltip {
-                    next.semantics.described_by = self.content.filter(|_| self.open.presented);
+                    next.semantics.described_by = self.content.filter(|_| presented);
                 } else {
                     next.semantics.has_popup = Some(HasPopup::Dialog);
                     next.semantics.controls.extend(self.content);
-                    next.semantics.actions = activatable(writable);
+                    next.semantics.actions =
+                        activatable(!self.trigger_wrapper && (writable || self.delegate_open));
                 }
             } else if matches!(part, CLOSE | SAFE_ACTION) {
-                next.semantics.actions = activatable(writable && self.open.presented);
+                next.semantics.actions = activatable(writable && presented);
             }
-            projector.project(tree, control.spec, binding.node, Some(part), next);
+            let spec = if part == TRIGGER && self.trigger_wrapper {
+                &ControlSpec {
+                    projections: TRIGGER_WRAPPER,
+                    ..*control.spec
+                }
+            } else if part == CONTENT
+                && self.kind == ControlKind::Dialog
+                && tree
+                    .authored_semantics(binding.node)
+                    .is_some_and(|node| node.role == Role::AlertDialog)
+            {
+                &ControlSpec {
+                    projections: ALERT_DIALOG.projections,
+                    ..*control.spec
+                }
+            } else {
+                control.spec
+            };
+            projector.project(tree, spec, binding.node, Some(part), next);
         }
     }
 }
@@ -654,14 +766,38 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &self.controls.get(id)?.behavior else {
             return None;
         };
-        let mut open = layers.open;
-        open.set_presented(layers.content.is_some_and(|content| {
-            tree.layers().contains(content) && !tree.pseudo_state(content).contains(P::EXITING)
-        }));
-        Some(open)
+        Some(OverlayOpenState {
+            requested_open: layers.requested_open,
+            presented: layers.presented(tree),
+        })
     }
 
     pub(super) fn sync_layers(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &self.controls[id];
+        if let Behavior::Layers(layers) = &control.behavior
+            && let Some(pending) = &layers.pending_close
+            && control.edit_key() == Some(pending.key)
+        {
+            let surface = tree.interaction_root(control.root);
+            let content = control.part(CONTENT);
+            let anchor_changed = !layers.modal()
+                && (layers.trigger
+                    != control
+                        .part(TRIGGER)
+                        .map(|node| (node, tree.semantics_id(node)))
+                    || control
+                        .part(TRIGGER)
+                        .is_some_and(|node| !anchor_visible(tree, surface, node)));
+            if layers.content != content
+                || anchor_changed
+                || !content.is_some_and(|node| pending.matches_opening(tree, layers, surface, node))
+                || tree
+                    .semantic_flags(control.root)
+                    .intersects(Flags::HIDDEN | Flags::DISABLED)
+            {
+                self.cancel_layer_close(tree, id, false);
+            }
+        }
         let control = &mut self.controls[id];
         let root = control.root;
         let content = control.part(CONTENT);
@@ -672,26 +808,21 @@ impl BaseRuntime {
         let safe = control
             .part(SAFE_ACTION)
             .filter(|&node| content.is_some_and(|content| within(tree, node, content)));
-        let requested = control.accepted == UiValue::Bool(true);
+        let mut requested = control.accepted == UiValue::Bool(true);
+        let revision = control.revision;
         let key = control.edit_key();
         let issue = control.issue.is_some();
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
-        let previous_open = layers.open;
-        if let Some((pending_key, attempt)) = layers.pending_dismissal
-            && (key != Some(pending_key) || !requested || !tree.layers().contains(attempt.root))
-        {
-            layers.pending_dismissal = None;
-            let accept = key.is_none() && !requested && !issue;
-            let _ = layers.open.resolve_dismissal(tree, attempt, accept);
-        }
+        let was_presented = layers.opening_generation.is_some();
+        let was_requested = layers.requested_open;
         if layers.content != content {
             if let Some(previous) = layers.content {
                 tree.unregister_layer(previous);
             }
             layers.content = content;
-            layers.open.retire();
+            layers.opening_generation = None;
             cancel_swipe(tree, &mut layers.swipe);
             layers.recovery = None;
         }
@@ -699,34 +830,80 @@ impl BaseRuntime {
             return;
         };
         let surface = tree.interaction_root(root);
-        let live = tree.layer_surface(content) == Some(surface)
-            && !tree.pseudo_state(content).contains(P::EXITING);
-        if layers.open.presented && !live {
-            layers.retired = requested;
-            layers.open.retire();
-        }
         let trigger_identity = trigger.map(|node| (node, tree.semantics_id(node)));
+        let anchor_attached = trigger.is_some_and(|node| {
+            tree.interaction_root(node) == surface
+                && std::iter::successors(tree.parent(node), |&node| tree.parent(node))
+                    .all(|node| !tree.layers().is_layer_root(node) || layer_live(tree, node))
+        });
+        let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
+        if let Some(pending) = &layers.pending_close
+            && (key != Some(pending.key) || issue || !live)
+        {
+            let same_opening = pending.matches_opening(tree, layers, surface, content);
+            let accepted = key.is_none() && !requested && !issue;
+            let accept = accepted && same_opening;
+            let committed = if let Some(attempt) = pending.attempt {
+                tree.resolve_dismiss_attempt(attempt, accept) && accept
+            } else {
+                accept && (!layers.modal() || top_modal(tree, surface) == Some(content))
+            };
+            if accepted && !committed && live {
+                layers.guarded_revision = Some(revision);
+                control.value_state.source = pending.previous_source;
+                control.value_state.reason = pending.previous_reason;
+                self.delta.ports.retain(|change| {
+                    !matches!(change, PortDelta::ValueChanged {
+                        control, current: UiValue::Bool(false), revision: changed_revision, ..
+                    } if *control == id && *changed_revision == revision)
+                });
+            }
+            if !committed && let Some(release) = layers.release.take() {
+                layers.recover_swipe(tree, Some(release));
+            }
+            layers.pending_close = None;
+        }
+        if layers.guarded_revision != Some(revision) {
+            layers.guarded_revision = None;
+        } else {
+            control.value_state.accepted = UiValue::Bool(true);
+            requested = true;
+        }
+        let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
+        if layers.opening_generation.is_some() && !live {
+            layers.retired = requested
+                && (layers.modal() || !anchor_attached || layers.trigger != trigger_identity);
+            layers.opening_generation = None;
+        }
         if !requested {
             layers.retired = false;
             layers.trigger = None;
-            if previous_open.requested_open && layers.hover_kind() {
+            if was_requested && layers.hover_kind() {
                 layers.hover.automatic = false;
                 layers.hover.suppressed = layers.hover.interested();
             }
-        } else if layers.trigger.is_some() && layers.trigger != trigger_identity {
+        } else if !layers.modal() && layers.trigger.is_some() && layers.trigger != trigger_identity
+        {
             layers.retired = true;
         }
         let available = !tree
             .semantic_flags(root)
             .intersects(Flags::HIDDEN | Flags::DISABLED)
-            && trigger.is_none_or(|node| {
-                !tree
-                    .semantic_flags(node)
-                    .intersects(Flags::HIDDEN | Flags::DISABLED)
-            });
-        layers.open.set_requested_open(requested);
+            && (layers.modal()
+                || trigger.is_none_or(|node| {
+                    !tree
+                        .semantic_flags(node)
+                        .intersects(Flags::HIDDEN | Flags::DISABLED)
+                }));
+        layers.anchor_hidden = requested
+            && !layers.modal()
+            && anchor_attached
+            && !layers.retired
+            && trigger.is_some_and(|node| !anchor_visible(tree, surface, node));
+        layers.requested_open = requested;
         for binding in &control.parts {
             match binding.owner.part {
+                TRIGGER if layers.trigger_wrapper => {}
                 TRIGGER if layers.kind != ControlKind::Tooltip => {
                     activation(tree, binding.node, FocusMode::All, ControlKeys::empty())
                 }
@@ -739,12 +916,15 @@ impl BaseRuntime {
                 _ => {}
             }
         }
-        if requested && available && !layers.retired && (layers.modal() || trigger.is_some()) {
+        if requested
+            && available
+            && !layers.retired
+            && !layers.anchor_hidden
+            && (layers.modal() || anchor_attached)
+        {
             let layer = layers.spec(tree, surface, content, trigger, safe);
             if live {
-                layers
-                    .open
-                    .set_presented(tree.update_open_layer(surface, layer) == Ok(true));
+                let _ = tree.update_open_layer(surface, layer);
             } else {
                 if tree
                     .layer_surface(content)
@@ -752,7 +932,8 @@ impl BaseRuntime {
                 {
                     let _ = tree.close_layer(content);
                 }
-                if layers.open.present(tree, surface, layer).is_ok() {
+                if tree.open_layer(surface, layer).is_ok() {
+                    layers.opening_generation = Some(fret_core::TransactionId::allocate().0);
                     layers.trigger = trigger_identity;
                     if layers.hover_kind() {
                         layers.hover.shown_for = Duration::ZERO;
@@ -765,15 +946,16 @@ impl BaseRuntime {
             if !exiting && (live || !tree.layers().is_layer_root(content)) {
                 let _ = tree.park_layer(content);
             }
-            layers.open.retire();
+            layers.opening_generation = None;
             cancel_swipe(tree, &mut layers.swipe);
+            layers.release = None;
             layers.recovery = None;
         }
-        if previous_open.presented && !layers.open.presented && layers.hover_kind() {
+        let presented = layers.presented(tree);
+        if was_presented && !presented && layers.hover_kind() {
             layers.hover.warm = WARM_GRACE;
         }
-        let touch_target =
-            handle.filter(|_| layers.kind == ControlKind::Drawer && layers.open.presented);
+        let touch_target = handle.filter(|_| layers.swipe_enabled && presented);
         if layers.touch_target != touch_target {
             if let Some(node) = layers.touch_target {
                 tree.set_touch_drag(node, false);
@@ -783,28 +965,116 @@ impl BaseRuntime {
             }
             layers.touch_target = touch_target;
         }
-        let busy = layers.open.presented
+        let moving = layers.recovery.is_some()
             || layers.swipe.is_some()
-            || layers.hover.interested()
-            || !layers.hover.warm.is_zero()
-            || layers.hover.automatic;
-        if busy {
-            self.timed.insert(id);
-        } else {
-            self.timed.remove(&id);
-        }
-        if layers.recovery.is_some()
-            || layers.hover.dwell.is_some_and(|delay| !delay.is_zero())
-                && !layers.open.requested_open
+            || layers.hover.dwell.is_some_and(|delay| !delay.is_zero()) && !requested
             || layers
                 .hover
                 .pointer
                 .is_some_and(|pointer| pointer.corridor.is_some_and(SafeCorridor::is_active))
-            || layers.open.presented
-                && layers.hover_kind()
-                && layers.hover.shown_for < PATIENT_CLICK
-        {
+            || presented && layers.hover_kind() && layers.hover.shown_for < PATIENT_CLICK
+            || !layers.hover.warm.is_zero();
+        if moving {
+            self.timed.insert(id);
+        } else {
+            self.timed.remove(&id);
+        }
+        if moving {
             tree.request_anim_frame(root);
+        }
+        if layers.modal() && presented && !live {
+            self.validate_pending_layer_closes(tree, surface);
+        }
+    }
+
+    fn cancel_layer_close(&mut self, tree: &mut UiTree, id: ControlId, blocked: bool) {
+        let control = &mut self.controls[id];
+        let Behavior::Layers(layers) = &mut control.behavior else {
+            return;
+        };
+        let Some(pending) = layers.pending_close.take() else {
+            return;
+        };
+        if let Some(attempt) = pending.attempt {
+            let _ = tree.resolve_dismiss_attempt(attempt, false);
+        }
+        let release = layers.release.take();
+        layers.recover_swipe(tree, release);
+        if control.edit_key() == Some(pending.key) {
+            tree.retain_actions(|action| self.edit_key_for_action(action) != Some(pending.key));
+            self.cancel(tree, id, false);
+            if blocked {
+                self.controls[id].issue =
+                    Some(crate::WriteIssue::Rejected(crate::WriteRejection {
+                        code: "layer-blocked".into(),
+                        message: "Another modal owns dismissal".into(),
+                    }));
+            }
+        }
+    }
+
+    fn validate_pending_layer_closes(&mut self, tree: &mut UiTree, surface: NodeId) {
+        if self.in_flight_writes.is_empty() {
+            return;
+        }
+        let top = top_modal(tree, surface);
+        let cancelled: SmallVec<[(ControlId, bool); 4]> = self
+            .in_flight_writes
+            .iter()
+            .filter_map(|write| {
+                let id = write.key.control;
+                let control = self.controls.get(id)?;
+                let Behavior::Layers(layers) = &control.behavior else {
+                    return None;
+                };
+                let pending = layers.pending_close.as_ref()?;
+                if pending.key != write.key || tree.interaction_root(control.root) != surface {
+                    return None;
+                }
+                let content = control.part(CONTENT);
+                let current = content
+                    .is_some_and(|content| pending.matches_opening(tree, layers, surface, content));
+                let blocked = current && layers.modal() && content != top;
+                (!current || blocked).then_some((id, blocked))
+            })
+            .collect();
+        for (id, blocked) in cancelled {
+            self.cancel_layer_close(tree, id, blocked);
+            self.project(tree, id);
+        }
+    }
+
+    /// Reconciles overlay anchors after the surface's scroll or layout geometry changes.
+    pub fn sync_overlay_layout(&mut self, tree: &mut UiTree, surface: NodeId) {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return;
+        }
+        self.validate_pending_layer_closes(tree, surface);
+        let changed: SmallVec<[ControlId; 4]> = self
+            .controls
+            .iter()
+            .filter_map(|(id, control)| {
+                let Behavior::Layers(layers) = &control.behavior else {
+                    return None;
+                };
+                let trigger = control.part(TRIGGER)?;
+                if layers.modal()
+                    || !layers.requested_open
+                    || layers.retired
+                    || tree.interaction_root(control.root) != surface
+                {
+                    return None;
+                }
+                (layers.presented(tree) != layers.opening_generation.is_some()
+                    || layers
+                        .trigger
+                        .is_some_and(|identity| identity != (trigger, tree.semantics_id(trigger)))
+                    || layers.anchor_hidden == anchor_visible(tree, surface, trigger))
+                .then_some(id)
+            })
+            .collect();
+        for id in changed {
+            self.project(tree, id);
         }
     }
 
@@ -841,28 +1111,37 @@ impl BaseRuntime {
         }
         let open = match self.owners.get(&target)?.part {
             TRIGGER => {
+                if layers.delegate_open && !layers.requested_open {
+                    return None;
+                }
                 let pointer = matches!(
                     source,
                     ChangeSource::Mouse | ChangeSource::Pen | ChangeSource::Ray3D
                 );
                 if layers.hover_kind()
                     && pointer
-                    && (!layers.open.presented || layers.hover.shown_for < PATIENT_CLICK)
+                    && (!layers.presented(tree) || layers.hover.shown_for < PATIENT_CLICK)
                 {
-                    if !layers.open.requested_open {
+                    if !layers.requested_open {
                         layers.hover.suppressed = true;
                         layers.hover.dwell = None;
                     }
                     return None;
                 }
-                !layers.open.requested_open
+                !layers.requested_open
             }
-            SAFE_ACTION | CLOSE if layers.open.presented => false,
+            SAFE_ACTION | CLOSE if layers.presented(tree) && !layers.delegate_close => false,
             _ => return None,
         };
-        if layers.hover_kind() {
-            layers.hover.suppressed = !open;
+        if layers.hover_kind() && open {
+            layers.hover.suppressed = false;
             layers.hover.automatic = false;
+        }
+        if !open && layers.delegate_dismiss {
+            if let Some(content) = layers.content.filter(|&node| layer_live(tree, node)) {
+                let _ = tree.trigger_for_seat(content, &EventKind::Dismiss, source, seat);
+            }
+            return None;
         }
         self.write_layer(
             tree,
@@ -896,9 +1175,20 @@ impl BaseRuntime {
         if layers.content != Some(attempt.root) {
             return false;
         }
-        let allowed = layers.open.presented
-            && (layers.kind != ControlKind::AlertDialog
-                || attempt.reason != DismissReason::Backdrop);
+        let allowed = layers.presented(tree)
+            && (!layers.modal() || top_modal(tree, attempt.surface) == Some(attempt.root))
+            && (layers.dismiss_backdrop || attempt.reason != DismissReason::Backdrop);
+        if allowed && layers.delegate_dismiss {
+            if tree.resolve_dismiss_attempt(attempt, false) {
+                let _ = tree.trigger_for_seat(
+                    attempt.root,
+                    &EventKind::Dismiss,
+                    attempt.source,
+                    attempt.seat,
+                );
+            }
+            return true;
+        }
         if !allowed
             || self
                 .write_layer(
@@ -939,7 +1229,10 @@ impl BaseRuntime {
             || tree
                 .semantic_flags(control.root)
                 .intersects(Flags::HIDDEN | Flags::DISABLED | Flags::READ_ONLY)
-            || control.accepted == UiValue::Bool(request.open)
+            || matches!(&control.behavior, Behavior::Layers(layers) if layers.requested_open == request.open)
+            || control
+                .draft_phase()
+                .is_some_and(|phase| phase != crate::DraftPhase::Editing)
         {
             return None;
         }
@@ -955,26 +1248,58 @@ impl BaseRuntime {
             request.reason,
         )?;
         let control = &mut self.controls[request.id];
+        let previous_source = control.source;
+        let previous_reason = control.reason;
         let draft = control.draft.as_mut()?;
         draft.reason = request.reason;
         draft.value = UiValue::Bool(request.open);
         draft.mode = EditMode::Absolute(draft.value.clone());
         if let Behavior::Layers(layers) = &mut control.behavior {
-            layers.pending_dismissal = request.attempt.map(|attempt| (key, attempt));
+            layers.pending_close =
+                layers
+                    .content
+                    .filter(|_| !request.open)
+                    .map(|content| PendingClose {
+                        key,
+                        opening_generation: layers.opening_generation,
+                        opening_context: tree
+                            .layer_command_context(content, request.seat)
+                            .or_else(|| tree.layer_command_context(content, SeatId::PRIMARY))
+                            .map(Arc::downgrade),
+                        content_identity: (content, tree.semantics_id(content)),
+                        attempt: request.attempt,
+                        previous_source,
+                        previous_reason,
+                    });
         }
         self.submit(tree, store, request.id)
     }
 
     pub(super) fn route_layers(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        if matches!(
+            input.event,
+            InputEvent::Wheel { .. }
+                | InputEvent::TrackpadScroll { .. }
+                | InputEvent::PointerMove {
+                    id: PointerId::Touch(_),
+                    ..
+                }
+        ) {
+            self.sync_overlay_layout(input.tree, input.surface);
+        } else {
+            self.validate_pending_layer_closes(input.tree, input.surface);
+        }
         let attempts = input.tree.take_matching_dismiss_attempts(|attempt| {
             self.part_owner(attempt.root).is_some_and(|owner| {
                 matches!(self.controls[owner.control].behavior, Behavior::Layers(_))
             })
         });
         let mut consumed = false;
+        let mut dismissed: SmallVec<[NodeId; 4]> = SmallVec::new();
         for attempt in attempts {
             if let Some(owner) = self.part_owner(attempt.root) {
                 consumed |= self.dismiss_layers(input.tree, input.store, owner.control, attempt);
+                dismissed.push(attempt.root);
             }
         }
         let seat = input.event.seat();
@@ -983,6 +1308,14 @@ impl BaseRuntime {
             matches!(&control.behavior, Behavior::Layers(layers) if layers.hover_kind() || layers.swipe.is_some())
                 && input.tree.interaction_root(control.root) == input.surface
         }).collect();
+        for layer in input.tree.layers().paint_order_in(input.surface) {
+            if let Some(owner) = self.part_owner(layer.root)
+                && matches!(&self.controls[owner.control].behavior, Behavior::Layers(layers) if layers.hover_kind() || layers.kind == ControlKind::Popover)
+                && !ids.contains(&owner.control)
+            {
+                ids.push(owner.control);
+            }
+        }
         for target in [
             input.target,
             input.before,
@@ -1001,6 +1334,9 @@ impl BaseRuntime {
             }
         }
         let mut hover_ids: SmallVec<[_; 4]> = SmallVec::new();
+        let nearest_tooltip = input
+            .target
+            .and_then(|target| self.nearest_tooltip(input.tree, target));
         for id in ids {
             let control = &mut self.controls[id];
             let trigger = control.part(TRIGGER);
@@ -1009,22 +1345,45 @@ impl BaseRuntime {
             let Behavior::Layers(layers) = &mut control.behavior else {
                 continue;
             };
-            if layers.kind == ControlKind::Drawer
-                && layers.open.presented
-                && let Some(handle) = handle
+            if layers.swipe_enabled
+                && let Some(content) = content.filter(|&node| layer_live(input.tree, node))
+                && top_modal(input.tree, input.surface) == Some(content)
+                && layers.release.is_none()
             {
                 let previous = layers.swipe;
+                let owner = previous.map(|swipe| swipe.owner).unwrap_or_else(|| {
+                    if matches!(
+                        input.event,
+                        InputEvent::PointerDown {
+                            id: PointerId::Touch(_),
+                            ..
+                        }
+                    ) {
+                        handle
+                            .filter(|&node| {
+                                input
+                                    .target
+                                    .is_some_and(|target| within(input.tree, target, node))
+                            })
+                            .unwrap_or(content)
+                    } else {
+                        handle.unwrap_or(content)
+                    }
+                });
                 let result = route_swipe(
                     input,
                     &mut layers.swipe,
-                    handle,
+                    owner,
                     SwipeDirection::from(layers.placement.side),
                     layers.swipe_threshold,
                     Some(SWIPE_FLING_SPEED),
+                    owner == content,
                 );
                 if result.changed {
                     consumed |= result.consumed;
-                    if layers.swipe.is_none() {
+                    if let Some(release) = result.release {
+                        layers.release = Some(release);
+                    } else if layers.swipe.is_none() {
                         layers.recover_swipe(input.tree, previous);
                     } else if layers.swipe.is_some_and(|swipe| swipe.claimed) {
                         layers.recovery = None;
@@ -1032,31 +1391,41 @@ impl BaseRuntime {
                     self.project(input.tree, id);
                 }
                 if let Some(source) = result.dismiss {
-                    let _ = self.write_layer(
-                        input.tree,
-                        input.store,
-                        LayerWrite {
-                            id,
-                            target: handle,
-                            surface: input.surface,
-                            seat,
-                            source,
-                            open: false,
-                            attempt: None,
-                            reason: fret_core::ChangeReason::Drag,
-                        },
-                    );
+                    let _ = self
+                        .write_layer(
+                            input.tree,
+                            input.store,
+                            LayerWrite {
+                                id,
+                                target: owner,
+                                surface: input.surface,
+                                seat,
+                                source,
+                                open: false,
+                                attempt: None,
+                                reason: fret_core::ChangeReason::Drag,
+                            },
+                        )
+                        .or_else(|| {
+                            if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+                                let release = layers.release.take();
+                                layers.recover_swipe(input.tree, release);
+                            }
+                            self.project(input.tree, id);
+                            None
+                        });
                 }
             } else if layers.hover_kind()
                 && let (Some(trigger), Some(content)) = (trigger, content)
             {
+                let presented = layers.presented(input.tree);
                 let hover = &mut layers.hover;
                 hover.update_pointer(
                     input,
-                    trigger,
-                    content,
-                    layers.interactive,
-                    layers.open.presented,
+                    (trigger, content),
+                    layers.kind != ControlKind::Tooltip || nearest_tooltip == Some(id),
+                    !layers.interactive,
+                    layer_live(input.tree, content),
                     layers.delay,
                 );
                 if matches!(input.event, InputEvent::WindowFocus(false)) {
@@ -1067,10 +1436,51 @@ impl BaseRuntime {
                         input.surface,
                         trigger,
                         content,
-                        layers.interactive && layers.open.presented,
+                        layers.interactive && presented,
                     );
                 }
                 hover_ids.push((hover.interested(), id));
+            } else if layers.kind == ControlKind::Popover
+                && layers.dismiss_blur
+                && let (Some(trigger), Some(content), Some(before), after) = (
+                    trigger,
+                    content,
+                    input.before,
+                    input.tree.focused_for_seat(seat),
+                )
+                && Some(before) != after
+                && !dismissed.contains(&content)
+                && layer_live(input.tree, content)
+                && in_layer_branch(input.tree, input.surface, before, trigger, content)
+                && after.is_none_or(|after| {
+                    !in_layer_branch(input.tree, input.surface, after, trigger, content)
+                })
+            {
+                if layers.delegate_dismiss {
+                    consumed |= input.tree.trigger_for_seat(
+                        content,
+                        &EventKind::Dismiss,
+                        input.source(),
+                        seat,
+                    );
+                    continue;
+                }
+                consumed |= self
+                    .write_layer(
+                        input.tree,
+                        input.store,
+                        LayerWrite {
+                            id,
+                            target: content,
+                            surface: input.surface,
+                            seat,
+                            source: input.source(),
+                            open: false,
+                            attempt: None,
+                            reason: fret_core::ChangeReason::Blur,
+                        },
+                    )
+                    .is_some();
             }
         }
         hover_ids.sort_unstable();
@@ -1078,6 +1488,15 @@ impl BaseRuntime {
             self.drive_hover(input.tree, input.store, id, input.surface);
         }
         consumed
+    }
+
+    fn nearest_tooltip(&self, tree: &UiTree, target: NodeId) -> Option<ControlId> {
+        std::iter::successors(Some(target), |&node| tree.parent(node)).find_map(|node| {
+            let owner = self.part_owner(node)?;
+            (owner.part == TRIGGER
+                && self.controls[owner.control].spec.kind == ControlKind::Tooltip)
+                .then_some(owner.control)
+        })
     }
 
     pub(super) fn advance_layers(
@@ -1094,7 +1513,10 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
-        if layers.swipe.is_some_and(|swipe| !swipe.has_capture(tree)) {
+        if layers
+            .swipe
+            .is_some_and(|swipe| !swipe.has_capture(tree) && !swipe.scroll_capture(tree))
+        {
             let previous = layers.swipe.take();
             layers.recover_swipe(tree, previous);
         }
@@ -1108,8 +1530,9 @@ impl BaseRuntime {
             }
         }
         if layers.hover_kind() {
+            let presented = layers.presented(tree);
             let hover = &mut layers.hover;
-            if layers.open.presented {
+            if presented {
                 hover.shown_for = hover.shown_for.saturating_add(elapsed).min(PATIENT_CLICK);
             }
             hover.warm = hover.warm.saturating_sub(elapsed);
@@ -1136,7 +1559,7 @@ impl BaseRuntime {
                     surface,
                     trigger,
                     content,
-                    layers.interactive && layers.open.presented,
+                    layers.interactive && presented,
                 );
             }
             self.drive_hover(tree, store, id, surface);
@@ -1156,18 +1579,27 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &control.behavior else {
             return;
         };
-        let interested = layers.hover.interested()
+        let focus = layers.hover.focus.filter(|&seat| {
+            layers.kind != ControlKind::Tooltip
+                || tree
+                    .focused_for_seat(seat)
+                    .is_some_and(|node| self.nearest_tooltip(tree, node) == Some(id))
+        });
+        let interested = focus.is_some()
+            || layers.hover.pointer.is_some_and(HoverPointer::holds)
             || control
                 .part(CONTENT)
                 .is_some_and(|content| tree.layers().active_descendant_lock(content));
-        let warming = !layers.hover.warm.is_zero() || self.timed.iter().copied().any(|other| {
+        let warming = !layers.hover.warm.is_zero() || self.timed.iter().copied().chain(
+            tree.layers().paint_order_in(surface).filter_map(|layer| self.part_owner(layer.root).map(|owner| owner.control)),
+        ).any(|other| {
             let other = &self.controls[other];
-            matches!(&other.behavior, Behavior::Layers(peer) if peer.hover_kind()
-                && (peer.open.presented || !peer.hover.warm.is_zero()) && peer.warm_group == layers.warm_group)
+            matches!(&other.behavior, Behavior::Layers(peer) if peer.kind == layers.kind
+                && (peer.presented(tree) || !peer.hover.warm.is_zero()) && peer.warm_group == layers.warm_group)
                 && tree.interaction_root(other.root) == surface
         });
         let target = control.part(TRIGGER);
-        let ready = layers.hover.focus.is_some()
+        let ready = focus.is_some()
             || layers.hover.pointer.is_some_and(|pointer| {
                 pointer.on_trigger && (warming || layers.hover.dwell == Some(Duration::ZERO))
             });
@@ -1175,13 +1607,16 @@ impl BaseRuntime {
             && ready
             && !layers.hover.suppressed
             && !layers.hover.automatic
-            && !layers.open.requested_open;
+            && !layers.requested_open;
         let draft_busy = control
             .draft_phase()
             .is_some_and(|phase| phase != crate::DraftPhase::Editing);
-        let can_close =
-            !interested && layers.hover.automatic && layers.open.requested_open && !draft_busy;
-        let (seat, source) = layers.hover.focus.map_or_else(
+        let can_close = !interested
+            && layers.hover.automatic
+            && layers.requested_open
+            && !draft_busy
+            && !layers.hover.close_attempted;
+        let (seat, source) = focus.map_or_else(
             || {
                 (
                     SeatId::PRIMARY,
@@ -1199,14 +1634,17 @@ impl BaseRuntime {
         if !interested {
             layers.hover.dwell = None;
             layers.hover.suppressed = false;
-            if !layers.open.requested_open && !draft_busy {
+            if !layers.requested_open && !draft_busy {
                 layers.hover.automatic = false;
             }
+        } else {
+            layers.hover.close_attempted = false;
         }
         if request_open || can_close {
-            layers.hover.automatic = request_open;
+            layers.hover.automatic |= request_open;
+            layers.hover.close_attempted |= can_close;
             if let Some(target) = target {
-                let _ = self.write_layer(
+                let submitted = self.write_layer(
                     tree,
                     store,
                     LayerWrite {
@@ -1220,10 +1658,100 @@ impl BaseRuntime {
                         reason: fret_core::ChangeReason::Programmatic,
                     },
                 );
+                if submitted.is_none()
+                    && request_open
+                    && let Behavior::Layers(layers) = &mut self.controls[id].behavior
+                {
+                    layers.hover.automatic = false;
+                }
             }
         }
         self.project(tree, id);
     }
+}
+
+fn layer_live(tree: &UiTree, node: NodeId) -> bool {
+    tree.layers().contains(node) && !tree.pseudo_state(node).contains(P::EXITING)
+}
+
+fn top_modal(tree: &UiTree, surface: NodeId) -> Option<NodeId> {
+    tree.surface_layers(surface)
+        .rfind(|layer| {
+            layer.kind == LayerKind::Modal && tree.eligibility(layer.root).is_focus_eligible()
+        })
+        .map(|layer| layer.root)
+}
+
+fn in_layer_branch(
+    tree: &UiTree,
+    surface: NodeId,
+    node: NodeId,
+    trigger: NodeId,
+    content: NodeId,
+) -> bool {
+    if within(tree, node, trigger) || within(tree, node, content) {
+        return true;
+    }
+    let mut layers = tree.layers().paint_order_in(surface);
+    let Some(mut child) = layers.rfind(|layer| within(tree, node, layer.root)) else {
+        return false;
+    };
+    while let Some(parent) = child.parent_layer {
+        if parent == content {
+            return true;
+        }
+        let Some(next) = tree
+            .layers()
+            .paint_order_in(surface)
+            .find(|layer| layer.root == parent)
+        else {
+            return false;
+        };
+        child = next;
+    }
+    false
+}
+
+fn anchor_visible(tree: &UiTree, surface: NodeId, anchor: NodeId) -> bool {
+    let Some(mut visible) = tree.visual_bounds(anchor) else {
+        return true;
+    };
+    if let Some([width, height]) = tree
+        .surface_mapping(surface)
+        .map(|mapping| mapping.logical_size())
+        .or_else(|| {
+            tree.bounds(surface)
+                .map(|bounds| [bounds.width, bounds.height])
+        })
+    {
+        let Some(clipped) = visible.intersection(fret_render::Rect::new(0.0, 0.0, width, height))
+        else {
+            return false;
+        };
+        visible = clipped;
+    }
+    for parent in std::iter::successors(tree.parent(anchor), |&node| tree.parent(node))
+        .take_while(|&node| node != surface && !tree.layers().contains(node))
+    {
+        let axes = tree.clip_axes(parent);
+        if axes.into_iter().any(|axis| axis)
+            && let Some(mut bounds) = tree.visual_bounds(parent)
+        {
+            if !axes[0] {
+                bounds.x = visible.x;
+                bounds.width = visible.width;
+            }
+            if !axes[1] {
+                bounds.y = visible.y;
+                bounds.height = visible.height;
+            }
+            let Some(clipped) = visible.intersection(bounds) else {
+                return false;
+            };
+            visible = clipped;
+        }
+    }
+    true
 }
 
 struct LayerWrite {
@@ -1294,11 +1822,16 @@ pub(super) struct Swipe {
     sample_elapsed: Duration,
     sample_distance: f32,
     velocity: f32,
+    scroll_has_room: bool,
     pub(super) offset: f32,
     pub(super) claimed: bool,
 }
 
 impl Swipe {
+    pub(super) fn advance_sample(&mut self, elapsed: Duration) {
+        self.sample_elapsed = self.sample_elapsed.saturating_add(elapsed);
+    }
+
     pub(super) fn has_capture(self, tree: &UiTree) -> bool {
         let target = if self.claimed {
             self.owner
@@ -1307,6 +1840,16 @@ impl Swipe {
         };
         tree.pointer_capture(self.pointer)
             .is_some_and(|capture| capture.target == target)
+    }
+
+    fn scroll_capture(self, tree: &UiTree) -> bool {
+        !self.claimed
+            && matches!(self.pointer, PointerId::Touch(_))
+            && tree.pointer_capture(self.pointer).is_some_and(|capture| {
+                within(tree, capture.target, self.owner)
+                    && within(tree, self.pressed, capture.target)
+                    && tree.scroll_viewport_rect(capture.target).is_some()
+            })
     }
 
     fn sample(&mut self, distance: f32) {
@@ -1334,6 +1877,7 @@ pub(super) struct SwipeResult {
     pub(super) changed: bool,
     pub(super) consumed: bool,
     pub(super) dismiss: Option<ChangeSource>,
+    pub(super) release: Option<Swipe>,
 }
 
 pub(super) fn route_swipe(
@@ -1343,6 +1887,7 @@ pub(super) fn route_swipe(
     direction: SwipeDirection,
     threshold: f32,
     fling_speed: Option<f32>,
+    scroll_handoff: bool,
 ) -> SwipeResult {
     let tree = &mut *input.tree;
     if swipe.is_none() {
@@ -1367,6 +1912,7 @@ pub(super) fn route_swipe(
                 sample_elapsed: Duration::ZERO,
                 sample_distance: 0.0,
                 velocity: 0.0,
+                scroll_has_room: scroll_handoff && !at_scroll_edge(tree, pressed, owner, direction),
             });
             return SwipeResult {
                 changed: true,
@@ -1390,36 +1936,49 @@ pub(super) fn route_swipe(
     } = *input.event
         && id == gesture.pointer
     {
-        let (distance, cross, _) =
+        let (distance, cross, sign) =
             direction.axes([point[0] - gesture.origin[0], point[1] - gesture.origin[1]]);
-        let held = gesture.claimed
-            && input
-                .capture_before
-                .is_some_and(|capture| capture.target == gesture.owner)
-            && input.target == Some(gesture.owner);
+        let target = if gesture.claimed {
+            gesture.owner
+        } else {
+            gesture.pressed
+        };
+        let held = input
+            .capture_before
+            .is_some_and(|capture| capture.target == target)
+            && input.target == Some(target);
+        let fresh = gesture.sample_elapsed <= SWIPE_SAMPLE_WINDOW;
+        gesture.sample(distance);
         let fling = fling_speed.is_some_and(|speed| {
-            gesture.sample_elapsed < SWIPE_SAMPLE_WINDOW
+            fresh
                 && gesture.velocity >= speed
                 && distance >= gesture.offset.abs() - 1.0
                 && distance > tree.gesture_slop(id)
         });
+        let dismissed = held
+            && !gesture.scroll_has_room
+            && distance.is_finite()
+            && distance >= cross.abs()
+            && (gesture.claimed && distance >= threshold || fling);
         *swipe = None;
         return SwipeResult {
             changed: true,
-            consumed: held,
-            dismiss: (held
-                && distance.is_finite()
-                && distance >= cross.abs()
-                && (distance >= threshold || fling))
-                .then(|| id.source()),
+            consumed: held && (gesture.claimed || dismissed),
+            dismiss: dismissed.then(|| id.source()),
+            release: dismissed.then_some(Swipe {
+                offset: distance.max(0.0) * sign,
+                claimed: true,
+                ..gesture
+            }),
         };
     }
-    if cancelled || !gesture.has_capture(tree) || gesture.owner != owner {
+    let scrolling = scroll_handoff && gesture.scroll_capture(tree);
+    if cancelled || (!gesture.has_capture(tree) && !scrolling) || gesture.owner != owner {
         cancel_swipe(tree, swipe);
         return SwipeResult {
             changed: true,
             consumed: gesture.claimed && cancelled,
-            dismiss: None,
+            ..Default::default()
         };
     }
     if let InputEvent::PointerMove { id, point, .. } = *input.event
@@ -1432,6 +1991,18 @@ pub(super) fn route_swipe(
             return SwipeResult::default();
         }
         if !gesture.claimed {
+            if scroll_handoff {
+                let had_room = gesture.scroll_has_room;
+                gesture.scroll_has_room = !at_scroll_edge(tree, gesture.pressed, owner, direction);
+                if gesture.scroll_has_room || scrolling && had_room {
+                    gesture.origin = point;
+                    gesture.sample_elapsed = Duration::ZERO;
+                    gesture.sample_distance = 0.0;
+                    gesture.velocity = 0.0;
+                    *swipe = Some(gesture);
+                    return SwipeResult::default();
+                }
+            }
             let slop = tree.gesture_slop(id);
             if distance < -slop || cross.abs() > slop && cross.abs() > distance {
                 *swipe = None;
@@ -1440,14 +2011,18 @@ pub(super) fn route_swipe(
                     ..Default::default()
                 };
             }
-            if distance <= slop
-                || !tree.capture_pointer(PointerCapture {
-                    id,
-                    target: owner,
-                    button: PointerButton::Primary,
-                    pointer_lock: false,
-                    cancel_on_escape: true,
-                })
+            if distance <= slop {
+                return SwipeResult::default();
+            }
+            let spec = PointerCapture {
+                id,
+                target: owner,
+                button: PointerButton::Primary,
+                pointer_lock: false,
+                cancel_on_escape: true,
+            };
+            if !(scrolling && tree.transfer_pointer_capture(id, owner)
+                || tree.capture_pointer(spec))
             {
                 return SwipeResult::default();
             }
@@ -1461,8 +2036,32 @@ pub(super) fn route_swipe(
         return SwipeResult {
             changed: true,
             consumed: true,
-            dismiss: None,
+            ..Default::default()
         };
     }
     SwipeResult::default()
+}
+
+fn at_scroll_edge(
+    tree: &UiTree,
+    pressed: NodeId,
+    owner: NodeId,
+    direction: SwipeDirection,
+) -> bool {
+    let axis = usize::from(matches!(
+        direction,
+        SwipeDirection::Up | SwipeDirection::Down
+    ));
+    let toward_start = matches!(direction, SwipeDirection::Right | SwipeDirection::Down);
+    std::iter::successors(Some(pressed), |&node| tree.parent(node))
+        .take_while(|&node| node != owner)
+        .all(|node| {
+            let limit = tree.scroll_limit(node)[axis];
+            let offset = tree.scroll_offset(node)[axis];
+            if toward_start {
+                offset <= limit.min(0.0)
+            } else {
+                offset >= limit.max(0.0)
+            }
+        })
 }

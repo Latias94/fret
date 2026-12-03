@@ -9,9 +9,7 @@ use fret_core::{
     SeatId, UiAction, UiTree,
     behaviors::PlacementTarget,
     layout::{LayoutPass, ViewportMetrics},
-    semantics::{
-        LiveRegion, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
-    },
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
@@ -605,7 +603,7 @@ fn drawer_swipe_cancel_and_capture_loss_preserve_open_intent() {
 }
 
 #[test]
-fn rich_hover_layers_share_warmth_follow_cursor_and_preserve_a_safe_path() {
+fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_path() {
     for skin in &SKINS {
         let mut ui = Harness::new(skin);
         let tooltip = ui.control(skin.tooltip);
@@ -652,6 +650,8 @@ fn rich_hover_layers_share_warmth_follow_cursor_and_preserve_a_safe_path() {
             bounds.y + bounds.height - 1.0,
         ];
         ui.move_pointer(exit);
+        assert!(!ui.open(hover));
+        ui.advance(500);
         ui.layout();
         assert!(ui.open(hover));
         let destination = ui.point(hover_content);
@@ -879,10 +879,7 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
                 .dispatch_semantic(&mut ui.tree, &mut ui.store, root, SeatId::PRIMARY, stale)
                 .is_none()
         );
-        assert_eq!(
-            ui.tree.semantic_node(urgent_card).unwrap().live,
-            Some(LiveRegion::Assertive)
-        );
+        assert_eq!(ui.tree.semantic_node(urgent_card).unwrap().live, None);
         let action_target = ui.card_part(viewport, action_card, "toast-action");
         let request =
             SemanticActionRequest::new(&ui.tree, action_target, SemanticsActions::ACTIVATE, None);

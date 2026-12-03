@@ -15,36 +15,22 @@ export template Popover {
     param trigger_label "Show details"
     param on_open #null
     param on_dismiss #null
-    if "{on_open == null && on_dismiss == null}" id=automatic-popover {
-        popover id=popover class=app-popover bind:open="{open}" ...rest {
-            slot trigger id=custom-trigger merge-props=#true part=trigger {
-                button id=popover-trigger part=trigger class="app-button app-button-text" variant=outline size=sm label="{trigger_label}"
+        popover id=popover class=app-popover bind:open="{open}" delegate-open="{on_open != null}" \
+            delegate-dismiss="{on_dismiss != null}" trigger-wrapper="{has_slot('trigger')}" ...rest {
+            if "{has_slot('trigger')}" id=popover-custom-trigger {
+                box id=popover-anchor part=trigger { slot trigger id=custom-trigger; }
+            }
+            else {
+                button id=popover-trigger part=trigger class="app-button app-button-text" variant=outline size=sm label="{trigger_label}" on-click="{open ? null : on_open}"
             }
             box id=popover-panel part=content class="app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored" \
-                width="{min(272, $env.vw - 2 * $space.lg)}" labelled-by="#popover-title" described-by="#popover-description" {
+                width="{min(272, $env.vw - 2 * $space.lg)}" on-dismiss="{on_dismiss}" labelled-by="#popover-title" described-by="#popover-description" {
+                box part=panel flex-direction=column gap=$space.sm {
                 text id=popover-title part=title class="app-overlay-title app-popover-title" value="{title}"
                 text id=popover-description part=description class="app-overlay-description app-popover-description" value="{description}" when="{description != ''}"
                 slot body id=body
                 slot footer id=footer
-            }
-        }
-    }
-    else id=host-managed-popover {
-        box id=popover class=app-popover ...rest {
-            box id=popover-anchor part=trigger {
-                slot trigger id=custom-trigger {
-                    button id=popover-trigger class="app-button app-button-text" variant=outline size=sm label="{trigger_label}" \
-                        aria-expanded="{open}" on-click="{on_open}"
                 }
             }
-            box id=popover-panel part=panel class="app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored" \
-                width="{min(272, $env.vw - 2 * $space.lg)}" layer=popover anchor="#popover-anchor" placement=below-start \
-                bind:open="{open}" on-dismiss="{on_dismiss}" labelled-by="#popover-title" described-by="#popover-description" {
-                text id=popover-title part=title class="app-overlay-title app-popover-title" value="{title}"
-                text id=popover-description part=description class="app-overlay-description app-popover-description" value="{description}" when="{description != ''}"
-                slot body id=body
-                slot footer id=footer
-            }
         }
-    }
 }

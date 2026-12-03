@@ -1,0 +1,1154 @@
+use std::time::Duration;
+
+use fret_base::{BaseRuntime, ControlId, EditKey, PartId, Toast, WriteOutcome, WriteRejection};
+use fret_core::{
+    ChangeReason, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
+    PseudoState, UiTree,
+    input::PointerPhase,
+    layout::{LayoutPass, ViewportMetrics},
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+struct Scene {
+    tree: UiTree,
+    store: DataStore,
+    base: BaseRuntime,
+    mount: MountedBlueprint,
+    text: TextLayoutCache,
+    frame: u64,
+}
+
+impl Scene {
+    fn new(source: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut base = BaseRuntime::default();
+        let mount = base
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        let mut scene = Self {
+            tree,
+            store,
+            base,
+            mount,
+            text: TextLayoutCache::new(),
+            frame: 0,
+        };
+        scene.pump(0);
+        scene
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.tree
+            .find_by_key(self.mount.root(), key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn control(&self, key: &str) -> ControlId {
+        self.base.control(self.node(key)).unwrap()
+    }
+
+    fn set(&mut self, path: &str, value: impl Into<UiValue>) {
+        let path = self.store.path(path);
+        let _ = self.store.set(path, value.into());
+    }
+
+    fn pump(&mut self, millis: u64) {
+        self.base
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+        self.frame += 1;
+        let elapsed = Duration::from_millis(millis);
+        self.base
+            .advance(&mut self.tree, &mut self.store, self.frame, elapsed);
+        let _ = self
+            .tree
+            .tick_animations_for_frame(self.frame, elapsed.as_secs_f32());
+        self.base
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([480.0, 360.0])).with_text(&mut self.text, 1.0),
+        );
+        self.base
+            .sync_overlay_layout(&mut self.tree, self.mount.root());
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([480.0, 360.0])).with_text(&mut self.text, 1.0),
+        );
+    }
+
+    fn input(&mut self, event: InputEvent) {
+        self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event,
+            Default::default(),
+        );
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        let stroke = KeyStroke::logical(key, Default::default());
+        self.input(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        self.input(InputEvent::KeyUp { stroke });
+    }
+
+    fn hover(&mut self, key: &str) {
+        let bounds = self.tree.visual_bounds(self.node(key)).unwrap();
+        self.input(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: [
+                bounds.x + bounds.width / 2.0,
+                bounds.y + bounds.height / 2.0,
+            ],
+            delta: [0.0; 2],
+        });
+    }
+
+    fn presented(&self, control: ControlId) -> bool {
+        self.base
+            .overlay_state(&self.tree, control)
+            .unwrap()
+            .presented
+    }
+
+    fn pending(&mut self) -> EditKey {
+        let actions: Vec<_> = self.tree.drain_actions().collect();
+        actions
+            .iter()
+            .find_map(|action| self.base.edit_key_for_action(action))
+            .unwrap_or_else(|| panic!("no pending edit in {actions:?}"))
+    }
+
+    fn ack(&mut self, key: EditKey, outcome: WriteOutcome) -> bool {
+        self.base
+            .acknowledge_write(&mut self.tree, &mut self.store, key, outcome)
+    }
+}
+
+const NESTED: &str = r#"
+extern parent_open bool
+extern child_open bool
+action request_parent
+template Main {
+    box width=480 height=360 {
+        dialog id=parent open="{parent_open}" on-open-change=request_parent {
+            button "Parent" part=trigger
+            box id=parent-panel part=content width=210 height=130 {
+                button "Cancel" id=parent-cancel part=close autofocus=#true
+                dialog id=child open="{child_open}" {
+                    button "Child" part=trigger
+                    box id=child-panel part=content width=125 height=72 { button "Stay"; }
+                }
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn stale_parent_dismiss_cannot_close_the_current_child_branch() {
+    use ModalOp::*;
+    let mut ops = vec![Dismiss, OpenChild, Accept, Accept];
+    extend_ops(
+        &mut ops,
+        &[OpenParent, Dismiss, OpenChild, CloseChild, Accept, Idle],
+    );
+    check_ops(ops, run_modal);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ModalOp {
+    OpenParent,
+    Dismiss,
+    OpenChild,
+    CloseChild,
+    Accept,
+    Idle,
+}
+
+fn run_modal(ops: &[ModalOp]) -> Result<(), &'static str> {
+    let mut scene = Scene::new(NESTED);
+    scene.set("parent_open", true);
+    scene.set("child_open", false);
+    scene.pump(0);
+    let parent = scene.control("parent");
+    let child = scene.control("child");
+    let panel = scene.node("parent-panel");
+    let mut pending = None;
+    let mut settled = None;
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            ModalOp::OpenParent => {
+                if !scene.presented(parent) {
+                    scene.set("parent_open", false);
+                    scene.pump(0);
+                    scene.set("parent_open", true);
+                }
+            }
+            ModalOp::Dismiss
+                if pending.is_none() && scene.presented(parent) && !scene.presented(child) =>
+            {
+                scene.key(KeyCode::Escape);
+                pending = Some(scene.pending());
+            }
+            ModalOp::OpenChild if scene.presented(parent) => scene.set("child_open", true),
+            ModalOp::CloseChild => scene.set("child_open", false),
+            ModalOp::Accept => {
+                let outcome = WriteOutcome::Accepted {
+                    canonical: UiValue::Bool(false),
+                    revision: 100 + index as u64,
+                };
+                if let Some(key) = pending.take() {
+                    let child_open = scene.presented(child);
+                    let focus = scene.tree.focused();
+                    if !scene.ack(key, outcome)
+                        && scene.base.state(parent).unwrap().issue().is_none()
+                    {
+                        return Err("first receipt was lost");
+                    }
+                    settled = Some(key);
+                    if child_open
+                        && (!scene.presented(child)
+                            || !scene.presented(parent)
+                            || scene.base.state(parent).unwrap().accepted_value()
+                                != &UiValue::Bool(true)
+                            || scene.tree.focused() != focus)
+                    {
+                        return Err("a stale dismissal modified the live modal branch");
+                    }
+                } else if let Some(key) = settled
+                    && scene.ack(key, outcome)
+                {
+                    return Err("a duplicate receipt changed state");
+                }
+            }
+            _ => {}
+        }
+        scene.pump(0);
+        if scene.presented(child)
+            && (!scene.presented(parent)
+                || scene.tree.state_attr(panel, "data-nested-open") != Some("true"))
+        {
+            return Err("nested-open projection disagrees with the layer branch");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_parent_dismiss_does_not_advance_the_port() {
+    let mut scene = Scene::new(NESTED);
+    scene.set("parent_open", true);
+    scene.pump(0);
+    let parent = scene.control("parent");
+    let revision = scene.base.state(parent).unwrap().revision();
+    scene.key(KeyCode::Escape);
+    let close = scene.pending();
+    scene.set("child_open", true);
+    scene.pump(0);
+    assert!(matches!(
+        scene.base.state(parent).unwrap().issue(),
+        Some(fret_base::WriteIssue::Rejected(_))
+    ));
+    assert!(!scene.ack(
+        close,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(false),
+            revision: revision + 100,
+        }
+    ));
+    assert_eq!(scene.base.state(parent).unwrap().revision(), revision);
+    scene.set("child_open", false);
+    scene.pump(0);
+    scene.set("parent_open", false);
+    scene.pump(0);
+    assert_eq!(
+        scene.base.state(parent).unwrap().accepted_value(),
+        &UiValue::Bool(false)
+    );
+    assert!(!scene.presented(parent));
+}
+
+#[test]
+fn late_parent_receipt_cannot_replace_a_new_observation() {
+    let mut scene = Scene::new(NESTED);
+    scene.set("parent_open", true);
+    scene.pump(0);
+    scene.key(KeyCode::Escape);
+    let close = scene.pending();
+    scene.set("parent_open", false);
+    scene.pump(0);
+    scene.set("parent_open", true);
+    scene.pump(0);
+    let parent = scene.control("parent");
+    let _ = scene.ack(
+        close,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(false),
+            revision: 0,
+        },
+    );
+    assert!(scene.presented(parent));
+    assert_eq!(
+        scene.base.state(parent).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+}
+
+#[test]
+fn edge_overlays_hold_the_release_until_the_receipt() {
+    for (tag, accept) in [("drawer", true), ("sheet", false)] {
+        let mut scene = Scene::new(&format!(
+            r#"
+            extern shown bool
+            action changes
+            style ".panel" {{ opacity 1; transition opacity "120ms" linear; }}
+            style ".panel:ending" {{ opacity 0; }}
+            template Main {{
+                box width=480 height=360 {{
+                    {tag} id=edge open="{{shown}}" on-open-change=changes swipe=#true side=bottom {{
+                        box id=panel part=content class=panel width=200 height=130 {{
+                            box id=handle part=handle width=180 height=30
+                        }}
+                    }}
+                }}
+            }}
+        "#
+        ));
+        scene.set("shown", true);
+        scene.pump(0);
+        let panel = scene.node("panel");
+        let handle = scene.tree.visual_bounds(scene.node("handle")).unwrap();
+        let point = [handle.x + 10.0, handle.y + 10.0];
+        let pointer = PointerId::Mouse;
+        scene.input(PointerPhase::Down(PointerButton::Primary).at(pointer, point));
+        scene.input(PointerPhase::Move([0.0, 55.0]).at(pointer, [point[0], point[1] + 55.0]));
+        scene.input(
+            PointerPhase::Up(PointerButton::Primary).at(pointer, [point[0], point[1] + 60.0]),
+        );
+        let close = scene.pending();
+        scene.pump(200);
+        let released = scene.tree.visual_bounds(panel).unwrap();
+        assert_eq!(
+            scene.tree.state_attr(panel, "data-swipe-offset"),
+            Some("60")
+        );
+        let outcome = if accept {
+            WriteOutcome::Accepted {
+                canonical: UiValue::Bool(false),
+                revision: 100,
+            }
+        } else {
+            WriteOutcome::Rejected(WriteRejection {
+                code: "veto".into(),
+                message: "Keep open".into(),
+            })
+        };
+        assert!(scene.ack(close, outcome));
+        scene.pump(0);
+        assert_eq!(scene.tree.visual_bounds(panel).unwrap(), released);
+        assert_eq!(scene.presented(scene.control("edge")), !accept);
+        if !accept {
+            assert_eq!(
+                scene.tree.state_attr(panel, "data-swipe-recovering"),
+                Some("true")
+            );
+            scene.pump(600);
+            assert_eq!(scene.tree.state_attr(panel, "data-swipe-offset"), None);
+        }
+    }
+}
+
+#[test]
+fn drawer_hands_off_touch_scroll_only_at_its_dismiss_edge() {
+    let mut scene = Scene::new(
+        r#"
+        template Main {
+            box width=480 height=360 {
+                drawer id=drawer default-open=#true side=bottom {
+                    box id=panel part=content width=220 height=170 {
+                        box part=handle width=180 height=20
+                        scroll_view id=scroll scroll-axis=vertical width=200 height=120 {
+                            box height=420 flex-shrink=0 width=200
+                        }
+                    }
+                }
+            }
+        }
+    "#,
+    );
+    let panel = scene.node("panel");
+    let scroll = scene.node("scroll");
+    assert!(scene.tree.set_scroll_offset(scroll, [0.0, 12.0]));
+    scene.pump(0);
+    let bounds = scene.tree.visual_bounds(scroll).unwrap();
+    let start = [bounds.x + 25.0, bounds.y + 10.0];
+    let pointer = PointerId::Touch(1);
+    scene.input(PointerPhase::Down(PointerButton::Primary).at(pointer, start));
+    scene.input(PointerPhase::Move([0.0, 12.0]).at(pointer, [start[0], start[1] + 12.0]));
+    assert_eq!(scene.tree.scroll_offset(scroll)[1], 0.0);
+    assert_eq!(scene.tree.state_attr(panel, "data-swiping"), None);
+    let mut previous = 12.0;
+    for distance in [28.0, 54.0, 72.0] {
+        scene.input(
+            PointerPhase::Move([0.0, distance - previous])
+                .at(pointer, [start[0], start[1] + distance]),
+        );
+        previous = distance;
+    }
+    assert_eq!(scene.tree.scroll_offset(scroll)[1], 0.0);
+    assert_eq!(scene.tree.state_attr(panel, "data-swiping"), Some("true"));
+    assert_eq!(
+        scene.tree.state_attr(panel, "data-swipe-offset"),
+        Some("60")
+    );
+    assert_eq!(
+        scene
+            .tree
+            .pointer_capture(pointer)
+            .map(|capture| capture.target),
+        Some(panel)
+    );
+}
+
+#[test]
+fn pointer_up_can_be_the_only_fling_sample() {
+    for tag in ["drawer", "sheet", "toast_viewport"] {
+        let overlay = tag != "toast_viewport";
+        let source = if overlay {
+            format!(
+                r#"{tag} id=owner default-open=#true side=bottom swipe=#true {{
+                box part=content width=180 height=120 {{ box id=grab part=handle width=150 height=40; }}
+            }}"#
+            )
+        } else {
+            String::from(
+                r#"toast_viewport id=owner { box id=grab part=item width=150 height=40; }"#,
+            )
+        };
+        let mut scene = Scene::new(&format!(
+            "template Main {{ box width=480 height=360 {{ {source}; }}; }}"
+        ));
+        let owner = scene.control("owner");
+        if !overlay {
+            scene
+                .base
+                .push_toast(&mut scene.tree, owner, Toast::new("Flick", None))
+                .unwrap();
+            scene.pump(0);
+        }
+        let grab = scene.tree.visual_bounds(scene.node("grab")).unwrap();
+        let start = [grab.x + 5.0, grab.y + 5.0];
+        let end = if overlay {
+            [start[0], start[1] + 22.0]
+        } else {
+            [start[0] + 22.0, start[1]]
+        };
+        scene.input(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start));
+        scene.pump(16);
+        scene.input(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, end));
+        if overlay {
+            assert!(!scene.presented(owner), "{tag}");
+        } else {
+            assert_eq!(scene.base.toast_presentations(owner).count(), 0);
+        }
+    }
+}
+
+#[test]
+fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
+    let mut scene = Scene::new(
+        r#"
+        template Main {
+            box width=480 height=360 flex-direction=column gap=60 {
+                tooltip id=outer warm-group=help delay-ms=70 {
+                    box id=outer-trigger part=trigger width=160 height=50 {
+                        tooltip id=inner warm-group=help delay-ms=70 {
+                            box id=inner-trigger part=trigger width=90 height=32
+                            text "Inner help" part=content
+                        }
+                    }
+                    text "Outer help" part=content
+                }
+                hover_card id=card warm-group=help delay-ms=70 {
+                    box id=card-trigger part=trigger width=90 height=45
+                    box part=content width=160 height=80
+                }
+            }
+        }
+    "#,
+    );
+    scene.hover("inner-trigger");
+    scene.pump(69);
+    assert!(!scene.presented(scene.control("inner")));
+    scene.pump(1);
+    assert!(scene.presented(scene.control("inner")));
+    assert!(!scene.presented(scene.control("outer")));
+    scene.hover("card-trigger");
+    scene.pump(69);
+    assert!(!scene.presented(scene.control("card")));
+    scene.pump(1);
+    assert!(scene.presented(scene.control("card")));
+}
+
+const POPOVER: &str = r#"
+extern shown bool
+action request_open
+template Main {
+    box width=480 height=360 flex-direction=column {
+        scroll_view id=scroll width=180 height=68 {
+            box height=240 flex-shrink=0 flex-direction=column {
+                popover id=pop open="{shown}" on-open-change=request_open width=100 height=30 {
+                    button "Launch" id=anchor part=trigger width=90 height=28
+                    box id=panel part=content width=120 height=40 { button "Internal" autofocus=#true; }
+                }
+            }
+        }
+        button "Outside" id=outside
+    }
+}
+"#;
+
+#[test]
+fn anchor_clip_restores_but_recycling_retires_the_opening() {
+    use AnchorOp::*;
+    let mut ops = vec![Clip, Reveal, Recycle, Clip, Reveal];
+    extend_ops(&mut ops, &[Clip, Reveal, Recycle, Idle]);
+    check_ops(ops, run_anchor);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AnchorOp {
+    Clip,
+    Reveal,
+    Recycle,
+    Idle,
+}
+
+fn run_anchor(ops: &[AnchorOp]) -> Result<(), &'static str> {
+    let mut scene = Scene::new(POPOVER);
+    scene.set("shown", true);
+    scene.pump(0);
+    let pop = scene.control("pop");
+    if !scene.presented(pop) {
+        return Err("anchor starts visible");
+    }
+    let outside = scene.node("outside");
+    assert!(scene.tree.set_focus_in(scene.mount.root(), outside));
+    let scroll = scene.node("scroll");
+    let anchor = scene.node("anchor");
+    let panel = scene.node("panel");
+    let mut clipped = false;
+    let mut recycled = false;
+    for op in ops {
+        match op {
+            AnchorOp::Clip | AnchorOp::Reveal => {
+                clipped = matches!(op, AnchorOp::Clip);
+                let _ = scene
+                    .tree
+                    .set_scroll_offset(scroll, [0.0, if clipped { 110.0 } else { 0.0 }]);
+            }
+            AnchorOp::Recycle => {
+                scene.tree.rotate_semantic_ids(anchor);
+                recycled = true;
+            }
+            AnchorOp::Idle => {}
+        }
+        scene.pump(0);
+        if scene.presented(pop) != !(clipped || recycled) {
+            return Err("a clipped anchor restores, but a recycled identity must not");
+        }
+        if (scene.tree.state_attr(panel, "data-anchor-hidden") == Some("true"))
+            != (clipped && !recycled)
+        {
+            return Err("clip projection must distinguish a recycled opening");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn clipping_retires_the_close_receipt_before_restoring_the_opening() {
+    let mut scene = Scene::new(POPOVER);
+    scene.set("shown", true);
+    scene.pump(0);
+    let popover = scene.control("pop");
+    let scroll = scene.node("scroll");
+    scene.key(KeyCode::Escape);
+    let close = scene.pending();
+    assert!(
+        scene
+            .tree
+            .set_focus_in(scene.mount.root(), scene.node("outside"))
+    );
+    assert!(scene.tree.set_scroll_offset(scroll, [0.0, 110.0]));
+    scene.pump(0);
+    assert!(!scene.presented(popover));
+    assert!(scene.base.state(popover).unwrap().edit_key().is_none());
+    assert!(scene.tree.set_scroll_offset(scroll, [0.0, 0.0]));
+    scene.pump(0);
+    assert!(scene.presented(popover));
+    assert!(!scene.ack(
+        close,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(false),
+            revision: 100,
+        }
+    ));
+    assert!(scene.presented(popover));
+}
+
+#[test]
+fn replacing_a_core_opening_retires_its_pending_close() {
+    let mut scene = Scene::new(POPOVER);
+    scene.set("shown", true);
+    scene.pump(0);
+    let popover = scene.control("pop");
+    let panel = scene.node("panel");
+    let surface = scene.mount.root();
+    let layer = scene
+        .tree
+        .surface_layers(surface)
+        .find(|layer| layer.root == panel)
+        .unwrap();
+    assert!(
+        scene
+            .tree
+            .layer_command_context(panel, fret_core::SeatId::PRIMARY)
+            .is_some()
+    );
+    scene.key(KeyCode::Escape);
+    let close = scene.pending();
+    assert!(scene.tree.close_layer(panel));
+    scene.tree.open_layer(surface, layer).unwrap();
+    scene.base.sync_overlay_layout(&mut scene.tree, surface);
+    assert!(!scene.ack(
+        close,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(false),
+            revision: 100,
+        }
+    ));
+    assert!(scene.presented(popover));
+}
+
+#[test]
+fn keyboard_blur_does_not_steal_the_new_focus() {
+    let mut scene = Scene::new(&POPOVER.replace("open=\"{shown}\"", "bind:open=\"{shown}\""));
+    scene.set("shown", true);
+    scene.pump(0);
+    let pop = scene.control("pop");
+    let outside = scene.node("outside");
+    for _ in 0..3 {
+        if scene.tree.focused() == Some(outside) {
+            break;
+        }
+        scene.key(KeyCode::Tab);
+    }
+    assert_eq!(scene.tree.focused(), Some(outside));
+    let key = scene.pending();
+    assert!(scene.ack(
+        key,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(false),
+            revision: 100
+        }
+    ));
+    assert!(!scene.presented(pop));
+    assert_eq!(scene.tree.focused(), Some(outside));
+    assert_eq!(scene.base.state(pop).unwrap().reason(), ChangeReason::Blur);
+}
+
+const HOVER: &str = r#"
+extern shown bool
+action request_hover
+template Main {
+    box width=480 height=360 flex-direction=column {
+        hover_card id=hover open="{shown}" on-open-change=request_hover delay-ms=0 side=right {
+            box id=trigger part=trigger width=80 height=35
+            box id=panel part=content width=120 height=60 {
+                hover_card id=middle delay-ms=0 side=right {
+                    box id=middle-trigger part=trigger width=50 height=35
+                    box part=content width=110 height=65 {
+                        hover_card id=leaf delay-ms=0 side=right {
+                            box id=leaf-trigger part=trigger width=50 height=35
+                            box id=leaf-panel part=content width=100 height=70
+                        }
+                    }
+                }
+            }
+        }
+        box id=outside position=absolute inset-bottom=0 width=120 height=30
+    }
+}
+"#;
+
+#[test]
+fn hover_close_veto_only_suppresses_the_current_leave() {
+    use HoverOp::*;
+    let mut ops = vec![
+        Enter, Accept, Middle, Leaf, LeafPanel, Leave, Reject, Idle, Enter, Leave, Accept,
+    ];
+    extend_ops(
+        &mut ops,
+        &[Enter, Accept, Middle, Leaf, LeafPanel, Leave, Reject, Idle],
+    );
+    check_ops(ops, run_hover);
+}
+
+#[test]
+fn vetoed_hover_click_keeps_hover_ownership() {
+    let mut scene = Scene::new(HOVER);
+    scene.set("shown", false);
+    scene.pump(0);
+    scene.hover("trigger");
+    let open = scene.pending();
+    assert!(scene.ack(
+        open,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(true),
+            revision: 100
+        }
+    ));
+    scene.pump(600);
+    let bounds = scene.tree.visual_bounds(scene.node("trigger")).unwrap();
+    let point = [bounds.x + 5.0, bounds.y + 5.0];
+    scene.input(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+    scene.input(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
+    let close = scene.pending();
+    assert!(scene.ack(
+        close,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "veto".into(),
+            message: "Keep open".into(),
+        })
+    ));
+    scene.tree.clear_focus_for_seat(fret_core::SeatId::PRIMARY);
+    scene.input(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    let hover_close = scene.pending();
+    assert_ne!(hover_close, close);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HoverOp {
+    Enter,
+    Accept,
+    Middle,
+    Leaf,
+    LeafPanel,
+    Leave,
+    Reject,
+    Idle,
+}
+
+fn run_hover(ops: &[HoverOp]) -> Result<(), &'static str> {
+    let mut scene = Scene::new(HOVER);
+    scene.set("shown", false);
+    scene.pump(0);
+    let root = scene.control("hover");
+    let middle = scene.control("middle");
+    let leaf = scene.control("leaf");
+    let mut pending = None;
+    let mut vetoed_leave = false;
+    for (index, op) in ops.iter().enumerate() {
+        let was_open = scene.presented(root);
+        let target = match op {
+            HoverOp::Enter => Some("trigger"),
+            HoverOp::Middle if was_open => Some("middle-trigger"),
+            HoverOp::Leaf if scene.presented(middle) => Some("leaf-trigger"),
+            HoverOp::LeafPanel if scene.presented(leaf) => Some("leaf-panel"),
+            HoverOp::Leave => Some("outside"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            scene.hover(target);
+        }
+        if target.is_some_and(|target| target != "outside") {
+            vetoed_leave = false;
+        }
+        if matches!(op, HoverOp::Accept | HoverOp::Reject)
+            && let Some((key, open)) = pending.take()
+        {
+            let outcome = if matches!(op, HoverOp::Accept) {
+                WriteOutcome::Accepted {
+                    canonical: UiValue::Bool(open),
+                    revision: 100 + index as u64,
+                }
+            } else {
+                vetoed_leave = !open;
+                WriteOutcome::Rejected(WriteRejection {
+                    code: "veto".into(),
+                    message: "Keep preview".into(),
+                })
+            };
+            let expected = if matches!(op, HoverOp::Accept) {
+                open
+            } else {
+                was_open
+            };
+            if !scene.ack(key, outcome) || scene.presented(root) != expected {
+                return Err("hover receipt did not settle the requested opening");
+            }
+        }
+        scene.pump(750);
+        let actions: Vec<_> = scene.tree.drain_actions().collect();
+        for key in actions
+            .iter()
+            .filter_map(|action| scene.base.edit_key_for_action(action))
+        {
+            let open = !scene.presented(root);
+            if pending.replace((key, open)).is_some()
+                || vetoed_leave && !open
+                || !open && target == Some("leaf-panel")
+            {
+                return Err("a live grandchild or a vetoed leave requested another close");
+            }
+        }
+        if target == Some("leaf-panel")
+            && ![root, middle, leaf]
+                .into_iter()
+                .all(|id| scene.presented(id))
+        {
+            return Err("hovering the grandchild retired its ancestors");
+        }
+        if matches!(op, HoverOp::Leave)
+            && was_open
+            && !vetoed_leave
+            && pending.is_none()
+            && !scene.presented(middle)
+            && !scene.presented(leaf)
+        {
+            return Err("leaving a hover-owned opening did not request close");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ToastOp {
+    Push,
+    Urgent,
+    Expand,
+    Collapse,
+    Dismiss,
+    Tick,
+}
+
+#[test]
+fn shrinkable_toast_sequences_preserve_order_and_retire_slot_identity() {
+    use ToastOp::*;
+    let mut ops = vec![Push, Urgent, Push, Expand, Dismiss, Tick, Collapse, Push];
+    extend_ops(&mut ops, &[Push, Urgent, Expand, Collapse, Dismiss, Tick]);
+    check_ops(ops, run_toasts);
+}
+
+fn run_toasts(ops: &[ToastOp]) -> Result<(), &'static str> {
+    let mut scene = Scene::new(
+        r#"
+        extern expanded bool
+        style ".card" { opacity 1; transition opacity "120ms" linear; }
+        style ".card:ending" { opacity 0; }
+        template Main {
+            toast_viewport id=toast queue-capacity=4 expanded="{expanded}" flex-direction=column {
+                box part=item class=card { text "" part=message; }
+                box part=item class=card { text "" part=message; }
+            }
+        }
+    "#,
+    );
+    let toast = scene.control("toast");
+    let mut queue = Vec::new();
+    let mut retired = Vec::new();
+    let mut expanded = false;
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            ToastOp::Push | ToastOp::Urgent => {
+                let message = format!("Notification {index}");
+                let urgent = matches!(op, ToastOp::Urgent);
+                let mut item = Toast::new(message.as_str(), None);
+                item.urgent = urgent;
+                let id = scene.base.push_toast(&mut scene.tree, toast, item);
+                if (queue.len() < 4) != id.is_some() {
+                    return Err("queue capacity disagrees with the number of accepted toasts");
+                }
+                if let Some(id) = id {
+                    queue.push(id);
+                }
+                let announced = scene
+                    .tree
+                    .children(scene.node("toast"))
+                    .iter()
+                    .filter_map(|&node| scene.tree.semantic_node(node))
+                    .filter(|node| {
+                        node.live == Some(fret_core::semantics::LiveRegion::Assertive)
+                            && node.label.as_deref() == Some(message.as_str())
+                    })
+                    .count();
+                if announced != usize::from(urgent && id.is_some()) {
+                    return Err("urgent notifications must bypass visible slots");
+                }
+            }
+            ToastOp::Expand | ToastOp::Collapse => {
+                expanded = matches!(op, ToastOp::Expand);
+                scene.set("expanded", expanded);
+            }
+            ToastOp::Dismiss if !queue.is_empty() => {
+                let id = queue.remove(0);
+                let node = scene
+                    .base
+                    .toast_presentations(toast)
+                    .find(|card| card.id == id)
+                    .and_then(|card| card.node);
+                if let Some(node) = node {
+                    retired.push(scene.tree.semantics_id(node));
+                }
+                if !scene.base.dismiss_toast(&mut scene.tree, toast, id)
+                    || scene.base.dismiss_toast(&mut scene.tree, toast, id)
+                {
+                    return Err("each toast must dismiss exactly once");
+                }
+            }
+            _ => {}
+        }
+        scene.pump(if matches!(op, ToastOp::Tick) { 160 } else { 0 });
+        let mut cards = scene.base.toast_presentations(toast);
+        for (depth, id) in queue.iter().enumerate() {
+            let card = cards.next().ok_or("accepted toast disappeared")?;
+            if card.id != *id
+                || card.interactive != (card.node.is_some() && (expanded || depth == 0))
+            {
+                return Err("queue order and interactive card projections diverged");
+            }
+            if card
+                .node
+                .is_some_and(|node| retired.contains(&scene.tree.semantics_id(node)))
+            {
+                return Err("a newly assigned slot reused a retired semantic identity");
+            }
+        }
+        if cards.next().is_some() {
+            return Err("dismissed card remained in the queue");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UiOp {
+    Open,
+    CloseAndClear,
+    Tick(u64),
+    FinishExit,
+    DeliverExit,
+}
+
+fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
+    let mut scene = Scene::new(
+        r#"
+        extern shown bool
+        extern payload string
+        action completed
+        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+        style ".panel" { exit leave "120ms"; }
+        template Main {
+            dialog id=dialog open="{shown}" {
+                box id=panel part=content class=panel width=120 height=40 {
+                    text id=message value="{payload}"
+                    on animation-end { emit completed; }
+                }
+            }
+        }
+    "#,
+    );
+    let control = scene.control("dialog");
+    let panel = scene.node("panel");
+    let message = scene.node("message");
+    let mut obsolete = None;
+    for (index, op) in operations.iter().enumerate() {
+        match *op {
+            UiOp::Open => {
+                scene.set("shown", true);
+                let payload = format!("Payload {index}");
+                scene.set("payload", payload.as_str());
+                scene.pump(0);
+                if !scene.presented(control)
+                    || !matches!(scene.tree.kind(message), Some(NodeKind::Text(text)) if text == &payload)
+                {
+                    return Err("opening must replace the previous payload");
+                }
+                if obsolete.is_some_and(|epoch| scene.tree.has_transition_completion(panel, epoch))
+                {
+                    return Err("completion from the previous exit is still current");
+                }
+                if !scene.store.drain_actions(&mut scene.tree).is_empty() {
+                    return Err("completion from the previous exit was dispatched after reversal");
+                }
+            }
+            UiOp::CloseAndClear => {
+                let was_live = scene.presented(control);
+                let payload = scene.tree.kind(message).cloned();
+                scene.set("shown", false);
+                scene.set("payload", "");
+                scene.pump(0);
+                if was_live {
+                    obsolete = scene.tree.transition_epoch(panel);
+                    if scene.tree.kind(message) != payload.as_ref()
+                        || obsolete.is_none()
+                        || !scene
+                            .tree
+                            .pseudo_state(panel)
+                            .contains(PseudoState::EXITING)
+                        || scene.tree.eligibility(panel).is_a11y_projected()
+                    {
+                        return Err("first exit frame must freeze paint and retire interaction");
+                    }
+                }
+            }
+            UiOp::Tick(millis) => {
+                scene.pump(millis);
+                let _ = scene.store.drain_actions(&mut scene.tree);
+            }
+            UiOp::FinishExit if scene.tree.animation_running(panel) => {
+                let _ = scene.tree.tick_animations(0.2);
+                if !obsolete.is_some_and(|epoch| scene.tree.has_transition_completion(panel, epoch))
+                {
+                    return Err("completed exit did not queue its authored handler");
+                }
+            }
+            UiOp::FinishExit => {}
+            UiOp::DeliverExit => {
+                if scene.store.drain_actions(&mut scene.tree).len() != 1 {
+                    return Err("an unreversed exit did not dispatch its handler");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shrinkable_presence_sequences_freeze_and_reverse() {
+    use UiOp::*;
+    check_ops(
+        vec![Open, CloseAndClear, FinishExit, DeliverExit],
+        run_presence,
+    );
+    let mut ops = vec![
+        Open,
+        CloseAndClear,
+        Tick(1),
+        Open,
+        Tick(150),
+        CloseAndClear,
+        FinishExit,
+        Open,
+    ];
+    let mut seed = 0xa135_u32;
+    for _ in 0..56 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ops.push(match (seed >> 16) % 5 {
+            0 | 1 => Open,
+            2 | 3 => CloseAndClear,
+            _ => Tick(u64::from(seed % 160)),
+        });
+    }
+    check_ops(ops, run_presence);
+}
+
+fn extend_ops<Op: Copy>(ops: &mut Vec<Op>, alphabet: &[Op]) {
+    let mut seed = 0x4b81_u32;
+    for _ in 0..64 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ops.push(alphabet[(seed >> 16) as usize % alphabet.len()]);
+    }
+}
+
+fn check_ops<Op: Copy + std::fmt::Debug>(
+    mut ops: Vec<Op>,
+    run: impl Fn(&[Op]) -> Result<(), &'static str>,
+) {
+    let Err(signature) = run(&ops) else { return };
+    let mut granularity = 2;
+    while !ops.is_empty() {
+        let chunk = ops.len().div_ceil(granularity);
+        if let Some(shorter) = (0..ops.len()).step_by(chunk).find_map(|start| {
+            let mut shorter = ops.clone();
+            shorter.drain(start..(start + chunk).min(ops.len()));
+            (run(&shorter) == Err(signature)).then_some(shorter)
+        }) {
+            ops = shorter;
+            granularity = granularity.saturating_sub(1).max(2);
+        } else if granularity >= ops.len() {
+            break;
+        } else {
+            granularity = (granularity * 2).min(ops.len());
+        }
+    }
+    panic!("{signature}: {ops:?}");
+}
+
+#[test]
+fn reducing_capacity_never_evicts_accepted_toasts() {
+    let mut scene = Scene::new(
+        r#"
+        extern capacity int
+        template Main {
+            toast_viewport id=deck queue-capacity="{capacity}" {
+                box part=item { text "" part=message; }
+            }
+        }
+    "#,
+    );
+    let deck = scene.control("deck");
+    scene.set("capacity", 4_i64);
+    scene.pump(0);
+    let first = scene
+        .base
+        .push_toast(&mut scene.tree, deck, Toast::new("Persistent", None))
+        .unwrap();
+    let mut urgent = Toast::new("Urgent after persistent", None);
+    urgent.urgent = true;
+    let second = scene
+        .base
+        .push_toast(&mut scene.tree, deck, urgent)
+        .unwrap();
+    scene.set("capacity", 1_i64);
+    scene.pump(0);
+    assert_eq!(
+        scene
+            .base
+            .toast_presentations(deck)
+            .map(|card| card.id)
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert!(
+        scene
+            .base
+            .push_toast(&mut scene.tree, deck, Toast::new("No room", None))
+            .is_none()
+    );
+    let item = scene
+        .base
+        .state(deck)
+        .unwrap()
+        .part(PartId("item"))
+        .unwrap();
+    assert_eq!(
+        scene.tree.state_attr(item, "data-toast-id"),
+        Some(first.to_string().as_str())
+    );
+}

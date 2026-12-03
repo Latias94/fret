@@ -12,32 +12,38 @@ export template ConfirmDialog {
     param on_open: action = #null
     param on_cancel: action = #null
     param on_confirm: action = #null
-    param dismiss_on_backdrop: bool = #true
+    param dismiss_on_backdrop: bool = #false
 
-    box id=confirm-dialog part=root width="100%" flex-direction=column ...rest {
-        use Dialog id=confirmation open="{open}" role=alertdialog title="{title}" description="{description}" \
-            on_dismiss="{on_cancel}" dismiss_on_backdrop="{dismiss_on_backdrop}" {
-            slot trigger {
-                slot trigger id=confirm-dialog-trigger {
-                    button id=confirm-dialog-open class="app-button app-button-text" variant=outline label="{trigger_label}" \
-                        on-click="{on_open}" aria-expanded="{open}"
-                }
-            }
-            slot body { slot body id=confirm-dialog-body; }
-            slot footer {
+    alert_dialog id=confirm-dialog part=root class=app-dialog bind:open="{open}" delegate-open="{on_open != null}" delegate-close=#true \
+        trigger-wrapper="{has_slot('trigger')}" allow-alert-backdrop="{dismiss_on_backdrop}" \
+        scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
+        if "{has_slot('trigger')}" id=confirm-dialog-custom-trigger {
+            box id=confirm-dialog-anchor part=trigger { slot trigger id=confirm-dialog-trigger; }
+        }
+        else {
+            button id=confirm-dialog-open part=trigger class="app-button app-button-text" variant=outline label="{trigger_label}" on-click="{on_open}"
+        }
+        box id=dialog-panel part=content class="app-overlay-surface app-overlay-motion app-dialog-panel" \
+            width="{min(416, $env.vw - 2 * $space.lg)}" on-dismiss="{on_cancel}" \
+            labelled-by="#dialog-title" described-by="#dialog-description" {
+            box part=panel flex-direction=column gap=$space.sm {
+            text id=dialog-title part=title class=app-overlay-title value="{title}"
+            text id=dialog-description part=description class=app-overlay-description value="{description == '' ? title : description}"
+            slot body id=confirm-dialog-body
+            box id=dialog-footer part=footer class=app-dialog-footer {
                 slot footer id=confirm-dialog-footer {
-                    if "{on_cancel == null}" id=confirm-dialog-default-cancel {
-                        button id=confirm-dialog-cancel class="app-button app-button-text" variant=outline label="{cancel_label}" autofocus=#true {
-                            on "click" { set "open" "{false}"; }
-                        }
+                if "{on_cancel == null}" id=confirm-dialog-default-cancel {
+                    button id=confirm-dialog-cancel part=safe-action class="app-button app-button-text" variant=outline label="{cancel_label}" {
+                        on "click" { set "open" "{false}"; }
                     }
-                    else {
-                        button id=confirm-dialog-cancel class="app-button app-button-text" variant=outline \
-                            label="{cancel_label}" on-click="{on_cancel}" autofocus=#true
-                    }
+                }
+                else {
+                    button id=confirm-dialog-cancel part=safe-action class="app-button app-button-text" variant=outline label="{cancel_label}" on-click="{on_cancel}"
+                }
                     button id=confirm-dialog-confirm class="app-button app-button-text" variant="{destructive ? 'destructive' : 'solid'}" \
                         label="{confirm_label}" on-click="{on_confirm}"
                 }
+            }
             }
         }
     }
@@ -54,15 +60,19 @@ export template AlertDialog {
     param on_open_change #null
     param on_confirm #null
 
-    alert_dialog id=alert-dialog bind:open="{open}" on-open-change="{on_open_change}" \
+    alert_dialog id=alert-dialog bind:open="{open}" on-open-change="{on_open_change}" trigger-wrapper="{has_slot('trigger')}" \
         scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
-        slot trigger id=alert-dialog-trigger merge-props=#true part=trigger {
+        if "{has_slot('trigger')}" id=alert-dialog-custom-trigger {
+            box id=alert-dialog-anchor part=trigger { slot trigger id=alert-dialog-trigger; }
+        }
+        else {
             button id=alert-dialog-open class="app-button app-button-text" variant=outline label="{trigger_label}" part=trigger
         }
         box id=alert-dialog-panel part=content class="app-overlay-surface app-overlay-motion app-dialog-panel" \
             width="{min(416, $env.vw - 2 * $space.lg)}" labelled-by="#alert-dialog-title" described-by="#alert-dialog-description" {
+            box part=panel flex-direction=column gap=$space.sm {
             text id=alert-dialog-title part=title class=app-overlay-title value="{title}"
-            text id=alert-dialog-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
+            text id=alert-dialog-description part=description class=app-overlay-description value="{description == '' ? title : description}"
             slot body id=alert-dialog-body
             box id=alert-dialog-footer class=app-dialog-footer {
                 button id=alert-dialog-cancel part=safe-action class="app-button app-button-text" variant=outline label="{cancel_label}"
@@ -70,6 +80,7 @@ export template AlertDialog {
                     button id=alert-dialog-confirm class="app-button app-button-text" variant="{destructive ? 'destructive' : 'solid'}" \
                         label="{confirm_label}" on-click="{on_confirm}"
                 }
+            }
             }
         }
     }

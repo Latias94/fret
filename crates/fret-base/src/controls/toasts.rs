@@ -1,11 +1,17 @@
-use std::{collections::VecDeque, fmt, num::ParseIntError, str::FromStr, time::Duration};
+use std::{
+    collections::VecDeque, fmt, num::ParseIntError, str::FromStr, sync::Arc, time::Duration,
+};
 
 use fret_core::{
-    ActionId, ChangeSource, EditMode, FocusMode, InputEvent, NodeId, NodeKind, PseudoState as P,
-    SeatId, TransactionId, UiAction, UiTree,
+    ActionId, ChangeSource, EditMode, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
+    PseudoState as P, SeatId, TransactionId, UiAction, UiTree,
     behaviors::Interaction,
     input::ControlKeys,
-    semantics::{LiveRegion, SemanticsFlags as Flags, SemanticsNumeric, SemanticsRole as Role},
+    layout::Position,
+    semantics::{
+        LiveRegion, SemanticsFlags as Flags, SemanticsNode, SemanticsNumeric, SemanticsProperties,
+        SemanticsRole as Role,
+    },
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
@@ -14,7 +20,7 @@ use fret_data::{
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::layers::{Swipe, SwipeDirection, cancel_swipe, route_swipe};
+use super::layers::{SWIPE_FLING_SPEED, Swipe, SwipeDirection, cancel_swipe, route_swipe};
 use super::{BaseRuntime, RoutedInput, authored_order, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
@@ -44,12 +50,14 @@ const TOAST_ATTRS: &[&str] = &[
     "data-state",
     "data-toast-id",
     "data-depth",
+    "data-stack-depth",
     "data-peek-offset",
     "data-timer",
     "data-urgent",
     "data-actionable",
     "data-swiping",
     "data-swipe-offset",
+    "data-expanded",
 ];
 pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
     tag: "toast_viewport",
@@ -70,6 +78,7 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
         PropSpec::new("visible-count", PropType::Scalar),
         PropSpec::new("peek-size", PropType::Scalar),
         PropSpec::new("swipe-threshold", PropType::Scalar),
+        PropSpec::new("swipe-motion", PropType::Bool),
         PropSpec::new(
             "swipe-direction",
             PropType::Enum(&["left", "right", "up", "down"]),
@@ -86,19 +95,27 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
 };
 
 const METER_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
+const METER_FILL: PartId = PartId("fill");
+const METER_READING: PartId = PartId("value");
+const METER_PARTS: [ControlPartSpec; 2] = [
+    ControlPartSpec::new(METER_FILL.0, Count::ZeroOrOne),
+    ControlPartSpec::new(METER_READING.0, Count::ZeroOrOne),
+];
 const METER_OUTPUTS: &[&str] = &[
     "data-state",
     "data-level",
     "data-threshold",
     "data-quality",
     "data-invalid",
+    "data-fill",
+    "data-readout",
 ];
 pub(crate) const METER: ControlSpec = ControlSpec {
     tag: "meter",
     kind: ControlKind::Meter,
     sandbox_tag: SandboxTags::BOX,
-    parts: &[],
-    schema_parts: &[],
+    parts: &METER_PARTS,
+    schema_parts: &schema_parts(METER_PARTS),
     ports: &value_ports(METER_VALUE),
     properties: &[
         METER_VALUE.value_properties()[0],
@@ -108,8 +125,14 @@ pub(crate) const METER: ControlSpec = ControlSpec {
         PropSpec::new("low", PropType::Scalar),
         PropSpec::new("high", PropType::Scalar),
         PropSpec::new("optimum", PropType::Scalar),
+        PropSpec::new("invalid-reading", PropType::Text),
+        PropSpec::new("value-text", PropType::Text),
     ],
-    projections: &[project(None, Role::Meter, P::INVALID, METER_OUTPUTS)],
+    projections: &[
+        project(None, Role::Meter, P::INVALID, METER_OUTPUTS),
+        project(Some(METER_FILL), Role::Auto, P::INVALID, METER_OUTPUTS),
+        project(Some(METER_READING), Role::Text, P::INVALID, METER_OUTPUTS),
+    ],
     focus_owner: None,
     active_descendant_target: None,
     keyed_parts: &[],
@@ -184,6 +207,7 @@ struct Entry {
     toast: Toast,
     remaining: Option<Duration>,
     node: Option<NodeId>,
+    announcement: Option<NodeId>,
 }
 
 #[derive(Debug)]
@@ -199,8 +223,11 @@ pub(crate) struct Deck {
     suspended: bool,
     manually_suspended: bool,
     swipe: Option<Swipe>,
+    release: Option<Swipe>,
     swipe_direction: SwipeDirection,
     swipe_threshold: f32,
+    swipe_motion: bool,
+    prior_focus: SmallVec<[(SeatId, NodeId, u64); 1]>,
 }
 
 impl Default for Deck {
@@ -217,8 +244,11 @@ impl Default for Deck {
             suspended: false,
             manually_suspended: false,
             swipe: None,
+            release: None,
             swipe_direction: SwipeDirection::Right,
             swipe_threshold: 48.0,
+            swipe_motion: false,
+            prior_focus: SmallVec::new(),
         }
     }
 }
@@ -237,10 +267,10 @@ impl Deck {
                 .unwrap_or(default)
         };
         self.capacity = count("queue-capacity", 32);
-        self.queue.truncate(self.capacity);
         self.visible_count = count("visible-count", 3).min(self.capacity);
         self.peek_size = distance("peek-size", 8.0);
         self.swipe_threshold = distance("swipe-threshold", 48.0).max(1.0);
+        self.swipe_motion = prop("swipe-motion").as_bool().unwrap_or(false);
         self.swipe_direction = match prop("swipe-direction").as_str() {
             Some("left") => SwipeDirection::Left,
             Some("up") => SwipeDirection::Up,
@@ -249,11 +279,17 @@ impl Deck {
         };
     }
 
-    fn remove(&mut self, id: ToastId) -> bool {
+    fn remove(&mut self, tree: &mut UiTree, id: ToastId) -> bool {
         let Some(index) = self.queue.iter().position(|entry| entry.id == id) else {
             return false;
         };
-        self.queue.remove(index);
+        if let Some(node) = self
+            .queue
+            .remove(index)
+            .and_then(|entry| entry.announcement)
+        {
+            let _ = tree.remove_subtree(node);
+        }
         true
     }
 
@@ -378,16 +414,13 @@ impl Deck {
         if self.paused || self.suspended {
             return false;
         }
-        let active = if self.expanded {
-            self.slots.len()
-        } else {
-            self.slots.len().min(1)
-        };
+        let expanded = self.expanded;
+        let active = |index, entry: &Entry| entry.node.is_some() && (expanded || index == 0);
         let Some(expiry) = self
             .queue
             .iter()
-            .take(active)
-            .filter_map(|entry| entry.remaining)
+            .enumerate()
+            .filter_map(|(index, entry)| active(index, entry).then_some(entry.remaining).flatten())
             .min()
         else {
             return false;
@@ -396,8 +429,9 @@ impl Deck {
         for remaining in self
             .queue
             .iter_mut()
-            .take(active)
-            .filter_map(|entry| entry.remaining.as_mut())
+            .enumerate()
+            .filter(|(index, entry)| active(*index, entry))
+            .filter_map(|(_, entry)| entry.remaining.as_mut())
         {
             *remaining -= step;
         }
@@ -407,7 +441,7 @@ impl Deck {
         }
         let mut index = 0;
         self.queue.retain(|entry| {
-            let keep = index >= active || entry.remaining != Some(Duration::ZERO);
+            let keep = !active(index, entry) || entry.remaining != Some(Duration::ZERO);
             index += 1;
             keep
         });
@@ -424,8 +458,11 @@ impl Deck {
             }),
             ..Default::default()
         };
-        projector.project(tree, control.spec, control.root, None, viewport());
+        let mut root = viewport();
+        root.semantics.live = Some(LiveRegion::Polite);
+        projector.project(tree, control.spec, control.root, None, root);
         if let Some(trigger) = control.part(TRIGGER) {
+            tree.set_control_hidden(trigger, self.queue.is_empty());
             activation(tree, trigger, FocusMode::All, ControlKeys::empty());
             let mut next = viewport();
             next.semantics.actions = activatable(control.writable() && !self.queue.is_empty());
@@ -434,6 +471,12 @@ impl Deck {
                 .extend(self.slots.iter().map(|(node, _)| *node));
             projector.project(tree, control.spec, trigger, Some(TRIGGER), next);
         }
+        let mut held_depths: SmallVec<[usize; 3]> = self
+            .exiting
+            .iter()
+            .filter_map(|&(node, _)| tree.state_attr(node, "data-stack-depth")?.parse().ok())
+            .collect();
+        held_depths.sort_unstable();
         for binding in &control.parts {
             let node = binding.node;
             if self
@@ -458,9 +501,16 @@ impl Deck {
                     tree.set_touch_drag(node, card.interactive);
                     next.semantics.inert = !card.interactive;
                     next.state = Some(if card.interactive { "visible" } else { "peek" });
+                    if self.expanded {
+                        next.attr("data-expanded", "true");
+                    }
                     next.attr("data-toast-id", card.id.to_string());
                     if let Some(depth) = card.depth {
                         next.attr("data-depth", depth.to_string());
+                        let depth = held_depths
+                            .iter()
+                            .fold(depth, |depth, &held| depth + usize::from(held <= depth));
+                        next.attr("data-stack-depth", depth.to_string());
                     }
                     next.attr("data-peek-offset", card.peek_offset.to_string());
                     next.attr(
@@ -478,19 +528,32 @@ impl Deck {
                     if card.toast.action.is_some() {
                         next.attr("data-actionable", "true");
                     }
-                    if let Some(swipe) = self
+                    let swipe = self
                         .swipe
-                        .filter(|swipe| swipe.claimed && swipe.owner == node)
-                    {
+                        .or(self.release)
+                        .filter(|swipe| swipe.claimed && swipe.owner == node);
+                    if let Some(swipe) = swipe {
                         next.attr("data-swiping", "true");
                         next.attr("data-swipe-offset", swipe.offset.to_string());
                     }
+                    if self.swipe_motion
+                        && let Ok(mut item) = tree.node_mut(node)
+                    {
+                        let offset = swipe.map_or(0.0, |swipe| f64::from(swipe.offset));
+                        let vertical = matches!(
+                            self.swipe_direction,
+                            SwipeDirection::Up | SwipeDirection::Down
+                        );
+                        let _ = item.apply_property(
+                            "translate-x",
+                            &UiValue::F64(if vertical { 0.0 } else { offset }),
+                        );
+                        let _ = item.apply_property(
+                            "translate-y",
+                            &UiValue::F64(if vertical { offset } else { 0.0 }),
+                        );
+                    }
                     next.semantics.label = Some(card.toast.message.clone());
-                    next.semantics.live = Some(if card.toast.urgent {
-                        LiveRegion::Assertive
-                    } else {
-                        LiveRegion::Polite
-                    });
                 }
                 MESSAGE => {
                     if let Some(card) = card
@@ -569,6 +632,8 @@ pub(crate) struct Meter {
     low: f64,
     high: f64,
     optimum: f64,
+    invalid_reading: SmolStr,
+    value_text: Option<SmolStr>,
 }
 
 impl Default for Meter {
@@ -591,6 +656,10 @@ impl Meter {
             low,
             high,
             optimum,
+            invalid_reading: prop("invalid-reading")
+                .as_str()
+                .map_or_else(|| SmolStr::new_static("Unavailable"), SmolStr::new),
+            value_text: prop("value-text").as_str().map(SmolStr::new),
         }
     }
 
@@ -607,38 +676,84 @@ impl Meter {
                 1
             }
         };
-        let threshold = match zone(value) {
-            0 => "low",
-            2 => "high",
+        let valid = self.max > self.min;
+        let threshold = match (valid, zone(value)) {
+            (false, _) => "invalid",
+            (_, 0) => "low",
+            (_, 2) => "high",
             _ => "normal",
         };
-        let quality = match (zone(value) - zone(self.optimum)).abs() {
-            0 => "optimum",
-            1 => "suboptimal",
+        let quality = match (valid, (zone(value) - zone(self.optimum)).abs()) {
+            (false, _) => "invalid",
+            (_, 0) => "optimum",
+            (_, 1) => "suboptimal",
             _ => "least-optimal",
         };
-        let mut next = Projection {
-            pseudo: control.projected_state(),
-            state: Some(threshold),
-            ..Default::default()
+        let span = self.max - self.min;
+        let fill = if !valid {
+            0.0
+        } else if span.is_finite() {
+            (value - self.min) / span
+        } else {
+            (value * 0.5 - self.min * 0.5) / (self.max * 0.5 - self.min * 0.5)
         };
-        next.semantics.numeric = Some(SemanticsNumeric {
+        let reading = if valid {
+            SmolStr::new(format_args!("{value} / {}", self.max).to_string())
+        } else {
+            self.invalid_reading.clone()
+        };
+        let projection = || {
+            let mut next = Projection {
+                pseudo: control.projected_state() | if valid { P::empty() } else { P::INVALID },
+                state: Some(threshold),
+                ..Default::default()
+            };
+            next.attr(
+                "data-level",
+                if valid && value == self.optimum {
+                    "optimum"
+                } else {
+                    threshold
+                },
+            );
+            next.attr("data-threshold", threshold);
+            next.attr("data-quality", quality);
+            next.attr("data-fill", fill.to_string());
+            next.attr("data-readout", reading.clone());
+            next
+        };
+        let mut next = projection();
+        next.semantics.numeric = valid.then_some(SemanticsNumeric {
             value,
             min: self.min,
             max: self.max,
             step: 0.0,
         });
-        next.attr(
-            "data-level",
-            if value == self.optimum {
-                "optimum"
-            } else {
-                threshold
-            },
-        );
-        next.attr("data-threshold", threshold);
-        next.attr("data-quality", quality);
+        let mut properties = SemanticsProperties::default();
+        properties.valuetext = if valid {
+            tree.authored_semantics(control.root)
+                .and_then(|node| node.properties.as_ref()?.valuetext.clone())
+                .or_else(|| self.value_text.clone())
+        } else {
+            None
+        }
+        .or(Some(reading.clone()));
+        next.semantics.properties = Some(Arc::new(properties));
         projector.project(tree, control.spec, control.root, None, next);
+        if let Some(node) = control.part(METER_FILL) {
+            if let Ok(mut fill_node) = tree.node_mut(node) {
+                let _ = fill_node.apply_property("scale-x", &UiValue::F64(fill));
+            }
+            projector.project(tree, control.spec, node, Some(METER_FILL), projection());
+        }
+        if let Some(node) = control.part(METER_READING) {
+            if !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == reading)
+                && let Ok(mut reading_node) = tree.node_mut(node)
+            {
+                let _ = reading_node.set_text(reading.clone());
+            }
+            projector.project(tree, control.spec, node, Some(METER_READING), projection());
+        }
     }
 }
 
@@ -673,6 +788,7 @@ impl BaseRuntime {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return None;
         }
+        let root = self.controls.get(viewport)?.root;
         let deck = self.toast_deck_mut(viewport)?;
         if deck.queue.len() >= deck.capacity {
             return None;
@@ -683,11 +799,34 @@ impl BaseRuntime {
         } else {
             toast.timeout
         };
+        let announcement = (toast.urgent && !toast.message.trim().is_empty())
+            .then(|| {
+                let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+                if let Ok(mut item) = tree.node_mut(node) {
+                    let _ = item.edit_style(|style| style.position = Position::Absolute);
+                    let _ = item.apply_property("width", &UiValue::F64(0.0));
+                    let _ = item.apply_property("height", &UiValue::F64(0.0));
+                    let _ = item.apply_property("pointer-filter", &UiValue::from("ignore-tree"));
+                    let mut semantics = SemanticsNode::default();
+                    semantics.role = Role::Alert;
+                    semantics.label = Some(toast.message.clone());
+                    semantics.live = Some(LiveRegion::Assertive);
+                    let _ = item.set_semantics(Some(semantics));
+                }
+                if tree.append_child(root, node).is_ok() {
+                    Some(node)
+                } else {
+                    let _ = tree.remove_subtree(node);
+                    None
+                }
+            })
+            .flatten();
         deck.queue.push_back(Entry {
             id,
             toast,
             remaining,
             node: None,
+            announcement,
         });
         self.project(tree, viewport);
         Some(id)
@@ -705,7 +844,7 @@ impl BaseRuntime {
         }
         if self
             .toast_deck_mut(viewport)
-            .is_some_and(|deck| deck.remove(toast))
+            .is_some_and(|deck| deck.remove(tree, toast))
         {
             self.project(tree, viewport);
             true
@@ -766,11 +905,81 @@ impl BaseRuntime {
             .collect();
         nodes.sort_by_cached_key(|&node| authored_order(tree, root, node));
         deck.expanded = control.value_state.accepted == UiValue::Bool(true);
+        let displaced: SmallVec<[_; 2]> = tree
+            .focused_seats()
+            .filter_map(|(seat, focused)| {
+                let index = deck
+                    .slots
+                    .iter()
+                    .position(|&(card, _)| within(tree, focused, card))?;
+                Some((seat, focused, index, deck.slots[index]))
+            })
+            .collect();
         deck.sync_slots(tree, root, &nodes);
+        let displaced: SmallVec<[_; 2]> = displaced
+            .into_iter()
+            .filter(|&(_, _, index, slot)| {
+                !deck.slots.contains(&slot) || !deck.expanded && index > 0
+            })
+            .collect();
         if deck.queue.is_empty() && deck.exiting.is_empty() {
             self.timed.remove(&id);
         } else {
             self.timed.insert(id);
+        }
+        if !displaced.is_empty()
+            && let Some(projector) = &self.projector
+        {
+            control.behavior.project(projector, tree, control);
+            let Behavior::Feedback(feedback) = &control.behavior else {
+                return;
+            };
+            let Feedback::Toast(deck) = feedback.as_ref() else {
+                return;
+            };
+            let surface = tree.interaction_root(root);
+            for (seat, old_focus, index, _) in displaced {
+                let count = if deck.expanded {
+                    deck.slots.len()
+                } else {
+                    deck.slots.len().min(1)
+                };
+                let split = index.min(count);
+                let cards = deck.slots[split..count]
+                    .iter()
+                    .chain(deck.slots[..split].iter().rev());
+                let mut restored = false;
+                for &(card, _) in cards {
+                    let target = control.parts.iter().find(|binding| {
+                        binding.owner.part == TOAST_DISMISS && within(tree, binding.node, card)
+                    });
+                    if target
+                        .is_some_and(|target| tree.set_focus_for_seat(surface, seat, target.node))
+                    {
+                        restored = true;
+                        break;
+                    }
+                }
+                if !restored {
+                    let previous = deck
+                        .prior_focus
+                        .iter()
+                        .find(|&&(owner, node, identity)| {
+                            owner == seat
+                                && tree.kind(node).is_some()
+                                && tree.semantics_id(node) == identity
+                        })
+                        .map(|&(_, node, _)| node);
+                    if !previous.is_some_and(|node| tree.set_focus_for_seat(surface, seat, node))
+                        && !control
+                            .part(TRIGGER)
+                            .is_some_and(|node| tree.set_focus_for_seat(surface, seat, node))
+                        && tree.focused_for_seat(seat) == Some(old_focus)
+                    {
+                        tree.clear_focus_for_seat(seat);
+                    }
+                }
+            }
         }
     }
 
@@ -778,6 +987,9 @@ impl BaseRuntime {
         tree.set_outside_dismiss_exempt(self.controls[id].root, false);
         if let Some(deck) = self.toast_deck_mut(id) {
             cancel_swipe(tree, &mut deck.swipe);
+            for node in deck.queue.iter().filter_map(|entry| entry.announcement) {
+                let _ = tree.remove_subtree(node);
+            }
             for &(node, _) in &deck.slots {
                 tree.set_touch_drag(node, false);
             }
@@ -884,6 +1096,7 @@ impl BaseRuntime {
                     .node
             });
             let mut swipe_changed = false;
+            let mut dismissed = None;
             if let Some(node) = swipe_target {
                 let result = route_swipe(
                     input,
@@ -891,21 +1104,39 @@ impl BaseRuntime {
                     node,
                     deck.swipe_direction,
                     deck.swipe_threshold,
-                    None,
+                    Some(SWIPE_FLING_SPEED),
+                    false,
                 );
                 consumed |= result.consumed;
                 swipe_changed = result.changed;
                 if result.dismiss.is_some()
                     && let Some(card) = deck.card(input.tree, node)
                 {
-                    let _ = deck.remove(card.id);
+                    dismissed = Some(card.id);
+                    deck.release = result.release;
                 }
             }
             let focused = input.tree.focused_for_seat(input.event.seat());
             let focus_changed = input.before != focused;
+            if focus_changed
+                && focused.is_some_and(|node| within(input.tree, node, root))
+                && let Some(previous) = input.before.filter(|&node| !within(input.tree, node, root))
+            {
+                let seat = input.event.seat();
+                deck.prior_focus.retain(|(owner, _, _)| *owner != seat);
+                deck.prior_focus
+                    .push((seat, previous, input.tree.semantics_id(previous)));
+            }
             let window_changed = matches!(input.event, InputEvent::WindowFocus(_));
             let paused = deck.should_pause(input.tree, root);
-            if swipe_changed || focus_changed || window_changed || paused != deck.paused {
+            if let Some(toast) = dismissed {
+                self.project(input.tree, id);
+                if let Some(deck) = self.toast_deck_mut(id) {
+                    let _ = deck.remove(input.tree, toast);
+                    deck.release = None;
+                }
+                self.project(input.tree, id);
+            } else if swipe_changed || focus_changed || window_changed || paused != deck.paused {
                 self.project(input.tree, id);
             }
         }
@@ -921,6 +1152,9 @@ impl BaseRuntime {
     ) {
         self.sync_feedback(tree, id);
         while let Some(deck) = self.toast_deck_mut(id) {
+            if let Some(swipe) = &mut deck.swipe {
+                swipe.advance_sample(elapsed);
+            }
             if !deck.advance_timers(&mut elapsed) {
                 break;
             }

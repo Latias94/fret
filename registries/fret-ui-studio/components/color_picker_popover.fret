@@ -93,14 +93,15 @@ export template ColorPickerPopover {
     state cursor_x (pct)0
     state cursor_y (pct)100
 
-    box id=color-picker ...rest {
-        box id=color-picker-trigger part=trigger {
-            slot trigger id=trigger-content {
-                button label="{label}" on-click="{on_open}" aria-expanded="{open}"
-            }
+    popover id=color-picker bind:open="{open}" delegate-open="{on_open != null}" trigger-wrapper="{has_slot('trigger')}" ...rest {
+        if "{has_slot('trigger')}" id=color-picker-custom-trigger {
+            box id=color-picker-anchor part=trigger { slot trigger id=trigger-content; }
         }
-        box id=color-picker-panel part=panel class=studio-color-panel layer=popover anchor="#color-picker-trigger" \
-            placement=below-start bind:open="{open}" aria-label="{label}" pointer-filter=stop {
+        else {
+            button id=color-picker-trigger part=trigger label="{label}" on-click="{open ? null : on_open}"
+        }
+        box id=color-picker-panel part=content class=studio-color-panel aria-label="{label}" pointer-filter=stop {
+            box part=panel flex-direction=column align-items=start gap=$space.lg {
             viewport id=color-picker-sv part=sv class=studio-color-plane interactive=#true focusable=#false \
                 disabled="{read_only}" cursor=crosshair aria-label="Saturation and value" {
                 custom id=color-picker-sv-material part=sv-material material="{sv_material}" \
@@ -143,6 +144,7 @@ export template ColorPickerPopover {
             }
             if "{hex_invalid}" id=hex-error-visible {
                 text id=hex-feedback part=feedback class=studio-color-error value="Enter #RRGGBB or #RRGGBBAA."
+            }
             }
         }
     }
