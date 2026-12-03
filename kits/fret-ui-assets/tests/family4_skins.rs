@@ -1,0 +1,745 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{sync::Arc, time::Duration};
+
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{Accessibility, ActionResult, GraftTarget, accesskit};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState,
+    SeatId,
+    behaviors::Interaction,
+    semantics::{SemanticsActions, SemanticsRole},
+    text::TextLayoutCache,
+};
+use fret_data::{
+    UiValue,
+    asset::{
+        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    },
+};
+use fret_test::{FretTester, ddmin};
+use fret_ui_assets::BuiltinAssetProvider;
+
+const APP: &str = r#"
+import "@fret-ui/app/components/menu.fret" as=skin
+import "@fret-ui/app/components/toolbar.fret" as=skin
+import "@fret-ui/app/themes/dark.fret"
+template Main {
+    box width="100%" height="100%" flex-direction=column gap=10 padding=24 {
+        menu_bar id=bar aria-label=Commands {
+            use skin::Menu id=commands part=entry trigger_label=Actions items="{items}" on_select=choose
+        }
+        use skin::ContextMenu id=context label=Scene items="{items}" on_select=choose
+        button "Before tools" id=before-tools
+        use skin::Toolbar label=Tools orientation="{orientation}" {
+            if "{show_move}" { button "Move" id=move part=item width=74 height=30 on-click=move; }
+            button "Zoom" id=zoom part=item width=74 height=30 on-click=zoom
+        }
+        button "After tools" id=after
+        radial_menu id=dial aria-label=Dial height=112 width=174 {
+            box id=east part=item aria-label=East item-key=east width=60 height=28
+            box id=west part=item aria-label=West item-key=west width=60 height=28
+        }
+    }
+}
+"#;
+
+const STUDIO: &str = r#"
+import "@fret-ui/studio/index.fret" as=skin
+import "@fret-ui/studio/themes/dark.fret"
+template Main {
+    box width="100%" height="100%" flex-direction=column gap=12 padding=22 {
+        use skin::MenuBar id=bar label=Commands menus="{menus}" on_select=choose
+        use skin::ContextMenu id=context label=Scene items="{items}" on_select=choose {
+            slot target { button "Target" width=88 height=30; }
+        }
+        button "Before tools" id=before-tools
+        use skin::ToolStrip label=Tools tools="{tools}" orientation="{orientation}" on_activate=tool
+        button "After tools" id=after
+        radial_menu id=dial aria-label=Dial height=112 width=174 {
+            box flex-direction=column {
+                text "East" id=east part=item aria-label=East item-key=east width=60 height=28
+                text "West" id=west part=item aria-label=West item-key=west width=60 height=28
+            }
+        }
+    }
+}
+"#;
+
+const INDEPENDENT: &str = r#"
+template Main {
+    box width="100%" height="100%" flex-direction=column gap=12 padding=22 {
+        menu_bar aria-label=Commands {
+            menu part=entry {
+                button "Actions" part=trigger width=100 height=32
+                box part=content aria-label=Actions width=135 flex-direction=column {
+                    box flex-direction=column {
+                        menu_item part=entry aria-label=Copy height=28 on-select=choose arg=copy
+                        menu_item_checkbox part=entry aria-label=Snap height=28 on-click=choose arg=snap {
+                            box part=indicator width=10 height=10
+                        }
+                        menu_item_radio part=entry group=scale aria-label=Linear height=28 default-value=#true on-click=choose arg=linear {
+                            box part=indicator width=10 height=10
+                        }
+                        menu_item_radio part=entry group=scale aria-label=Log height=28 on-click=choose arg=log {
+                            box part=indicator width=10 height=10
+                        }
+                        menu part=entry {
+                            text "More" part=trigger aria-label=More height=28
+                            box part=content aria-label=More width=100 {
+                                box part=item aria-label=Nested width=100 height=28 on-select=choose arg=nested
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        context_menu {
+            button "Scene" part=trigger width=88 height=30
+            box part=content aria-label=Scene width=110 { box part=item aria-label=Inspect height=28; }
+        }
+        button "Before tools" id=before-tools
+        toolbar orientation="{orientation}" aria-label=Tools {
+            box flex-direction="{orientation == 'vertical' ? 'column' : 'row'}" {
+                if "{show_move}" { button "Move" part=item width=74 height=30; }
+                button "Zoom" part=item width=74 height=30
+            }
+        }
+        button "After tools" id=after
+        radial_menu aria-label=Dial height=112 width=174 {
+            box id=east part=item aria-label=East item-key=east width=60 height=28
+            box id=west part=item aria-label=West item-key=west width=60 height=28
+        }
+    }
+}
+"#;
+
+struct Assets {
+    source: Arc<[u8]>,
+    builtin: BuiltinAssetProvider,
+}
+
+impl AssetProvider for Assets {
+    fn package_roots(&self) -> &PackageRoots {
+        self.builtin.package_roots()
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if uri == "family4.fret" {
+            AssetStatus::Ready {
+                bytes: AssetBytes::Shared(self.source.clone()),
+                rev: 1,
+            }
+        } else {
+            self.builtin.fetch(uri)
+        }
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        if uri == "family4.fret" {
+            Some(1)
+        } else {
+            self.builtin.revision(uri)
+        }
+    }
+}
+
+fn mount(source: &'static str, orientation: &str) -> FretTester {
+    let mut assets = Assets {
+        source: Arc::from(source.as_bytes()),
+        builtin: BuiltinAssetProvider::default(),
+    };
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut assets, &AssetUri::new("family4.fret").unwrap()).unwrap()
+    else {
+        panic!("fixture did not load");
+    };
+    if source == APP {
+        let diagnostics = blueprint
+            .clone()
+            .compile(fret_base::CONTROL_TAGS)
+            .unwrap()
+            .analyze();
+        assert!(
+            diagnostics.errors.is_empty(),
+            "strict menu schema: {:?}",
+            diagnostics.errors
+        );
+    }
+    let mut store = fret_data::DataStore::new();
+    let record = |id: &str, label: &str, kind: &str, checked: bool| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), id.into()),
+                ("label".into(), label.into()),
+                ("kind".into(), kind.into()),
+                (
+                    "checked".into(),
+                    if kind.is_empty() {
+                        UiValue::Null
+                    } else {
+                        checked.into()
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    };
+    let submenu = UiValue::Object(Arc::new(
+        [
+            ("id".into(), "more".into()),
+            ("label".into(), "More".into()),
+            (
+                "items".into(),
+                UiValue::List(vec![record("nested", "Nested", "", false)].into()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let items = UiValue::List(
+        vec![
+            record("copy", "Copy", "", false),
+            record("snap", "Snap", "checkbox", false),
+            record("linear", "Linear", "radio", true),
+            record("log", "Log", "radio", false),
+            submenu,
+        ]
+        .into(),
+    );
+    let menu = UiValue::Object(Arc::new(
+        [
+            ("id".into(), "actions".into()),
+            ("label".into(), "Actions".into()),
+            ("items".into(), items.clone()),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    for (key, value) in [
+        ("items", items),
+        ("menus", UiValue::List(vec![menu].into())),
+        ("tools", tools(true)),
+        ("orientation", orientation.into()),
+        ("show_move", true.into()),
+    ] {
+        let path = store.path(key);
+        assert!(store.set(path, value));
+    }
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Main",
+        (620.0, 430.0),
+        fret_base::CONTROL_TAGS,
+        store,
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    ui
+}
+
+fn tools(show_move: bool) -> UiValue {
+    UiValue::List(
+        [("move", "Move"), ("zoom", "Zoom")]
+            .into_iter()
+            .filter(|(id, _)| show_move || *id != "move")
+            .map(|(id, label)| {
+                UiValue::Object(Arc::new(
+                    [("id".into(), id.into()), ("label".into(), label.into())]
+                        .into_iter()
+                        .collect(),
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+#[derive(Default)]
+struct Observer {
+    removed: usize,
+}
+
+impl TreeChangeHandler for Observer {
+    fn node_added(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn node_removed(&mut self, _: &NodeRef) {
+        self.removed += 1;
+    }
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+}
+
+fn updates(
+    ui: &FretTester,
+    bridge: &mut Accessibility,
+    text: &mut TextLayoutCache,
+) -> Vec<accesskit::TreeUpdate> {
+    bridge.update(
+        &ui.tree,
+        ui.root(),
+        text,
+        GraftTarget {
+            tree_id: accesskit::TreeId::ROOT,
+            scale: 1.0,
+        },
+    )
+}
+
+fn find(ui: &FretTester, role: SemanticsRole, label: &str) -> Option<NodeId> {
+    ui.mounted()?.live_nodes().find(|&node| {
+        ui.tree
+            .can_interact_in(ui.root(), node, Interaction::Restore)
+            && ui.tree.semantic_node(node).is_some_and(|semantic| {
+                semantic.role == role && semantic.label.as_deref() == Some(label)
+            })
+    })
+}
+
+fn access(ui: &FretTester, node: NodeId) -> accesskit::NodeId {
+    accesskit::NodeId(ui.tree.semantics_id(node))
+}
+
+fn key(ui: &mut FretTester, code: KeyCode) {
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(code, Default::default()),
+        repeat: false,
+    });
+}
+
+fn click(ui: &mut FretTester, bridge: &Accessibility, target: NodeId) -> bool {
+    let root = ui.root();
+    let target = access(ui, target);
+    let action = accesskit::ActionRequest {
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: target,
+        action: accesskit::Action::Click,
+        data: None,
+    };
+    let ActionResult::Widget(request) = bridge.action(&mut ui.tree, action) else {
+        return false;
+    };
+    ui.base
+        .dispatch_semantic(&mut ui.tree, &mut ui.store, root, SeatId::PRIMARY, request)
+        .is_some()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UiOp {
+    Open,
+    Toggle,
+    Radio,
+    Submenu,
+    Select,
+    Escape,
+    Radial,
+    Context,
+    Toolbar,
+    RemoveTabStop,
+}
+
+fn replay_consumer(
+    ui: &FretTester,
+    bridge: &mut Accessibility,
+    text: &mut TextLayoutCache,
+    consumer: &mut Tree,
+    observer: &mut Observer,
+) {
+    for update in updates(ui, bridge, text) {
+        consumer.update_and_process_changes(update, observer);
+    }
+}
+
+fn center(ui: &FretTester, node: NodeId) -> [f32; 2] {
+    let rect = ui.tree.visual_bounds(node).unwrap();
+    [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0]
+}
+
+#[test]
+fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
+    for source in [APP, STUDIO] {
+        for (role, label, argument) in [
+            (SemanticsRole::MenuItemCheckBox, "Snap", "snap"),
+            (SemanticsRole::MenuItemRadio, "Log", "log"),
+        ] {
+            let mut ui = mount(source, "horizontal");
+            let launcher = find(&ui, SemanticsRole::MenuItem, "Actions").unwrap();
+            let id = PointerId::Mouse;
+            let button = PointerButton::Primary;
+            ui.dispatch(InputEvent::PointerDown {
+                id,
+                button,
+                point: center(&ui, launcher),
+            });
+            ui.pump(Duration::from_millis(160)).unwrap();
+            let item = find(&ui, role, label).unwrap();
+            let point = center(&ui, item);
+            ui.dispatch(InputEvent::PointerMove {
+                id,
+                point,
+                delta: [0.0; 2],
+            });
+            ui.dispatch(InputEvent::PointerUp { id, button, point });
+            ui.pump(Duration::from_millis(160)).unwrap();
+            let control = ui.base.control(item).unwrap();
+            assert_eq!(
+                ui.base.state(control).unwrap().accepted_value(),
+                &UiValue::Bool(true)
+            );
+            let actions = ui.take_output().actions;
+            assert_eq!(actions.iter().filter(|action| matches!(action,
+                fret_core::UiAction::Trigger { action, payload: Some(payload), .. }
+                if ui.store.action_interner().resolve(*action) == Some("choose") && payload.as_str() == Some(argument))).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn app_context_menu_preserves_one_custom_button_tab_stop() {
+    const CUSTOM: &str = r#"
+    import "@fret-ui/app/components/menu.fret" as=skin
+    import "@fret-ui/app/themes/dark.fret"
+    template Main {
+        box flex-direction=column {
+            button "Before" id=before
+            use skin::ContextMenu label=Scene items="{items}" {
+                button "Custom" id=custom width=110 height=32
+            }
+            button "After" id=after
+        }
+    }
+    "#;
+    let mut ui = mount(CUSTOM, "horizontal");
+    let root = ui.root();
+    let [before, custom, after] =
+        ["before", "custom", "after"].map(|key| ui.tree.find_by_key(root, key).unwrap());
+    assert!(ui.tree.set_focus_in(root, before));
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(custom));
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(after));
+    assert!(ui.tree.set_focus_in(root, custom));
+    key(&mut ui, KeyCode::ContextMenu);
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert!(find(&ui, SemanticsRole::Menu, "Scene").is_some());
+    key(&mut ui, KeyCode::Escape);
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert_eq!(ui.tree.focused(), Some(custom));
+}
+
+fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &'static str> {
+    let mut ui = mount(source, orientation);
+    let mut bridge = Accessibility::default();
+    let mut text = TextLayoutCache::new();
+    let mut observer = Observer::default();
+    bridge.set_active(true);
+    let initial = updates(&ui, &mut bridge, &mut text).pop().unwrap();
+    let mut consumer = Tree::new(initial, true);
+    let launcher =
+        find(&ui, SemanticsRole::MenuItem, "Actions").ok_or("missing composite trigger")?;
+    let bar = find(&ui, SemanticsRole::MenuBar, "Commands").ok_or("missing menubar")?;
+    let toolbar = find(&ui, SemanticsRole::Toolbar, "Tools").ok_or("missing toolbar")?;
+    for (node, role) in [
+        (bar, accesskit::Role::MenuBar),
+        (toolbar, accesskit::Role::Toolbar),
+        (launcher, accesskit::Role::MenuItem),
+    ] {
+        if consumer
+            .state()
+            .node_by_tree_local_id(access(&ui, node), accesskit::TreeId::ROOT)
+            .map(|node| node.role())
+            != Some(role)
+        {
+            return Err("consumer role drift");
+        }
+    }
+    let mut checked = false;
+    let mut logged = false;
+    let mut menu_open = false;
+    let mut show_move = true;
+    for op in ops {
+        let root = ui.root();
+        if matches!(
+            op,
+            UiOp::Open | UiOp::Toggle | UiOp::Radio | UiOp::Submenu | UiOp::Select
+        ) && !menu_open
+        {
+            if !click(&mut ui, &bridge, launcher) {
+                return Err("Activate did not open the menu");
+            }
+            ui.pump(Duration::from_millis(160)).unwrap();
+            replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
+            menu_open = true;
+        }
+        if matches!(
+            op,
+            UiOp::Context | UiOp::Toolbar | UiOp::RemoveTabStop | UiOp::Radial
+        ) && menu_open
+        {
+            key(&mut ui, KeyCode::Escape);
+            ui.pump(Duration::from_millis(160)).unwrap();
+            menu_open = false;
+        }
+        match op {
+            UiOp::Open => {}
+            UiOp::Toggle => {
+                let node = find(&ui, SemanticsRole::MenuItemCheckBox, "Snap")
+                    .ok_or("missing checkbox during activation")?;
+                if !click(&mut ui, &bridge, node) {
+                    return Err("checkbox rejected Activate");
+                }
+                checked = !checked;
+            }
+            UiOp::Radio => {
+                let node = find(&ui, SemanticsRole::MenuItemRadio, "Log")
+                    .ok_or("missing radio during activation")?;
+                if !click(&mut ui, &bridge, node) {
+                    return Err("radio rejected Activate");
+                }
+                logged = true;
+            }
+            UiOp::Submenu => {
+                let trigger =
+                    find(&ui, SemanticsRole::MenuItem, "More").ok_or("missing submenu trigger")?;
+                if !click(&mut ui, &bridge, trigger) {
+                    return Err("submenu rejected Activate");
+                }
+                ui.pump(Duration::from_millis(160)).unwrap();
+                replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
+                let nested = find(&ui, SemanticsRole::MenuItem, "Nested")
+                    .ok_or("submenu did not present its leaf")?;
+                if consumer
+                    .state()
+                    .node_by_tree_local_id(access(&ui, nested), accesskit::TreeId::ROOT)
+                    .map(|node| node.role())
+                    != Some(accesskit::Role::MenuItem)
+                {
+                    return Err("submenu leaf missing from consumer");
+                }
+                key(&mut ui, KeyCode::Escape);
+            }
+            UiOp::Select => {
+                let copy = find(&ui, SemanticsRole::MenuItem, "Copy")
+                    .ok_or("missing leaf during selection")?;
+                if !click(&mut ui, &bridge, copy) {
+                    return Err("plain item rejected Activate");
+                }
+                menu_open = false;
+            }
+            UiOp::Escape => {
+                key(&mut ui, KeyCode::Escape);
+                menu_open = false;
+            }
+            UiOp::Radial => {
+                let dial = find(&ui, SemanticsRole::Menu, "Dial").ok_or("missing radial")?;
+                let id = ui.base.control(dial).unwrap();
+                let east = ui.tree.find_by_key(root, "east").unwrap();
+                let west = ui.tree.find_by_key(root, "west").unwrap();
+                if ui
+                    .base
+                    .aim_radial_menu(&mut ui.tree, root, SeatId::PRIMARY, id, [1.0, 0.0], 0.1)
+                    != Some(east)
+                {
+                    return Err("radial aim did not resolve the east sector");
+                }
+                if !click(&mut ui, &bridge, west)
+                    || ui.base.state(id).unwrap().accepted_value().as_str() != Some("west")
+                {
+                    return Err("explicit AccessKit sector lost to a stale aim");
+                }
+            }
+            UiOp::Context => {
+                let scene =
+                    find(&ui, SemanticsRole::Button, "Scene").ok_or("missing context trigger")?;
+                let request = fret_core::semantics::SemanticActionRequest::new(
+                    &ui.tree,
+                    scene,
+                    SemanticsActions::SHOW_CONTEXT_MENU,
+                    None,
+                );
+                if !ui.base.show_context_menu(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    root,
+                    SeatId::PRIMARY,
+                    request,
+                ) {
+                    return Err("ShowContextMenu was not routed");
+                }
+                ui.pump(Duration::from_millis(140)).unwrap();
+                let panel = find(&ui, SemanticsRole::Menu, "Scene")
+                    .ok_or("ShowContextMenu did not present a panel")?;
+                replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
+                if consumer
+                    .state()
+                    .node_by_tree_local_id(access(&ui, panel), accesskit::TreeId::ROOT)
+                    .map(|node| node.role())
+                    != Some(accesskit::Role::Menu)
+                {
+                    return Err("open context menu missing from consumer");
+                }
+                key(&mut ui, KeyCode::Escape);
+                ui.pump(Duration::from_millis(160)).unwrap();
+                replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
+                if consumer
+                    .state()
+                    .node_by_tree_local_id(access(&ui, panel), accesskit::TreeId::ROOT)
+                    .is_some()
+                {
+                    return Err("closed context menu remained in consumer");
+                }
+            }
+            UiOp::Toolbar | UiOp::RemoveTabStop => {
+                if !show_move {
+                    let path = ui.store.path("show_move");
+                    assert!(ui.store.set(path, true.into()));
+                    let path = ui.store.path("tools");
+                    assert!(ui.store.set(path, tools(true)));
+                    ui.pump(Duration::ZERO).unwrap();
+                    show_move = true;
+                }
+                let first =
+                    find(&ui, SemanticsRole::Button, "Move").ok_or("missing toolbar member")?;
+                let second =
+                    find(&ui, SemanticsRole::Button, "Zoom").ok_or("missing toolbar member")?;
+                if !ui.tree.set_focus_in(root, first) {
+                    return Err("toolbar could not focus");
+                }
+                if matches!(op, UiOp::RemoveTabStop) {
+                    let path = ui.store.path("show_move");
+                    assert!(ui.store.set(path, false.into()));
+                    let path = ui.store.path("tools");
+                    assert!(ui.store.set(path, tools(false)));
+                    ui.pump(Duration::ZERO).unwrap();
+                    show_move = false;
+                    if ui.tree.focused() != Some(second) {
+                        return Err("toolbar did not recover a removed tab stop");
+                    }
+                } else {
+                    let direction = if orientation == "vertical" {
+                        NavDirection::Down
+                    } else {
+                        NavDirection::Right
+                    };
+                    key(&mut ui, KeyCode::Arrow(direction));
+                    if ui.tree.focused() != Some(second) {
+                        return Err("toolbar did not rove");
+                    }
+                }
+                if !ui.tree.set_focus_in(
+                    root,
+                    ui.tree
+                        .find_by_key(root, "before-tools")
+                        .ok_or("missing sentinel before toolbar")?,
+                ) {
+                    return Err("could not focus before toolbar");
+                }
+                key(&mut ui, KeyCode::Tab);
+                if ui.tree.focused() != Some(second) {
+                    return Err("Tab did not enter the remembered toolbar stop");
+                }
+                key(&mut ui, KeyCode::Tab);
+                if ui.tree.focused()
+                    != Some(
+                        ui.tree
+                            .find_by_key(root, "after")
+                            .ok_or("missing sentinel after toolbar")?,
+                    )
+                {
+                    return Err("toolbar exposed more than one tab stop");
+                }
+            }
+        }
+        ui.pump(Duration::from_millis(160)).unwrap();
+        replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
+        let copy = find(&ui, SemanticsRole::MenuItem, "Copy");
+        if copy.is_some() != menu_open {
+            return Err("menu presentation did not match open state");
+        }
+        if menu_open {
+            let copy = copy.ok_or("missing plain item")?;
+            if consumer
+                .state()
+                .node_by_tree_local_id(access(&ui, copy), accesskit::TreeId::ROOT)
+                .map(|node| node.role())
+                != Some(accesskit::Role::MenuItem)
+            {
+                return Err("missing consumer leaf");
+            }
+            for (role, label, expected) in [
+                (SemanticsRole::MenuItemCheckBox, "Snap", checked),
+                (SemanticsRole::MenuItemRadio, "Linear", !logged),
+                (SemanticsRole::MenuItemRadio, "Log", logged),
+            ] {
+                let entry = find(&ui, role, label).ok_or("missing checkable entry")?;
+                let control = ui.base.control(entry).unwrap();
+                let indicator = ui
+                    .base
+                    .state(control)
+                    .unwrap()
+                    .parts()
+                    .iter()
+                    .find(|part| part.owner.part.0 == "indicator")
+                    .ok_or("missing projected indicator")?
+                    .node;
+                if ui
+                    .tree
+                    .pseudo_state(indicator)
+                    .contains(PseudoState::CHECKED)
+                    != expected
+                    || consumer
+                        .state()
+                        .node_by_tree_local_id(access(&ui, entry), accesskit::TreeId::ROOT)
+                        .and_then(|node| node.toggled())
+                        != Some(if expected {
+                            accesskit::Toggled::True
+                        } else {
+                            accesskit::Toggled::False
+                        })
+                {
+                    return Err("indicator and consumer checked state differ");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn official_and_independent_skins_replay_family_controls_in_a_live_accesskit_consumer() {
+    let sequence = [
+        UiOp::Radial,
+        UiOp::Toolbar,
+        UiOp::RemoveTabStop,
+        UiOp::Context,
+        UiOp::Open,
+        UiOp::Toggle,
+        UiOp::Radio,
+        UiOp::Submenu,
+        UiOp::Select,
+        UiOp::Escape,
+        UiOp::Open,
+    ];
+    for (skin, source) in [
+        ("App", APP),
+        ("Studio", STUDIO),
+        ("Independent", INDEPENDENT),
+    ] {
+        for orientation in ["horizontal", "vertical"] {
+            let mut seed = 129_u32;
+            for round in 0..5 {
+                let mut ops = sequence.to_vec();
+                if round != 0 {
+                    for index in (1..ops.len()).rev() {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ops.swap(index, seed as usize % (index + 1));
+                    }
+                }
+                if let Err(issue) = replay(source, orientation, &ops) {
+                    let minimal = ddmin(&ops, |ops| replay(source, orientation, ops) == Err(issue));
+                    panic!("{skin} {orientation}: {issue}: {minimal:?}");
+                }
+            }
+        }
+    }
+}

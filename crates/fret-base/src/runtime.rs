@@ -197,6 +197,8 @@ pub struct BaseRuntime {
     tabs_lifecycle: FxHashSet<ControlId>,
     tab_close_presses: FxHashMap<PointerId, (ControlId, NodeId, u64)>,
     radials: FxHashMap<PointerId, ControlId>,
+    radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
+    menu_bar_presses: FxHashMap<(NodeId, PointerId), menus::MenuBarPress>,
     range_drags: FxHashMap<PointerId, ControlId>,
     ranges: FxHashSet<ControlId>,
     pooled_trees: FxHashSet<ControlId>,
@@ -642,6 +644,17 @@ impl BaseRuntime {
                 tabs.sync_parts(tree, root, mount, store, &control.parts, &control.keys);
             }
             match control.behavior {
+                Behavior::Menus(ref mut menu) => {
+                    menu.configure_context_anchor(
+                        tree,
+                        root,
+                        mount.active_prop(store, root, "anchor"),
+                    );
+                    menu.configure_select_args(
+                        std::iter::once(root).chain(control.parts.iter().map(|part| part.node)),
+                        |node| mount.active_prop(store, node, "arg"),
+                    );
+                }
                 Behavior::Range(_) => {
                     self.ranges.insert(id);
                     self.sync_range_parts(tree, id);
@@ -729,6 +742,9 @@ impl BaseRuntime {
         self.ranges.remove(&id);
         self.indicators.remove(&id);
         self.tabs_lifecycle.remove(&id);
+        if self.controls[id].spec.kind == crate::ControlKind::RadialMenu {
+            self.radials.retain(|_, owner| *owner != id);
+        }
         if matches!(self.controls[id].behavior, Behavior::Tabs(_)) {
             self.tab_close_presses
                 .retain(|_, &mut (owner, _, _)| owner != id);
@@ -850,6 +866,7 @@ impl BaseRuntime {
             return;
         }
         self.tick(tree, frame);
+        self.advance_menu_corridors(tree);
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
         active.sort_unstable();
         for id in active {
@@ -861,6 +878,7 @@ impl BaseRuntime {
                 Behavior::Range(_) => self.advance_range(tree, id, elapsed),
                 Behavior::Tabs(_) => self.advance_tabs(tree, id, elapsed),
                 Behavior::Disclosure(_) => self.advance_disclosure(tree, id, elapsed),
+                Behavior::Menus(_) => self.advance_menus(tree, store, id, elapsed),
                 Behavior::Choices(_) => self.advance_choices(tree, store, id, elapsed),
                 Behavior::Layers(_) => self.advance_layers(tree, store, id, elapsed),
                 Behavior::Feedback(_) => self.advance_feedback(tree, store, id, elapsed),

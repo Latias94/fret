@@ -21,6 +21,8 @@ layer "studio-components" {
         padding-start $space.xs
         padding-end $space.xs
     }
+    style ".studio-tool-strip.vertical" { width auto; height "100%"; flex-direction column; }
+    style ".studio-tool-list.vertical" { width "100%"; height 0; min-height 0; flex-direction column; }
     style ".studio-tool-button" {
         height $density.row
         flex-shrink 0
@@ -60,11 +62,14 @@ export template "ToolStrip" {
     param tools #null
     param active_key #null
     param on_activate "fret-ui-studio.tools.activate"
+    param orientation "horizontal"
 
-    box id=tool-strip part=toolbar class=studio-tool-strip aria-label="{label}" ...rest {
-        scroll_view id=tools part=tools class=studio-tool-list focusable=#false scroll-axis=horizontal {
+    toolbar id=tool-strip part=toolbar class=studio-tool-strip class:vertical="{orientation == 'vertical'}" \
+        orientation="{orientation}" aria-label="{label}" ...rest {
+        box part=item display=none pointer-filter=ignore-tree
+        scroll_view id=tools part=tools class=studio-tool-list class:vertical="{orientation == 'vertical'}" focusable=#false scroll-axis="{orientation}" {
             for id=tool-items item=tool in="{tools}" key=id {
-                button id=activate part=tool class=studio-tool-button aria-label="{tool.label}" \
+                button id=activate part=item class=studio-tool-button aria-label="{tool.label}" \
                     selected="{tool.id == active_key}" disabled="{tool.disabled == true}" on-click="{on_activate}" arg="{tool.id}" {
                     if "{tool.icon != null}" id=has-icon {
                         icon id=tool-icon path="{tool.icon}" width=14 height=14 stroke-width=1.8 flex-shrink=0 class=studio-tool-ink \

@@ -87,12 +87,17 @@ layer "studio-components" {
         wrap #false
     }
     style ".studio-context-icon" { color $text.secondary; }
-    style ".studio-context-check" { color $accent.primary; }
+    style ".studio-context-check" { color $accent.primary; opacity 0; pointer-filter ignore-tree; }
+    style ".studio-context-check:checked" { opacity 1; }
+    style ".studio-context-check.marked" { opacity 1; }
     style ".studio-context-ink:disabled" { color $text.disabled; }
 }
 
 template "StudioMenuCaption" {
     param item
+    param indicator #false
+    param marked #false
+    param submenu #false
 
     box id=caption class=studio-context-caption pointer-filter=ignore-tree {
         box width=16 flex-shrink=0 {
@@ -102,9 +107,13 @@ template "StudioMenuCaption" {
             }
         }
         text id=label part=caption class="studio-context-label studio-context-ink" value="{item.label}"
-        if "{item.checked == true}" id=is-checked {
-            icon id=checkmark part=indicator path=$icons::icon.check class="studio-context-check studio-context-ink" \
-                width=14 height=14 flex-shrink=0 stroke-width=2.57 stroke-linecap=round stroke-linejoin=round
+        if "{indicator}" id=has-indicator {
+            icon id=checkmark part=indicator path="{item.kind == 'radio' ? 'M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10' : $icons::icon.check}" \
+                class="studio-context-check studio-context-ink" class:marked="{marked}" width=14 height=14 flex-shrink=0 \
+                stroke-width=2.57 stroke-linecap=round stroke-linejoin=round
+        }
+        if "{submenu}" id=has-submenu {
+            icon "m9 6 6 6-6 6" id=submenu-chevron class=studio-context-icon width=14 height=14 stroke-width=1.5 mirror-rtl=#true
         }
         if "{item.shortcut != null && item.shortcut != ''}" id=has-shortcut {
             text id=shortcut part=shortcut class="studio-context-shortcut studio-context-ink" value="{item.shortcut}"
@@ -115,50 +124,84 @@ template "StudioMenuCaption" {
 template StudioMenuCheck {
     param item
     param on_select
-    state checked: bool = "{item.checked == true}"
     menu_item_checkbox id=check part=entry class=studio-context-option item-key="{item.id}" \
-        aria-label="{item.label}" disabled="{item.disabled == true}" bind:value="{checked}" on-click="{on_select}" arg="{item.id}" {
-        use "StudioMenuCaption" item="{item}"
+        aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" \
+        default-value="{item.checked == true}" on-click="{on_select}" arg="{item.id}" {
+        use "StudioMenuCaption" item="{item}" indicator=#true
+    }
+}
+
+template StudioMenuRadio {
+    param item
+    param on_select
+    menu_item_radio id=radio part=entry class=studio-context-option item-key="{item.id}" group="{item.group ?? ''}" \
+        aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" \
+        default-value="{item.checked == true}" on-click="{on_select}" arg="{item.id}" {
+        use "StudioMenuCaption" item="{item}" indicator=#true
+    }
+}
+
+template StudioMenuEntry {
+    param item
+    param on_select
+    if "{item.separator == true}" id=separator-item {
+        box id=separator part=separator class=studio-context-separator role=separator
+    }
+    else-if "{item.kind == 'radio'}" id=radio-item {
+        use StudioMenuRadio id=menu-radio item="{item}" on_select="{on_select}"
+    }
+    else-if "{item.kind == 'checkbox' || item.checked != null}" id=check-item {
+        use StudioMenuCheck id=menu-check item="{item}" on_select="{on_select}"
+    }
+    else {
+        box id=option part=item class=studio-context-option item-key="{item.id}" focusable=#true \
+            aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" on-select="{on_select}" arg="{item.id}" {
+            use "StudioMenuCaption" item="{item}"
+        }
+    }
+}
+
+export template Submenu {
+    param item
+    param on_select #null
+    menu id=submenu part=entry disabled="{item.disabled == true}" ...rest {
+        box id=submenu-trigger part=trigger class=studio-context-option aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" {
+            slot trigger { use StudioMenuCaption item="{item}" submenu=#true; }
+        }
+        box id=submenu-panel part=content class=studio-context-panel aria-label="{item.label}" {
+            slot items {
+                for id=commands item=child in="{item.items}" key=id {
+                    use StudioMenuEntry item="{child}" on_select="{on_select}"
+                }
+            }
+        }
     }
 }
 
 template "StudioMenuItems" {
     param items
     param on_select
-    param native_menu: bool = #false
 
     for id=commands item=item in="{items}" key=id {
-        if "{item.separator == true}" id=separator-item {
-            box id=separator part=separator class=studio-context-separator role=separator
-        }
-        else-if "{native_menu && item.checked != null}" id=check-item {
-            use StudioMenuCheck id=menu-check item="{item}" on_select="{on_select}"
-        }
-        else-if "{native_menu}" id=native-option {
-            box id=option part=item class=studio-context-option item-key="{item.id}" focusable=#true \
-                aria-label="{item.label}" disabled="{item.disabled == true}" on-select="{on_select}" arg="{item.id}" {
-                use "StudioMenuCaption" item="{item}"
-            }
+        if "{len(item.items) > 0}" id=submenu-item {
+            use Submenu id=submenu-entry item="{item}" on_select="{on_select}"
         }
         else {
-            button id=option part=option class=studio-context-option aria-label="{item.label}" \
-                role="{item.checked != null ? 'menuitemcheckbox' : 'menuitem'}" checked="{item.checked}" \
-                disabled="{item.disabled == true}" on-click="{on_select}" arg="{item.id}" {
-                use "StudioMenuCaption" item="{item}"
-            }
+            use StudioMenuEntry item="{item}" on_select="{on_select}"
         }
     }
 }
 
 export template "ContextMenu" {
     param label "Context menu"
-    param open #false
+    param open #null
     param point #null
     param anchor #null
     param items #null
     param on_open #null
     param on_select #null
     param on_dismiss #null
+    state context_open: bool = #false
 
     if "{has_slot('trigger')}" id=has-trigger {
         menu id=context-menu part=root ...rest {
@@ -166,21 +209,31 @@ export template "ContextMenu" {
                 slot trigger id=slot-trigger
             }
             box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
-                use "StudioMenuItems" items="{items}" on_select="{on_select}" native_menu=#true
+                slot items { use "StudioMenuItems" items="{items}" on_select="{on_select}"; }
+            }
+        }
+    }
+    else-if "{open != null || point != null || anchor != null || on_open != null}" id=host-managed {
+        context_menu id=context-menu part=root open="{open}" anchor="{anchor ?? (has_slot('target') ? '#context-target' : null)}" \
+            placement-point="{point}" on-context-menu="{has_slot('target') ? null : on_open}" ...rest {
+            if "{has_slot('target')}" id=has-target {
+                box id=context-target part=trigger on-context-menu="{on_open}" {
+                    slot target id=slot-target
+                }
+            }
+            box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
+                slot items { use "StudioMenuItems" items="{items}" on_select="{on_select}"; }
             }
         }
     }
     else {
-        box id=context-menu part=root ...rest {
-            if "{has_slot('target')}" id=has-target {
-                box id=context-target part=target on-context-menu="{on_open}" {
-                    slot target id=slot-target
-                }
+        context_menu id=context-menu part=root bind:open="{context_open}" ...rest {
+            box id=context-target part=trigger focusable=#true aria-label="{label}" {
+                on context-menu { set context_open "{true}"; }
+                slot target { text "{label}"; }
             }
-            box id=context-panel part=popup class=studio-context-panel role=menu aria-label="{label}" focus-scope=#true \
-                layer=menu bind:open="{open}" anchor="{has_slot('target') ? '#context-target' : anchor}" \
-                placement="{point != null ? 'point' : 'context-menu'}" placement-point="{point}" on-dismiss="{on_dismiss}" {
-                use "StudioMenuItems" items="{items}" on_select="{on_select}"
+            box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
+                slot items { use "StudioMenuItems" items="{items}" on_select="{on_select}"; }
             }
         }
     }

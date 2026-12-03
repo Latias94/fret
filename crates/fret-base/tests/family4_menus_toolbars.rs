@@ -1,0 +1,1196 @@
+use std::time::Duration;
+
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, EditKey, PortDelta, WriteOutcome};
+use fret_core::{
+    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
+    PointerId, PseudoState, SeatId, UiAction, UiTree,
+    behaviors::{FocusScope, Interaction, LayerKind, PlacementTarget},
+    layout::{LayoutPass, ViewportMetrics},
+    semantics::{HasPopup, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
+    text::TextLayoutCache,
+};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+const SOURCE: &str = r#"
+action select_leaf
+action open_changed
+action radio_changed
+template Main {
+    box id=surface width=760 height=510 flex-direction=column {
+        button "Before" id=before width=80 height=32
+        menu_bar id=bar height=32 {
+            menu id=first part=entry {
+                text "File" id=first_trigger part=trigger aria-label=File width=88 height=32
+                box id=first_panel part=content width=132 height=100 flex-direction=column {
+                    menu id=second part=entry {
+                        box id=second_trigger part=trigger aria-label=Recent width=132 height=32
+                        box id=second_panel part=content width=132 height=96 flex-direction=column {
+                            menu id=third part=entry {
+                                box id=third_trigger part=trigger aria-label=Projects width=132 height=32
+                                box id=third_panel part=content width=138 height=76 flex-direction=column {
+                                    scroll_view id=scroll width=138 height=76 scroll-axis=vertical focusable=#false {
+                                        box width=138 flex-direction=column flex-shrink=0 {
+                                            menu_item id=leaf part=entry aria-label="Open project" on-select=select_leaf height=28 flex-shrink=0
+                                            box id=plain part=entry aria-label="Open archive" height=28 flex-shrink=0
+                                            box height=240 flex-shrink=0
+                                        }
+                                    }
+                                }
+                            }
+                            box id=other part=item aria-label=Old height=32
+                        }
+                    }
+                    menu_item_checkbox id=check part=entry aria-label="Remember files" height=32
+                    box id=disabled part=item aria-label="Recent duplicates" disabled=#true height=32
+                }
+            }
+            menu id=edit part=entry {
+                text "Edit" id=edit_trigger part=trigger aria-label=Edit width=88 height=32
+                box id=edit_panel part=content width=120 height=60 flex-direction=column {
+                    menu_item_radio id=one part=entry group=mode aria-label=One value="{one}" height=28
+                    if "{show_two}" {
+                        menu_item_radio id=two part=entry group=mode aria-label=Two value="{two}" height=28
+                    }
+                }
+            }
+        }
+        button "After" id=after width=80 height=32
+        context_menu id=context width=240 height=50 {
+            box id=context_trigger part=trigger width=240 height=50 aria-label=Scene
+            box id=context_panel part=content width=110 height=32 {
+                box part=entry aria-label=Rename width=110 height=32
+            }
+        }
+        if "{dial_visible}" {
+            radial_menu id=dial width=200 height=150 {
+                box part=item id=east item-key=east aria-label=East width=36 height=26
+                box part=item id=south item-key=south aria-label=South width=36 height=26
+                box part=item id=west item-key=west aria-label=West width=36 height=26
+                box part=item id=north item-key=north aria-label=North width=36 height=26
+            }
+        }
+        toolbar id=toolbar orientation=vertical width=130 height=80 flex-direction=column {
+            button "Create" part=item id=create height=28
+            button "Delete" part=item id=delete height=28
+        }
+    }
+}
+"#;
+
+struct Ui {
+    tree: UiTree,
+    base: BaseRuntime,
+    store: DataStore,
+    mount: MountedBlueprint,
+    text: TextLayoutCache,
+    frame: u64,
+}
+
+impl Ui {
+    fn new(source: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut base = BaseRuntime::default();
+        let mut store = DataStore::new();
+        for (key, value) in [
+            ("one", true),
+            ("two", true),
+            ("show_two", true),
+            ("first_open", false),
+            ("second_open", false),
+            ("third_open", false),
+            ("dial_visible", true),
+        ] {
+            let path = store.path(key);
+            assert!(store.set(path, value.into()));
+        }
+        let mount = base
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        let mut ui = Self {
+            tree,
+            base,
+            store,
+            mount,
+            text: TextLayoutCache::new(),
+            frame: 0,
+        };
+        ui.pump(0);
+        ui
+    }
+
+    fn pump(&mut self, millis: u64) {
+        let elapsed = Duration::from_millis(millis);
+        self.frame += 1;
+        let _ = self.tree.tick_animations(elapsed.as_secs_f32());
+        let _ = self.tree.tick_caret(elapsed.as_secs_f32());
+        let _ = self.tree.advance_keymap_clock(elapsed);
+        self.base
+            .advance(&mut self.tree, &mut self.store, self.frame, elapsed);
+        self.base
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([760.0, 510.0])).with_text(&mut self.text, 1.0),
+        );
+        self.base.sync_layout(&mut self.tree);
+    }
+
+    fn root(&self) -> NodeId {
+        self.mount.root()
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.mount
+            .live_nodes()
+            .find(|&node| self.tree.key(node) == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn set(&mut self, key: &str, value: bool) {
+        let path = self.store.path(key);
+        let _ = self.store.set(path, value.into());
+    }
+
+    fn value(&self, control: &str) -> &UiValue {
+        self.base
+            .state(self.base.control(self.node(control)).unwrap())
+            .unwrap()
+            .accepted_value()
+    }
+
+    fn activate(&mut self, key: &str, seat: SeatId) -> Option<EditKey> {
+        let target = self.node(key);
+        let root = self.root();
+        self.base.handle(
+            &mut self.tree,
+            &mut self.store,
+            root,
+            ControlInput {
+                target,
+                seat,
+                source: ChangeSource::Gamepad,
+                event: ControlEvent::Activate,
+            },
+        )
+    }
+
+    fn dispatch(&mut self, event: InputEvent) {
+        let root = self.root();
+        self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            root,
+            event,
+            Default::default(),
+        );
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        self.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, Modifiers::default()),
+            repeat: false,
+        });
+    }
+
+    fn center(&self, key: &str) -> [f32; 2] {
+        let rect = self.tree.visual_bounds(self.node(key)).unwrap();
+        [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0]
+    }
+
+    fn hover(&mut self, key: &str) {
+        self.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: self.center(key),
+            delta: [0.0; 2],
+        });
+    }
+
+    fn open(&self, panel: &str) -> bool {
+        self.tree.layer_surface(self.node(panel)) == Some(self.root())
+            && !self
+                .tree
+                .pseudo_state(self.node(panel))
+                .contains(PseudoState::EXITING)
+    }
+
+    fn receipt(&mut self, menu: &str, open: bool) -> EditKey {
+        self.take_receipt(menu, open)
+            .unwrap_or_else(|| panic!("missing request {menu}={open}"))
+    }
+
+    fn take_receipt(&mut self, menu: &str, open: bool) -> Option<EditKey> {
+        let root = self.node(menu);
+        self.store
+            .drain_actions(&mut self.tree)
+            .iter()
+            .find_map(|action| match action {
+                UiAction::Trigger {
+                    source,
+                    payload: Some(UiValue::Bool(value)),
+                    ..
+                } if *source == root && *value == open => self.base.edit_key_for_action(action),
+                _ => None,
+            })
+    }
+
+    fn acknowledge(&mut self, key: EditKey, canonical: bool, revision: u64) -> bool {
+        let accepted = self.base.acknowledge_write(
+            &mut self.tree,
+            &mut self.store,
+            key,
+            WriteOutcome::Accepted {
+                canonical: canonical.into(),
+                revision,
+            },
+        );
+        self.pump(0);
+        accepted
+    }
+}
+
+#[test]
+fn mouse_hover_opens_three_levels_and_wheel_still_scrolls_the_deep_panel() {
+    let mut ui = Ui::new(SOURCE);
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    for (trigger, panel) in [
+        ("second_trigger", "second_panel"),
+        ("third_trigger", "third_panel"),
+    ] {
+        ui.hover(trigger);
+        ui.pump(100);
+        assert!(!ui.open(panel));
+        ui.pump(100);
+        assert!(ui.open(panel), "{panel}");
+    }
+    ui.hover("leaf");
+    for panel in ["first_panel", "second_panel"] {
+        assert!(ui.tree.layers().active_descendant_lock(ui.node(panel)));
+    }
+    let scroll = ui.node("scroll");
+    ui.dispatch(InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point: ui.center("leaf"),
+        delta: [0.0, 42.0],
+        modifiers: Modifiers::default(),
+    });
+    ui.pump(450);
+    assert_ne!(ui.tree.scroll_offset(scroll), [0.0; 2]);
+    assert!(ui.open("first_panel") && ui.open("second_panel") && ui.open("third_panel"));
+    ui.key(KeyCode::Escape);
+    assert!(ui.open("second_panel") && !ui.open("third_panel"));
+    assert_eq!(ui.tree.focused(), Some(ui.node("third_trigger")));
+}
+
+#[test]
+fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
+    let source = ["first", "second", "third"]
+        .iter()
+        .fold(SOURCE.to_owned(), |source, name| {
+            source.replace(
+                &format!("menu id={name} part=entry"),
+                &format!(
+                    "menu id={name} part=entry open=\"{{{name}_open}}\" on-open-change=open_changed"
+                ),
+            )
+        });
+    let mut ui = Ui::new(&source);
+    for name in ["first", "second", "third"] {
+        ui.activate(&format!("{name}_trigger"), SeatId::PRIMARY)
+            .unwrap();
+        let key = ui.receipt(name, true);
+        assert!(ui.acknowledge(key, true, 1));
+        ui.set(&format!("{name}_open"), true);
+        ui.pump(0);
+    }
+    ui.activate("leaf", SeatId::PRIMARY).unwrap();
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    assert_eq!(actions.iter().filter(|action| matches!(action, UiAction::Trigger { source, .. } if *source == ui.node("leaf"))).count(), 1);
+    let closing = actions
+        .iter()
+        .find_map(|action| ui.base.edit_key_for_action(action))
+        .unwrap();
+    assert!(ui.acknowledge(closing, false, 2));
+    ui.set("third_open", false);
+    ui.pump(0);
+    let rejected = ui.receipt("second", false);
+    assert!(ui.acknowledge(rejected, true, 2));
+    assert!(!ui.acknowledge(rejected, false, 3));
+    for (name, open) in [("first", true), ("second", true), ("third", false)] {
+        assert_eq!(ui.open(&format!("{name}_panel")), open);
+        let path = ui.store.path(&format!("{name}_open"));
+        assert_eq!(ui.store.get(path), Some(ui.value(name)));
+    }
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    for (name, revision) in [("second", 3), ("first", 2)] {
+        let key = ui.receipt(name, false);
+        assert!(ui.acknowledge(key, false, revision));
+    }
+    for name in ["first", "second", "third"] {
+        assert!(!ui.open(&format!("{name}_panel")));
+        assert_eq!(ui.value(name), &UiValue::Bool(false));
+    }
+}
+
+#[test]
+fn programmatic_parent_close_retires_children_and_invalidates_old_open_requests() {
+    for pending in [false, true] {
+        let mut source = SOURCE.replace(
+            "menu id=second part=entry",
+            "menu id=second part=entry open=\"{second_open}\"",
+        );
+        if pending {
+            source = source.replace(
+                "menu id=third part=entry",
+                "menu id=third part=entry open=\"{third_open}\" on-open-change=open_changed",
+            );
+        }
+        let mut ui = Ui::new(&source);
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        ui.set("second_open", true);
+        ui.pump(0);
+        ui.activate("third_trigger", SeatId::PRIMARY).unwrap();
+        let old_request = if pending {
+            Some(ui.receipt("third", true))
+        } else {
+            None
+        };
+        ui.pump(0);
+        assert_eq!(ui.open("third_panel"), !pending);
+        ui.set("second_open", false);
+        ui.pump(0);
+        assert!(!ui.open("third_panel"));
+        assert_eq!(ui.value("third"), &UiValue::Bool(false));
+        ui.set("second_open", true);
+        ui.pump(0);
+        assert!(ui.open("second_panel"));
+        if let Some(old_request) = old_request {
+            assert!(!ui.acknowledge(old_request, true, 10));
+        }
+        assert!(!ui.open("third_panel"));
+        assert_eq!(ui.value("third"), &UiValue::Bool(false));
+    }
+}
+
+#[test]
+fn sibling_hover_switches_a_locked_third_level() {
+    let mut ui = Ui::new(&SOURCE.replace(
+        "box id=other part=item aria-label=Old height=32",
+        r#"
+        menu id=sibling part=entry {
+            box id=sibling_trigger part=trigger aria-label=Archive width=132 height=32
+            box id=sibling_panel part=content width=132 height=32 {
+                menu_item part=entry aria-label=Browse width=132 height=32
+            }
+        }
+    "#,
+    ));
+    for name in ["first", "second", "third"] {
+        ui.activate(&format!("{name}_trigger"), SeatId::PRIMARY)
+            .unwrap();
+        ui.pump(0);
+    }
+    ui.hover("leaf");
+    assert!(
+        ui.tree
+            .layers()
+            .active_descendant_lock(ui.node("second_panel"))
+    );
+    assert_eq!(
+        ui.tree.hit_test(ui.root(), ui.center("sibling_trigger")),
+        Some(ui.node("sibling_trigger"))
+    );
+    ui.hover("sibling_trigger");
+    ui.pump(200);
+    assert!(!ui.open("third_panel"));
+    assert!(ui.open("sibling_panel"));
+}
+
+#[test]
+fn rejected_new_menubar_branch_does_not_restore_the_accepted_old_branch() {
+    let source = SOURCE
+        .replace(
+            "menu id=first part=entry",
+            "menu id=first part=entry open=\"{first_open}\" on-open-change=open_changed",
+        )
+        .replace(
+            "menu id=edit part=entry",
+            "menu id=edit part=entry open=\"{edit_open ?? false}\" on-open-change=open_changed",
+        );
+    let mut ui = Ui::new(&source);
+    ui.set("edit_open", false);
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    let open = ui.receipt("first", true);
+    assert!(ui.acknowledge(open, true, 1));
+    ui.set("first_open", true);
+    ui.pump(0);
+    ui.key(KeyCode::Arrow(NavDirection::Left));
+    let close = ui.receipt("first", false);
+    assert!(ui.acknowledge(close, false, 2));
+    ui.set("first_open", false);
+    let rejected = ui.receipt("edit", true);
+    assert!(ui.acknowledge(rejected, false, 1));
+    for (name, path) in [("first", "first_open"), ("edit", "edit_open")] {
+        let path = ui.store.path(path);
+        assert_eq!(ui.store.get(path), Some(ui.value(name)));
+        assert!(!ui.open(&format!("{name}_panel")));
+    }
+}
+
+#[test]
+fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
+    let source = SOURCE
+        .replace(
+            "text \"File\" id=first_trigger part=trigger aria-label=File width=88 height=32",
+            r#"
+        if "{replace_trigger ?? false}" {
+            button "New File" id=replacement part=trigger width=88 height=32
+        }
+        else {
+            text "File" id=first_trigger part=trigger aria-label=File width=88 height=32
+        }
+    "#,
+        )
+        .replace(
+            "menu id=edit part=entry {",
+            r#"
+            box aria-hidden=#true {
+                box id=hidden_item part=entry aria-label=Hidden width=80 height=32
+            }
+            box id=bare part=item aria-label=Search width=80 height=32
+            box id=bare_disabled part=entry aria-label=View disabled=#true width=80 height=32
+            menu id=edit part=entry {
+    "#,
+        );
+    let mut ui = Ui::new(&source);
+    ui.key(KeyCode::Tab);
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("first_trigger")));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(ui.node("bare")));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert_eq!(ui.tree.focused(), Some(ui.node("bare_disabled")));
+    ui.key(KeyCode::Character("s".into()));
+    assert_eq!(ui.tree.focused(), Some(ui.node("bare")));
+    ui.pump(900);
+    ui.key(KeyCode::Character("f".into()));
+    assert_eq!(ui.tree.focused(), Some(ui.node("first_trigger")));
+    let root = ui.root();
+    assert!(ui.tree.set_focus_in(root, ui.node("before")));
+    ui.set("replace_trigger", true);
+    ui.pump(0);
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("replacement")));
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("after")));
+}
+
+#[test]
+fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
+    let mut ui = Ui::new(&SOURCE.replace(
+        "menu id=third part=entry",
+        "menu id=third part=entry open=\"{third_open}\" on-open-change=open_changed",
+    ));
+    for name in ["first", "second"] {
+        ui.activate(&format!("{name}_trigger"), SeatId::PRIMARY)
+            .unwrap();
+        ui.pump(0);
+    }
+    ui.hover("third_trigger");
+    ui.pump(200);
+    let key = ui.receipt("third", true);
+    ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    let focus = ui.tree.focused();
+    assert!(!ui.acknowledge(key, true, 1));
+    assert_eq!(ui.tree.focused(), focus);
+    assert!(!ui.open("third_panel"));
+    assert_eq!(ui.value("third"), &UiValue::Bool(false));
+}
+
+#[test]
+fn delayed_menubar_open_cannot_capture_a_finished_press() {
+    let source = SOURCE.replace(
+        "menu id=first part=entry",
+        "menu id=first part=entry open=\"{first_open}\" on-open-change=open_changed",
+    );
+    for finish in [0, 1, 2] {
+        let mut ui = Ui::new(&source);
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let point = ui.center("first_trigger");
+        ui.dispatch(InputEvent::PointerDown { id, button, point });
+        let receipt = ui.receipt("first", true);
+        assert!(ui.tree.pointer_capture(id).is_some());
+        ui.dispatch(match finish {
+            0 => InputEvent::PointerUp { id, button, point },
+            1 => InputEvent::PointerLeave { id },
+            _ => InputEvent::PointerCancel { id },
+        });
+        assert!(ui.tree.pointer_capture(id).is_none());
+        assert!(ui.acknowledge(receipt, true, 1));
+        assert!(ui.open("first_panel"));
+        assert!(ui.tree.pointer_capture(id).is_none());
+        assert_eq!(ui.value("check"), &UiValue::Bool(false));
+    }
+}
+
+#[test]
+fn pointer_only_capture_loss_on_up_clears_radial_without_committing() {
+    let mut ui = Ui::new(SOURCE);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let root = ui.root();
+    let dial = ui.node("dial");
+    let east = ui.node("east");
+    let scope = ui.node("before");
+    let [x, y] = ui.center("dial");
+    let point = [x + 60.0, y];
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    assert_eq!(
+        ui.tree.pointer_capture(id).map(|capture| capture.target),
+        Some(dial)
+    );
+    assert!(ui.tree.pseudo_state(east).contains(PseudoState::SELECTED));
+    let up = InputEvent::PointerUp { id, button, point };
+    let snapshot = ui.base.capture_input(&ui.tree, &up);
+    ui.tree.set_focus_scope(
+        scope,
+        Some(FocusScope {
+            trap_pointer: true,
+            ..Default::default()
+        }),
+    );
+    assert!(ui.tree.set_focus_in(root, scope));
+    assert!(!ui.tree.can_interact_in(root, dial, Interaction::Pointer));
+    assert!(ui.tree.can_interact_in(root, east, Interaction::Activate));
+    let mut response = ui.tree.dispatch(root, up.clone(), Default::default());
+    ui.base.route_input(
+        &mut ui.tree,
+        &mut ui.store,
+        root,
+        &up,
+        snapshot,
+        &mut response,
+    );
+    assert!(ui.tree.pointer_capture(id).is_none());
+    assert!(!ui.tree.pseudo_state(east).contains(PseudoState::SELECTED));
+    assert_ne!(ui.value("dial").as_str(), Some("east"));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+}
+
+#[test]
+fn radial_cancel_uses_explicit_seat_and_window_blur_clears_the_surface() {
+    let mut ui = Ui::new(SOURCE);
+    let root = ui.root();
+    let dial = ui.base.control(ui.node("dial")).unwrap();
+    let east = ui.node("east");
+    let west = ui.node("west");
+    let alternate = SeatId(7);
+    assert_eq!(ui.tree.focused_for_seat(alternate), None);
+    for (seat, direction, sector) in [(SeatId::PRIMARY, 1.0, east), (alternate, -1.0, west)] {
+        assert_eq!(
+            ui.base
+                .aim_radial_menu(&mut ui.tree, root, seat, dial, [direction, 0.0], 0.1),
+            Some(sector)
+        );
+    }
+    ui.dispatch(InputEvent::Cancel {
+        seat: alternate,
+        device: fret_core::input::ActiveInputDevice::Gamepad,
+    });
+    assert!(ui.tree.pseudo_state(east).contains(PseudoState::SELECTED));
+    assert!(!ui.tree.pseudo_state(west).contains(PseudoState::SELECTED));
+    assert_eq!(
+        ui.base
+            .aim_radial_menu(&mut ui.tree, root, alternate, dial, [-1.0, 0.0], 0.1),
+        Some(west)
+    );
+    ui.dispatch(InputEvent::WindowFocus(false));
+    for sector in [east, west] {
+        assert!(!ui.tree.pseudo_state(sector).contains(PseudoState::SELECTED));
+    }
+}
+
+#[test]
+fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
+    let source = SOURCE.replace(
+        "group=mode aria-label",
+        "group=mode on-change=radio_changed aria-label",
+    );
+    for remove_winner in [false, true] {
+        let mut ui = Ui::new(&source);
+        ui.set("one", false);
+        ui.set("two", false);
+        ui.pump(0);
+        ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+        for (name, revision) in [("one", 10), ("two", 11)] {
+            ui.activate(name, SeatId::PRIMARY).unwrap();
+            let receipt = ui.receipt(name, true);
+            ui.base.take_delta();
+            assert!(ui.acknowledge(receipt, true, revision));
+        }
+        let one = ui.base.control(ui.node("one")).unwrap();
+        let two = ui.base.control(ui.node("two")).unwrap();
+        let changes: Vec<_> = ui
+            .base
+            .take_delta()
+            .ports
+            .into_iter()
+            .filter_map(|delta| match delta {
+                PortDelta::ValueChanged {
+                    control,
+                    current: UiValue::Bool(value),
+                    ..
+                } => Some((control, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [(one, false), (two, true)]);
+        if remove_winner {
+            ui.set("show_two", false);
+            ui.pump(0);
+        }
+        ui.set("one", true);
+        ui.pump(0);
+        assert_eq!(ui.value("one"), &UiValue::Bool(false));
+        if !remove_winner {
+            assert_eq!(ui.value("two"), &UiValue::Bool(true));
+        }
+        assert!(!ui.base.take_delta().ports.iter().any(|delta| matches!(delta,
+            PortDelta::ValueChanged { control, current: UiValue::Bool(true), .. } if *control == one)));
+    }
+}
+
+#[test]
+fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
+    let mut ui = Ui::new(&SOURCE.replace("id=surface width", "id=surface direction=rtl width"));
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    let second = ui.node("second_trigger");
+    let check = ui.node("check");
+    let second_semantics = ui.tree.semantic_node(second).unwrap();
+    assert_eq!(second_semantics.role, SemanticsRole::MenuItem);
+    assert_eq!(second_semantics.has_popup, Some(HasPopup::Menu));
+    ui.key(KeyCode::Arrow(NavDirection::Down));
+    assert_eq!(ui.tree.focused(), Some(check));
+    assert!(!ui.open("second_panel"));
+    ui.key(KeyCode::Character("r".into()));
+    assert_eq!(ui.tree.focused(), Some(second));
+    ui.key(KeyCode::Space);
+    assert!(!ui.open("second_panel"));
+    ui.dispatch(InputEvent::TextCommit("e".into()));
+    ui.key(KeyCode::Arrow(NavDirection::Left));
+    ui.pump(0);
+    assert!(ui.open("second_panel"));
+    ui.key(KeyCode::Arrow(NavDirection::Left));
+    ui.pump(0);
+    assert!(ui.open("third_panel"));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    assert!(!ui.open("third_panel") && ui.open("second_panel"));
+    ui.key(KeyCode::Tab);
+    assert!(!ui.open("second_panel") && !ui.open("first_panel"));
+    assert_eq!(ui.tree.focused(), Some(ui.node("after")));
+}
+
+#[test]
+fn bar_press_drag_and_context_relocation_never_activate_the_wrong_item() {
+    let mut ui = Ui::new(SOURCE);
+    let button = PointerButton::Primary;
+    let id = PointerId::Mouse;
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        button,
+        point: ui.center("first_trigger"),
+    });
+    ui.pump(0);
+    assert!(ui.open("first_panel"));
+    assert_eq!(
+        ui.tree.pointer_capture(id).map(|capture| capture.target),
+        Some(ui.node("first_panel"))
+    );
+    ui.hover("check");
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        button,
+        point: ui.center("check"),
+    });
+    assert_eq!(ui.value("check"), &UiValue::Bool(true));
+    ui.key(KeyCode::Escape);
+    let root = ui.root();
+    let target = ui.node("context_trigger");
+    let request =
+        SemanticActionRequest::new(&ui.tree, target, SemanticsActions::SHOW_CONTEXT_MENU, None);
+    assert!(
+        ui.base
+            .show_context_menu(&mut ui.tree, &mut ui.store, root, SeatId::PRIMARY, request)
+    );
+    ui.pump(0);
+    for offset in [-30.0, 32.0] {
+        let [x, y] = ui.center("context_trigger");
+        let point = [x + offset, y];
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            button: PointerButton::Secondary,
+            point,
+        });
+        ui.dispatch(InputEvent::PointerUp {
+            id,
+            button: PointerButton::Secondary,
+            point,
+        });
+        ui.pump(0);
+        let layer = ui
+            .tree
+            .surface_layers(root)
+            .find(|layer| layer.kind == LayerKind::Menu)
+            .unwrap();
+        assert_eq!(layer.placement_target, Some(PlacementTarget::Point(point)));
+    }
+}
+
+#[test]
+fn touch_context_hold_cancels_on_motion_or_multitouch_and_never_selects_on_release() {
+    let mut ui = Ui::new(SOURCE);
+    let point = ui.center("context_trigger");
+    let first = PointerId::Touch(1);
+    let second = PointerId::Touch(2);
+    let button = PointerButton::Primary;
+    for interruption in [
+        InputEvent::PointerMove {
+            id: first,
+            point: [point[0] + 40.0, point[1]],
+            delta: [40.0, 0.0],
+        },
+        InputEvent::PointerDown {
+            id: second,
+            point,
+            button,
+        },
+        InputEvent::PointerCancel { id: first },
+    ] {
+        ui.dispatch(InputEvent::PointerDown {
+            id: first,
+            point,
+            button,
+        });
+        ui.pump(280);
+        ui.dispatch(interruption);
+        ui.pump(250);
+        assert!(!ui.open("context_panel"));
+        for id in [first, second] {
+            ui.dispatch(InputEvent::PointerCancel { id });
+        }
+    }
+    ui.dispatch(InputEvent::PointerDown {
+        id: first,
+        point,
+        button,
+    });
+    ui.pump(499);
+    assert!(!ui.open("context_panel"));
+    ui.pump(1);
+    assert!(ui.open("context_panel"));
+    ui.dispatch(InputEvent::PointerUp {
+        id: first,
+        point,
+        button,
+    });
+    assert!(ui.open("context_panel"));
+}
+
+#[test]
+fn outside_mouse_gesture_requires_both_endpoints_to_be_outside_the_chain() {
+    let mut ui = Ui::new(SOURCE);
+    for trigger in ["first_trigger", "second_trigger", "third_trigger"] {
+        ui.activate(trigger, SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+    }
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let outside = [720.0, 480.0];
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        point: outside,
+        button,
+    });
+    assert!(ui.open("third_panel"));
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        point: ui.center("leaf"),
+        button,
+    });
+    assert!(ui.open("third_panel"));
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        point: outside,
+        button,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        point: outside,
+        button,
+    });
+    for panel in ["first_panel", "second_panel", "third_panel"] {
+        assert!(!ui.open(panel), "{panel}");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UiOp {
+    Aim(SeatId, bool),
+    Confirm(SeatId),
+    Explicit,
+    Cancel(SeatId),
+    ReloadRadialCapture,
+    RadioWrites,
+    RemoveWinner,
+}
+
+fn replay(ops: &[UiOp]) -> Result<(), &'static str> {
+    let mut ui = Ui::new(SOURCE);
+    let root = ui.root();
+    let mut expected = [None, None];
+    for &op in ops {
+        let dial = ui.base.control(ui.node("dial")).unwrap();
+        match op {
+            UiOp::Aim(seat, west) => {
+                let target = ui.base.aim_radial_menu(
+                    &mut ui.tree,
+                    root,
+                    seat,
+                    dial,
+                    [if west { -1.0 } else { 1.0 }, 0.0],
+                    0.25,
+                );
+                let key = if west { "west" } else { "east" };
+                if target != Some(ui.node(key)) {
+                    return Err("wrong aim target");
+                }
+                expected[seat.0 as usize] = Some(key);
+            }
+            UiOp::Confirm(seat) => {
+                let key = expected[seat.0 as usize].take();
+                if ui.activate("dial", seat).is_some() != key.is_some()
+                    || key.is_some_and(|key| ui.value("dial").as_str() != Some(key))
+                {
+                    return Err("radial confirmation crossed seats");
+                }
+            }
+            UiOp::Explicit => {
+                let target = ui.node("south");
+                let request =
+                    SemanticActionRequest::new(&ui.tree, target, SemanticsActions::ACTIVATE, None);
+                ui.base.dispatch_semantic(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    root,
+                    SeatId::PRIMARY,
+                    request,
+                );
+                if ui.value("dial").as_str() != Some("south") {
+                    return Err("explicit sector ignored");
+                }
+                expected[0] = None;
+            }
+            UiOp::Cancel(seat) => {
+                ui.base.clear_radial_aim(&mut ui.tree, dial, root, seat);
+                expected[seat.0 as usize] = None;
+            }
+            UiOp::ReloadRadialCapture => {
+                let before = ui.value("dial").clone();
+                let point = ui.center("dial");
+                let id = PointerId::Mouse;
+                let button = PointerButton::Primary;
+                ui.dispatch(InputEvent::PointerDown { id, point, button });
+                if ui.tree.pointer_capture(id).is_none() {
+                    return Err("radial did not capture");
+                }
+                ui.set("dial_visible", false);
+                ui.pump(0);
+                if ui.base.state(dial).is_some() || ui.tree.pointer_capture(id).is_some() {
+                    return Err("radial did not retire with its capture");
+                }
+                for event in [
+                    InputEvent::PointerMove {
+                        id,
+                        point,
+                        delta: [0.0; 2],
+                    },
+                    InputEvent::PointerUp { id, point, button },
+                    InputEvent::PointerLeave { id },
+                    InputEvent::PointerCancel { id },
+                ] {
+                    ui.dispatch(event);
+                }
+                ui.set("dial_visible", true);
+                ui.pump(0);
+                if ui.value("dial") != &UiValue::Null && ui.value("dial") != &before {
+                    return Err("retired capture committed to a remounted radial");
+                }
+                expected = [None, None];
+            }
+            UiOp::RadioWrites => {
+                ui.activate("edit_trigger", SeatId::PRIMARY);
+                ui.pump(0);
+                ui.set("show_two", true);
+                ui.set("one", false);
+                ui.set("two", false);
+                ui.pump(0);
+                ui.set("one", true);
+                ui.set("two", true);
+                ui.pump(0);
+                let sum = ["one", "two"]
+                    .iter()
+                    .filter(|key| ui.value(key).as_bool() == Some(true))
+                    .count();
+                if sum != 1 {
+                    return Err("radio did not normalize same-frame writes");
+                }
+                for key in ["one", "two"] {
+                    let node = ui.node(key);
+                    let checked = ui.value(key).as_bool() == Some(true);
+                    if checked
+                        != ui
+                            .tree
+                            .semantic_flags(node)
+                            .contains(SemanticsFlags::CHECKED)
+                        || checked != ui.tree.pseudo_state(node).contains(PseudoState::CHECKED)
+                    {
+                        return Err("radio projections diverged");
+                    }
+                }
+                ui.key(KeyCode::Escape);
+            }
+            UiOp::RemoveWinner => {
+                ui.activate("edit_trigger", SeatId::PRIMARY);
+                ui.pump(0);
+                ui.set("two", false);
+                ui.pump(0);
+                ui.set("show_two", true);
+                ui.set("two", true);
+                ui.pump(0);
+                if ui.value("two").as_bool() != Some(true) {
+                    return Err("external write did not choose the new radio winner");
+                }
+                ui.set("show_two", false);
+                ui.pump(0);
+                if ui.value("one").as_bool() != Some(false) {
+                    return Err("retired winner resurrected a stale member");
+                }
+                ui.key(KeyCode::Escape);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_radial_and_radio_sequences_shrink_on_invariant_failure() {
+    let alternate = SeatId(1);
+    let alphabet = [
+        UiOp::Aim(SeatId::PRIMARY, false),
+        UiOp::Aim(alternate, true),
+        UiOp::Confirm(alternate),
+        UiOp::Confirm(SeatId::PRIMARY),
+        UiOp::Explicit,
+        UiOp::Cancel(alternate),
+        UiOp::ReloadRadialCapture,
+        UiOp::RadioWrites,
+        UiOp::RemoveWinner,
+    ];
+    for seed in 0..24_u64 {
+        let mut random = seed;
+        let mut ops = alphabet.to_vec();
+        ops.extend((0..24).map(|_| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            alphabet[(random >> 32) as usize % alphabet.len()]
+        }));
+        if let Err(issue) = replay(&ops) {
+            let minimal = shrink_ops(ops, |candidate| replay(candidate) == Err(issue));
+            panic!("{issue}: {minimal:?}");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PanelOp {
+    Open,
+    Search,
+    Hover,
+    Wheel,
+    RtlOpen,
+    Tab,
+    AcceptClose,
+}
+
+fn replay_panels(ops: &[PanelOp]) -> Result<(), &'static str> {
+    let names = ["first", "second", "third"];
+    let triggers = ["first_trigger", "second_trigger", "third_trigger"];
+    let panels = ["first_panel", "second_panel", "third_panel"];
+    let source = names.iter().fold(
+        SOURCE.replace("id=surface width", "id=surface direction=rtl width"),
+        |source, name| {
+            source.replace(
+                &format!("menu id={name} part=entry"),
+                &format!(
+                    "menu id={name} part=entry open=\"{{{name}_open}}\" on-open-change=open_changed"
+                ),
+            )
+        },
+    );
+    let mut ui = Ui::new(&source);
+    let mut depth = 0;
+    let mut closing = None;
+    let mut revision = 0;
+    for &op in ops {
+        if let Some(next) = closing {
+            if matches!(op, PanelOp::AcceptClose) {
+                let key = ui
+                    .take_receipt(names[next], false)
+                    .ok_or("close lost its receipt")?;
+                revision += 1;
+                if !ui.acknowledge(key, false, revision) {
+                    return Err("close receipt was rejected");
+                }
+                if next == 0 {
+                    closing = None;
+                    depth = 0;
+                    if ui.tree.focused() != Some(ui.node("after")) {
+                        return Err("Tab did not leave the menu bar after close");
+                    }
+                } else {
+                    closing = Some(next - 1);
+                }
+            }
+        } else {
+            let opening = match op {
+                PanelOp::Open if depth == 0 => {
+                    ui.activate(triggers[depth], SeatId::PRIMARY);
+                    true
+                }
+                PanelOp::Hover if (1..3).contains(&depth) => {
+                    ui.dispatch(InputEvent::PointerMove {
+                        id: PointerId::Mouse,
+                        point: ui.center(triggers[depth]),
+                        delta: [18.0, 12.0],
+                    });
+                    ui.pump(180);
+                    true
+                }
+                PanelOp::RtlOpen if (1..3).contains(&depth) => {
+                    let _ = ui
+                        .tree
+                        .set_focus_in(ui.mount.root(), ui.node(triggers[depth]));
+                    ui.key(KeyCode::Arrow(NavDirection::Left));
+                    true
+                }
+                PanelOp::Search if depth == 1 => {
+                    ui.pump(1000);
+                    let _ = ui.tree.set_focus_in(ui.mount.root(), ui.node("check"));
+                    ui.dispatch(InputEvent::TextCommit("recent".into()));
+                    ui.key(KeyCode::Space);
+                    if ui.tree.focused() != Some(ui.node("second_trigger"))
+                        || ui.take_receipt("second", true).is_some()
+                    {
+                        return Err("typeahead ignored the submenu trigger or Space guard");
+                    }
+                    false
+                }
+                PanelOp::Wheel if depth == 3 => {
+                    ui.dispatch(InputEvent::Wheel {
+                        id: PointerId::Mouse,
+                        point: ui.center("scroll"),
+                        delta: [0.0, 24.0],
+                        modifiers: Modifiers::default(),
+                    });
+                    ui.pump(250);
+                    if ui.tree.scroll_offset(ui.node("scroll"))[1] <= 0.0 {
+                        return Err("wheel did not reach the deep scroll panel");
+                    }
+                    false
+                }
+                PanelOp::Tab if depth != 0 => {
+                    ui.key(KeyCode::Tab);
+                    closing = Some(depth - 1);
+                    false
+                }
+                _ => false,
+            };
+            if opening {
+                let key = ui
+                    .take_receipt(names[depth], true)
+                    .ok_or("menu did not request open")?;
+                revision += 1;
+                if !ui.acknowledge(key, true, revision) {
+                    return Err("open receipt was rejected");
+                }
+                depth += 1;
+            }
+        }
+        if panels
+            .iter()
+            .enumerate()
+            .any(|(index, panel)| ui.open(panel) != (index < depth))
+        {
+            return Err("live menu chain diverged before transaction completion");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_nested_menu_sequences_shrink_on_invariant_failure() {
+    use PanelOp::{AcceptClose, Hover, Open, RtlOpen, Search, Tab, Wheel};
+    let alphabet = [Open, Hover, Search, RtlOpen, Wheel, Tab, AcceptClose];
+    for seed in 0..12_u64 {
+        let mut random = seed;
+        let mut ops = vec![
+            Open,
+            Search,
+            Hover,
+            RtlOpen,
+            Wheel,
+            Tab,
+            AcceptClose,
+            AcceptClose,
+            AcceptClose,
+        ];
+        ops.extend((0..24).map(|_| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            alphabet[(random >> 32) as usize % alphabet.len()]
+        }));
+        if let Err(issue) = replay_panels(&ops) {
+            let minimal = shrink_ops(ops, |candidate| replay_panels(candidate) == Err(issue));
+            panic!("{issue}: {minimal:?}");
+        }
+    }
+}
+
+fn shrink_ops<T: Copy>(mut ops: Vec<T>, fails: impl Fn(&[T]) -> bool) -> Vec<T> {
+    let mut partitions = 2;
+    while !ops.is_empty() {
+        let chunk = ops.len().div_ceil(partitions);
+        if let Some(candidate) = (0..ops.len()).step_by(chunk).find_map(|start| {
+            let mut candidate = ops.clone();
+            candidate.drain(start..(start + chunk).min(ops.len()));
+            fails(&candidate).then_some(candidate)
+        }) {
+            ops = candidate;
+            partitions = partitions.saturating_sub(1).max(2);
+        } else if partitions >= ops.len() {
+            break;
+        } else {
+            partitions = (partitions * 2).min(ops.len());
+        }
+    }
+    ops
+}

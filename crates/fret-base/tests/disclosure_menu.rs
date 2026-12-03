@@ -880,6 +880,57 @@ fn radial_menu_respects_deadzone_and_commits_the_released_sector() {
 }
 
 #[test]
+fn radial_capture_cannot_outlive_a_reloaded_control() {
+    let mut ui = Harness::new();
+    let bounds = ui.tree.visual_bounds(ui.node("dial")).unwrap();
+    let center = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let east = [center[0] + 55.0, center[1]];
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    for next in [
+        InputEvent::PointerMove {
+            id,
+            point: east,
+            delta: [55.0, 0.0],
+        },
+        InputEvent::PointerUp {
+            id,
+            button,
+            point: east,
+        },
+        InputEvent::PointerLeave { id },
+        InputEvent::PointerCancel { id },
+    ] {
+        ui.dispatch(InputEvent::PointerDown {
+            id,
+            button,
+            point: center,
+        });
+        assert_eq!(ui.tree.pointer_capture(id).unwrap().target, ui.node("dial"));
+        let removed = SOURCE.replace("radial_menu id=dial", "box id=dial");
+        for source in [&removed, SOURCE] {
+            ui.runtime
+                .reload(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    &mut ui.mount,
+                    parse_blueprint(source).unwrap(),
+                )
+                .unwrap();
+            ui.flush();
+            ui.layout();
+            assert!(ui.tree.pointer_capture(id).is_none());
+            ui.dispatch(next.clone());
+        }
+        assert_eq!(ui.value("dial"), &UiValue::Null);
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    }
+}
+
+#[test]
 fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
     let mut ui = Harness::new();
     let root = ui.mount.root();

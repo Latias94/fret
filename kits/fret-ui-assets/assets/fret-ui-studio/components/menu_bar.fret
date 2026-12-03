@@ -30,9 +30,9 @@ export template "MenuBar" {
     param menus #null
     param on_select #null
 
-    box id=menu-bar part=menu-bar class=studio-menu-bar role=group aria-label="{label}" ...rest {
+    menu_bar id=menu-bar part=menu-bar class=studio-menu-bar aria-label="{label}" ...rest {
         for id=menus item=menu in="{menus}" key=id {
-            use "ContextMenu" id=top-menu label="{menu.label}" items="{menu.items}" on_select="{on_select}" menu-group="{group}" {
+            use "ContextMenu" id=top-menu part=entry label="{menu.label}" disabled="{menu.disabled == true}" items="{menu.items}" on_select="{on_select}" menu-group="{group}" {
                 slot trigger {
                     text id=menu-caption class=studio-menu-bar-label value="{menu.label}"
                 }

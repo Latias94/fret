@@ -55,7 +55,6 @@ pub struct Hud {
     cutin_time: Option<f32>,
     paused: bool,
     wheel: bool,
-    aim: Option<NodeId>,
     active_drag: Option<PointerId>,
     mouse: Option<[f32; 2]>,
 }
@@ -162,7 +161,6 @@ impl Hud {
             cutin_time: None,
             paused: false,
             wheel: false,
-            aim: None,
             active_drag: None,
             mouse: None,
         })
@@ -290,6 +288,7 @@ impl Hud {
 
     pub fn dispatch(&mut self, event: InputEvent) -> Result<InputResponse> {
         let root = self.root();
+        let seat = event.seat();
         let key = match &event {
             InputEvent::KeyDown {
                 stroke,
@@ -300,7 +299,8 @@ impl Hud {
         if key == Some(KeyCode::Space) && !self.wheel {
             let _ = self.tree.set_focus_in(root, self.ultimate);
         }
-        let confirm = matches!(key, Some(KeyCode::Enter | KeyCode::GamepadSouth));
+        let confirm = matches!(key, Some(KeyCode::Enter | KeyCode::GamepadSouth))
+            || matches!(event, InputEvent::Confirm { .. });
         let confirming_wheel = confirm && self.wheel;
         let right_stick = matches!(
             event,
@@ -375,12 +375,14 @@ impl Hud {
             ..Default::default()
         };
         let response = if confirming_wheel {
-            let source = if matches!(key, Some(KeyCode::GamepadSouth)) {
+            let source = if matches!(key, Some(KeyCode::GamepadSouth))
+                || matches!(event, InputEvent::Confirm { .. })
+            {
                 ChangeSource::Gamepad
             } else {
                 ChangeSource::Keyboard
             };
-            if let Some(target) = self.aim {
+            if let Some(target) = self.node("wheel") {
                 self.base.handle(
                     &mut self.tree,
                     &mut self.store,
@@ -388,7 +390,7 @@ impl Hud {
                     ControlInput {
                         source,
                         target,
-                        seat: SeatId::PRIMARY,
+                        seat,
                         event: ControlEvent::Activate,
                     },
                 );
@@ -419,15 +421,15 @@ impl Hud {
             _ => {}
         }
         if right_stick {
-            self.aim_right_stick()?;
+            self.aim_right_stick(seat)?;
         }
         self.drain_actions();
         Ok(response)
     }
 
-    fn aim_right_stick(&mut self) -> Result<()> {
+    fn aim_right_stick(&mut self, seat: SeatId) -> Result<()> {
         let vector = [GamepadAxis::RightStickX, GamepadAxis::RightStickY]
-            .map(|axis| self.tree.gamepad_axis(SeatId::PRIMARY, axis));
+            .map(|axis| self.tree.gamepad_axis(seat, axis));
         if !self.wheel && vector[0].hypot(vector[1]) > DEADZONE {
             let root = self.root();
             let _ = self.tree.dispatch(
@@ -441,10 +443,10 @@ impl Hud {
             self.set_wheel(true);
             self.flush()?;
         }
+        let surface = self.root();
         if let Some(id) = self.node("wheel").and_then(|node| self.base.control(node)) {
-            self.aim = self
-                .base
-                .aim_radial_menu(&mut self.tree, id, vector, DEADZONE);
+            self.base
+                .aim_radial_menu(&mut self.tree, surface, seat, id, vector, DEADZONE);
         }
         Ok(())
     }
@@ -533,7 +535,12 @@ impl Hud {
 
     fn set_wheel(&mut self, open: bool) {
         self.wheel = open;
-        self.aim = None;
+        if !open {
+            let surface = self.root();
+            if let Some(id) = self.node("wheel").and_then(|node| self.base.control(node)) {
+                self.base.clear_radial_aims(&mut self.tree, id, surface);
+            }
+        }
         let _ = self.store.set(self.paths.wheel, UiValue::Bool(open));
     }
 
