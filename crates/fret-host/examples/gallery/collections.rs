@@ -165,6 +165,12 @@ impl GalleryCollections {
         if self.layout_pending {
             input.layout(tree, runtime.frame.text);
             self.layout_pending = false;
+            if let Some(table) = self.tables.get_mut(table_id) {
+                table.settle_focus(tree);
+            }
+            if let Some(grid) = self.grids.get_mut(grid_id) {
+                grid.settle_focus(tree);
+            }
         }
         let geometry = viewport(tree);
         if !self.dirty
@@ -172,6 +178,12 @@ impl GalleryCollections {
             && self.palette == Some(palette)
             && self.rtl == rtl
         {
+            if let Some(table) = self.tables.get_mut(table_id) {
+                table.settle_focus(tree);
+            }
+            if let Some(grid) = self.grids.get_mut(grid_id) {
+                grid.settle_focus(tree);
+            }
             return Ok(());
         }
         if geometry
@@ -330,6 +342,13 @@ impl GalleryCollections {
                 )?;
                 let _ = node.apply_property("radius", &8.into());
             }
+        }
+        input.layout(tree, runtime.frame.text);
+        if let Some(table) = self.tables.get_mut(table_id) {
+            table.settle_focus(tree);
+        }
+        if let Some(grid) = self.grids.get_mut(grid_id) {
+            grid.settle_focus(tree);
         }
         self.geometry = Some(geometry);
         self.palette = Some(palette);

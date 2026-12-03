@@ -341,6 +341,16 @@ impl BaseRuntime {
                         {
                             self.sync_port(tree, store, mount, id, false);
                             self.project(tree, id);
+                        } else if matches!(control.behavior, Behavior::Collection(_))
+                            && mount
+                                .active_prop(store, node, "open")
+                                .and_then(|value| value.as_bool())
+                                == Some(false)
+                            && control
+                                .part(registry::CONTENT)
+                                .is_some_and(|content| tree.layers().contains(content))
+                        {
+                            self.begin_controlled_collection_exit(tree, id);
                         }
                     }
                 }) {

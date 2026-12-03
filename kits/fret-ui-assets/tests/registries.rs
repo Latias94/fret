@@ -2742,7 +2742,12 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
         .unwrap();
     assert_eq!(plan.tiles.len(), 6);
     let cell = grid.node(&GridSlot::Item("preview".into())).unwrap();
-    assert_eq!(tester.tree.parent(cell), Some(viewport));
+    let row = tester.tree.parent(cell).unwrap();
+    assert_eq!(
+        tester.tree.semantic_node(row).map(|node| node.role),
+        Some(fret_core::semantics::SemanticsRole::Row)
+    );
+    assert_eq!(tester.tree.parent(row), Some(viewport));
 }
 
 #[test]

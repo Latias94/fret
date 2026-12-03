@@ -590,6 +590,10 @@ impl VirtualTree {
             self.scroll_to(ui, index as f32 * ROW_HEIGHT);
         } else {
             self.refresh(ui);
+            if offscreen {
+                ui.layout();
+                self.refresh(ui);
+            }
             assert_eq!(
                 self.view(ui).pending_focus_key(SeatId::PRIMARY),
                 None,

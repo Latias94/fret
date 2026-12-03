@@ -588,6 +588,7 @@ fn large_inventory_reuses_the_virtual_tree_and_bounds_quick_picks() {
     ui.key(KeyCode::End);
     assert!(ui.view().row_node("90").is_some());
     assert_eq!(ui.view().resident_slots(), 5);
+    ui.layout();
     ui.key(KeyCode::Enter);
     assert_eq!(ui.action().1.assignment, AssetAssignment::Set(AssetId(90)));
 }

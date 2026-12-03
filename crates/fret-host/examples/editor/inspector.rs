@@ -378,6 +378,8 @@ impl WorkbenchInspector {
     }
 
     fn import_targets(&mut self, ui: &mut HostedSurface, document: &Document) -> Result<()> {
+        self.controller
+            .set_field_driven(super::model::DRAW_DIAMETER, true);
         self.controller.refresh(&document.targets);
         self.controller
             .sync_command_context(&mut ui.tree, self.parts.root(), &document.targets);

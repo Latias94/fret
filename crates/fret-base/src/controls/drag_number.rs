@@ -264,6 +264,12 @@ pub(crate) fn scalar(value: &UiValue) -> Option<f64> {
 }
 
 impl DragNumber {
+    pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+        let pressed = self.pressed;
+        *self = Self::from_props(prop);
+        self.pressed = pressed;
+    }
+
     pub fn from_props(prop: impl Fn(&str) -> UiValue) -> Self {
         let min = scalar(&prop("min")).unwrap_or(-f64::MAX);
         let max = scalar(&prop("max")).unwrap_or(f64::MAX).max(min);

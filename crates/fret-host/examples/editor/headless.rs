@@ -1276,21 +1276,40 @@ mod tests {
             };
             assert!(
                 scene
-                    .tree
-                    .dispatch(scene.root, submit, Default::default())
+                    .controls
+                    .dispatch(
+                        &mut scene.tree,
+                        &mut scene.store,
+                        scene.root,
+                        submit,
+                        Default::default()
+                    )
                     .consumed
             );
             scene
                 .store
                 .resolve_authored_events(&mut scene.tree, |_, _, _| false);
             let submitted: Vec<_> = scene.tree.drain_actions().collect();
+            let select_id = scene
+                .store
+                .action_interner_mut()
+                .intern("editor.palette_select");
             let submit_id = scene
                 .store
                 .action_interner_mut()
                 .intern("editor.palette_submit");
-            let [submission] = submitted.iter().filter(|event| {
-                matches!(event, UiAction::Trigger { action, .. } if *action == submit_id)
-            }).collect::<Vec<_>>().try_into().unwrap();
+            let [submission] = submitted
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        UiAction::Trigger { action, .. }
+                            if *action == select_id || *action == submit_id
+                    )
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
             assert!(super::super::palette::handle(&mut scene, submission));
             let [invocation] = scene.tree.drain_actions().filter(|event| {
                 matches!(event, UiAction::Trigger { action: emitted, .. } if *emitted == action)

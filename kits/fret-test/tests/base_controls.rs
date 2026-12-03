@@ -119,18 +119,20 @@ fn base_press_guard_preserves_ime_composition() {
 }
 
 #[test]
-fn drag_number_reports_pointer_lock_on_press_and_unlock_on_release() {
+fn drag_number_reports_pointer_lock_after_slop_and_unlock_on_release() {
     let mut ui = mount();
     let point = center(&ui, "handle");
+    let dragged = [point[0] + 8.0, point[1]];
     let mouse = PointerId::Mouse;
     let primary = PointerButton::Primary;
-    for (phase, lock) in [
-        (PointerPhase::Down(primary), Some(true)),
-        (PointerPhase::Move([0.0, 0.0]), None),
-        (PointerPhase::Up(primary), Some(false)),
-        (PointerPhase::Move([0.0, 0.0]), None),
+    for (phase, at, lock) in [
+        (PointerPhase::Down(primary), point, None),
+        (PointerPhase::Move([8.0, 0.0]), dragged, Some(true)),
+        (PointerPhase::Move([0.0, 0.0]), dragged, None),
+        (PointerPhase::Up(primary), dragged, Some(false)),
+        (PointerPhase::Move([0.0, 0.0]), dragged, None),
     ] {
-        assert_eq!(ui.dispatch_raw(phase.at(mouse, point)).pointer_lock, lock);
+        assert_eq!(ui.dispatch_raw(phase.at(mouse, at)).pointer_lock, lock);
     }
 }
 

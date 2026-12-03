@@ -603,6 +603,9 @@ impl BaseRuntime {
             response.consumed |= self.dismiss_attempt(tree, store, attempt);
         }
         self.settle_logical_focus(tree);
+        if let Some(lock) = tree.take_pointer_lock_request() {
+            response.pointer_lock = Some(lock);
+        }
     }
 
     /// Whether a layer dismissal must be routed through its Base value port.

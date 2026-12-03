@@ -1561,6 +1561,16 @@ impl BaseRuntime {
         collection.index_rows();
     }
 
+    pub(super) fn begin_controlled_collection_exit(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &mut self.controls[id];
+        let Behavior::Collection(collection) = &mut control.behavior else {
+            return;
+        };
+        collection.authored_open = Some(false);
+        collection.observed_open = Some(false);
+        collection.close(tree, &mut self.owners);
+    }
+
     pub(super) fn sync_collection(&mut self, tree: &mut UiTree, id: ControlId) {
         if self.collection(id).is_some_and(|collection| {
             collection.open.presented

@@ -1049,7 +1049,7 @@ fn datatable_publishes_the_virtual_row_count_on_the_table_with_the_fixed_header(
     let node = only(&tester, &table);
     assert_eq!(
         tester.tree.semantic_node(node).unwrap().size_of_set,
-        Some(3)
+        Some(4)
     );
     assert_eq!(
         Finder::Role(SemanticsRole::Row)

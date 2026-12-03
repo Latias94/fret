@@ -83,7 +83,7 @@ impl Behavior {
         match self {
             Self::Toggle => {}
             Self::Tabs(tabs) => tabs.configure(prop),
-            Self::DragNumber(number) => *number = drag_number::DragNumber::from_props(prop),
+            Self::DragNumber(number) => number.configure(prop),
             Self::Choices(choices) => choices.configure(prop),
             Self::Form(form) => form.configure(prop),
             Self::Range(range) => range.configure(prop),

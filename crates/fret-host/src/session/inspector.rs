@@ -400,7 +400,9 @@ mod tests {
         assert_eq!(ui.tree.hit_test(root, point), Some(handle));
         let pointer = PointerId::Mouse;
         let press = PointerPhase::Down(PointerButton::Primary).at(pointer, point);
-        let mut response = surface_input(&mut ui, &press, |_| None);
+        let _ = surface_input(&mut ui, &press, |_| None);
+        let drag = PointerPhase::Move([8.0, 0.0]).at(pointer, [point[0] + 8.0, point[1]]);
+        let mut response = surface_input(&mut ui, &drag, |_| None);
         let capture = ui.tree.pointer_capture(pointer).expect("scrubber capture");
         assert_eq!(capture.target, handle);
         let mut clipboard = ClipboardService::default();
@@ -410,7 +412,7 @@ mod tests {
             &mut clipboard,
             ids,
             &mut ui,
-            Some(&press),
+            Some(&drag),
             &mut response,
             &mut text,
         );
@@ -421,10 +423,17 @@ mod tests {
                 source,
                 ..
             },
+            UiAction::SetPath {
+                phase: EditPhase::Live,
+                tx: live_tx,
+                source: live_source,
+                ..
+            },
         ] = app.actions.as_slice()
         else {
-            panic!("expected one Base edit, got {:?}", app.actions);
+            panic!("expected Begin + Live Base edits, got {:?}", app.actions);
         };
+        assert_eq!((*live_tx, *live_source), (*tx, *source));
         let tx = *tx;
         assert_eq!(*source, number);
         app.actions.clear();
