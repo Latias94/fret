@@ -5,6 +5,7 @@ use fret_fuzz::{MAX_INPUT_BYTES, asset_uri, blueprint, expression, patch_batch, 
 fn blueprint_corpus() {
     let panel = include_bytes!("../corpus/parse_blueprint/panel.fret");
     let parsed = blueprint(panel).unwrap().unwrap();
+    assert!(parsed.native);
     assert_eq!(parsed.declarations("template").count(), 1);
 
     let truncated = include_bytes!("../corpus/parse_blueprint/truncated.fret");

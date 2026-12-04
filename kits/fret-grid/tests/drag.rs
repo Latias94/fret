@@ -586,14 +586,30 @@ fn empty_responsive_target_accepts_a_detached_drag_on_its_root() {
 fn sibling_mounted_grids_transfer_items_in_one_tree() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"
-        template Transfer {
-            box width=160 height=60 flex-direction=row {
-                data_grid id=origin tile-width=40 tile-height=20 width=80 height=60 clip-children=#true
-                data_grid id=destination tile-width=40 tile-height=20 width=80 height=60 clip-children=#true
-            }
+    let source = r#"@fret(1)
+
+template Transfer {
+    box {
+        width: 160px
+        height: 60px
+        flex-direction: "row"
+        data_grid &origin {
+            tile-width: 40
+            tile-height: 20
+            width: 80px
+            height: 60px
+            clip-children: true
         }
-    "#;
+        data_grid &destination {
+            tile-width: 40
+            tile-height: 20
+            width: 80px
+            height: 60px
+            clip-children: true
+        }
+    }
+}
+"#;
     let mounted = parse_blueprint(source)
         .unwrap()
         .compile(&[DATA_GRID_TAG])

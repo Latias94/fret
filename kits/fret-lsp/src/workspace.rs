@@ -7,11 +7,15 @@ use std::{
 
 use fret_data::{
     asset::{AssetProvider, AssetUri},
-    patch::CustomTagSpec,
+    schema::DescriptorCatalog,
 };
 use fret_tooling::{
-    ByteSpan, Diagnostic as Issue, ProjectSchema, Severity, Source, apply_fixes,
-    semantic::Location as SymbolLocation, standard_tags,
+    ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit, apply_fixes,
+    native::{
+        plan_native_rename_with_catalog,
+        semantic::{NativeRenameDocument, NativeRenameError},
+        standard_descriptor_catalog,
+    },
 };
 use serde_json::json;
 use tower_lsp_server::{
@@ -27,6 +31,7 @@ use tower_lsp_server::{
 
 use crate::{
     files::{BuiltinSources, canonical_path, is_source, lock_path, raw_file_path},
+    index::Location as SymbolLocation,
     positions::{apply_changes, document_edit, offset, range, span},
     project::{Overlays, Project, locate_file},
 };
@@ -48,8 +53,7 @@ pub(crate) struct Workspace {
     open: BTreeMap<Uri, OpenDocument>,
     published: BTreeMap<Uri, Report>,
     builtin_sources: Arc<BuiltinSources>,
-    pub(crate) tags: Vec<CustomTagSpec>,
-    pub(crate) schema: ProjectSchema,
+    pub(crate) catalog: DescriptorCatalog,
     generation: u64,
     capabilities: EditCapabilities,
 }
@@ -76,16 +80,13 @@ pub(crate) struct Publication {
 
 impl Workspace {
     pub(crate) fn new() -> Self {
-        let tags = standard_tags();
-        let schema = ProjectSchema::new(&tags);
         Self {
             folders: BTreeMap::new(),
             projects: BTreeMap::new(),
             open: BTreeMap::new(),
             published: BTreeMap::new(),
             builtin_sources: Arc::default(),
-            tags,
-            schema,
+            catalog: standard_descriptor_catalog(),
             generation: 0,
             capabilities: EditCapabilities::default(),
         }
@@ -244,7 +245,7 @@ impl Workspace {
                     continue;
                 }
                 let (issues, dependencies) =
-                    project.inspect(&uri, &open.source, &overlays, &self.tags);
+                    project.inspect(&uri, &open.source, &overlays, &self.catalog);
                 let mut diagnostics = Vec::new();
                 let mut fixes = Vec::new();
                 self.generation += 1;
@@ -353,7 +354,7 @@ impl Workspace {
                     .projects
                     .get_mut(&root)
                     .expect("active document project");
-                let (issues, _) = project.inspect(&entry, &source, &overlays, &self.tags);
+                let (issues, _) = project.inspect(&entry, &source, &overlays, &self.catalog);
                 issues
                     .into_iter()
                     .filter_map(|issue| {
@@ -422,20 +423,23 @@ impl Workspace {
 
     pub(crate) fn prepare(&self, params: &TextDocumentPositionParams) -> Option<Range> {
         let (project, uri, source, byte) = self.at(params)?;
-        let prepared = project.index.prepare_rename(&uri, byte)?;
+        if let Some((target, span)) = project.index.import_at(&uri, byte) {
+            self.validate_file_rename(project, target).ok()?;
+            for (importer, _) in project.index.import_sites(target) {
+                let (path, _, source) = writable(project, importer).ok()?;
+                self.validated_version(project, importer, &path, source)
+                    .ok()?;
+            }
+            return range(source, span);
+        }
+        let (name, prepared) = project.index.site(&uri, byte)?;
+        self.rename_plan(project, &uri, byte, name).ok()?;
         let refs = project.index.references(&uri, byte, true);
         let targets: BTreeSet<_> = refs.iter().map(|location| &location.uri).collect();
         for target in targets {
             let (path, _, snapshot) = writable(project, target).ok()?;
             self.validated_version(project, target, &path, snapshot)
                 .ok()?;
-        }
-        if !self.capabilities.rename_files
-            && refs
-                .iter()
-                .any(|location| location.span == ByteSpan::default())
-        {
-            return None;
         }
         range(source, prepared)
     }
@@ -455,58 +459,28 @@ impl Workspace {
         let (project, uri, _, byte) = self
             .at(params)
             .ok_or_else(|| Error::invalid_params("invalid document or position"))?;
-        let plan = project
-            .index
-            .rename(&uri, byte, name)
-            .map_err(|error| Error::invalid_params(error.to_string()))?;
+        if let Some((target, _)) = project.index.import_at(&uri, byte) {
+            return self.rename_file(project, target, name);
+        }
+        let plan = self.rename_plan(project, &uri, byte, name)?;
         let mut edits = Vec::new();
-        for (target, edits_for_file) in plan.edits {
+        for document in plan {
+            let target = project
+                .files
+                .package_roots()
+                .resolve(&document.document)
+                .map_err(|_| Error::content_modified())?;
             let (path, target_uri, source) = writable(project, &target)?;
+            if source.version() != document.revision {
+                return Err(Error::content_modified());
+            }
             let version = self.validated_version(project, &target, &path, source)?;
             edits.push(
-                document_edit(source, target_uri, version, &edits_for_file)
+                document_edit(source, target_uri, version, &document.edits)
                     .ok_or_else(Error::content_modified)?,
             );
         }
-        let changes = if let Some((from, to)) = plan.moved_file {
-            if !self.capabilities.rename_files {
-                return Err(Error::invalid_params(
-                    "this client does not support file renames",
-                ));
-            }
-            let (path, _, source) = writable(project, &from)?;
-            self.validated_version(project, &from, &path, source)?;
-            let destination = project
-                .files
-                .disk_path(&to)
-                .ok_or_else(|| Error::invalid_params("invalid rename destination"))?;
-            if !path.is_file()
-                || project.files.disk_path(&from).as_ref() != Some(&path)
-                || destination.symlink_metadata().is_ok()
-                || self.open.values().any(|open| open.path == destination)
-                || from.package_id().is_some()
-            {
-                return Err(Error::invalid_params(
-                    "cannot move this source to the requested filename",
-                ));
-            }
-            let old_uri = Uri::from_file_path(path).ok_or_else(Error::content_modified)?;
-            let new_uri = Uri::from_file_path(destination)
-                .ok_or_else(|| Error::invalid_params("invalid rename destination"))?;
-            let mut operations: Vec<_> = edits
-                .into_iter()
-                .map(DocumentChangeOperation::Edit)
-                .collect();
-            operations.push(DocumentChangeOperation::Op(ResourceOp::Rename(
-                RenameFile {
-                    old_uri,
-                    new_uri,
-                    options: None,
-                    annotation_id: None,
-                },
-            )));
-            DocumentChanges::Operations(operations)
-        } else if self.capabilities.document_changes {
+        let changes = if self.capabilities.document_changes {
             DocumentChanges::Edits(edits)
         } else {
             let mut changes = HashMap::<_, Vec<_>>::new();
@@ -526,6 +500,141 @@ impl Workspace {
         Ok(WorkspaceEdit {
             document_changes: Some(changes),
             ..WorkspaceEdit::default()
+        })
+    }
+
+    fn validate_file_rename(&self, project: &Project, target: &AssetUri) -> Result<PathBuf> {
+        if !self.capabilities.rename_files || target.package_id().is_some() {
+            return Err(Error::invalid_params(
+                "file rename is unavailable for this source",
+            ));
+        }
+        let (path, _, source) = writable(project, target)?;
+        self.validated_version(project, target, &path, source)?;
+        if !path.is_file() || project.files.disk_path(target).as_ref() != Some(&path) {
+            return Err(Error::invalid_params(
+                "rename requires a regular workspace file",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn rename_file(
+        &self,
+        project: &Project,
+        target: &AssetUri,
+        name: &str,
+    ) -> Result<WorkspaceEdit> {
+        let path = self.validate_file_rename(project, target)?;
+        if name.contains(['/', '\\']) || !is_source(Path::new(name)) || AssetUri::new(name).is_err()
+        {
+            return Err(Error::invalid_params("expected a portable .fret filename"));
+        }
+        let destination = path.with_file_name(name);
+        if destination.symlink_metadata().is_ok()
+            || self.open.values().any(|open| open.path == destination)
+        {
+            return Err(Error::invalid_params("rename destination already exists"));
+        }
+        let edits = project.index.import_sites(target).try_fold(
+            BTreeMap::<_, Vec<_>>::new(),
+            |mut edits, (uri, span)| {
+                let source = project
+                    .index
+                    .source(uri)
+                    .ok_or_else(Error::content_modified)?;
+                let index = project
+                    .index
+                    .native(uri)
+                    .ok_or_else(Error::content_modified)?;
+                let import = index
+                    .imports()
+                    .iter()
+                    .find(|import| import.span.bytes == span)
+                    .ok_or_else(Error::content_modified)?;
+                let prefix = import
+                    .path
+                    .rsplit_once('/')
+                    .map_or(String::new(), |(dir, _)| format!("{dir}/"));
+                let authored = &source.text()[span.start..span.end];
+                let delimiter = authored.find('"').ok_or_else(Error::content_modified)?;
+                let end = authored
+                    .rfind('"')
+                    .filter(|end| *end > delimiter)
+                    .ok_or_else(Error::content_modified)?;
+                let replacement = format!("{prefix}{name}");
+                let replacement = if authored.starts_with('r') {
+                    if replacement.contains(&authored[end..]) {
+                        return Err(Error::invalid_params(
+                            "filename conflicts with raw string delimiter",
+                        ));
+                    }
+                    replacement
+                } else {
+                    serde_json::to_string(&replacement)
+                        .map_err(|_| Error::internal_error())?
+                        .trim_matches('"')
+                        .to_owned()
+                };
+                edits.entry(uri).or_default().push(TextEdit {
+                    start: span.start + delimiter + 1,
+                    end: span.start + end,
+                    replacement,
+                });
+                Ok(edits)
+            },
+        )?;
+        let mut operations = Vec::new();
+        for (target, edits) in edits {
+            let (path, uri, source) = writable(project, target)?;
+            let version = self.validated_version(project, target, &path, source)?;
+            operations.push(DocumentChangeOperation::Edit(
+                document_edit(source, uri, version, &edits).ok_or_else(Error::content_modified)?,
+            ));
+        }
+        operations.push(DocumentChangeOperation::Op(ResourceOp::Rename(
+            RenameFile {
+                old_uri: Uri::from_file_path(path).ok_or_else(Error::content_modified)?,
+                new_uri: Uri::from_file_path(destination).ok_or_else(Error::content_modified)?,
+                options: None,
+                annotation_id: None,
+            },
+        )));
+        Ok(WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Operations(operations)),
+            ..WorkspaceEdit::default()
+        })
+    }
+
+    fn rename_plan(
+        &self,
+        project: &Project,
+        uri: &AssetUri,
+        byte: usize,
+        name: &str,
+    ) -> Result<Vec<NativeRenameDocument>> {
+        let index = project
+            .index
+            .native(uri)
+            .ok_or_else(Error::content_modified)?;
+        let position = index.position(byte).ok_or_else(Error::content_modified)?;
+        let (scopes, projections): (Vec<_>, Vec<_>) = project
+            .index
+            .projections()
+            .map(|(uri, projection)| (project.index.scope(uri, &self.catalog), projection))
+            .unzip();
+        plan_native_rename_with_catalog(
+            &projections,
+            &self.catalog,
+            &scopes,
+            index.uri(),
+            index.revision(),
+            position,
+            name,
+        )
+        .map_err(|error| match error {
+            NativeRenameError::Stale(_) => Error::content_modified(),
+            _ => Error::invalid_params(error.to_string()),
         })
     }
 

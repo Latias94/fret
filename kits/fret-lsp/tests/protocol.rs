@@ -4,11 +4,7 @@ mod support;
 
 use fret_tooling::registry_lock::FRET_LOCK_FILE;
 use serde_json::{Value, json};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::fs;
 use support::{Session, at, position, uri};
 
 #[tokio::test]
@@ -18,9 +14,9 @@ async fn unsaved_import_revalidates_every_open_dependent() {
     let part = root.join("part.fret");
     let middle = root.join("middle.fret");
     let entry = root.join("entry.fret");
-    let exported = "export template Card { box; }\n";
-    let middle_text = "import \"part.fret\" as=ui\nexport template Panel { use ui::Card; }\n";
-    let entry_text = "import \"middle.fret\" as=kit\ntemplate Main { use kit::Panel; }\n";
+    let exported = "@fret(1)\nexport template Card { box; }\n";
+    let middle_text = "@fret(1)\nimport \"part.fret\" as ui\nexport template Panel { ui::Card; }\n";
+    let entry_text = "@fret(1)\nimport \"middle.fret\" as kit\ntemplate Main { kit::Panel; }\n";
     for (file, text) in [
         (&part, exported),
         (&middle, middle_text),
@@ -44,14 +40,14 @@ async fn unsaved_import_revalidates_every_open_dependent() {
     lsp.change(
         &part,
         4,
-        json!([{"text": "export template Card { box disabled=true; }\n"}]),
+        json!([{"text": "@fret(1)\nexport template Card { box { disabled: #true }; }\n"}]),
     )
     .await;
     let diagnostics = lsp.diagnostics(&part, Some(4)).await;
     assert!(
         diagnostics
             .iter()
-            .any(|item| item["code"] == "E001_KDL_BARE_BOOL")
+            .any(|item| item["code"] == "syntax.invalid-color")
     );
     for (uri, version) in [(&middle, 2), (&entry, 1)] {
         let diagnostics = lsp.diagnostics(uri, Some(version)).await;
@@ -75,13 +71,13 @@ async fn unsaved_import_revalidates_every_open_dependent() {
 async fn fixes_use_published_versions_and_exact_utf16_ranges() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("unicode.fret"));
-    let original = "template Main {\r\n    text \"🦊é\" disabled=true\r\n}\r\n";
+    let original = "@fret(1)\r\ntemplate Main {\r\n    text(\"🦊é\") { font-siz: 12px }\r\n}\r\n";
     let mut lsp = Session::new(directory.path()).await;
     lsp.open(&uri, 7, original).await;
     let old = lsp.diagnostics(&uri, Some(7)).await;
-    assert_eq!(old[0]["code"], "E001_KDL_BARE_BOOL");
+    assert_eq!(old[0]["code"], "descriptor.unknown-property");
     let bool_range =
-        json!({"start": {"line": 1, "character": 24}, "end": {"line": 1, "character": 28}});
+        json!({"start": {"line": 2, "character": 18}, "end": {"line": 2, "character": 26}});
     assert_eq!(old[0]["range"], bool_range);
     let actions = |range: Value, diagnostics: &[Value]| {
         json!({
@@ -94,19 +90,19 @@ async fn fixes_use_published_versions_and_exact_utf16_ranges() {
     assert_eq!(
         action[0]["edit"]["documentChanges"],
         json!([{
-            "textDocument": {"uri": uri, "version": 7}, "edits": [{"range": bool_range, "newText": "#true"}]
+            "textDocument": {"uri": uri, "version": 7}, "edits": [{"range": bool_range, "newText": "font-size"}]
         }])
     );
     assert!(action[0]["edit"].get("changes").is_none());
-    let split = json!({"start": {"line": 1, "character": 11}, "end": {"line": 1, "character": 12}});
+    let split = json!({"start": {"line": 2, "character": 11}, "end": {"line": 2, "character": 12}});
     assert_eq!(
         lsp.request("textDocument/codeAction", actions(split, &old))
             .await,
         json!([])
     );
     lsp.change(&uri, 9, json!([
-        {"range": {"start": {"line": 1, "character": 10}, "end": {"line": 1, "character": 12}}, "rangeLength": 2, "text": "界"},
-        {"range": {"start": {"line": 1, "character": 11}, "end": {"line": 1, "character": 12}}, "text": "éé"}
+        {"range": {"start": {"line": 2, "character": 10}, "end": {"line": 2, "character": 12}}, "rangeLength": 2, "text": "界"},
+        {"range": {"start": {"line": 2, "character": 11}, "end": {"line": 2, "character": 12}}, "text": "éé"}
     ])).await;
     let current = lsp.diagnostics(&uri, Some(9)).await;
     assert_eq!(current[0]["range"], bool_range);
@@ -125,8 +121,12 @@ async fn fixes_use_published_versions_and_exact_utf16_ranges() {
         action[0]["edit"]["documentChanges"][0]["textDocument"]["version"],
         9
     );
-    lsp.change(&uri, 8, json!([{"text": "template Main { box; }"}]))
-        .await;
+    lsp.change(
+        &uri,
+        8,
+        json!([{"text": "@fret(1)\ntemplate Main { box; }"}]),
+    )
+    .await;
     assert_eq!(
         lsp.request(
             "textDocument/codeAction",
@@ -149,24 +149,28 @@ async fn incremental_changes_clamp_utf16_columns_to_the_end_of_crlf_lines() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("unicode.fret"));
     let mut lsp = Session::new(directory.path()).await;
-    lsp.open(&uri, 1, "template Main {\r\n    text \"🦊é\"\r\n}\r\n")
-        .await;
+    lsp.open(
+        &uri,
+        1,
+        "@fret(1)\r\ntemplate Main {\r\n    text(\"🦊é\")\r\n}\r\n",
+    )
+    .await;
     assert!(lsp.diagnostics(&uri, Some(1)).await.is_empty());
     lsp.change(
         &uri,
         2,
         json!([{
-            "range": {"start": {"line": 1, "character": 50}, "end": {"line": 1, "character": 70}},
-            "rangeLength": 0, "text": " disabled=true"
+            "range": {"start": {"line": 2, "character": 50}, "end": {"line": 2, "character": 70}},
+            "rangeLength": 0, "text": " { font-siz: 12px }"
         }]),
     )
     .await;
     let diagnostic = &lsp.diagnostics(&uri, Some(2)).await[0];
-    assert_eq!(diagnostic["code"], "E001_KDL_BARE_BOOL");
+    assert_eq!(diagnostic["code"], "descriptor.unknown-property");
     assert_eq!(
         diagnostic["range"],
         json!({
-            "start": {"line": 1, "character": 24}, "end": {"line": 1, "character": 28}
+            "start": {"line": 2, "character": 18}, "end": {"line": 2, "character": 26}
         })
     );
 }
@@ -175,7 +179,7 @@ async fn incremental_changes_clamp_utf16_columns_to_the_end_of_crlf_lines() {
 async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("unicode.fret"));
-    let text = "template Main {\r\n    text \"🦊é\" disabled=true\r\n}\r\n";
+    let text = "@fret(1)\r\ntemplate Main {\r\n    text(\"🦊é\") { font-siz: 12px }\r\n}\r\n";
     let mut lsp = Session::new(directory.path()).await;
     lsp.open(&uri, 7, text).await;
     let old = lsp.diagnostics(&uri, Some(7)).await;
@@ -184,7 +188,7 @@ async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
             "textDocument": {"uri": uri}, "range": old[0]["range"], "context": {"diagnostics": diagnostics}
         })
     };
-    let site = at(&uri, text, "template ".len());
+    let site = at(&uri, text, text.find("Main").unwrap());
     let mut rename = site.clone();
     rename["newName"] = json!("Renamed");
     assert!(
@@ -193,8 +197,8 @@ async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
             .is_null()
     );
     lsp.change(&uri, 8, json!([
-        {"range": old[0]["range"], "rangeLength": 4, "text": "#true"},
-        {"range": {"start": {"line": 1, "character": 11}, "end": {"line": 1, "character": 12}}, "text": "X"}
+        {"range": old[0]["range"], "rangeLength": 8, "text": "font-size"},
+        {"range": {"start": {"line": 2, "character": 11}, "end": {"line": 2, "character": 12}}, "text": "X"}
     ])).await;
     assert_eq!(
         lsp.request("textDocument/codeAction", quickfix(&old)).await,
@@ -213,7 +217,7 @@ async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
     lsp.change(
         &uri,
         9,
-        json!([{ "range": old[0]["range"], "text": "#true" }]),
+        json!([{ "range": old[0]["range"], "text": "font-size" }]),
     )
     .await;
     lsp.change(&uri, 8, json!([{"text": text}])).await;
@@ -228,7 +232,7 @@ async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
         10,
         json!([
             {"text": text.replace("🦊é", "界éé")},
-            {"range": old[0]["range"], "text": "false"}
+            {"range": old[0]["range"], "text": "font-siz"}
         ]),
     )
     .await;
@@ -242,9 +246,13 @@ async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
         .await;
     let edit = &action[0]["edit"]["documentChanges"][0];
     assert_eq!(edit["textDocument"]["version"], 10);
-    assert_eq!(edit["edits"][0]["newText"], "#false");
-    lsp.change(&uri, 11, json!([{"text": text.replace("true", "#false")}]))
-        .await;
+    assert_eq!(edit["edits"][0]["newText"], "font-size");
+    lsp.change(
+        &uri,
+        11,
+        json!([{"text": text.replace("font-siz", "font-size")}]),
+    )
+    .await;
     assert!(lsp.diagnostics(&uri, Some(11)).await.is_empty());
     let result = lsp.request("textDocument/rename", rename).await;
     assert_eq!(result["documentChanges"][0]["textDocument"]["version"], 11);
@@ -254,7 +262,7 @@ async fn split_surrogate_batch_suppresses_edits_until_full_sync() {
 async fn quick_fixes_use_current_diagnostics_when_clients_omit_data() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("main.fret"));
-    let text = "template Main { box disabled=true; }\n";
+    let text = "@fret(1)\ntemplate Main { text { font-siz: 12px } }\n";
     for capability in [None, Some("publishDiagnostics"), Some("diagnostic")] {
         let mut caps = json!({"workspace": {"workspaceEdit": {"documentChanges": true}}});
         if let Some(capability) = capability {
@@ -274,7 +282,7 @@ async fn quick_fixes_use_current_diagnostics_when_clients_omit_data() {
         );
         assert_eq!(
             action[0]["edit"]["documentChanges"][0]["edits"][0]["newText"],
-            "#true"
+            "font-size"
         );
         let mut wrong_range = params.clone();
         wrong_range["range"] = json!({"start": position(text, 0), "end": position(text, 0)});
@@ -282,8 +290,12 @@ async fn quick_fixes_use_current_diagnostics_when_clients_omit_data() {
             lsp.request("textDocument/codeAction", wrong_range).await,
             json!([])
         );
-        lsp.change(&uri, 2, json!([{"text": text.replace("true", "#true")}]))
-            .await;
+        lsp.change(
+            &uri,
+            2,
+            json!([{"text": text.replace("font-siz", "font-size")}]),
+        )
+        .await;
         assert!(lsp.diagnostics(&uri, Some(2)).await.is_empty());
         assert_eq!(
             lsp.request("textDocument/codeAction", params).await,
@@ -304,7 +316,7 @@ async fn legacy_edit_clients_receive_no_document_changes() {
         }),
     )
     .await;
-    let text = "template Main { box disabled=true; }\n";
+    let text = "@fret(1)\ntemplate Main { text { font-siz: 12px } }\n";
     lsp.open(&uri, 1, text).await;
     let diagnostics = lsp.diagnostics(&uri, Some(1)).await;
     assert_eq!(
@@ -318,9 +330,9 @@ async fn legacy_edit_clients_receive_no_document_changes() {
         .await,
         json!([])
     );
-    let clean = "template Main { box; }\n";
+    let clean = "@fret(1)\ntemplate Main { box; }\n";
     lsp.change(&uri, 2, json!([{"text": clean}])).await;
-    let mut params = at(&uri, clean, "template ".len());
+    let mut params = at(&uri, clean, clean.find("Main").unwrap());
     params["newName"] = json!("Renamed");
     let edit = lsp.request("textDocument/rename", params).await;
     assert!(edit.get("documentChanges").is_none());
@@ -336,11 +348,11 @@ async fn opening_a_workspace_symlink_cannot_index_or_rename_external_sources() {
     fs::create_dir(&root).unwrap();
     fs::create_dir(&outside).unwrap();
     let target = outside.join("panel.fret");
-    let text = "export template Panel { box; }\n";
+    let text = "@fret(1)\nexport template Panel { box; }\n";
     fs::write(&target, text).unwrap();
     fs::write(
         outside.join("consumer.fret"),
-        "import \"panel.fret\"\ntemplate Main { use Panel; }\n",
+        "@fret(1)\nimport \"panel.fret\"\ntemplate Main { Panel; }\n",
     )
     .unwrap();
     let linked_file = root.join("file.fret");
@@ -351,7 +363,7 @@ async fn opening_a_workspace_symlink_cannot_index_or_rename_external_sources() {
     for path in [linked_file, linked_dir.join("panel.fret")] {
         let uri = uri(&path);
         lsp.open(&uri, 1, text).await;
-        let mut params = at(&uri, text, "export template ".len());
+        let mut params = at(&uri, text, text.find("Panel").unwrap());
         assert!(
             lsp.request("textDocument/definition", params.clone())
                 .await
@@ -378,19 +390,19 @@ async fn package_and_relative_imports_share_unsaved_sources_and_diagnostics() {
     )
     .unwrap();
     let path = root.join("vendor/card.fret");
-    let disk = "export template Card { box; }\n";
+    let disk = "@fret(1)\nexport template Card { box; }\n";
     fs::write(&path, disk).unwrap();
     let card = uri(&path);
-    let draft = "\nexport template Card { box; }\n";
+    let draft = "@fret(1)\n\nexport template Card { box; }\n";
     let mut lsp = Session::new(root).await;
     let entries = [
         (
             uri(&root.join("package.fret")),
-            "import \"@vendor/ui/card.fret\"\ntemplate Main { use Card; }\n",
+            "@fret(1)\nimport \"@vendor/ui/card.fret\"\ntemplate Main { Card; }\n",
         ),
         (
             uri(&root.join("relative.fret")),
-            "import \"vendor/card.fret\"\ntemplate Main { use Card; }\n",
+            "@fret(1)\nimport \"vendor/card.fret\"\ntemplate Main { Card; }\n",
         ),
     ];
     for (entry, text) in &entries {
@@ -408,18 +420,18 @@ async fn package_and_relative_imports_share_unsaved_sources_and_diagnostics() {
             )
             .await;
         assert_eq!(definition[0]["uri"], card.as_str());
-        assert_eq!(definition[0]["range"]["start"]["line"], 1);
+        assert_eq!(definition[0]["range"]["start"]["line"], 2);
     }
     lsp.change(
         &card,
         3,
-        json!([{"text": draft.replace("box;", "box disabled=true;")}]),
+        json!([{"text": draft.replace("box;", "box { disabled: #true };")}]),
     )
     .await;
     for (entry, _) in &entries {
         assert_eq!(
             lsp.diagnostics(entry, Some(1)).await[0]["code"],
-            "E001_KDL_BARE_BOOL"
+            "syntax.invalid-color"
         );
     }
     lsp.notify(
@@ -440,17 +452,17 @@ async fn closing_a_deleted_symlink_uses_the_original_open_session() {
     let root = directory.path();
     let path = root.join("card.fret");
     let alias = root.join("alternate.fret");
-    fs::write(&path, "export template Card { box; }\n").unwrap();
+    fs::write(&path, "@fret(1)\nexport template Card { box; }\n").unwrap();
     std::os::unix::fs::symlink(&path, &alias).unwrap();
     let mut lsp = Session::new(root).await;
     let entries = [
         (
             uri(&root.join("direct.fret")),
-            "import \"card.fret\"\ntemplate Main { use Card; }\n",
+            "@fret(1)\nimport \"card.fret\"\ntemplate Main { Card; }\n",
         ),
         (
             uri(&root.join("linked.fret")),
-            "import \"alternate.fret\"\ntemplate Main { use Card; }\n",
+            "@fret(1)\nimport \"alternate.fret\"\ntemplate Main { Card; }\n",
         ),
     ];
     for (entry, text) in &entries {
@@ -458,22 +470,26 @@ async fn closing_a_deleted_symlink_uses_the_original_open_session() {
         assert!(lsp.diagnostics(entry, Some(1)).await.is_empty());
     }
     let direct = uri(&path);
-    let direct_draft = "\nexport template Card { box; }\n";
+    let direct_draft = "@fret(1)\n\nexport template Card { box; }\n";
     lsp.open(&direct, 10, direct_draft).await;
     assert!(lsp.diagnostics(&direct, Some(10)).await.is_empty());
     for (entry, _) in &entries {
         assert!(lsp.diagnostics(entry, Some(1)).await.is_empty());
     }
     let linked = uri(&alias);
-    lsp.open(&linked, 2, "export template Card { box disabled=true; }\n")
-        .await;
+    lsp.open(
+        &linked,
+        2,
+        "@fret(1)\nexport template Card { box { disabled: #true }; }\n",
+    )
+    .await;
     assert_eq!(
         lsp.diagnostics(&linked, Some(2)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
     for (entry, _) in &entries {
         let issue = &lsp.diagnostics(entry, Some(1)).await[0];
-        assert_eq!(issue["code"], "E001_KDL_BARE_BOOL");
+        assert_eq!(issue["code"], "syntax.invalid-color");
         assert_eq!(
             issue["relatedInformation"][0]["location"]["uri"],
             linked.as_str()
@@ -495,7 +511,7 @@ async fn closing_a_deleted_symlink_uses_the_original_open_session() {
         )
         .await;
     assert_eq!(definition[0]["uri"], direct.as_str());
-    assert_eq!(definition[0]["range"]["start"]["line"], 1);
+    assert_eq!(definition[0]["range"]["start"]["line"], 2);
     let broken = lsp.diagnostics(&entries[1].0, Some(1)).await;
     assert!(
         broken[0]["message"]
@@ -511,68 +527,28 @@ async fn completions_resolve_partial_documents_and_context() {
     let root = directory.path();
     fs::write(
         root.join("shared.fret"),
-        r##"
-tokens { design.accent "#223344"; }
-template Private { box; }
-export template Card {
-    param caption "Welcome"
-    slot footer
-}
-"##,
+        "@fret(1)\ntemplate Private { box }\nexport template Card { box }\n",
     )
     .unwrap();
     let uri = uri(&root.join("main.fret"));
     let start = concat!(
-        "import \"shared.fret\" as=ui\n",
-        "extern app.title string read-only=#true\n",
-        "state ready #true\n",
-        "computed chosen \"{ready}\"\n",
-        "tokens { design.space 12; }\n",
-        "template Main {\n    param title \"Hello\"\n",
+        "@fret(1)\nimport \"shared.fret\" as ui\n",
+        "state ready: Bool = true\n",
+        "computed chosen: Bool = ready\n",
+        "template Main {\n    param title: String = \"Hello\"\n",
     );
     let mut lsp = Session::new(root).await;
     lsp.open(&uri, 1, &format!("{start}    box\n}}\n")).await;
     for (index, (input, expected, excluded)) in [
         ("    se|", "select", "state"),
         ("    text_|", "text_input", "select"),
-        ("    select { box part=tr|; }", "trigger", "option"),
-        ("    text_input placeh|", "placeholder", "icon-path"),
-        (
-            "    text_input disabled=#true placeh|",
-            "placeholder",
-            "icon-path",
-        ),
-        ("    box { flex-wr|; }", "flex-wrap", "placeholder"),
-        ("    box { flex-wrap wr|; }", "wrap", "nowrap"),
-        ("    box flex-wrap=|", "nowrap", "wrap-all"),
-        ("    box align-items=\"ce|\"", "center", "nowrap"),
-        (
-            "    box justify-content=space-|",
-            "space-between",
-            "stretch",
-        ),
-        ("    box role=bu|", "button", "nowrap"),
-        ("    box cursor=po|", "pointer", "nowrap"),
-        (
-            "    box gap=$design.sp|",
-            "$design.space",
-            "$ui::design.accent",
-        ),
-        (
-            "    box bg=$ui::design.a|",
-            "$ui::design.accent",
-            "$design.space",
-        ),
-        ("    use ui::Ca|", "ui::Card", "ui::Private"),
-        ("    use ui::Card cap|", "caption", "placeholder"),
-        ("    use ui::Card { slot fo|; }", "footer", "default"),
-        ("    text \"{rea|}\"", "ready", "app.title"),
-        ("    text \"{cho|}\"", "chosen", "ready"),
-        ("    text \"{app.ti|}\"", "app.title", "Private"),
-        ("    text \"{ti|}\"", "title", "app.title"),
-        ("    text bind:value=\"app.ti|\"", "app.title", "Private"),
-        ("    computed local \"1-rea|\"", "ready", "app.title"),
-        ("    box flex-wrap=|", "wrap", "trigger"),
+        ("    text_input { placeh| }", "placeholder", "icon-path"),
+        ("    box { flex-wr| }", "flex-wrap", "placeholder"),
+        ("    ui::Ca|", "ui::Card", "ui::Private"),
+        ("    text(f\"{rea|}\")", "ready", "chosen"),
+        ("    text(f\"{cho|}\")", "chosen", "ready"),
+        ("    text(f\"{ti|}\")", "title", "ready"),
+        ("    box @par|", "@part", "@story"),
     ]
     .into_iter()
     .enumerate()
@@ -605,33 +581,24 @@ async fn navigation_and_rename_follow_namespaces_and_lexical_scopes() {
     let leaf_path = root.join("shared file.fret");
     let main_path = root.join("main.fret");
     let other_path = root.join("other.fret");
-    let leaf = concat!(
-        "export style \".pill:hover\" { opacity 0.5; }\n",
-        "style \".local-only\" { opacity 0.8; }\n",
-        "tokens { brand.gap 12; }\n",
-        "state count 1\n",
-        "computed doubled \"{count + count}\"\n",
-        "export template Card {\n",
-        "    param title \"Label\"\n",
-        "    slot footer\n",
-        "    box class=\"pill local-only\" gap=$brand.gap\n",
-        "    text \"{doubled} {title} {{count}}\"\n",
-        "}\n",
-        "export template Taken { box; }\n",
-        "template Local { state count 7; text \"{count}\"; }\n",
-    );
-    let main = concat!(
-        "import \"shared file.fret\" as=ui\n",
-        "template Main {\n",
-        "    box class=pill gap=$ui::brand.gap\n",
-        "    text \"🐈 {ui::doubled}\"\n",
-        "    use ui::Card title=\"Call\" { slot footer { text \"End\"; }; }\n",
-        "}\n",
-    );
-    let other = concat!(
-        "import \"./shared file.fret\" as=lib\n",
-        "template Another { use lib::Card; box gap=$lib::brand.gap class=pill; }\n",
-    );
+    let leaf = r#"@fret(1)
+state count: Int = 1
+computed doubled: Int = count + count
+export template Card {
+    param title: String = "Label"
+    box { text(f"{doubled} {title}") }
+}
+export template Taken { box }
+template Local { state count: Int = 7; text(f"{count}") }
+"#;
+    let main = r#"@fret(1)
+import "shared file.fret" as ui
+template Main { text("🐈"); ui::Card(title: "Call") }
+"#;
+    let other = r#"@fret(1)
+import "./shared file.fret" as lib
+template Another { lib::Card }
+"#;
     for (path, text) in [(&leaf_path, leaf), (&main_path, main), (&other_path, other)] {
         fs::write(path, text).unwrap();
     }
@@ -653,11 +620,7 @@ async fn navigation_and_rename_follow_namespaces_and_lexical_scopes() {
         ("shared file.fret", 2, ""),
         ("ui::Card", 1, ""),
         ("ui::Card", 5, "Card"),
-        ("ui::brand.gap", 7, "brand.gap"),
-        ("ui::doubled", 6, "doubled"),
-        ("class=pill", 7, "pill"),
-        ("title=\"Call\"", 1, "title"),
-        ("slot footer", 6, "footer"),
+        ("title: \"Call\"", 1, "title"),
     ] {
         let definitions = lsp
             .request("textDocument/definition", from_main(word, offset))
@@ -697,17 +660,13 @@ async fn navigation_and_rename_follow_namespaces_and_lexical_scopes() {
     );
     for (params, replacement, count) in [
         (template.clone(), "Panel", 3),
-        (from_main("ui::brand.gap", 6), "brand.spacing", 4),
-        (from_main("class=pill", 7), "chip", 4),
-        (from_main("ui::doubled", 5), "twice", 3),
         (
             at(&leaf_uri, leaf, leaf.find("state count").unwrap() + 7),
             "total",
             3,
         ),
-        (from_main("ui::Card", 1), "controls", 4),
-        (from_main("title=\"Call\"", 1), "caption", 3),
-        (from_main("slot footer", 6), "tail", 2),
+        (from_main("ui::Card", 1), "controls", 2),
+        (from_main("title: \"Call\"", 1), "caption", 3),
     ] {
         let result = lsp
             .request("textDocument/rename", rename(params, replacement))
@@ -771,7 +730,7 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     let root = directory.path();
     let library_path = root.join(".fret/card/index.fret");
     fs::create_dir_all(library_path.parent().unwrap()).unwrap();
-    let installed = "export template Tile { box; }\n";
+    let installed = "@fret(1)\nexport template Tile { box; }\n";
     fs::write(&library_path, installed).unwrap();
     let lock = root.join(FRET_LOCK_FILE);
     let write_lock = || {
@@ -783,9 +742,8 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     };
     write_lock();
     let main = concat!(
-        "import \"@vendor/tile/index.fret\" as=local\n",
-        "import \"@fret-ui/app/components/button.fret\" as=app\n",
-        "template Main { use local::Tile; }\n",
+        "@fret(1)\nimport \"@vendor/tile/index.fret\" as local\n",
+        "template Main { local::Tile; }\n",
     );
     let (main_uri, library_uri) = (uri(&root.join("main.fret")), uri(&library_path));
     let mut lsp = Session::new(root).await;
@@ -811,16 +769,16 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     lsp.open(
         &library_uri,
         5,
-        "export template Tile { box disabled=false; }\n",
+        "@fret(1)\nexport template Tile { box { disabled: #false }; }\n",
     )
     .await;
     assert_eq!(
         lsp.diagnostics(&library_uri, Some(5)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
     assert_eq!(
         lsp.diagnostics(&main_uri, Some(1)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
     lsp.notify(
         "textDocument/didSave",
@@ -829,7 +787,7 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     .await;
     assert_eq!(
         lsp.diagnostics(&main_uri, Some(1)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
     lsp.notify(
         "textDocument/didClose",
@@ -865,92 +823,42 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     );
     fs::write(
         &library_path,
-        "export template Tile { box disabled=false; }\n",
+        "@fret(1)\nexport template Tile { box { disabled: #false }; }\n",
     )
     .unwrap();
     lsp.notify("workspace/didChangeWatchedFiles", watch(&library_path, 2))
         .await;
     assert_eq!(
         lsp.diagnostics(&main_uri, Some(1)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
-}
-
-fn fret_binary() -> PathBuf {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fret-cli");
-    let output = Command::new(env!("CARGO"))
-        .current_dir(workspace)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "fret-cli",
-            "--bin",
-            "fret",
-            "--message-format=json-render-diagnostics",
-            "--target-dir",
-        ])
-        .arg(&target)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|message| {
-            if message["reason"] == "compiler-artifact" && message["target"]["name"] == "fret" {
-                message["executable"].as_str().map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .expect("Cargo did not report the fret executable")
 }
 
 #[tokio::test]
-async fn cli_written_lock_updates_open_imports_through_the_registered_watcher() {
-    let fret = fret_binary();
+async fn lock_updates_open_imports_through_the_registered_watcher() {
     let directory = tempfile::tempdir().unwrap();
-    let registry = directory.path().join("registry");
-    let root = directory.path().join("project");
-    fs::create_dir(&registry).unwrap();
-    fs::create_dir(&root).unwrap();
-    let root = dunce::canonicalize(&root).unwrap();
-    let installed = "export template Tile { box; }\n";
-    fs::write(registry.join("index.fret"), installed).unwrap();
-    fs::write(
-        registry.join("fret-registry.json"),
-        json!({
-            "schema_version": 1,
-            "recipes": [{"id": "@vendor/tile", "version": "1.0.0", "license": "MIT",
-                "entry": "index.fret", "files": [{"path": "index.fret", "uri": "index.fret",
-                    "sha256": fret_tooling::sha256(installed.as_bytes())}]}]
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
     let install = |dest: &str| {
-        let output = Command::new(&fret)
-            .current_dir(&root)
-            .args(["add", "@vendor/tile", "--mode", "import", "--from"])
-            .arg(&registry)
-            .args(["--dest", dest])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let relative = format!("{dest}/vendor/tile");
+        let package = root.join(&relative);
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("index.fret"),
+            "@fret(1)\nexport template Tile { box }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(FRET_LOCK_FILE),
+            json!({
+                "schema_version": 1, "packages": {"@vendor/tile": relative}
+            })
+            .to_string(),
+        )
+        .unwrap();
     };
 
-    let main = "import \"@vendor/tile/index.fret\" as=local\ntemplate Main { use local::Tile; }\n";
+    let main =
+        "@fret(1)\nimport \"@vendor/tile/index.fret\" as local\ntemplate Main { local::Tile; }\n";
     let main_uri = uri(&root.join("main.fret"));
     let definition = at(&main_uri, main, main.find("Tile").unwrap());
     let lock = root.join(FRET_LOCK_FILE);
@@ -1010,7 +918,8 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
     let root = tempfile::tempdir().unwrap();
     let entry = uri(&root.path().join("main.fret"));
     let logical = "@fret-ui/stories/app/workspace.fret";
-    let source = format!("import {logical:?} as=demo\ntemplate Main {{ use demo::Story; }}\n");
+    let source =
+        format!("@fret(1)\nimport {logical:?} as demo\ntemplate Main {{ demo::Story; }}\n");
     let provider = fret_ui_assets::BuiltinAssetProvider::new();
     let catalog = fret_tooling::stories::StoryCatalog::discover(provider.story_sources()).unwrap();
     let story = catalog.get("app.workspace").unwrap();
@@ -1074,7 +983,7 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
     let completion = at(
         &entry,
         &source,
-        source.find("::Story").unwrap() + "::Story".len(),
+        source.find("::Story").unwrap() + "::Sto".len(),
     );
     let items = lsp
         .request("textDocument/completion", completion.clone())
@@ -1093,11 +1002,14 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
             .is_null()
     );
 
-    let invalid = draft.replace("StoryDraft { box; }", "StoryDraft { box disabled=true; }");
+    let invalid = draft.replace(
+        "StoryDraft { box; }",
+        "StoryDraft { box { disabled: #true }; }",
+    );
     lsp.change(&target, 3, json!([{"text": invalid}])).await;
     assert_eq!(
         lsp.diagnostics(&entry, Some(1)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
     lsp.notify(
         "textDocument/didClose",
@@ -1128,11 +1040,11 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
     lsp.open(&target, 1, &invalid).await;
     assert_eq!(
         lsp.diagnostics(&entry, Some(1)).await[0]["code"],
-        "E001_KDL_BARE_BOOL"
+        "syntax.invalid-color"
     );
     let disk = root.path().join("vendor/ui/app/workspace.fret");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
-    fs::write(&disk, "export template Story { box; }\n").unwrap();
+    fs::write(&disk, "@fret(1)\nexport template Story { box; }\n").unwrap();
     let lock = root.path().join(FRET_LOCK_FILE);
     fs::write(
         &lock,
@@ -1157,8 +1069,9 @@ async fn bundled_palettes_and_templates_resolve_to_openable_sources() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("main.fret"));
     let text = concat!(
-        "import \"@fret-ui/app/components/button.fret\" as=app\n",
-        "template Main { use app::Button; box bg=$app::accent.primary; }\n",
+        "@fret(1)\nimport \"@fret-ui/icons/index.fret\" as icons\n",
+        "import \"@fret-ui/app/themes/dark.fret\" as palette\n",
+        "template Main { icons::Icon(path: $(icons::icon.check)); box { bg: $(palette::accent.primary) } }\n",
     );
     let mut lsp = Session::new(directory.path()).await;
     lsp.open(&uri, 1, text).await;
@@ -1168,7 +1081,7 @@ async fn bundled_palettes_and_templates_resolve_to_openable_sources() {
             .iter()
             .all(|issue| issue["severity"] != 1)
     );
-    let template = at(&uri, text, text.find("::Button").unwrap() + 3);
+    let template = at(&uri, text, text.find("::Icon").unwrap() + 3);
     let definitions = lsp
         .request("textDocument/definition", template.clone())
         .await;
@@ -1178,8 +1091,7 @@ async fn bundled_palettes_and_templates_resolve_to_openable_sources() {
         .parse::<tower_lsp_server::ls_types::Uri>()
         .unwrap();
     let source = fs::read_to_string(target.to_file_path().unwrap()).unwrap();
-    let declaration =
-        source.find("export template \"Button\"").unwrap() + "export template \"".len();
+    let declaration = source.find("export template Icon").unwrap() + "export template ".len();
     assert_eq!(
         definitions[0]["range"]["start"],
         position(&source, declaration)
@@ -1197,26 +1109,13 @@ async fn bundled_palettes_and_templates_resolve_to_openable_sources() {
         hover["contents"]["value"]
             .as_str()
             .unwrap()
-            .contains("\"name\": \"Button\"")
+            .contains("Template Icon")
     );
 
-    let start = text.find("$app::accent.primary").unwrap();
-    let completion = at(&uri, text, start + "$app::accent.pr".len());
-    let items = lsp.request("textDocument/completion", completion).await;
-    assert!(
-        items
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["label"] == "$app::accent.primary")
-    );
-    let token = at(&uri, text, start + "$app::".len());
-    let hover = lsp.request("textDocument/hover", token.clone()).await;
-    assert!(
-        hover["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("$app::accent.primary")
+    let token = at(
+        &uri,
+        text,
+        text.find("palette::accent.primary").unwrap() + "palette::".len(),
     );
     let definitions = lsp.request("textDocument/definition", token).await;
     let paths: Vec<_> = definitions
@@ -1235,7 +1134,7 @@ async fn bundled_palettes_and_templates_resolve_to_openable_sources() {
             path.file_name().unwrap().to_string_lossy().into_owned()
         })
         .collect();
-    assert_eq!(paths, ["dark.fret", "light.fret"]);
+    assert_eq!(paths, ["dark.fret"]);
 }
 
 #[tokio::test]
@@ -1244,9 +1143,13 @@ async fn workspace_folder_changes_rebase_imports_and_republish_diagnostics() {
     let root = directory.path();
     let nested = root.join("pages");
     fs::create_dir(&nested).unwrap();
-    fs::write(root.join("card.fret"), "export template Card { box; }\n").unwrap();
+    fs::write(
+        root.join("card.fret"),
+        "@fret(1)\nexport template Card { box; }\n",
+    )
+    .unwrap();
     let main = uri(&nested.join("main.fret"));
-    let text = "import \"../card.fret\"\ntemplate Main { use Card; }\n";
+    let text = "@fret(1)\nimport \"../card.fret\"\ntemplate Main { Card; }\n";
     let mut lsp = Session::new(root).await;
     lsp.open(&main, 1, text).await;
     assert!(lsp.diagnostics(&main, Some(1)).await.is_empty());
@@ -1275,20 +1178,16 @@ async fn workspace_folder_changes_rebase_imports_and_republish_diagnostics() {
 async fn diagnostics_include_the_shared_skin_contract_lints() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("skin.fret"));
-    let text = r#"
-style "::part(option):focus-visible" { opacity 0.5; }
-style ".number:indeterminate" { opacity 0.5; }
-template Row { box part=item; }
+    let text = r#"@fret(1)
+style (.option:focus-visible) { opacity: 0.5 }
+style (.number:indeterminate) { opacity: 0.5 }
 template Entry {
     box {
         select {
-            button part=trigger label="Choose"
-            box part=content { text "One" part=option item-key=one; }
+            button @part(trigger) { label: "Choose" }
+            box @part(content) { text("One") @part(option) { item-key: "one"; class: "option" } }
         }
-        drag_number { text part=input class=number; }
-        tree_view row-template=Row on-rename=rename-item {
-            scroll_view scroll-axis=vertical { host_slot id=rows part=content; }
-        }
+        drag_number { text @part(input) { class: "number" } }
     }
 }
 "#;
@@ -1297,7 +1196,6 @@ template Entry {
     let issues = lsp.diagnostics(&uri, Some(1)).await;
     for code in [
         "W101_UNSTYLED_CONTROL_STATE",
-        "W102_ACTION_WITHOUT_PART",
         "W103_CONTROL_PART_AFFORDANCE",
     ] {
         let issue = issues
@@ -1309,13 +1207,13 @@ template Entry {
     }
     for (offset, (text, code, hint)) in [
         (
-            "style \"box > text\" { opacity 0.5; }\n",
-            "E031_DISALLOWED_CSS_COMBINATOR",
-            "provide",
+            "@fret(1)\nstyle (::part(option)) { opacity: 0.5 }\n",
+            "syntax.invalid-selector",
+            "selector",
         ),
         (
-            "template Entry { text font-siz=10; }\n",
-            "E021_UNKNOWN_PROP",
+            "@fret(1)\ntemplate Entry { text { font-siz: 10px } }\n",
+            "descriptor.unknown-property",
             "font-size",
         ),
     ]
@@ -1336,10 +1234,12 @@ template Entry {
 }
 
 #[tokio::test]
-async fn formatting_preserves_comments_and_slashdash() {
+async fn formatting_returns_minimal_utf16_edits_and_preserves_comments() {
+    use fret_tooling::{Source, TextEdit, native::format_native_source};
+
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("format.fret"));
-    let input = "// keep the 🦊\r\ntemplate  Main { /- box; /* note */ text \"é\" /- width=8; }";
+    let input = "@fret(1)\r\n// keep the 🦊\r\ntemplate  Main { /* outer /* nested */ */ text(\"🦊é\") {width:8px} }\r\ntemplate  Other {box}\r\n";
     let mut lsp = Session::new(directory.path()).await;
     lsp.open(&uri, 1, input).await;
     let request =
@@ -1347,14 +1247,38 @@ async fn formatting_preserves_comments_and_slashdash() {
     let formatted = lsp
         .request("textDocument/formatting", request.clone())
         .await;
-    let expected =
-        "// keep the 🦊\ntemplate Main {\n    /- box\n    /* note */ text \"é\" /- width=8\n}\n";
-    assert_eq!(
-        formatted,
-        json!([{
-            "range": {"start": position(input, 0), "end": position(input, input.len())}, "newText": expected,
-        }])
+    let source = Source::new(uri.as_str(), input);
+    let byte = |pos: &Value| {
+        source
+            .byte_offset(fret_tooling::Position {
+                line: pos["line"].as_u64().unwrap() as usize,
+                character: pos["character"].as_u64().unwrap() as usize,
+            })
+            .unwrap()
+    };
+    let edits: Vec<_> = formatted
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edit| TextEdit {
+            start: byte(&edit["range"]["start"]),
+            end: byte(&edit["range"]["end"]),
+            replacement: edit["newText"].as_str().unwrap().to_owned(),
+        })
+        .collect();
+    assert!(edits.len() > 1);
+    assert!(edits.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    assert!(
+        edits
+            .iter()
+            .all(|edit| edit.start > 0 && edit.end - edit.start < input.len())
     );
+    let expected = format_native_source(input).unwrap();
+    assert_eq!(
+        source.apply(source.version(), &edits).unwrap().text(),
+        expected
+    );
+    assert!(expected.contains("/* outer /* nested */ */"));
     lsp.change(&uri, 2, json!([{"text": expected}])).await;
     assert_eq!(
         lsp.request("textDocument/formatting", request).await,
@@ -1367,40 +1291,33 @@ async fn hover_reuses_schema_docs_and_reads_live_authored_declarations() {
     let directory = tempfile::tempdir().unwrap();
     let shared = uri(&directory.path().join("shared.fret"));
     let uri = uri(&directory.path().join("main.fret"));
-    let library = "tokens { brand.accent 12; }\nexport template Card { param title \"Initial\"; slot footer; }\n";
-    let text = r#"import "shared.fret" as=ui
-extern host.enabled bool read-only=#true
-state active #true
-computed enabled "{active && host.enabled}"
+    let library = "@fret(1)\nexport template Card { box }\n";
+    let text = r#"@fret(1)
+import "shared.fret" as ui
+extern host_enabled: Bool @host-path("host.enabled")
+state active: Bool = true
+computed enabled: Bool = active && host_enabled
 template Main {
     select {
-        button part=trigger
+        button @part(trigger)
     }
-    box flex-wrap=nowrap gap=$ui::brand.accent
-    use ui::Card
-    text "{enabled}"
+    box { flex-wrap: "nowrap" }
+    ui::Card
+    text(f"{enabled}")
 }
 "#;
     let mut lsp = Session::new(directory.path()).await;
     lsp.open(&shared, 1, library).await;
     lsp.open(&uri, 1, text).await;
-    let tags = fret_tooling::standard_tags();
-    let schema = fret_tooling::ProjectSchema::new(&tags);
     let hover = |word: &str, offset: usize| at(&uri, text, text.find(word).unwrap() + offset);
-    let select = lsp.request("textDocument/hover", hover("select", 1)).await;
-    assert_eq!(
-        select["contents"]["value"],
-        fret_tooling::symbol_docs(&schema, "select", &tags).unwrap()
-    );
     for (word, offset, expected) in [
-        ("part=trigger", 7, "select part=trigger"),
-        ("flex-wrap", 3, "nowrap"),
-        ("nowrap", 1, "flex-wrap"),
-        ("ui::brand.accent", 6, "$ui::brand.accent"),
-        ("ui::Card", 5, "Initial"),
-        ("host.enabled", 1, "extern host.enabled: bool (read-only)"),
-        ("{active", 2, "state active"),
-        ("{enabled", 2, "computed enabled"),
+        ("select", 1, "select"),
+        ("@part(trigger", 7, "trigger"),
+        ("flex-wrap", 3, "flex-wrap"),
+        ("ui::Card", 5, "Template Card"),
+        ("host_enabled", 1, "Extern host_enabled"),
+        ("state active", 7, "State active"),
+        ("{enabled", 2, "Computed enabled"),
     ] {
         let result = lsp.request("textDocument/hover", hover(word, offset)).await;
         assert!(
@@ -1413,16 +1330,11 @@ template Main {
     lsp.change(
         &shared,
         2,
-        json!([{"text": library.replace("Initial", "Unsaved")}]),
+        json!([{"text": library.replace("export ", "")}]),
     )
     .await;
     let result = lsp
         .request("textDocument/hover", hover("ui::Card", 5))
         .await;
-    assert!(
-        result["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("Unsaved")
-    );
+    assert!(result.is_null(), "{result}");
 }

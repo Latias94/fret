@@ -1,2 +1,4 @@
+@fret(1)
+
 template Main {
-    text value="Ready"
+    text("Ready")
