@@ -32,6 +32,7 @@ Design a hostless, background-safe automation driver shared identically across `
 
 ### Track `16b` — Pro Input, Shortcut Catalog, Keyed Table Scroll Anchors & 100k-Row Desktop A11y Anti-Freeze
 - **One-axis wheel delta folding**: Automatically fold perpendicular wheel deltas onto the active axis of single-axis `scroll_view` containers (horizontal timelines, tab strips, asset shelves) without interfering with 2D scroll containers.
+- **Stylus / Pen dynamics & DCC modal operator seams**: Extend hostless pointer events with optional pen dynamics (`pressure`, `tilt_x`, `tilt_y`, `twist`, `eraser`) plus coalesced 240Hz+ stroke samples for sculpting and weight-painting viewports; expose visible viewport cursor-wrap (`ContinuousGrab`) requests alongside `PointerLock` and a host-agnostic modal numeric-entry buffer seam (Blender-style `G -> X -> -12.5 -> Enter` without hijacking ordinary text focus).
 - **Unified keymap collision catalog & platform-native `Kbd`**: Merge built-in editing/navigation shortcuts with application `CommandRegistry` bindings to report deterministic chord collisions in `fret check` / DevTools, and render platform-native key legends in `Kbd`.
 - **Keyed `TableRowKey` scroll anchor stability (`kits/fret-table`)**: Preserve the first visible row and its exact intra-row pixel offset across prepend, sort, filter, and grouping mutations, with a tested deterministic fallback when the anchored key disappears.
 - **Viewport-windowed 100k-row AccessKit anti-freeze & 4-lane `A11yThrottleScheduler`**:

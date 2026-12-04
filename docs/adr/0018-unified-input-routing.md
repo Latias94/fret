@@ -19,11 +19,16 @@ or cancellation. Captured motion on a world panel projects onto its plane.
 `UiTree` dispatches within the presenting root in surface-local coordinates. Picking
 uses node eligibility, pointer filters, and the active logical layers. Each seat owns
 its focus and navigation state. Core and Base share hover eligibility, with input
-origin and pen identity retained through routing. IME composition owns its confirm
-and cancel keys, including when the host delivers a commit before the key event.
+origin, pen identity and optional stylus dynamics (`pressure`, `tilt`, `twist`,
+`eraser`, and coalesced stroke samples) retained through routing. IME composition owns
+its confirm and cancel keys, including when the host delivers a commit before the key
+event.
 
-`LayerStack` tracks logical ancestry across overlay kinds. Opening generations
-scope dismissal and deferred input to a single presentation. Descendant hover and
+`LayerStack` tracks logical ancestry across overlay kinds and honors `OverlayHostScope`
+containment on world-space panels so 3D diegetic popups stay inside their local surface.
+Game and modal overlays project hostless `InputRoutePolicy` intents back to the host
+for scene camera or wheel passthrough rather than coupling to engine input internals.
+Opening generations scope dismissal and deferred input to a single presentation. Descendant hover and
 focus hold `active_descendant_lock` up the chain, and the open-child count drives
 `data-nested-open`. Mouse dismissal uses an intentional press and release outside
 the protected chain by default; touch uses press-time dismissal. Trigger, descendant,
