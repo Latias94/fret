@@ -48,6 +48,153 @@ fn set_semantics(tree: &mut UiTree, id: NodeId, semantics: SemanticsNode) {
 }
 
 #[test]
+fn ordered_relations_export_authored_and_controller_targets() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let [field, first, second, description, error, tooltip] =
+        std::array::from_fn(|_| add_box(&mut tree, root));
+    for (target, role, label) in [
+        (description, SemanticsRole::Text, "Enter an email address"),
+        (error, SemanticsRole::Alert, "Email address is required"),
+        (
+            tooltip,
+            SemanticsRole::Tooltip,
+            "Used for password recovery",
+        ),
+    ] {
+        set_semantics(
+            &mut tree,
+            target,
+            SemanticsNode::new(role).with(|semantics| semantics.label = Some(label.into())),
+        );
+    }
+    set_semantics(
+        &mut tree,
+        field,
+        SemanticsNode::new(SemanticsRole::TextInput).with(|semantics| {
+            semantics.set_labelled_by_targets([second, first, second]);
+            semantics.set_described_by_targets([description]);
+            semantics.properties_mut().error_message = Some(error);
+        }),
+    );
+    tree.set_control_semantics(
+        field,
+        Some(ControlSemantics {
+            role: SemanticsRole::TextInput,
+            additional_labels: [first].into_iter().collect(),
+            additional_descriptions: [error, description].into_iter().collect(),
+            ..Default::default()
+        }),
+    );
+    tree.set_control_description_anchor(tooltip, Some(field));
+    let update = window_update(&mut active_bridge(), &tree, root);
+    let field = node(&update, access_id(&tree, field));
+    assert_eq!(
+        field.labelled_by(),
+        [second, first].map(|id| access_id(&tree, id))
+    );
+    assert_eq!(
+        field.described_by(),
+        [description, error, tooltip].map(|id| access_id(&tree, id))
+    );
+    assert_eq!(field.error_message(), Some(access_id(&tree, error)));
+}
+
+#[test]
+fn relations_drop_missing_and_removed_targets_in_incremental_updates() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let [field, removed, kept, missing] = std::array::from_fn(|_| add_box(&mut tree, root));
+    assert!(tree.remove_subtree(missing));
+    set_semantics(
+        &mut tree,
+        field,
+        SemanticsNode::default().with(|semantics| {
+            semantics.set_labelled_by_targets([missing, kept, removed]);
+            semantics.set_described_by_targets([kept, missing, removed]);
+        }),
+    );
+    let mut bridge = active_bridge();
+    let initial = window_update(&mut bridge, &tree, root);
+    let field_id = access_id(&tree, field);
+    let kept_id = access_id(&tree, kept);
+    let removed_id = access_id(&tree, removed);
+    assert_eq!(
+        node(&initial, field_id).labelled_by(),
+        [kept_id, removed_id]
+    );
+    assert_eq!(
+        node(&initial, field_id).described_by(),
+        [kept_id, removed_id]
+    );
+
+    assert!(tree.remove_subtree(removed));
+    let update = window_update(&mut bridge, &tree, root);
+    assert_eq!(node(&update, field_id).labelled_by(), [kept_id]);
+    assert_eq!(node(&update, field_id).described_by(), [kept_id]);
+}
+
+#[test]
+fn inline_boxes_never_publish_replacement_characters() {
+    use std::sync::Arc;
+
+    use fret_core::text::{InlineBox, InlineBoxKind, RichText};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let rich = Arc::new(RichText {
+        text: "Open \u{fffc}settings".into(),
+        inline_boxes: vec![InlineBox {
+            id: 1,
+            index: 5,
+            kind: InlineBoxKind::InFlow,
+            width: 12.0,
+            height: 12.0,
+            baseline: None,
+            vertical_align: Default::default(),
+        }],
+        ..Default::default()
+    });
+    let label = tree
+        .spawn_child(
+            root,
+            NodeKind::RichText(Arc::clone(&rich)),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    let button = tree
+        .spawn_child(root, NodeKind::RichText(rich), NodeStyle::default())
+        .unwrap();
+    set_semantics(&mut tree, button, SemanticsNode::new(SemanticsRole::Button));
+
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(&mut text, 1.0));
+    let [update]: [_; 1] = active_bridge()
+        .update(&tree, root, &mut text, WINDOW)
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        node(&update, access_id(&tree, label)).value(),
+        Some("Open settings")
+    );
+    assert_eq!(
+        node(&update, access_id(&tree, button)).label(),
+        Some("Open settings")
+    );
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::TextRun)
+    );
+    for (_, published) in &update.nodes {
+        assert!(!published.label().unwrap_or_default().contains('\u{fffc}'));
+        assert!(!published.value().unwrap_or_default().contains('\u{fffc}'));
+    }
+}
+
+#[test]
 fn authored_roles_project_to_their_accesskit_roles() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());

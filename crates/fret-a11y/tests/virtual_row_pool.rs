@@ -310,10 +310,13 @@ template Row {
 
 #[test]
 fn a_receiving_pool_cannot_stamp_a_delivered_drag_end_for_a_recycled_row() {
-    let module = parse_blueprint(r#"@fret(1); template Row { box }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let module = parse_blueprint(
+        r#"@fret(1)
+        template Row { box }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut receiver = UiTree::new();
     let mut store = DataStore::new();
     let receiver_root = receiver.spawn(NodeKind::Box, NodeStyle::default());

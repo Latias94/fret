@@ -20,6 +20,7 @@ template PaperMachine {
             default-value: false
             box {
                 text &reed @part(trigger) {
+                    key: "reed"
                     value: "Relay"
                     checked: true
                 }
@@ -33,16 +34,19 @@ template PaperMachine {
                     item-key: "ink"
                 }
                 text &alder @part(tab) {
+                    key: "alder"
                     value: "Wax"
                     item-key: "wax"
                 }
             }
             box {
                 text &inkwell @part(panel) {
+                    key: "inkwell"
                     value: "Inkwell"
                     item-key: "ink"
                 }
                 text &seal @part(panel) {
+                    key: "seal"
                     value: "Seal"
                     item-key: "wax"
                 }
@@ -55,6 +59,7 @@ template PaperMachine {
             step: 2
             box {
                 text_input &etch @part(input) {
+                    key: "etch"
                     aria-label: "Gauge"
                 }
             }
@@ -75,16 +80,19 @@ template FieldCabinet {
         height: 600px
         flex-direction: "column"
         radio_group &specimens {
+            key: "specimens"
             default-value: "copper"
             box {
                 height: 28px
                 flex-direction: "row"
                 text &shard @part(item) {
+                    key: "shard"
                     value: "Copper"
                     item-key: "copper"
                     width: 80px
                 }
                 text &foil @part(item) {
+                    key: "foil"
                     value: "Tin"
                     item-key: "tin"
                     width: 80px
@@ -95,6 +103,7 @@ template FieldCabinet {
             default-value: true
             box {
                 text &lamp @part(trigger) {
+                    key: "lamp"
                     value: "Light"
                     class: "carved"
                     height: 28px
@@ -102,10 +111,12 @@ template FieldCabinet {
             }
         }
         checkbox_group &crates {
+            key: "crates"
             default-value: packed
             flex-direction: "column"
             box {
                 text &manifest @part(trigger) {
+                    key: "manifest"
                     value: "All crates"
                     height: 26px
                 }
@@ -122,8 +133,10 @@ template FieldCabinet {
             }
         }
         combobox &mineral {
+            key: "mineral"
             box {
                 text_input &entry @part(input) {
+                    key: "entry"
                     aria-label: "Find a mineral"
                     width: 210px
                     height: 30px
@@ -134,6 +147,7 @@ template FieldCabinet {
                 height: 56px
                 flex-direction: "column"
                 text &quartz @part(option) {
+                    key: "quartz"
                     value: "Quartz"
                     item-key: "quartz"
                     height: 28px
@@ -147,20 +161,24 @@ template FieldCabinet {
         }
         menu &inventory {
             text &inventory_trigger @part(trigger) {
+                key: "inventory_trigger"
                 value: "Inventory"
                 height: 28px
                 width: 120px
             }
             box &inventory_contents @part(content) {
+                key: "inventory_contents"
                 height: 56px
                 width: 120px
                 flex-direction: "column"
                 menu_item &archived @part(entry) {
+                    key: "archived"
                     disabled: true
                     aria-label: "Archived"
                     height: 28px
                 }
                 menu_item_checkbox &flagged @part(entry) {
+                    key: "flagged"
                     default-value: true
                     aria-label: "Flagged"
                     height: 28px
@@ -169,15 +187,18 @@ template FieldCabinet {
         }
         dialog &invoice {
             text &invoice_trigger @part(trigger) {
+                key: "invoice_trigger"
                 value: "Invoice"
                 width: 110px
                 height: 28px
             }
             box &invoice_body @part(content) {
+                key: "invoice_body"
                 width: 150px
                 height: 60px
                 aria-label: "Invoice approval"
                 text &invoice_close @part(close) {
+                    key: "invoice_close"
                     value: "Close"
                     width: 70px
                     height: 26px
@@ -186,11 +207,13 @@ template FieldCabinet {
         }
         alert_dialog &removal {
             text &removal_trigger @part(trigger) {
+                key: "removal_trigger"
                 value: "Remove"
                 width: 110px
                 height: 28px
             }
             box &warning @part(content) {
+                key: "warning"
                 width: 150px
                 height: 72px
                 aria-label: "Discard invoice?"
@@ -200,6 +223,7 @@ template FieldCabinet {
                     height: 26px
                 }
                 text &keep_invoice @part(safe-action) {
+                    key: "keep_invoice"
                     value: "Keep"
                     width: 58px
                     height: 26px
@@ -208,6 +232,7 @@ template FieldCabinet {
         }
         box {
             meter &humidity {
+                key: "humidity"
                 default-value: 65
                 min: 10
                 max: 90
@@ -231,6 +256,7 @@ template FieldCabinet {
             }
             box {
                 box &handle @part(thumb) {
+                    key: "handle"
                     aria-label: "Ceiling"
                     width: 18px
                     height: 20px
@@ -238,11 +264,13 @@ template FieldCabinet {
             }
         }
         tree_view &archives {
+            key: "archives"
             default-value: "ledger"
             row-height: 18
             width: 200px
             height: 70px
             host_slot &shelves @part(content) {
+                key: "shelves"
                 width: 200px
                 height: 66px
                 scroll-axis: "vertical"
@@ -431,16 +459,19 @@ fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons()
                     flex-direction: "column"
                     toggle {
                         button &toggle @part(trigger) {
+                            key: "toggle"
                             value: "Toggle"
                         }
                     }
                     toggle_group {
                         button &group @part(item) {
+                            key: "group"
                             value: "Group item"
                             item-key: "one"
                         }
                     }
                     button &plain {
+                        key: "plain"
                         value: "Plain"
                     }
                 }

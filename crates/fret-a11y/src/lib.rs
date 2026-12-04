@@ -26,7 +26,7 @@ use fret_core::{
     text::{TextContent, TextLayoutCache},
 };
 use fret_render::Rect;
-use text::PublishedText;
+use text::{PublishedText, without_inline_objects};
 
 const INHERITED_FLAGS: F = F::SECRET
     .union(F::DISABLED)
@@ -586,7 +586,7 @@ impl Accessibility {
                     LiveRegion::Polite => Role::Status,
                     LiveRegion::Assertive => Role::Alert,
                 });
-                message.set_label(announcement.text.as_str());
+                message.set_label(without_inline_objects(&announcement.text).as_ref());
                 message.set_live(live_priority(announcement.priority));
                 message.set_live_atomic();
                 nodes.push((id, message));
@@ -1208,10 +1208,6 @@ fn link_targets(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Vec<Node
     // Track unresolved links too so an eligible target can be published later.
     let relations = tree.authored_semantics(id).unwrap_or(semantic);
     let mut targets: Vec<_> = [
-        relations.labelled_by,
-        relations.described_by,
-        semantic.labelled_by,
-        semantic.described_by,
         semantic.active_descendant,
         semantic
             .properties
@@ -1220,6 +1216,10 @@ fn link_targets(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Vec<Node
     ]
     .into_iter()
     .flatten()
+    .chain(relations.labelled_by_targets())
+    .chain(relations.described_by_targets())
+    .chain(semantic.labelled_by_targets())
+    .chain(semantic.described_by_targets())
     .chain(semantic.controls.iter().copied())
     .chain(semantic.owns.iter().copied())
     .filter(|&target| target != id)
@@ -1237,22 +1237,31 @@ fn project_links(
 ) {
     let access_id = |id| access_id(pass.tree, id);
     let mut flags = |target| {
-        (target != id)
-            .then(|| pass.flags(target))
-            .flatten()
+        if target == id || pass.tree.kind(target).is_none() {
+            return None;
+        }
+        pass.flags(target)
             .filter(|flags| !flags.contains(F::SECRET))
     };
-    if let Some(target) = semantic
-        .labelled_by
-        .filter(|&target| flags(target).is_some())
-    {
-        node.set_labelled_by([access_id(target)]);
+    let mut relation = |targets: &mut dyn Iterator<Item = NodeId>| {
+        let mut ids = Vec::new();
+        for target in targets {
+            if flags(target).is_some() {
+                let external = access_id(target);
+                if !ids.contains(&external) {
+                    ids.push(external);
+                }
+            }
+        }
+        ids
+    };
+    let labels = relation(&mut semantic.labelled_by_targets());
+    if !labels.is_empty() {
+        node.set_labelled_by(labels);
     }
-    if let Some(target) = semantic
-        .described_by
-        .filter(|&target| flags(target).is_some())
-    {
-        node.set_described_by([access_id(target)]);
+    let descriptions = relation(&mut semantic.described_by_targets());
+    if !descriptions.is_empty() {
+        node.set_described_by(descriptions);
     }
     if let Some(target) = semantic
         .properties
@@ -1405,7 +1414,7 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     let mut node = Node::new(role);
     let label = semantic.label.as_deref();
     if let Some(label) = label.filter(|_| role != Role::Label) {
-        node.set_label(label);
+        node.set_label(without_inline_objects(label).as_ref());
     }
     let fallback = label.filter(|_| role == Role::Label);
     let properties = semantic.properties.as_deref();
@@ -1424,7 +1433,7 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
                     )
         });
     if let Some(value) = valuetext.or(semantic.value.as_deref()).or(fallback) {
-        node.set_value(value);
+        node.set_value(without_inline_objects(value).as_ref());
     }
     if let Some(props) = properties {
         if props.required == Some(true) {
@@ -1458,13 +1467,13 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         }
     }
     if let Some(description) = &semantic.description {
-        node.set_description(description.as_str());
+        node.set_description(without_inline_objects(description).as_ref());
     }
     if let Some(test_id) = &semantic.test_id {
         node.set_author_id(test_id.as_str());
     }
     if let Some(placeholder) = &semantic.placeholder {
-        node.set_placeholder(placeholder.as_str());
+        node.set_placeholder(without_inline_objects(placeholder).as_ref());
     }
     if let Some(live) = semantic.live {
         node.set_live(live_priority(live));

@@ -62,27 +62,31 @@ const SUBJECT: &str = r#"
     style (.sample:disabled) {
         max-width: 72px
     }
-    extern host_count: Int @host-path("host.count")
-    extern host_credential: String @host-path("host.credential")
+    extern host_count: Int = "host.count"
+    extern host_credential: String = "host.credential"
     computed double: Value = host_count * 2
     computed mirrored: Value = host_credential
     template Subject {
         box &specimens {
+            key: "specimens"
             width: 100px
             height: 80px
             clip-children: true
             flex-shrink: 0
             box &leaf {
+                key: "leaf"
                 class: "sample"
                 margin: 2px
                 padding: 2px
                 border-width: 1
                 text &readout {
+                    key: "readout"
                     value: double
                 }
             }
         }
         host_slot &tools {
+            key: "tools"
             width: 260px
             height: 280px
         }
@@ -235,6 +239,53 @@ fn get<'a>(value: &'a UiValue, field: &str) -> &'a UiValue {
 }
 
 #[test]
+fn routing_trace_runs_only_in_the_open_events_view() {
+    use fret_core::{Modifiers, PointerId, input::PointerPhase};
+
+    let mut scene = Scene::new();
+    let surface = scene.subject.root();
+    let dispatch = |scene: &mut Scene| {
+        let input = PointerPhase::Wheel([0.0, 4.0], Modifiers::default())
+            .at(PointerId::Mouse, [10.0, 10.0]);
+        let _ = scene.tree.dispatch(surface, input, Default::default());
+    };
+    dispatch(&mut scene);
+    assert!(scene.tree.routing_trace().is_none());
+    scene.open();
+    dispatch(&mut scene);
+    assert!(scene.tree.routing_trace().is_none());
+
+    scene.click("show_events");
+    dispatch(&mut scene);
+    assert_eq!(scene.tree.routing_trace().unwrap().entries().len(), 1);
+    scene.sync();
+    let trace = get(scene.model("events"), "input_trace").as_list().unwrap();
+    let [record] = trace else {
+        panic!("expected one input trace row");
+    };
+    assert_eq!(get(record, "event").as_str(), Some("Wheel"));
+    assert!(get(record, "hit_path").as_list().is_some());
+    assert!(get(record, "explanation").as_str().is_some());
+    scene.click("pause");
+    dispatch(&mut scene);
+    assert!(scene.tree.routing_trace().is_none());
+    scene.click("pause");
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(scene.tree.routing_trace().is_none());
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(scene.tree.routing_trace().is_some());
+    scene.click("show_perf");
+    dispatch(&mut scene);
+    assert!(scene.tree.routing_trace().is_none());
+
+    scene.click("show_events");
+    dispatch(&mut scene);
+    assert!(scene.close());
+    dispatch(&mut scene);
+    assert!(scene.tree.routing_trace().is_none());
+}
+
+#[test]
 fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     let mut scene = Scene::new();
     scene.open();
@@ -271,7 +322,11 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     ] {
         scene.click(button);
         assert_eq!(scene.tools.view(), Some(view));
-        assert!(scene.model(model).as_object().is_some());
+        assert!(
+            scene.model(model).as_object().is_some(),
+            "{view:?}: {:?}",
+            scene.model(model)
+        );
         for pane in DevToolsView::ALL {
             assert_eq!(
                 scene
@@ -314,11 +369,12 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
         r#"
         @fret(1)
 
-        extern document_id: Int @host-path("document_id")
+        extern document_id: Int = "document_id"
         state page: Int = 1
         template Document {
             state note: String = "default"
             text_input &note {
+                key: "note"
                 value <=> note using blur
                 width: 120px
                 height: 24px

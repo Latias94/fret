@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 use std::iter::successors;
 
 use crate::{
-    ActionKind, EventFilter, EventRecord, EventTap, EventTrace, FrameCounters, Invalidation,
+    ActionKind, EventRecord, EventTrace, FrameCounters, InputDiagnostic, Invalidation, LayoutBlame,
     PerfHistory, Session,
     elements::{ElementRow, node_label},
     skin::{count, list, object},
@@ -204,7 +204,9 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
     ])
 }
 
-pub(crate) fn events(tap: &EventTap, filter: EventFilter, store: &DataStore) -> UiValue {
+pub(crate) fn events(session: &Session, tree: &UiTree, store: &DataStore) -> UiValue {
+    let tap = &session.events;
+    let filter = session.event_filter;
     object([
         (
             "rows",
@@ -213,6 +215,21 @@ pub(crate) fn events(tap: &EventTap, filter: EventFilter, store: &DataStore) -> 
         ("paused", tap.is_paused().into()),
         ("filter", filter.name().into()),
         ("dropped", count(tap.dropped())),
+        (
+            "input_trace",
+            list(
+                session
+                    .input_trace
+                    .diagnostics(tree)
+                    .map(InputDiagnostic::model),
+            ),
+        ),
+        (
+            "layout_blame",
+            session
+                .layout_blame(tree)
+                .map_or(UiValue::Null, LayoutBlame::model),
+        ),
     ])
 }
 

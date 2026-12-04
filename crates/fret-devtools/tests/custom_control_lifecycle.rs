@@ -18,6 +18,7 @@ const SOURCE: &str = r#"
     extern key_time: Number @host-path("key_time")
     template Timeline {
         timeline &track {
+            key: "track"
             width: 200px
             height: 100px
             bg: #202630
