@@ -1,14 +1,14 @@
 @fret(1)
 
-action fret_devtools_apply_draft() @host-action("fret.devtools.apply-draft")
-action fret_devtools_filter_events(Value) @host-action("fret.devtools.filter-events")
-action fret_devtools_hard_reset_state() @host-action("fret.devtools.hard-reset-state")
-action fret_devtools_pause_events() @host-action("fret.devtools.pause-events")
-action fret_devtools_select_element() @host-action("fret.devtools.select-element")
-action fret_devtools_select_path(Value) @host-action("fret.devtools.select-path")
-action fret_devtools_toggle_branch() @host-action("fret.devtools.toggle-branch")
-action fret_devtools_toggle_pseudo(Value) @host-action("fret.devtools.toggle-pseudo")
-action fret_devtools_view(Value) @host-action("fret.devtools.view")
+action fret_devtools_apply_draft() = "fret.devtools.apply-draft"
+action fret_devtools_filter_events(Value) = "fret.devtools.filter-events"
+action fret_devtools_hard_reset_state() = "fret.devtools.hard-reset-state"
+action fret_devtools_pause_events() = "fret.devtools.pause-events"
+action fret_devtools_select_element() = "fret.devtools.select-element"
+action fret_devtools_select_path(Value) = "fret.devtools.select-path"
+action fret_devtools_toggle_branch() = "fret.devtools.toggle-branch"
+action fret_devtools_toggle_pseudo(Value) = "fret.devtools.toggle-pseudo"
+action fret_devtools_view(Value) = "fret.devtools.view"
 @tokens {
     outline: #7b3769
     cpu: #745b25
@@ -51,54 +51,58 @@ template Observatory {
         cpu-color: $(cpu)
         gpu-color: $(gpu)
         text &heading {
+            key: "heading"
             value: "Observatory"
         }
         box {
             height: 20px
             flex-direction: "row"
             button &show_elements {
+                key: "show_elements"
                 value: "Tree"
-                on-click: "fret.devtools.view"
-                arg: "elements"
+                on click => emit fret_devtools_view("elements");
             }
             button &show_cascade {
+                key: "show_cascade"
                 value: "Rules"
-                on-click: "fret.devtools.view"
-                arg: "cascade"
+                on click => emit fret_devtools_view("cascade");
             }
             button &show_store {
+                key: "show_store"
                 value: "Store"
-                on-click: "fret.devtools.view"
-                arg: "store"
+                on click => emit fret_devtools_view("store");
             }
             button &show_events {
+                key: "show_events"
                 value: "Events"
-                on-click: "fret.devtools.view"
-                arg: "events"
+                on click => emit fret_devtools_view("events");
             }
             button &show_perf {
+                key: "show_perf"
                 value: "Perf"
-                on-click: "fret.devtools.view"
-                arg: "perf"
+                on click => emit fret_devtools_view("perf");
             }
         }
         box @part(elements) {
             text_input &search_nodes {
+                key: "search_nodes"
                 value <=> element_query using change
                 aria-label: "Find nodes"
                 height: 20px
             }
             button &force_hover {
+                key: "force_hover"
                 value: "Toggle hover"
-                on-click: "fret.devtools.toggle-pseudo"
-                arg: "hover"
+                on click => emit fret_devtools_toggle_pseudo("hover");
             }
             button &reset_state {
+                key: "reset_state"
                 value: "Hard Reset State"
-                on-click: "fret.devtools.hard-reset-state"
+                on click => emit fret_devtools_hard_reset_state();
                 disabled: !elements.can_reset_state
             }
             host_slot &visible_rows @part(element-rows) {
+                key: "visible_rows"
                 scroll-axis: "vertical"
                 width: 220px
                 height: 60px
@@ -113,6 +117,7 @@ template Observatory {
         }
         box @part(store) {
             text_input &search_paths {
+                key: "search_paths"
                 value <=> store_query using change
                 aria-label: "Find paths"
                 height: 20px
@@ -120,29 +125,31 @@ template Observatory {
             for path in (store_model.rows) key (path.id) {
                 button {
                     value: path.name
-                    on-click: "fret.devtools.select-path"
-                    arg: path.id
+                    on click => emit fret_devtools_select_path(path.id);
                 }
             }
             text_input &draft {
+                key: "draft"
                 value <=> store_draft using change
                 aria-label: "Proposed value"
                 height: 20px
             }
             button &apply {
+                key: "apply"
                 value: "Apply"
-                on-click: "fret.devtools.apply-draft"
+                on click => emit fret_devtools_apply_draft();
             }
         }
         box @part(events) {
             button &pause {
+                key: "pause"
                 value: "Pause or resume"
-                on-click: "fret.devtools.pause-events"
+                on click => emit fret_devtools_pause_events();
             }
             button &edits {
+                key: "edits"
                 value: "Only edits"
-                on-click: "fret.devtools.filter-events"
-                arg: "edit"
+                on click => emit fret_devtools_filter_events("edit");
             }
             for event in (events.rows) key (event.id) {
                 text {
@@ -152,6 +159,7 @@ template Observatory {
         }
         box @part(perf) {
             text &timing_status {
+                key: "timing_status"
                 value: perf.available ? "Timing available" : "Timing unavailable"
             }
             box @part(perf-plot) {
@@ -173,13 +181,15 @@ template HierarchyRow {
             height: 20px
             flex-direction: "row"
             button &fold {
+                key: "fold"
                 value: expanded ? "-" : "+"
                 disabled: !branch
-                on-click: "fret.devtools.toggle-branch"
+                on click => emit fret_devtools_toggle_branch();
             }
             button &inspect {
+                key: "inspect"
                 value: label
-                on-click: "fret.devtools.select-element"
+                on click => emit fret_devtools_select_element();
             }
         }
     }

@@ -33,11 +33,13 @@ impl VirtualTree {
 
 template Main {{
     tree_view &outline {{
+        key: "outline"
         row-height: {ROW_HEIGHT}
         selection-mode: "{selection}"
         width: 260px
         height: {height}
         host_slot &viewport @part(content) {{
+            key: "viewport"
             width: 260px
             height: {height}
             scroll-axis: "vertical"

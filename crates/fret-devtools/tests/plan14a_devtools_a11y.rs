@@ -29,11 +29,13 @@ const SKIN: &str = r#"
         devtools_panel {
             box @part(elements) {
                 host_slot &rows @part(element-rows) {
+                    key: "rows"
                     scroll-axis: "vertical"
                     width: 180px
                     height: 64px
                 }
                 box &details @part(accessibility-details) {
+                    key: "details"
                     text {
                         value: elements.accessibility.role ?? ""
                     }
@@ -285,12 +287,14 @@ fn accessibility_details_are_only_published_when_visible() {
 fn conditionally_mounted_disabled_details_rebind_and_project() {
     let skin = SKIN.replace(
         r#"box &details @part(accessibility-details) {
+                    key: "details"
                     text {
                         value: elements.accessibility.role ?? ""
                     }
                 }"#,
         r#"if (element_query == "box") @branch("has-details") {
                     box &details @part(accessibility-details) {
+                        key: "details"
                         disabled: true
                     }
                 }"#,

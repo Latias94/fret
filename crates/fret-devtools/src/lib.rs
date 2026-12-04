@@ -8,6 +8,7 @@ mod overlays;
 mod perf;
 mod skin;
 mod views;
+mod why_not;
 
 use std::{
     fmt,
@@ -36,12 +37,14 @@ pub use observe::{FrameCounters, Invalidation};
 pub use overlays::{BatchTrace, OverlayDescriptor, OverlayKind, OverlayToggles};
 pub use perf::{FrameTiming, PerfHistory, StageTiming, TimingDevice, TimingSeries, TimingStage};
 pub use skin::{DevToolsParts, DevToolsSkin};
+pub use why_not::{InputDiagnostic, LayoutBlame, LayoutIssue};
 
 use elements::{ElementRows, Elements, is_subject};
 use observe::{Observed, Observer, ObserverSlot};
 use overlays::Overlays;
 use skin::Panel;
 use views::StoreView;
+use why_not::InputTrace;
 
 /// Built-in neutral action names for authored controls in the diagnostic skin.
 pub mod actions {
@@ -71,6 +74,7 @@ pub enum DevToolsView {
     Elements,
     Cascade,
     Store,
+    /// Host event history and the core input Why-Not inspector.
     Events,
     Perf,
 }
@@ -216,6 +220,8 @@ impl DevTools {
             elements: Elements::default(),
             overlays: Overlays::default(),
             events: EventTap::new(origin, store.id(), self.event_capacity),
+            input_trace: InputTrace::default(),
+            tracing_input: false,
             event_filter: EventFilter::All,
             perf: PerfHistory::new(self.timing_capacity),
             store_view: StoreView::default(),
@@ -266,6 +272,10 @@ impl DevTools {
         };
         session.check_owner(tree, store)?;
         session.clear_preview(tree, store, mounts)?;
+        if session.tracing_input {
+            tree.enable_routing_trace(false);
+            session.tracing_input = false;
+        }
         session.sample = None;
         session.observer.restore(tree);
         session.rows.unmount(tree, store)?;
@@ -360,7 +370,9 @@ impl DevTools {
                     .inspect_hit_test(surface, point)
                     .filter(|&node| is_subject(tree, surface, node));
                 session.select(tree, store, mounts, hit)?;
-                session.set_view(tree, store, DevToolsView::Elements);
+                if session.view != DevToolsView::Events {
+                    session.set_view(tree, store, DevToolsView::Elements);
+                }
                 session.set_picking(tree, store, false)?;
                 self.picked_pointers
                     .push((tree.surface_origin(surface), store.id(), id));
@@ -409,6 +421,23 @@ impl DevTools {
 
     pub fn event_log(&self) -> Option<&EventTap> {
         Some(&self.session.as_ref()?.events)
+    }
+
+    /// Returns the inspected surface's routing history in dispatch order after [`Self::sync`].
+    pub fn input_diagnostics<'a>(
+        &'a self,
+        tree: &'a UiTree,
+    ) -> impl DoubleEndedIterator<Item = InputDiagnostic<'a>> {
+        self.session
+            .as_ref()
+            .filter(|session| session.input_view_visible() && session.tree == tree.id())
+            .into_iter()
+            .flat_map(|session| session.input_trace.diagnostics(tree))
+    }
+
+    /// Reads layout blame for the currently picked node on the inspected surface.
+    pub fn layout_blame(&self, tree: &UiTree) -> Option<LayoutBlame> {
+        self.session.as_ref()?.layout_blame(tree)
     }
 
     pub fn perf_tap(&mut self) -> Option<&mut PerfHistory> {
@@ -610,7 +639,11 @@ impl DevTools {
             DevToolsView::Elements => session.project_elements(tree, store, mounts)?,
             DevToolsView::Cascade => session.project_cascade(tree, store, mounts),
             DevToolsView::Store => session.project_store(store, tree),
-            DevToolsView::Events => views::events(&session.events, session.event_filter, store),
+            DevToolsView::Events => {
+                session.update_input_trace(tree);
+                session.collect_input_trace(tree, self.event_capacity);
+                views::events(session, tree, store)
+            }
             DevToolsView::Perf => views::perf(
                 &session.perf,
                 session.observed().and_then(|observed| observed.counters),
@@ -742,7 +775,10 @@ impl DevTools {
             Some(actions::APPLY_DRAFT) if session.view == DevToolsView::Store => {
                 session.apply_draft(store, payload.as_ref())
             }
-            Some(actions::PAUSE_EVENTS) => session.events.set_paused(!session.events.is_paused()),
+            Some(actions::PAUSE_EVENTS) => {
+                session.events.set_paused(!session.events.is_paused());
+                session.update_input_trace(tree);
+            }
             Some(actions::FILTER_EVENTS) => {
                 if let Some(filter) = EventFilter::named(text) {
                     session.event_filter = filter;
@@ -771,6 +807,8 @@ struct Session {
     elements: Elements,
     overlays: Overlays,
     events: EventTap,
+    input_trace: InputTrace,
+    tracing_input: bool,
     event_filter: EventFilter,
     perf: PerfHistory,
     store_view: StoreView,
@@ -789,6 +827,32 @@ struct Preview {
 }
 
 impl Session {
+    fn input_view_visible(&self) -> bool {
+        self.view == DevToolsView::Events && !self.picking
+    }
+
+    fn update_input_trace(&mut self, tree: &mut UiTree) {
+        let enabled = self.input_view_visible() && !self.events.is_paused();
+        if self.tracing_input != enabled {
+            tree.enable_routing_trace(enabled);
+            self.tracing_input = enabled;
+        }
+    }
+
+    fn collect_input_trace(&mut self, tree: &mut UiTree, capacity: NonZeroUsize) {
+        if self.tracing_input {
+            self.input_trace.collect(tree, self.surface, capacity);
+        }
+    }
+
+    fn layout_blame(&self, tree: &UiTree) -> Option<LayoutBlame> {
+        let selected = self.selected?;
+        if self.tree != tree.id() || !is_subject(tree, self.surface, selected) {
+            return None;
+        }
+        LayoutBlame::inspect(tree, selected)
+    }
+
     fn observed(&self) -> Option<MutexGuard<'_, Observed>> {
         Some(
             self.sample
@@ -851,6 +915,7 @@ impl Session {
             return Ok(());
         }
         self.picking = picking;
+        self.update_input_trace(tree);
         if let Some(mut observed) = self.observed() {
             observed.paused = picking;
             if picking {
@@ -872,6 +937,10 @@ impl Session {
     fn set_view(&mut self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {
         if self.view != view {
             self.view = view;
+            self.update_input_trace(tree);
+            if view != DevToolsView::Events {
+                self.input_trace = InputTrace::default();
+            }
             self.panel.set_view(tree, store, view);
         }
     }
@@ -1045,13 +1114,14 @@ mod tests {
                 devtools_panel {
                     box @part(elements) {
                         host_slot &rows @part(element-rows) {
+                            key: "rows"
                             scroll-axis: "vertical"
                             width: 180px
                             height: 80px
                         }
                         box @part(accessibility-details) {
                             if (elements.accessibility.numeric != null) {
-                                box &numeric
+                                box &numeric { key: "numeric" }
                             }
                         }
                     }
