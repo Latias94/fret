@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
+    "fret-syntax": set(),
     "fret-render": set(),
     "fret-core": {"fret-render"},
     "fret-cpu": {"fret-render"},
@@ -71,27 +72,29 @@ HOST_DEPS = {
 }
 
 HOSTLESS = {
+    "fret-syntax",
     "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dockspace", "fret-base", "fret-canvas",
     "fret-inspector", "fret-devtools", "fret-fluent", "fret-grid", "fret-table", "fret-tooling",
     "fret-ui-assets", "fret-lsp",
 }
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
-    "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
-    "fret-core": {"wgpu", "winit", "accesskit", "kdl"} | PROC_MACRO_DEPS,
-    "fret-cpu": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
+    "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
+    "fret-core": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
+    "fret-cpu": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-data": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-base": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
-    "fret-canvas": {"wgpu", "winit", "accesskit", "kdl", "taffy", "parley"} | PROC_MACRO_DEPS,
+    "fret-canvas": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-inspector": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-devtools": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-tooling": {"png", "tower-lsp", "tower-lsp-server"},
-    "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
-    "fret-a11y": {"wgpu", "winit", "notify", "kdl", "taffy", "parley"} | PROC_MACRO_DEPS,
+    "fret-wgpu": {"winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
+    "fret-a11y": {"wgpu", "winit", "notify", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-host": set(PROC_MACRO_DEPS),
 }
 
 ALLOWED_EXTERNAL_DEPS = {
+    "fret-syntax": set(),
     "fret-a11y": {"accesskit"},
     "fret-base": {"bitflags", "rustc-hash", "slotmap", "smallvec", "smol_str", "unicode-segmentation"},
     "fret-bindgen": {"syn", "quote", "thiserror"},
@@ -104,8 +107,8 @@ ALLOWED_EXTERNAL_DEPS = {
 }
 
 DOCKSPACE_OWNERS = {Path("crates/fret-host/Cargo.toml"), Path("kits/fret-dockspace/Cargo.toml")}
-BANNED_PACKAGES = {"chrono", "fret-dock"}
-MINIMAL_ROOTS = {"fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu", "fret-dockspace"}
+BANNED_PACKAGES = {"chrono", "fret-dock", "kdl"}
+MINIMAL_ROOTS = {"fret-syntax", "fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu", "fret-dockspace"}
 CI_TARGETS = (
     "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "wasm32-unknown-unknown",
 )
@@ -156,6 +159,8 @@ def check_dependency_policy(
         path = path.relative_to(ROOT)
     if workspace_member and "chrono" in dependencies:
         errors.append(f"{path}: chrono is forbidden in Fret workspace dependencies")
+    if workspace_member and "kdl" in dependencies:
+        errors.append(f"{path}: kdl is forbidden in Fret workspace dependencies")
     if "fret-dock" in dependencies:
         errors.append(f"{path}: fret-dock is a retired package")
     if "dockspace" in dependencies and path not in DOCKSPACE_OWNERS:
@@ -191,8 +196,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
     packages = {pkg["name"]: pkg for pkg in meta["packages"] if pkg["id"] in members}
     for pkg in meta["packages"]:
         if pkg["id"] not in members:
-            # Third-party manifests can declare chrono for their own tests. The
-            # product lockfiles catch chrono whenever it enters our resolution.
+            # Product lockfiles catch chrono and kdl when they enter resolution.
             check_dependency_policy(
                 Path(pkg["manifest_path"]), {dep["name"] for dep in pkg["dependencies"]}, errors,
                 workspace_member=False,
@@ -216,7 +220,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
         dependencies = {
             dep["name"]
             for dep in pkg["dependencies"]
-            if dep.get("kind") != "dev"
+            if dep.get("kind") != "dev" or name == "fret-syntax"
         }
         internal_deps = {dep for dep in dependencies if dep.startswith("fret-")}
         disallowed_internal = sorted(internal_deps - allowed.get(name, set()))

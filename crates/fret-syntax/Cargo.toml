@@ -1,0 +1,14 @@
+[package]
+name = "fret-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Lossless native Fret syntax frontend"
+exclude = ["/tests/"]
+
+[lints]
+workspace = true
